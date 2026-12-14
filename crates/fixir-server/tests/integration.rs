@@ -1,8 +1,9 @@
 use fixir_core::ast::LiteralValue;
 use fixir_core::{ColorPair, PropProvenance, ResolvedPropValue, RewriteOp, RuntimeValue};
 use fixir_server::{
-    AiChatEngine, ChatRole, ClientMessage, DevSession, McpBackend, McpServer, PreviewOverlay,
-    ServerMessage, build_router, check_server_health,
+    AiBackendKind, AiChatEngine, AiConfig, ChatRole, CliPreset, ClientMessage, DevSession,
+    McpBackend, McpServer, PreviewOverlay, ServerMessage, ToolRunStatus, build_router,
+    build_router_with_ai, check_server_health,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -2247,4 +2248,305 @@ async fn ai_chat_engine_natural_language_edits_comparison_and_unified_undo() {
     assert_eq!(history[0].role, ChatRole::User);
     assert_eq!(history[1].role, ChatRole::Assistant);
     assert!(history.iter().all(|m| !m.content.contains('(') && !m.content.contains('（')));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_cli_streams_executes_tools_self_corrects_and_resumes_session() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("custom-cli-e2e");
+    let fxr_path = tmp.file("counter.fxr");
+    std::fs::write(&fxr_path, COUNTER_FXR).expect("write counter.fxr");
+
+    let counter_file = tmp.file("turn_count.txt");
+    let args_log = tmp.file("args_log.txt");
+    let script_path = tmp.file("mock_claude.sh");
+
+    let script = format!(
+        r#"#!/bin/sh
+COUNT_FILE="{counter}"
+ARGS_LOG="{args_log}"
+INPUT=$(cat)
+echo "$*" >> "$ARGS_LOG"
+N=0
+if [ -f "$COUNT_FILE" ]; then
+  N=$(cat "$COUNT_FILE")
+fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+
+if [ "$N" -eq 1 ]; then
+  echo '{{"type":"system","subtype":"init","session_id":"sess-mock-1"}}'
+  echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"変更を試します。"}}}}}}'
+  echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"<fixir_tool>{{\"name\":\"update_node\",\"arguments\":{{\"node_id\":\"title\",\"prop\":\"color\",\"token_ref\":\":color/nonexistent\"}}}}</fixir_tool>"}}}}}}'
+  exit 0
+fi
+
+if [ "$N" -eq 2 ]; then
+  echo '{{"type":"system","subtype":"init","session_id":"sess-mock-1"}}'
+  echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"エラーを確認したのでサイズを更新します。"}}}}}}'
+  echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"<fixir_tool>{{\"name\":\"update_node\",\"arguments\":{{\"node_id\":\"title\",\"prop\":\"size\",\"value\":44}}}}</fixir_tool>"}}}}}}'
+  exit 0
+fi
+
+if [ "$N" -eq 3 ]; then
+  echo '{{"type":"system","subtype":"init","session_id":"sess-mock-1"}}'
+  echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"タイトルサイズを44に更新しました。"}}}}}}'
+  exit 0
+fi
+
+echo '{{"type":"system","subtype":"init","session_id":"sess-mock-1"}}'
+echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"セッションを継続して確認しました。"}}}}}}'
+"#,
+        counter = counter_file.display(),
+        args_log = args_log.display(),
+    );
+    std::fs::write(&script_path, script).expect("write mock script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod script");
+
+    let session = DevSession::load_file(&fxr_path).expect("load counter.fxr");
+    session.invoke_action("increment", vec![]).await.expect("increment");
+
+    let cfg = AiConfig {
+        backend: AiBackendKind::CustomCli,
+        cli_preset: CliPreset::Custom,
+        cli_command: format!("{} --mode first", script_path.display()),
+        cli_resume_command: format!("{} --resume {{session_id}}", script_path.display()),
+        ..Default::default()
+    };
+
+    let chat = AiChatEngine::with_config(Arc::clone(&session), cfg);
+    let mut state_rx = chat.subscribe_state();
+
+    let observer = tokio::spawn(async move {
+        let mut saw_streaming = false;
+        let mut saw_active_tools_during_run = false;
+        while state_rx.changed().await.is_ok() {
+            let snap = state_rx.borrow().clone();
+            if snap.busy && !snap.streaming_text.is_empty() {
+                saw_streaming = true;
+            }
+            if snap.busy && !snap.active_tools.is_empty() {
+                saw_active_tools_during_run = true;
+            }
+            if !snap.busy && snap.messages.len() >= 2 {
+                break;
+            }
+        }
+        (saw_streaming, saw_active_tools_during_run)
+    });
+
+    let reply = chat.send_user_message("タイトルを調整して").await;
+    assert_eq!(reply.role, ChatRole::Assistant);
+    assert!(reply.content.contains("44"));
+    assert!(!reply.content.contains('(') && !reply.content.contains('（'));
+    assert_eq!(reply.tool_calls.len(), 2);
+    assert_eq!(reply.tool_calls[0].status, ToolRunStatus::Error);
+    assert_eq!(reply.tool_calls[1].status, ToolRunStatus::Success);
+
+    let (saw_streaming, saw_active_tools_during_run) = observer.await.expect("observer join");
+    assert!(saw_streaming, "expected live streaming deltas");
+    assert!(saw_active_tools_during_run, "expected live active tool records while busy");
+
+    let (snap, src) = session.snapshot().await;
+    assert!(src.contains(":size 44"), "src was:\n{src}");
+    assert_eq!(snap.state.get("count"), Some(&RuntimeValue::Int(1)));
+
+    // Follow-up user turn reuses `--resume sess-mock-1` for session continuity.
+    let reply2 = chat.send_user_message("今の状態を教えて").await;
+    assert!(reply2.content.contains("継続"));
+    let logged_args = std::fs::read_to_string(&args_log).expect("read args log");
+    assert!(
+        logged_args.contains("--resume sess-mock-1"),
+        "expected resume flag in args log:\n{logged_args}"
+    );
+
+    // Unified undo reverts the CLI AI edit cleanly.
+    session.undo().await.expect("undo").expect("snapshot");
+    assert_eq!(std::fs::read_to_string(&fxr_path).unwrap(), COUNTER_FXR);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_cli_request_cancels_promptly() {
+    let session = DevSession::from_source(COUNTER_FXR.to_string(), None).expect("from_source");
+    let cfg = AiConfig {
+        backend: AiBackendKind::CustomCli,
+        cli_preset: CliPreset::Custom,
+        cli_command: "sleep 20".to_string(),
+        ..Default::default()
+    };
+
+    let chat = AiChatEngine::with_config(session, cfg);
+    let chat_for_task = chat.clone();
+    let task = tokio::spawn(async move { chat_for_task.send_user_message("長く待つ").await });
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    chat.cancel_active_request();
+
+    let reply = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("cancel should terminate promptly")
+        .expect("join");
+    assert!(reply.content.contains("中断"), "got reply: {}", reply.content);
+    assert!(!chat.current_snapshot().busy);
+}
+
+#[tokio::test]
+async fn direct_openai_sse_streaming_executes_multi_turn_tool_loop() {
+    let tmp = TempDirGuard::new("openai-sse");
+    let fxr_path = tmp.file("counter.fxr");
+    std::fs::write(&fxr_path, COUNTER_FXR).expect("write counter.fxr");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock openai server");
+    let addr = listener.local_addr().expect("local addr");
+    let turn_counter = Arc::new(AtomicU64::new(0));
+    let server_counter = Arc::clone(&turn_counter);
+
+    let mock_server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let turn = server_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut req_buf = vec![0u8; 32768];
+            let n = socket.read(&mut req_buf).await.unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&req_buf[..n]).to_string();
+
+            let body = if turn == 1 {
+                assert!(req_str.contains("Authorization: Bearer sk-mock-openai"));
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"サイズを\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"update_node\",\"arguments\":\"{\\\"node_id\\\":\\\"title\\\",\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"prop\\\":\\\"size\\\",\\\"value\\\":36}\"}}]}}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            } else {
+                assert!(req_str.contains("\"role\":\"tool\""), "turn 2 req:\n{req_str}");
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"タイトルを36に変更しました。\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let session = DevSession::load_file(&fxr_path).expect("load counter.fxr");
+    session.invoke_action("increment", vec![]).await.expect("increment");
+
+    let cfg = AiConfig {
+        backend: AiBackendKind::OpenAiApi,
+        openai_api_key: "sk-mock-openai".to_string(),
+        openai_model: "gpt-6.2-sol".to_string(),
+        openai_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+
+    let chat = AiChatEngine::with_config(Arc::clone(&session), cfg);
+    let reply = chat.send_user_message("タイトルサイズを36にして").await;
+    assert!(reply.content.contains("36"), "reply was: {}", reply.content);
+    assert_eq!(reply.tool_calls.len(), 1);
+    assert_eq!(reply.tool_calls[0].status, ToolRunStatus::Success);
+
+    let (snap, src) = session.snapshot().await;
+    assert!(src.contains(":size 36"), "src was:\n{src}");
+    assert_eq!(snap.state.get("count"), Some(&RuntimeValue::Int(1)));
+
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn websocket_ai_chat_syncs_config_and_executes_edits() {
+    let session = DevSession::from_source(COUNTER_FXR.to_string(), None).expect("from_source");
+    let ai_chat = Arc::new(AiChatEngine::new(Arc::clone(&session)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = build_router_with_ai(Arc::clone(&session), ai_chat);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let (mut ws, _) = connect_async(format!("ws://{addr}/ws"))
+        .await
+        .expect("connect ws");
+    assert!(matches!(recv_server_msg(&mut ws).await, ServerMessage::Snapshot { .. }));
+
+    send_client_msg(&mut ws, &ClientMessage::RequestAiState).await;
+    assert!(matches!(
+        recv_server_msg(&mut ws).await,
+        ServerMessage::AiConfigSync { .. }
+    ));
+    assert!(matches!(
+        recv_server_msg(&mut ws).await,
+        ServerMessage::AiChatState { .. }
+    ));
+
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::SendAiChat {
+            prompt: "サイズを32にして".to_string(),
+        },
+    )
+    .await;
+
+    let mut finished_reply = None;
+    for _ in 0..10 {
+        match recv_server_msg(&mut ws).await {
+            ServerMessage::AiChatState { state } if !state.busy && state.messages.len() >= 2 => {
+                finished_reply = state.messages.last().cloned();
+                break;
+            }
+            _ => {}
+        }
+    }
+    let reply = finished_reply.expect("finished WS AI chat reply");
+    assert!(reply.tool_summary.is_some());
+    let (_, src) = session.snapshot().await;
+    assert!(src.contains(":size 32"), "src was:\n{src}");
+
+    let _ = ws.close(None).await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn external_file_reload_verifies_preserves_state_and_rejects_broken_edits() {
+    let tmp = TempDirGuard::new("file-watch");
+    let fxr_path = tmp.file("counter.fxr");
+    std::fs::write(&fxr_path, COUNTER_FXR).expect("write counter.fxr");
+
+    let session = DevSession::load_file(&fxr_path).expect("load counter.fxr");
+    session.invoke_action("increment", vec![]).await.expect("increment");
+
+    // No change on disk -> returns false
+    assert!(!session.reload_from_disk_if_changed().await.expect("unchanged"));
+
+    // Valid external edit -> reloads preserving count == 1 and pushes Undo
+    let edited = COUNTER_FXR.replace(":size 28", ":size 40");
+    std::fs::write(&fxr_path, &edited).expect("write external edit");
+    assert!(session.reload_from_disk_if_changed().await.expect("reloaded"));
+
+    let (snap, src) = session.snapshot().await;
+    assert!(src.contains(":size 40"));
+    assert_eq!(snap.state.get("count"), Some(&RuntimeValue::Int(1)));
+
+    // Broken external edit -> rejected without corrupting live app state
+    std::fs::write(&fxr_path, "(app Broken (screen Home (view (text :value \"no id\"))))")
+        .expect("write broken edit");
+    assert!(session.reload_from_disk_if_changed().await.is_err());
+
+    let (snap_after_bad, src_after_bad) = session.snapshot().await;
+    assert!(src_after_bad.contains(":size 40"));
+    assert_eq!(snap_after_bad.state.get("count"), Some(&RuntimeValue::Int(1)));
 }

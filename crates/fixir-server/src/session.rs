@@ -606,6 +606,106 @@ impl DevSession {
         })
     }
 
+    /// Detects and reloads an external direct edit to the `.fxr` file on disk after verification.
+    /// Returns `Ok(true)` if reloaded, `Ok(false)` if unchanged or in-memory only.
+    pub async fn reload_from_disk_if_changed(&self) -> Result<bool, SessionError> {
+        let source_path = {
+            let doc = self.doc.lock().await;
+            doc.source_path.clone()
+        };
+        let Some(path) = source_path else {
+            return Ok(false);
+        };
+
+        let disk_source = tokio::fs::read_to_string(&path).await?;
+        {
+            let doc = self.doc.lock().await;
+            if doc.source == disk_source {
+                return Ok(false);
+            }
+        }
+
+        if !self
+            .wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT)
+            .await
+        {
+            return Ok(false);
+        }
+
+        let mut doc = self.doc.lock().await;
+        if doc.source == disk_source {
+            return Ok(false);
+        }
+
+        let report = verify_source(&disk_source);
+        if !report.valid {
+            return Err(SessionError::VerificationFailed(report));
+        }
+        let new_app = parse_app(&disk_source)?;
+        doc.runtime.reload(new_app)?;
+
+        let prev_source = std::mem::replace(&mut doc.source, disk_source);
+        doc.undo_stack.push(prev_source);
+        doc.redo_stack.clear();
+        self.refresh_cached_view(&doc.runtime);
+
+        let snapshot = doc.runtime.snapshot();
+        let source = doc.source.clone();
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let _ = self.tx.send(ServerMessage::Snapshot {
+            snapshot,
+            source,
+            can_undo,
+            can_redo,
+        });
+        self.clear_active_preview_if_present();
+
+        Ok(true)
+    }
+
+    /// Spawns a lightweight background watcher that verifies and hot-reloads external edits
+    /// made directly to the `.fxr` file on disk.
+    pub fn spawn_file_watcher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let session = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut last_failed_source: Option<String> = None;
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                interval.tick().await;
+                let source_path = {
+                    let doc = session.doc.lock().await;
+                    doc.source_path.clone()
+                };
+                let Some(path) = source_path else {
+                    break;
+                };
+                let Ok(disk_source) = tokio::fs::read_to_string(&path).await else {
+                    continue;
+                };
+                if last_failed_source.as_deref() == Some(disk_source.as_str()) {
+                    continue;
+                }
+                match session.reload_from_disk_if_changed().await {
+                    Ok(true) => {
+                        last_failed_source = None;
+                    }
+                    Ok(false) => {
+                        last_failed_source = None;
+                    }
+                    Err(err) => {
+                        last_failed_source = Some(disk_source);
+                        let _ = session.tx.send(ServerMessage::Error {
+                            message: format!("外部編集の検証に失敗しました: {err}"),
+                        });
+                    }
+                }
+            }
+        })
+    }
+
     pub async fn undo(&self) -> Result<Option<RuntimeSnapshot>, SessionError> {
         let mut doc = self.doc.lock().await;
         let Some(target_source) = doc.undo_stack.last().cloned() else {

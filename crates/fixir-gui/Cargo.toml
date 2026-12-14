@@ -1,0 +1,16 @@
+[package]
+name = "fixir-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fixir-core = { path = "../fixir-core" }
+fixir-server = { path = "../fixir-server" }
+eframe.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+arboard.workspace = true

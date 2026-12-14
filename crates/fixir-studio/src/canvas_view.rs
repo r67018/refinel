@@ -1023,6 +1023,7 @@ pub fn collect_text_field_specs(
                 pad_x,
                 pad_y,
                 align,
+                masked: false,
             },
         });
     }

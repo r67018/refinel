@@ -1,3 +1,5 @@
+use crate::ai_chat::ChatSnapshot;
+use crate::ai_config::AiConfig;
 use fixir_core::{
     ColorPair, RenderDiff, ResolvedProp, ResolvedPropValue, RewriteOp, RuntimeSnapshot,
     RuntimeValue,
@@ -87,6 +89,12 @@ pub enum ServerMessage {
         revision: u64,
         error: Option<String>,
     },
+    AiChatState {
+        state: ChatSnapshot,
+    },
+    AiConfigSync {
+        config: AiConfig,
+    },
     Error {
         message: String,
     },
@@ -151,6 +159,17 @@ pub enum ClientMessage {
     SetMockMode {
         enabled: bool,
     },
+    SendAiChat {
+        prompt: String,
+    },
+    CancelAiChat,
+    ClearAiChat,
+    UpdateAiConfig {
+        config: AiConfig,
+        #[serde(default)]
+        persist: bool,
+    },
+    RequestAiState,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

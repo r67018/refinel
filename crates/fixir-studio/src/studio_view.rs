@@ -5,7 +5,7 @@ use crate::canvas_view::{
     self, CanvasCallbacks, CanvasRenderOptions, DropTargetPreview, NodeBoundsRegistry,
     SpacingHandleKind,
 };
-use crate::chat_panel::{self, ChatPanelCallbacks};
+use crate::chat_panel::{self, ChatPanelCallbacks, ChatPanelInputs};
 use crate::comparison::{self, ComparisonCallbacks};
 use crate::fonts::{FontCatalog, ui_font_family};
 use crate::hud::{self, HudCallbacks};
@@ -24,7 +24,7 @@ use crate::ui_test::{TestStep, UiTestDriver};
 use crate::widgets;
 use fixir_core::ast::LiteralValue;
 use fixir_core::{PropProvenance, ResolvedPropValue, RewriteOp, RuntimeValue};
-use fixir_server::{ChatMessage, ChatRole, ClientMessage};
+use fixir_server::{AiBackendKind, AiConfig, ChatMessage, ChatRole, CliPreset, ClientMessage};
 use gpui::{
     App, Application, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
     ModifiersChangedEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
@@ -156,6 +156,18 @@ pub struct StudioView {
     inspector_drafts: HashMap<String, String>,
     chat_input: Entity<StudioTextInput>,
     _chat_input_sub: Subscription,
+    ai_cli_cmd_input: Entity<StudioTextInput>,
+    _ai_cli_cmd_sub: Subscription,
+    ai_cli_resume_input: Entity<StudioTextInput>,
+    _ai_cli_resume_sub: Subscription,
+    ai_model_input: Entity<StudioTextInput>,
+    _ai_model_sub: Subscription,
+    ai_api_key_input: Entity<StudioTextInput>,
+    _ai_api_key_sub: Subscription,
+    ai_base_url_input: Entity<StudioTextInput>,
+    _ai_base_url_sub: Subscription,
+    ai_config_draft: AiConfig,
+    ai_key_visible: bool,
     _focus_lost_sub: Subscription,
     _activation_sub: Subscription,
     _appearance_sub: Subscription,
@@ -163,6 +175,7 @@ pub struct StudioView {
     inspector_scroll: ScrollHandle,
     hierarchy_scroll: ScrollHandle,
     chat_scroll: ScrollHandle,
+    ai_settings_scroll: ScrollHandle,
     popover_offset: (f32, f32),
     last_selected_node: Option<String>,
     last_selected_property: Option<String>,
@@ -193,6 +206,8 @@ impl StudioView {
         let fonts = FontCatalog::from_names(cx.text_system().all_font_names());
         let focus_handle = cx.focus_handle();
 
+        let ai_config_draft = client.ai_config.clone();
+
         let chat_input = cx.new(|cx| {
             StudioTextInput::new(cx, "", "AIにデザイン変更を依頼", TextInputStyle::default())
         });
@@ -211,6 +226,97 @@ impl StudioView {
                 TextInputEvent::Blurred(_) => {}
             }
         });
+
+        let init_cli_cmd = ai_config_draft.cli_command.clone();
+        let ai_cli_cmd_input = cx.new(|cx| {
+            StudioTextInput::new(cx, init_cli_cmd, "claude -p ...", TextInputStyle::default())
+        });
+        let ai_cli_cmd_sub = cx.subscribe(&ai_cli_cmd_input, |this, _, ev: &TextInputEvent, cx| {
+            match ev {
+                TextInputEvent::Changed(val) => {
+                    this.ai_config_draft.cli_command = val.clone();
+                    if this.ai_config_draft.cli_preset != CliPreset::Custom
+                        && val.trim() != this.ai_config_draft.cli_preset.default_command()
+                    {
+                        this.ai_config_draft.cli_preset = CliPreset::Custom;
+                    }
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(_) => {
+                    this.save_ai_settings(cx);
+                }
+                TextInputEvent::Blurred(_) => {}
+            }
+        });
+
+        let init_cli_resume = ai_config_draft.cli_resume_command.clone();
+        let ai_cli_resume_input = cx.new(|cx| {
+            StudioTextInput::new(cx, init_cli_resume, "任意", TextInputStyle::default())
+        });
+        let ai_cli_resume_sub =
+            cx.subscribe(&ai_cli_resume_input, |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed(val) => {
+                    this.ai_config_draft.cli_resume_command = val.clone();
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(_) => {
+                    this.save_ai_settings(cx);
+                }
+                TextInputEvent::Blurred(_) => {}
+            });
+
+        let init_model = ai_config_draft.active_model().to_string();
+        let ai_model_input = cx.new(|cx| {
+            StudioTextInput::new(cx, init_model, "モデル名", TextInputStyle::default())
+        });
+        let ai_model_sub =
+            cx.subscribe(&ai_model_input, |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed(val) => {
+                    this.ai_config_draft.set_active_model(val.clone());
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(_) => {
+                    this.save_ai_settings(cx);
+                }
+                TextInputEvent::Blurred(_) => {}
+            });
+
+        let init_key = ai_config_draft.active_api_key_raw().to_string();
+        let ai_api_key_input = cx.new(|cx| {
+            StudioTextInput::new(cx, init_key, "APIキーを入力", TextInputStyle::default())
+        });
+        let ai_api_key_sub =
+            cx.subscribe(&ai_api_key_input, |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed(val) => {
+                    this.ai_config_draft.set_active_api_key(val.clone());
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(_) => {
+                    this.save_ai_settings(cx);
+                }
+                TextInputEvent::Blurred(_) => {}
+            });
+
+        let init_base_url = ai_config_draft.openai_base_url.clone();
+        let ai_base_url_input = cx.new(|cx| {
+            StudioTextInput::new(
+                cx,
+                init_base_url,
+                "https://api.openai.com/v1",
+                TextInputStyle::default(),
+            )
+        });
+        let ai_base_url_sub =
+            cx.subscribe(&ai_base_url_input, |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed(val) => {
+                    this.ai_config_draft.openai_base_url = val.clone();
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(_) => {
+                    this.save_ai_settings(cx);
+                }
+                TextInputEvent::Blurred(_) => {}
+            });
 
         let ui_test = UiTestDriver::from_env();
 
@@ -299,6 +405,18 @@ impl StudioView {
             inspector_drafts: HashMap::new(),
             chat_input,
             _chat_input_sub: chat_input_sub,
+            ai_cli_cmd_input,
+            _ai_cli_cmd_sub: ai_cli_cmd_sub,
+            ai_cli_resume_input,
+            _ai_cli_resume_sub: ai_cli_resume_sub,
+            ai_model_input,
+            _ai_model_sub: ai_model_sub,
+            ai_api_key_input,
+            _ai_api_key_sub: ai_api_key_sub,
+            ai_base_url_input,
+            _ai_base_url_sub: ai_base_url_sub,
+            ai_config_draft,
+            ai_key_visible: false,
             _focus_lost_sub: focus_lost_sub,
             _activation_sub: activation_sub,
             _appearance_sub: appearance_sub,
@@ -306,6 +424,7 @@ impl StudioView {
             inspector_scroll: ScrollHandle::new(),
             hierarchy_scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
+            ai_settings_scroll: ScrollHandle::new(),
             popover_offset: (0.0, 0.0),
             last_selected_node: None,
             last_selected_property: None,
@@ -329,13 +448,25 @@ impl StudioView {
                     self.client.connection_state = state;
                 }
                 BackendEvent::ServerMessage(msg) => {
+                    let is_cfg_sync = matches!(&*msg, fixir_server::ServerMessage::AiConfigSync { .. });
                     if let Some(reply) = self.client.apply_server_message(*msg) {
                         self.backend.send(reply);
                     }
+                    if is_cfg_sync && !self.client.ai_settings_open {
+                        self.ai_config_draft = self.client.ai_config.clone();
+                    }
                 }
-                BackendEvent::ChatHistoryUpdated { messages, busy } => {
-                    self.client.chat_messages = messages;
-                    self.client.chat_busy = busy;
+                BackendEvent::ChatStateUpdated(snap) => {
+                    self.client.apply_chat_snapshot(snap);
+                }
+                BackendEvent::AiConfigUpdated(cfg) => {
+                    self.client.ai_config = cfg.clone();
+                    if !self.client.ai_settings_open {
+                        self.ai_config_draft = cfg;
+                    }
+                }
+                BackendEvent::Toast(msg) => {
+                    self.client.show_toast(msg);
                 }
             }
         }
@@ -439,9 +570,39 @@ impl StudioView {
             role: ChatRole::User,
             content: trimmed.clone(),
             tool_summary: None,
+            tool_calls: Vec::new(),
         });
+        self.client.chat_streaming_text.clear();
+        self.client.chat_active_tools.clear();
         self.backend.send_chat(trimmed);
         cx.notify();
+    }
+
+    fn save_ai_settings(&mut self, cx: &mut Context<Self>) {
+        let next = self.ai_config_draft.clone();
+        self.client.ai_config = next.clone();
+        self.client.ai_settings_open = false;
+        self.backend.save_ai_config(next);
+        cx.notify();
+    }
+
+    fn push_ai_draft_to_inputs(&mut self, cx: &mut Context<Self>) {
+        let cli_cmd = self.ai_config_draft.cli_command.clone();
+        let cli_resume = self.ai_config_draft.cli_resume_command.clone();
+        let model = self.ai_config_draft.active_model().to_string();
+        let api_key = self.ai_config_draft.active_api_key_raw().to_string();
+        let base_url = self.ai_config_draft.openai_base_url.clone();
+
+        self.ai_cli_cmd_input
+            .update(cx, |inp, cx| inp.set_text(cli_cmd, cx));
+        self.ai_cli_resume_input
+            .update(cx, |inp, cx| inp.set_text(cli_resume, cx));
+        self.ai_model_input
+            .update(cx, |inp, cx| inp.set_text(model, cx));
+        self.ai_api_key_input
+            .update(cx, |inp, cx| inp.set_text(api_key, cx));
+        self.ai_base_url_input
+            .update(cx, |inp, cx| inp.set_text(base_url, cx));
     }
 
     fn sync_text_inputs(&mut self, theme: &ResolvedTheme, window: &Window, cx: &mut Context<Self>) {
@@ -459,9 +620,78 @@ impl StudioView {
             pad_x: 9.0,
             pad_y: 5.0,
             align: TextHorizontalAlign::Leading,
+            masked: false,
         };
         self.chat_input.update(cx, |inp, _| {
             inp.update_style_and_placeholder("AIにデザイン変更を依頼", chat_style);
+        });
+
+        let ai_mono_style = TextInputStyle {
+            font_family: self.fonts.mono(),
+            font_weight: FontWeight::NORMAL,
+            font_size: 11.5,
+            text_color: theme.text_primary,
+            placeholder_color: theme.text_tertiary,
+            selection_bg: theme.accent.opacity(0.28),
+            caret_color: theme.accent,
+            bg_color: None,
+            radius: 8.0,
+            pad_x: 9.0,
+            pad_y: 5.0,
+            align: TextHorizontalAlign::Leading,
+            masked: false,
+        };
+        let mut ai_key_style = ai_mono_style.clone();
+        ai_key_style.masked = !self.ai_key_visible;
+
+        let cmd_focused = self.ai_cli_cmd_input.read(cx).focus_handle(cx).is_focused(window);
+        let cmd_val = self.ai_config_draft.cli_command.clone();
+        self.ai_cli_cmd_input.update(cx, |inp, _| {
+            inp.sync_external(&cmd_val, "claude -p ...", ai_mono_style.clone(), cmd_focused);
+        });
+
+        let res_focused = self.ai_cli_resume_input.read(cx).focus_handle(cx).is_focused(window);
+        let res_val = self.ai_config_draft.cli_resume_command.clone();
+        self.ai_cli_resume_input.update(cx, |inp, _| {
+            inp.sync_external(&res_val, "任意", ai_mono_style.clone(), res_focused);
+        });
+
+        let model_focused = self.ai_model_input.read(cx).focus_handle(cx).is_focused(window);
+        let model_val = self.ai_config_draft.active_model().to_string();
+        let model_ph = if self.ai_config_draft.backend == AiBackendKind::CustomCli {
+            "既定"
+        } else {
+            "モデル名"
+        };
+        self.ai_model_input.update(cx, |inp, _| {
+            inp.sync_external(&model_val, model_ph, ai_mono_style.clone(), model_focused);
+        });
+
+        let key_focused = self.ai_api_key_input.read(cx).focus_handle(cx).is_focused(window);
+        let key_val = self.ai_config_draft.active_api_key_raw().to_string();
+        let key_ph = if self
+            .ai_config_draft
+            .effective_api_key(self.ai_config_draft.backend)
+            .is_some()
+            && key_val.trim().is_empty()
+        {
+            "環境変数を使用中"
+        } else {
+            "APIキーを入力"
+        };
+        self.ai_api_key_input.update(cx, |inp, _| {
+            inp.sync_external(&key_val, key_ph, ai_key_style, key_focused);
+        });
+
+        let url_focused = self.ai_base_url_input.read(cx).focus_handle(cx).is_focused(window);
+        let url_val = self.ai_config_draft.openai_base_url.clone();
+        self.ai_base_url_input.update(cx, |inp, _| {
+            inp.sync_external(
+                &url_val,
+                "https://api.openai.com/v1",
+                ai_mono_style,
+                url_focused,
+            );
         });
 
         // 2) Sync canvas `text-field` inputs (main screen + active comparison variants)
@@ -561,6 +791,7 @@ impl StudioView {
                 } else {
                     TextHorizontalAlign::Leading
                 },
+                masked: false,
             };
 
             let key = spec.key;
@@ -753,10 +984,10 @@ impl StudioView {
             ent.update(cx, |inp, cx| inp.set_text("", cx));
         }
 
-        // Also execute directly through the built-in AI Chat Engine when running in-process!
-        if self.client.is_in_process {
-            self.submit_chat_prompt(note, cx);
-        }
+        // Execute directly through the built-in AI Chat Engine in both InProcess and RemoteWs modes.
+        self.client.chat_open = true;
+        self.client.ai_settings_open = false;
+        self.submit_chat_prompt(note, cx);
     }
 
     fn apply_slider_drag(&mut self, target: &SliderTarget, bounds: Bounds<Pixels>, pointer_x: Pixels) -> f64 {
@@ -1257,6 +1488,8 @@ impl StudioView {
     fn action_escape(&mut self, _: &StudioEscape, _window: &mut Window, cx: &mut Context<Self>) {
         if self.context_menu.is_some() {
             self.context_menu = None;
+        } else if self.client.ai_settings_open {
+            self.client.ai_settings_open = false;
         } else if self.client.chat_open {
             self.client.chat_open = false;
         } else if self.client.selected_node_id.is_some() {
@@ -2111,13 +2344,14 @@ impl Render for StudioView {
 
         // Floating In-App AI Chat Panel (never shrinks canvas!)
         if self.client.chat_open {
-            let chat_h = (canvas_h - 66.0).clamp(260.0, 540.0);
+            let chat_h = (canvas_h - 66.0).clamp(280.0, 560.0);
             let chat_cbs = ChatPanelCallbacks {
                 on_close: {
                     let vh = view_handle.clone();
                     Rc::new(move |_w, cx| {
                         vh.update(cx, |this, cx| {
                             this.client.chat_open = false;
+                            this.client.ai_settings_open = false;
                             cx.notify();
                         });
                     })
@@ -2128,6 +2362,19 @@ impl Render for StudioView {
                         vh.update(cx, |this, cx| {
                             this.backend.clear_chat();
                             this.client.chat_messages.clear();
+                            this.client.chat_streaming_text.clear();
+                            this.client.chat_active_tools.clear();
+                            this.client.chat_session_active = false;
+                            this.client.chat_busy = false;
+                            cx.notify();
+                        });
+                    })
+                },
+                on_cancel: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |_w, cx| {
+                        vh.update(cx, |this, cx| {
+                            this.backend.cancel_chat();
                             cx.notify();
                         });
                     })
@@ -2140,13 +2387,86 @@ impl Render for StudioView {
                         });
                     })
                 },
+                on_toggle_settings: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |_w, cx| {
+                        vh.update(cx, |this, cx| {
+                            let opening = !this.client.ai_settings_open;
+                            this.client.ai_settings_open = opening;
+                            if opening {
+                                this.ai_config_draft = this.client.ai_config.clone();
+                                this.push_ai_draft_to_inputs(cx);
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_select_backend: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |kind, _w, cx| {
+                        vh.update(cx, |this, cx| {
+                            this.ai_config_draft.backend = kind;
+                            this.push_ai_draft_to_inputs(cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_select_cli_preset: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |preset, _w, cx| {
+                        vh.update(cx, |this, cx| {
+                            this.ai_config_draft.apply_cli_preset(preset);
+                            this.push_ai_draft_to_inputs(cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_select_model_preset: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |model, _w, cx| {
+                        vh.update(cx, |this, cx| {
+                            this.ai_config_draft.set_active_model(model);
+                            this.push_ai_draft_to_inputs(cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_toggle_key_visibility: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |_w, cx| {
+                        vh.update(cx, |this, cx| {
+                            this.ai_key_visible = !this.ai_key_visible;
+                            cx.notify();
+                        });
+                    })
+                },
+                on_save_settings: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |_w, cx| {
+                        vh.update(cx, |this, cx| {
+                            this.save_ai_settings(cx);
+                        });
+                    })
+                },
+            };
+            let chat_inputs = ChatPanelInputs {
+                chat_input: &self.chat_input,
+                cli_command: &self.ai_cli_cmd_input,
+                cli_resume: &self.ai_cli_resume_input,
+                model: &self.ai_model_input,
+                api_key: &self.ai_api_key_input,
+                openai_base_url: &self.ai_base_url_input,
             };
             let chat_el = chat_panel::render_chat_panel(
                 &self.client,
+                &self.ai_config_draft,
+                self.ai_key_visible,
                 &theme,
                 &self.fonts,
-                &self.chat_input,
+                &mut self.motion,
+                &chat_inputs,
                 &self.chat_scroll,
+                &self.ai_settings_scroll,
                 chat_h,
                 !self.chat_draft.trim().is_empty(),
                 self.chat_draft.clone(),

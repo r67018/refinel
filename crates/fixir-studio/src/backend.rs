@@ -5,8 +5,8 @@ use fixir_core::{
     RuntimeSnapshot, RuntimeValue,
 };
 use fixir_server::{
-    AiChatEngine, ChatMessage, ChatRole, ClientMessage, DevSession, PreviewOverlay, ServerMessage,
-    VariantSnapshot,
+    AiChatEngine, AiConfig, ChatMessage, ChatSnapshot, ClientMessage, DevSession, PreviewOverlay,
+    ServerMessage, ToolExecutionRecord, VariantSnapshot,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{BTreeMap, HashMap};
@@ -123,6 +123,11 @@ pub struct StudioClientState {
     pub chat_open: bool,
     pub chat_busy: bool,
     pub chat_messages: Vec<ChatMessage>,
+    pub chat_streaming_text: String,
+    pub chat_active_tools: Vec<ToolExecutionRecord>,
+    pub chat_session_active: bool,
+    pub ai_config: AiConfig,
+    pub ai_settings_open: bool,
     pub drag_lock_active: bool,
     pub toast: Option<ToastState>,
     pub last_error: Option<String>,
@@ -167,6 +172,11 @@ impl StudioClientState {
             chat_open: false,
             chat_busy: false,
             chat_messages: Vec::new(),
+            chat_streaming_text: String::new(),
+            chat_active_tools: Vec::new(),
+            chat_session_active: false,
+            ai_config: AiConfig::default_for_studio(),
+            ai_settings_open: false,
             drag_lock_active: false,
             toast: None,
             last_error: None,
@@ -229,6 +239,14 @@ impl StudioClientState {
         if self.toast.as_ref().is_some_and(|t| t.is_expired(now)) {
             self.toast = None;
         }
+    }
+
+    pub fn apply_chat_snapshot(&mut self, snap: ChatSnapshot) {
+        self.chat_messages = snap.messages;
+        self.chat_busy = snap.busy;
+        self.chat_streaming_text = snap.streaming_text;
+        self.chat_active_tools = snap.active_tools;
+        self.chat_session_active = snap.session_active;
     }
 
     pub fn set_live_node_override(
@@ -552,6 +570,14 @@ impl StudioClientState {
                 }
                 None
             }
+            ServerMessage::AiChatState { state } => {
+                self.apply_chat_snapshot(state);
+                None
+            }
+            ServerMessage::AiConfigSync { config } => {
+                self.ai_config = config;
+                None
+            }
             ServerMessage::Error { message } => {
                 self.last_error = Some(message.clone());
                 self.show_toast(message);
@@ -704,7 +730,9 @@ fn copy_text_to_os_clipboard(text: &str) -> Result<(), String> {
 enum BackendCommand {
     ClientMsg(ClientMessage),
     SendChat(String),
+    CancelChat,
     ClearChat,
+    SaveAiConfig(AiConfig),
 }
 
 /// Events delivered from the backend worker to the GPUI UI thread.
@@ -712,10 +740,9 @@ enum BackendCommand {
 pub enum BackendEvent {
     ConnectionChanged(ConnectionState),
     ServerMessage(Box<ServerMessage>),
-    ChatHistoryUpdated {
-        messages: Vec<ChatMessage>,
-        busy: bool,
-    },
+    ChatStateUpdated(ChatSnapshot),
+    AiConfigUpdated(AiConfig),
+    Toast(String),
 }
 
 /// Unified backend bridge supporting BOTH zero-hop in-process `Arc<DevSession>` + `AiChatEngine`
@@ -755,8 +782,28 @@ impl StudioBackend {
 
                 rt.block_on(async move {
                     let _guard = session.register_client();
-                    let chat_engine = AiChatEngine::new(Arc::clone(&session));
+                    let chat_engine = AiChatEngine::with_persisted_config(Arc::clone(&session));
                     let _ = event_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Connected));
+                    let _ = event_tx.send(BackendEvent::AiConfigUpdated(chat_engine.config()));
+                    let _ = event_tx.send(BackendEvent::ChatStateUpdated(
+                        chat_engine.current_snapshot(),
+                    ));
+
+                    // Stream live AI chat snapshots (tokens, active tools, completion) to GPUI.
+                    let mut chat_rx = chat_engine.subscribe_state();
+                    let chat_event_tx = event_tx.clone();
+                    let chat_shutdown = Arc::clone(&thread_shutdown);
+                    tokio::spawn(async move {
+                        while !chat_shutdown.load(Ordering::Relaxed) {
+                            if chat_rx.changed().await.is_err() {
+                                break;
+                            }
+                            let snap = chat_rx.borrow().clone();
+                            if chat_event_tx.send(BackendEvent::ChatStateUpdated(snap)).is_err() {
+                                break;
+                            }
+                        }
+                    });
 
                     // Deliver initial snapshot + variants + selection + active preview directly.
                     let mut broadcast_rx = session.subscribe();
@@ -830,22 +877,29 @@ impl StudioBackend {
                             }
                             BackendCommand::SendChat(prompt) => {
                                 let engine = chat_engine.clone();
-                                let tx = event_tx.clone();
                                 tokio::spawn(async move {
                                     let _ = engine.send_user_message(&prompt).await;
-                                    let history = engine.messages();
-                                    let _ = tx.send(BackendEvent::ChatHistoryUpdated {
-                                        messages: history,
-                                        busy: false,
-                                    });
                                 });
+                            }
+                            BackendCommand::CancelChat => {
+                                chat_engine.cancel_active_request();
                             }
                             BackendCommand::ClearChat => {
                                 chat_engine.clear_history();
-                                let _ = event_tx.send(BackendEvent::ChatHistoryUpdated {
-                                    messages: Vec::new(),
-                                    busy: false,
-                                });
+                            }
+                            BackendCommand::SaveAiConfig(config) => {
+                                match chat_engine.save_and_set_config(config) {
+                                    Ok(()) => {
+                                        let _ = event_tx
+                                            .send(BackendEvent::AiConfigUpdated(chat_engine.config()));
+                                        let _ = event_tx.send(BackendEvent::Toast(
+                                            "AI設定を保存しました".to_string(),
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        let _ = event_tx.send(BackendEvent::Toast(err));
+                                    }
+                                }
                             }
                         }
                     }
@@ -881,8 +935,6 @@ impl StudioBackend {
 
                 rt.block_on(async move {
                     let mut attempt: usize = 0;
-                    let mut local_chat: Vec<ChatMessage> = Vec::new();
-                    let mut next_chat_id: u64 = 1;
 
                     while !thread_shutdown.load(Ordering::Relaxed) {
                         if attempt == 0 {
@@ -896,6 +948,12 @@ impl StudioBackend {
                                     ConnectionState::Connected,
                                 ));
                                 let (mut write, mut read) = ws_stream.split();
+
+                                if let Ok(text) =
+                                    serde_json::to_string(&ClientMessage::RequestAiState)
+                                {
+                                    let _ = write.send(WsMessage::Text(text.into())).await;
+                                }
 
                                 if thread_mock.load(Ordering::Relaxed)
                                     && let Ok(text) = serde_json::to_string(
@@ -917,42 +975,40 @@ impl StudioBackend {
                                                     }
                                                 }
                                                 Some(BackendCommand::SendChat(prompt)) => {
-                                                    let uid = next_chat_id;
-                                                    next_chat_id += 1;
-                                                    local_chat.push(ChatMessage {
-                                                        id: uid,
-                                                        role: ChatRole::User,
-                                                        content: prompt.clone(),
-                                                        tool_summary: None,
-                                                    });
-                                                    // Forward as AI request on current selection over WS.
-                                                    let msg = ClientMessage::SelectNode {
-                                                        node_id: None,
-                                                        property: None,
-                                                        ai_request: Some(prompt),
-                                                    };
-                                                    if let Ok(text) = serde_json::to_string(&msg) {
-                                                        let _ = write.send(WsMessage::Text(text.into())).await;
+                                                    let msg = ClientMessage::SendAiChat { prompt };
+                                                    if let Ok(text) = serde_json::to_string(&msg)
+                                                        && write.send(WsMessage::Text(text.into())).await.is_err()
+                                                    {
+                                                        break;
                                                     }
-                                                    let aid = next_chat_id;
-                                                    next_chat_id += 1;
-                                                    local_chat.push(ChatMessage {
-                                                        id: aid,
-                                                        role: ChatRole::Assistant,
-                                                        content: "接続先サーバーへAI依頼を送信しました".to_string(),
-                                                        tool_summary: Some("リモート送信".to_string()),
-                                                    });
-                                                    let _ = event_tx.send(BackendEvent::ChatHistoryUpdated {
-                                                        messages: local_chat.clone(),
-                                                        busy: false,
-                                                    });
+                                                }
+                                                Some(BackendCommand::CancelChat) => {
+                                                    if let Ok(text) = serde_json::to_string(&ClientMessage::CancelAiChat)
+                                                        && write.send(WsMessage::Text(text.into())).await.is_err()
+                                                    {
+                                                        break;
+                                                    }
                                                 }
                                                 Some(BackendCommand::ClearChat) => {
-                                                    local_chat.clear();
-                                                    let _ = event_tx.send(BackendEvent::ChatHistoryUpdated {
-                                                        messages: Vec::new(),
-                                                        busy: false,
-                                                    });
+                                                    if let Ok(text) = serde_json::to_string(&ClientMessage::ClearAiChat)
+                                                        && write.send(WsMessage::Text(text.into())).await.is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                                Some(BackendCommand::SaveAiConfig(config)) => {
+                                                    let msg = ClientMessage::UpdateAiConfig {
+                                                        config,
+                                                        persist: true,
+                                                    };
+                                                    if let Ok(text) = serde_json::to_string(&msg)
+                                                        && write.send(WsMessage::Text(text.into())).await.is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                    let _ = event_tx.send(BackendEvent::Toast(
+                                                        "AI設定を保存しました".to_string(),
+                                                    ));
                                                 }
                                                 None => return,
                                             }
@@ -1010,8 +1066,16 @@ impl StudioBackend {
         let _ = self.cmd_tx.send(BackendCommand::SendChat(prompt));
     }
 
+    pub fn cancel_chat(&self) {
+        let _ = self.cmd_tx.send(BackendCommand::CancelChat);
+    }
+
     pub fn clear_chat(&self) {
         let _ = self.cmd_tx.send(BackendCommand::ClearChat);
+    }
+
+    pub fn save_ai_config(&self, config: AiConfig) {
+        let _ = self.cmd_tx.send(BackendCommand::SaveAiConfig(config));
     }
 
     pub fn drain_events(&self) -> Vec<BackendEvent> {
@@ -1157,6 +1221,11 @@ async fn dispatch_in_process_message(
         ClientMessage::SetMockMode { enabled } => {
             session.set_mock_mode(enabled);
         }
+        ClientMessage::SendAiChat { .. }
+        | ClientMessage::CancelAiChat
+        | ClientMessage::ClearAiChat
+        | ClientMessage::UpdateAiConfig { .. }
+        | ClientMessage::RequestAiState => {}
     }
 }
 

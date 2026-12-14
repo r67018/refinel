@@ -1,12 +1,19 @@
+use crate::ai_config::{AiBackendKind, AiConfig};
+use crate::ai_providers::{
+    CancelHandle, ConversationItem, PromptContext, ProviderError, ToolResultItem,
+    build_system_prompt, is_known_fixir_tool, run_provider_turn,
+};
 use crate::protocol::{SelectionState, VariantProposalInput};
-use crate::session::{DEFAULT_DRAG_LOCK_TIMEOUT, DevSession, SourceResponse, StateResponse};
+use crate::session::{DEFAULT_DRAG_LOCK_TIMEOUT, DevSession, SourceResponse};
 use fixir_core::ast::{LiteralValue, TokenCategory};
 use fixir_core::{RenderNode, ResolvedPropValue, RewriteOp, apply_rewrites, verify_source};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::process::Command;
+use tokio::sync::watch;
+
+const MAX_AGENT_TURNS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,26 +23,99 @@ pub enum ChatRole {
     System,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRunStatus {
+    Running,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolExecutionRecord {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    pub status: ToolRunStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: u64,
     pub role: ChatRole,
     pub content: String,
     pub tool_summary: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolExecutionRecord>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSnapshot {
+    pub messages: Vec<ChatMessage>,
+    pub busy: bool,
+    pub streaming_text: String,
+    pub active_tools: Vec<ToolExecutionRecord>,
+    pub session_active: bool,
+}
+
+struct ChatRuntimeState {
+    history: Vec<ChatMessage>,
+    conversation: Vec<ConversationItem>,
+    cli_session_id: Option<String>,
+    config: AiConfig,
+    busy: bool,
+    streaming_text: String,
+    active_tools: Vec<ToolExecutionRecord>,
+    active_cancel: Option<CancelHandle>,
+}
+
+impl ChatRuntimeState {
+    fn snapshot(&self) -> ChatSnapshot {
+        ChatSnapshot {
+            messages: self.history.clone(),
+            busy: self.busy,
+            streaming_text: self.streaming_text.clone(),
+            active_tools: self.active_tools.clone(),
+            session_active: self.cli_session_id.is_some() || !self.conversation.is_empty(),
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct AiChatEngine {
     session: Arc<DevSession>,
-    history: Arc<Mutex<Vec<ChatMessage>>>,
+    state: Arc<Mutex<ChatRuntimeState>>,
+    state_tx: Arc<watch::Sender<ChatSnapshot>>,
     next_id: Arc<AtomicU64>,
 }
 
 impl AiChatEngine {
+    /// Creates an engine with an unconfigured in-memory default (safe for offline tests).
     pub fn new(session: Arc<DevSession>) -> Self {
+        Self::with_config(session, AiConfig::default())
+    }
+
+    /// Creates an engine initialized from persisted user AI settings on disk.
+    pub fn with_persisted_config(session: Arc<DevSession>) -> Self {
+        Self::with_config(session, AiConfig::load_persisted())
+    }
+
+    pub fn with_config(session: Arc<DevSession>, config: AiConfig) -> Self {
+        let initial = ChatRuntimeState {
+            history: Vec::new(),
+            conversation: Vec::new(),
+            cli_session_id: None,
+            config,
+            busy: false,
+            streaming_text: String::new(),
+            active_tools: Vec::new(),
+            active_cancel: None,
+        };
+        let (tx, _) = watch::channel(initial.snapshot());
         Self {
             session,
-            history: Arc::new(Mutex::new(Vec::new())),
+            state: Arc::new(Mutex::new(initial)),
+            state_tx: Arc::new(tx),
             next_id: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -44,22 +124,97 @@ impl AiChatEngine {
         &self.session
     }
 
-    pub fn messages(&self) -> Vec<ChatMessage> {
-        self.history
+    pub fn config(&self) -> AiConfig {
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .config
             .clone()
     }
 
-    pub fn clear_history(&self) {
-        self.history
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+    pub fn set_config(&self, next: AiConfig) {
+        let snapshot = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let reset_cli_session = st.config.backend != next.backend
+                || st.config.cli_preset != next.cli_preset
+                || st.config.cli_command != next.cli_command;
+            st.config = next;
+            if reset_cli_session {
+                st.cli_session_id = None;
+            }
+            st.snapshot()
+        };
+        let _ = self.state_tx.send(snapshot);
     }
 
-    pub fn has_llm_api_key() -> bool {
-        detect_llm_provider().is_some()
+    pub fn save_and_set_config(&self, next: AiConfig) -> Result<(), String> {
+        next.save_persisted()?;
+        self.set_config(next);
+        Ok(())
+    }
+
+    pub fn messages(&self) -> Vec<ChatMessage> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .history
+            .clone()
+    }
+
+    pub fn current_snapshot(&self) -> ChatSnapshot {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+    }
+
+    pub fn subscribe_state(&self) -> watch::Receiver<ChatSnapshot> {
+        self.state_tx.subscribe()
+    }
+
+    pub fn cancel_active_request(&self) {
+        let cancel = {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_cancel
+                .clone()
+        };
+        if let Some(handle) = cancel {
+            handle.cancel();
+        }
+    }
+
+    pub fn clear_history(&self) {
+        let (cancel, snapshot) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let cancel = st.active_cancel.take();
+            st.history.clear();
+            st.conversation.clear();
+            st.cli_session_id = None;
+            st.busy = false;
+            st.streaming_text.clear();
+            st.active_tools.clear();
+            (cancel, st.snapshot())
+        };
+        if let Some(handle) = cancel {
+            handle.cancel();
+        }
+        let _ = self.state_tx.send(snapshot);
+    }
+
+    pub fn has_llm_api_key(&self) -> bool {
+        let cfg = self.config();
+        !is_ai_offline() && cfg.is_active_backend_configured()
+    }
+
+    fn publish_snapshot(&self) {
+        let snap = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot();
+        let _ = self.state_tx.send(snap);
     }
 
     fn push_message(
@@ -67,6 +222,8 @@ impl AiChatEngine {
         role: ChatRole,
         content: String,
         tool_summary: Option<String>,
+        tool_calls: Vec<ToolExecutionRecord>,
+        finish_busy: bool,
     ) -> ChatMessage {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let msg = ChatMessage {
@@ -74,343 +231,481 @@ impl AiChatEngine {
             role,
             content,
             tool_summary,
+            tool_calls,
         };
-        self.history
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(msg.clone());
+        let snapshot = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.history.push(msg.clone());
+            if finish_busy {
+                st.busy = false;
+                st.streaming_text.clear();
+                st.active_tools.clear();
+                st.active_cancel = None;
+            }
+            st.snapshot()
+        };
+        let _ = self.state_tx.send(snapshot);
         msg
     }
 
     pub async fn send_user_message(&self, prompt: &str) -> ChatMessage {
         let trimmed = prompt.trim();
-        self.push_message(ChatRole::User, trimmed.to_string(), None);
+        let cancel = CancelHandle::new();
+
+        {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let user_msg = ChatMessage {
+                id,
+                role: ChatRole::User,
+                content: trimmed.to_string(),
+                tool_summary: None,
+                tool_calls: Vec::new(),
+            };
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = st.active_cancel.take() {
+                prev.cancel();
+            }
+            st.history.push(user_msg);
+            st.busy = true;
+            st.streaming_text.clear();
+            st.active_tools.clear();
+            st.active_cancel = Some(cancel.clone());
+        }
+        self.publish_snapshot();
 
         if trimmed.is_empty() {
             return self.push_message(
                 ChatRole::Assistant,
                 "変更内容を入力してください。".to_string(),
                 None,
+                Vec::new(),
+                true,
             );
         }
 
-        if !self
-            .session
-            .wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT)
-            .await
-        {
+        let lock_released = tokio::select! {
+            biased;
+            _ = cancel.wait_cancelled() => {
+                return self.push_message(
+                    ChatRole::Assistant,
+                    "生成を中断しました。".to_string(),
+                    None,
+                    Vec::new(),
+                    true,
+                );
+            }
+            ok = self.session.wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT) => ok,
+        };
+        if !lock_released {
             return self.push_message(
                 ChatRole::Assistant,
                 "ドラッグ操作の完了待機が時間切れになりました。操作後に再度お試しください。"
                     .to_string(),
                 None,
+                Vec::new(),
+                true,
             );
         }
 
+        let cfg = self.config();
+        if !is_ai_offline() && cfg.is_active_backend_configured() {
+            return self.run_live_ai_agent(&cfg, trimmed, &cancel).await;
+        }
+
         let selection = self.session.get_selection().await;
-        let state = self.session.get_state().await;
         let source_resp = self.session.get_source().await;
         let (snapshot, _) = self.session.snapshot().await;
-
         let ctx = AssistantContext {
             selection,
-            state,
             source_resp,
             root: snapshot.tree,
         };
 
-        if let Some(provider) = detect_llm_provider()
-            && let Some((reply, summary)) =
-                try_llm_tool_call(&self.session, &provider, trimmed, &ctx).await
-        {
-            return self.push_message(ChatRole::Assistant, sanitize_reply(&reply), summary);
+        let (reply, summary) = run_deterministic_assistant(&self.session, trimmed, &ctx).await;
+        let tools = summary
+            .as_ref()
+            .map(|s| {
+                vec![ToolExecutionRecord {
+                    id: "local-1".to_string(),
+                    name: s.split(':').next().unwrap_or("update_node").trim().to_string(),
+                    detail: s.clone(),
+                    status: ToolRunStatus::Success,
+                }]
+            })
+            .unwrap_or_default();
+        self.push_message(ChatRole::Assistant, sanitize_reply(&reply), summary, tools, true)
+    }
+
+    async fn run_live_ai_agent(
+        &self,
+        cfg: &AiConfig,
+        user_prompt: &str,
+        cancel: &CancelHandle,
+    ) -> ChatMessage {
+        let mut conversation = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.conversation
+                .push(ConversationItem::User(user_prompt.to_string()));
+            st.conversation.clone()
+        };
+        let mut cli_session_id = {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cli_session_id
+                .clone()
+        };
+        let cli_tool_protocol = cfg.backend == AiBackendKind::CustomCli;
+
+        let mut executed_tools: Vec<ToolExecutionRecord> = Vec::new();
+        let mut final_reply = String::new();
+        let mut was_cancelled = false;
+
+        for _turn in 0..MAX_AGENT_TURNS {
+            if cancel.is_cancelled() {
+                was_cancelled = true;
+                break;
+            }
+
+            let selection = self.session.get_selection().await;
+            let state = self.session.get_state().await;
+            let source_resp = self.session.get_source().await;
+            let prompt_ctx = PromptContext {
+                selection: selection.as_ref(),
+                state: &state,
+                source_resp: &source_resp,
+            };
+            let system_prompt = build_system_prompt(&prompt_ctx, cli_tool_protocol);
+
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.streaming_text.clear();
+            }
+            self.publish_snapshot();
+
+            let mut on_delta = |delta: &str| {
+                let cleaned = delta.replace(['(', ')', '（', '）'], "");
+                if cleaned.is_empty() {
+                    return;
+                }
+                let snap = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.streaming_text.push_str(&cleaned);
+                    st.snapshot()
+                };
+                let _ = self.state_tx.send(snap);
+            };
+
+            let turn_res = run_provider_turn(
+                cfg,
+                &system_prompt,
+                &conversation,
+                cli_session_id.as_deref(),
+                cancel,
+                &mut on_delta,
+            )
+            .await;
+
+            let turn_out = match turn_res {
+                Ok(out) => out,
+                Err(ProviderError::Cancelled) => {
+                    was_cancelled = true;
+                    break;
+                }
+                Err(ProviderError::Failed(err_msg)) => {
+                    let partial = {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.cli_session_id = cli_session_id;
+                        st.streaming_text.clone()
+                    };
+                    let content = if partial.trim().is_empty() {
+                        sanitize_reply(&err_msg)
+                    } else {
+                        sanitize_reply(&format!("{}\n{}", partial.trim(), err_msg))
+                    };
+                    let summary = summarize_tool_records(&executed_tools);
+                    return self.push_message(
+                        ChatRole::Assistant,
+                        content,
+                        summary,
+                        executed_tools,
+                        true,
+                    );
+                }
+            };
+
+            if let Some(sid) = turn_out.cli_session_id {
+                cli_session_id = Some(sid.clone());
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.cli_session_id = Some(sid);
+            }
+
+            if !turn_out.text.trim().is_empty() {
+                final_reply = turn_out.text.trim().to_string();
+            }
+
+            if turn_out.tool_calls.is_empty() {
+                conversation.push(ConversationItem::Assistant {
+                    text: turn_out.text,
+                    tool_calls: Vec::new(),
+                });
+                break;
+            }
+
+            conversation.push(ConversationItem::Assistant {
+                text: turn_out.text,
+                tool_calls: turn_out.tool_calls.clone(),
+            });
+
+            let mut tool_results: Vec<ToolResultItem> = Vec::with_capacity(turn_out.tool_calls.len());
+            for call in &turn_out.tool_calls {
+                if cancel.is_cancelled() {
+                    was_cancelled = true;
+                    break;
+                }
+                if !is_known_fixir_tool(&call.name) {
+                    let err_json =
+                        json!({ "error": format!("未対応のツールです: {}", call.name) }).to_string();
+                    tool_results.push(ToolResultItem {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        output_json: err_json,
+                        is_error: true,
+                    });
+                    continue;
+                }
+
+                let detail = format_tool_detail(&call.name, &call.arguments);
+                let rec = ToolExecutionRecord {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    detail: detail.clone(),
+                    status: ToolRunStatus::Running,
+                };
+                executed_tools.push(rec.clone());
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active_tools.push(rec);
+                }
+                self.publish_snapshot();
+
+                if matches!(call.name.as_str(), "update_node" | "replace_screen") {
+                    let unlocked = tokio::select! {
+                        biased;
+                        _ = cancel.wait_cancelled() => {
+                            was_cancelled = true;
+                            false
+                        }
+                        ok = self.session.wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT) => ok,
+                    };
+                    if was_cancelled {
+                        break;
+                    }
+                    if !unlocked {
+                        let err_msg = "ドラッグ操作中のため編集を待機できませんでした".to_string();
+                        update_tool_status(
+                            &mut executed_tools,
+                            &self.state,
+                            &call.id,
+                            ToolRunStatus::Error,
+                        );
+                        self.publish_snapshot();
+                        tool_results.push(ToolResultItem {
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            output_json: json!({ "error": err_msg }).to_string(),
+                            is_error: true,
+                        });
+                        continue;
+                    }
+                }
+
+                match self
+                    .session
+                    .call_tool_direct(&call.name, call.arguments.clone())
+                    .await
+                {
+                    Ok(val) => {
+                        update_tool_status(
+                            &mut executed_tools,
+                            &self.state,
+                            &call.id,
+                            ToolRunStatus::Success,
+                        );
+                        self.publish_snapshot();
+                        let output_json =
+                            serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
+                        tool_results.push(ToolResultItem {
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            output_json,
+                            is_error: false,
+                        });
+                    }
+                    Err(err_msg) => {
+                        update_tool_status(
+                            &mut executed_tools,
+                            &self.state,
+                            &call.id,
+                            ToolRunStatus::Error,
+                        );
+                        self.publish_snapshot();
+                        tool_results.push(ToolResultItem {
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            output_json: json!({ "error": err_msg }).to_string(),
+                            is_error: true,
+                        });
+                    }
+                }
+            }
+
+            if was_cancelled {
+                break;
+            }
+
+            conversation.push(ConversationItem::ToolResults(tool_results));
         }
 
-        let (reply, summary) = run_deterministic_assistant(&self.session, trimmed, &ctx).await;
-        self.push_message(ChatRole::Assistant, sanitize_reply(&reply), summary)
+        // Persist updated conversation history for multi-turn session continuity.
+        let partial_stream = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if conversation.len() > 28 {
+                let keep_from = conversation.len() - 28;
+                conversation.drain(..keep_from);
+            }
+            st.conversation = conversation;
+            st.cli_session_id = cli_session_id;
+            st.streaming_text.clone()
+        };
+
+        let summary = summarize_tool_records(&executed_tools);
+        let content = if was_cancelled {
+            let base = if !partial_stream.trim().is_empty() {
+                partial_stream.trim()
+            } else {
+                final_reply.trim()
+            };
+            if base.is_empty() {
+                "生成を中断しました。".to_string()
+            } else {
+                sanitize_reply(&format!("{base}\n生成を中断しました。"))
+            }
+        } else if !final_reply.trim().is_empty() {
+            sanitize_reply(&final_reply)
+        } else if let Some(ref sum) = summary {
+            sanitize_reply(&format!("変更を適用しました: {sum}"))
+        } else {
+            "応答が空でした。設定を確認して再度お試しください。".to_string()
+        };
+
+        self.push_message(ChatRole::Assistant, content, summary, executed_tools, true)
+    }
+}
+
+fn is_ai_offline() -> bool {
+    std::env::var("FIXIR_AI_OFFLINE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn update_tool_status(
+    executed: &mut [ToolExecutionRecord],
+    state: &Arc<Mutex<ChatRuntimeState>>,
+    call_id: &str,
+    status: ToolRunStatus,
+) {
+    if let Some(rec) = executed.iter_mut().find(|r| r.id == call_id) {
+        rec.status = status;
+    }
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rec) = st.active_tools.iter_mut().find(|r| r.id == call_id) {
+        rec.status = status;
+    }
+}
+
+fn format_tool_detail(name: &str, args: &Value) -> String {
+    match name {
+        "update_node" => {
+            if let Some(nid) = args.get("node_id").and_then(Value::as_str) {
+                if let Some(prop) = args.get("prop").and_then(Value::as_str) {
+                    return format!("{nid} · {prop}");
+                }
+                if args.get("toggle_stack_axis").and_then(Value::as_bool) == Some(true) {
+                    return format!("{nid} · 軸切替");
+                }
+                if let Some(icon) = args.get("icon_ref").and_then(Value::as_str) {
+                    return format!("{nid} · {icon}");
+                }
+                return nid.to_string();
+            }
+            if let Some(tok) = args.get("token_ref").and_then(Value::as_str) {
+                return tok.to_string();
+            }
+            if let Some(mv) = args.get("move_node").and_then(Value::as_object)
+                && let Some(nid) = mv.get("node_id").and_then(Value::as_str)
+            {
+                return format!("{nid} · 移動");
+            }
+            "update_node".to_string()
+        }
+        "replace_screen" => args
+            .get("screen_name")
+            .and_then(Value::as_str)
+            .map(|s| format!("画面更新 · {s}"))
+            .unwrap_or_else(|| "画面更新".to_string()),
+        "propose_variants" => {
+            let count = args
+                .get("variants")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            if count > 0 {
+                format!("比較案 · {count}案")
+            } else {
+                "比較案".to_string()
+            }
+        }
+        "verify" => args
+            .get("target")
+            .and_then(Value::as_str)
+            .map(|t| format!("verify · {t}"))
+            .unwrap_or_else(|| "verify".to_string()),
+        "compile" => args
+            .get("target")
+            .and_then(Value::as_str)
+            .map(|t| format!("compile · {t}"))
+            .unwrap_or_else(|| "compile".to_string()),
+        other => other.to_string(),
+    }
+}
+
+fn summarize_tool_records(records: &[ToolExecutionRecord]) -> Option<String> {
+    if records.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = records
+        .iter()
+        .filter(|r| r.status == ToolRunStatus::Success)
+        .map(|r| {
+            if r.detail == r.name {
+                r.name.clone()
+            } else {
+                format!("{}: {}", r.name, r.detail)
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
     }
 }
 
 struct AssistantContext {
     selection: Option<SelectionState>,
-    state: StateResponse,
     source_resp: SourceResponse,
     root: RenderNode,
-}
-
-#[derive(Debug, Clone)]
-enum LlmProvider {
-    Gemini(String),
-    OpenAi(String),
-    Anthropic(String),
-}
-
-fn detect_llm_provider() -> Option<LlmProvider> {
-    if std::env::var("FIXIR_AI_OFFLINE")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
-        return None;
-    }
-    if let Ok(key) = std::env::var("GEMINI_API_KEY")
-        && !key.trim().is_empty()
-    {
-        return Some(LlmProvider::Gemini(key.trim().to_string()));
-    }
-    if let Ok(key) = std::env::var("OPENAI_API_KEY")
-        && !key.trim().is_empty()
-    {
-        return Some(LlmProvider::OpenAi(key.trim().to_string()));
-    }
-    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
-        && !key.trim().is_empty()
-    {
-        return Some(LlmProvider::Anthropic(key.trim().to_string()));
-    }
-    None
-}
-
-async fn try_llm_tool_call(
-    session: &Arc<DevSession>,
-    provider: &LlmProvider,
-    prompt: &str,
-    ctx: &AssistantContext,
-) -> Option<(String, Option<String>)> {
-    let selection_json = serde_json::to_string(&ctx.selection).unwrap_or_else(|_| "null".into());
-    let state_json = serde_json::to_string(&ctx.state.state).unwrap_or_else(|_| "{}".into());
-    let system_prompt = format!(
-        "You are Fixir Studio's built-in UI design assistant. Respond concisely in Japanese with zero parentheses. \
-         You may call tools: update_node, propose_variants, verify, compile. \
-         Current screen: {}. Active selection: {}. Live state: {}. Current source:\n{}",
-        ctx.state.screen, selection_json, state_json, ctx.source_resp.source
-    );
-
-    let (url, headers, body) = match provider {
-        LlmProvider::OpenAi(api_key) => {
-            let tools = json!([
-                openai_tool_schema("update_node", "Update a node property, toggle stack axis, move node, set icon, or update a token."),
-                openai_tool_schema("propose_variants", "Propose UI variants for side-by-side comparison."),
-                openai_tool_schema("verify", "Verify current Fixir source."),
-                openai_tool_schema("compile", "Compile Fixir source for a target platform.")
-            ]);
-            let body = json!({
-                "model": std::env::var("FIXIR_OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string()),
-                "messages": [
-                    { "role": "system", "content": system_prompt },
-                    { "role": "user", "content": prompt }
-                ],
-                "tools": tools,
-                "tool_choice": "auto"
-            });
-            (
-                "https://api.openai.com/v1/chat/completions".to_string(),
-                vec![format!("Authorization: Bearer {api_key}")],
-                body,
-            )
-        }
-        LlmProvider::Gemini(api_key) => {
-            let model = std::env::var("FIXIR_GEMINI_MODEL")
-                .unwrap_or_else(|_| "gemini-2.5-flash".to_string());
-            let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-            );
-            let body = json!({
-                "systemInstruction": { "parts": [{ "text": system_prompt }] },
-                "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
-                "tools": [{
-                    "functionDeclarations": [
-                        gemini_tool_schema("update_node", "Update a Fixir view node or token."),
-                        gemini_tool_schema("propose_variants", "Propose verified UI variants for comparison."),
-                        gemini_tool_schema("verify", "Verify Fixir source."),
-                        gemini_tool_schema("compile", "Compile Fixir source for a target.")
-                    ]
-                }]
-            });
-            (url, Vec::new(), body)
-        }
-        LlmProvider::Anthropic(api_key) => {
-            let body = json!({
-                "model": std::env::var("FIXIR_ANTHROPIC_MODEL").unwrap_or_else(|_| "claude-3-5-haiku-latest".to_string()),
-                "max_tokens": 1024,
-                "system": system_prompt,
-                "messages": [{ "role": "user", "content": prompt }],
-                "tools": [
-                    anthropic_tool_schema("update_node", "Update a Fixir view node or token."),
-                    anthropic_tool_schema("propose_variants", "Propose verified UI variants."),
-                    anthropic_tool_schema("verify", "Verify Fixir source."),
-                    anthropic_tool_schema("compile", "Compile Fixir source for a target.")
-                ]
-            });
-            (
-                "https://api.anthropic.com/v1/messages".to_string(),
-                vec![
-                    format!("x-api-key: {api_key}"),
-                    "anthropic-version: 2023-06-01".to_string(),
-                ],
-                body,
-            )
-        }
-    };
-
-    let response = post_https_json(&url, &headers, &body).await?;
-    let (tool_calls, text_reply) = extract_llm_calls(provider, &response);
-    if tool_calls.is_empty() {
-        return text_reply.map(|t| (t, None));
-    }
-
-    let mut summaries = Vec::new();
-    for (name, args) in tool_calls {
-        if !matches!(
-            name.as_str(),
-            "update_node" | "propose_variants" | "verify" | "compile"
-        ) {
-            continue;
-        }
-        match session.call_tool_direct(&name, args).await {
-            Ok(_) => summaries.push(name),
-            Err(_) => return None,
-        }
-    }
-
-    if summaries.is_empty() {
-        return None;
-    }
-    let summary = summaries.join(", ");
-    let reply = text_reply
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("変更を適用しました: {summary}"));
-    Some((reply, Some(summary)))
-}
-
-fn openai_tool_schema(name: &str, description: &str) -> Value {
-    json!({
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": description,
-            "parameters": { "type": "object", "additionalProperties": true }
-        }
-    })
-}
-
-fn gemini_tool_schema(name: &str, description: &str) -> Value {
-    json!({
-        "name": name,
-        "description": description,
-        "parameters": { "type": "OBJECT" }
-    })
-}
-
-fn anthropic_tool_schema(name: &str, description: &str) -> Value {
-    json!({
-        "name": name,
-        "description": description,
-        "input_schema": { "type": "object", "additionalProperties": true }
-    })
-}
-
-async fn post_https_json(url: &str, headers: &[String], body: &Value) -> Option<Value> {
-    let encoded = serde_json::to_string(body).ok()?;
-    let mut cmd = Command::new("curl");
-    cmd.arg("--silent")
-        .arg("--show-error")
-        .arg("--fail-with-body")
-        .arg("--max-time")
-        .arg("12")
-        .arg("-X")
-        .arg("POST")
-        .arg("-H")
-        .arg("Content-Type: application/json");
-    for h in headers {
-        cmd.arg("-H").arg(h);
-    }
-    cmd.arg("-d").arg(encoded).arg(url);
-
-    let output = cmd.output().await.ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    serde_json::from_slice::<Value>(&output.stdout).ok()
-}
-
-fn extract_llm_calls(
-    provider: &LlmProvider,
-    resp: &Value,
-) -> (Vec<(String, Value)>, Option<String>) {
-    let mut calls = Vec::new();
-    let mut text = None;
-
-    match provider {
-        LlmProvider::OpenAi(_) => {
-            if let Some(msg) = resp.pointer("/choices/0/message") {
-                if let Some(c) = msg.get("content").and_then(Value::as_str)
-                    && !c.trim().is_empty()
-                {
-                    text = Some(c.trim().to_string());
-                }
-                if let Some(arr) = msg.get("tool_calls").and_then(Value::as_array) {
-                    for tc in arr {
-                        let Some(name) = tc.pointer("/function/name").and_then(Value::as_str)
-                        else {
-                            continue;
-                        };
-                        let raw_args = tc
-                            .pointer("/function/arguments")
-                            .and_then(Value::as_str)
-                            .unwrap_or("{}");
-                        let args = serde_json::from_str::<Value>(raw_args)
-                            .unwrap_or_else(|_| json!({}));
-                        calls.push((name.to_string(), args));
-                    }
-                }
-            }
-        }
-        LlmProvider::Gemini(_) => {
-            if let Some(parts) = resp
-                .pointer("/candidates/0/content/parts")
-                .and_then(Value::as_array)
-            {
-                for part in parts {
-                    if let Some(t) = part.get("text").and_then(Value::as_str)
-                        && !t.trim().is_empty()
-                    {
-                        text = Some(t.trim().to_string());
-                    }
-                    if let Some(fc) = part.get("functionCall")
-                        && let Some(name) = fc.get("name").and_then(Value::as_str)
-                    {
-                        let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-                        calls.push((name.to_string(), args));
-                    }
-                }
-            }
-        }
-        LlmProvider::Anthropic(_) => {
-            if let Some(blocks) = resp.get("content").and_then(Value::as_array) {
-                for block in blocks {
-                    match block.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            if let Some(t) = block.get("text").and_then(Value::as_str)
-                                && !t.trim().is_empty()
-                            {
-                                text = Some(t.trim().to_string());
-                            }
-                        }
-                        Some("tool_use") => {
-                            if let Some(name) = block.get("name").and_then(Value::as_str) {
-                                let args =
-                                    block.get("input").cloned().unwrap_or_else(|| json!({}));
-                                calls.push((name.to_string(), args));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-
-    (calls, text)
 }
 
 async fn run_deterministic_assistant(

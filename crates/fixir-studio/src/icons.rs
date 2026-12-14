@@ -17,6 +17,8 @@ pub enum Icon {
     FloatPanel,
     CloseX,
     Sparkles,
+    ArrowUp,
+    StopSquare,
     Check,
     Plus,
     Trash,
@@ -351,6 +353,32 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: Icon, color
             paint_stroke(window, &star, true);
             paint_stroke(window, &[p(19.0, 3.5), p(19.0, 7.5)], false);
             paint_stroke(window, &[p(17.0, 5.5), p(21.0, 5.5)], false);
+        }
+        Icon::ArrowUp => {
+            paint_stroke(window, &[p(12.0, 19.0), p(12.0, 5.5)], false);
+            paint_stroke(
+                window,
+                &[p(6.5, 11.0), p(12.0, 5.5), p(17.5, 11.0)],
+                false,
+            );
+        }
+        Icon::StopSquare => {
+            let (x0, y0, x1, y1, r) = (6.8_f32, 6.8_f32, 17.2_f32, 17.2_f32, 2.2_f32);
+            let mut pts = Vec::with_capacity(20);
+            let corners = [
+                (x1 - r, y0 + r, -PI * 0.5, 0.0),
+                (x1 - r, y1 - r, 0.0, PI * 0.5),
+                (x0 + r, y1 - r, PI * 0.5, PI),
+                (x0 + r, y0 + r, PI, PI * 1.5),
+            ];
+            for (cx, cy, a0, a1) in corners {
+                for step in 0..=3 {
+                    let t = step as f32 / 3.0;
+                    let a = a0 + (a1 - a0) * t;
+                    pts.push(p(cx + r * a.cos(), cy + r * a.sin()));
+                }
+            }
+            paint_fill(window, &pts);
         }
         Icon::Check => {
             paint_stroke(window, &[p(5.0, 12.5), p(10.0, 17.5), p(19.2, 6.8)], false);

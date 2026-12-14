@@ -170,6 +170,7 @@ fn run_studio_command(
                     };
                     let bound_addr = listener.local_addr().unwrap_or(addr);
                     let _ = ready_tx.send(Ok(bound_addr));
+                    let _watcher = server_session.spawn_file_watcher();
                     if let Err(err) = serve_listener(listener, server_session).await {
                         tracing::error!("embedded studio server failed: {err}");
                     }
@@ -206,6 +207,7 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
         Command::Dev { file, host, port } => {
             let session = DevSession::load_file(&file)
                 .map_err(|e| format!("failed to load '{}': {e}", file.display()))?;
+            let _watcher = session.spawn_file_watcher();
             let addr = resolve_bind_addr(&host, port).await?;
             eprintln!("fixir dev server listening on http://{addr}");
             eprintln!("  file:   {}", file.display());

@@ -81,6 +81,7 @@ pub struct TextInputStyle {
     pub pad_x: f32,
     pub pad_y: f32,
     pub align: TextHorizontalAlign,
+    pub masked: bool,
 }
 
 impl Default for TextInputStyle {
@@ -98,6 +99,7 @@ impl Default for TextInputStyle {
             pad_x: 9.0,
             pad_y: 5.0,
             align: TextHorizontalAlign::Leading,
+            masked: false,
         }
     }
 }
@@ -366,7 +368,8 @@ impl StudioTextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        let disp_idx = line.closest_index_for_x(position.x - bounds.left());
+        display_to_content_offset(&self.content, self.style.masked, disp_idx)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -636,10 +639,16 @@ impl Element for InputTextElement {
         let st = &input.style;
 
         let is_empty = content.is_empty();
+        let masked = st.masked && !is_empty;
         let (display_text, text_color) = if is_empty {
             (input.placeholder.clone(), st.placeholder_color)
+        } else if masked {
+            (
+                SharedString::from("•".repeat(content.chars().count())),
+                st.text_color,
+            )
         } else {
-            (content, st.text_color)
+            (content.clone(), st.text_color)
         };
 
         let family = if st.font_family.is_empty() {
@@ -659,6 +668,7 @@ impl Element for InputTextElement {
             strikethrough: None,
         };
         let runs = if !is_empty
+            && !masked
             && let Some(marked) = input.marked_range.as_ref()
             && marked.end <= display_text.len()
         {
@@ -705,7 +715,8 @@ impl Element for InputTextElement {
         let cursor_x = if is_empty {
             px(0.0)
         } else {
-            line.x_for_index(cursor)
+            let disp_cursor = content_to_display_offset(&content, masked, cursor);
+            line.x_for_index(disp_cursor)
         };
         let (selection, cursor_quad) = if selected_range.is_empty() || is_empty {
             (
@@ -719,15 +730,17 @@ impl Element for InputTextElement {
                 )),
             )
         } else {
+            let disp_start = content_to_display_offset(&content, masked, selected_range.start);
+            let disp_end = content_to_display_offset(&content, masked, selected_range.end);
             (
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line_x_offset + line.x_for_index(selected_range.start),
+                            bounds.left() + line_x_offset + line.x_for_index(disp_start),
                             bounds.top(),
                         ),
                         point(
-                            bounds.left() + line_x_offset + line.x_for_index(selected_range.end),
+                            bounds.left() + line_x_offset + line.x_for_index(disp_end),
                             bounds.bottom(),
                         ),
                     ),
@@ -831,4 +844,28 @@ impl Render for StudioTextInput {
 
         container.child(InputTextElement { input: cx.entity() })
     }
+}
+
+fn content_to_display_offset(content: &str, masked: bool, offset: usize) -> usize {
+    let clamped = offset.min(content.len());
+    if !masked {
+        return clamped;
+    }
+    let mut safe = clamped;
+    while safe > 0 && !content.is_char_boundary(safe) {
+        safe -= 1;
+    }
+    content[..safe].chars().count() * '•'.len_utf8()
+}
+
+fn display_to_content_offset(content: &str, masked: bool, disp_offset: usize) -> usize {
+    if !masked {
+        return disp_offset.min(content.len());
+    }
+    let char_idx = disp_offset / '•'.len_utf8();
+    content
+        .char_indices()
+        .nth(char_idx)
+        .map(|(byte_idx, _)| byte_idx)
+        .unwrap_or(content.len())
 }

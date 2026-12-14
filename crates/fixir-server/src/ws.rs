@@ -1,3 +1,4 @@
+use crate::ai_chat::AiChatEngine;
 use crate::mcp::{McpBackend, McpServer, ToolRpcRequest, ToolRpcResponse};
 use crate::protocol::{ClientMessage, ServerMessage};
 use crate::session::DevSession;
@@ -13,17 +14,30 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, warn};
 
+#[derive(Clone)]
+struct WsAppState {
+    session: Arc<DevSession>,
+    ai_chat: Arc<AiChatEngine>,
+}
+
 pub fn build_router(session: Arc<DevSession>) -> Router {
+    let ai_chat = Arc::new(AiChatEngine::with_persisted_config(Arc::clone(&session)));
+    build_router_with_ai(session, ai_chat)
+}
+
+pub fn build_router_with_ai(session: Arc<DevSession>, ai_chat: Arc<AiChatEngine>) -> Router {
+    let state = WsAppState { session, ai_chat };
     Router::new()
         .route("/ws", get(ws_handler))
         .route("/health", get(health_handler))
         .route("/mcp", post(mcp_http_handler))
         .route("/rpc/tool", post(rpc_tool_handler))
-        .with_state(session)
+        .with_state(state)
 }
 
 pub async fn serve(session: Arc<DevSession>, addr: SocketAddr) -> std::io::Result<()> {
@@ -51,10 +65,10 @@ async fn health_handler() -> Json<Value> {
 }
 
 async fn rpc_tool_handler(
-    State(session): State<Arc<DevSession>>,
+    State(state): State<WsAppState>,
     Json(req): Json<ToolRpcRequest>,
 ) -> Json<ToolRpcResponse> {
-    let backend = McpBackend::Local(session);
+    let backend = McpBackend::Local(state.session);
     match backend.call_tool(&req.name, req.arguments).await {
         Ok(result) => Json(ToolRpcResponse {
             ok: true,
@@ -69,8 +83,8 @@ async fn rpc_tool_handler(
     }
 }
 
-async fn mcp_http_handler(State(session): State<Arc<DevSession>>, body: Bytes) -> Response {
-    let server = McpServer::new(McpBackend::Local(session));
+async fn mcp_http_handler(State(state): State<WsAppState>, body: Bytes) -> Response {
+    let server = McpServer::new(McpBackend::Local(state.session));
     let request = match serde_json::from_slice::<Value>(&body) {
         Ok(val) => val,
         Err(err) => {
@@ -95,8 +109,8 @@ async fn mcp_http_handler(State(session): State<Arc<DevSession>>, body: Bytes) -
     }
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(session): State<Arc<DevSession>>) -> Response {
-    ws.on_upgrade(move |socket| handle_ws(socket, session))
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<WsAppState>) -> Response {
+    ws.on_upgrade(move |socket| handle_ws(socket, state.session, state.ai_chat))
 }
 
 enum WsOutbound {
@@ -140,10 +154,12 @@ fn send_direct(tx: &mpsc::UnboundedSender<WsOutbound>, msg: &ServerMessage) {
     }
 }
 
-async fn handle_ws(socket: WebSocket, session: Arc<DevSession>) {
+async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiChatEngine>) {
     let _client_guard = session.register_client();
     let init = session.snapshot_and_subscribe().await;
     let mut broadcast_rx = init.rx;
+    let ai_subscribed = Arc::new(AtomicBool::new(false));
+    let mut ai_state_rx = ai_chat.subscribe_state();
 
     let (mut ws_sink, mut ws_stream) = socket.split();
 
@@ -355,6 +371,7 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>) {
     });
 
     let writer_session = Arc::clone(&session);
+    let writer_ai_subscribed = Arc::clone(&ai_subscribed);
     let write_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -368,6 +385,20 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>) {
                     };
                     if send_res.is_err() {
                         break;
+                    }
+                }
+                ai_changed = ai_state_rx.changed() => {
+                    if ai_changed.is_err() {
+                        break;
+                    }
+                    if writer_ai_subscribed.load(Ordering::Relaxed) {
+                        let snap = ai_state_rx.borrow().clone();
+                        let msg = ServerMessage::AiChatState { state: snap };
+                        if let Ok(encoded) = serde_json::to_string(&msg)
+                            && ws_sink.send(Message::Text(encoded.into())).await.is_err()
+                        {
+                            break;
+                        }
                     }
                 }
                 bcast = broadcast_rx.recv() => {
@@ -513,6 +544,59 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>) {
                 }
                 Ok(ClientMessage::SetMockMode { enabled }) => {
                     session.set_mock_mode(enabled);
+                }
+                Ok(ClientMessage::RequestAiState) => {
+                    ai_subscribed.store(true, Ordering::Relaxed);
+                    send_direct(
+                        &direct_tx,
+                        &ServerMessage::AiConfigSync {
+                            config: ai_chat.config(),
+                        },
+                    );
+                    send_direct(
+                        &direct_tx,
+                        &ServerMessage::AiChatState {
+                            state: ai_chat.current_snapshot(),
+                        },
+                    );
+                }
+                Ok(ClientMessage::SendAiChat { prompt }) => {
+                    ai_subscribed.store(true, Ordering::Relaxed);
+                    let engine = Arc::clone(&ai_chat);
+                    tokio::spawn(async move {
+                        let _ = engine.send_user_message(&prompt).await;
+                    });
+                }
+                Ok(ClientMessage::CancelAiChat) => {
+                    ai_subscribed.store(true, Ordering::Relaxed);
+                    ai_chat.cancel_active_request();
+                }
+                Ok(ClientMessage::ClearAiChat) => {
+                    ai_subscribed.store(true, Ordering::Relaxed);
+                    ai_chat.clear_history();
+                }
+                Ok(ClientMessage::UpdateAiConfig { config, persist }) => {
+                    ai_subscribed.store(true, Ordering::Relaxed);
+                    if persist {
+                        if let Err(err) = ai_chat.save_and_set_config(config) {
+                            send_direct(&direct_tx, &ServerMessage::Error { message: err });
+                        } else {
+                            send_direct(
+                                &direct_tx,
+                                &ServerMessage::AiConfigSync {
+                                    config: ai_chat.config(),
+                                },
+                            );
+                        }
+                    } else {
+                        ai_chat.set_config(config);
+                        send_direct(
+                            &direct_tx,
+                            &ServerMessage::AiConfigSync {
+                                config: ai_chat.config(),
+                            },
+                        );
+                    }
                 }
                 Err(err) => {
                     send_direct(
