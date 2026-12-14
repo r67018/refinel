@@ -158,6 +158,7 @@ pub struct StudioView {
     _chat_input_sub: Subscription,
     _focus_lost_sub: Subscription,
     _activation_sub: Subscription,
+    _appearance_sub: Subscription,
     chat_draft: String,
     inspector_scroll: ScrollHandle,
     hierarchy_scroll: ScrollHandle,
@@ -234,6 +235,12 @@ impl StudioView {
             }
         });
 
+        // Re-render immediately whenever the OS or native window updates effective appearance
+        // (e.g., returning to System mode after Light/Dark override, or live OS theme changes).
+        let appearance_sub = cx.observe_window_appearance(window, |_this, _window, cx| {
+            cx.notify();
+        });
+
         // Spawn a lightweight background ticker that wakes GPUI immediately when backend events
         // arrive, debounced commits become ready, toasts expire, Option modifier state changes, or
         // UI test steps advance.
@@ -294,6 +301,7 @@ impl StudioView {
             _chat_input_sub: chat_input_sub,
             _focus_lost_sub: focus_lost_sub,
             _activation_sub: activation_sub,
+            _appearance_sub: appearance_sub,
             chat_draft: String::new(),
             inspector_scroll: ScrollHandle::new(),
             hierarchy_scroll: ScrollHandle::new(),
@@ -347,9 +355,11 @@ impl StudioView {
         if self.last_synced_theme_pref != Some(self.client.color_scheme_pref) {
             let pref = self.client.color_scheme_pref;
             self.last_synced_theme_pref = Some(pref);
-            cx.defer(move |_| {
-                theme::sync_native_window_appearance(pref);
-            });
+            cx.foreground_executor()
+                .spawn(async move {
+                    theme::sync_native_window_appearance(pref);
+                })
+                .detach();
         }
     }
 
