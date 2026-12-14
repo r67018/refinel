@@ -34,6 +34,10 @@ pub enum Icon {
     NodeButton,
     NodeTextField,
     NodeIf,
+    // Inspector category icons
+    Palette,
+    Spacing,
+    Dimensions,
     // Abstract Fixir `:icon/<name>` icons
     Copy,
     Search,
@@ -481,6 +485,32 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: Icon, color
             paint_circle_stroke(window, 17.5, 12.0, 2.2);
             paint_stroke(window, &[p(6.8, 8.8), p(6.8, 15.2)], false);
             paint_stroke(window, &[p(9.0, 6.5), p(13.5, 12.0), p(15.2, 12.0)], false);
+        }
+        // Inspector category icons
+        Icon::Palette => {
+            let mut outline = arc_pts(12.0, 12.0, 8.4, 0.56 * PI, 1.90 * PI, 20);
+            outline.push(p(19.6, 13.4));
+            outline.push(p(16.6, 13.8));
+            outline.push(p(14.5, 15.4));
+            outline.push(p(14.8, 18.2));
+            outline.push(p(13.2, 20.1));
+            paint_stroke(window, &outline, true);
+            paint_circle_fill(window, 8.2, 10.2, 1.2);
+            paint_circle_fill(window, 11.8, 7.6, 1.2);
+            paint_circle_fill(window, 15.8, 9.6, 1.2);
+        }
+        Icon::Spacing => {
+            paint_rounded_rect_stroke(window, 8.0, 8.0, 16.0, 16.0, 1.8);
+            paint_stroke(window, &[p(8.5, 4.0), p(15.5, 4.0)], false);
+            paint_stroke(window, &[p(8.5, 20.0), p(15.5, 20.0)], false);
+            paint_stroke(window, &[p(4.0, 8.5), p(4.0, 15.5)], false);
+            paint_stroke(window, &[p(20.0, 8.5), p(20.0, 15.5)], false);
+        }
+        Icon::Dimensions => {
+            paint_stroke(window, &[p(14.0, 4.5), p(19.5, 4.5), p(19.5, 10.0)], false);
+            paint_stroke(window, &[p(10.0, 19.5), p(4.5, 19.5), p(4.5, 14.0)], false);
+            paint_stroke(window, &[p(19.2, 4.8), p(13.8, 10.2)], false);
+            paint_stroke(window, &[p(4.8, 19.2), p(10.2, 13.8)], false);
         }
         // Abstract `:icon/<name>` icons
         Icon::Copy => {

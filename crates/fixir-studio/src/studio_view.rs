@@ -11,7 +11,8 @@ use crate::fonts::{FontCatalog, ui_font_family};
 use crate::hud::{self, HudCallbacks};
 use crate::icons::{Icon, lucide_icon};
 use crate::inspector::{
-    self, ColorTarget, InspectorCallbacks, InspectorInputs, InspectorUiState, SliderTarget,
+    self, ColorTarget, InspectorCallbacks, InspectorCategory, InspectorInputs, InspectorUiState,
+    SliderTarget,
 };
 use crate::layout::{FixirPopoverLayout, LayoutRect};
 use crate::motion::MotionStore;
@@ -161,6 +162,7 @@ pub struct StudioView {
     chat_scroll: ScrollHandle,
     popover_offset: (f32, f32),
     last_selected_node: Option<String>,
+    last_selected_property: Option<String>,
     applied_side_panel_extra_w: f32,
     last_synced_theme_pref: Option<ColorSchemePreference>,
     hovered_canvas_node: Option<String>,
@@ -264,6 +266,7 @@ impl StudioView {
             chat_scroll: ScrollHandle::new(),
             popover_offset: (0.0, 0.0),
             last_selected_node: None,
+            last_selected_property: None,
             applied_side_panel_extra_w: 0.0,
             last_synced_theme_pref: None,
             hovered_canvas_node: None,
@@ -335,10 +338,25 @@ impl StudioView {
     fn sync_selection_transitions(&mut self) {
         if self.last_selected_node != self.client.selected_node_id {
             self.last_selected_node = self.client.selected_node_id.clone();
+            self.last_selected_property = self.client.selected_property.clone();
             self.popover_offset = (0.0, 0.0);
-            self.inspector_ui.on_selection_changed();
+            let node = self.client.selected_node().cloned();
+            self.inspector_ui.on_selection_changed(
+                node.as_ref(),
+                self.client.selected_property.as_deref(),
+            );
             self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
             self.scroll_hierarchy_to_selected();
+        } else if self.last_selected_property != self.client.selected_property {
+            self.last_selected_property = self.client.selected_property.clone();
+            if let (Some(node), Some(prop)) = (
+                self.client.selected_node(),
+                self.client.selected_property.as_deref(),
+            ) {
+                let cat = InspectorCategory::for_prop(&node.kind, prop);
+                self.inspector_ui.set_category(cat);
+                self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
+            }
         }
     }
 
@@ -1188,19 +1206,31 @@ impl StudioView {
                 }
                 TestStep::SelectNode { node_id } => {
                     self.select_node(node_id, None, None);
-                    self.inspector_ui.on_selection_changed();
+                    self.last_selected_node = self.client.selected_node_id.clone();
+                    self.last_selected_property = self.client.selected_property.clone();
+                    let node = self.client.selected_node().cloned();
+                    self.inspector_ui.on_selection_changed(node.as_ref(), None);
                     self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
                     driver.advance();
                 }
+                TestStep::SelectCategory { category } => {
+                    if let Some(cat) = InspectorCategory::parse(&category) {
+                        self.inspector_ui.set_category(cat);
+                        self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
+                    }
+                    driver.advance();
+                }
                 TestStep::ExpandColorPicker { prop } => {
-                    if let Some(node) = self.client.selected_node()
-                        && let Some(resolved_prop) = node.props.iter().find(|p| p.name == prop)
-                    {
-                        let picker_key = match &resolved_prop.provenance {
-                            PropProvenance::Token { token_name, .. } => {
-                                format!("tok_color:{}:{}:{}", node.id, resolved_prop.name, token_name)
-                            }
-                            _ => format!("lit_color:{}:{}", node.id, resolved_prop.name),
+                    if let Some(node) = self.client.selected_node() {
+                        let picker_key = match node.props.iter().find(|p| p.name == prop) {
+                            Some(resolved_prop) => match &resolved_prop.provenance {
+                                PropProvenance::Token { token_name, .. } => format!(
+                                    "tok_color:{}:{}:{}",
+                                    node.id, resolved_prop.name, token_name
+                                ),
+                                _ => format!("lit_color:{}:{}", node.id, resolved_prop.name),
+                            },
+                            None => format!("lit_color:{}:{}", node.id, prop),
                         };
                         self.inspector_ui.expand_color_picker(picker_key);
                     }
@@ -1644,11 +1674,12 @@ impl Render for StudioView {
                     });
                 })
             },
-            on_toggle_add_menu: {
+            on_select_category: {
                 let vh = view_handle.clone();
-                Rc::new(move |_w, cx| {
+                Rc::new(move |cat, _w, cx| {
                     vh.update(cx, |this, cx| {
-                        this.inspector_ui.add_prop_menu_open = !this.inspector_ui.add_prop_menu_open;
+                        this.inspector_ui.set_category(cat);
+                        this.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
                         cx.notify();
                     });
                 })

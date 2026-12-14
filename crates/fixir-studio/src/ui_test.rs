@@ -39,6 +39,9 @@ pub enum TestStep {
     SelectNode {
         node_id: Option<String>,
     },
+    SelectCategory {
+        category: String,
+    },
     ExpandColorPicker {
         prop: String,
     },
@@ -348,6 +351,13 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
             "select_node" => TestStep::SelectNode {
                 node_id: item.get("node_id").and_then(Value::as_str).map(ToOwned::to_owned),
             },
+            "select_category" => TestStep::SelectCategory {
+                category: item
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .unwrap_or("text")
+                    .to_string(),
+            },
             "expand_color_picker" => TestStep::ExpandColorPicker {
                 prop: item
                     .get("prop")
@@ -432,6 +442,7 @@ mod tests {
             {"action": "set_theme", "mode": "dark"},
             {"action": "set_edit_mode", "enabled": true},
             {"action": "select_node", "node_id": "memo_input"},
+            {"action": "select_category", "category": "color"},
             {"action": "expand_color_picker", "prop": "color"},
             {"action": "open_context_menu", "node_id": "inc_btn"},
             {"action": "set_chat_open", "open": true},
@@ -441,6 +452,6 @@ mod tests {
             {"action": "exit"}
         ]"#;
         let steps = parse_script(json).expect("valid script");
-        assert_eq!(steps.len(), 12);
+        assert_eq!(steps.len(), 13);
     }
 }

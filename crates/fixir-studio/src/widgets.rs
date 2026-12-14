@@ -121,6 +121,111 @@ pub fn segmented_control(
     row
 }
 
+/// Borderless icon+label segmented tab bar with spring-sliding pill thumb for Inspector categories.
+#[allow(clippy::too_many_arguments)]
+pub fn icon_segmented_control(
+    id_prefix: &'static str,
+    anim_key: &str,
+    items: &[(Icon, &'static str)],
+    selected_index: usize,
+    width: f32,
+    height: f32,
+    font_size: f32,
+    style: SegmentStyle,
+    theme: &ResolvedTheme,
+    motion: &mut MotionStore,
+    on_select: impl Fn(usize, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let count = items.len().max(1);
+    let clamped = selected_index.min(count - 1);
+    let animated_idx = motion.animate(anim_key, clamped as f32, SpringSpec::swiftui_default());
+    let pad = 3.0_f32;
+    let inner_w = (width - pad * 2.0).max(20.0);
+    let inner_h = (height - pad * 2.0).max(16.0);
+    let seg_w = inner_w / count as f32;
+    let thumb_left = pad + animated_idx * seg_w;
+
+    let thumb_fill = match style {
+        SegmentStyle::Accent => theme.accent,
+        SegmentStyle::Elevated => theme.segment_thumb,
+    };
+
+    let cb = Rc::new(on_select);
+    let icon_size = (font_size + 1.5).clamp(11.0, 14.0);
+
+    let mut row = div()
+        .relative()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w(px(width))
+        .h(px(height))
+        .px(px(pad))
+        .bg(theme.recessed_fill)
+        .rounded(px(10.0))
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .left(px(thumb_left))
+                .top(px(pad))
+                .w(px(seg_w))
+                .h(px(inner_h))
+                .bg(thumb_fill)
+                .rounded(px(7.5))
+                .shadow(theme.segment_thumb_shadows()),
+        );
+
+    for (idx, &(icon, label)) in items.iter().enumerate() {
+        let is_selected = idx == clamped;
+        let fg = if is_selected {
+            match style {
+                SegmentStyle::Accent => theme.on_accent,
+                SegmentStyle::Elevated => {
+                    if theme.is_dark {
+                        theme.on_accent
+                    } else {
+                        theme.text_primary
+                    }
+                }
+            }
+        } else {
+            theme.text_secondary
+        };
+        let cb_clone = Rc::clone(&cb);
+        let hover_color = theme.text_primary;
+        row = row.child(
+            div()
+                .id((SharedString::from(format!("{id_prefix}:{anim_key}")), idx))
+                .relative()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(4.5))
+                .w(px(seg_w))
+                .h(px(inner_h))
+                .cursor_pointer()
+                .text_size(px(font_size))
+                .font_weight(if is_selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(fg)
+                .when(!is_selected, |el| el.hover(move |s| s.text_color(hover_color)))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    cb_clone(idx, window, cx);
+                })
+                .child(lucide_icon(icon, icon_size, fg))
+                .child(div().whitespace_nowrap().child(label)),
+        );
+    }
+
+    row
+}
+
 /// Borderless circular icon button matching SwiftUI HUD & Inspector header buttons.
 #[allow(clippy::too_many_arguments)]
 pub fn icon_circle_button(
