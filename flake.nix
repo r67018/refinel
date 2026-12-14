@@ -1,5 +1,5 @@
 {
-  description = "fixir - Direct-editable app development tool";
+  description = "refinel - Direct-editable app development tool";
 
   inputs = {
     nixpkgs.url = "https://flakehub.com/f/DeterminateSystems/nixpkgs-weekly/0.1";

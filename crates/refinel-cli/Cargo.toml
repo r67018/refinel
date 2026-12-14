@@ -1,0 +1,19 @@
+[package]
+name = "refinel-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "refinel"
+path = "src/main.rs"
+
+[dependencies]
+refinel-core = { path = "../refinel-core" }
+refinel-server = { path = "../refinel-server" }
+refinel-studio = { path = "../refinel-studio" }
+clap.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "refinel-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+refinel-core = { path = "../refinel-core" }
+refinel-target-swiftui = { path = "../refinel-target-swiftui" }
+refinel-target-web = { path = "../refinel-target-web" }
+refinel-target-compose = { path = "../refinel-target-compose" }
+refinel-target-winui3 = { path = "../refinel-target-winui3" }
+refinel-target-gtk4 = { path = "../refinel-target-gtk4" }
+tokio.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite.workspace = true

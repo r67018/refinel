@@ -1,0 +1,1265 @@
+import RefinelDevKit
+import Foundation
+import SwiftUI
+import XCTest
+
+final class RefinelDevKitTests: XCTestCase {
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    // MARK: - Protocol Codable & Exact Wire Format Tests
+
+    func testRuntimeValueCodableRoundtripAndWireFormat() throws {
+        let values: [RuntimeValue] = [
+            .int(42),
+            .float(1.5),
+            .bool(true),
+            .string("Count: 42"),
+            .unit
+        ]
+        for value in values {
+            let data = try encoder.encode(value)
+            let decoded = try decoder.decode(RuntimeValue.self, from: data)
+            XCTAssertEqual(decoded, value)
+        }
+
+        let strJSON = try jsonObject(for: RuntimeValue.string("hello"))
+        XCTAssertEqual(strJSON["type"] as? String, "string")
+        XCTAssertEqual(strJSON["value"] as? String, "hello")
+
+        let unitJSON = try jsonObject(for: RuntimeValue.unit)
+        XCTAssertEqual(unitJSON["type"] as? String, "unit")
+        XCTAssertNil(unitJSON["value"])
+    }
+
+    func testServerMessagesCodableRoundtrip() throws {
+        let snapshot = makeSampleSnapshot(count: 1)
+        let diff = RenderDiff(
+            revision: 2,
+            stateChanges: ["count": .int(2)],
+            tokensChanged: true,
+            tokens: snapshot.tokens,
+            nodePatches: [
+                NodePatch(
+                    id: "title",
+                    props: [
+                        ResolvedProp(
+                            name: "size",
+                            value: .number(value: 34),
+                            provenance: .literal(source: "34")
+                        )
+                    ],
+                    activeBranch: nil
+                )
+            ],
+            fullTree: nil
+        )
+
+        let messages: [ServerMessage] = [
+            .snapshot(snapshot: snapshot, source: "(app CounterApp ...)", canUndo: true, canRedo: false),
+            .diff(diff: diff, canUndo: true, canRedo: true),
+            .variants(
+                active: true,
+                variants: [
+                    VariantSnapshot(
+                        id: "v1",
+                        title: "Compact",
+                        snapshot: snapshot,
+                        sharedStateKeys: ["count", "input-text"],
+                        localStateKeys: ["accent"]
+                    )
+                ],
+                canUndo: true,
+                canRedo: false
+            ),
+            .capabilityRequest(requestId: "req-1", capability: "clipboard/copy", args: [.string("1")]),
+            .editAck(ok: true, revision: 3, error: nil),
+            .editAck(ok: false, revision: 3, error: "verification failed"),
+            .error(message: "invalid frame")
+        ]
+
+        for message in messages {
+            let data = try encoder.encode(message)
+            let decoded = try decoder.decode(ServerMessage.self, from: data)
+            XCTAssertEqual(decoded, message)
+        }
+
+        let capJSON = try jsonObject(
+            for: ServerMessage.capabilityRequest(requestId: "r1", capability: "clipboard/copy", args: [.string("0")])
+        )
+        XCTAssertEqual(capJSON["type"] as? String, "capability_request")
+        XCTAssertEqual(capJSON["request_id"] as? String, "r1")
+    }
+
+    func testClientMessagesUseTypeTagAndRewriteOpsUseOpTag() throws {
+        let ops: [RewriteOp] = [
+            .setNodePropLiteral(nodeId: "title", prop: "size", value: .int(34)),
+            .setNodePropLiteral(nodeId: "title", prop: "weight", value: .keyword("semibold")),
+            .setNodePropLiteral(nodeId: "title", prop: "color", value: .str("#EF4444")),
+            .setNodePropToken(nodeId: "copy_btn", prop: "bg", tokenRef: ":color/primary"),
+            .removeNodeProp(nodeId: "title", prop: "font"),
+            .updateColorToken(name: "primary", light: "#EF4444", dark: nil),
+            .updateNumberToken(category: .space, name: "md", value: 20.0),
+            .updateNumberToken(category: .radius, name: "md", value: 16.0),
+            .replaceScreen(screenName: "Home", newSexpr: "(screen Home ...)")
+        ]
+
+        let messages: [ClientMessage] = [
+            .invokeAction(action: "increment", args: []),
+            .selectNode(nodeId: "title", property: "value", aiRequest: "change label format"),
+            .commitEdit(ops: ops),
+            .capabilityResult(requestId: "req-9", ok: true, value: .unit, error: nil),
+            .setMockMode(enabled: true)
+        ]
+
+        for message in messages {
+            let data = try encoder.encode(message)
+            let decoded = try decoder.decode(ClientMessage.self, from: data)
+            XCTAssertEqual(decoded, message)
+        }
+
+        // Explicitly verify wire discriminator for EVERY ClientMessage variant is "type"
+        let invokeJSON = try jsonObject(for: ClientMessage.invokeAction(action: "increment", args: []))
+        XCTAssertEqual(invokeJSON["type"] as? String, "invoke_action")
+
+        let selectJSON = try jsonObject(for: ClientMessage.selectNode(nodeId: "title", property: "value", aiRequest: "fix"))
+        XCTAssertEqual(selectJSON["type"] as? String, "select_node")
+        XCTAssertEqual(selectJSON["node_id"] as? String, "title")
+        XCTAssertEqual(selectJSON["ai_request"] as? String, "fix")
+
+        let commitJSON = try jsonObject(for: ClientMessage.commitEdit(ops: [ops[0], ops[5]]))
+        XCTAssertEqual(commitJSON["type"] as? String, "commit_edit")
+        let encodedOps = try XCTUnwrap(commitJSON["ops"] as? [[String: Any]])
+        XCTAssertEqual(encodedOps[0]["op"] as? String, "set_node_prop_literal")
+        let literalObj = try XCTUnwrap(encodedOps[0]["value"] as? [String: Any])
+        XCTAssertEqual(literalObj["type"] as? String, "int")
+        XCTAssertEqual(encodedOps[1]["op"] as? String, "update_color_token")
+        XCTAssertEqual(encodedOps[1]["light"] as? String, "#EF4444")
+        XCTAssertTrue(encodedOps[1]["dark"] is NSNull)
+
+        let literalStrJSON = try jsonObject(for: LiteralValue.str("#2563EB"))
+        XCTAssertEqual(literalStrJSON["type"] as? String, "str")
+
+        let capResultJSON = try jsonObject(
+            for: ClientMessage.capabilityResult(requestId: "req-9", ok: true, value: .unit, error: nil)
+        )
+        XCTAssertEqual(capResultJSON["type"] as? String, "capability_result")
+        XCTAssertNil(capResultJSON["op"])
+        XCTAssertEqual(capResultJSON["request_id"] as? String, "req-9")
+
+        let mockModeJSON = try jsonObject(for: ClientMessage.setMockMode(enabled: true))
+        XCTAssertEqual(mockModeJSON["type"] as? String, "set_mock_mode")
+        XCTAssertNil(mockModeJSON["op"])
+        XCTAssertEqual(mockModeJSON["enabled"] as? Bool, true)
+    }
+
+    func testTextFieldStateBindDecodingAndRoundtrip() throws {
+        let rawJSON = """
+        {
+            "id": "memo_input",
+            "kind": "text-field",
+            "props": [
+                {
+                    "name": "placeholder",
+                    "value": { "type": "string", "value": "Type here" },
+                    "provenance": { "kind": "literal", "source": "\\"Type here\\"" }
+                },
+                {
+                    "name": "bind",
+                    "value": { "type": "state_bind", "state_name": "input-text", "value": "hello" },
+                    "provenance": { "kind": "expression", "source": "input-text" }
+                },
+                {
+                    "name": "font",
+                    "value": { "type": "keyword", "value": "rounded" },
+                    "provenance": { "kind": "literal", "source": ":rounded" }
+                }
+            ],
+            "children": []
+        }
+        """
+
+        let node = try decoder.decode(RenderNode.self, from: Data(rawJSON.utf8))
+        XCTAssertEqual(node.id, "memo_input")
+        XCTAssertEqual(node.kind, "text-field")
+        XCTAssertEqual(node.prop(named: "bind")?.value, .stateBind(stateName: "input-text", value: "hello"))
+        XCTAssertEqual(node.prop(named: "bind")?.provenance, .expression(source: "input-text"))
+
+        let encodedBind = try jsonObject(for: ResolvedPropValue.stateBind(stateName: "input-text", value: "abc"))
+        XCTAssertEqual(encodedBind["type"] as? String, "state_bind")
+        XCTAssertEqual(encodedBind["state_name"] as? String, "input-text")
+        XCTAssertEqual(encodedBind["value"] as? String, "abc")
+
+        let redecoded = try decoder.decode(
+            ResolvedPropValue.self,
+            from: try encoder.encode(ResolvedPropValue.stateBind(stateName: "input-text", value: "abc"))
+        )
+        XCTAssertEqual(redecoded, .stateBind(stateName: "input-text", value: "abc"))
+    }
+
+    func testServerMessageVariantsAndOptionalUndoRedoDecoding() throws {
+        let sample = makeSampleSnapshot(count: 3)
+        let snapshotData = try encoder.encode(sample)
+        let snapshotString = try XCTUnwrap(String(data: snapshotData, encoding: .utf8))
+
+        // Snapshot without can_undo / can_redo defaults both to false
+        let legacySnapshotJSON = """
+        {
+            "type": "snapshot",
+            "snapshot": \(snapshotString),
+            "source": "(app CounterApp ...)"
+        }
+        """
+        let decodedLegacy = try decoder.decode(ServerMessage.self, from: Data(legacySnapshotJSON.utf8))
+        XCTAssertEqual(
+            decodedLegacy,
+            .snapshot(snapshot: sample, source: "(app CounterApp ...)", canUndo: false, canRedo: false)
+        )
+
+        // Variants message decoding with exact Rust wire keys
+        let variantsJSON = """
+        {
+            "type": "variants",
+            "active": true,
+            "variants": [
+                {
+                    "id": "v1",
+                    "title": "案A",
+                    "snapshot": \(snapshotString),
+                    "shared_state_keys": ["count", "input-text"],
+                    "local_state_keys": ["draft"]
+                }
+            ],
+            "can_undo": true,
+            "can_redo": false
+        }
+        """
+        let decodedVariants = try decoder.decode(ServerMessage.self, from: Data(variantsJSON.utf8))
+        guard case .variants(let active, let variants, let canUndo, let canRedo) = decodedVariants else {
+            return XCTFail("Expected .variants server message")
+        }
+        XCTAssertTrue(active)
+        XCTAssertTrue(canUndo)
+        XCTAssertFalse(canRedo)
+        XCTAssertEqual(variants.count, 1)
+        XCTAssertEqual(variants[0].id, "v1")
+        XCTAssertEqual(variants[0].title, "案A")
+        XCTAssertEqual(variants[0].sharedStateKeys, ["count", "input-text"])
+        XCTAssertEqual(variants[0].localStateKeys, ["draft"])
+    }
+
+    func testClientMessageV2EncodingWireFormat() throws {
+        let v2Messages: [ClientMessage] = [
+            .setState(name: "input-text", value: .string("hello")),
+            .undo,
+            .redo,
+            .invokeVariantAction(variantId: "v1", action: "increment", args: [.int(1)]),
+            .setVariantState(variantId: "v1", name: "input-text", value: .string("draft")),
+            .adoptVariant(variantId: "v2"),
+            .dismissVariants
+        ]
+
+        for message in v2Messages {
+            let data = try encoder.encode(message)
+            let decoded = try decoder.decode(ClientMessage.self, from: data)
+            XCTAssertEqual(decoded, message)
+        }
+
+        let setStateJSON = try jsonObject(for: ClientMessage.setState(name: "input-text", value: .string("hello")))
+        XCTAssertEqual(setStateJSON["type"] as? String, "set_state")
+        XCTAssertEqual(setStateJSON["name"] as? String, "input-text")
+        let setStateVal = try XCTUnwrap(setStateJSON["value"] as? [String: Any])
+        XCTAssertEqual(setStateVal["type"] as? String, "string")
+        XCTAssertEqual(setStateVal["value"] as? String, "hello")
+
+        let undoJSON = try jsonObject(for: ClientMessage.undo)
+        XCTAssertEqual(undoJSON["type"] as? String, "undo")
+
+        let redoJSON = try jsonObject(for: ClientMessage.redo)
+        XCTAssertEqual(redoJSON["type"] as? String, "redo")
+
+        let invokeVarJSON = try jsonObject(
+            for: ClientMessage.invokeVariantAction(variantId: "v1", action: "increment", args: [])
+        )
+        XCTAssertEqual(invokeVarJSON["type"] as? String, "invoke_variant_action")
+        XCTAssertEqual(invokeVarJSON["variant_id"] as? String, "v1")
+        XCTAssertEqual(invokeVarJSON["action"] as? String, "increment")
+
+        let setVarStateJSON = try jsonObject(
+            for: ClientMessage.setVariantState(variantId: "v1", name: "input-text", value: .string("hi"))
+        )
+        XCTAssertEqual(setVarStateJSON["type"] as? String, "set_variant_state")
+        XCTAssertEqual(setVarStateJSON["variant_id"] as? String, "v1")
+        XCTAssertEqual(setVarStateJSON["name"] as? String, "input-text")
+
+        let adoptJSON = try jsonObject(for: ClientMessage.adoptVariant(variantId: "v2"))
+        XCTAssertEqual(adoptJSON["type"] as? String, "adopt_variant")
+        XCTAssertEqual(adoptJSON["variant_id"] as? String, "v2")
+
+        let dismissJSON = try jsonObject(for: ClientMessage.dismissVariants)
+        XCTAssertEqual(dismissJSON["type"] as? String, "dismiss_variants")
+    }
+
+    @MainActor
+    func testCustomFontOverrideResolutionAndTypographyDescriptors() async {
+        XCTAssertEqual(
+            RefinelTypography.descriptor(fontProp: .keyword(value: "system"), size: 16, weightKeyword: "medium"),
+            .system(design: "system", size: 16, weight: "medium")
+        )
+        XCTAssertEqual(
+            RefinelTypography.descriptor(fontProp: .keyword(value: "default"), size: 16, weightKeyword: "regular"),
+            .system(design: "system", size: 16, weight: "regular")
+        )
+        XCTAssertEqual(
+            RefinelTypography.descriptor(fontProp: .keyword(value: "rounded"), size: 18, weightKeyword: "semibold"),
+            .system(design: "rounded", size: 18, weight: "semibold")
+        )
+        XCTAssertEqual(
+            RefinelTypography.descriptor(fontProp: .keyword(value: "serif"), size: 16, weightKeyword: "regular"),
+            .system(design: "serif", size: 16, weight: "regular")
+        )
+        XCTAssertEqual(
+            RefinelTypography.descriptor(fontProp: .keyword(value: "monospaced"), size: 14, weightKeyword: "bold"),
+            .system(design: "mono", size: 14, weight: "bold")
+        )
+        XCTAssertEqual(
+            RefinelTypography.descriptor(fontProp: .string(value: "Georgia"), size: 20, weightKeyword: "bold"),
+            .custom(name: "Georgia", size: 20, weight: "bold")
+        )
+
+        let client = RefinelDevClient()
+        let memoField = RenderNode(
+            id: "memo_input",
+            kind: "text-field",
+            props: [
+                ResolvedProp(
+                    name: "bind",
+                    value: .stateBind(stateName: "input-text", value: "hello"),
+                    provenance: .expression(source: "input-text")
+                ),
+                ResolvedProp(
+                    name: "font",
+                    value: .keyword(value: "rounded"),
+                    provenance: .literal(source: ":rounded")
+                ),
+                ResolvedProp(
+                    name: "size",
+                    value: .number(value: 16),
+                    provenance: .literal(source: "16")
+                ),
+                ResolvedProp(
+                    name: "weight",
+                    value: .keyword(value: "medium"),
+                    provenance: .literal(source: ":medium")
+                )
+            ]
+        )
+
+        client.setLiveNodePropOverride(nodeID: "memo_input", prop: "font", value: .string(value: "Avenir Next"))
+        client.setLiveNodePropOverride(nodeID: "memo_input", prop: "size", value: .number(value: 22))
+        client.setLiveNodePropOverride(nodeID: "memo_input", prop: "weight", value: .keyword(value: "bold"))
+
+        let effective = client.effectiveProps(for: memoField)
+        let resolvedFont = RefinelTypography.descriptor(
+            fontProp: effective["font"],
+            size: { if case .number(let n) = effective["size"] { return CGFloat(n) } else { return 16 } }(),
+            weightKeyword: { if case .keyword(let w) = effective["weight"] { return w } else { return nil } }()
+        )
+        XCTAssertEqual(resolvedFont, .custom(name: "Avenir Next", size: 22, weight: "bold"))
+    }
+
+    @MainActor
+    func testClientUndoRedoAndComparisonModeActions() async {
+        let client = RefinelDevClient()
+        var sent: [ClientMessage] = []
+        client.outgoingMessageHandler = { message in
+            sent.append(message)
+        }
+
+        let snap = makeSampleSnapshot(count: 2)
+        await client.handleServerMessage(.snapshot(snapshot: snap, source: "(app ...)", canUndo: true, canRedo: false))
+        XCTAssertTrue(client.canUndo)
+        XCTAssertFalse(client.canRedo)
+
+        // Redo is gated when canRedo == false
+        client.redo()
+        await Task.yield()
+        XCTAssertTrue(sent.isEmpty)
+
+        // Undo sends .undo
+        client.undo()
+        await Task.yield()
+        XCTAssertEqual(sent.last, .undo)
+
+        // Diff updates canUndo / canRedo
+        await client.handleServerMessage(.diff(diff: RenderDiff(revision: 2), canUndo: false, canRedo: true))
+        XCTAssertFalse(client.canUndo)
+        XCTAssertTrue(client.canRedo)
+
+        client.redo()
+        await Task.yield()
+        XCTAssertEqual(sent.last, .redo)
+
+        // Variants activate comparison mode
+        let v1 = VariantSnapshot(id: "v1", title: "案A", snapshot: snap, sharedStateKeys: ["count"], localStateKeys: [])
+        let v2 = VariantSnapshot(id: "v2", title: "案B", snapshot: snap, sharedStateKeys: ["count"], localStateKeys: ["extra"])
+        await client.handleServerMessage(.variants(active: true, variants: [v1, v2], canUndo: true, canRedo: false))
+        XCTAssertTrue(client.variantsActive)
+        XCTAssertEqual(client.variants.count, 2)
+
+        client.invokeVariantAction(variantId: "v1", action: "increment")
+        client.setVariantState(variantId: "v1", name: "input-text", value: .string("sync"))
+        client.adoptVariant(variantId: "v2")
+        client.dismissVariants()
+        await Task.yield()
+
+        XCTAssertTrue(sent.contains(.invokeVariantAction(variantId: "v1", action: "increment", args: [])))
+        XCTAssertTrue(sent.contains(.setVariantState(variantId: "v1", name: "input-text", value: .string("sync"))))
+        XCTAssertTrue(sent.contains(.adoptVariant(variantId: "v2")))
+        XCTAssertTrue(sent.contains(.dismissVariants))
+
+        await client.handleServerMessage(.variants(active: false, variants: [], canUndo: true, canRedo: false))
+        XCTAssertFalse(client.variantsActive)
+        XCTAssertTrue(client.variants.isEmpty)
+    }
+
+    // MARK: - Hex Color Parsing & Formatting Tests
+
+    func testHexColorParsingAndColorToHexRoundtrip() throws {
+        let primary = try XCTUnwrap(RefinelRGBA(hex: "#2563EB"))
+        XCTAssertEqual(primary.hexString, "#2563EB")
+
+        let lowerNoHash = try XCTUnwrap(RefinelRGBA(hex: "0f172a"))
+        XCTAssertEqual(lowerNoHash.hexString, "#0F172A")
+
+        let withAlpha = try XCTUnwrap(RefinelRGBA(hex: "#EF444480"))
+        XCTAssertEqual(withAlpha.hexString, "#EF444480")
+        XCTAssertEqual(withAlpha.alpha, 128.0 / 255.0, accuracy: 0.001)
+
+        XCTAssertNil(RefinelRGBA(hex: "#12345"))
+        XCTAssertNil(RefinelRGBA(hex: "not-a-color"))
+
+        let swiftColor = try XCTUnwrap(Color(refinelHex: "#2563EB"))
+        XCTAssertEqual(swiftColor.toHexString(), "#2563EB")
+
+        let alphaColor = try XCTUnwrap(Color(refinelHex: "#EF444480"))
+        XCTAssertEqual(alphaColor.toHexString(), "#EF444480")
+    }
+
+    // MARK: - 60fps Local Override Merging Without State Reset
+
+    @MainActor
+    func testLiveOverridesMergeAt60FpsWithoutResettingState() async {
+        let client = RefinelDevClient()
+        var sentMessages: [ClientMessage] = []
+        client.outgoingMessageHandler = { message in
+            sentMessages.append(message)
+        }
+
+        let snapshot = makeSampleSnapshot(count: 5)
+        await client.handleServerMessage(.snapshot(snapshot: snapshot, source: "(app CounterApp ...)"))
+        XCTAssertEqual(client.snapshot?.state["count"], .int(5))
+
+        // 1. Live node literal override does NOT reset state or send WebSocket traffic
+        client.setLiveNodePropOverride(nodeID: "title", prop: "size", value: .number(value: 44))
+        let titleNode = client.snapshot?.tree.findNode(id: "title")
+        XCTAssertNotNil(titleNode)
+        if let titleNode {
+            let effective = client.effectiveProps(for: titleNode)
+            XCTAssertEqual(effective["size"], .number(value: 44))
+        }
+        XCTAssertEqual(client.snapshot?.state["count"], .int(5))
+        XCTAssertTrue(sentMessages.isEmpty)
+
+        // 2. Live color token override propagates simultaneously to EVERY node referencing :color/primary
+        client.setLiveColorTokenOverride(name: "primary", light: "#DC2626", dark: "#F87171")
+        if let copyBtn = client.snapshot?.tree.findNode(id: "copy_btn"),
+           let accentBadge = client.snapshot?.tree.findNode(id: "accent_dot") {
+            XCTAssertEqual(
+                client.effectiveProps(for: copyBtn)["bg"],
+                .color(light: "#DC2626", dark: "#F87171")
+            )
+            XCTAssertEqual(
+                client.effectiveProps(for: accentBadge)["bg"],
+                .color(light: "#DC2626", dark: "#F87171")
+            )
+        } else {
+            XCTFail("Expected copy_btn and accent_dot in sample tree")
+        }
+
+        // 3. Live number token override propagates to EVERY node referencing :space/md
+        client.setLiveNumberTokenOverride(category: .space, name: "md", value: 28)
+        if let home = client.snapshot?.tree.findNode(id: "home") {
+            XCTAssertEqual(client.effectiveProps(for: home)["gap"], .number(value: 28))
+        }
+
+        // State must remain completely untouched
+        XCTAssertEqual(client.snapshot?.state["count"], .int(5))
+        XCTAssertEqual(client.snapshot?.state["copied"], .bool(false))
+        XCTAssertTrue(sentMessages.isEmpty)
+
+        // 4. Applying server diff clears preview overrides while preserving live count == 5
+        let diff = RenderDiff(
+            revision: 2,
+            stateChanges: [:],
+            tokensChanged: false,
+            tokens: nil,
+            nodePatches: [
+                NodePatch(
+                    id: "title",
+                    props: [
+                        ResolvedProp(
+                            name: "value",
+                            value: .string(value: "Count: 5"),
+                            provenance: .expression(source: "(str \"Count: \" count)")
+                        ),
+                        ResolvedProp(
+                            name: "size",
+                            value: .number(value: 44),
+                            provenance: .literal(source: "44")
+                        )
+                    ],
+                    activeBranch: nil
+                )
+            ],
+            fullTree: nil
+        )
+        await client.handleServerMessage(.diff(diff: diff))
+        XCTAssertTrue(client.liveNodeOverrides.isEmpty)
+        XCTAssertTrue(client.liveColorTokenOverrides.isEmpty)
+        XCTAssertTrue(client.liveNumberTokenOverrides.isEmpty)
+        XCTAssertEqual(client.snapshot?.revision, 2)
+        XCTAssertEqual(client.snapshot?.state["count"], .int(5))
+        if let updatedTitle = client.snapshot?.tree.findNode(id: "title") {
+            XCTAssertEqual(client.effectiveProps(for: updatedTitle)["size"], .number(value: 44))
+        }
+    }
+
+    // MARK: - MockClipboardCapability Execution Tests
+
+    @MainActor
+    func testMockClipboardCapabilityAndClientRoundtrip() async throws {
+        let mockClipboard = MockClipboardCapability()
+        XCTAssertTrue(mockClipboard.supports(capability: "clipboard/copy"))
+        XCTAssertFalse(mockClipboard.supports(capability: "camera/capture"))
+
+        let directResult = try await mockClipboard.execute(capability: "clipboard/copy", args: [.string("direct-test")])
+        XCTAssertEqual(directResult, .unit)
+        XCTAssertEqual(mockClipboard.lastCopiedText, "direct-test")
+        mockClipboard.reset()
+
+        let client = RefinelDevClient(mockClipboard: mockClipboard)
+        var sentMessages: [ClientMessage] = []
+        client.outgoingMessageHandler = { message in
+            sentMessages.append(message)
+        }
+
+        // Enable mock mode and let async handler flush
+        client.mockCapabilitiesEnabled = true
+        await Task.yield()
+        XCTAssertEqual(sentMessages.last, .setMockMode(enabled: true))
+
+        // Server requests clipboard/copy
+        await client.handleServerMessage(
+            .capabilityRequest(requestId: "cap-42", capability: "clipboard/copy", args: [.string("7")])
+        )
+        await Task.yield()
+
+        XCTAssertEqual(mockClipboard.copiedTexts, ["7"])
+        XCTAssertEqual(
+            sentMessages.last,
+            .capabilityResult(requestId: "cap-42", ok: true, value: .unit, error: nil)
+        )
+
+        // Unsupported capability reports error cleanly
+        await client.handleServerMessage(
+            .capabilityRequest(requestId: "cap-99", capability: "gps/read", args: [])
+        )
+        await Task.yield()
+
+        if case .capabilityResult(let reqID, let ok, let val, let error) = sentMessages.last {
+            XCTAssertEqual(reqID, "cap-99")
+            XCTAssertFalse(ok)
+            XCTAssertNil(val)
+            XCTAssertNotNil(error)
+        } else {
+            XCTFail("Expected capabilityResult error message")
+        }
+    }
+
+    // MARK: - Dual Edit-Mode, Popover Geometry, and Presentation Tests
+
+    @MainActor
+    func testEditModeSourcesAndMomentaryOptionHoldKeepsSelection() async {
+        let client = RefinelDevClient()
+        var sentMessages: [ClientMessage] = []
+        client.outgoingMessageHandler = { message in
+            sentMessages.append(message)
+        }
+
+        let snap = makeSampleSnapshot(count: 3)
+        await client.handleServerMessage(.snapshot(snapshot: snap, source: "(app CounterApp ...)"))
+
+        XCTAssertFalse(client.isPinnedEditMode)
+        XCTAssertFalse(client.isOptionKeyHeld)
+        XCTAssertFalse(client.isEditMode)
+
+        // Hold Option to enter momentary edit mode
+        client.isOptionKeyHeld = true
+        XCTAssertTrue(client.isEditMode)
+        XCTAssertFalse(client.isPinnedEditMode)
+
+        // Select a node while holding Option
+        client.selectNode("title")
+        XCTAssertEqual(client.selectedNodeID, "title")
+
+        // Release Option: returns to Run Mode while preserving selectedNodeID so popover stays open
+        client.isOptionKeyHeld = false
+        XCTAssertFalse(client.isEditMode)
+        XCTAssertEqual(client.selectedNodeID, "title")
+        XCTAssertEqual(client.selectedNode?.id, "title")
+
+        // Pin Edit Mode (switch / Cmd+E)
+        client.togglePinnedEditMode()
+        XCTAssertTrue(client.isPinnedEditMode)
+        XCTAssertTrue(client.isEditMode)
+
+        // Option press + release while pinned keeps Edit Mode active
+        client.isOptionKeyHeld = true
+        XCTAssertTrue(client.isEditMode)
+        client.isOptionKeyHeld = false
+        XCTAssertTrue(client.isEditMode)
+
+        // Unpin Edit Mode; selection remains open until explicitly dismissed
+        client.togglePinnedEditMode()
+        XCTAssertFalse(client.isPinnedEditMode)
+        XCTAssertFalse(client.isEditMode)
+        XCTAssertEqual(client.selectedNodeID, "title")
+
+        // Dismiss inspector cleanly
+        client.selectNode(nil)
+        XCTAssertNil(client.selectedNodeID)
+        await Task.yield()
+        XCTAssertEqual(sentMessages.last, .selectNode(nodeId: nil, property: nil, aiRequest: nil))
+    }
+
+    func testPopoverAnchorPlacementRightFlipLeftAndClamping() {
+        let canvas = CGSize(width: 920, height: 620)
+        let popover = CGSize(width: 310, height: 460)
+        let spacing: CGFloat = 12
+        let margin: CGFloat = 12
+        let topMargin: CGFloat = 54
+
+        // 1. Places to the right of an element when space allows
+        let centerNode = CGRect(x: 200, y: 240, width: 140, height: 44)
+        let rightPlacement = RefinelPopoverLayout.placement(
+            anchorFrame: centerNode,
+            canvasSize: canvas,
+            popoverSize: popover,
+            dragOffset: .zero,
+            spacing: spacing,
+            margin: margin,
+            topMargin: topMargin
+        )
+        XCTAssertEqual(rightPlacement.origin.x, centerNode.maxX + spacing, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(rightPlacement.origin.y, topMargin)
+        XCTAssertLessThanOrEqual(rightPlacement.origin.y + popover.height, canvas.height - margin)
+        XCTAssertEqual(rightPlacement.clampedDragOffset, .zero)
+
+        // 2. Flips to the left when right side would overflow canvas width
+        let nearRightNode = CGRect(x: 640, y: 240, width: 220, height: 44)
+        let leftPlacement = RefinelPopoverLayout.placement(
+            anchorFrame: nearRightNode,
+            canvasSize: canvas,
+            popoverSize: popover,
+            dragOffset: .zero,
+            spacing: spacing,
+            margin: margin,
+            topMargin: topMargin
+        )
+        XCTAssertEqual(leftPlacement.origin.x, nearRightNode.minX - popover.width - spacing, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(leftPlacement.origin.x, margin)
+
+        // 3. Clamps excessive drag offsets strictly inside visible canvas bounds
+        let draggedTopLeft = RefinelPopoverLayout.placement(
+            anchorFrame: centerNode,
+            canvasSize: canvas,
+            popoverSize: popover,
+            dragOffset: CGSize(width: -1500, height: -1500),
+            spacing: spacing,
+            margin: margin,
+            topMargin: topMargin
+        )
+        XCTAssertEqual(draggedTopLeft.origin.x, margin, accuracy: 0.001)
+        XCTAssertEqual(draggedTopLeft.origin.y, topMargin, accuracy: 0.001)
+        XCTAssertEqual(
+            rightPlacement.origin.x + draggedTopLeft.clampedDragOffset.width,
+            draggedTopLeft.origin.x,
+            accuracy: 0.001
+        )
+
+        let draggedBottomRight = RefinelPopoverLayout.placement(
+            anchorFrame: centerNode,
+            canvasSize: canvas,
+            popoverSize: popover,
+            dragOffset: CGSize(width: 2000, height: 2000),
+            spacing: spacing,
+            margin: margin,
+            topMargin: topMargin
+        )
+        XCTAssertEqual(draggedBottomRight.origin.x, canvas.width - popover.width - margin, accuracy: 0.001)
+        XCTAssertEqual(draggedBottomRight.origin.y, canvas.height - popover.height - margin, accuracy: 0.001)
+
+        // 4. Clamps safely when neither side fits on a narrow canvas or full-width root node
+        let narrowCanvas = CGSize(width: 500, height: 420)
+        let narrowPopover = RefinelPopoverLayout.popoverSize(
+            canvasSize: narrowCanvas,
+            preferredWidth: 310,
+            maxHeight: 520,
+            margin: margin,
+            topMargin: topMargin
+        )
+        XCTAssertEqual(narrowPopover.width, 310, accuracy: 0.001)
+        XCTAssertEqual(narrowPopover.height, narrowCanvas.height - topMargin - margin, accuracy: 0.001)
+
+        let rightEdgeNarrowNode = CGRect(x: 320, y: 150, width: 160, height: 40)
+        let clampedNarrow = RefinelPopoverLayout.placement(
+            anchorFrame: rightEdgeNarrowNode,
+            canvasSize: narrowCanvas,
+            popoverSize: narrowPopover,
+            spacing: spacing,
+            margin: margin,
+            topMargin: topMargin
+        )
+        XCTAssertEqual(clampedNarrow.origin.x, margin, accuracy: 0.001)
+
+        let fullWidthRoot = CGRect(x: 0, y: 0, width: canvas.width, height: canvas.height)
+        let rootPlacement = RefinelPopoverLayout.placement(
+            anchorFrame: fullWidthRoot,
+            canvasSize: canvas,
+            popoverSize: popover,
+            spacing: spacing,
+            margin: margin,
+            topMargin: topMargin
+        )
+        XCTAssertEqual(rootPlacement.origin.x, canvas.width - popover.width - margin, accuracy: 0.001)
+
+        // 5. Fallback with nil anchorFrame stays cleanly inside bounds
+        let fallbackPlacement = RefinelPopoverLayout.placement(
+            anchorFrame: nil,
+            canvasSize: canvas,
+            popoverSize: popover,
+            spacing: spacing,
+            margin: margin,
+            topMargin: topMargin
+        )
+        XCTAssertEqual(fallbackPlacement.origin.x, canvas.width - popover.width - margin, accuracy: 0.001)
+        XCTAssertEqual(fallbackPlacement.origin.y, topMargin, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testInspectorPresentationSwitchingAndColorSchemeCycle() {
+        let client = RefinelDevClient()
+        XCTAssertEqual(client.inspectorPresentation, .popover)
+
+        client.toggleInspectorPresentation()
+        XCTAssertEqual(client.inspectorPresentation, .sidePanel)
+
+        client.toggleInspectorPresentation()
+        XCTAssertEqual(client.inspectorPresentation, .popover)
+
+        client.inspectorPresentation = .sidePanel
+        XCTAssertEqual(client.inspectorPresentation, .sidePanel)
+        XCTAssertEqual(RefinelInspectorPresentation.allCases, [.popover, .sidePanel])
+
+        XCTAssertEqual(RefinelColorSchemePreference.system.next, .light)
+        XCTAssertEqual(RefinelColorSchemePreference.light.next, .dark)
+        XCTAssertEqual(RefinelColorSchemePreference.dark.next, .system)
+    }
+
+    @MainActor
+    func testMotionPrimitivesAndBorderlessSegmentedControlConfiguration() {
+        let modeOptions = [
+            RefinelSegmentedOption(value: "run", title: "操作"),
+            RefinelSegmentedOption(value: "edit", title: "編集")
+        ]
+        XCTAssertEqual(modeOptions.map(\.id), ["run", "edit"])
+
+        var selected: String? = "run"
+        let hudSegmented = RefinelSegmentedControl(
+            options: modeOptions,
+            selection: selected,
+            style: .capsule,
+            expandsEqually: false
+        ) { next in
+            selected = next
+        }
+        XCTAssertEqual(hudSegmented.style, .capsule)
+        XCTAssertEqual(hudSegmented.selection, "run")
+
+        // Supports nil selection cleanly when a custom font is active outside preset keywords
+        let fontSegmented = RefinelSegmentedControl<String>(
+            options: [
+                RefinelSegmentedOption(value: "system", title: "System"),
+                RefinelSegmentedOption(value: "rounded", title: "Rounded"),
+                RefinelSegmentedOption(value: "serif", title: "Serif"),
+                RefinelSegmentedOption(value: "mono", title: "Mono")
+            ],
+            selection: nil,
+            style: .rounded(cornerRadius: 9)
+        ) { _ in }
+        XCTAssertNil(fontSegmented.selection)
+        XCTAssertEqual(fontSegmented.style, .rounded(cornerRadius: 9))
+
+        let defaultSpringStyle = RefinelSpringButtonStyle()
+        XCTAssertFalse(defaultSpringStyle.isAccent)
+        XCTAssertEqual(defaultSpringStyle.pressedScale, 0.965, accuracy: 0.0001)
+
+        let accentSpringStyle = RefinelSpringButtonStyle(shape: Capsule(), isAccent: true)
+        XCTAssertTrue(accentSpringStyle.isAccent)
+
+        // Ensure centralized motion tokens resolve cleanly on MainActor
+        _ = RefinelMotion.segmentedSpring
+        _ = RefinelMotion.pressSpring
+        _ = RefinelMotion.popoverPresentationSpring
+        _ = RefinelMotion.popoverAnchorSpring
+        _ = RefinelMotion.selectionSnappy
+        _ = RefinelMotion.toastSpring
+        _ = RefinelMotion.comparisonSpring
+        _ = RefinelMotion.popoverTransition
+        _ = RefinelMotion.selectionPillTransition
+        _ = RefinelMotion.toastTransition
+        _ = RefinelMotion.comparisonTransition
+
+        let steppedSlider = RefinelSteppedTrackSlider(
+            stepCount: 6,
+            selectedIndex: 2,
+            onStepChanged: { _ in },
+            onCommit: { _ in }
+        )
+        XCTAssertEqual(steppedSlider.stepCount, 6)
+        XCTAssertEqual(steppedSlider.selectedIndex, 2)
+        XCTAssertEqual(RefinelPopoverLayout.defaultWidth, 336, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testOptInUITestEnvironmentConfiguration() async {
+        // 1. Empty environment must have zero effect on defaults
+        let cleanClient = RefinelDevClient()
+        cleanClient.applyUITestEnvironment([:])
+        XCTAssertEqual(cleanClient.colorSchemeOverride, .system)
+        XCTAssertEqual(cleanClient.inspectorPresentation, .popover)
+        XCTAssertFalse(cleanClient.isPinnedEditMode)
+        XCTAssertNil(cleanClient.selectedNodeID)
+        XCTAssertNil(cleanClient.uiTestScrollTarget)
+
+        // 2. Populated UI test environment configures scheme, presentation, scroll target, and deferred selection
+        let testClient = RefinelDevClient()
+        var sentMessages: [ClientMessage] = []
+        testClient.outgoingMessageHandler = { message in
+            sentMessages.append(message)
+        }
+
+        testClient.applyUITestEnvironment([
+            "REFINEL_UI_TEST_SCHEME": "light",
+            "REFINEL_UI_TEST_PRESENTATION": "side-panel",
+            "REFINEL_UI_TEST_SELECT": "title",
+            "REFINEL_UI_TEST_SCROLL_TO": "ai_request"
+        ])
+        XCTAssertEqual(testClient.colorSchemeOverride, .light)
+        XCTAssertEqual(testClient.inspectorPresentation, .sidePanel)
+        XCTAssertTrue(testClient.isPinnedEditMode)
+        XCTAssertEqual(testClient.uiTestScrollTarget, "ai_request")
+        XCTAssertNil(testClient.selectedNodeID)
+
+        // Deferred selection activates automatically upon first snapshot
+        let snapshot = makeSampleSnapshot(count: 1)
+        await testClient.handleServerMessage(.snapshot(snapshot: snapshot, source: "(app ...)"))
+        await Task.yield()
+        XCTAssertEqual(testClient.selectedNodeID, "title")
+        XCTAssertEqual(sentMessages.last, .selectNode(nodeId: "title", property: nil, aiRequest: nil))
+
+        // Subsequent dismissal is not overridden by future snapshots
+        testClient.selectNode(nil)
+        await testClient.handleServerMessage(.snapshot(snapshot: snapshot, source: "(app ...)"))
+        XCTAssertNil(testClient.selectedNodeID)
+    }
+
+    // MARK: - Protocol v7 Tests (Icon, UsageCounts, PreviewPatch, SelectionSync, DragLock, Layout Rewrites)
+
+    func testProtocolV7IconUsageCountsAndLayoutRewritesWireFormat() throws {
+        // 1. ResolvedPropValue.icon wire format + SF Symbols mapping
+        let iconProp = ResolvedPropValue.icon(name: "copy")
+        let iconJSON = try jsonObject(for: iconProp)
+        XCTAssertEqual(iconJSON["type"] as? String, "icon")
+        XCTAssertEqual(iconJSON["name"] as? String, "copy")
+        let decodedIcon = try decoder.decode(ResolvedPropValue.self, from: try encoder.encode(iconProp))
+        XCTAssertEqual(decodedIcon, .icon(name: "copy"))
+
+        XCTAssertEqual(RefinelIcons.sfSymbolName(for: "copy"), "doc.on.doc")
+        XCTAssertEqual(RefinelIcons.sfSymbolName(for: ":icon/plus"), "plus")
+        XCTAssertEqual(RefinelIcons.sfSymbolName(for: "check"), "checkmark")
+        XCTAssertEqual(RefinelIcons.sfSymbolName(for: "trash"), "trash")
+        XCTAssertEqual(RefinelIcons.sfSymbolName(for: "edit"), "pencil")
+        XCTAssertEqual(RefinelIcons.sfSymbolName(for: "search"), "magnifyingglass")
+        XCTAssertEqual(RefinelIcons.sfSymbolName(for: "settings"), "gearshape")
+        XCTAssertEqual(RefinelIcons.sfSymbolName(for: "close"), "xmark")
+        XCTAssertEqual(RefinelIcons.sfSymbolName(for: "arrow-right"), "arrow.right")
+        XCTAssertEqual(RefinelIcons.sfSymbolName(for: "sparkles"), "sparkles")
+        XCTAssertEqual(RefinelIcons.sfSymbolName(for: "refresh"), "arrow.clockwise")
+        XCTAssertEqual(RefinelIcons.sfSymbolName(for: "share"), "square.and.arrow.up")
+        XCTAssertEqual(RefinelIcons.sfSymbolName(for: "heart"), "heart")
+        XCTAssertEqual(RefinelIcons.sfSymbolName(for: "star"), "star")
+        XCTAssertEqual(RefinelIcons.sfSymbolName(for: "info"), "info.circle")
+
+        // 2. TokensSnapshot.usageCounts decodes `usage_counts` and defaults to empty when absent
+        let tokensWithUsageJSON = """
+        {
+            "colors": [{ "name": "primary", "light": "#2563EB", "dark": "#60A5FA" }],
+            "spaces": [{ "name": "md", "value": 16 }],
+            "radii": [{ "name": "md", "value": 12 }],
+            "usage_counts": { ":color/primary": 3, ":space/md": 2 }
+        }
+        """
+        let decodedTokens = try decoder.decode(TokensSnapshot.self, from: Data(tokensWithUsageJSON.utf8))
+        XCTAssertEqual(decodedTokens.usageCounts[":color/primary"], 3)
+        XCTAssertEqual(decodedTokens.usageCount(forTokenRef: ":color/primary", category: "color", tokenName: "primary"), 3)
+        XCTAssertEqual(decodedTokens.usageCount(forTokenRef: ":space/md", category: "space", tokenName: "md"), 2)
+
+        let legacyTokensJSON = """
+        {
+            "colors": [],
+            "spaces": [],
+            "radii": []
+        }
+        """
+        let decodedLegacyTokens = try decoder.decode(TokensSnapshot.self, from: Data(legacyTokensJSON.utf8))
+        XCTAssertTrue(decodedLegacyTokens.usageCounts.isEmpty)
+
+        // 3. RewriteOp v7 variants (set_node_prop_icon, toggle_stack_axis, move_node)
+        let v7Ops: [RewriteOp] = [
+            .setNodePropIcon(nodeId: "copy_btn", prop: "icon", iconRef: ":icon/copy"),
+            .toggleStackAxis(nodeId: "controls_row"),
+            .moveNode(nodeId: "copy_btn", targetParentId: "home", index: 1)
+        ]
+        for op in v7Ops {
+            let roundtripped = try decoder.decode(RewriteOp.self, from: try encoder.encode(op))
+            XCTAssertEqual(roundtripped, op)
+        }
+
+        let iconOpJSON = try jsonObject(for: v7Ops[0])
+        XCTAssertEqual(iconOpJSON["op"] as? String, "set_node_prop_icon")
+        XCTAssertEqual(iconOpJSON["node_id"] as? String, "copy_btn")
+        XCTAssertEqual(iconOpJSON["prop"] as? String, "icon")
+        XCTAssertEqual(iconOpJSON["icon_ref"] as? String, ":icon/copy")
+
+        let toggleOpJSON = try jsonObject(for: v7Ops[1])
+        XCTAssertEqual(toggleOpJSON["op"] as? String, "toggle_stack_axis")
+        XCTAssertEqual(toggleOpJSON["node_id"] as? String, "controls_row")
+
+        let moveOpJSON = try jsonObject(for: v7Ops[2])
+        XCTAssertEqual(moveOpJSON["op"] as? String, "move_node")
+        XCTAssertEqual(moveOpJSON["node_id"] as? String, "copy_btn")
+        XCTAssertEqual(moveOpJSON["target_parent_id"] as? String, "home")
+        XCTAssertEqual(moveOpJSON["index"] as? Int, 1)
+    }
+
+    func testProtocolV7PreviewPatchSelectionSyncAndDragLockWireFormat() throws {
+        let overlay = RefinelPreviewOverlay(
+            nodeOverrides: [
+                "title": [
+                    "size": .number(value: 36),
+                    "icon": .icon(name: "sparkles")
+                ]
+            ],
+            colorTokenOverrides: [
+                "primary": RefinelColorPair(light: "#10B981", dark: "#34D399")
+            ],
+            numberTokenOverrides: [
+                "space/md": 24
+            ]
+        )
+
+        // Verify ClientMessage v7 wire format (flattened PreviewOverlay!)
+        let clientMessages: [ClientMessage] = [
+            .previewPatch(overlay),
+            .clearPreview,
+            .setDragLock(active: true),
+            .setDragLock(active: false)
+        ]
+        for message in clientMessages {
+            let roundtripped = try decoder.decode(ClientMessage.self, from: try encoder.encode(message))
+            XCTAssertEqual(roundtripped, message)
+        }
+
+        let clientPatchJSON = try jsonObject(for: ClientMessage.previewPatch(overlay))
+        XCTAssertEqual(clientPatchJSON["type"] as? String, "preview_patch")
+        XCTAssertNotNil(clientPatchJSON["node_overrides"])
+        XCTAssertNotNil(clientPatchJSON["color_token_overrides"])
+        XCTAssertNotNil(clientPatchJSON["number_token_overrides"])
+        XCTAssertNil(clientPatchJSON["overlay"])
+
+        let dragLockJSON = try jsonObject(for: ClientMessage.setDragLock(active: true))
+        XCTAssertEqual(dragLockJSON["type"] as? String, "set_drag_lock")
+        XCTAssertEqual(dragLockJSON["active"] as? Bool, true)
+
+        let clearClientJSON = try jsonObject(for: ClientMessage.clearPreview)
+        XCTAssertEqual(clearClientJSON["type"] as? String, "clear_preview")
+
+        // Verify ServerMessage v7 wire format
+        let selection = RefinelSelectionState(
+            nodeId: "copy_btn",
+            nodeKind: "button",
+            screen: "Home",
+            property: "bg",
+            aiRequest: "Make it rounder",
+            props: [
+                ResolvedProp(
+                    name: "icon",
+                    value: .icon(name: "copy"),
+                    provenance: .literal(source: ":icon/copy")
+                )
+            ]
+        )
+        let serverMessages: [ServerMessage] = [
+            .previewPatch(overlay),
+            .clearPreview,
+            .selectionSync(selection: selection),
+            .selectionSync(selection: nil),
+            .dragLockState(active: true)
+        ]
+        for message in serverMessages {
+            let roundtripped = try decoder.decode(ServerMessage.self, from: try encoder.encode(message))
+            XCTAssertEqual(roundtripped, message)
+        }
+
+        let selectionSyncJSON = try jsonObject(for: ServerMessage.selectionSync(selection: selection))
+        XCTAssertEqual(selectionSyncJSON["type"] as? String, "selection_sync")
+        let selDict = try XCTUnwrap(selectionSyncJSON["selection"] as? [String: Any])
+        XCTAssertEqual(selDict["node_id"] as? String, "copy_btn")
+        XCTAssertEqual(selDict["node_kind"] as? String, "button")
+
+        let dragStateJSON = try jsonObject(for: ServerMessage.dragLockState(active: true))
+        XCTAssertEqual(dragStateJSON["type"] as? String, "drag_lock_state")
+        XCTAssertEqual(dragStateJSON["active"] as? Bool, true)
+    }
+
+    @MainActor
+    func testClientRemotePreviewPatchSelectionSyncDragLockAndLayoutRewrites() async {
+        let client = RefinelDevClient()
+        var sent: [ClientMessage] = []
+        client.outgoingMessageHandler = { message in
+            sent.append(message)
+        }
+
+        let snapshot = makeSampleSnapshot(count: 9)
+        await client.handleServerMessage(.snapshot(snapshot: snapshot, source: "(app CounterApp ...)"))
+        XCTAssertEqual(client.snapshot?.state["count"], .int(9))
+
+        // 1. Incoming PreviewPatch updates effective props at 60fps WITHOUT losing runtime state
+        let remoteOverlay = RefinelPreviewOverlay(
+            nodeOverrides: [
+                "title": ["size": .number(value: 42)]
+            ],
+            colorTokenOverrides: [
+                "primary": RefinelColorPair(light: "#7C3AED", dark: "#A78BFA")
+            ],
+            numberTokenOverrides: [
+                "space/md": 32
+            ]
+        )
+        await client.handleServerMessage(.previewPatch(remoteOverlay))
+
+        if let title = client.snapshot?.tree.findNode(id: "title"),
+           let copyBtn = client.snapshot?.tree.findNode(id: "copy_btn"),
+           let home = client.snapshot?.tree.findNode(id: "home") {
+            XCTAssertEqual(client.effectiveProps(for: title)["size"], .number(value: 42))
+            XCTAssertEqual(client.effectiveProps(for: copyBtn)["bg"], .color(light: "#7C3AED", dark: "#A78BFA"))
+            XCTAssertEqual(client.effectiveProps(for: home)["gap"], .number(value: 32))
+        } else {
+            XCTFail("Expected sample tree nodes")
+        }
+        // Runtime state remains preserved!
+        XCTAssertEqual(client.snapshot?.state["count"], .int(9))
+
+        // Local override takes precedence over remote override
+        client.setLiveNodePropOverride(nodeID: "title", prop: "size", value: .number(value: 50))
+        if let title = client.snapshot?.tree.findNode(id: "title") {
+            XCTAssertEqual(client.effectiveProps(for: title)["size"], .number(value: 50))
+        }
+
+        // ClearPreview clears remote overrides without disturbing runtime state
+        await client.handleServerMessage(.clearPreview)
+        XCTAssertTrue(client.remotePreviewOverrides.isEmpty)
+        if let copyBtn = client.snapshot?.tree.findNode(id: "copy_btn") {
+            XCTAssertEqual(client.effectiveProps(for: copyBtn)["bg"], .color(light: "#2563EB", dark: "#60A5FA"))
+        }
+        XCTAssertEqual(client.snapshot?.state["count"], .int(9))
+
+        // 2. SelectionSync updates selection cleanly without echoing .selectNode back
+        let synced = RefinelSelectionState(
+            nodeId: "copy_btn",
+            nodeKind: "button",
+            screen: "Home",
+            property: "bg",
+            aiRequest: nil,
+            props: []
+        )
+        await client.handleServerMessage(.selectionSync(selection: synced))
+        await Task.yield()
+        XCTAssertEqual(client.selectedNodeID, "copy_btn")
+        XCTAssertEqual(client.selectedProperty, "bg")
+        XCTAssertTrue(sent.isEmpty)
+
+        await client.handleServerMessage(.selectionSync(selection: nil))
+        XCTAssertNil(client.selectedNodeID)
+        XCTAssertNil(client.selectedProperty)
+
+        // 3. DragLock (remote + local) and live previewPatch broadcast
+        await client.handleServerMessage(.dragLockState(active: true))
+        XCTAssertTrue(client.isRemoteDragLocked)
+        XCTAssertTrue(client.isDragLocked)
+        await client.handleServerMessage(.dragLockState(active: false))
+        XCTAssertFalse(client.isRemoteDragLocked)
+
+        client.setDragLock(true)
+        client.setDragLock(true) // deduped
+        client.setLiveNodePropOverride(nodeID: "title", prop: "size", value: .number(value: 38), broadcast: true)
+        client.setDragLock(false)
+        await Task.yield()
+
+        XCTAssertEqual(sent.filter { $0 == .setDragLock(active: true) }.count, 1)
+        XCTAssertEqual(sent.filter { $0 == .setDragLock(active: false) }.count, 1)
+        XCTAssertTrue(sent.contains { message in
+            if case .previewPatch(let overlay) = message {
+                return overlay.nodeOverrides["title"]?["size"] == .number(value: 38)
+            }
+            return false
+        })
+
+        // 4. Layout rewrite helpers (ToggleStackAxis & MoveNode)
+        client.toggleStackAxis(nodeID: "home")
+        client.moveNode(nodeID: "copy_btn", targetParentID: "home", index: 0)
+        await Task.yield()
+
+        XCTAssertTrue(sent.contains(.commitEdit(ops: [.toggleStackAxis(nodeId: "home")])))
+        XCTAssertTrue(sent.contains(.commitEdit(ops: [.moveNode(nodeId: "copy_btn", targetParentId: "home", index: 0)])))
+    }
+
+    // MARK: - Fixtures
+
+    private func jsonObject<T: Encodable>(for value: T) throws -> [String: Any] {
+        let data = try encoder.encode(value)
+        let raw = try JSONSerialization.jsonObject(with: data)
+        return try XCTUnwrap(raw as? [String: Any])
+    }
+
+    private func makeSampleSnapshot(count: Int64) -> RuntimeSnapshot {
+        let tokens = TokensSnapshot(
+            colors: [
+                ColorTokenSnapshot(name: "bg", light: "#F8FAFC", dark: "#0F172A"),
+                ColorTokenSnapshot(name: "surface", light: "#FFFFFF", dark: "#1E293B"),
+                ColorTokenSnapshot(name: "primary", light: "#2563EB", dark: "#60A5FA"),
+                ColorTokenSnapshot(name: "on-accent", light: "#FFFFFF", dark: "#0F172A")
+            ],
+            spaces: [
+                NumberTokenSnapshot(name: "sm", value: 8),
+                NumberTokenSnapshot(name: "md", value: 16),
+                NumberTokenSnapshot(name: "lg", value: 24)
+            ],
+            radii: [
+                NumberTokenSnapshot(name: "md", value: 12)
+            ]
+        )
+
+        let tree = RenderNode(
+            id: "home",
+            kind: "vstack",
+            props: [
+                ResolvedProp(
+                    name: "gap",
+                    value: .number(value: 16),
+                    provenance: .token(tokenRef: ":space/md", category: "space", tokenName: "md")
+                ),
+                ResolvedProp(
+                    name: "padding",
+                    value: .number(value: 24),
+                    provenance: .token(tokenRef: ":space/lg", category: "space", tokenName: "lg")
+                ),
+                ResolvedProp(
+                    name: "bg",
+                    value: .color(light: "#F8FAFC", dark: "#0F172A"),
+                    provenance: .token(tokenRef: ":color/bg", category: "color", tokenName: "bg")
+                )
+            ],
+            children: [
+                RenderNode(
+                    id: "title",
+                    kind: "text",
+                    props: [
+                        ResolvedProp(
+                            name: "value",
+                            value: .string(value: "Count: \(count)"),
+                            provenance: .expression(source: "(str \"Count: \" count)")
+                        ),
+                        ResolvedProp(
+                            name: "size",
+                            value: .number(value: 28),
+                            provenance: .literal(source: "28")
+                        ),
+                        ResolvedProp(
+                            name: "weight",
+                            value: .keyword(value: "bold"),
+                            provenance: .literal(source: ":bold")
+                        )
+                    ]
+                ),
+                RenderNode(
+                    id: "accent_dot",
+                    kind: "box",
+                    props: [
+                        ResolvedProp(
+                            name: "bg",
+                            value: .color(light: "#2563EB", dark: "#60A5FA"),
+                            provenance: .token(tokenRef: ":color/primary", category: "color", tokenName: "primary")
+                        )
+                    ]
+                ),
+                RenderNode(
+                    id: "copy_btn",
+                    kind: "button",
+                    props: [
+                        ResolvedProp(
+                            name: "label",
+                            value: .string(value: "Copy"),
+                            provenance: .literal(source: "\"Copy\"")
+                        ),
+                        ResolvedProp(
+                            name: "bg",
+                            value: .color(light: "#2563EB", dark: "#60A5FA"),
+                            provenance: .token(tokenRef: ":color/primary", category: "color", tokenName: "primary")
+                        ),
+                        ResolvedProp(
+                            name: "on-tap",
+                            value: .action(name: "copy-count"),
+                            provenance: .literal(source: "(call copy-count)")
+                        )
+                    ]
+                )
+            ]
+        )
+
+        return RuntimeSnapshot(
+            appName: "CounterApp",
+            screen: "Home",
+            tokens: tokens,
+            capabilities: ["clipboard/copy"],
+            state: [
+                "count": .int(count),
+                "copied": .bool(false)
+            ],
+            tree: tree,
+            revision: 1
+        )
+    }
+}

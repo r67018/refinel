@@ -1,11 +1,11 @@
 /target
-/swift/FixirDevKit/.build
-/swift/FixirDevKit/.swiftpm
+/swift/RefinelDevKit/.build
+/swift/RefinelDevKit/.swiftpm
 /swift/CounterRelease/.build
 /swift/CounterRelease/.swiftpm
-/android/FixirDevKit/.gradle
-/android/FixirDevKit/build
-/android/FixirDevKit/*/build
+/android/RefinelDevKit/.gradle
+/android/RefinelDevKit/build
+/android/RefinelDevKit/*/build
 local.properties
 .DS_Store
 .direnv

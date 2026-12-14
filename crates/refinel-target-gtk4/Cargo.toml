@@ -1,0 +1,8 @@
+[package]
+name = "refinel-target-gtk4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+refinel-core = { path = "../refinel-core" }

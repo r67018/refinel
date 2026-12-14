@@ -1,15 +1,15 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/fixir-core",
-    "crates/fixir-server",
-    "crates/fixir-studio",
-    "crates/fixir-cli",
-    "crates/fixir-target-swiftui",
-    "crates/fixir-target-web",
-    "crates/fixir-target-compose",
-    "crates/fixir-target-winui3",
-    "crates/fixir-target-gtk4",
+    "crates/refinel-core",
+    "crates/refinel-server",
+    "crates/refinel-studio",
+    "crates/refinel-cli",
+    "crates/refinel-target-swiftui",
+    "crates/refinel-target-web",
+    "crates/refinel-target-compose",
+    "crates/refinel-target-winui3",
+    "crates/refinel-target-gtk4",
 ]
 
 [workspace.package]

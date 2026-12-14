@@ -1,0 +1,1409 @@
+use crate::backend::{InspectorPresentation, StudioClientState};
+use crate::fonts::FontCatalog;
+use crate::icons::{Icon, lucide_icon};
+use crate::motion::MotionStore;
+use crate::text_input::StudioTextInput;
+use crate::theme::ResolvedTheme;
+use crate::widgets::{self, SegmentStyle};
+use refinel_server::{
+    AiBackendKind, AiConfig, ApiEndpointPreset, ChatRole, CliPreset, STANDARD_EFFORT_LEVELS,
+    ToolExecutionRecord, ToolRunStatus,
+};
+use gpui::{
+    AnyElement, Entity, FontWeight, MouseButton, Pixels, Point, ScrollHandle, Window, div,
+    prelude::*, px,
+};
+use std::rc::Rc;
+
+pub const CHAT_PANEL_WIDTH: f32 = 356.0;
+
+pub fn clamp_chat_popover_origin(
+    canvas_w: f32,
+    canvas_h: f32,
+    panel_w: f32,
+    panel_h: f32,
+    offset: (f32, f32),
+) -> (f32, f32) {
+    const MARGIN: f32 = 12.0;
+    const DEFAULT_TOP: f32 = 54.0;
+    let max_x = (canvas_w - panel_w - MARGIN).max(MARGIN);
+    let max_y = (canvas_h - panel_h - MARGIN).max(MARGIN);
+    let x = (MARGIN + offset.0).clamp(MARGIN, max_x);
+    let y = (DEFAULT_TOP + offset.1).clamp(MARGIN, max_y);
+    (x, y)
+}
+
+pub struct ChatPanelInputs<'a> {
+    pub chat_input: &'a Entity<StudioTextInput>,
+    pub cli_command: &'a Entity<StudioTextInput>,
+    pub cli_resume: &'a Entity<StudioTextInput>,
+    pub model: &'a Entity<StudioTextInput>,
+    pub api_key: &'a Entity<StudioTextInput>,
+    pub api_base_url: &'a Entity<StudioTextInput>,
+}
+
+pub struct ChatPanelCallbacks {
+    pub on_close: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_toggle_presentation: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_start_popover_drag: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut gpui::App)>,
+    pub on_clear: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_cancel: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_send_prompt: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_toggle_settings: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_select_backend: Rc<dyn Fn(AiBackendKind, &mut Window, &mut gpui::App)>,
+    pub on_select_cli_preset: Rc<dyn Fn(CliPreset, &mut Window, &mut gpui::App)>,
+    pub on_select_api_endpoint: Rc<dyn Fn(ApiEndpointPreset, &mut Window, &mut gpui::App)>,
+    pub on_select_model_preset: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_select_effort: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_refresh_models: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_toggle_key_visibility: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_save_settings: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+}
+
+/// Built-in In-App AI Chat panel rendered either as a draggable floating Popover
+/// or as a left-docked outward Side Panel integrated into the Studio window.
+#[allow(clippy::too_many_arguments)]
+pub fn render_chat_panel(
+    client: &StudioClientState,
+    config_draft: &AiConfig,
+    api_key_visible: bool,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    motion: &mut MotionStore,
+    presentation: InspectorPresentation,
+    panel_width: f32,
+    inputs: &ChatPanelInputs<'_>,
+    scroll_handle: &ScrollHandle,
+    settings_scroll: &ScrollHandle,
+    height: f32,
+    can_send: bool,
+    current_draft: String,
+    callbacks: &ChatPanelCallbacks,
+) -> AnyElement {
+    let is_popover = presentation == InspectorPresentation::Popover;
+    let panel_surface = if is_popover {
+        theme.popover_surface
+    } else {
+        theme.side_panel_surface
+    };
+
+    let on_close = Rc::clone(&callbacks.on_close);
+    let on_toggle_presentation = Rc::clone(&callbacks.on_toggle_presentation);
+    let on_clear = Rc::clone(&callbacks.on_clear);
+    let on_toggle_settings_btn = Rc::clone(&callbacks.on_toggle_settings);
+    let on_toggle_settings_pill = Rc::clone(&callbacks.on_toggle_settings);
+
+    let configured = client.ai_config.is_active_backend_configured();
+    let provider_dot = if configured {
+        theme.status_green
+    } else {
+        theme.status_orange
+    };
+    let provider_label = truncate_badge(&client.ai_config.active_badge_label(), 16);
+
+    let mut header_col = div().flex().flex_col().w_full().flex_shrink_0();
+
+    if is_popover {
+        let on_drag = Rc::clone(&callbacks.on_start_popover_drag);
+        header_col = header_col.child(
+            div()
+                .id("chat_popover_grabber")
+                .w_full()
+                .h(px(16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_grab()
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    cx.stop_propagation();
+                    on_drag(ev.position, window, cx);
+                })
+                .child(
+                    div()
+                        .w(px(34.0))
+                        .h(px(4.0))
+                        .rounded_full()
+                        .bg(theme.grabber_fill),
+                ),
+        );
+    }
+
+    let mut title_area = div()
+        .id("chat_header_title")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(7.0))
+        .flex_1()
+        .min_w_0()
+        .h(px(26.0))
+        .overflow_hidden()
+        .child(lucide_icon(Icon::Sparkles, 14.0, theme.accent))
+        .child(
+            div()
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .whitespace_nowrap()
+                .child(if client.ai_settings_open {
+                    "AI接続設定"
+                } else {
+                    "AI編集"
+                }),
+        );
+
+    if is_popover {
+        let on_drag_title = Rc::clone(&callbacks.on_start_popover_drag);
+        title_area = title_area.cursor_grab().on_mouse_down(
+            MouseButton::Left,
+            move |ev, window, cx| {
+                cx.stop_propagation();
+                on_drag_title(ev.position, window, cx);
+            },
+        );
+    }
+
+    let mut header_actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .flex_shrink_0();
+
+    if !client.ai_settings_open {
+        let hover_bg = theme.control_hover;
+        header_actions = header_actions.child(
+            div()
+                .id("chat_provider_badge")
+                .rounded_full()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle_settings_pill(window, cx);
+                })
+                .child(widgets::status_dot_pill(
+                    provider_dot,
+                    provider_label,
+                    false,
+                    fonts.mono(),
+                    theme,
+                )),
+        );
+    }
+
+    header_actions = header_actions.child(widgets::icon_circle_button(
+        "chat_settings_toggle",
+        Icon::Settings,
+        24.0,
+        client.ai_settings_open,
+        true,
+        theme,
+        move |window, cx| on_toggle_settings_btn(window, cx),
+    ));
+
+    if !client.ai_settings_open && (!client.chat_messages.is_empty() || client.chat_session_active)
+    {
+        header_actions = header_actions.child(widgets::icon_circle_button(
+            "chat_clear",
+            Icon::Trash,
+            24.0,
+            false,
+            true,
+            theme,
+            move |window, cx| on_clear(window, cx),
+        ));
+    }
+
+    let toggle_icon = if is_popover {
+        Icon::SidebarLeft
+    } else {
+        Icon::FloatPanel
+    };
+    header_actions = header_actions.child(widgets::icon_circle_button(
+        "chat_toggle_presentation",
+        toggle_icon,
+        24.0,
+        false,
+        true,
+        theme,
+        move |window, cx| on_toggle_presentation(window, cx),
+    ));
+
+    header_actions = header_actions.child(widgets::icon_circle_button(
+        "chat_close",
+        Icon::CloseX,
+        24.0,
+        false,
+        true,
+        theme,
+        move |window, cx| on_close(window, cx),
+    ));
+
+    let header = header_col.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .w_full()
+            .px(px(14.0))
+            .pt(px(if is_popover { 2.0 } else { 12.0 }))
+            .pb(px(8.0))
+            .child(title_area)
+            .child(header_actions),
+    );
+
+    let mut panel = div()
+        .id("refinel_ai_chat_panel")
+        .flex()
+        .flex_col()
+        .w(px(panel_width))
+        .bg(panel_surface)
+        .when(is_popover, |el| {
+            el.h(px(height))
+                .rounded(px(16.0))
+                .shadow(theme.popover_shadows())
+        })
+        .when(!is_popover, |el| {
+            el.h_full().shadow(theme.left_side_panel_shadows())
+        })
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(header);
+
+    if client.ai_settings_open {
+        panel = panel.child(render_settings_body(
+            client,
+            config_draft,
+            api_key_visible,
+            panel_width,
+            panel_surface,
+            theme,
+            fonts,
+            motion,
+            inputs,
+            settings_scroll,
+            callbacks,
+        ));
+        return panel.into_any_element();
+    }
+
+    // Selected element & active session context strip (single clean horizontal row)
+    let has_selected = client.selected_node().is_some();
+    if has_selected || client.chat_session_active {
+        let mut ctx_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(14.0))
+            .pb(px(8.0));
+
+        if let Some(node) = client.selected_node() {
+            ctx_row = ctx_row.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(20.0))
+                    .px(px(8.0))
+                    .rounded_full()
+                    .bg(theme.badge_fill)
+                    .child(lucide_icon(
+                        Icon::for_node_kind(&node.kind),
+                        11.0,
+                        theme.text_secondary,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .child(node.id.clone()),
+                    ),
+            );
+        }
+
+        if client.chat_session_active {
+            ctx_row = ctx_row.child(widgets::status_dot_pill(
+                theme.accent,
+                "会話継続中",
+                false,
+                fonts.mono(),
+                theme,
+            ));
+        }
+
+        panel = panel.child(ctx_row);
+    }
+
+    // Scrollable message history (explicit panel width + min_w_0 prevents Taffy MinContent text overflow)
+    let user_bubble_max_w = (panel_width - 94.0).max(150.0);
+    let assistant_card_w = (panel_width - 52.0).max(180.0);
+    let mut messages_inner = div()
+        .flex()
+        .flex_col()
+        .w(px(panel_width))
+        .max_w(px(panel_width))
+        .min_w_0()
+        .overflow_hidden()
+        .px(px(12.0))
+        .py(px(6.0))
+        .gap(px(8.0));
+
+    if client.chat_messages.is_empty() && !client.chat_busy {
+        let mut empty = div()
+            .w_full()
+            .py(px(28.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .child(lucide_icon(Icon::Sparkles, 22.0, theme.text_secondary))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(theme.text_secondary)
+                    .child("デザイン変更を指示"),
+            );
+
+        if !configured {
+            let open_settings = Rc::clone(&callbacks.on_toggle_settings);
+            empty = empty.child(widgets::pill_button(
+                "chat_empty_open_settings",
+                "接続設定を開く",
+                Some(Icon::Settings),
+                true,
+                true,
+                true,
+                None,
+                28.0,
+                11.5,
+                theme,
+                move |window, cx| open_settings(window, cx),
+            ));
+        }
+        messages_inner = messages_inner.child(empty);
+    } else {
+        for msg in &client.chat_messages {
+            let is_user = msg.role == ChatRole::User;
+            let bubble = if is_user {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_shrink()
+                            .max_w(px(user_bubble_max_w))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .px(px(11.0))
+                            .py(px(8.0))
+                            .rounded(px(12.0))
+                            .bg(theme.accent)
+                            .shadow(theme.pill_shadows())
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_normal()
+                                    .text_size(px(12.5))
+                                    .line_height(px(17.5))
+                                    .text_color(theme.on_accent)
+                                    .child(msg.content.clone()),
+                            ),
+                    )
+            } else {
+                let mut card = div()
+                    .w(px(assistant_card_w))
+                    .max_w(px(assistant_card_w))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .px(px(11.0))
+                    .py(px(9.0))
+                    .rounded(px(12.0))
+                    .bg(theme.card_surface)
+                    .shadow(theme.card_shadows(false));
+
+                if !msg.tool_calls.is_empty() {
+                    card = card.child(render_tool_pills(&msg.tool_calls, fonts, theme));
+                } else if let Some(ref summary) = msg.tool_summary {
+                    let display_summary = format_designer_tool_summary(summary);
+                    if !display_summary.is_empty() {
+                        card = card.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_row()
+                                .child(widgets::status_dot_pill(
+                                    theme.status_green,
+                                    truncate_badge(&display_summary, 28),
+                                    false,
+                                    fonts.mono(),
+                                    theme,
+                                )),
+                        );
+                    }
+                }
+
+                card = card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_normal()
+                        .text_size(px(12.5))
+                        .line_height(px(17.5))
+                        .text_color(theme.text_primary)
+                        .child(msg.content.clone()),
+                );
+
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .justify_start()
+                    .child(card)
+            };
+            messages_inner = messages_inner.child(bubble);
+        }
+    }
+
+    // Live streaming card with real-time text & active tool status pills
+    if client.chat_busy {
+        let mut live_card = div()
+            .w(px(assistant_card_w))
+            .max_w(px(assistant_card_w))
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .px(px(11.0))
+            .py(px(9.0))
+            .rounded(px(12.0))
+            .bg(theme.card_surface)
+            .shadow(theme.card_shadows(false));
+
+        if !client.chat_active_tools.is_empty() {
+            live_card = live_card.child(render_tool_pills(&client.chat_active_tools, fonts, theme));
+        }
+
+        let live_text = if client.chat_streaming_text.trim().is_empty() {
+            if client.chat_active_tools.is_empty() {
+                "応答を待機中..."
+            } else {
+                "デザインを更新中..."
+            }
+        } else {
+            client.chat_streaming_text.as_str()
+        };
+
+        live_card = live_card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_normal()
+                .text_size(px(12.5))
+                .line_height(px(17.5))
+                .text_color(if client.chat_streaming_text.trim().is_empty() {
+                    theme.text_secondary
+                } else {
+                    theme.text_primary
+                })
+                .child(live_text.to_string()),
+        );
+
+        messages_inner = messages_inner.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .justify_start()
+                .child(live_card),
+        );
+    }
+
+    let messages_col = div()
+        .id("ai_chat_messages_scroll")
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .w_full()
+        .overflow_y_scroll()
+        .track_scroll(scroll_handle)
+        .child(messages_inner);
+
+    // Composer row + icon-only Send / Stop circular button
+    let on_send_btn = Rc::clone(&callbacks.on_send_prompt);
+    let on_cancel_btn = Rc::clone(&callbacks.on_cancel);
+
+    let action_btn = if client.chat_busy {
+        div()
+            .id("chat_cancel_btn")
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded_full()
+            .bg(theme.status_red)
+            .shadow(theme.pill_shadows())
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_cancel_btn(window, cx);
+            })
+            .child(lucide_icon(Icon::StopSquare, 13.0, theme.on_accent))
+            .into_any_element()
+    } else {
+        let mut btn = div()
+            .id("chat_send_btn")
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded_full()
+            .bg(if can_send {
+                theme.accent
+            } else {
+                theme.control_disabled
+            })
+            .child(lucide_icon(
+                Icon::ArrowUp,
+                14.5,
+                if can_send {
+                    theme.on_accent
+                } else {
+                    theme.text_tertiary
+                },
+            ));
+        if can_send {
+            let hover_bg = theme.accent_hover;
+            btn = btn
+                .shadow(theme.pill_shadows())
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    let trimmed = current_draft.trim().to_string();
+                    if !trimmed.is_empty() {
+                        on_send_btn(trimmed, window, cx);
+                    }
+                });
+        }
+        btn.into_any_element()
+    };
+
+    let send_row = div()
+        .flex()
+        .flex_row()
+        .items_end()
+        .gap(px(6.0))
+        .w_full()
+        .px(px(12.0))
+        .pt(px(8.0))
+        .pb(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h(px(28.0))
+                .rounded(px(9.0))
+                .bg(input_surface(theme))
+                .child(inputs.chat_input.clone()),
+        )
+        .child(action_btn);
+
+    panel
+        .child(messages_col)
+        .child(send_row)
+        .into_any_element()
+}
+
+fn render_tool_pills(
+    tools: &[ToolExecutionRecord],
+    fonts: &FontCatalog,
+    theme: &ResolvedTheme,
+) -> AnyElement {
+    let mut row = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0));
+    for tool in tools {
+        let dot = match tool.status {
+            ToolRunStatus::Running => theme.status_orange,
+            ToolRunStatus::Success => theme.status_green,
+            ToolRunStatus::Error => theme.status_red,
+        };
+        let base_label = format_designer_tool_label(tool);
+        let label = match tool.status {
+            ToolRunStatus::Running => format!("{base_label} 実行中"),
+            ToolRunStatus::Success => base_label,
+            ToolRunStatus::Error => format!("{base_label} 再試行"),
+        };
+        row = row.child(
+            div()
+                .max_w_full()
+                .overflow_hidden()
+                .child(widgets::status_dot_pill(
+                    dot,
+                    truncate_badge(&label, 26),
+                    false,
+                    fonts.mono(),
+                    theme,
+                )),
+        );
+    }
+    row.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_settings_body(
+    client: &StudioClientState,
+    draft: &AiConfig,
+    api_key_visible: bool,
+    panel_width: f32,
+    panel_surface: gpui::Hsla,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    motion: &mut MotionStore,
+    inputs: &ChatPanelInputs<'_>,
+    scroll_handle: &ScrollHandle,
+    callbacks: &ChatPanelCallbacks,
+) -> AnyElement {
+    let on_backend = Rc::clone(&callbacks.on_select_backend);
+    let backend_seg = widgets::segmented_control(
+        "ai_backend",
+        "ai_backend_seg",
+        &["CLI", "API"],
+        draft.backend.index(),
+        (panel_width - 28.0).max(160.0),
+        28.0,
+        11.5,
+        false,
+        SegmentStyle::Accent,
+        theme,
+        motion,
+        move |idx, window, cx| on_backend(AiBackendKind::from_index(idx), window, cx),
+    );
+
+    let mut content = div()
+        .flex()
+        .flex_col()
+        .w(px(panel_width))
+        .max_w(px(panel_width))
+        .min_w_0()
+        .overflow_hidden()
+        .px(px(14.0))
+        .pt(px(4.0))
+        .pb(px(12.0))
+        .gap(px(12.0))
+        .child(backend_seg);
+
+    match draft.backend {
+        AiBackendKind::CustomCli => {
+            let mut preset_row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0));
+            for preset in CliPreset::ALL {
+                let on_preset = Rc::clone(&callbacks.on_select_cli_preset);
+                let active = draft.cli_preset == preset;
+                preset_row = preset_row.child(widgets::pill_button(
+                    format!("cli_preset:{}", preset.label()),
+                    preset.label(),
+                    None,
+                    active,
+                    true,
+                    true,
+                    None,
+                    24.0,
+                    11.0,
+                    theme,
+                    move |window, cx| on_preset(preset, window, cx),
+                ));
+            }
+            content = content
+                .child(setting_field("テンプレート", preset_row, theme))
+                .child(setting_field(
+                    "コマンド",
+                    input_box(inputs.cli_command, theme),
+                    theme,
+                ))
+                .child(setting_field(
+                    "継続コマンド",
+                    input_box(inputs.cli_resume, theme),
+                    theme,
+                ))
+                .child(render_model_section(
+                    client,
+                    draft,
+                    inputs.model,
+                    fonts,
+                    theme,
+                    callbacks,
+                ))
+                .child(render_effort_section(client, draft, theme, callbacks));
+        }
+        AiBackendKind::OpenAiCompatibleApi => {
+            let matched_preset = draft.matching_api_endpoint_preset();
+            let mut endpoint_row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0));
+            for preset in ApiEndpointPreset::ALL {
+                let on_ep = Rc::clone(&callbacks.on_select_api_endpoint);
+                let active = matched_preset == Some(preset);
+                endpoint_row = endpoint_row.child(widgets::pill_button(
+                    format!("api_endpoint:{}", preset.label()),
+                    preset.label(),
+                    None,
+                    active,
+                    true,
+                    true,
+                    None,
+                    24.0,
+                    11.0,
+                    theme,
+                    move |window, cx| on_ep(preset, window, cx),
+                ));
+            }
+
+            let toggle_vis = Rc::clone(&callbacks.on_toggle_key_visibility);
+            let key_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .w_full()
+                .child(div().flex_1().min_w_0().child(input_box(inputs.api_key, theme)))
+                .child(widgets::pill_button(
+                    "ai_key_vis_toggle",
+                    if api_key_visible { "隠す" } else { "表示" },
+                    None,
+                    false,
+                    true,
+                    false,
+                    Some(46.0),
+                    26.0,
+                    11.0,
+                    theme,
+                    move |window, cx| toggle_vis(window, cx),
+                ));
+
+            content = content
+                .child(setting_field("接続先", endpoint_row, theme))
+                .child(setting_field(
+                    "URL",
+                    input_box(inputs.api_base_url, theme),
+                    theme,
+                ))
+                .child(setting_field("APIキー", key_row, theme))
+                .child(render_model_section(
+                    client,
+                    draft,
+                    inputs.model,
+                    fonts,
+                    theme,
+                    callbacks,
+                ))
+                .child(render_effort_section(client, draft, theme, callbacks));
+        }
+    }
+
+    let scroll_col = div()
+        .id("ai_settings_scroll")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .track_scroll(scroll_handle)
+        .child(content);
+
+    let ready = draft.is_active_backend_configured();
+    let status_dot = if ready {
+        theme.status_green
+    } else {
+        theme.status_orange
+    };
+    let status_text = if ready { "接続可能" } else { "未設定" };
+    let on_save = Rc::clone(&callbacks.on_save_settings);
+
+    let footer = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .px(px(14.0))
+        .py(px(10.0))
+        .bg(panel_surface)
+        .child(widgets::status_dot_pill(
+            status_dot,
+            status_text,
+            false,
+            fonts.mono(),
+            theme,
+        ))
+        .child(widgets::pill_button(
+            "ai_settings_save_btn",
+            "保存",
+            Some(Icon::Check),
+            true,
+            true,
+            false,
+            Some(74.0),
+            28.0,
+            11.5,
+            theme,
+            move |window, cx| on_save(window, cx),
+        ));
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(scroll_col)
+        .child(footer)
+        .into_any_element()
+}
+
+fn render_model_section(
+    client: &StudioClientState,
+    draft: &AiConfig,
+    model_input: &Entity<StudioTextInput>,
+    fonts: &FontCatalog,
+    theme: &ResolvedTheme,
+    callbacks: &ChatPanelCallbacks,
+) -> AnyElement {
+    let active_model = draft.active_model().trim();
+    let query_lower = active_model.to_ascii_lowercase();
+    let all_candidates: Vec<&str> = if !client.available_models.is_empty() {
+        client
+            .available_models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect()
+    } else if draft.backend == AiBackendKind::CustomCli {
+        draft.cli_preset.official_model_aliases().to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let is_exact_selection = !query_lower.is_empty()
+        && all_candidates
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&query_lower));
+
+    let mut matched: Vec<&str> = if query_lower.is_empty() || is_exact_selection {
+        all_candidates
+    } else {
+        all_candidates
+            .into_iter()
+            .filter(|m| m.to_ascii_lowercase().contains(&query_lower))
+            .collect()
+    };
+
+    if is_exact_selection
+        && let Some(pos) = matched
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(&query_lower))
+        && pos >= 12
+    {
+        let chosen = matched.remove(pos);
+        matched.insert(0, chosen);
+    }
+    matched.truncate(12);
+
+    let can_refresh = !client.models_loading && draft.can_fetch_models();
+    let on_refresh = Rc::clone(&callbacks.on_refresh_models);
+
+    let mut header_right = div().flex().flex_row().items_center().gap(px(5.0));
+    if client.models_loading {
+        header_right = header_right.child(widgets::status_dot_pill(
+            theme.status_orange,
+            "取得中",
+            false,
+            fonts.mono(),
+            theme,
+        ));
+    } else if client.models_error.is_some() {
+        let (dot, label) = if draft.backend == AiBackendKind::CustomCli {
+            (theme.status_orange, "候補未取得")
+        } else {
+            (theme.status_red, "取得失敗")
+        };
+        header_right = header_right.child(widgets::status_dot_pill(
+            dot,
+            label,
+            false,
+            fonts.mono(),
+            theme,
+        ));
+    } else if !client.available_models.is_empty() {
+        header_right = header_right.child(widgets::status_dot_pill(
+            theme.status_green,
+            format!("{}件", client.available_models.len()),
+            false,
+            fonts.mono(),
+            theme,
+        ));
+    }
+    header_right = header_right.child(widgets::icon_circle_button(
+        "ai_models_refresh",
+        Icon::Refresh,
+        22.0,
+        false,
+        can_refresh,
+        theme,
+        move |window, cx| on_refresh(window, cx),
+    ));
+
+    let label_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_secondary)
+                .child("モデル"),
+        )
+        .child(header_right);
+
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .w_full()
+        .min_w_0()
+        .child(input_box(model_input, theme));
+
+    let show_default_chip = draft.backend == AiBackendKind::CustomCli;
+    if show_default_chip || !matched.is_empty() {
+        let mut chips = div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0));
+
+        if show_default_chip {
+            let on_pick = Rc::clone(&callbacks.on_select_model_preset);
+            let selected = active_model.is_empty();
+            chips = chips.child(widgets::pill_button(
+                "ai_model_chip:default",
+                "既定",
+                None,
+                selected,
+                true,
+                true,
+                None,
+                22.0,
+                10.5,
+                theme,
+                move |window, cx| on_pick(String::new(), window, cx),
+            ));
+        }
+
+        for model in matched {
+            let on_pick = Rc::clone(&callbacks.on_select_model_preset);
+            let value = model.to_string();
+            let label = truncate_badge(model, 28);
+            let selected = active_model.eq_ignore_ascii_case(model);
+            chips = chips.child(widgets::pill_button(
+                format!("ai_model_chip:{model}"),
+                label,
+                None,
+                selected,
+                true,
+                true,
+                None,
+                22.0,
+                10.5,
+                theme,
+                move |window, cx| on_pick(value.clone(), window, cx),
+            ));
+        }
+        body = body.child(chips);
+    }
+
+    if !client.models_loading
+        && let Some(ref err) = client.models_error
+    {
+        body = body.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_normal()
+                .px(px(9.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .bg(theme.card_surface)
+                .text_size(px(11.0))
+                .line_height(px(15.5))
+                .text_color(theme.text_secondary)
+                .child(err.clone()),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .w_full()
+        .min_w_0()
+        .child(label_row)
+        .child(body)
+        .into_any_element()
+}
+
+fn render_effort_section(
+    client: &StudioClientState,
+    draft: &AiConfig,
+    theme: &ResolvedTheme,
+    callbacks: &ChatPanelCallbacks,
+) -> AnyElement {
+    let active_model = draft.active_model().trim();
+    let active_effort = draft.active_effort().trim();
+
+    let model_efforts: Vec<&str> = match client
+        .available_models
+        .iter()
+        .find(|m| !active_model.is_empty() && m.id.eq_ignore_ascii_case(active_model))
+        .filter(|m| !m.efforts.is_empty())
+    {
+        Some(m) => m.efforts.iter().map(String::as_str).collect(),
+        None => STANDARD_EFFORT_LEVELS.to_vec(),
+    };
+
+    let mut chips = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0));
+
+    let on_default = Rc::clone(&callbacks.on_select_effort);
+    chips = chips.child(widgets::pill_button(
+        "ai_effort_chip:default",
+        "既定",
+        None,
+        active_effort.is_empty(),
+        true,
+        true,
+        None,
+        22.0,
+        10.5,
+        theme,
+        move |window, cx| on_default(String::new(), window, cx),
+    ));
+
+    for level in model_efforts {
+        let on_pick = Rc::clone(&callbacks.on_select_effort);
+        let value = level.to_string();
+        let label = value.clone();
+        let selected = active_effort.eq_ignore_ascii_case(level);
+        chips = chips.child(widgets::pill_button(
+            format!("ai_effort_chip:{level}"),
+            label,
+            None,
+            selected,
+            true,
+            true,
+            None,
+            22.0,
+            10.5,
+            theme,
+            move |window, cx| on_pick(value.clone(), window, cx),
+        ));
+    }
+
+    setting_field("Effort", chips, theme)
+}
+
+fn setting_field(label: &'static str, body: impl IntoElement, theme: &ResolvedTheme) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .w_full()
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_secondary)
+                .child(label),
+        )
+        .child(body)
+        .into_any_element()
+}
+
+fn input_box(entity: &Entity<StudioTextInput>, theme: &ResolvedTheme) -> AnyElement {
+    div()
+        .w_full()
+        .rounded(px(8.0))
+        .bg(input_surface(theme))
+        .child(entity.clone())
+        .into_any_element()
+}
+
+fn input_surface(theme: &ResolvedTheme) -> gpui::Hsla {
+    if theme.is_dark {
+        theme.card_surface
+    } else {
+        theme.recessed_fill
+    }
+}
+
+fn format_designer_tool_label(tool: &ToolExecutionRecord) -> String {
+    let trimmed = tool.detail.trim();
+    if trimmed.starts_with("update_node:")
+        || trimmed.starts_with("propose_variants:")
+        || trimmed.starts_with("verify:")
+        || trimmed.starts_with("compile:")
+        || trimmed.starts_with("replace_screen:")
+    {
+        return format_designer_tool_summary(trimmed);
+    }
+    match tool.name.as_str() {
+        "get_source" | "get_selection" | "get_state" => "画面を確認".to_string(),
+        "replace_screen" => "画面を更新".to_string(),
+        "propose_variants" => {
+            if trimmed.starts_with("比較案") {
+                trimmed.to_string()
+            } else {
+                "比較案を作成".to_string()
+            }
+        }
+        "verify" => "整合性を確認".to_string(),
+        "compile" => "出力を確認".to_string(),
+        "update_node" => {
+            if trimmed.is_empty() || trimmed == "update_node" {
+                "デザインを変更".to_string()
+            } else if let Some((left, right)) = trimmed.split_once(" · ") {
+                let l = strip_internal_syntax(left);
+                let r = humanize_prop_token(&strip_internal_syntax(right));
+                format!("{l} · {r}")
+            } else {
+                clean_update_summary(trimmed)
+            }
+        }
+        _ => "デザインを変更".to_string(),
+    }
+}
+
+fn format_designer_tool_summary(summary: &str) -> String {
+    let trimmed = summary.trim();
+    if let Some(rest) = trimmed.strip_prefix("propose_variants:") {
+        let rest = rest.trim();
+        return if rest.is_empty() {
+            "比較案を作成".to_string()
+        } else {
+            rest.to_string()
+        };
+    }
+    if trimmed.starts_with("verify:") {
+        return "整合性を確認".to_string();
+    }
+    if trimmed.starts_with("compile:") {
+        return "出力を確認".to_string();
+    }
+    if trimmed.starts_with("replace_screen:") {
+        return "画面を更新".to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("update_node:") {
+        let cleaned = clean_update_summary(rest.trim());
+        return if cleaned.is_empty() {
+            "デザインを変更".to_string()
+        } else {
+            cleaned
+        };
+    }
+    let cleaned = clean_update_summary(trimmed);
+    if cleaned.is_empty() {
+        "変更を適用".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn clean_update_summary(raw: &str) -> String {
+    let parts: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|part| {
+            let tokens: Vec<String> = part
+                .split_whitespace()
+                .filter(|t| *t != "update_node")
+                .map(|t| humanize_prop_token(&strip_internal_syntax(t)))
+                .filter(|t| !t.is_empty())
+                .collect();
+            tokens.join(" ")
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    parts.join("・")
+}
+
+fn strip_internal_syntax(raw: &str) -> String {
+    let s = raw.trim();
+    for prefix in [":color/", ":space/", ":radius/", ":icon/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return rest.to_string();
+        }
+    }
+    s.strip_prefix(':').unwrap_or(s).to_string()
+}
+
+fn humanize_prop_token(token: &str) -> String {
+    match token {
+        "toggle_stack_axis" => "並び方向".to_string(),
+        "size" => "文字サイズ".to_string(),
+        "font" => "フォント".to_string(),
+        "weight" => "ウェイト".to_string(),
+        "color" => "文字色".to_string(),
+        "bg" => "背景色".to_string(),
+        "padding" => "内側余白".to_string(),
+        "gap" => "要素間隔".to_string(),
+        "radius" => "角丸".to_string(),
+        "width" => "幅".to_string(),
+        "height" => "高さ".to_string(),
+        "align" => "揃え".to_string(),
+        "icon" => "アイコン".to_string(),
+        "label" => "ラベル".to_string(),
+        "value" => "テキスト".to_string(),
+        "placeholder" => "プレースホルダ".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn truncate_badge(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn designer_tool_labels_hide_internal_names_and_dsl_syntax() {
+        let rec = ToolExecutionRecord {
+            id: "1".to_string(),
+            name: "update_node".to_string(),
+            detail: "title · size".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(format_designer_tool_label(&rec), "title · 文字サイズ");
+
+        let icon_rec = ToolExecutionRecord {
+            id: "2".to_string(),
+            name: "update_node".to_string(),
+            detail: "copy_btn · :icon/copy".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(format_designer_tool_label(&icon_rec), "copy_btn · copy");
+
+        let src_rec = ToolExecutionRecord {
+            id: "3".to_string(),
+            name: "get_source".to_string(),
+            detail: "get_source".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(format_designer_tool_label(&src_rec), "画面を確認");
+
+        let offline_rec = ToolExecutionRecord {
+            id: "4".to_string(),
+            name: "update_node".to_string(),
+            detail: "update_node: title :icon :icon/copy".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(format_designer_tool_label(&offline_rec), "title アイコン copy");
+
+        assert_eq!(
+            format_designer_tool_summary("update_node: title :size 24"),
+            "title 文字サイズ 24"
+        );
+        assert_eq!(
+            format_designer_tool_summary("propose_variants: エメラルド案 / バイオレット案"),
+            "エメラルド案 / バイオレット案"
+        );
+        assert_eq!(format_designer_tool_summary("verify: valid"), "整合性を確認");
+    }
+
+    #[test]
+    fn clamps_chat_popover_origin_within_canvas_bounds() {
+        assert_eq!(
+            clamp_chat_popover_origin(920.0, 620.0, 356.0, 500.0, (0.0, 0.0)),
+            (12.0, 54.0)
+        );
+        assert_eq!(
+            clamp_chat_popover_origin(920.0, 620.0, 356.0, 500.0, (120.0, 30.0)),
+            (132.0, 84.0)
+        );
+        assert_eq!(
+            clamp_chat_popover_origin(920.0, 620.0, 356.0, 500.0, (-500.0, -500.0)),
+            (12.0, 12.0)
+        );
+        assert_eq!(
+            clamp_chat_popover_origin(920.0, 620.0, 356.0, 500.0, (2000.0, 2000.0)),
+            (552.0, 108.0)
+        );
+    }
+}

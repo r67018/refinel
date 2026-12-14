@@ -1841,105 +1841,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
-name = "fixir-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "fixir-core",
- "fixir-server",
- "fixir-studio",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "fixir-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "fixir-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "fixir-core",
- "fixir-target-compose",
- "fixir-target-gtk4",
- "fixir-target-swiftui",
- "fixir-target-web",
- "fixir-target-winui3",
- "futures-util",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite 0.26.2",
- "tracing",
-]
-
-[[package]]
-name = "fixir-studio"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "fixir-core",
- "fixir-server",
- "futures-util",
- "gpui",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite 0.26.2",
- "tracing",
- "unicode-segmentation",
-]
-
-[[package]]
-name = "fixir-target-compose"
-version = "0.1.0"
-dependencies = [
- "fixir-core",
-]
-
-[[package]]
-name = "fixir-target-gtk4"
-version = "0.1.0"
-dependencies = [
- "fixir-core",
-]
-
-[[package]]
-name = "fixir-target-swiftui"
-version = "0.1.0"
-dependencies = [
- "fixir-core",
-]
-
-[[package]]
-name = "fixir-target-web"
-version = "0.1.0"
-dependencies = [
- "fixir-core",
-]
-
-[[package]]
-name = "fixir-target-winui3"
-version = "0.1.0"
-dependencies = [
- "fixir-core",
-]
-
-[[package]]
 name = "flate2"
 version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4709,6 +4610,105 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "refinel-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "refinel-core",
+ "refinel-server",
+ "refinel-studio",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "refinel-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "refinel-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "refinel-core",
+ "refinel-target-compose",
+ "refinel-target-gtk4",
+ "refinel-target-swiftui",
+ "refinel-target-web",
+ "refinel-target-winui3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+]
+
+[[package]]
+name = "refinel-studio"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "futures-util",
+ "gpui",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "refinel-core",
+ "refinel-server",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "refinel-target-compose"
+version = "0.1.0"
+dependencies = [
+ "refinel-core",
+]
+
+[[package]]
+name = "refinel-target-gtk4"
+version = "0.1.0"
+dependencies = [
+ "refinel-core",
+]
+
+[[package]]
+name = "refinel-target-swiftui"
+version = "0.1.0"
+dependencies = [
+ "refinel-core",
+]
+
+[[package]]
+name = "refinel-target-web"
+version = "0.1.0"
+dependencies = [
+ "refinel-core",
+]
+
+[[package]]
+name = "refinel-target-winui3"
+version = "0.1.0"
+dependencies = [
+ "refinel-core",
 ]
 
 [[package]]

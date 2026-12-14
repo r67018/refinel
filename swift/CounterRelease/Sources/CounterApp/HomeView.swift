@@ -8,15 +8,15 @@ public struct HomeView: View {
     public init() {}
 
     public var body: some View {
-        VStack(alignment: .center, spacing: FixirTokens.spaceMd) {
+        VStack(alignment: .center, spacing: RefinelTokens.spaceMd) {
             Text("Count: \(count)")
                 .font(.system(size: 42, weight: .medium, design: .rounded))
-                .foregroundStyle(FixirTokens.colorText)
+                .foregroundStyle(RefinelTokens.colorText)
                 .id("title")
             TextField("Type here", text: $memo)
                 .textFieldStyle(.plain)
                 .font(.system(size: 16, weight: .medium, design: .default))
-                .foregroundStyle(FixirTokens.colorText)
+                .foregroundStyle(RefinelTokens.colorText)
                 .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
                 .clipShape(RoundedRectangle(cornerRadius: 0, style: .continuous))
                 .id("memo_input")
@@ -25,12 +25,12 @@ public struct HomeView: View {
                     ZStack(alignment: .center) {
                         Text("Copied")
                             .font(.system(size: 14, weight: .regular, design: .default))
-                            .foregroundStyle(FixirTokens.colorText)
+                            .foregroundStyle(RefinelTokens.colorText)
                             .id("badge_text")
                     }
-                    .padding(FixirTokens.spaceSm)
-                    .background(FixirTokens.colorSurface)
-                    .clipShape(RoundedRectangle(cornerRadius: FixirTokens.radiusMd, style: .continuous))
+                    .padding(RefinelTokens.spaceSm)
+                    .background(RefinelTokens.colorSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: RefinelTokens.radiusMd, style: .continuous))
                     .id("badge")
                 } else {
                     ZStack(alignment: .center) {
@@ -42,7 +42,7 @@ public struct HomeView: View {
                 }
             }
             .id("copied_notice")
-            HStack(alignment: .center, spacing: FixirTokens.spaceSm) {
+            HStack(alignment: .center, spacing: RefinelTokens.spaceSm) {
                 Button(action: {
                     increment()
                 }) {
@@ -50,8 +50,8 @@ public struct HomeView: View {
                         .font(.system(size: 16, weight: .medium, design: .default))
                         .foregroundStyle(.primary)
                         .padding(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                        .background(FixirTokens.colorSurface)
-                        .clipShape(RoundedRectangle(cornerRadius: FixirTokens.radiusMd, style: .continuous))
+                        .background(RefinelTokens.colorSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: RefinelTokens.radiusMd, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .id("inc_btn")
@@ -62,10 +62,10 @@ public struct HomeView: View {
                 }) {
                     Text("Copy")
                         .font(.system(size: 16, weight: .medium, design: .default))
-                        .foregroundStyle(FixirTokens.colorOnAccent)
+                        .foregroundStyle(RefinelTokens.colorOnAccent)
                         .padding(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                        .background(FixirTokens.colorPrimary)
-                        .clipShape(RoundedRectangle(cornerRadius: FixirTokens.radiusMd, style: .continuous))
+                        .background(RefinelTokens.colorPrimary)
+                        .clipShape(RoundedRectangle(cornerRadius: RefinelTokens.radiusMd, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .id("copy_btn")
@@ -73,9 +73,9 @@ public struct HomeView: View {
             .padding(0)
             .id("buttons")
         }
-        .padding(FixirTokens.spaceLg)
+        .padding(RefinelTokens.spaceLg)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(FixirTokens.colorBg)
+        .background(RefinelTokens.colorBg)
         .id("home")
     }
 
@@ -86,7 +86,7 @@ public struct HomeView: View {
 
     @MainActor
     private func copyCount() async {
-        await FixirClipboard.copy("\(count)")
+        await RefinelClipboard.copy("\(count)")
         copied = true
     }
 }

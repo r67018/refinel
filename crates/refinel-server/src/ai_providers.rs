@@ -1,0 +1,2073 @@
+use crate::ai_config::{AiBackendKind, AiConfig, AvailableModel, ResolvedCliInvocation};
+use crate::mcp::tool_definitions;
+use crate::protocol::SelectionState;
+use crate::session::{SourceResponse, StateResponse};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::Notify;
+
+const HTTP_STATUS_MARKER: &str = "__REFINEL_HTTP_STATUS__:";
+const TURN_TIMEOUT: Duration = Duration::from_secs(180);
+const MODEL_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+pub struct CancelHandle {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl Default for CancelHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelHandle {
+    pub fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub async fn wait_cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolResultItem {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub output_json: String,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum ConversationItem {
+    User(String),
+    Assistant {
+        text: String,
+        tool_calls: Vec<ProviderToolCall>,
+    },
+    ToolResults(Vec<ToolResultItem>),
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderTurnOutput {
+    pub text: String,
+    pub tool_calls: Vec<ProviderToolCall>,
+    pub cli_session_id: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum ProviderError {
+    Cancelled,
+    Failed(String),
+}
+
+pub struct PromptContext<'a> {
+    pub selection: Option<&'a SelectionState>,
+    pub state: &'a StateResponse,
+    pub source_resp: &'a SourceResponse,
+}
+
+pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> String {
+    let selection_json = serde_json::to_string(&ctx.selection).unwrap_or_else(|_| "null".into());
+    let state_json = serde_json::to_string(&ctx.state.state).unwrap_or_else(|_| "{}".into());
+
+    let mut prompt = format!(
+        "あなたは Refinel Studio 内蔵のUI編集アシスタントです。日本語で簡潔に回答し、括弧は使わないでください。\n\
+         ユーザーはデザイナーとして使うため、回答本文にS式・Lisp・DSL・.rfl・内部ツール名・コロン付きの内部記法などの技術的な仕組みを書かず、画面の見た目や動きの変更内容だけを自然な日本語で伝えてください。\n\
+         ファイルを直接書き換えず、必ず用意された Refinel ツールのみを使って編集してください。\n\
+         自律判断ルール:\n\
+         - 明確な数値・色・文言・単一プロパティの指示は update_node または replace_screen で直接適用してください。\n\
+         - 雰囲気や配色の刷新、モダン化、レイアウト見直しなど方向性の選択肢が複数あり好みが分かれるデザイン依頼では、ユーザーから比較を指定されなくても自律的に propose_variants を使い、方向性の異なる2案または3案を提示してください。\n\
+         - 編集を適用したらユーザーから指示されなくても自動で整合性を検証し、エラーや不整合があれば自分で修正してから完了報告してください。出力確認の指示がある場合は compile を使ってください。\n\
+         S式ルール: 部品は vstack, hstack, box, text, button, text-field, if を使用し、全ノードに一意の :id 文字列を付けます。トークンは :color/name :space/name :radius/name、アイコンは :icon/name 形式です。\n\
+         現在の画面: {}\n\
+         選択中の要素: {}\n\
+         実行中の状態: {}\n\
+         現在の .rfl ソース:\n{}\n",
+        ctx.state.screen, selection_json, state_json, ctx.source_resp.source
+    );
+
+    if cli_tool_protocol {
+        prompt.push_str(
+            "\nツールを呼び出すときは、応答内に次の形式のブロックを含めてください。複数同時呼び出しも可能です。\n\
+             <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>\n\
+             利用可能ツール:\n\
+             - get_source: {}\n\
+             - get_selection: {}\n\
+             - get_state: {}\n\
+             - update_node: {\"node_id\":\"...\",\"prop\":\"...\",\"value\":...} または token_ref / icon_ref / toggle_stack_axis / move_node / light / dark / ops\n\
+             - replace_screen: {\"screen_name\":\"...\",\"sexpr\":\"(screen ...)\"}\n\
+             - propose_variants: {\"variants\":[{\"id\":\"...\",\"title\":\"...\",\"sexpr\":\"...\"}]}\n\
+             - verify: {\"source\":\"...\",\"target\":\"swiftui|web|compose|winui3|gtk4\"}\n\
+             - compile: {\"target\":\"swiftui|web|compose|winui3|gtk4\"}\n\
+             ツール結果を受け取った後、エラーがあれば修正して再呼び出しし、完了したらツールタグなしで日本語の短い完了報告だけを返してください。\n",
+        );
+    }
+
+    prompt
+}
+
+pub fn build_cli_turn_input(
+    system_prompt: &str,
+    history: &[ConversationItem],
+    resuming_session: bool,
+) -> String {
+    let mut out = String::new();
+    if resuming_session {
+        out.push_str(
+            "最新の画面状態と指示です。必要なら <refinel_tool> でツールを呼んでください。\n\n",
+        );
+        out.push_str(system_prompt);
+        out.push_str("\n---\n");
+        if let Some(last) = history.last() {
+            append_conversation_item_text(&mut out, last);
+        }
+        return out;
+    }
+
+    out.push_str(system_prompt);
+    out.push_str("\n--- 会話履歴 ---\n");
+    let start = history.len().saturating_sub(14);
+    for item in &history[start..] {
+        append_conversation_item_text(&mut out, item);
+    }
+    out
+}
+
+fn append_conversation_item_text(out: &mut String, item: &ConversationItem) {
+    match item {
+        ConversationItem::User(text) => {
+            out.push_str("ユーザー: ");
+            out.push_str(text);
+            out.push_str("\n\n");
+        }
+        ConversationItem::Assistant { text, tool_calls } => {
+            if !text.trim().is_empty() {
+                out.push_str("アシスタント: ");
+                out.push_str(text.trim());
+                out.push('\n');
+            }
+            for tc in tool_calls {
+                let payload = json!({
+                    "name": tc.name,
+                    "arguments": tc.arguments
+                });
+                out.push_str(&format!("<refinel_tool>{payload}</refinel_tool>\n"));
+            }
+            out.push('\n');
+        }
+        ConversationItem::ToolResults(results) => {
+            for res in results {
+                let status = if res.is_error { "error" } else { "ok" };
+                out.push_str(&format!(
+                    "ツール結果 {} {}: {}\n",
+                    res.tool_name, status, res.output_json
+                ));
+            }
+            out.push('\n');
+        }
+    }
+}
+
+pub async fn run_provider_turn<F>(
+    config: &AiConfig,
+    system_prompt: &str,
+    conversation: &[ConversationItem],
+    cli_session_id: Option<&str>,
+    cancel: &CancelHandle,
+    on_text_delta: &mut F,
+) -> Result<ProviderTurnOutput, ProviderError>
+where
+    F: FnMut(&str) + Send,
+{
+    if cancel.is_cancelled() {
+        return Err(ProviderError::Cancelled);
+    }
+
+    match config.backend {
+        AiBackendKind::CustomCli => {
+            run_custom_cli_turn(
+                config,
+                system_prompt,
+                conversation,
+                cli_session_id,
+                cancel,
+                on_text_delta,
+            )
+            .await
+        }
+        AiBackendKind::OpenAiCompatibleApi => {
+            run_openai_compatible_api_turn(
+                config,
+                system_prompt,
+                conversation,
+                cancel,
+                on_text_delta,
+            )
+            .await
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Model Discovery (CLI command OR OpenAI-compatible GET /models)
+// ---------------------------------------------------------------------------
+
+pub async fn fetch_available_models(config: &AiConfig) -> Result<Vec<AvailableModel>, String> {
+    match config.backend {
+        AiBackendKind::CustomCli => fetch_cli_models(config).await,
+        AiBackendKind::OpenAiCompatibleApi => fetch_openai_compatible_models(config).await,
+    }
+}
+
+async fn fetch_cli_models(config: &AiConfig) -> Result<Vec<AvailableModel>, String> {
+    if config.is_codex_app_server_models_command() {
+        return fetch_codex_app_server_models(config).await;
+    }
+
+    let invocation = config.resolve_cli_models_invocation()?;
+    let (mut cmd, display_prog) = build_tokio_command(invocation);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = cmd.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("コマンドが見つかりません: {display_prog}")
+        } else {
+            format!("モデル一覧コマンドの起動に失敗しました: {err}")
+        }
+    })?;
+
+    let output = tokio::time::timeout(MODEL_FETCH_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| "モデル一覧の取得がタイムアウトしました".to_string())?
+        .map_err(|e| format!("モデル一覧コマンドの実行に失敗しました: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let models = parse_cli_models_output(&stdout);
+
+    if !models.is_empty() {
+        return Ok(models);
+    }
+
+    if !output.status.success() {
+        let detail = if !stderr.is_empty() {
+            truncate_chars(&stderr, 200)
+        } else {
+            format!("終了コード {}", output.status.code().unwrap_or(-1))
+        };
+        return Err(format!("モデル一覧の取得に失敗しました: {detail}"));
+    }
+
+    Err("利用可能なモデルが見つかりませんでした".to_string())
+}
+
+async fn fetch_codex_app_server_models(config: &AiConfig) -> Result<Vec<AvailableModel>, String> {
+    let invocation = config.resolve_cli_models_invocation()?;
+    let (mut cmd, display_prog) = build_tokio_command(invocation);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("コマンドが見つかりません: {display_prog}")
+        } else {
+            format!("Codex app-server の起動に失敗しました: {err}")
+        }
+    })?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Codex app-server の標準入力を開けませんでした".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Codex app-server の標準出力を開けませんでした".to_string())?;
+    let stderr_task = child.stderr.take().map(|stderr| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.take(4096).read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let rpc_outcome = tokio::time::timeout(MODEL_FETCH_TIMEOUT, async {
+        let init_req = concat!(
+            r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"refinel-studio","version":"0.1.0"}}}"#,
+            "\n"
+        );
+        stdin
+            .write_all(init_req.as_bytes())
+            .await
+            .map_err(|e| format!("Codex 初期化送信に失敗しました: {e}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("Codex 初期化フラッシュに失敗しました: {e}"))?;
+
+        let _init_res = read_jsonrpc_response(&mut lines, 1).await?;
+
+        let list_req = concat!(
+            r#"{"method":"initialized","params":{}}"#,
+            "\n",
+            r#"{"id":2,"method":"model/list","params":{}}"#,
+            "\n"
+        );
+        stdin
+            .write_all(list_req.as_bytes())
+            .await
+            .map_err(|e| format!("Codex model/list 送信に失敗しました: {e}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("Codex model/list フラッシュに失敗しました: {e}"))?;
+
+        let list_res = read_jsonrpc_response(&mut lines, 2).await?;
+        parse_codex_model_list_result(&list_res)
+    })
+    .await;
+
+    drop(stdin);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+
+    let stderr_text = match stderr_task {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => String::new(),
+    };
+
+    match rpc_outcome {
+        Ok(Ok(models)) => Ok(models),
+        Ok(Err(err)) => {
+            if !stderr_text.is_empty() && err.contains("応答が途中で終了") {
+                Err(format!("{err}: {}", truncate_chars(&stderr_text, 200)))
+            } else {
+                Err(err)
+            }
+        }
+        Err(_) => Err("Codex app-server からのモデル一覧取得がタイムアウトしました".to_string()),
+    }
+}
+
+async fn read_jsonrpc_response(
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    expected_id: u64,
+) -> Result<Value, String> {
+    let expected_str = expected_id.to_string();
+    while let Some(raw_line) = lines
+        .next_line()
+        .await
+        .map_err(|e| format!("JSON-RPC 読み取りに失敗しました: {e}"))?
+    {
+        let trimmed = raw_line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let matches_id = val.get("id").is_some_and(|id| {
+            id.as_u64() == Some(expected_id) || id.as_str() == Some(expected_str.as_str())
+        });
+        if !matches_id {
+            continue;
+        }
+        if let Some(err) = val.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("JSON-RPC エラー");
+            return Err(format!("モデル一覧エラー: {}", truncate_chars(msg, 200)));
+        }
+        if let Some(res) = val.get("result") {
+            return Ok(res.clone());
+        }
+    }
+    Err("Codex app-server の応答が途中で終了しました".to_string())
+}
+
+pub fn parse_codex_model_list_result(result: &Value) -> Result<Vec<AvailableModel>, String> {
+    let items = if let Some(arr) = result.get("data").and_then(Value::as_array) {
+        arr.as_slice()
+    } else if let Some(arr) = result.get("models").and_then(Value::as_array) {
+        arr.as_slice()
+    } else if let Some(arr) = result.as_array() {
+        arr.as_slice()
+    } else {
+        return Err("Codex モデル一覧の形式を解釈できませんでした".to_string());
+    };
+
+    let mut default_entries = Vec::new();
+    let mut regular_entries = Vec::new();
+    let mut seen = HashSet::new();
+
+    for item in items {
+        if item.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        if let Some(vis) = item.get("visibility").and_then(Value::as_str)
+            && matches!(vis.to_ascii_lowercase().as_str(), "hide" | "none")
+        {
+            continue;
+        }
+        let raw_id = item
+            .as_str()
+            .or_else(|| item.get("id").and_then(Value::as_str))
+            .or_else(|| item.get("model").and_then(Value::as_str))
+            .or_else(|| item.get("slug").and_then(Value::as_str))
+            .or_else(|| item.get("name").and_then(Value::as_str));
+        let Some(raw_id) = raw_id else {
+            continue;
+        };
+        let normalized = normalize_model_id(raw_id);
+        if normalized.is_empty() || !seen.insert(normalized.clone()) {
+            continue;
+        }
+        let efforts = extract_supported_efforts(item);
+        let entry = AvailableModel::new(normalized, efforts);
+        let is_default = item.get("default").and_then(Value::as_bool) == Some(true)
+            || item.get("isDefault").and_then(Value::as_bool) == Some(true)
+            || item.get("is_default").and_then(Value::as_bool) == Some(true);
+        if is_default {
+            default_entries.push(entry);
+        } else {
+            regular_entries.push(entry);
+        }
+    }
+
+    default_entries.extend(regular_entries);
+    let grouped = group_models_with_efforts(default_entries);
+    if grouped.is_empty() {
+        return Err("利用可能なモデルが返されませんでした".to_string());
+    }
+    Ok(grouped)
+}
+
+async fn fetch_openai_compatible_models(config: &AiConfig) -> Result<Vec<AvailableModel>, String> {
+    let base = config.api_base_url.trim();
+    if base.is_empty() {
+        return Err("API URLが設定されていません".to_string());
+    }
+    let api_key = config.effective_api_key();
+    if config.api_requires_key() && api_key.is_none() {
+        return Err("APIキーが設定されていません".to_string());
+    }
+
+    let url = format!("{}/models", base.trim_end_matches('/'));
+    let mut headers = Vec::new();
+    if let Some(key) = api_key {
+        headers.push(format!("Authorization: Bearer {key}"));
+    }
+    if base.to_ascii_lowercase().contains("anthropic.com") {
+        headers.push("anthropic-version: 2026-10-21".to_string());
+    }
+
+    let cfg_guard = TempPathGuard::file("curl-models-cfg").map_err(|e| match e {
+        ProviderError::Failed(m) => m,
+        ProviderError::Cancelled => "中断しました".to_string(),
+    })?;
+    let mut cfg_text = String::from("header = \"Accept: application/json\"\n");
+    for h in &headers {
+        let escaped = h.replace('\\', "\\\\").replace('"', "\\\"");
+        cfg_text.push_str(&format!("header = \"{escaped}\"\n"));
+    }
+    std::fs::write(cfg_guard.path(), cfg_text.as_bytes())
+        .map_err(|e| format!("一時設定の書き込みに失敗しました: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(cfg_guard.path(), std::fs::Permissions::from_mode(0o600));
+    }
+
+    let mut cmd = Command::new("curl");
+    cmd.arg("--silent")
+        .arg("--show-error")
+        .arg("--location")
+        .arg("--max-time")
+        .arg("15")
+        .arg("-X")
+        .arg("GET")
+        .arg("-K")
+        .arg(cfg_guard.path())
+        .arg("-w")
+        .arg(format!("\n{HTTP_STATUS_MARKER}%{{http_code}}\n"))
+        .arg(&url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("curl の起動に失敗しました: {e}"))?;
+    let output = tokio::time::timeout(MODEL_FETCH_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| "モデル一覧の取得がタイムアウトしました".to_string())?
+        .map_err(|e| format!("モデル一覧の通信に失敗しました: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    let (body, http_code) = split_curl_status_marker(&stdout);
+    if http_code >= 400 {
+        let msg = extract_http_error_message(body, http_code);
+        return Err(format!("モデル一覧エラー: {msg}"));
+    }
+    if !output.status.success() {
+        let detail = if !stderr.is_empty() {
+            truncate_chars(&stderr, 200)
+        } else {
+            format!("curl 終了コード {}", output.status.code().unwrap_or(-1))
+        };
+        return Err(format!("モデル一覧の通信に失敗しました: {detail}"));
+    }
+
+    parse_openai_models_json(body)
+}
+
+fn split_curl_status_marker(raw: &str) -> (&str, u16) {
+    if let Some(pos) = raw.rfind(HTTP_STATUS_MARKER) {
+        let body = raw[..pos].trim();
+        let code = raw[pos + HTTP_STATUS_MARKER.len()..]
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(200);
+        (body, code)
+    } else {
+        (raw.trim(), 200)
+    }
+}
+
+pub fn parse_openai_models_json(body: &str) -> Result<Vec<AvailableModel>, String> {
+    let val = serde_json::from_str::<Value>(body.trim())
+        .map_err(|e| format!("モデル一覧JSONの解析に失敗しました: {e}"))?;
+
+    if let Some(err_msg) = val.pointer("/error/message").and_then(Value::as_str) {
+        return Err(format!("モデル一覧エラー: {}", truncate_chars(err_msg, 200)));
+    }
+
+    let items = if let Some(arr) = val.get("data").and_then(Value::as_array) {
+        arr.as_slice()
+    } else if let Some(arr) = val.get("models").and_then(Value::as_array) {
+        arr.as_slice()
+    } else if let Some(arr) = val.as_array() {
+        arr.as_slice()
+    } else {
+        return Err("モデル一覧の形式を解釈できませんでした".to_string());
+    };
+
+    struct ModelEntry {
+        id: String,
+        efforts: Vec<String>,
+        created_num: Option<i64>,
+        created_iso: Option<String>,
+        order: usize,
+    }
+
+    let mut entries: Vec<ModelEntry> = Vec::with_capacity(items.len());
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for (order, item) in items.iter().enumerate() {
+        let raw_id = item
+            .as_str()
+            .or_else(|| item.get("id").and_then(Value::as_str))
+            .or_else(|| item.get("model").and_then(Value::as_str))
+            .or_else(|| item.get("slug").and_then(Value::as_str))
+            .or_else(|| item.get("name").and_then(Value::as_str));
+        let Some(raw_id) = raw_id else {
+            continue;
+        };
+        let normalized = normalize_model_id(raw_id);
+        if normalized.is_empty() || !seen.insert(normalized.clone()) {
+            continue;
+        }
+        let efforts = extract_supported_efforts(item);
+        let created_num = item.get("created").and_then(Value::as_i64);
+        let created_iso = item
+            .get("created_at")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        entries.push(ModelEntry {
+            id: normalized,
+            efforts,
+            created_num,
+            created_iso,
+            order,
+        });
+    }
+
+    let has_timestamps = entries
+        .iter()
+        .any(|e| e.created_num.is_some() || e.created_iso.is_some());
+    if has_timestamps {
+        entries.sort_by(|a, b| {
+            b.created_num
+                .cmp(&a.created_num)
+                .then_with(|| b.created_iso.cmp(&a.created_iso))
+                .then_with(|| a.order.cmp(&b.order))
+        });
+    }
+
+    let raw_models: Vec<AvailableModel> = entries
+        .into_iter()
+        .map(|e| AvailableModel::new(e.id, e.efforts))
+        .collect();
+    let grouped = group_models_with_efforts(raw_models);
+    if grouped.is_empty() {
+        return Err("利用可能なモデルが返されませんでした".to_string());
+    }
+    Ok(grouped)
+}
+
+pub fn parse_cli_models_output(raw: &str) -> Vec<AvailableModel> {
+    let cleaned_full = strip_ansi_escapes(raw);
+    let trimmed = cleaned_full.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(parsed) = parse_openai_models_json(trimmed)
+    {
+        return parsed;
+    }
+
+    let mut raw_models = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_line in raw.lines() {
+        let after_cr = raw_line
+            .rsplit('\r')
+            .find(|seg| !strip_ansi_escapes(seg).trim().is_empty())
+            .unwrap_or(raw_line);
+        let clean = strip_ansi_escapes(after_cr);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(first_tok) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if is_cli_table_header(first_tok) {
+            continue;
+        }
+        let candidate = normalize_model_id(first_tok);
+        if is_plausible_model_token(&candidate) && seen.insert(candidate.clone()) {
+            raw_models.push(AvailableModel::new(candidate, Vec::new()));
+        }
+    }
+    group_models_with_efforts(raw_models)
+}
+
+const EFFORT_SUFFIXES: &[&str] = &["xhigh", "minimal", "medium", "high", "low", "max"];
+
+fn effort_sort_rank(effort: &str) -> (usize, String) {
+    let lower = effort.to_ascii_lowercase();
+    let rank = match lower.as_str() {
+        "none" => 0,
+        "minimal" => 1,
+        "low" => 2,
+        "medium" => 3,
+        "high" => 4,
+        "xhigh" => 5,
+        "max" => 6,
+        "ultra" => 7,
+        _ => 100,
+    };
+    (rank, lower)
+}
+
+fn split_effort_suffix(id: &str) -> Option<(&str, &str)> {
+    let lower = id.to_ascii_lowercase();
+    for &suffix in EFFORT_SUFFIXES {
+        let needle = format!("-{suffix}");
+        if lower.ends_with(&needle) && id.len() > needle.len() {
+            let base = &id[..id.len() - needle.len()];
+            if !base.is_empty() && !base.ends_with('-') {
+                return Some((base, suffix));
+            }
+        }
+    }
+    None
+}
+
+fn extract_supported_efforts(item: &Value) -> Vec<String> {
+    let arr = item
+        .get("supportedReasoningEfforts")
+        .or_else(|| item.get("supported_reasoning_efforts"))
+        .or_else(|| item.get("reasoningEfforts"))
+        .or_else(|| item.get("reasoning_efforts"))
+        .and_then(Value::as_array);
+    let Some(arr) = arr else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in arr {
+        let raw = entry
+            .as_str()
+            .or_else(|| entry.get("reasoningEffort").and_then(Value::as_str))
+            .or_else(|| entry.get("reasoning_effort").and_then(Value::as_str))
+            .or_else(|| entry.get("effort").and_then(Value::as_str))
+            .or_else(|| entry.get("id").and_then(Value::as_str));
+        if let Some(val) = raw {
+            let norm = val.trim().to_ascii_lowercase();
+            if !norm.is_empty() && seen.insert(norm.clone()) {
+                out.push(norm);
+            }
+        }
+    }
+    out.sort_by_key(|e| effort_sort_rank(e));
+    out
+}
+
+/// Collapses effort-suffixed variants (e.g. `foo-low`, `foo-medium`, `foo-high`) into one base
+/// model entry with separated `efforts` ONLY when at least 2 entries share the same base name,
+/// so standalone model names like `mistral-medium` or `qwen-max` remain untouched.
+pub fn group_models_with_efforts(raw: Vec<AvailableModel>) -> Vec<AvailableModel> {
+    let mut base_counts: HashMap<String, usize> = HashMap::new();
+    for m in &raw {
+        *base_counts.entry(m.id.to_ascii_lowercase()).or_insert(0) += 1;
+        if m.efforts.is_empty()
+            && let Some((base, _)) = split_effort_suffix(&m.id)
+        {
+            *base_counts.entry(base.to_ascii_lowercase()).or_insert(0) += 1;
+        }
+    }
+
+    let mut out: Vec<AvailableModel> = Vec::with_capacity(raw.len());
+    let mut idx_by_key: HashMap<String, usize> = HashMap::new();
+
+    for m in raw {
+        if m.efforts.is_empty()
+            && let Some((base, effort)) = split_effort_suffix(&m.id)
+            && base_counts
+                .get(&base.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                >= 2
+        {
+            let key = base.to_ascii_lowercase();
+            let entry_idx = if let Some(&idx) = idx_by_key.get(&key) {
+                idx
+            } else {
+                let idx = out.len();
+                idx_by_key.insert(key, idx);
+                out.push(AvailableModel::new(base, Vec::new()));
+                idx
+            };
+            if !out[entry_idx]
+                .efforts
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(effort))
+            {
+                out[entry_idx].efforts.push(effort.to_string());
+            }
+            continue;
+        }
+
+        let key = m.id.to_ascii_lowercase();
+        let entry_idx = if let Some(&idx) = idx_by_key.get(&key) {
+            idx
+        } else {
+            let idx = out.len();
+            idx_by_key.insert(key, idx);
+            out.push(AvailableModel::new(m.id, Vec::new()));
+            idx
+        };
+        for eff in m.efforts {
+            if !out[entry_idx]
+                .efforts
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&eff))
+            {
+                out[entry_idx].efforts.push(eff);
+            }
+        }
+    }
+
+    for m in &mut out {
+        m.efforts.sort_by_key(|e| effort_sort_rank(e));
+    }
+    out
+}
+
+fn normalize_model_id(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    trimmed.strip_prefix("models/").unwrap_or(trimmed).to_string()
+}
+
+fn is_cli_table_header(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "name" | "model" | "models" | "id" | "fetching" | "available" | "default" | "active"
+    ) || tok.chars().all(|c| matches!(c, '-' | '=' | '_' | '*'))
+}
+
+fn is_plausible_model_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.len() <= 160
+        && tok.chars().any(|c| c.is_ascii_alphanumeric())
+        && tok
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@'))
+}
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if ch.is_control() && ch != '\n' && ch != '\t' {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Custom CLI Subprocess Runner
+// ---------------------------------------------------------------------------
+
+fn build_tokio_command(invocation: ResolvedCliInvocation) -> (Command, String) {
+    match invocation {
+        ResolvedCliInvocation::Direct { program, args, .. } => {
+            let mut c = Command::new(&program);
+            c.args(&args);
+            (c, program)
+        }
+        ResolvedCliInvocation::Shell { command_line, .. } => {
+            #[cfg(target_os = "windows")]
+            let c = {
+                let mut cmd = Command::new("cmd");
+                cmd.arg("/C").arg(&command_line);
+                cmd
+            };
+            #[cfg(not(target_os = "windows"))]
+            let c = {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.arg("-c").arg(&command_line);
+                cmd
+            };
+            (c, "shell".to_string())
+        }
+    }
+}
+
+async fn run_custom_cli_turn<F>(
+    config: &AiConfig,
+    system_prompt: &str,
+    conversation: &[ConversationItem],
+    cli_session_id: Option<&str>,
+    cancel: &CancelHandle,
+    on_text_delta: &mut F,
+) -> Result<ProviderTurnOutput, ProviderError>
+where
+    F: FnMut(&str) + Send,
+{
+    let resuming = cli_session_id.is_some_and(|s| !s.trim().is_empty())
+        && !config.cli_resume_command.trim().is_empty();
+    let prompt_payload = build_cli_turn_input(system_prompt, conversation, resuming);
+    let invocation = config
+        .resolve_cli_invocation(cli_session_id, &prompt_payload)
+        .map_err(ProviderError::Failed)?;
+
+    let stdin_prompt = match &invocation {
+        ResolvedCliInvocation::Direct { stdin_prompt, .. }
+        | ResolvedCliInvocation::Shell { stdin_prompt, .. } => stdin_prompt.clone(),
+    };
+
+    // Isolate CLI working directory so arbitrary CLIs cannot accidentally edit project files on disk.
+    let sandbox_cwd = TempPathGuard::dir("cli-cwd")?;
+    let (mut cmd, display_prog) = build_tokio_command(invocation);
+
+    cmd.current_dir(sandbox_cwd.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if stdin_prompt.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            ProviderError::Failed(format!("コマンドが見つかりません: {display_prog}"))
+        } else {
+            ProviderError::Failed(format!("CLIの起動に失敗しました: {err}"))
+        }
+    })?;
+
+    if let Some(prompt_text) = stdin_prompt
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        tokio::spawn(async move {
+            let _ = stdin.write_all(prompt_text.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        });
+    }
+
+    let stderr_task = child.stderr.take().map(|stderr| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.take(8192).read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ProviderError::Failed("CLIの標準出力を取得できませんでした".to_string()))?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let mut parser = CliStreamParser::default();
+    let mut filter = CliTextFilter::default();
+    let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.wait_cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(ProviderError::Cancelled);
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(ProviderError::Failed("CLIの応答がタイムアウトしました".to_string()));
+            }
+            line_res = lines.next_line() => {
+                match line_res {
+                    Ok(Some(line)) => {
+                        if let Some(chunk) = parser.feed_line(&line)
+                            && !chunk.is_empty()
+                        {
+                            filter.push_chunk(&chunk, on_text_delta);
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(ProviderError::Failed(format!("CLI出力の読み取りに失敗しました: {err}")));
+                    }
+                }
+            }
+        }
+    }
+
+    let status = tokio::select! {
+        biased;
+        _ = cancel.wait_cancelled() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(ProviderError::Cancelled);
+        }
+        st = child.wait() => st.map_err(|e| ProviderError::Failed(format!("CLI終了待機に失敗しました: {e}")))?,
+    };
+
+    let stderr_text = match stderr_task {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => String::new(),
+    };
+
+    if let Some(fallback) = parser.take_fallback_if_unused()
+        && !fallback.is_empty()
+    {
+        filter.push_chunk(&fallback, on_text_delta);
+    }
+    filter.finish(on_text_delta);
+
+    if let Some(err_msg) = parser.error_message {
+        return Err(ProviderError::Failed(format!("CLIエラー: {err_msg}")));
+    }
+
+    let (clean_text, tool_calls) = extract_cli_tool_calls(&filter.raw_output);
+
+    if !status.success() && clean_text.is_empty() && tool_calls.is_empty() {
+        let detail = if !stderr_text.is_empty() {
+            truncate_chars(&stderr_text, 280)
+        } else {
+            format!("終了コード {}", status.code().unwrap_or(-1))
+        };
+        return Err(ProviderError::Failed(format!("CLI実行に失敗しました: {detail}")));
+    }
+
+    Ok(ProviderTurnOutput {
+        text: clean_text,
+        tool_calls,
+        cli_session_id: parser.session_id,
+    })
+}
+
+#[derive(Default)]
+struct CliStreamParser {
+    session_id: Option<String>,
+    emitted_deltas: bool,
+    fallback_text: String,
+    error_message: Option<String>,
+}
+
+impl CliStreamParser {
+    fn feed_line(&mut self, line: &str) -> Option<String> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return if self.emitted_deltas {
+                None
+            } else {
+                Some("\n".to_string())
+            };
+        }
+
+        if trimmed.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        {
+            if let Some(sid) = val
+                .get("session_id")
+                .or_else(|| val.get("thread_id"))
+                .or_else(|| val.get("conversation_id"))
+                .or_else(|| val.pointer("/step_update/conversation_id"))
+                .or_else(|| val.pointer("/result/conversation_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                self.session_id = Some(sid.to_string());
+            }
+
+            // Antigravity CLI (`agy --output-format stream-json`) events use `"event"`.
+            if let Some(agy_event) = val.get("event").and_then(Value::as_str) {
+                match agy_event {
+                    "init" => return None,
+                    "step_update" => {
+                        if let Some(su) = val.get("step_update")
+                            && su.get("step_type").and_then(Value::as_str) == Some("agent_response")
+                            && let Some(delta) = su
+                                .get("text_delta")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                        {
+                            self.emitted_deltas = true;
+                            return Some(delta.to_string());
+                        }
+                        return None;
+                    }
+                    "result" => {
+                        if let Some(res) = val.get("result") {
+                            let status = res.get("status").and_then(Value::as_str).unwrap_or("");
+                            if status.eq_ignore_ascii_case("error")
+                                || status.eq_ignore_ascii_case("failed")
+                            {
+                                let msg = res
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| res.get("response").and_then(Value::as_str))
+                                    .unwrap_or("agy実行に失敗しました");
+                                self.error_message = Some(msg.to_string());
+                                return None;
+                            }
+                            if let Some(resp) = res.get("response").and_then(Value::as_str)
+                                && !resp.is_empty()
+                                && self.fallback_text.is_empty()
+                            {
+                                self.fallback_text = resp.to_string();
+                            }
+                        }
+                        return None;
+                    }
+                    "error" => {
+                        let msg = val
+                            .get("message")
+                            .or_else(|| val.get("error"))
+                            .or_else(|| val.pointer("/error/message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("agyエラー");
+                        self.error_message = Some(msg.to_string());
+                        return None;
+                    }
+                    _ => return None,
+                }
+            }
+
+            if let Some(event_type) = val.get("type").and_then(Value::as_str) {
+                match event_type {
+                    "system" | "init" | "thread.started" | "turn.started" | "turn.completed"
+                    | "item.started" | "user" | "tool_use" | "tool_result" => {
+                        return None;
+                    }
+                    "stream_event" => {
+                        if let Some(delta) = val
+                            .pointer("/event/delta/text")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.emitted_deltas = true;
+                            return Some(delta.to_string());
+                        }
+                        return None;
+                    }
+                    "assistant" => {
+                        if let Some(blocks) =
+                            val.pointer("/message/content").and_then(Value::as_array)
+                        {
+                            let mut text = String::new();
+                            for block in blocks {
+                                if block.get("type").and_then(Value::as_str) == Some("text")
+                                    && let Some(t) = block.get("text").and_then(Value::as_str)
+                                {
+                                    text.push_str(t);
+                                }
+                            }
+                            if !text.is_empty() {
+                                self.fallback_text = text;
+                            }
+                        }
+                        return None;
+                    }
+                    "result" => {
+                        if val.get("is_error").and_then(Value::as_bool) == Some(true) {
+                            let msg = val
+                                .get("result")
+                                .and_then(Value::as_str)
+                                .or_else(|| val.pointer("/error/message").and_then(Value::as_str))
+                                .unwrap_or("実行に失敗しました");
+                            self.error_message = Some(msg.to_string());
+                            return None;
+                        }
+                        if let Some(res) = val.get("result").and_then(Value::as_str)
+                            && !res.is_empty()
+                            && self.fallback_text.is_empty()
+                        {
+                            self.fallback_text = res.to_string();
+                        }
+                        return None;
+                    }
+                    "item.agent_message.delta"
+                    | "agent_message.delta"
+                    | "response.output_text.delta" => {
+                        if let Some(delta) = val
+                            .get("delta")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.emitted_deltas = true;
+                            return Some(delta.to_string());
+                        }
+                        return None;
+                    }
+                    "item.completed" => {
+                        if let Some(item) = val.get("item") {
+                            let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+                            if matches!(kind, "agent_message" | "message") {
+                                if let Some(t) = item.get("text").and_then(Value::as_str)
+                                    && !t.is_empty()
+                                {
+                                    self.fallback_text = t.to_string();
+                                } else if let Some(parts) =
+                                    item.get("content").and_then(Value::as_array)
+                                {
+                                    let mut combined = String::new();
+                                    for p in parts {
+                                        if let Some(t) = p.get("text").and_then(Value::as_str) {
+                                            combined.push_str(t);
+                                        }
+                                    }
+                                    if !combined.is_empty() {
+                                        self.fallback_text = combined;
+                                    }
+                                }
+                            }
+                        }
+                        return None;
+                    }
+                    "message" => {
+                        let role = val.get("role").and_then(Value::as_str).unwrap_or("");
+                        if matches!(role, "assistant" | "model")
+                            && let Some(content) = val.get("content").and_then(Value::as_str)
+                            && !content.is_empty()
+                        {
+                            if val.get("delta").and_then(Value::as_bool) == Some(true) {
+                                self.emitted_deltas = true;
+                                return Some(content.to_string());
+                            }
+                            if !self.emitted_deltas {
+                                self.fallback_text.push_str(content);
+                            }
+                        }
+                        return None;
+                    }
+                    "error" | "turn.failed" => {
+                        let msg = val
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .or_else(|| val.pointer("/error/message").and_then(Value::as_str))
+                            .or_else(|| val.get("error").and_then(Value::as_str))
+                            .unwrap_or("不明なCLIエラー");
+                        self.error_message = Some(msg.to_string());
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Plain-text or custom CLI line
+        self.emitted_deltas = true;
+        Some(format!("{line}\n"))
+    }
+
+    fn take_fallback_if_unused(&mut self) -> Option<String> {
+        if self.emitted_deltas || self.fallback_text.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.fallback_text))
+        }
+    }
+}
+
+/// Filters `<refinel_tool>...</refinel_tool>` blocks out of streamed CLI prose so users only see
+/// clean natural-language text live while preserving the full raw text for tool parsing.
+#[derive(Default)]
+struct CliTextFilter {
+    raw_output: String,
+    pending: String,
+    in_tool_tag: bool,
+}
+
+const OPEN_TOOL_TAG: &str = "<refinel_tool>";
+const CLOSE_TOOL_TAG: &str = "</refinel_tool>";
+
+impl CliTextFilter {
+    fn push_chunk<F: FnMut(&str)>(&mut self, chunk: &str, on_delta: &mut F) {
+        self.raw_output.push_str(chunk);
+        self.pending.push_str(chunk);
+
+        loop {
+            if self.in_tool_tag {
+                if let Some(end_idx) = self.pending.find(CLOSE_TOOL_TAG) {
+                    let after = end_idx + CLOSE_TOOL_TAG.len();
+                    self.pending.drain(..after);
+                    self.in_tool_tag = false;
+                } else {
+                    let keep = CLOSE_TOOL_TAG.len().saturating_sub(1);
+                    if self.pending.len() > keep {
+                        let drain_to = floor_char_boundary(&self.pending, self.pending.len() - keep);
+                        self.pending.drain(..drain_to);
+                    }
+                    break;
+                }
+            } else if let Some(start_idx) = self.pending.find(OPEN_TOOL_TAG) {
+                if start_idx > 0 {
+                    let visible = self.pending[..start_idx].to_string();
+                    on_delta(&visible);
+                }
+                self.pending.drain(..start_idx + OPEN_TOOL_TAG.len());
+                self.in_tool_tag = true;
+            } else {
+                let safe_len = safe_prefix_without_tag(&self.pending, OPEN_TOOL_TAG);
+                if safe_len > 0 {
+                    let visible = self.pending[..safe_len].to_string();
+                    self.pending.drain(..safe_len);
+                    on_delta(&visible);
+                }
+                break;
+            }
+        }
+    }
+
+    fn finish<F: FnMut(&str)>(&mut self, on_delta: &mut F) {
+        if !self.in_tool_tag && !self.pending.is_empty() {
+            let tail = std::mem::take(&mut self.pending);
+            on_delta(&tail);
+        } else {
+            self.pending.clear();
+        }
+    }
+}
+
+fn safe_prefix_without_tag(buf: &str, tag: &str) -> usize {
+    let max_suffix = (tag.len().saturating_sub(1)).min(buf.len());
+    for suffix_len in (1..=max_suffix).rev() {
+        let start = buf.len() - suffix_len;
+        if buf.is_char_boundary(start) && tag.starts_with(&buf[start..]) {
+            return start;
+        }
+    }
+    buf.len()
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+pub fn extract_cli_tool_calls(raw: &str) -> (String, Vec<ProviderToolCall>) {
+    let mut calls = Vec::new();
+    let mut prose = String::new();
+    let mut rest = raw;
+
+    while let Some(start) = rest.find(OPEN_TOOL_TAG) {
+        prose.push_str(&rest[..start]);
+        let after_open = &rest[start + OPEN_TOOL_TAG.len()..];
+        let Some(end) = after_open.find(CLOSE_TOOL_TAG) else {
+            if let Some(call) = parse_tool_call_json(after_open.trim()) {
+                calls.push(call);
+            }
+            rest = "";
+            break;
+        };
+        let payload = after_open[..end].trim();
+        if let Some(call) = parse_tool_call_json(payload) {
+            calls.push(call);
+        }
+        rest = &after_open[end + CLOSE_TOOL_TAG.len()..];
+    }
+    prose.push_str(rest);
+
+    if calls.is_empty() {
+        let trimmed = raw.trim();
+        if let Some(call) = parse_tool_call_json(trimmed) {
+            return (String::new(), vec![call]);
+        }
+        if let Some((cleaned, fenced_calls)) = extract_fenced_tool_calls(raw) {
+            return (cleaned, fenced_calls);
+        }
+    }
+
+    (prose.trim().to_string(), calls)
+}
+
+fn extract_fenced_tool_calls(raw: &str) -> Option<(String, Vec<ProviderToolCall>)> {
+    let mut calls = Vec::new();
+    let mut prose = String::new();
+    let mut rest = raw;
+    let marker = "```refinel-tool";
+
+    while let Some(start) = rest.find(marker) {
+        prose.push_str(&rest[..start]);
+        let after_marker = &rest[start + marker.len()..];
+        let body_start = after_marker.find('\n').map(|i| i + 1).unwrap_or(0);
+        let body = &after_marker[body_start..];
+        let Some(end) = body.find("```") else {
+            break;
+        };
+        if let Some(call) = parse_tool_call_json(body[..end].trim()) {
+            calls.push(call);
+        }
+        rest = &body[end + 3..];
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    prose.push_str(rest);
+    Some((prose.trim().to_string(), calls))
+}
+
+fn parse_tool_call_json(raw: &str) -> Option<ProviderToolCall> {
+    let val = serde_json::from_str::<Value>(raw).ok()?;
+    let obj = val.as_object()?;
+    let name = obj
+        .get("name")
+        .or_else(|| obj.get("tool"))
+        .and_then(Value::as_str)?
+        .trim();
+    if !is_known_refinel_tool(name) {
+        return None;
+    }
+    let arguments = obj
+        .get("arguments")
+        .or_else(|| obj.get("input"))
+        .or_else(|| obj.get("args"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let seq = TOOL_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+    Some(ProviderToolCall {
+        id: format!("cli-tool-{seq}"),
+        name: name.to_string(),
+        arguments,
+    })
+}
+
+pub fn is_known_refinel_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "get_source"
+            | "get_selection"
+            | "get_state"
+            | "update_node"
+            | "replace_screen"
+            | "propose_variants"
+            | "verify"
+            | "compile"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Unified OpenAI-Compatible API Streaming Client
+// ---------------------------------------------------------------------------
+
+async fn run_openai_compatible_api_turn<F>(
+    config: &AiConfig,
+    system_prompt: &str,
+    conversation: &[ConversationItem],
+    cancel: &CancelHandle,
+    on_text_delta: &mut F,
+) -> Result<ProviderTurnOutput, ProviderError>
+where
+    F: FnMut(&str) + Send,
+{
+    let base = config.api_base_url.trim();
+    if base.is_empty() {
+        return Err(ProviderError::Failed("API URLが設定されていません".to_string()));
+    }
+    let model = config.api_model.trim();
+    if model.is_empty() {
+        return Err(ProviderError::Failed(
+            "モデルが未選択です。設定画面でモデル一覧を取得して選択してください".to_string(),
+        ));
+    }
+    let api_key = config.effective_api_key();
+    if config.api_requires_key() && api_key.is_none() {
+        return Err(ProviderError::Failed("APIキーが設定されていません".to_string()));
+    }
+
+    let url = format!("{}/chat/completions", base.trim_end_matches('/'));
+    let messages = build_openai_messages(system_prompt, conversation);
+    let tools = build_openai_tools();
+    let mut body = json!({
+        "model": model,
+        "stream": true,
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": "auto"
+    });
+    let effort = config.api_effort.trim();
+    if !effort.is_empty()
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("reasoning_effort".to_string(), json!(effort));
+    }
+
+    let mut headers = Vec::new();
+    if let Some(key) = api_key {
+        headers.push(format!("Authorization: Bearer {key}"));
+    }
+
+    let mut text = String::new();
+    let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut api_error: Option<String> = None;
+
+    let status = stream_curl_sse(&url, &headers, &body, cancel, |data| {
+        if data == "[DONE]" {
+            return;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
+        if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
+            api_error = Some(msg.to_string());
+            return;
+        }
+        if let Some(delta) = val.pointer("/choices/0/delta") {
+            if let Some(t) = delta.get("content").and_then(Value::as_str)
+                && !t.is_empty()
+            {
+                text.push_str(t);
+                on_text_delta(t);
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let entry = tool_acc
+                        .entry(idx)
+                        .or_insert_with(|| (String::new(), String::new(), String::new()));
+                    if let Some(id) = tc.get("id").and_then(Value::as_str)
+                        && !id.is_empty()
+                    {
+                        entry.0 = id.to_string();
+                    }
+                    if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str)
+                        && !name.is_empty()
+                    {
+                        entry.1.push_str(name);
+                    }
+                    if let Some(arg_part) =
+                        tc.pointer("/function/arguments").and_then(Value::as_str)
+                    {
+                        entry.2.push_str(arg_part);
+                    }
+                }
+            }
+        }
+    })
+    .await?;
+
+    if let Some(err) = api_error {
+        return Err(ProviderError::Failed(format!("APIエラー: {err}")));
+    }
+    if status.http_code >= 400 {
+        let msg = extract_http_error_message(&status.non_sse_body, status.http_code);
+        return Err(ProviderError::Failed(format!("APIエラー: {msg}")));
+    }
+
+    let mut tool_calls = Vec::new();
+    for (idx, (id, name, raw_args)) in tool_acc {
+        if !name.is_empty() {
+            let final_id = if id.is_empty() {
+                format!("call-{idx}")
+            } else {
+                id
+            };
+            let arguments = if raw_args.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str::<Value>(&raw_args).unwrap_or_else(|_| json!({}))
+            };
+            tool_calls.push(ProviderToolCall {
+                id: final_id,
+                name,
+                arguments,
+            });
+        }
+    }
+
+    Ok(ProviderTurnOutput {
+        text: text.trim().to_string(),
+        tool_calls,
+        cli_session_id: None,
+    })
+}
+
+struct CurlStreamResult {
+    http_code: u16,
+    non_sse_body: String,
+}
+
+async fn stream_curl_sse<F>(
+    url: &str,
+    headers: &[String],
+    body: &Value,
+    cancel: &CancelHandle,
+    mut on_sse_data: F,
+) -> Result<CurlStreamResult, ProviderError>
+where
+    F: FnMut(&str),
+{
+    let encoded_body = serde_json::to_vec(body)
+        .map_err(|e| ProviderError::Failed(format!("リクエスト作成に失敗しました: {e}")))?;
+
+    // Write headers into a 0600 curl config file so API keys never appear in process arguments.
+    let cfg_guard = TempPathGuard::file("curl-cfg")?;
+    let mut cfg_text = String::from("header = \"Content-Type: application/json\"\n");
+    for h in headers {
+        let escaped = h.replace('\\', "\\\\").replace('"', "\\\"");
+        cfg_text.push_str(&format!("header = \"{escaped}\"\n"));
+    }
+    std::fs::write(cfg_guard.path(), cfg_text.as_bytes())
+        .map_err(|e| ProviderError::Failed(format!("一時設定の書き込みに失敗しました: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(cfg_guard.path(), std::fs::Permissions::from_mode(0o600));
+    }
+
+    let mut cmd = Command::new("curl");
+    cmd.arg("--silent")
+        .arg("--show-error")
+        .arg("--no-buffer")
+        .arg("--location")
+        .arg("--max-time")
+        .arg("180")
+        .arg("-X")
+        .arg("POST")
+        .arg("-K")
+        .arg(cfg_guard.path())
+        .arg("--data-binary")
+        .arg("@-")
+        .arg("-w")
+        .arg(format!("\n{HTTP_STATUS_MARKER}%{{http_code}}\n"))
+        .arg(url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ProviderError::Failed(format!("curl の起動に失敗しました: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&encoded_body).await;
+            let _ = stdin.shutdown().await;
+        });
+    }
+
+    let stderr_task = child.stderr.take().map(|stderr| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.take(4096).read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ProviderError::Failed("APIストリームを取得できませんでした".to_string()))?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let mut http_code: u16 = 200;
+    let mut non_sse_body = String::new();
+    let mut sse_data_buf = String::new();
+    let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.wait_cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(ProviderError::Cancelled);
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(ProviderError::Failed("API応答がタイムアウトしました".to_string()));
+            }
+            line_res = lines.next_line() => {
+                match line_res {
+                    Ok(Some(raw_line)) => {
+                        let line = raw_line.trim_end_matches('\r');
+                        if let Some(code_str) = line.strip_prefix(HTTP_STATUS_MARKER) {
+                            if let Ok(parsed) = code_str.trim().parse::<u16>() {
+                                http_code = parsed;
+                            }
+                            continue;
+                        }
+                        if let Some(data_part) = line.strip_prefix("data:") {
+                            let piece = data_part.strip_prefix(' ').unwrap_or(data_part);
+                            if !sse_data_buf.is_empty() {
+                                sse_data_buf.push('\n');
+                            }
+                            sse_data_buf.push_str(piece);
+                        } else if line.is_empty() {
+                            if !sse_data_buf.is_empty() {
+                                let payload = std::mem::take(&mut sse_data_buf);
+                                on_sse_data(payload.trim());
+                            }
+                        } else if line.starts_with("event:") || line.starts_with(':') {
+                            // SSE event name / comment
+                        } else if non_sse_body.len() < 8192 {
+                            non_sse_body.push_str(line);
+                            non_sse_body.push('\n');
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(ProviderError::Failed(format!("APIストリーム読み取りに失敗しました: {err}")));
+                    }
+                }
+            }
+        }
+    }
+
+    if !sse_data_buf.is_empty() {
+        on_sse_data(sse_data_buf.trim());
+    }
+
+    let status = tokio::select! {
+        biased;
+        _ = cancel.wait_cancelled() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(ProviderError::Cancelled);
+        }
+        st = child.wait() => st.map_err(|e| ProviderError::Failed(format!("API通信終了待機に失敗しました: {e}")))?,
+    };
+
+    let stderr_text = match stderr_task {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => String::new(),
+    };
+
+    if !status.success() && http_code < 400 {
+        let detail = if !stderr_text.is_empty() {
+            truncate_chars(&stderr_text, 240)
+        } else {
+            format!("curl 終了コード {}", status.code().unwrap_or(-1))
+        };
+        return Err(ProviderError::Failed(format!("API通信に失敗しました: {detail}")));
+    }
+
+    Ok(CurlStreamResult {
+        http_code,
+        non_sse_body,
+    })
+}
+
+fn extract_http_error_message(body: &str, code: u16) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(body.trim())
+        && let Some(msg) = val
+            .pointer("/error/message")
+            .or_else(|| val.get("message"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    {
+        return format!("HTTP {code} {}", truncate_chars(msg.trim(), 200));
+    }
+    let trimmed = body.trim();
+    if !trimmed.is_empty() {
+        format!("HTTP {code} {}", truncate_chars(trimmed, 200))
+    } else {
+        format!("HTTP {code}")
+    }
+}
+
+fn build_openai_messages(system_prompt: &str, conversation: &[ConversationItem]) -> Vec<Value> {
+    let mut out = vec![json!({ "role": "system", "content": system_prompt })];
+    for item in conversation {
+        match item {
+            ConversationItem::User(text) => {
+                out.push(json!({ "role": "user", "content": text }));
+            }
+            ConversationItem::Assistant { text, tool_calls } => {
+                if tool_calls.is_empty() {
+                    out.push(json!({ "role": "assistant", "content": text }));
+                } else {
+                    let calls: Vec<Value> = tool_calls
+                        .iter()
+                        .map(|tc| {
+                            json!({
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into())
+                                }
+                            })
+                        })
+                        .collect();
+                    out.push(json!({
+                        "role": "assistant",
+                        "content": if text.is_empty() { Value::Null } else { Value::String(text.clone()) },
+                        "tool_calls": calls
+                    }));
+                }
+            }
+            ConversationItem::ToolResults(results) => {
+                for r in results {
+                    out.push(json!({
+                        "role": "tool",
+                        "tool_call_id": r.tool_call_id,
+                        "content": r.output_json
+                    }));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_openai_tools() -> Vec<Value> {
+    tool_definitions()
+        .into_iter()
+        .map(|def| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": def["name"],
+                    "description": def["description"],
+                    "parameters": def["inputSchema"]
+                }
+            })
+        })
+        .collect()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+struct TempPathGuard {
+    path: PathBuf,
+    is_dir: bool,
+}
+
+impl TempPathGuard {
+    fn dir(prefix: &str) -> Result<Self, ProviderError> {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "refinel-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path)
+            .map_err(|e| ProviderError::Failed(format!("一時ディレクトリ作成に失敗しました: {e}")))?;
+        Ok(Self { path, is_dir: true })
+    }
+
+    fn file(prefix: &str) -> Result<Self, ProviderError> {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "refinel-{prefix}-{}-{seq}.tmp",
+            std::process::id()
+        ));
+        Ok(Self {
+            path,
+            is_dir: false,
+        })
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.is_dir {
+            let _ = std::fs::remove_dir_all(&self.path);
+        } else {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_text_filter_hides_split_tool_tags_while_streaming_prose() {
+        let mut filter = CliTextFilter::default();
+        let mut streamed = String::new();
+        let chunks = [
+            "タイトルを",
+            "更新します。<ref",
+            "inel_tool>{\"name\":\"update_node\",\"arguments\":{\"node_id\":\"title\",\"prop\":\"size\",\"value\":36}}</refinel_",
+            "tool>完了です。",
+        ];
+        for c in chunks {
+            filter.push_chunk(c, &mut |d| streamed.push_str(d));
+        }
+        filter.finish(&mut |d| streamed.push_str(d));
+
+        assert_eq!(streamed, "タイトルを更新します。完了です。");
+        let (prose, calls) = extract_cli_tool_calls(&filter.raw_output);
+        assert_eq!(prose, "タイトルを更新します。完了です。");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "update_node");
+        assert_eq!(calls[0].arguments["value"], json!(36));
+    }
+
+    #[test]
+    fn cli_stream_parser_handles_claude_codex_gemini_and_agy_events() {
+        let mut claude = CliStreamParser::default();
+        assert!(claude
+            .feed_line(r#"{"type":"system","subtype":"init","session_id":"cl-123"}"#)
+            .is_none());
+        assert_eq!(
+            claude.feed_line(
+                r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"変更します"}}}"#
+            ),
+            Some("変更します".to_string())
+        );
+        assert_eq!(claude.session_id.as_deref(), Some("cl-123"));
+
+        let mut codex = CliStreamParser::default();
+        assert!(codex
+            .feed_line(r#"{"type":"thread.started","thread_id":"th-99"}"#)
+            .is_none());
+        assert!(codex
+            .feed_line(r#"{"type":"item.completed","item":{"type":"agent_message","text":"Codex応答"}}"#)
+            .is_none());
+        assert_eq!(codex.session_id.as_deref(), Some("th-99"));
+        assert_eq!(codex.take_fallback_if_unused().as_deref(), Some("Codex応答"));
+
+        let mut agy = CliStreamParser::default();
+        assert!(agy
+            .feed_line(r#"{"event":"init","conversation_id":"conv-agy-1","init":{"model":"model-x"}}"#)
+            .is_none());
+        assert!(agy
+            .feed_line(r#"{"event":"step_update","step_update":{"conversation_id":"conv-agy-1","step_type":"tool","state":"ACTIVE"}}"#)
+            .is_none());
+        assert_eq!(
+            agy.feed_line(r#"{"event":"step_update","step_update":{"conversation_id":"conv-agy-1","step_type":"agent_response","state":"ACTIVE","text_delta":"変更完了"}}"#),
+            Some("変更完了".to_string())
+        );
+        assert!(agy
+            .feed_line(r#"{"event":"result","result":{"conversation_id":"conv-agy-1","status":"SUCCESS","response":"変更完了\n"}}"#)
+            .is_none());
+        assert_eq!(agy.session_id.as_deref(), Some("conv-agy-1"));
+        assert!(agy.take_fallback_if_unused().is_none());
+    }
+
+    #[test]
+    fn parses_openai_compatible_models_sorted_newest_first_and_strips_prefix() {
+        let openai_json = r#"{
+            "data": [
+                {"id": "older-model", "created": 1700000000},
+                {"id": "newest-model", "created": 1800000000},
+                {"id": "mid-model", "created": 1750000000},
+                {"id": "standalone-medium", "created": 1710000000}
+            ]
+        }"#;
+        let sorted = parse_openai_models_json(openai_json).expect("openai models");
+        let ids: Vec<&str> = sorted.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["newest-model", "mid-model", "standalone-medium", "older-model"]
+        );
+
+        let gemini_json = r#"{
+            "data": [
+                {"id": "models/model-alpha"},
+                {"id": "models/model-beta"}
+            ]
+        }"#;
+        let stripped = parse_openai_models_json(gemini_json).expect("gemini compat models");
+        let g_ids: Vec<&str> = stripped.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(g_ids, vec!["model-alpha", "model-beta"]);
+    }
+
+    #[test]
+    fn parses_cli_models_output_stripping_spinners_ansi_and_grouping_efforts() {
+        let agy_raw = concat!(
+            "\r⠋ Fetching available models...\r\x1b[32mmodel-a-high\x1b[0m   Model A (High)\n",
+            "model-a-xhigh   Model A (XHigh)\n",
+            "model-a-low     Model A (Low)\n",
+            "model-a-medium  Model A (Medium)\n",
+            "model-b-solo    Model B\n",
+            "mistral-medium  Standalone\n",
+        );
+        assert_eq!(
+            parse_cli_models_output(agy_raw),
+            vec![
+                AvailableModel::new("model-a", vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+                AvailableModel::new("model-b-solo", Vec::new()),
+                AvailableModel::new("mistral-medium", Vec::new()),
+            ]
+        );
+
+        let ollama_raw = "NAME              ID        SIZE\nlocal-coder:7b    abc123    4GB\n";
+        assert_eq!(
+            parse_cli_models_output(ollama_raw),
+            vec![AvailableModel::new("local-coder:7b", Vec::new())]
+        );
+    }
+
+    #[test]
+    fn parses_codex_app_server_model_list_promoting_default_filtering_hidden_and_extracting_efforts() {
+        let data_res = json!({
+            "data": [
+                {
+                    "id": "secondary-model",
+                    "default": false,
+                    "supportedReasoningEfforts": ["high", "low"]
+                },
+                { "id": "hidden-model", "hidden": true },
+                { "id": "invisible-model", "visibility": "hide" },
+                {
+                    "id": "primary-model",
+                    "default": true,
+                    "supportedReasoningEfforts": [
+                        { "reasoningEffort": "xhigh" },
+                        { "reasoningEffort": "medium" },
+                        { "reasoningEffort": "high" }
+                    ]
+                }
+            ]
+        });
+        assert_eq!(
+            parse_codex_model_list_result(&data_res).expect("data payload"),
+            vec![
+                AvailableModel::new("primary-model", vec!["medium".into(), "high".into(), "xhigh".into()]),
+                AvailableModel::new("secondary-model", vec!["low".into(), "high".into()]),
+            ]
+        );
+
+        let models_res = json!({
+            "models": [
+                { "model": "first-m", "isDefault": false },
+                { "slug": "default-m", "isDefault": true }
+            ]
+        });
+        assert_eq!(
+            parse_codex_model_list_result(&models_res).expect("models payload"),
+            vec![
+                AvailableModel::new("default-m", Vec::new()),
+                AvailableModel::new("first-m", Vec::new()),
+            ]
+        );
+    }
+}
