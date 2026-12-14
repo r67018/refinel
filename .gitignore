@@ -1,0 +1,12 @@
+/target
+/swift/FixirDevKit/.build
+/swift/FixirDevKit/.swiftpm
+/swift/CounterRelease/.build
+/swift/CounterRelease/.swiftpm
+/android/FixirDevKit/.gradle
+/android/FixirDevKit/build
+/android/FixirDevKit/*/build
+local.properties
+.DS_Store
+.direnv
+*.swp

@@ -1,0 +1,8 @@
+[package]
+name = "fixir-target-gtk4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fixir-core = { path = "../fixir-core" }

@@ -1,0 +1,2250 @@
+use fixir_core::ast::LiteralValue;
+use fixir_core::{ColorPair, PropProvenance, ResolvedPropValue, RewriteOp, RuntimeValue};
+use fixir_server::{
+    AiChatEngine, ChatRole, ClientMessage, DevSession, McpBackend, McpServer, PreviewOverlay,
+    ServerMessage, build_router, check_server_health,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+const COUNTER_FXR: &str = r##"(app CounterApp
+  (capabilities
+    (use clipboard/copy))
+
+  (tokens
+    (color :bg        :light "#F8FAFC" :dark "#0F172A")
+    (color :surface   :light "#FFFFFF" :dark "#1E293B")
+    (color :text      :light "#0F172A" :dark "#F8FAFC")
+    (color :primary   :light "#2563EB" :dark "#60A5FA")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (space :sm 8)
+    (space :md 16)
+    (space :lg 24)
+    (radius :md 12))
+
+  (screen Home
+    (state count :int 0)
+    (state copied :bool false)
+    (state memo :string "")
+
+    (action increment []
+      (do (set! count (+ count 1))
+          (set! copied false)))
+
+    (action copy-count []
+      (do (await (clipboard/copy (str count)))
+          (set! copied true)))
+
+    (view
+      (vstack :id "home" :gap :space/md :padding :space/lg :bg :color/bg
+        (text :id "title" :value (str "Count: " count) :size 28 :weight :bold :color :color/text)
+
+        (text-field :id "memo_input"
+                    :placeholder "Type here"
+                    :bind memo
+                    :font :system
+                    :size 16
+                    :weight :medium
+                    :color :color/text)
+
+        (if :id "copied_notice" copied
+          (box :id "badge" :padding :space/sm :bg :color/surface :radius :radius/md
+            (text :id "badge_text" :value "Copied" :size 14 :color :color/text))
+          (box :id "spacer" :height 0))
+
+        (hstack :id "buttons" :gap :space/sm
+          (button :id "inc_btn" :label "+1" :bg :color/surface :radius :radius/md
+                  :on-tap (call increment))
+          (button :id "copy_btn" :label "Copy" :bg :color/primary
+                  :color :color/on-accent :radius :radius/md
+                  :on-tap (call copy-count)))))))
+"##;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fixir-server-test-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self { path: dir }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+async fn spawn_test_server(session: Arc<DevSession>) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    let router = build_router(session);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("127.0.0.1:{}", addr.port()), handle)
+}
+
+async fn recv_server_msg<S>(ws: &mut S) -> ServerMessage
+where
+    S: StreamExt<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("timed out waiting for ws frame")
+        .expect("ws stream ended")
+        .expect("ws read error");
+    match frame {
+        WsMessage::Text(text) => {
+            serde_json::from_str::<ServerMessage>(text.as_str()).expect("decode ServerMessage")
+        }
+        other => panic!("expected text ws frame, got {other:?}"),
+    }
+}
+
+async fn send_client_msg<S>(ws: &mut S, msg: &ClientMessage)
+where
+    S: SinkExt<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let text = serde_json::to_string(msg).expect("encode ClientMessage");
+    ws.send(WsMessage::Text(text.into()))
+        .await
+        .expect("send ws frame");
+}
+
+async fn call_mcp_tool(server: &McpServer, id: u64, name: &str, arguments: Value) -> (bool, Value) {
+    let resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": arguments
+            }
+        }))
+        .await
+        .expect("tools/call must return a JSON-RPC response");
+    assert_eq!(resp["id"], json!(id));
+    let result = &resp["result"];
+    let is_error = result["isError"].as_bool().unwrap_or(false);
+    let text = result["content"][0]["text"]
+        .as_str()
+        .expect("content[0].text string");
+    let parsed = serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.into()));
+    (is_error, parsed)
+}
+
+#[tokio::test]
+async fn full_ws_direct_edit_mcp_and_capability_roundtrip() {
+    let tmp = TempDirGuard::new("full-e2e");
+    let fxr_path = tmp.file("counter.fxr");
+    std::fs::write(&fxr_path, COUNTER_FXR).expect("write temp counter.fxr");
+
+    let session = DevSession::load_file(&fxr_path).expect("load counter.fxr");
+    let (host_port, server_handle) = spawn_test_server(Arc::clone(&session)).await;
+    let base_url = format!("http://{host_port}");
+    assert!(check_server_health(&base_url).await);
+
+    // 1. WebSocket handshake -> receives Snapshot
+    let ws_url = format!("ws://{host_port}/ws");
+    let (mut ws, _) = connect_async(&ws_url).await.expect("connect websocket");
+
+    let init_msg = recv_server_msg(&mut ws).await;
+    let initial_rev = match init_msg {
+        ServerMessage::Snapshot {
+            snapshot,
+            source,
+            can_undo,
+            can_redo,
+        } => {
+            assert!(!can_undo);
+            assert!(!can_redo);
+            assert_eq!(snapshot.app_name, "CounterApp");
+            assert_eq!(snapshot.screen, "Home");
+            assert_eq!(snapshot.state.get("count"), Some(&RuntimeValue::Int(0)));
+            assert_eq!(
+                snapshot.state.get("copied"),
+                Some(&RuntimeValue::Bool(false))
+            );
+            assert!(source.contains("(app CounterApp"));
+            snapshot.revision
+        }
+        other => panic!("expected Snapshot, got {other:?}"),
+    };
+
+    // 2. InvokeAction("increment") -> receives Diff with count = 1
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::InvokeAction {
+            action: "increment".to_string(),
+            args: vec![],
+        },
+    )
+    .await;
+
+    let diff_msg = recv_server_msg(&mut ws).await;
+    match diff_msg {
+        ServerMessage::Diff { diff, .. } => {
+            assert!(diff.revision > initial_rev);
+            assert_eq!(diff.state_changes.get("count"), Some(&RuntimeValue::Int(1)));
+        }
+        other => panic!("expected Diff after increment, got {other:?}"),
+    }
+
+    // 3. SelectNode -> broadcasts SelectionSync AND MCP get_selection sees node, resolved props, provenance & ai_request
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::SelectNode {
+            node_id: Some("title".to_string()),
+            property: Some("value".to_string()),
+            ai_request: Some("Show count with unit".to_string()),
+        },
+    )
+    .await;
+
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::SelectionSync { selection } => {
+            let sel = selection.expect("selection should be Some");
+            assert_eq!(sel.node_id, "title");
+            assert_eq!(sel.node_kind, "text");
+            assert_eq!(sel.property.as_deref(), Some("value"));
+            assert_eq!(sel.ai_request.as_deref(), Some("Show count with unit"));
+        }
+        other => panic!("expected SelectionSync after SelectNode, got {other:?}"),
+    }
+
+    // Proxy MCP calls through Remote backend (hits /rpc/tool over HTTP/1.1)
+    let remote_mcp = McpServer::new(McpBackend::Remote {
+        base_url: base_url.clone(),
+    });
+
+    // Wait briefly for the WS read loop to process SelectNode
+    let mut selection = Value::Null;
+    for _ in 0..20 {
+        let (is_err, val) = call_mcp_tool(&remote_mcp, 1, "get_selection", json!({})).await;
+        assert!(!is_err);
+        if !val.is_null() {
+            selection = val;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(selection["node_id"], json!("title"));
+    assert_eq!(selection["node_kind"], json!("text"));
+    assert_eq!(selection["screen"], json!("Home"));
+    assert_eq!(selection["property"], json!("value"));
+    assert_eq!(selection["ai_request"], json!("Show count with unit"));
+    let props = selection["props"].as_array().expect("selection props");
+    let value_prop = props
+        .iter()
+        .find(|p| p["name"] == "value")
+        .expect("value prop on title");
+    assert_eq!(value_prop["provenance"]["kind"], json!("expression"));
+    let size_prop = props
+        .iter()
+        .find(|p| p["name"] == "size")
+        .expect("size prop on title");
+    assert_eq!(size_prop["provenance"]["kind"], json!("literal"));
+
+    // 4. CommitEdit updates :size to 34 and writes back to temp .fxr while keeping count == 1
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::CommitEdit {
+            ops: vec![RewriteOp::SetNodePropLiteral {
+                node_id: "title".to_string(),
+                prop: "size".to_string(),
+                value: LiteralValue::Int(34),
+            }],
+        },
+    )
+    .await;
+
+    // Receive both Diff and EditAck (order between broadcast Diff and direct EditAck is non-deterministic)
+    let mut got_diff = false;
+    let mut got_ack = false;
+    for _ in 0..2 {
+        match recv_server_msg(&mut ws).await {
+            ServerMessage::Diff { diff, can_undo, .. } => {
+                got_diff = true;
+                assert!(can_undo);
+                let size = diff
+                    .node_patches
+                    .iter()
+                    .find(|p| p.id == "title")
+                    .and_then(|p| p.props.iter().find(|prop| prop.name == "size"))
+                    .or_else(|| {
+                        diff.full_tree
+                            .as_ref()
+                            .and_then(|tree| tree.find_by_id("title"))
+                            .and_then(|n| n.props.iter().find(|prop| prop.name == "size"))
+                    })
+                    .expect("size prop in diff for title");
+                assert_eq!(size.value, ResolvedPropValue::Number { value: 34.0 });
+                assert!(matches!(size.provenance, PropProvenance::Literal { .. }));
+            }
+            ServerMessage::EditAck { ok, error, .. } => {
+                assert!(ok, "edit ack failed: {error:?}");
+                got_ack = true;
+            }
+            other => panic!("expected Diff or EditAck, got {other:?}"),
+        }
+    }
+    assert!(got_diff && got_ack);
+
+    let disk_after_edit = std::fs::read_to_string(&fxr_path).expect("read written .fxr");
+    assert!(disk_after_edit.contains(":size 34"));
+
+    // State MUST still have count == 1!
+    let (is_err, state) = call_mcp_tool(&remote_mcp, 2, "get_state", json!({})).await;
+    assert!(!is_err);
+    assert_eq!(state["state"]["count"], json!({ "type": "int", "value": 1 }));
+    assert_eq!(state["connected_clients"], json!(1));
+
+    // 5. MCP update_node updates token :color/primary light -> broadcasts Diff to WS client
+    let (is_err, update_res) = call_mcp_tool(
+        &remote_mcp,
+        3,
+        "update_node",
+        json!({
+            "token_ref": ":color/primary",
+            "light": "#1D4ED8"
+        }),
+    )
+    .await;
+    assert!(!is_err, "update_node failed: {update_res}");
+    assert_eq!(update_res["ok"], json!(true));
+
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Diff { diff, .. } => {
+            assert!(diff.tokens_changed);
+            let tokens = diff.tokens.expect("tokens in diff");
+            let primary = tokens
+                .colors
+                .iter()
+                .find(|c| c.name == "primary")
+                .expect("primary color token");
+            assert_eq!(primary.light, "#1D4ED8");
+        }
+        other => panic!("expected Diff after MCP update_node, got {other:?}"),
+    }
+    let disk_after_token = std::fs::read_to_string(&fxr_path).expect("read .fxr");
+    assert!(disk_after_token.contains("#1D4ED8"));
+
+    // 6. MCP replace_screen updates screen and broadcasts Diff to WS client while preserving count == 1
+    let replacement_screen = r#"(screen Home
+    (state count :int 0)
+    (state copied :bool false)
+
+    (action increment []
+      (do (set! count (+ count 1))
+          (set! copied false)))
+
+    (action copy-count []
+      (do (await (clipboard/copy (str count)))
+          (set! copied true)))
+
+    (view
+      (vstack :id "home" :gap :space/md :padding :space/lg :bg :color/bg
+        (text :id "title" :value (str "Total: " count) :size 34 :weight :bold)
+
+        (if :id "copied_notice" copied
+          (box :id "badge" :padding :space/sm :bg :color/surface :radius :radius/md
+            (text :id "badge_text" :value "Copied" :size 14))
+          (box :id "spacer" :height 0))
+
+        (hstack :id "buttons" :gap :space/sm
+          (button :id "inc_btn" :label "+1" :bg :color/surface :radius :radius/md
+                  :on-tap (call increment))
+          (button :id "copy_btn" :label "Copy" :bg :color/primary
+                  :color :color/on-accent :radius :radius/md
+                  :on-tap (call copy-count))))))"#;
+
+    let (is_err, replace_res) = call_mcp_tool(
+        &remote_mcp,
+        4,
+        "replace_screen",
+        json!({
+            "screen_name": "Home",
+            "sexpr": replacement_screen
+        }),
+    )
+    .await;
+    assert!(!is_err, "replace_screen failed: {replace_res}");
+    assert_eq!(replace_res["ok"], json!(true));
+
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Diff { diff, .. } => {
+            assert!(diff.revision > initial_rev);
+        }
+        other => panic!("expected Diff after MCP replace_screen, got {other:?}"),
+    }
+
+    let (is_err, state_after_replace) = call_mcp_tool(&remote_mcp, 5, "get_state", json!({})).await;
+    assert!(!is_err);
+    assert_eq!(
+        state_after_replace["state"]["count"],
+        json!({ "type": "int", "value": 1 })
+    );
+
+    // 7. CapabilityRequest / CapabilityResult roundtrip for copy-count
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::InvokeAction {
+            action: "copy-count".to_string(),
+            args: vec![],
+        },
+    )
+    .await;
+
+    let cap_req = recv_server_msg(&mut ws).await;
+    let request_id = match cap_req {
+        ServerMessage::CapabilityRequest {
+            request_id,
+            capability,
+            args,
+        } => {
+            assert_eq!(capability, "clipboard/copy");
+            assert_eq!(args, vec![RuntimeValue::Str("1".to_string())]);
+            request_id
+        }
+        other => panic!("expected CapabilityRequest, got {other:?}"),
+    };
+
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::CapabilityResult {
+            request_id,
+            ok: true,
+            value: Some(RuntimeValue::Unit),
+            error: None,
+        },
+    )
+    .await;
+
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Diff { diff, .. } => {
+            assert_eq!(
+                diff.state_changes.get("copied"),
+                Some(&RuntimeValue::Bool(true))
+            );
+        }
+        other => panic!("expected Diff after CapabilityResult, got {other:?}"),
+    }
+
+    let (is_err, state_after_copy) = call_mcp_tool(&remote_mcp, 6, "get_state", json!({})).await;
+    assert!(!is_err);
+    assert_eq!(
+        state_after_copy["state"]["copied"],
+        json!({ "type": "bool", "value": true })
+    );
+    let history = state_after_copy["capability_history"]
+        .as_array()
+        .expect("capability history array");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["capability"], json!("clipboard/copy"));
+
+    // 8. MCP verify (valid current source & invalid candidate source)
+    let (is_err, verify_ok) = call_mcp_tool(&remote_mcp, 7, "verify", json!({})).await;
+    assert!(!is_err);
+    assert_eq!(verify_ok["valid"], json!(true));
+
+    let (is_err, verify_bad) = call_mcp_tool(
+        &remote_mcp,
+        8,
+        "verify",
+        json!({
+            "source": "(app Broken (screen Home (view (text :value \"no id\"))))"
+        }),
+    )
+    .await;
+    assert!(!is_err);
+    assert_eq!(verify_bad["valid"], json!(false));
+    assert!(
+        !verify_bad["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .is_empty()
+    );
+
+    // 9. MCP compile (swiftui writes files; unsupported target errors cleanly)
+    let out_dir = tmp.file("swift_out");
+    let (is_err, compile_res) = call_mcp_tool(
+        &remote_mcp,
+        9,
+        "compile",
+        json!({
+            "target": "swiftui",
+            "output_dir": out_dir.to_string_lossy()
+        }),
+    )
+    .await;
+    assert!(!is_err, "compile failed: {compile_res}");
+    assert_eq!(compile_res["target"], json!("swiftui"));
+    let files = compile_res["files"].as_object().expect("compiled files");
+    assert!(files.contains_key("FixirTokens.swift"));
+    assert!(files.contains_key("FixirCapabilities.swift"));
+    assert!(files.contains_key("HomeView.swift"));
+    assert!(files.contains_key("CounterApp.swift"));
+    assert!(out_dir.join("HomeView.swift").exists());
+
+    let (is_err, bad_target) = call_mcp_tool(
+        &remote_mcp,
+        10,
+        "compile",
+        json!({ "target": "flutter" }),
+    )
+    .await;
+    assert!(is_err);
+    assert!(bad_target.as_str().unwrap_or("").contains("unsupported"));
+
+    // Clean up
+    let _ = ws.close(None).await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn mock_mode_and_http_mcp_endpoint_work() {
+    let session = DevSession::from_source(COUNTER_FXR.to_string(), None).expect("from_source");
+    let (host_port, server_handle) = spawn_test_server(Arc::clone(&session)).await;
+
+    // Connect a WS client and enable mock mode -> copy-count executes locally without CapabilityRequest!
+    let (mut ws, _) = connect_async(format!("ws://{host_port}/ws"))
+        .await
+        .expect("connect ws");
+    let _ = recv_server_msg(&mut ws).await; // Snapshot
+
+    send_client_msg(&mut ws, &ClientMessage::SetMockMode { enabled: true }).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::InvokeAction {
+            action: "copy-count".to_string(),
+            args: vec![],
+        },
+    )
+    .await;
+
+    // Directly receives Diff (no CapabilityRequest sent to client!)
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Diff { diff, .. } => {
+            assert_eq!(
+                diff.state_changes.get("copied"),
+                Some(&RuntimeValue::Bool(true))
+            );
+        }
+        other => panic!("expected Diff directly in mock mode, got {other:?}"),
+    }
+
+    // Exercise HTTP POST /mcp directly (initialize + tools/list + tools/call get_source)
+    let init_resp = post_json(
+        &host_port,
+        "/mcp",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }),
+    )
+    .await;
+    assert_eq!(init_resp["result"]["protocolVersion"], json!("2024-11-05"));
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], json!("fixir"));
+
+    let list_resp = post_json(
+        &host_port,
+        "/mcp",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+    )
+    .await;
+    let tools = list_resp["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 8);
+    assert!(tools.iter().any(|t| t["name"] == "propose_variants"));
+
+    let source_resp = post_json(
+        &host_port,
+        "/mcp",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "get_source", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(source_resp["result"]["isError"], json!(false));
+    let text = source_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("get_source text");
+    let parsed: Value = serde_json::from_str(text).expect("parse get_source JSON");
+    assert!(parsed["source"].as_str().unwrap().contains("CounterApp"));
+
+    let _ = ws.close(None).await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn invalid_commit_edit_returns_negative_ack_without_mutating_file() {
+    let tmp = TempDirGuard::new("invalid-edit");
+    let fxr_path = tmp.file("counter.fxr");
+    std::fs::write(&fxr_path, COUNTER_FXR).expect("write temp counter.fxr");
+
+    let session = DevSession::load_file(&fxr_path).expect("load");
+    let (host_port, server_handle) = spawn_test_server(Arc::clone(&session)).await;
+    let (mut ws, _) = connect_async(format!("ws://{host_port}/ws"))
+        .await
+        .expect("connect ws");
+    let _ = recv_server_msg(&mut ws).await; // Snapshot
+
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::CommitEdit {
+            ops: vec![RewriteOp::SetNodePropToken {
+                node_id: "title".to_string(),
+                prop: "color".to_string(),
+                token_ref: ":color/does-not-exist".to_string(),
+            }],
+        },
+    )
+    .await;
+
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::EditAck { ok, error, .. } => {
+            assert!(!ok);
+            assert!(error.is_some());
+        }
+        other => panic!("expected negative EditAck, got {other:?}"),
+    }
+
+    let disk = std::fs::read_to_string(&fxr_path).expect("read .fxr");
+    assert_eq!(disk, COUNTER_FXR);
+
+    let _ = ws.close(None).await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn text_field_set_state_and_font_editing_roundtrip() {
+    let tmp = TempDirGuard::new("text-field");
+    let fxr_path = tmp.file("counter.fxr");
+    std::fs::write(&fxr_path, COUNTER_FXR).expect("write temp counter.fxr");
+
+    let session = DevSession::load_file(&fxr_path).expect("load counter.fxr");
+    let (host_port, server_handle) = spawn_test_server(Arc::clone(&session)).await;
+    let base_url = format!("http://{host_port}");
+    let remote_mcp = McpServer::new(McpBackend::Remote { base_url });
+
+    let (mut ws, _) = connect_async(format!("ws://{host_port}/ws"))
+        .await
+        .expect("connect ws");
+
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Snapshot { snapshot, .. } => {
+            assert_eq!(
+                snapshot.state.get("memo"),
+                Some(&RuntimeValue::Str(String::new()))
+            );
+            let field = snapshot
+                .tree
+                .find_by_id("memo_input")
+                .expect("memo_input node in counter.fxr");
+            assert_eq!(field.kind, "text-field");
+            let bind_prop = field
+                .props
+                .iter()
+                .find(|p| p.name == "bind")
+                .expect("bind prop on memo_input");
+            assert_eq!(
+                bind_prop.value,
+                ResolvedPropValue::StateBind {
+                    state_name: "memo".to_string(),
+                    value: String::new(),
+                }
+            );
+        }
+        other => panic!("expected Snapshot, got {other:?}"),
+    }
+
+    // Update memo live via SetState
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::SetState {
+            name: "memo".to_string(),
+            value: RuntimeValue::Str("Hello Fixir".to_string()),
+        },
+    )
+    .await;
+
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Diff { diff, .. } => {
+            assert_eq!(
+                diff.state_changes.get("memo"),
+                Some(&RuntimeValue::Str("Hello Fixir".to_string()))
+            );
+            let bind_val = diff
+                .node_patches
+                .iter()
+                .find(|p| p.id == "memo_input")
+                .and_then(|p| p.props.iter().find(|prop| prop.name == "bind"))
+                .or_else(|| {
+                    diff.full_tree
+                        .as_ref()
+                        .and_then(|tree| tree.find_by_id("memo_input"))
+                        .and_then(|n| n.props.iter().find(|prop| prop.name == "bind"))
+                })
+                .expect("memo_input bind prop updated in diff");
+            assert_eq!(
+                bind_val.value,
+                ResolvedPropValue::StateBind {
+                    state_name: "memo".to_string(),
+                    value: "Hello Fixir".to_string(),
+                }
+            );
+        }
+        other => panic!("expected Diff after SetState, got {other:?}"),
+    }
+
+    // Edit memo_input :font to custom string "Georgia", :weight to :bold, :size to 20 via MCP update_node
+    let (is_err, res) = call_mcp_tool(
+        &remote_mcp,
+        1,
+        "update_node",
+        json!({
+            "node_id": "memo_input",
+            "prop": "font",
+            "value": "Georgia"
+        }),
+    )
+    .await;
+    assert!(!is_err, "custom font update failed: {res}");
+    let _ = recv_server_msg(&mut ws).await; // Diff
+
+    let (is_err, res) = call_mcp_tool(
+        &remote_mcp,
+        2,
+        "update_node",
+        json!({
+            "node_id": "memo_input",
+            "prop": "weight",
+            "value": ":bold"
+        }),
+    )
+    .await;
+    assert!(!is_err, "weight update failed: {res}");
+    let _ = recv_server_msg(&mut ws).await; // Diff
+
+    let (is_err, res) = call_mcp_tool(
+        &remote_mcp,
+        3,
+        "update_node",
+        json!({
+            "node_id": "memo_input",
+            "prop": "size",
+            "value": 20
+        }),
+    )
+    .await;
+    assert!(!is_err, "size update failed: {res}");
+    let _ = recv_server_msg(&mut ws).await; // Diff
+
+    let disk = std::fs::read_to_string(&fxr_path).expect("read .fxr");
+    assert!(disk.contains(":font \"Georgia\""), "disk was:\n{disk}");
+    assert!(disk.contains(":weight :bold"), "disk was:\n{disk}");
+    assert!(disk.contains(":size 20"), "disk was:\n{disk}");
+
+    // Live memo state MUST still be preserved!
+    let (is_err, state) = call_mcp_tool(&remote_mcp, 4, "get_state", json!({})).await;
+    assert!(!is_err);
+    assert_eq!(
+        state["state"]["memo"],
+        json!({ "type": "string", "value": "Hello Fixir" })
+    );
+
+    // Switch :font back to preset keyword :mono
+    let (is_err, res) = call_mcp_tool(
+        &remote_mcp,
+        5,
+        "update_node",
+        json!({
+            "node_id": "memo_input",
+            "prop": "font",
+            "value": ":mono"
+        }),
+    )
+    .await;
+    assert!(!is_err, "preset font update failed: {res}");
+    let _ = recv_server_msg(&mut ws).await; // Diff
+    let disk_mono = std::fs::read_to_string(&fxr_path).expect("read .fxr");
+    assert!(disk_mono.contains(":font :mono"), "disk was:\n{disk_mono}");
+
+    // Invalid SetState returns ServerMessage::Error
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::SetState {
+            name: "memo".to_string(),
+            value: RuntimeValue::Int(42),
+        },
+    )
+    .await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Error { message } => {
+            assert!(!message.is_empty());
+        }
+        other => panic!("expected Error for type-mismatched SetState, got {other:?}"),
+    }
+
+    let _ = ws.close(None).await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn unified_undo_redo_across_direct_and_mcp_edits_preserves_state() {
+    let tmp = TempDirGuard::new("undo-redo");
+    let fxr_path = tmp.file("counter.fxr");
+    std::fs::write(&fxr_path, COUNTER_FXR).expect("write temp counter.fxr");
+
+    let session = DevSession::load_file(&fxr_path).expect("load counter.fxr");
+    let (host_port, server_handle) = spawn_test_server(Arc::clone(&session)).await;
+    let base_url = format!("http://{host_port}");
+    let remote_mcp = McpServer::new(McpBackend::Remote { base_url });
+
+    let (mut ws, _) = connect_async(format!("ws://{host_port}/ws"))
+        .await
+        .expect("connect ws");
+    let _ = recv_server_msg(&mut ws).await; // initial Snapshot
+
+    // Mutate live state before edits
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::InvokeAction {
+            action: "increment".to_string(),
+            args: vec![],
+        },
+    )
+    .await;
+    let _ = recv_server_msg(&mut ws).await; // Diff
+
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::SetState {
+            name: "memo".to_string(),
+            value: RuntimeValue::Str("keep me".to_string()),
+        },
+    )
+    .await;
+    let _ = recv_server_msg(&mut ws).await; // Diff
+
+    // Edit #1: Direct CommitEdit on title :size -> 36
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::CommitEdit {
+            ops: vec![RewriteOp::SetNodePropLiteral {
+                node_id: "title".to_string(),
+                prop: "size".to_string(),
+                value: LiteralValue::Int(36),
+            }],
+        },
+    )
+    .await;
+    for _ in 0..2 {
+        match recv_server_msg(&mut ws).await {
+            ServerMessage::Diff {
+                can_undo, can_redo, ..
+            } => {
+                assert!(can_undo);
+                assert!(!can_redo);
+            }
+            ServerMessage::EditAck { ok, .. } => assert!(ok),
+            other => panic!("expected Diff or EditAck, got {other:?}"),
+        }
+    }
+    assert!(std::fs::read_to_string(&fxr_path).unwrap().contains(":size 36"));
+
+    // Edit #2: MCP update_node changing :color/primary light -> #1D4ED8
+    let (is_err, res) = call_mcp_tool(
+        &remote_mcp,
+        1,
+        "update_node",
+        json!({
+            "token_ref": ":color/primary",
+            "light": "#1D4ED8"
+        }),
+    )
+    .await;
+    assert!(!is_err, "update_node failed: {res}");
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Diff {
+            can_undo, can_redo, ..
+        } => {
+            assert!(can_undo);
+            assert!(!can_redo);
+        }
+        other => panic!("expected Diff after MCP edit, got {other:?}"),
+    }
+    assert!(std::fs::read_to_string(&fxr_path).unwrap().contains("#1D4ED8"));
+
+    let (is_err, st) = call_mcp_tool(&remote_mcp, 2, "get_state", json!({})).await;
+    assert!(!is_err);
+    assert_eq!(st["can_undo"], json!(true));
+    assert_eq!(st["can_redo"], json!(false));
+
+    // Undo #1 -> reverts MCP edit (#1D4ED8), keeps direct edit (:size 36) AND live state
+    send_client_msg(&mut ws, &ClientMessage::Undo).await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Snapshot {
+            snapshot,
+            source,
+            can_undo,
+            can_redo,
+        } => {
+            assert!(can_undo);
+            assert!(can_redo);
+            assert!(!source.contains("#1D4ED8"));
+            assert!(source.contains(":size 36"));
+            assert_eq!(snapshot.state.get("count"), Some(&RuntimeValue::Int(1)));
+            assert_eq!(
+                snapshot.state.get("memo"),
+                Some(&RuntimeValue::Str("keep me".to_string()))
+            );
+        }
+        other => panic!("expected Snapshot on Undo #1, got {other:?}"),
+    }
+    let disk_after_undo1 = std::fs::read_to_string(&fxr_path).unwrap();
+    assert!(!disk_after_undo1.contains("#1D4ED8"));
+    assert!(disk_after_undo1.contains(":size 36"));
+
+    // Undo #2 -> reverts direct edit (:size 36 back to :size 28) AND preserves live state
+    send_client_msg(&mut ws, &ClientMessage::Undo).await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Snapshot {
+            snapshot,
+            source,
+            can_undo,
+            can_redo,
+        } => {
+            assert!(!can_undo);
+            assert!(can_redo);
+            assert!(source.contains(":size 28"));
+            assert!(!source.contains(":size 36"));
+            assert_eq!(snapshot.state.get("count"), Some(&RuntimeValue::Int(1)));
+            assert_eq!(
+                snapshot.state.get("memo"),
+                Some(&RuntimeValue::Str("keep me".to_string()))
+            );
+        }
+        other => panic!("expected Snapshot on Undo #2, got {other:?}"),
+    }
+    assert_eq!(std::fs::read_to_string(&fxr_path).unwrap(), COUNTER_FXR);
+
+    // Redo #1 -> restores :size 36 while preserving live state
+    send_client_msg(&mut ws, &ClientMessage::Redo).await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Snapshot {
+            snapshot,
+            source,
+            can_undo,
+            can_redo,
+        } => {
+            assert!(can_undo);
+            assert!(can_redo);
+            assert!(source.contains(":size 36"));
+            assert_eq!(snapshot.state.get("count"), Some(&RuntimeValue::Int(1)));
+            assert_eq!(
+                snapshot.state.get("memo"),
+                Some(&RuntimeValue::Str("keep me".to_string()))
+            );
+        }
+        other => panic!("expected Snapshot on Redo #1, got {other:?}"),
+    }
+    assert!(std::fs::read_to_string(&fxr_path).unwrap().contains(":size 36"));
+
+    // A new mutation clears redo_stack
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::CommitEdit {
+            ops: vec![RewriteOp::SetNodePropLiteral {
+                node_id: "title".to_string(),
+                prop: "size".to_string(),
+                value: LiteralValue::Int(40),
+            }],
+        },
+    )
+    .await;
+    for _ in 0..2 {
+        match recv_server_msg(&mut ws).await {
+            ServerMessage::Diff {
+                can_undo, can_redo, ..
+            } => {
+                assert!(can_undo);
+                assert!(!can_redo);
+            }
+            ServerMessage::EditAck { ok, .. } => assert!(ok),
+            other => panic!("expected Diff or EditAck, got {other:?}"),
+        }
+    }
+
+    let _ = ws.close(None).await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn comparison_mode_propose_sync_adopt_undo_and_dismiss() {
+    let tmp = TempDirGuard::new("comparison");
+    let fxr_path = tmp.file("counter.fxr");
+    std::fs::write(&fxr_path, COUNTER_FXR).expect("write temp counter.fxr");
+
+    let session = DevSession::load_file(&fxr_path).expect("load counter.fxr");
+    let (host_port, server_handle) = spawn_test_server(Arc::clone(&session)).await;
+    let base_url = format!("http://{host_port}");
+    let remote_mcp = McpServer::new(McpBackend::Remote { base_url });
+
+    let (mut ws, _) = connect_async(format!("ws://{host_port}/ws"))
+        .await
+        .expect("connect ws");
+    let _ = recv_server_msg(&mut ws).await; // initial Snapshot
+
+    // Advance live state before entering comparison mode
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::InvokeAction {
+            action: "increment".to_string(),
+            args: vec![],
+        },
+    )
+    .await;
+    let _ = recv_server_msg(&mut ws).await; // Diff
+
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::SetState {
+            name: "memo".to_string(),
+            value: RuntimeValue::Str("initial note".to_string()),
+        },
+    )
+    .await;
+    let _ = recv_server_msg(&mut ws).await; // Diff
+
+    // Invalid proposal must be rejected with diagnostics without activating comparison mode
+    let (is_err, err_val) = call_mcp_tool(
+        &remote_mcp,
+        1,
+        "propose_variants",
+        json!({
+            "variants": [
+                {
+                    "id": "bad",
+                    "title": "Broken",
+                    "sexpr": "(app Broken (screen Home (view (text :value \"missing id\"))))"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert!(is_err, "invalid variant should fail: {err_val}");
+    assert!(
+        err_val.as_str().unwrap_or("").contains("bad"),
+        "error should identify failing variant: {err_val}"
+    );
+
+    // Variant A: screen-only S-expr with variant-only local state `compact-flag`
+    let variant_a_screen = r#"(screen Home
+    (state count :int 0)
+    (state copied :bool false)
+    (state memo :string "")
+    (state compact-flag :bool false)
+
+    (action increment []
+      (do (set! count (+ count 1))
+          (set! copied false)))
+
+    (action copy-count []
+      (do (await (clipboard/copy (str count)))
+          (set! copied true)))
+
+    (action toggle-compact []
+      (set! compact-flag (not compact-flag)))
+
+    (view
+      (vstack :id "home" :gap :space/sm :padding :space/md :bg :color/bg
+        (text :id "title" :value (str "Compact: " count) :size 24 :weight :bold)
+        (text-field :id "memo_input" :placeholder "Compact memo" :bind memo
+                    :font :rounded :size 16 :weight :medium :color :color/text
+                    :bg :color/surface :radius :radius/md)
+        (hstack :id "buttons" :gap :space/sm
+          (button :id "inc_btn" :label "+1" :bg :color/surface :radius :radius/md
+                  :on-tap (call increment))
+          (button :id "copy_btn" :label "Copy" :bg :color/primary
+                  :color :color/on-accent :radius :radius/md
+                  :on-tap (call copy-count))
+          (button :id "toggle_btn" :label "Toggle" :bg :color/surface :radius :radius/md
+                  :on-tap (call toggle-compact))))))"#;
+
+    // Variant B: full (app ...) S-expr with a different variant-only local state `spacious-note`
+    let variant_b_app = r##"(app CounterApp
+  (capabilities
+    (use clipboard/copy))
+
+  (tokens
+    (color :bg        :light "#F8FAFC" :dark "#0F172A")
+    (color :surface   :light "#FFFFFF" :dark "#1E293B")
+    (color :text      :light "#0F172A" :dark "#F8FAFC")
+    (color :primary   :light "#2563EB" :dark "#60A5FA")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (space :sm 8)
+    (space :md 16)
+    (space :lg 24)
+    (radius :md 12))
+
+  (screen Home
+    (state count :int 0)
+    (state copied :bool false)
+    (state memo :string "")
+    (state spacious-note :string "only-b")
+
+    (action increment []
+      (do (set! count (+ count 1))
+          (set! copied false)))
+
+    (action copy-count []
+      (do (await (clipboard/copy (str count)))
+          (set! copied true)))
+
+    (view
+      (vstack :id "home" :gap :space/lg :padding :space/lg :bg :color/bg
+        (text :id "title" :value (str "Spacious: " count) :size 32 :weight :bold)
+        (text-field :id "memo_input" :placeholder "Spacious memo" :bind memo
+                    :font :serif :size 18 :weight :regular :color :color/text
+                    :bg :color/surface :radius :radius/md)
+        (text-field :id "local_note" :placeholder "Local" :bind spacious-note
+                    :font :system :size 14 :weight :regular :color :color/text)
+        (hstack :id "buttons" :gap :space/md
+          (button :id "inc_btn" :label "+1" :bg :color/surface :radius :radius/md
+                  :on-tap (call increment))
+          (button :id "copy_btn" :label "Copy" :bg :color/primary
+                  :color :color/on-accent :radius :radius/md
+                  :on-tap (call copy-count)))))))"##;
+
+    let (is_err, propose_res) = call_mcp_tool(
+        &remote_mcp,
+        2,
+        "propose_variants",
+        json!({
+            "variants": [
+                { "id": "compact", "title": "Compact", "sexpr": variant_a_screen },
+                { "id": "spacious", "title": "Spacious", "sexpr": variant_b_app }
+            ]
+        }),
+    )
+    .await;
+    assert!(!is_err, "propose_variants failed: {propose_res}");
+    assert_eq!(propose_res["active"], json!(true));
+
+    // Existing WS client receives Variants broadcast with synced initial shared state
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Variants {
+            active, variants, ..
+        } => {
+            assert!(active);
+            assert_eq!(variants.len(), 2);
+            let va = &variants[0];
+            let vb = &variants[1];
+            assert_eq!(va.id, "compact");
+            assert_eq!(vb.id, "spacious");
+            assert_eq!(va.snapshot.state.get("count"), Some(&RuntimeValue::Int(1)));
+            assert_eq!(vb.snapshot.state.get("count"), Some(&RuntimeValue::Int(1)));
+            assert_eq!(
+                va.snapshot.state.get("memo"),
+                Some(&RuntimeValue::Str("initial note".to_string()))
+            );
+            assert_eq!(
+                vb.snapshot.state.get("memo"),
+                Some(&RuntimeValue::Str("initial note".to_string()))
+            );
+            assert!(va.shared_state_keys.contains(&"count".to_string()));
+            assert!(va.shared_state_keys.contains(&"memo".to_string()));
+            assert_eq!(va.local_state_keys, vec!["compact-flag".to_string()]);
+            assert_eq!(vb.local_state_keys, vec!["spacious-note".to_string()]);
+        }
+        other => panic!("expected Variants broadcast, got {other:?}"),
+    }
+
+    // New WS client connecting while comparison mode is active receives Snapshot then Variants
+    let (mut ws2, _) = connect_async(format!("ws://{host_port}/ws"))
+        .await
+        .expect("connect second ws");
+    assert!(matches!(
+        recv_server_msg(&mut ws2).await,
+        ServerMessage::Snapshot { .. }
+    ));
+    match recv_server_msg(&mut ws2).await {
+        ServerMessage::Variants {
+            active, variants, ..
+        } => {
+            assert!(active);
+            assert_eq!(variants.len(), 2);
+        }
+        other => panic!("expected Variants immediately after Snapshot for new client, got {other:?}"),
+    }
+    let _ = ws2.close(None).await;
+
+    // Invoke shared action `increment` on variant A -> count syncs to 2 on BOTH variants
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::InvokeVariantAction {
+            variant_id: "compact".to_string(),
+            action: "increment".to_string(),
+            args: vec![],
+        },
+    )
+    .await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Variants {
+            active, variants, ..
+        } => {
+            assert!(active);
+            assert_eq!(
+                variants[0].snapshot.state.get("count"),
+                Some(&RuntimeValue::Int(2))
+            );
+            assert_eq!(
+                variants[1].snapshot.state.get("count"),
+                Some(&RuntimeValue::Int(2))
+            );
+        }
+        other => panic!("expected Variants after InvokeVariantAction, got {other:?}"),
+    }
+
+    // SetVariantState on shared `memo` in variant A -> syncs to variant B
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::SetVariantState {
+            variant_id: "compact".to_string(),
+            name: "memo".to_string(),
+            value: RuntimeValue::Str("synced memo".to_string()),
+        },
+    )
+    .await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Variants { variants, .. } => {
+            assert_eq!(
+                variants[0].snapshot.state.get("memo"),
+                Some(&RuntimeValue::Str("synced memo".to_string()))
+            );
+            assert_eq!(
+                variants[1].snapshot.state.get("memo"),
+                Some(&RuntimeValue::Str("synced memo".to_string()))
+            );
+        }
+        other => panic!("expected Variants after shared SetVariantState, got {other:?}"),
+    }
+
+    // Mutate variant-local states -> must stay isolated!
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::InvokeVariantAction {
+            variant_id: "compact".to_string(),
+            action: "toggle-compact".to_string(),
+            args: vec![],
+        },
+    )
+    .await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Variants { variants, .. } => {
+            assert_eq!(
+                variants[0].snapshot.state.get("compact-flag"),
+                Some(&RuntimeValue::Bool(true))
+            );
+            assert!(!variants[1].snapshot.state.contains_key("compact-flag"));
+            assert_eq!(
+                variants[1].snapshot.state.get("spacious-note"),
+                Some(&RuntimeValue::Str("only-b".to_string()))
+            );
+        }
+        other => panic!("expected Variants after local action, got {other:?}"),
+    }
+
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::SetVariantState {
+            variant_id: "spacious".to_string(),
+            name: "spacious-note".to_string(),
+            value: RuntimeValue::Str("changed-b".to_string()),
+        },
+    )
+    .await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Variants { variants, .. } => {
+            assert_eq!(
+                variants[0].snapshot.state.get("compact-flag"),
+                Some(&RuntimeValue::Bool(true))
+            );
+            assert!(!variants[0].snapshot.state.contains_key("spacious-note"));
+            assert_eq!(
+                variants[1].snapshot.state.get("spacious-note"),
+                Some(&RuntimeValue::Str("changed-b".to_string()))
+            );
+        }
+        other => panic!("expected Variants after local SetVariantState, got {other:?}"),
+    }
+
+    // Capabilities (clipboard/copy) also work inside comparison mode!
+    send_client_msg(&mut ws, &ClientMessage::SetMockMode { enabled: true }).await;
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::InvokeVariantAction {
+            variant_id: "compact".to_string(),
+            action: "copy-count".to_string(),
+            args: vec![],
+        },
+    )
+    .await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Variants { variants, .. } => {
+            assert_eq!(
+                variants[0].snapshot.state.get("copied"),
+                Some(&RuntimeValue::Bool(true))
+            );
+            assert_eq!(
+                variants[1].snapshot.state.get("copied"),
+                Some(&RuntimeValue::Bool(true))
+            );
+        }
+        other => panic!("expected Variants after copy-count in comparison mode, got {other:?}"),
+    }
+
+    // Adopt variant A -> writes to disk, preserves shared + variant-local live state, exits comparison
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::AdoptVariant {
+            variant_id: "compact".to_string(),
+        },
+    )
+    .await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Variants {
+            active,
+            variants,
+            can_undo,
+            can_redo,
+        } => {
+            assert!(!active);
+            assert!(variants.is_empty());
+            assert!(can_undo);
+            assert!(!can_redo);
+        }
+        other => panic!("expected Variants(active=false) on AdoptVariant, got {other:?}"),
+    }
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Snapshot {
+            snapshot,
+            source,
+            can_undo,
+            can_redo,
+        } => {
+            assert!(can_undo);
+            assert!(!can_redo);
+            assert!(source.contains("compact-flag"));
+            assert_eq!(snapshot.state.get("count"), Some(&RuntimeValue::Int(2)));
+            assert_eq!(
+                snapshot.state.get("memo"),
+                Some(&RuntimeValue::Str("synced memo".to_string()))
+            );
+            assert_eq!(
+                snapshot.state.get("copied"),
+                Some(&RuntimeValue::Bool(true))
+            );
+            assert_eq!(
+                snapshot.state.get("compact-flag"),
+                Some(&RuntimeValue::Bool(true))
+            );
+        }
+        other => panic!("expected Snapshot on AdoptVariant, got {other:?}"),
+    }
+    let disk_adopted = std::fs::read_to_string(&fxr_path).expect("read adopted .fxr");
+    assert!(disk_adopted.contains("compact-flag"));
+
+    // Undo reverts the adoption on disk while preserving compatible live state
+    send_client_msg(&mut ws, &ClientMessage::Undo).await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Snapshot {
+            snapshot,
+            source,
+            can_undo,
+            can_redo,
+        } => {
+            assert!(!can_undo);
+            assert!(can_redo);
+            assert!(!source.contains("compact-flag"));
+            assert_eq!(snapshot.state.get("count"), Some(&RuntimeValue::Int(2)));
+            assert_eq!(
+                snapshot.state.get("memo"),
+                Some(&RuntimeValue::Str("synced memo".to_string()))
+            );
+            assert_eq!(
+                snapshot.state.get("copied"),
+                Some(&RuntimeValue::Bool(true))
+            );
+        }
+        other => panic!("expected Snapshot on Undo after adoption, got {other:?}"),
+    }
+    assert_eq!(std::fs::read_to_string(&fxr_path).unwrap(), COUNTER_FXR);
+
+    // Propose again, mutate shared state in comparison mode, and dismiss cleanly -> Snapshot resyncs main canvas
+    let (is_err, _) = call_mcp_tool(
+        &remote_mcp,
+        3,
+        "propose_variants",
+        json!({
+            "variants": [
+                { "title": "Compact", "sexpr": variant_a_screen }
+            ]
+        }),
+    )
+    .await;
+    assert!(!is_err);
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Variants {
+            active, variants, ..
+        } => {
+            assert!(active);
+            assert_eq!(variants.len(), 1);
+            assert_eq!(variants[0].id, "variant-1");
+        }
+        other => panic!("expected Variants broadcast, got {other:?}"),
+    }
+
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::InvokeVariantAction {
+            variant_id: "variant-1".to_string(),
+            action: "increment".to_string(),
+            args: vec![],
+        },
+    )
+    .await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Variants { variants, .. } => {
+            assert_eq!(
+                variants[0].snapshot.state.get("count"),
+                Some(&RuntimeValue::Int(3))
+            );
+        }
+        other => panic!("expected Variants after increment before dismiss, got {other:?}"),
+    }
+
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::SetVariantState {
+            variant_id: "variant-1".to_string(),
+            name: "memo".to_string(),
+            value: RuntimeValue::Str("kept on dismiss".to_string()),
+        },
+    )
+    .await;
+    let _ = recv_server_msg(&mut ws).await; // Variants
+
+    send_client_msg(&mut ws, &ClientMessage::DismissVariants).await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Variants {
+            active, variants, ..
+        } => {
+            assert!(!active);
+            assert!(variants.is_empty());
+        }
+        other => panic!("expected Variants(active=false) on DismissVariants, got {other:?}"),
+    }
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Snapshot {
+            snapshot, source, ..
+        } => {
+            assert_eq!(source, COUNTER_FXR);
+            assert_eq!(snapshot.state.get("count"), Some(&RuntimeValue::Int(3)));
+            assert_eq!(
+                snapshot.state.get("memo"),
+                Some(&RuntimeValue::Str("kept on dismiss".to_string()))
+            );
+        }
+        other => panic!("expected synced Snapshot on DismissVariants, got {other:?}"),
+    }
+
+    let _ = ws.close(None).await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn target_aware_verify_and_five_target_compile_via_mcp() {
+    let tmp = TempDirGuard::new("multi-target");
+    let session = DevSession::from_source(COUNTER_FXR.to_string(), None).expect("from_source");
+    let (host_port, server_handle) = spawn_test_server(Arc::clone(&session)).await;
+    let base_url = format!("http://{host_port}");
+    let remote_mcp = McpServer::new(McpBackend::Remote { base_url });
+
+    // Check MCP tool schemas advertise all 5 targets on verify and compile
+    let list_resp = remote_mcp
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .await
+        .expect("tools/list response");
+    let tools = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let expected_targets = json!(["swiftui", "web", "compose", "winui3", "gtk4"]);
+    let verify_tool = tools
+        .iter()
+        .find(|t| t["name"] == "verify")
+        .expect("verify tool");
+    assert_eq!(
+        verify_tool["inputSchema"]["properties"]["target"]["enum"],
+        expected_targets
+    );
+    let compile_tool = tools
+        .iter()
+        .find(|t| t["name"] == "compile")
+        .expect("compile tool");
+    assert_eq!(
+        compile_tool["inputSchema"]["properties"]["target"]["enum"],
+        expected_targets
+    );
+
+    // 1. Native-only capability (`haptics/impact`) fails verify on `web` with E014, passes on `swiftui`
+    let haptics_source = r##"
+(app HapticDemo
+  (capabilities
+    (use haptics/impact))
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :md 16))
+  (screen Home
+    (action buzz []
+      (haptics/impact "medium"))
+    (view
+      (vstack :id "root" :padding :space/md :bg :color/bg
+        (text :id "title" :value "Haptics" :color :color/text)
+        (button :id "buzz_btn" :label "Buzz" :on-tap (call buzz))))))
+"##;
+
+    let (is_err, verify_web) = call_mcp_tool(
+        &remote_mcp,
+        101,
+        "verify",
+        json!({
+            "source": haptics_source,
+            "target": "web"
+        }),
+    )
+    .await;
+    assert!(!is_err, "verify should return structured diagnostics: {verify_web}");
+    assert_eq!(verify_web["valid"], json!(false));
+    let diags = verify_web["diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    assert!(
+        diags.iter().any(|d| d["code"] == json!("E014")),
+        "expected E014 for haptics/impact on web, got: {diags:?}"
+    );
+
+    let (is_err, verify_swiftui) = call_mcp_tool(
+        &remote_mcp,
+        102,
+        "verify",
+        json!({
+            "source": haptics_source,
+            "target": "swiftui"
+        }),
+    )
+    .await;
+    assert!(!is_err, "verify swiftui failed: {verify_swiftui}");
+    assert_eq!(verify_swiftui["valid"], json!(true));
+
+    // Unknown target returns a clear error
+    let (is_err, unknown_verify) = call_mcp_tool(
+        &remote_mcp,
+        103,
+        "verify",
+        json!({ "target": "flutter" }),
+    )
+    .await;
+    assert!(is_err);
+    assert!(
+        unknown_verify.as_str().unwrap_or("").contains("unsupported"),
+        "expected unsupported target error, got: {unknown_verify}"
+    );
+
+    // Compiling haptics app for web must also fail cleanly with E014
+    let (is_err, compile_haptics_web) = call_mcp_tool(
+        &remote_mcp,
+        104,
+        "compile",
+        json!({
+            "target": "web",
+            "source": haptics_source
+        }),
+    )
+    .await;
+    assert!(is_err);
+    assert!(
+        compile_haptics_web.as_str().unwrap_or("").contains("E014"),
+        "expected E014 in compile error, got: {compile_haptics_web}"
+    );
+
+    // 2. Compile counter.fxr across ALL 5 independent targets via MCP
+    let target_specs: &[(&str, &[&str], &[&str])] = &[
+        (
+            "swiftui",
+            &[
+                "FixirTokens.swift",
+                "FixirCapabilities.swift",
+                "HomeView.swift",
+                "CounterApp.swift",
+            ],
+            &["fixirdevkit", "interpreter", "runtime"],
+        ),
+        (
+            "web",
+            &["index.html", "styles.css", "app.js"],
+            &["react", "reactdom", "preact", "vdom", "virtualdom", "fixirdevkit"],
+        ),
+        (
+            "compose",
+            &[
+                "FixirTokens.kt",
+                "FixirCapabilities.kt",
+                "HomeScreen.kt",
+                "CounterApp.kt",
+            ],
+            &["androidx.compose.material", "fixirdevkit", "interpreter"],
+        ),
+        (
+            "winui3",
+            &[
+                "FixirTokens.cs",
+                "FixirCapabilities.cs",
+                "HomePage.xaml",
+                "HomePage.xaml.cs",
+            ],
+            &["fixirdevkit", "interpreter", "react"],
+        ),
+        (
+            "gtk4",
+            &["style.css", "capabilities.rs", "home.rs"],
+            &["fixirdevkit", "interpreter", "react"],
+        ),
+    ];
+
+    for (idx, (target, expected_files, forbidden_tokens)) in target_specs.iter().enumerate() {
+        let out_dir = tmp.file(&format!("out_{target}"));
+        let (is_err, compile_res) = call_mcp_tool(
+            &remote_mcp,
+            200 + idx as u64,
+            "compile",
+            json!({
+                "target": target,
+                "output_dir": out_dir.to_string_lossy()
+            }),
+        )
+        .await;
+        assert!(!is_err, "compile failed for target '{target}': {compile_res}");
+        assert_eq!(compile_res["target"], json!(target));
+
+        let files = compile_res["files"]
+            .as_object()
+            .expect("compiled files object");
+        for expected_file in *expected_files {
+            assert!(
+                files.contains_key(*expected_file),
+                "target '{target}' missing expected file '{expected_file}'; got keys: {:?}",
+                files.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                out_dir.join(expected_file).exists(),
+                "target '{target}' did not write '{expected_file}' to output_dir"
+            );
+        }
+
+        for (file_name, content_val) in files {
+            let lower = content_val
+                .as_str()
+                .expect("file content string")
+                .to_lowercase();
+            for forbidden in *forbidden_tokens {
+                assert!(
+                    !lower.contains(forbidden),
+                    "target '{target}' file '{file_name}' contains forbidden bloat reference '{forbidden}'"
+                );
+            }
+        }
+    }
+
+    server_handle.abort();
+}
+
+async fn post_json(host_port: &str, path: &str, body: &Value) -> Value {
+    let bytes = serde_json::to_vec(body).expect("serialize JSON");
+    let mut stream = TcpStream::connect(host_port).await.expect("connect");
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream.write_all(req.as_bytes()).await.expect("write headers");
+    stream.write_all(&bytes).await.expect("write body");
+    stream.flush().await.expect("flush");
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read response");
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("header terminator");
+    serde_json::from_slice(&raw[header_end + 4..]).expect("parse JSON response")
+}
+
+#[tokio::test]
+async fn preview_patch_and_clear_preview_relay_without_mutating_disk_or_undo() {
+    let tmp = TempDirGuard::new("preview-relay");
+    let fxr_path = tmp.file("counter.fxr");
+    std::fs::write(&fxr_path, COUNTER_FXR).expect("write temp counter.fxr");
+
+    let session = DevSession::load_file(&fxr_path).expect("load counter.fxr");
+    let (host_port, server_handle) = spawn_test_server(Arc::clone(&session)).await;
+    let ws_url = format!("ws://{host_port}/ws");
+
+    let (mut ws1, _) = connect_async(&ws_url).await.expect("connect ws1");
+    let (mut ws2, _) = connect_async(&ws_url).await.expect("connect ws2");
+    assert!(matches!(recv_server_msg(&mut ws1).await, ServerMessage::Snapshot { .. }));
+    assert!(matches!(recv_server_msg(&mut ws2).await, ServerMessage::Snapshot { .. }));
+
+    // Build a PreviewOverlay covering node props, color tokens, and number tokens.
+    let mut node_overrides = BTreeMap::new();
+    let mut title_props = BTreeMap::new();
+    title_props.insert("size".to_string(), ResolvedPropValue::Number { value: 44.0 });
+    node_overrides.insert("title".to_string(), title_props);
+
+    let mut color_token_overrides = BTreeMap::new();
+    color_token_overrides.insert(
+        "primary".to_string(),
+        ColorPair {
+            light: "#059669".to_string(),
+            dark: "#34D399".to_string(),
+        },
+    );
+
+    let mut number_token_overrides = BTreeMap::new();
+    number_token_overrides.insert("space/md".to_string(), 22.0);
+
+    let overlay = PreviewOverlay {
+        node_overrides,
+        color_token_overrides,
+        number_token_overrides,
+    };
+
+    // Assert flat JSON wire shape matches protocol v7 contract
+    let encoded_client = serde_json::to_value(ClientMessage::PreviewPatch {
+        overlay: overlay.clone(),
+    })
+    .expect("encode ClientMessage::PreviewPatch");
+    assert_eq!(encoded_client["type"], json!("preview_patch"));
+    assert_eq!(
+        encoded_client["node_overrides"]["title"]["size"],
+        json!({ "type": "number", "value": 44.0 })
+    );
+    assert_eq!(
+        encoded_client["color_token_overrides"]["primary"],
+        json!({ "light": "#059669", "dark": "#34D399" })
+    );
+    assert_eq!(encoded_client["number_token_overrides"]["space/md"], json!(22.0));
+
+    // Send PreviewPatch from ws1 -> both ws1 and ws2 receive it live!
+    send_client_msg(
+        &mut ws1,
+        &ClientMessage::PreviewPatch {
+            overlay: overlay.clone(),
+        },
+    )
+    .await;
+
+    for ws in [&mut ws1, &mut ws2] {
+        match recv_server_msg(ws).await {
+            ServerMessage::PreviewPatch { overlay: got } => {
+                assert_eq!(got, overlay);
+            }
+            other => panic!("expected PreviewPatch relay, got {other:?}"),
+        }
+    }
+
+    // Disk file and undo/redo stack MUST be completely untouched!
+    assert_eq!(std::fs::read_to_string(&fxr_path).unwrap(), COUNTER_FXR);
+    let state = session.get_state().await;
+    assert!(!state.can_undo);
+    assert!(!state.can_redo);
+
+    // Late-joining ws3 receives Snapshot then active PreviewPatch
+    let (mut ws3, _) = connect_async(&ws_url).await.expect("connect ws3");
+    assert!(matches!(recv_server_msg(&mut ws3).await, ServerMessage::Snapshot { .. }));
+    match recv_server_msg(&mut ws3).await {
+        ServerMessage::PreviewPatch { overlay: got } => assert_eq!(got, overlay),
+        other => panic!("expected active PreviewPatch replay on ws3, got {other:?}"),
+    }
+
+    // ClearPreview relays to all connected clients
+    send_client_msg(&mut ws1, &ClientMessage::ClearPreview).await;
+    for ws in [&mut ws1, &mut ws2, &mut ws3] {
+        assert!(matches!(recv_server_msg(ws).await, ServerMessage::ClearPreview));
+    }
+    assert!(session.active_preview().is_none());
+
+    // Commit automatically clears an active preview too
+    send_client_msg(
+        &mut ws1,
+        &ClientMessage::PreviewPatch {
+            overlay: overlay.clone(),
+        },
+    )
+    .await;
+    let _ = recv_server_msg(&mut ws1).await;
+    let _ = recv_server_msg(&mut ws2).await;
+    let _ = recv_server_msg(&mut ws3).await;
+    assert!(session.active_preview().is_some());
+
+    session
+        .commit_ops(vec![RewriteOp::SetNodePropLiteral {
+            node_id: "title".to_string(),
+            prop: "size".to_string(),
+            value: LiteralValue::Int(44),
+        }])
+        .await
+        .expect("commit_ops");
+
+    assert!(session.active_preview().is_none());
+    assert!(matches!(recv_server_msg(&mut ws2).await, ServerMessage::Diff { .. }));
+    assert!(matches!(recv_server_msg(&mut ws2).await, ServerMessage::ClearPreview));
+
+    let _ = ws1.close(None).await;
+    let _ = ws2.close(None).await;
+    let _ = ws3.close(None).await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn selection_sync_broadcasts_and_replays_between_ws_clients() {
+    let session = DevSession::from_source(COUNTER_FXR.to_string(), None).expect("from_source");
+    let (host_port, server_handle) = spawn_test_server(Arc::clone(&session)).await;
+    let ws_url = format!("ws://{host_port}/ws");
+
+    let (mut ws1, _) = connect_async(&ws_url).await.expect("connect ws1");
+    let (mut ws2, _) = connect_async(&ws_url).await.expect("connect ws2");
+    assert!(matches!(recv_server_msg(&mut ws1).await, ServerMessage::Snapshot { .. }));
+    assert!(matches!(recv_server_msg(&mut ws2).await, ServerMessage::Snapshot { .. }));
+
+    // ws1 selects memo_input -> both ws1 and ws2 receive SelectionSync!
+    send_client_msg(
+        &mut ws1,
+        &ClientMessage::SelectNode {
+            node_id: Some("memo_input".to_string()),
+            property: Some("font".to_string()),
+            ai_request: None,
+        },
+    )
+    .await;
+
+    for ws in [&mut ws1, &mut ws2] {
+        match recv_server_msg(ws).await {
+            ServerMessage::SelectionSync { selection } => {
+                let sel = selection.expect("selection present");
+                assert_eq!(sel.node_id, "memo_input");
+                assert_eq!(sel.node_kind, "text-field");
+                assert_eq!(sel.property.as_deref(), Some("font"));
+            }
+            other => panic!("expected SelectionSync, got {other:?}"),
+        }
+    }
+
+    // Direct in-process accessor also reflects current selection
+    assert_eq!(
+        session.current_selection().map(|s| s.node_id),
+        Some("memo_input".to_string())
+    );
+
+    // Late-joining ws3 replays current SelectionSync right after Snapshot
+    let (mut ws3, _) = connect_async(&ws_url).await.expect("connect ws3");
+    assert!(matches!(recv_server_msg(&mut ws3).await, ServerMessage::Snapshot { .. }));
+    match recv_server_msg(&mut ws3).await {
+        ServerMessage::SelectionSync { selection } => {
+            assert_eq!(selection.expect("replayed selection").node_id, "memo_input");
+        }
+        other => panic!("expected SelectionSync replay on ws3, got {other:?}"),
+    }
+
+    // ws2 clears selection -> all clients receive SelectionSync { selection: None }
+    send_client_msg(
+        &mut ws2,
+        &ClientMessage::SelectNode {
+            node_id: None,
+            property: None,
+            ai_request: None,
+        },
+    )
+    .await;
+
+    for ws in [&mut ws1, &mut ws2, &mut ws3] {
+        match recv_server_msg(ws).await {
+            ServerMessage::SelectionSync { selection } => assert!(selection.is_none()),
+            other => panic!("expected empty SelectionSync, got {other:?}"),
+        }
+    }
+    assert!(session.current_selection().is_none());
+
+    let _ = ws1.close(None).await;
+    let _ = ws2.close(None).await;
+    let _ = ws3.close(None).await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn drag_lock_pauses_mcp_update_and_revision_guard_rejects_conflict() {
+    let tmp = TempDirGuard::new("drag-lock-rev");
+    let fxr_path = tmp.file("counter.fxr");
+    std::fs::write(&fxr_path, COUNTER_FXR).expect("write temp counter.fxr");
+
+    let session = DevSession::load_file(&fxr_path).expect("load counter.fxr");
+    let (host_port, server_handle) = spawn_test_server(Arc::clone(&session)).await;
+    let base_url = format!("http://{host_port}");
+    let remote_mcp = McpServer::new(McpBackend::Remote { base_url });
+
+    let (mut ws, _) = connect_async(format!("ws://{host_port}/ws"))
+        .await
+        .expect("connect ws");
+    assert!(matches!(recv_server_msg(&mut ws).await, ServerMessage::Snapshot { .. }));
+
+    // 1. Human acquires drag lock via WebSocket
+    send_client_msg(&mut ws, &ClientMessage::SetDragLock { active: true }).await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::DragLockState { active } => assert!(active),
+        other => panic!("expected DragLockState(true), got {other:?}"),
+    }
+    assert!(session.is_drag_locked());
+
+    // 2. Concurrent MCP update_node MUST pause while drag lock is held
+    let mcp_for_task = remote_mcp.clone();
+    let mcp_task = tokio::spawn(async move {
+        call_mcp_tool(
+            &mcp_for_task,
+            1,
+            "update_node",
+            json!({
+                "node_id": "title",
+                "prop": "size",
+                "value": 38
+            }),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!mcp_task.is_finished(), "MCP update_node should still be paused during drag lock");
+    assert_eq!(std::fs::read_to_string(&fxr_path).unwrap(), COUNTER_FXR);
+
+    // 3. Human releases drag lock -> MCP update_node immediately applies!
+    send_client_msg(&mut ws, &ClientMessage::SetDragLock { active: false }).await;
+    let (is_err, res) = tokio::time::timeout(Duration::from_secs(3), mcp_task)
+        .await
+        .expect("MCP update_node should finish promptly after drag lock release")
+        .expect("task join");
+    assert!(!is_err, "MCP update_node failed after drag release: {res}");
+    assert_eq!(res["ok"], json!(true));
+    assert!(std::fs::read_to_string(&fxr_path).unwrap().contains(":size 38"));
+
+    // Receive DragLockState(false) and Diff (order may vary across tasks)
+    let mut got_unlocked = false;
+    let mut got_diff = false;
+    for _ in 0..2 {
+        match recv_server_msg(&mut ws).await {
+            ServerMessage::DragLockState { active } => {
+                assert!(!active);
+                got_unlocked = true;
+            }
+            ServerMessage::Diff { .. } => {
+                got_diff = true;
+            }
+            other => panic!("expected DragLockState(false) or Diff, got {other:?}"),
+        }
+    }
+    assert!(got_unlocked && got_diff);
+
+    // 4. Monotonic revision guard: stale expected_revision is rejected with exact conflict message
+    let current_rev = session.current_revision().await;
+    let stale_rev = current_rev.saturating_sub(1);
+    let (is_err, conflict_val) = call_mcp_tool(
+        &remote_mcp,
+        2,
+        "update_node",
+        json!({
+            "node_id": "title",
+            "prop": "size",
+            "value": 40,
+            "expected_revision": stale_rev
+        }),
+    )
+    .await;
+    assert!(is_err, "stale expected_revision should be rejected");
+    assert!(
+        conflict_val
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("revision conflict: expected {stale_rev}, current {current_rev}")),
+        "unexpected conflict error: {conflict_val}"
+    );
+
+    // Exact expected_revision succeeds cleanly
+    let (is_err, ok_val) = call_mcp_tool(
+        &remote_mcp,
+        3,
+        "update_node",
+        json!({
+            "node_id": "title",
+            "prop": "size",
+            "value": 40,
+            "expected_revision": current_rev
+        }),
+    )
+    .await;
+    assert!(!is_err, "matching expected_revision should succeed: {ok_val}");
+    assert!(std::fs::read_to_string(&fxr_path).unwrap().contains(":size 40"));
+
+    let _ = ws.close(None).await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn toggle_stack_axis_move_node_and_icon_via_mcp_update_node() {
+    let tmp = TempDirGuard::new("layout-icon-mcp");
+    let fxr_path = tmp.file("counter.fxr");
+    std::fs::write(&fxr_path, COUNTER_FXR).expect("write temp counter.fxr");
+
+    let session = DevSession::load_file(&fxr_path).expect("load counter.fxr");
+    session.invoke_action("increment", vec![]).await.expect("increment");
+
+    let (host_port, server_handle) = spawn_test_server(Arc::clone(&session)).await;
+    let base_url = format!("http://{host_port}");
+    let remote_mcp = McpServer::new(McpBackend::Remote { base_url });
+
+    // 1. ToggleStackAxis on buttons (hstack -> vstack)
+    let (is_err, res) = call_mcp_tool(
+        &remote_mcp,
+        1,
+        "update_node",
+        json!({
+            "node_id": "buttons",
+            "toggle_stack_axis": true
+        }),
+    )
+    .await;
+    assert!(!is_err, "toggle_stack_axis failed: {res}");
+    let (snap, src) = session.snapshot().await;
+    assert_eq!(snap.tree.find_by_id("buttons").unwrap().kind, "vstack");
+    assert!(src.contains("(vstack :id \"buttons\""));
+    assert_eq!(snap.state.get("count"), Some(&RuntimeValue::Int(1)));
+
+    // 2. MoveNode reorders copy_btn to index 0 inside buttons
+    let (is_err, res) = call_mcp_tool(
+        &remote_mcp,
+        2,
+        "update_node",
+        json!({
+            "move_node": {
+                "node_id": "copy_btn",
+                "target_parent_id": "buttons",
+                "index": 0
+            }
+        }),
+    )
+    .await;
+    assert!(!is_err, "move_node failed: {res}");
+    let (snap, _) = session.snapshot().await;
+    let buttons = snap.tree.find_by_id("buttons").unwrap();
+    let child_ids: Vec<&str> = buttons.children.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(child_ids, vec!["copy_btn", "inc_btn"]);
+
+    // 3. SetNodePropIcon via icon_ref
+    let (is_err, res) = call_mcp_tool(
+        &remote_mcp,
+        3,
+        "update_node",
+        json!({
+            "node_id": "copy_btn",
+            "icon_ref": ":icon/copy"
+        }),
+    )
+    .await;
+    assert!(!is_err, "icon_ref update failed: {res}");
+    let (snap, src) = session.snapshot().await;
+    assert!(src.contains(":icon :icon/copy"), "src was:\n{src}");
+    let copy_btn = snap.tree.find_by_id("copy_btn").unwrap();
+    let icon_prop = copy_btn
+        .props
+        .iter()
+        .find(|p| p.name == "icon")
+        .expect("icon prop on copy_btn");
+    assert_eq!(
+        icon_prop.value,
+        ResolvedPropValue::Icon {
+            name: "copy".to_string()
+        }
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn ai_chat_engine_natural_language_edits_comparison_and_unified_undo() {
+    let tmp = TempDirGuard::new("ai-chat");
+    let fxr_path = tmp.file("counter.fxr");
+    std::fs::write(&fxr_path, COUNTER_FXR).expect("write temp counter.fxr");
+
+    let session = DevSession::load_file(&fxr_path).expect("load counter.fxr");
+    session.invoke_action("increment", vec![]).await.expect("increment");
+    session.select_node(Some("memo_input".to_string()), None, None);
+
+    let chat = AiChatEngine::new(Arc::clone(&session));
+
+    // 1. Natural Japanese size edit: "サイズを24にして"
+    let reply1 = chat.send_user_message("サイズを24にして").await;
+    assert_eq!(reply1.role, ChatRole::Assistant);
+    assert!(reply1.tool_summary.is_some());
+    assert!(!reply1.content.contains('(') && !reply1.content.contains('（'));
+    let (snap, src) = session.snapshot().await;
+    assert!(src.contains(":size 24"), "expected :size 24 in:\n{src}");
+    assert_eq!(snap.state.get("count"), Some(&RuntimeValue::Int(1)));
+
+    // 2. Unified Undo reverts AI chat edit cleanly while preserving live state!
+    session.undo().await.expect("undo").expect("snapshot");
+    let (snap_after_undo, src_after_undo) = session.snapshot().await;
+    assert_eq!(src_after_undo, COUNTER_FXR);
+    assert_eq!(snap_after_undo.state.get("count"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(std::fs::read_to_string(&fxr_path).unwrap(), COUNTER_FXR);
+
+    // 3. Additional deterministic intents: custom font, icon, axis toggle, verify, compile
+    let reply_font = chat.send_user_message("Futuraにして").await;
+    assert!(reply_font.tool_summary.is_some());
+    assert!(std::fs::read_to_string(&fxr_path).unwrap().contains(":font \"Futura\""));
+
+    let reply_icon = chat.send_user_message("コピーアイコンを付けて").await;
+    assert!(reply_icon.tool_summary.is_some());
+    assert!(std::fs::read_to_string(&fxr_path).unwrap().contains(":icon :icon/copy"));
+
+    session.select_node(Some("buttons".to_string()), None, None);
+    let reply_axis = chat.send_user_message("縦並びにして").await;
+    assert!(reply_axis.tool_summary.is_some());
+    let (snap_axis, _) = session.snapshot().await;
+    assert_eq!(snap_axis.tree.find_by_id("buttons").unwrap().kind, "vstack");
+
+    let reply_verify = chat.send_user_message("検証して").await;
+    assert!(reply_verify.tool_summary.as_deref().unwrap_or("").contains("verify"));
+
+    let reply_compile = chat.send_user_message("SwiftUIにコンパイルして").await;
+    assert!(reply_compile.tool_summary.as_deref().unwrap_or("").contains("compile"));
+
+    // 4. Comparison mode: "2案比較して"
+    let reply_cmp = chat.send_user_message("2案比較して").await;
+    assert!(
+        reply_cmp
+            .tool_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("propose_variants"),
+        "expected propose_variants summary, got: {reply_cmp:?}"
+    );
+    match session.variants_message().await {
+        ServerMessage::Variants {
+            active, variants, ..
+        } => {
+            assert!(active);
+            assert_eq!(variants.len(), 2);
+            assert_eq!(variants[0].title, "エメラルド案");
+            assert_eq!(variants[1].title, "バイオレット案");
+            assert_eq!(variants[0].snapshot.state.get("count"), Some(&RuntimeValue::Int(1)));
+            assert_eq!(variants[1].snapshot.state.get("count"), Some(&RuntimeValue::Int(1)));
+        }
+        other => panic!("expected Variants from variants_message(), got {other:?}"),
+    }
+
+    // 5. Additional natural language intents: color, weight, radius, padding, gap
+    session.dismiss_variants().await;
+    session.select_node(Some("title".to_string()), None, None);
+    let reply_color = chat.send_user_message("青くしてBoldにして").await;
+    assert!(reply_color.tool_summary.is_some());
+    let disk = std::fs::read_to_string(&fxr_path).unwrap();
+    assert!(disk.contains(":color \"#2563EB\""), "disk was:\n{disk}");
+    assert!(disk.contains(":weight :bold"), "disk was:\n{disk}");
+
+    session.select_node(Some("inc_btn".to_string()), None, None);
+    let reply_radius = chat.send_user_message("角丸を16に").await;
+    assert!(reply_radius.tool_summary.is_some());
+    assert!(std::fs::read_to_string(&fxr_path).unwrap().contains(":radius 16"));
+
+    session.select_node(Some("home".to_string()), None, None);
+    let reply_pad = chat.send_user_message("余白を増やして").await;
+    assert!(reply_pad.tool_summary.is_some());
+    assert!(std::fs::read_to_string(&fxr_path).unwrap().contains(":padding 28"));
+
+    let reply_gap = chat.send_user_message("間隔を広げて").await;
+    assert!(reply_gap.tool_summary.is_some());
+    assert!(std::fs::read_to_string(&fxr_path).unwrap().contains(":gap 20"));
+
+    // 6. AiChatEngine respects drag lock cleanly
+    session.set_drag_lock(true);
+    let chat_clone = chat.clone();
+    let locked_task = tokio::spawn(async move {
+        chat_clone.send_user_message("サイズを30にして").await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!locked_task.is_finished(), "AiChatEngine should wait during drag lock");
+    session.set_drag_lock(false);
+    let reply_after_unlock = tokio::time::timeout(Duration::from_secs(3), locked_task)
+        .await
+        .expect("AiChatEngine finishes after drag lock release")
+        .expect("join");
+    assert!(reply_after_unlock.tool_summary.is_some());
+    assert!(std::fs::read_to_string(&fxr_path).unwrap().contains(":size 30"));
+
+    // 7. Chat history recorded all User + Assistant turns (12 prompts -> 24 messages)
+    let history = chat.messages();
+    assert_eq!(history.len(), 24);
+    assert_eq!(history[0].role, ChatRole::User);
+    assert_eq!(history[1].role, ChatRole::Assistant);
+    assert!(history.iter().all(|m| !m.content.contains('(') && !m.content.contains('（')));
+}

@@ -1,0 +1,1004 @@
+import SwiftUI
+
+public enum FixirCanvasCoordinateSpace {
+    public static let name = "fixir-canvas"
+}
+
+public struct FixirNodeFramePreferenceKey: PreferenceKey {
+    public static let defaultValue: [String: CGRect] = [:]
+
+    public static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+/// Typography descriptor and SwiftUI `Font` resolver shared between renderer, inspector, and tests.
+public enum FixirFontDescriptor: Equatable, Sendable {
+    case system(design: String, size: CGFloat, weight: String)
+    case custom(name: String, size: CGFloat, weight: String)
+
+    public var swiftUIFont: Font {
+        switch self {
+        case .system(let design, let size, let weight):
+            let resolvedWeight = FixirTypography.fontWeight(from: weight) ?? .regular
+            let resolvedDesign = FixirTypography.fontDesign(from: design) ?? .default
+            return .system(size: size, weight: resolvedWeight, design: resolvedDesign)
+        case .custom(let name, let size, let weight):
+            let resolvedWeight = FixirTypography.fontWeight(from: weight) ?? .regular
+            return .custom(name, size: size).weight(resolvedWeight)
+        }
+    }
+}
+
+public enum FixirTypography {
+    public static func descriptor(
+        fontProp: ResolvedPropValue?,
+        size: CGFloat,
+        weightKeyword: String?,
+        defaultWeight: String = "regular"
+    ) -> FixirFontDescriptor {
+        let normalizedWeight = normalizeKeyword(weightKeyword) ?? defaultWeight
+        switch fontProp {
+        case .keyword(let raw):
+            let cleaned = normalizeKeyword(raw) ?? "system"
+            return .system(design: canonicalPresetDesign(cleaned), size: size, weight: normalizedWeight)
+        case .string(let fontName):
+            let trimmed = fontName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return .custom(name: trimmed, size: size, weight: normalizedWeight)
+            }
+            return .system(design: "system", size: size, weight: normalizedWeight)
+        default:
+            return .system(design: "system", size: size, weight: normalizedWeight)
+        }
+    }
+
+    public static func resolveFont(
+        fontProp: ResolvedPropValue?,
+        size: CGFloat,
+        weightKeyword: String?,
+        defaultWeight: String = "regular"
+    ) -> Font {
+        descriptor(
+            fontProp: fontProp,
+            size: size,
+            weightKeyword: weightKeyword,
+            defaultWeight: defaultWeight
+        ).swiftUIFont
+    }
+
+    public static func canonicalPresetDesign(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "default", "system": return "system"
+        case "rounded": return "rounded"
+        case "serif": return "serif"
+        case "mono", "monospaced": return "mono"
+        default: return "system"
+        }
+    }
+
+    public static func fontDesign(from keyword: String?) -> Font.Design? {
+        switch normalizeKeyword(keyword)?.lowercased() {
+        case "default", "system": return .default
+        case "rounded": return .rounded
+        case "serif": return .serif
+        case "monospaced", "mono": return .monospaced
+        default: return nil
+        }
+    }
+
+    public static func fontWeight(from keyword: String?) -> Font.Weight? {
+        switch normalizeKeyword(keyword)?.lowercased() {
+        case "ultralight", "ultra-light": return .ultraLight
+        case "thin": return .thin
+        case "light": return .light
+        case "regular": return .regular
+        case "medium": return .medium
+        case "semibold", "semi-bold": return .semibold
+        case "bold": return .bold
+        case "heavy": return .heavy
+        case "black": return .black
+        default: return nil
+        }
+    }
+
+    public static func normalizeKeyword(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return trimmed.hasPrefix(":") ? String(trimmed.dropFirst()) : trimmed
+    }
+}
+
+/// Abstract `:icon/<name>` to native SF Symbols mapper (zero bundled icon asset files).
+public enum FixirIcons {
+    public static let knownNames: [String] = [
+        "copy",
+        "plus",
+        "check",
+        "trash",
+        "edit",
+        "search",
+        "settings",
+        "close",
+        "arrow-right",
+        "sparkles",
+        "refresh",
+        "share",
+        "heart",
+        "star",
+        "info"
+    ]
+
+    public static func normalize(_ raw: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleaned.hasPrefix(":icon/") {
+            cleaned = String(cleaned.dropFirst(":icon/".count))
+        } else if cleaned.hasPrefix("icon/") {
+            cleaned = String(cleaned.dropFirst("icon/".count))
+        } else if cleaned.hasPrefix(":") {
+            cleaned = String(cleaned.dropFirst())
+        }
+        return cleaned
+    }
+
+    public static func sfSymbolName(for abstractName: String) -> String {
+        switch normalize(abstractName) {
+        case "copy": return "doc.on.doc"
+        case "plus": return "plus"
+        case "check": return "checkmark"
+        case "trash": return "trash"
+        case "edit": return "pencil"
+        case "search": return "magnifyingglass"
+        case "settings": return "gearshape"
+        case "close": return "xmark"
+        case "arrow-right": return "arrow.right"
+        case "sparkles": return "sparkles"
+        case "refresh": return "arrow.clockwise"
+        case "share": return "square.and.arrow.up"
+        case "heart": return "heart"
+        case "star": return "star"
+        case "info": return "info.circle"
+        default: return "questionmark.square"
+        }
+    }
+}
+
+/// Recursively renders a Fixir `RenderNode` tree with visual parity to compiled SwiftUI,
+/// merging 60fps in-memory preview overrides and supporting Run, Edit, and Comparison modes.
+public struct FixirNodeRenderer: View {
+    public let node: RenderNode
+    public let client: FixirDevClient
+    public let isRoot: Bool
+    public let allowEditing: Bool
+    public let onInvokeAction: ((String, [RuntimeValue]) -> Void)?
+    public let onSetState: ((String, RuntimeValue) -> Void)?
+
+    @Environment(\.colorScheme) private var environmentColorScheme
+
+    public init(
+        node: RenderNode,
+        client: FixirDevClient,
+        isRoot: Bool = false,
+        allowEditing: Bool = true,
+        onInvokeAction: ((String, [RuntimeValue]) -> Void)? = nil,
+        onSetState: ((String, RuntimeValue) -> Void)? = nil
+    ) {
+        self.node = node
+        self.client = client
+        self.isRoot = isRoot
+        self.allowEditing = allowEditing
+        self.onInvokeAction = onInvokeAction
+        self.onSetState = onSetState
+    }
+
+    private var activeColorScheme: ColorScheme {
+        client.colorSchemeOverride.preferredColorScheme ?? environmentColorScheme
+    }
+
+    private var isEditModeActive: Bool {
+        allowEditing && client.isEditMode
+    }
+
+    private var isSelected: Bool {
+        isEditModeActive && client.selectedNodeID == node.id
+    }
+
+    private var resolvedProps: [String: ResolvedPropValue] {
+        if allowEditing {
+            return client.effectiveProps(for: node)
+        }
+        var result: [String: ResolvedPropValue] = [:]
+        for prop in node.props {
+            result[prop.name] = prop.value
+        }
+        return result
+    }
+
+    public var body: some View {
+        renderedBody(props: resolvedProps)
+            .background {
+                if allowEditing {
+                    GeometryReader { proxy in
+                        Color.clear.preference(
+                            key: FixirNodeFramePreferenceKey.self,
+                            value: [node.id: proxy.frame(in: .named(FixirCanvasCoordinateSpace.name))]
+                        )
+                    }
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func renderedBody(props: [String: ResolvedPropValue]) -> some View {
+        switch node.kind {
+        case "vstack":
+            let alignment = horizontalAlignment(from: keywordValue(props["align"]))
+            let spacing = numberValue(props["gap"]) ?? 0
+            containerStyled(
+                VStack(alignment: alignment, spacing: spacing) {
+                    ForEach(node.children) { child in
+                        childRenderer(for: child, isRoot: false)
+                    }
+                },
+                props: props
+            )
+
+        case "hstack":
+            let alignment = verticalAlignment(from: keywordValue(props["align"]))
+            let spacing = numberValue(props["gap"]) ?? 0
+            containerStyled(
+                HStack(alignment: alignment, spacing: spacing) {
+                    ForEach(node.children) { child in
+                        childRenderer(for: child, isRoot: false)
+                    }
+                },
+                props: props
+            )
+
+        case "box":
+            let alignment = boxAlignment(from: keywordValue(props["align"]))
+            containerStyled(
+                ZStack(alignment: alignment) {
+                    ForEach(node.children) { child in
+                        childRenderer(for: child, isRoot: false)
+                    }
+                },
+                props: props
+            )
+
+        case "text":
+            let textValue = stringValue(props["value"]) ?? ""
+            let iconName = iconValue(props["icon"])
+            let size = numberValue(props["size"]) ?? 16
+            let font = FixirTypography.resolveFont(
+                fontProp: props["font"],
+                size: size,
+                weightKeyword: keywordValue(props["weight"]),
+                defaultWeight: "regular"
+            )
+            let fgColor = colorValue(props["color"])
+            let alignKeyword = keywordValue(props["align"])
+            let paddingVal = numberValue(props["padding"])
+            let widthVal = numberValue(props["width"])
+            let heightVal = numberValue(props["height"])
+            let bgColor = colorValue(props["bg"])
+            let radiusVal = numberValue(props["radius"])
+
+            let baseText = Group {
+                if let iconName {
+                    HStack(spacing: 6) {
+                        Image(systemName: FixirIcons.sfSymbolName(for: iconName))
+                            .font(font)
+                        if let alignKeyword {
+                            Text(textValue)
+                                .font(font)
+                                .multilineTextAlignment(textAlignment(from: alignKeyword))
+                        } else {
+                            Text(textValue)
+                                .font(font)
+                        }
+                    }
+                    .foregroundStyle(fgColor ?? Color.primary)
+                } else if let alignKeyword {
+                    Text(textValue)
+                        .font(font)
+                        .foregroundStyle(fgColor ?? Color.primary)
+                        .multilineTextAlignment(textAlignment(from: alignKeyword))
+                } else {
+                    Text(textValue)
+                        .font(font)
+                        .foregroundStyle(fgColor ?? Color.primary)
+                }
+            }
+
+            optionalLeafBox(
+                baseText,
+                padding: paddingVal,
+                width: widthVal,
+                height: heightVal,
+                bg: bgColor,
+                radius: radiusVal
+            )
+            .modifier(EditSelectionModifier(
+                nodeID: node.id,
+                cornerRadius: radiusVal ?? 6,
+                isEditMode: isEditModeActive,
+                isSelected: isSelected,
+                isRoot: isRoot,
+                interceptTapWithGesture: true,
+                onSelect: { client.selectNode(node.id) }
+            ))
+            .id(node.id)
+
+        case "button":
+            let labelText = stringValue(props["label"]) ?? ""
+            let iconName = iconValue(props["icon"])
+            let size = numberValue(props["size"]) ?? 16
+            let font = FixirTypography.resolveFont(
+                fontProp: props["font"],
+                size: size,
+                weightKeyword: keywordValue(props["weight"]),
+                defaultWeight: "medium"
+            )
+            let fgColor = colorValue(props["color"])
+            let paddingVal = numberValue(props["padding"])
+            let widthVal = numberValue(props["width"])
+            let heightVal = numberValue(props["height"])
+            let bgColor = colorValue(props["bg"])
+            let radiusVal = numberValue(props["radius"]) ?? 0
+            let actionName = actionValue(props["on-tap"])
+
+            Button {
+                if isEditModeActive {
+                    client.selectNode(node.id)
+                } else if let actionName {
+                    triggerAction(actionName, args: [])
+                }
+            } label: {
+                buttonLabelView(
+                    labelText: labelText,
+                    iconName: iconName,
+                    font: font,
+                    fgColor: fgColor,
+                    padding: paddingVal,
+                    width: widthVal,
+                    height: heightVal,
+                    bgColor: bgColor,
+                    radius: radiusVal
+                )
+            }
+            .buttonStyle(.plain)
+            .id(node.id)
+
+        case "text-field":
+            let placeholder = stringValue(props["placeholder"]) ?? ""
+            let bound = stateBindValue(props["bind"])
+            let size = numberValue(props["size"]) ?? 16
+            let font = FixirTypography.resolveFont(
+                fontProp: props["font"],
+                size: size,
+                weightKeyword: keywordValue(props["weight"]),
+                defaultWeight: "regular"
+            )
+            let fgColor = colorValue(props["color"])
+            let alignKeyword = keywordValue(props["align"])
+            let paddingVal = numberValue(props["padding"])
+            let widthVal = numberValue(props["width"])
+            let heightVal = numberValue(props["height"])
+            let bgColor = colorValue(props["bg"])
+            let radiusVal = numberValue(props["radius"])
+
+            FixirTextFieldView(
+                nodeID: node.id,
+                placeholder: placeholder,
+                stateName: bound?.stateName,
+                externalValue: bound?.value ?? "",
+                font: font,
+                fgColor: fgColor,
+                align: alignKeyword.map { textAlignment(from: $0) },
+                padding: paddingVal,
+                width: widthVal,
+                height: heightVal,
+                bgColor: bgColor,
+                radius: radiusVal,
+                isRoot: isRoot,
+                isEditMode: isEditModeActive,
+                isSelected: isSelected,
+                onSelect: { client.selectNode(node.id) },
+                onSetState: { name, value in
+                    triggerSetState(name: name, value: value)
+                }
+            )
+            .id(node.id)
+
+        case "if":
+            Group {
+                if let activeChild = node.children.first {
+                    childRenderer(for: activeChild, isRoot: isRoot)
+                }
+            }
+            .id(node.id)
+
+        default:
+            Text(node.kind)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .id(node.id)
+        }
+    }
+
+    private func childRenderer(for child: RenderNode, isRoot: Bool) -> FixirNodeRenderer {
+        FixirNodeRenderer(
+            node: child,
+            client: client,
+            isRoot: isRoot,
+            allowEditing: allowEditing,
+            onInvokeAction: onInvokeAction,
+            onSetState: onSetState
+        )
+    }
+
+    private func triggerAction(_ action: String, args: [RuntimeValue]) {
+        if let onInvokeAction {
+            onInvokeAction(action, args)
+        } else {
+            client.invokeAction(action, args: args)
+        }
+    }
+
+    private func triggerSetState(name: String, value: RuntimeValue) {
+        if let onSetState {
+            onSetState(name, value)
+        } else {
+            client.setState(name: name, value: value)
+        }
+    }
+
+    @ViewBuilder
+    private func containerStyled<Content: View>(
+        _ content: Content,
+        props: [String: ResolvedPropValue]
+    ) -> some View {
+        let paddingVal = numberValue(props["padding"]) ?? 0
+        let widthVal = numberValue(props["width"])
+        let heightVal = numberValue(props["height"])
+        let bgColor = colorValue(props["bg"])
+        let radiusVal = numberValue(props["radius"]) ?? 0
+
+        let padded = content.padding(paddingVal)
+        let framed = applyContainerFrame(padded, width: widthVal, height: heightVal, isRoot: isRoot)
+        let backgrounded = framed.background(bgColor ?? Color.clear)
+        let decorated = Group {
+            if radiusVal > 0 {
+                backgrounded.clipShape(RoundedRectangle(cornerRadius: radiusVal, style: .continuous))
+            } else {
+                backgrounded
+            }
+        }
+
+        decorated
+            .modifier(EditSelectionModifier(
+                nodeID: node.id,
+                cornerRadius: radiusVal,
+                isEditMode: isEditModeActive,
+                isSelected: isSelected,
+                isRoot: isRoot,
+                interceptTapWithGesture: true,
+                onSelect: { client.selectNode(node.id) }
+            ))
+            .id(node.id)
+    }
+
+    @ViewBuilder
+    private func applyContainerFrame<Content: View>(
+        _ content: Content,
+        width: CGFloat?,
+        height: CGFloat?,
+        isRoot: Bool
+    ) -> some View {
+        if isRoot {
+            if width != nil || height != nil {
+                content
+                    .frame(width: width, height: height)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                content
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        } else if width != nil || height != nil {
+            content.frame(width: width, height: height)
+        } else {
+            content
+        }
+    }
+
+    @ViewBuilder
+    private func optionalLeafBox<Content: View>(
+        _ content: Content,
+        padding: CGFloat?,
+        width: CGFloat?,
+        height: CGFloat?,
+        bg: Color?,
+        radius: CGFloat?
+    ) -> some View {
+        let step1 = Group {
+            if let padding {
+                content.padding(padding)
+            } else {
+                content
+            }
+        }
+        let step2 = Group {
+            if width != nil || height != nil {
+                step1.frame(width: width, height: height)
+            } else {
+                step1
+            }
+        }
+        let step3 = Group {
+            if let bg {
+                step2.background(bg)
+            } else {
+                step2
+            }
+        }
+        if let radius {
+            step3.clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        } else {
+            step3
+        }
+    }
+
+    @ViewBuilder
+    private func buttonLabelView(
+        labelText: String,
+        iconName: String?,
+        font: Font,
+        fgColor: Color?,
+        padding: CGFloat?,
+        width: CGFloat?,
+        height: CGFloat?,
+        bgColor: Color?,
+        radius: CGFloat
+    ) -> some View {
+        let base = Group {
+            if let iconName {
+                HStack(spacing: 6) {
+                    Image(systemName: FixirIcons.sfSymbolName(for: iconName))
+                        .font(font)
+                    Text(labelText)
+                        .font(font)
+                }
+                .foregroundStyle(fgColor ?? Color.primary)
+            } else {
+                Text(labelText)
+                    .font(font)
+                    .foregroundStyle(fgColor ?? Color.primary)
+            }
+        }
+
+        let padded = Group {
+            if let padding {
+                base.padding(padding)
+            } else {
+                base.padding(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+            }
+        }
+
+        let framed = Group {
+            if width != nil || height != nil {
+                padded.frame(width: width, height: height)
+            } else {
+                padded
+            }
+        }
+
+        framed
+            .background(bgColor ?? Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .modifier(EditSelectionModifier(
+                nodeID: node.id,
+                cornerRadius: radius,
+                isEditMode: isEditModeActive,
+                isSelected: isSelected,
+                isRoot: false,
+                interceptTapWithGesture: false,
+                onSelect: {}
+            ))
+    }
+
+    // MARK: - Prop Value Converters
+
+    private func stringValue(_ value: ResolvedPropValue?) -> String? {
+        guard let value else { return nil }
+        switch value {
+        case .string(let s): return s
+        case .number(let n): return "\(n)"
+        case .bool(let b): return b ? "true" : "false"
+        case .keyword(let k): return k
+        case .stateBind(_, let v): return v
+        case .icon(let name): return name
+        case .color, .action: return nil
+        }
+    }
+
+    private func iconValue(_ value: ResolvedPropValue?) -> String? {
+        switch value {
+        case .icon(let name):
+            return FixirIcons.normalize(name)
+        case .keyword(let kw):
+            let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix(":icon/") || trimmed.hasPrefix("icon/") {
+                return FixirIcons.normalize(trimmed)
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    private func numberValue(_ value: ResolvedPropValue?) -> CGFloat? {
+        guard case .number(let n) = value else { return nil }
+        return CGFloat(n)
+    }
+
+    private func keywordValue(_ value: ResolvedPropValue?) -> String? {
+        switch value {
+        case .keyword(let k):
+            return k.hasPrefix(":") ? String(k.dropFirst()) : k
+        case .string(let s):
+            return s.hasPrefix(":") ? String(s.dropFirst()) : s
+        default:
+            return nil
+        }
+    }
+
+    private func colorValue(_ value: ResolvedPropValue?) -> Color? {
+        switch value {
+        case .color(let light, let dark):
+            let hex = activeColorScheme == .dark ? dark : light
+            return Color(fixirHex: hex)
+        case .string(let hex):
+            return Color(fixirHex: hex)
+        default:
+            return nil
+        }
+    }
+
+    private func actionValue(_ value: ResolvedPropValue?) -> String? {
+        guard case .action(let name) = value else { return nil }
+        return name
+    }
+
+    private func stateBindValue(_ value: ResolvedPropValue?) -> (stateName: String, value: String)? {
+        guard case .stateBind(let stateName, let current) = value else { return nil }
+        return (stateName, current)
+    }
+
+    private func horizontalAlignment(from keyword: String?) -> HorizontalAlignment {
+        switch keyword?.lowercased() {
+        case "leading", "left": return .leading
+        case "trailing", "right": return .trailing
+        default: return .center
+        }
+    }
+
+    private func verticalAlignment(from keyword: String?) -> VerticalAlignment {
+        switch keyword?.lowercased() {
+        case "top": return .top
+        case "bottom": return .bottom
+        default: return .center
+        }
+    }
+
+    private func textAlignment(from keyword: String?) -> TextAlignment {
+        switch keyword?.lowercased() {
+        case "leading", "left": return .leading
+        case "trailing", "right": return .trailing
+        default: return .center
+        }
+    }
+
+    private func boxAlignment(from keyword: String?) -> Alignment {
+        switch keyword?.lowercased() {
+        case "leading", "left": return .leading
+        case "trailing", "right": return .trailing
+        case "top": return .top
+        case "bottom": return .bottom
+        case "top-leading": return .topLeading
+        case "top-trailing": return .topTrailing
+        case "bottom-leading": return .bottomLeading
+        case "bottom-trailing": return .bottomTrailing
+        default: return .center
+        }
+    }
+}
+
+// MARK: - Live TextField View
+
+private struct FixirTextFieldView: View {
+    let nodeID: String
+    let placeholder: String
+    let stateName: String?
+    let externalValue: String
+    let font: Font
+    let fgColor: Color?
+    let align: TextAlignment?
+    let padding: CGFloat?
+    let width: CGFloat?
+    let height: CGFloat?
+    let bgColor: Color?
+    let radius: CGFloat?
+    let isRoot: Bool
+    let isEditMode: Bool
+    let isSelected: Bool
+    let onSelect: () -> Void
+    let onSetState: (String, RuntimeValue) -> Void
+
+    @State private var localText: String
+    @State private var pendingEchoValues: [String] = []
+    @FocusState private var isFocused: Bool
+
+    init(
+        nodeID: String,
+        placeholder: String,
+        stateName: String?,
+        externalValue: String,
+        font: Font,
+        fgColor: Color?,
+        align: TextAlignment?,
+        padding: CGFloat?,
+        width: CGFloat?,
+        height: CGFloat?,
+        bgColor: Color?,
+        radius: CGFloat?,
+        isRoot: Bool,
+        isEditMode: Bool,
+        isSelected: Bool,
+        onSelect: @escaping () -> Void,
+        onSetState: @escaping (String, RuntimeValue) -> Void
+    ) {
+        self.nodeID = nodeID
+        self.placeholder = placeholder
+        self.stateName = stateName
+        self.externalValue = externalValue
+        self.font = font
+        self.fgColor = fgColor
+        self.align = align
+        self.padding = padding
+        self.width = width
+        self.height = height
+        self.bgColor = bgColor
+        self.radius = radius
+        self.isRoot = isRoot
+        self.isEditMode = isEditMode
+        self.isSelected = isSelected
+        self.onSelect = onSelect
+        self.onSetState = onSetState
+        _localText = State(initialValue: externalValue)
+    }
+
+    var body: some View {
+        let binding = Binding<String>(
+            get: { localText },
+            set: { newValue in
+                guard newValue != localText else { return }
+                localText = newValue
+                if let stateName {
+                    pendingEchoValues.append(newValue)
+                    if pendingEchoValues.count > 32 {
+                        pendingEchoValues.removeFirst(pendingEchoValues.count - 32)
+                    }
+                    onSetState(stateName, .string(newValue))
+                }
+            }
+        )
+
+        let baseField = Group {
+            if let align {
+                TextField(placeholder, text: binding)
+                    .textFieldStyle(.plain)
+                    .font(font)
+                    .foregroundStyle(fgColor ?? Color.primary)
+                    .multilineTextAlignment(align)
+                    .focused($isFocused)
+            } else {
+                TextField(placeholder, text: binding)
+                    .textFieldStyle(.plain)
+                    .font(font)
+                    .foregroundStyle(fgColor ?? Color.primary)
+                    .focused($isFocused)
+            }
+        }
+        .allowsHitTesting(!isEditMode)
+
+        let padded = Group {
+            if let padding {
+                baseField.padding(padding)
+            } else {
+                baseField.padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+            }
+        }
+
+        let framed = Group {
+            if isRoot {
+                if width != nil || height != nil {
+                    padded
+                        .frame(width: width, height: height)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    padded.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else if width != nil || height != nil {
+                padded.frame(width: width, height: height)
+            } else {
+                padded
+            }
+        }
+
+        let backgrounded = framed.background(bgColor ?? Color.clear)
+        let clipped = Group {
+            if let radius, radius > 0 {
+                backgrounded.clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            } else {
+                backgrounded
+            }
+        }
+
+        clipped
+            .overlay {
+                if isEditMode {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            onSelect()
+                        }
+                }
+            }
+            .modifier(EditSelectionModifier(
+                nodeID: nodeID,
+                cornerRadius: radius ?? 6,
+                isEditMode: isEditMode,
+                isSelected: isSelected,
+                isRoot: isRoot,
+                interceptTapWithGesture: false,
+                onSelect: onSelect
+            ))
+            .onChange(of: externalValue) { _, incoming in
+                if let echoIndex = pendingEchoValues.firstIndex(of: incoming) {
+                    pendingEchoValues.removeSubrange(0...echoIndex)
+                    return
+                }
+                pendingEchoValues.removeAll()
+                if localText != incoming {
+                    localText = incoming
+                }
+            }
+            .onChange(of: stateName) { _, _ in
+                pendingEchoValues.removeAll()
+                localText = externalValue
+            }
+            .onChange(of: isEditMode) { _, editing in
+                if editing {
+                    isFocused = false
+                }
+            }
+    }
+}
+
+// MARK: - Borderless Edit Selection Highlight
+
+private struct EditSelectionModifier: ViewModifier {
+    let nodeID: String
+    let cornerRadius: CGFloat
+    let isEditMode: Bool
+    let isSelected: Bool
+    let isRoot: Bool
+    let interceptTapWithGesture: Bool
+    let onSelect: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    private var showSelectionWash: Bool {
+        isEditMode && isSelected
+    }
+
+    private var showHoverWash: Bool {
+        isEditMode && !isSelected && isHovered && !isRoot
+    }
+
+    private var washOpacity: Double {
+        if showSelectionWash {
+            return 0.065
+        }
+        if showHoverWash {
+            return 0.038
+        }
+        return 0.0
+    }
+
+    private var elevationShadowColor: Color {
+        guard isEditMode && !isRoot else { return .clear }
+        if isSelected {
+            return Color.black.opacity(0.14)
+        }
+        if isHovered {
+            return Color.black.opacity(0.08)
+        }
+        return .clear
+    }
+
+    private var elevationShadowRadius: CGFloat {
+        guard isEditMode && !isRoot else { return 0 }
+        if isSelected { return 10 }
+        if isHovered { return 6 }
+        return 0
+    }
+
+    private var elevationShadowY: CGFloat {
+        guard isEditMode && !isRoot else { return 0 }
+        if isSelected { return 3 }
+        if isHovered { return 2 }
+        return 0
+    }
+
+    func body(content: Content) -> some View {
+        let decorated = content
+            .overlay {
+                RoundedRectangle(cornerRadius: max(cornerRadius, 6), style: .continuous)
+                    .fill(Color.primary.opacity(washOpacity))
+                    .allowsHitTesting(false)
+                    .animation(FixirMotion.selectionSnappy, value: washOpacity)
+            }
+            .shadow(
+                color: elevationShadowColor,
+                radius: elevationShadowRadius,
+                y: elevationShadowY
+            )
+            .animation(FixirMotion.selectionSnappy, value: showSelectionWash)
+            .animation(FixirMotion.selectionSnappy, value: showHoverWash)
+            .overlay(alignment: .topLeading) {
+                ZStack(alignment: .topLeading) {
+                    if showSelectionWash {
+                        Text(nodeID)
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .lineLimit(1)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.accentColor, in: Capsule())
+                            .fixedSize()
+                            .shadow(color: Color.black.opacity(0.08), radius: 1.5, y: 0.5)
+                            .shadow(color: Color.black.opacity(0.18), radius: 5, y: 2)
+                            .padding(isRoot ? 10 : 0)
+                            .offset(y: isRoot ? 0 : -24)
+                            .allowsHitTesting(false)
+                            .transition(FixirMotion.selectionPillTransition)
+                    }
+                }
+                .animation(FixirMotion.selectionSnappy, value: showSelectionWash)
+            }
+            .onHover { hovering in
+                isHovered = isEditMode ? hovering : false
+            }
+            .onChange(of: isEditMode) { _, editing in
+                if !editing {
+                    isHovered = false
+                }
+            }
+
+        if interceptTapWithGesture {
+            decorated
+                .contentShape(Rectangle())
+                .gesture(
+                    TapGesture().onEnded {
+                        onSelect()
+                    },
+                    including: isEditMode ? .all : .subviews
+                )
+        } else {
+            decorated
+        }
+    }
+}

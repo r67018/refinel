@@ -1,0 +1,660 @@
+use crate::icons::{Icon, lucide_icon};
+use crate::motion::{MotionStore, SpringSpec};
+use crate::theme::{self, ResolvedTheme};
+use gpui::{
+    Bounds, ColorSpace, Corners, FontWeight, Hsla, MouseButton, MouseDownEvent, Pixels,
+    SharedString, Window, canvas, div, fill, linear_color_stop, linear_gradient, point,
+    prelude::*, px, size,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentStyle {
+    /// Solid Apple Blue thumb with pure white text (HUD `操作`/`編集`, font presets).
+    Accent,
+    /// Subtle elevated neutral thumb (3-way token switch).
+    Elevated,
+}
+
+/// SwiftUI-faithful borderless segmented control with spring-sliding pill thumb.
+#[allow(clippy::too_many_arguments)]
+pub fn segmented_control(
+    id_prefix: &'static str,
+    anim_key: &str,
+    labels: &[&'static str],
+    selected_index: usize,
+    width: f32,
+    height: f32,
+    font_size: f32,
+    capsule: bool,
+    style: SegmentStyle,
+    theme: &ResolvedTheme,
+    motion: &mut MotionStore,
+    on_select: impl Fn(usize, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let count = labels.len().max(1);
+    let clamped = selected_index.min(count - 1);
+    let animated_idx = motion.animate(anim_key, clamped as f32, SpringSpec::swiftui_default());
+    let pad = 2.5_f32;
+    let inner_w = (width - pad * 2.0).max(20.0);
+    let inner_h = (height - pad * 2.0).max(14.0);
+    let seg_w = inner_w / count as f32;
+    let thumb_left = pad + animated_idx * seg_w;
+
+    let track_r = if capsule { height * 0.5 } else { 9.0 };
+    let thumb_r = if capsule { inner_h * 0.5 } else { 7.0 };
+    let thumb_fill = match style {
+        SegmentStyle::Accent => theme.accent,
+        SegmentStyle::Elevated => theme.segment_thumb,
+    };
+
+    let cb = Rc::new(on_select);
+
+    let mut row = div()
+        .relative()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w(px(width))
+        .h(px(height))
+        .px(px(pad))
+        .bg(theme.recessed_fill)
+        .rounded(px(track_r))
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .left(px(thumb_left))
+                .top(px(pad))
+                .w(px(seg_w))
+                .h(px(inner_h))
+                .bg(thumb_fill)
+                .rounded(px(thumb_r))
+                .shadow(theme.segment_thumb_shadows()),
+        );
+
+    for (idx, &label) in labels.iter().enumerate() {
+        let is_selected = idx == clamped;
+        let text_color = if is_selected {
+            match style {
+                SegmentStyle::Accent => theme.on_accent,
+                SegmentStyle::Elevated => {
+                    if theme.is_dark {
+                        theme.on_accent
+                    } else {
+                        theme.text_primary
+                    }
+                }
+            }
+        } else {
+            theme.text_secondary
+        };
+        let cb_clone = Rc::clone(&cb);
+        let hover_color = theme.text_primary;
+        row = row.child(
+            div()
+                .id((SharedString::from(format!("{id_prefix}:{anim_key}")), idx))
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(seg_w))
+                .h(px(inner_h))
+                .cursor_pointer()
+                .text_size(px(font_size))
+                .font_weight(if is_selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(text_color)
+                .when(!is_selected, |el| el.hover(move |s| s.text_color(hover_color)))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    cb_clone(idx, window, cx);
+                })
+                .child(label),
+        );
+    }
+
+    row
+}
+
+/// Borderless circular icon button matching SwiftUI HUD & Inspector header buttons.
+#[allow(clippy::too_many_arguments)]
+pub fn icon_circle_button(
+    id: impl Into<SharedString>,
+    icon: Icon,
+    diameter: f32,
+    active_accent: bool,
+    enabled: bool,
+    theme: &ResolvedTheme,
+    on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let base_fill = if !enabled {
+        theme.control_disabled
+    } else if active_accent {
+        theme.accent
+    } else {
+        theme.control_fill
+    };
+    let hover_fill = if active_accent {
+        theme.accent_hover
+    } else {
+        theme.control_hover
+    };
+    let fg = if !enabled {
+        theme.text_tertiary
+    } else if active_accent {
+        theme.on_accent
+    } else {
+        theme.text_primary
+    };
+    let icon_size = (diameter * 0.54).clamp(11.0, 18.0);
+
+    let mut el = div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .w(px(diameter))
+        .h(px(diameter))
+        .rounded_full()
+        .bg(base_fill)
+        .child(lucide_icon(icon, icon_size, fg));
+
+    if enabled {
+        el = el
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_fill))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_click(window, cx);
+            });
+    }
+    el
+}
+
+/// Borderless SwiftUI-style pill/rounded button with optional leading icon.
+#[allow(clippy::too_many_arguments)]
+pub fn pill_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    icon: Option<Icon>,
+    primary: bool,
+    enabled: bool,
+    capsule: bool,
+    fixed_width: Option<f32>,
+    height: f32,
+    font_size: f32,
+    theme: &ResolvedTheme,
+    on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let base_fill = if !enabled {
+        theme.control_disabled
+    } else if primary {
+        theme.accent
+    } else {
+        theme.control_fill
+    };
+    let hover_fill = if primary {
+        theme.accent_hover
+    } else {
+        theme.control_hover
+    };
+    let fg = if !enabled {
+        theme.text_tertiary
+    } else if primary {
+        theme.on_accent
+    } else {
+        theme.text_primary
+    };
+    let radius = if capsule { height * 0.5 } else { 8.0 };
+
+    let mut el = div()
+        .id(id.into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .gap(px(5.0))
+        .h(px(height))
+        .px(px(10.0))
+        .rounded(px(radius))
+        .bg(base_fill)
+        .text_size(px(font_size))
+        .font_weight(if primary {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(fg)
+        .overflow_hidden();
+
+    if let Some(w) = fixed_width {
+        el = el.w(px(w)).px(px(6.0));
+    }
+    if primary && enabled {
+        el = el.shadow(theme.pill_shadows());
+    }
+    if let Some(ic) = icon {
+        el = el.child(lucide_icon(ic, (font_size + 0.5).clamp(10.5, 14.0), fg));
+    }
+    el = el.child(div().whitespace_nowrap().child(label.into()));
+
+    if enabled {
+        el = el
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_fill))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_click(window, cx);
+            });
+    }
+    el
+}
+
+/// Neutral pill badge with tiny colored status dot (obeys Rule 3: NEVER colored text on same-color tint!).
+pub fn status_dot_pill(
+    dot_color: Hsla,
+    label: impl Into<SharedString>,
+    monospace: bool,
+    mono_family: SharedString,
+    theme: &ResolvedTheme,
+) -> impl IntoElement {
+    let mut text_div = div()
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.text_badge)
+        .whitespace_nowrap()
+        .child(label.into());
+    if monospace {
+        text_div = text_div.font_family(mono_family);
+    }
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(5.0))
+        .h(px(20.0))
+        .px(px(8.0))
+        .rounded_full()
+        .bg(theme.badge_fill)
+        .child(
+            div()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(dot_color),
+        )
+        .child(text_div)
+}
+
+/// Pure neutral pill badge (e.g. `Dark`, `Light`, `3箇所`) with zero borders and high legibility.
+pub fn neutral_badge_pill(
+    label: impl Into<SharedString>,
+    emphasized: bool,
+    theme: &ResolvedTheme,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .h(px(20.0))
+        .px(px(8.0))
+        .rounded_full()
+        .bg(if emphasized {
+            theme.control_hover
+        } else {
+            theme.badge_fill
+        })
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if emphasized {
+            theme.text_primary
+        } else {
+            theme.text_badge
+        })
+        .whitespace_nowrap()
+        .child(label.into())
+}
+
+/// SwiftUI-faithful tick-free slider with optional subtle discrete dots (for 6-step weight slider),
+/// solid Apple-blue active fill, and elevated white circular knob.
+/// Captures its exact `Bounds<Pixels>` via `bounds_slot` so root pointer-drag moves work smoothly!
+#[allow(clippy::too_many_arguments)]
+pub fn swiftui_slider(
+    id: impl Into<SharedString>,
+    width: f32,
+    value: f64,
+    min: f64,
+    max: f64,
+    discrete_steps: Option<usize>,
+    theme: &ResolvedTheme,
+    on_start_drag: impl Fn(&MouseDownEvent, Bounds<Pixels>, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let span = (max - min).max(1e-6);
+    let frac = ((value - min) / span).clamp(0.0, 1.0) as f32;
+    let track_color = theme.slider_track;
+    let accent = theme.accent;
+    let knob_fill = theme.knob_fill;
+    let is_dark = theme.is_dark;
+    let captured_bounds: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+    let captured_for_paint = Rc::clone(&captured_bounds);
+    let captured_for_click = Rc::clone(&captured_bounds);
+
+    div()
+        .id(id.into())
+        .w(px(width))
+        .h(px(24.0))
+        .flex_shrink_0()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            cx.stop_propagation();
+            if let Some(bounds) = *captured_for_click.borrow() {
+                on_start_drag(event, bounds, window, cx);
+            }
+        })
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    *captured_for_paint.borrow_mut() = Some(bounds);
+                    bounds
+                },
+                move |bounds, _, window, _| {
+                    let pad_x = 9.0_f32;
+                    let left = f32::from(bounds.origin.x) + pad_x;
+                    let right = (f32::from(bounds.origin.x) + f32::from(bounds.size.width) - pad_x)
+                        .max(left + 1.0);
+                    let track_w = right - left;
+                    let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+                    let track_h = 4.0_f32;
+
+                    // Full background track
+                    let bg_bounds = Bounds::new(
+                        point(px(left), px(cy - track_h * 0.5)),
+                        size(px(track_w), px(track_h)),
+                    );
+                    let mut bg_quad = fill(bg_bounds, track_color);
+                    bg_quad.corner_radii = Corners::all(px(2.0));
+                    window.paint_quad(bg_quad);
+
+                    // Optional subtle dots for discrete stepped controls (e.g. Weight 6 steps)
+                    if let Some(steps) = discrete_steps
+                        && (2..=8).contains(&steps)
+                    {
+                        for i in 0..steps {
+                            let t = i as f32 / (steps - 1) as f32;
+                            let tx = left + t * track_w;
+                            let dot_b = Bounds::new(
+                                point(px(tx - 2.0), px(cy - 2.0)),
+                                size(px(4.0), px(4.0)),
+                            );
+                            let mut dot = fill(
+                                dot_b,
+                                if t <= frac + 0.001 {
+                                    accent
+                                } else {
+                                    track_color
+                                },
+                            );
+                            dot.corner_radii = Corners::all(px(2.0));
+                            window.paint_quad(dot);
+                        }
+                    }
+
+                    // Active blue track fill
+                    let thumb_x = left + frac * track_w;
+                    if frac > 0.004 {
+                        let active_w = (thumb_x - left).max(2.0);
+                        let active_bounds = Bounds::new(
+                            point(px(left), px(cy - track_h * 0.5)),
+                            size(px(active_w), px(track_h)),
+                        );
+                        let mut active_quad = fill(active_bounds, accent);
+                        active_quad.corner_radii = Corners::all(px(2.0));
+                        window.paint_quad(active_quad);
+                    }
+
+                    // Soft shadow + elevated circular white knob (ZERO border stroke!)
+                    let knob_r = 7.75_f32;
+                    let shadow_bounds = Bounds::new(
+                        point(px(thumb_x - knob_r - 1.0), px(cy - knob_r + 0.5)),
+                        size(px((knob_r + 1.0) * 2.0), px((knob_r + 1.0) * 2.0)),
+                    );
+                    let mut shadow_quad = fill(
+                        shadow_bounds,
+                        gpui::hsla(0.0, 0.0, 0.0, if is_dark { 0.34 } else { 0.16 }),
+                    );
+                    shadow_quad.corner_radii = Corners::all(px(knob_r + 1.0));
+                    window.paint_quad(shadow_quad);
+
+                    let knob_bounds = Bounds::new(
+                        point(px(thumb_x - knob_r), px(cy - knob_r)),
+                        size(px(knob_r * 2.0), px(knob_r * 2.0)),
+                    );
+                    let mut knob_quad = fill(knob_bounds, knob_fill);
+                    knob_quad.corner_radii = Corners::all(px(knob_r));
+                    window.paint_quad(knob_quad);
+                },
+            )
+            .size_full(),
+        )
+}
+
+/// Borderless GPU-painted 2D Saturation / Value plane for the HSV color picker.
+#[allow(clippy::too_many_arguments)]
+pub fn hsv_sv_plane(
+    id: impl Into<SharedString>,
+    width: f32,
+    height: f32,
+    hue: f32,
+    sat: f32,
+    val: f32,
+    is_dark: bool,
+    on_start_drag: impl Fn(&MouseDownEvent, Bounds<Pixels>, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let captured: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+    let cap_paint = Rc::clone(&captured);
+    let cap_click = Rc::clone(&captured);
+
+    div()
+        .id(id.into())
+        .w(px(width))
+        .h(px(height))
+        .rounded(px(8.0))
+        .overflow_hidden()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            cx.stop_propagation();
+            if let Some(bounds) = *cap_click.borrow() {
+                on_start_drag(event, bounds, window, cx);
+            }
+        })
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    *cap_paint.borrow_mut() = Some(bounds);
+                    bounds
+                },
+                move |bounds, _, window, _| {
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let bw = f32::from(bounds.size.width);
+                    let bh = f32::from(bounds.size.height);
+
+                    // Silky-smooth GPU-shader 2D Saturation / Value plane (2 layered linear gradients!)
+                    let pure_hue = theme::hsv_to_hsla(hue, 1.0, 1.0, 1.0);
+                    let mut sat_quad = fill(
+                        bounds,
+                        linear_gradient(
+                            90.0,
+                            linear_color_stop(gpui::white(), 0.0),
+                            linear_color_stop(pure_hue, 1.0),
+                        )
+                        .color_space(ColorSpace::Srgb),
+                    );
+                    sat_quad.corner_radii = Corners::all(px(8.0));
+                    window.paint_quad(sat_quad);
+
+                    let mut val_quad = fill(
+                        bounds,
+                        linear_gradient(
+                            180.0,
+                            linear_color_stop(gpui::black().opacity(0.0), 0.0),
+                            linear_color_stop(gpui::black(), 1.0),
+                        )
+                        .color_space(ColorSpace::Srgb),
+                    );
+                    val_quad.corner_radii = Corners::all(px(8.0));
+                    window.paint_quad(val_quad);
+
+                    // Concentric white + preview-color thumb (ZERO border stroke!)
+                    let tx = ox + sat.clamp(0.0, 1.0) * bw;
+                    let ty = oy + (1.0 - val.clamp(0.0, 1.0)) * bh;
+                    let preview = theme::hsv_to_hsla(hue, sat, val, 1.0);
+                    paint_concentric_knob(window, tx, ty, 7.5, 4.8, preview, is_dark);
+                },
+            )
+            .size_full(),
+        )
+}
+
+/// Borderless GPU-painted horizontal rainbow Hue bar for the HSV color picker.
+pub fn hsv_hue_bar(
+    id: impl Into<SharedString>,
+    width: f32,
+    hue: f32,
+    is_dark: bool,
+    on_start_drag: impl Fn(&MouseDownEvent, Bounds<Pixels>, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let captured: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+    let cap_paint = Rc::clone(&captured);
+    let cap_click = Rc::clone(&captured);
+
+    div()
+        .id(id.into())
+        .w(px(width))
+        .h(px(18.0))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            cx.stop_propagation();
+            if let Some(bounds) = *cap_click.borrow() {
+                on_start_drag(event, bounds, window, cx);
+            }
+        })
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    *cap_paint.borrow_mut() = Some(bounds);
+                    bounds
+                },
+                move |bounds, _, window, _| {
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let bw = f32::from(bounds.size.width);
+                    let bh = f32::from(bounds.size.height);
+                    let bar_h = 10.0_f32;
+                    let bar_y = oy + (bh - bar_h) * 0.5;
+                    let segs = 6usize;
+                    let seg_w = bw / segs as f32;
+
+                    for i in 0..segs {
+                        let h0 = i as f32 / segs as f32;
+                        let h1 = ((i + 1) as f32 / segs as f32).min(0.9999);
+                        let c0 = theme::hsv_to_hsla(h0, 1.0, 1.0, 1.0);
+                        let c1 = theme::hsv_to_hsla(h1, 1.0, 1.0, 1.0);
+                        let mut q = fill(
+                            Bounds::new(
+                                point(px(ox + i as f32 * seg_w), px(bar_y)),
+                                size(px(seg_w + 0.5), px(bar_h)),
+                            ),
+                            linear_gradient(
+                                90.0,
+                                linear_color_stop(c0, 0.0),
+                                linear_color_stop(c1, 1.0),
+                            )
+                            .color_space(ColorSpace::Srgb),
+                        );
+                        if i == 0 {
+                            q.corner_radii = Corners {
+                                top_left: px(5.0),
+                                bottom_left: px(5.0),
+                                top_right: px(0.0),
+                                bottom_right: px(0.0),
+                            };
+                        } else if i + 1 == segs {
+                            q.corner_radii = Corners {
+                                top_left: px(0.0),
+                                bottom_left: px(0.0),
+                                top_right: px(5.0),
+                                bottom_right: px(5.0),
+                            };
+                        }
+                        window.paint_quad(q);
+                    }
+
+                    let tx = ox + hue.clamp(0.0, 0.9999) * bw;
+                    let ty = oy + bh * 0.5;
+                    let h_col = theme::hsv_to_hsla(hue, 1.0, 1.0, 1.0);
+                    paint_concentric_knob(window, tx, ty, 8.2, 5.2, h_col, is_dark);
+                },
+            )
+            .size_full(),
+        )
+}
+
+fn paint_concentric_knob(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    outer_r: f32,
+    inner_r: f32,
+    inner_color: Hsla,
+    is_dark: bool,
+) {
+    let sr = outer_r + 1.0;
+    let mut sh = fill(
+        Bounds::new(point(px(cx - sr), px(cy - sr + 0.8)), size(px(sr * 2.0), px(sr * 2.0))),
+        gpui::hsla(0.0, 0.0, 0.0, if is_dark { 0.42 } else { 0.22 }),
+    );
+    sh.corner_radii = Corners::all(px(sr));
+    window.paint_quad(sh);
+
+    let mut outer = fill(
+        Bounds::new(
+            point(px(cx - outer_r), px(cy - outer_r)),
+            size(px(outer_r * 2.0), px(outer_r * 2.0)),
+        ),
+        gpui::white(),
+    );
+    outer.corner_radii = Corners::all(px(outer_r));
+    window.paint_quad(outer);
+
+    let mut inner = fill(
+        Bounds::new(
+            point(px(cx - inner_r), px(cy - inner_r)),
+            size(px(inner_r * 2.0), px(inner_r * 2.0)),
+        ),
+        inner_color,
+    );
+    inner.corner_radii = Corners::all(px(inner_r));
+    window.paint_quad(inner);
+}
+
+/// Computes slider fraction `[0, 1]` from a horizontal pointer coordinate inside `bounds`.
+pub fn slider_fraction_from_x(bounds: Bounds<Pixels>, pointer_x: Pixels) -> f64 {
+    let pad_x = 9.0_f32;
+    let left = f32::from(bounds.origin.x) + pad_x;
+    let right =
+        (f32::from(bounds.origin.x) + f32::from(bounds.size.width) - pad_x).max(left + 1.0);
+    let x = f32::from(pointer_x);
+    ((x - left) / (right - left)).clamp(0.0, 1.0) as f64
+}

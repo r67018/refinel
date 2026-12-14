@@ -1,0 +1,51 @@
+(app CounterApp
+  (capabilities
+    (use clipboard/copy))
+
+  (tokens
+    (color :bg        :light "#F8FAFC" :dark "#0F172A")
+    (color :surface   :light "#FFFFFF" :dark "#1E293B")
+    (color :text      :light "#0F172A" :dark "#F8FAFC")
+    (color :primary   :light "#2563EB" :dark "#60A5FA")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (space :sm 8)
+    (space :md 16)
+    (space :lg 24)
+    (radius :md 12))
+
+  (screen Home
+    (state count :int 0)
+    (state copied :bool false)
+    (state memo :string "")
+
+    (action increment []
+      (do (set! count (+ count 1))
+          (set! copied false)))
+
+    (action copy-count []
+      (do (await (clipboard/copy (str count)))
+          (set! copied true)))
+
+    (view
+      (vstack :id "home" :gap :space/md :padding :space/lg :bg :color/bg
+        (text :id "title" :value (str "Count: " count) :size 42 :weight :medium :color :color/text :font :rounded)
+
+        (text-field :id "memo_input"
+                    :placeholder "Type here"
+                    :bind memo
+                    :font :system
+                    :size 16
+                    :weight :semibold
+                    :color :color/text)
+
+        (if :id "copied_notice" copied
+          (box :id "badge" :padding :space/sm :bg :color/surface :radius :radius/md
+            (text :id "badge_text" :value "Copied" :size 14 :color :color/text))
+          (box :id "spacer" :height 0))
+
+        (hstack :id "buttons" :gap :space/sm
+          (button :id "inc_btn" :label "+1" :bg :color/surface :radius :radius/md
+                  :on-tap (call increment))
+          (button :id "copy_btn" :label "Copy" :bg :color/primary
+                  :color :color/on-accent :radius :radius/md
+                  :on-tap (call copy-count)))))))

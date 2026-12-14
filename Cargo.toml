@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fixir-core",
+    "crates/fixir-server",
+    "crates/fixir-studio",
+    "crates/fixir-cli",
+    "crates/fixir-target-swiftui",
+    "crates/fixir-target-web",
+    "crates/fixir-target-compose",
+    "crates/fixir-target-winui3",
+    "crates/fixir-target-gtk4",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws", "json"] }
+futures-util = "0.3"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio-tungstenite = "0.26"
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+arboard = "3"

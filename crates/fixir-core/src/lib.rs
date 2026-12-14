@@ -1,0 +1,24 @@
+pub mod ast;
+pub mod rewrite;
+pub mod runtime;
+pub mod sexpr;
+pub mod span;
+pub mod target;
+pub mod verify;
+
+pub use ast::{App, ParseError, parse_app};
+pub use rewrite::{RewriteError, RewriteOp, apply_and_verify, apply_rewrites};
+pub use runtime::{
+    CapabilityCallRecord, CapabilityHost, ColorPair, ColorTokenSnapshot, MockCapabilityHost,
+    NodePatch, NumberTokenSnapshot, PropProvenance, RenderDiff, RenderNode, ResolvedProp,
+    ResolvedPropValue, Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue, TokensSnapshot,
+    compute_token_usage_counts,
+};
+pub use sexpr::{SExpr, SExprKind, parse_sexpr};
+pub use span::{LineCol, Span, span_to_line_col};
+pub use target::{CompileError, CompiledBundle, CompilerRegistry, TargetCompiler, TargetId};
+pub use verify::{
+    CapabilitySignature, Diagnostic, Severity, VerifyReport, capability_supported_on,
+    is_known_icon, known_capabilities, known_icons, lookup_capability, verify_app,
+    verify_app_for_target, verify_source, verify_source_for_target,
+};

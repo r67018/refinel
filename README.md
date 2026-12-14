@@ -1,0 +1,136 @@
+# fixir
+
+Direct-editable app development platform built around a single OS-agnostic S-expression intermediate representation. One `.fxr` file serves as the AI editing target via MCP, the direct-edit writeback target from desktop and mobile developer runtimes, and the AOT compilation source for zero-dependency native and Web apps.
+
+## Repository Layout
+
+| Path | Role |
+| --- | --- |
+| `crates/fixir-core` | OS-agnostic S-expression parser, target-aware static verifier, abstract `:icon/*` registry, span-preserving structural rewriter, runtime interpreter, token usage counter, and compiler registry |
+| `crates/fixir-target-swiftui` | Independent SwiftUI compiler emitting pure Apple platform Swift files with SF Symbols |
+| `crates/fixir-target-web` | Independent Web compiler emitting zero-framework HTML, CSS, pinpoint DOM JavaScript, and inline Lucide SVG icons |
+| `crates/fixir-target-compose` | Independent Android Jetpack Compose compiler emitting unstyled Foundation Kotlin files with Material Symbols |
+| `crates/fixir-target-winui3` | Independent Windows WinUI 3 compiler emitting unstyled XAML templates, C# code-behind, and Fluent Icons |
+| `crates/fixir-target-gtk4` | Independent Linux GTK 4 compiler emitting CSS-reset stylesheets, Rust GTK 4 modules, and Lucide icon helpers |
+| `crates/fixir-server` | WebSocket live sync server, 60fps `PreviewPatch` relay, bidirectional `SelectionSync`, drag-time AI lock, monotonic revision guard, unified Undo/Redo, Comparison Mode coordinator, built-in `AiChatEngine`, and MCP JSON-RPC 2.0 server |
+| `crates/fixir-studio` | Cross-platform Rust GPUI desktop Dev Studio with native CoreText/DirectWrite/Parley typography, Lucide vector icons, floating/outward Inspector, layout editing, In-App AI Chat, and Comparison Mode; strictly dev-only and never linked into compiled release apps |
+| `crates/fixir-cli` | `fixir` CLI binary |
+| `swift/FixirDevKit` | iOS and macOS SwiftUI thin developer runtime, SF Symbols `:icon/*` renderer, 60fps `PreviewPatch` and `SelectionSync` client, half-sheet/popover Inspector, and `CounterDevApp` |
+| `android/FixirDevKit` | Android Jetpack Compose thin developer runtime library and `sample-counter` dev app with OkHttp WebSocket sync, Material Symbols `:icon/*` renderer, `ModalBottomSheet` Inspector, and Comparison Mode |
+| `swift/CounterRelease` | Pure zero-dependency SwiftUI verification package built from compiled output |
+| `examples/counter.fxr` | Counter example with light/dark tokens, `text-field`, conditional view, and `clipboard/copy` |
+
+## Requirements
+
+- Nix with flakes enabled, or a Rust 2024 toolchain
+- Swift 6 and Xcode for macOS and iOS Simulator builds
+- Android Studio or Gradle with JDK 17 for building `android/FixirDevKit`
+
+## Quick Start
+
+### 1. Verify the example source
+
+```sh
+nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p fixir-cli -- verify examples/counter.fxr
+nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p fixir-cli -- verify examples/counter.fxr --target web
+```
+
+Pass `--target` with `swiftui`, `web`, `compose`, `winui3`, or `gtk4` to enforce target-specific capability support. Add `--json` for machine-readable diagnostics.
+
+### 2. Launch GPUI Dev Studio
+
+Start GPUI Dev Studio with an in-process zero-hop `DevSession` plus live WebSocket and MCP HTTP endpoints in one command, or pass `--ws-url` to attach to an existing server:
+
+```sh
+nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p fixir-cli -- studio examples/counter.fxr --port 4190
+nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p fixir-cli -- studio --ws-url ws://127.0.0.1:4190/ws
+```
+
+`fixir preview` and `fixir gui` are aliases for `fixir studio`. Endpoints exposed while running:
+
+- `ws://127.0.0.1:4190/ws` for live state, diffs, 60fps `PreviewPatch` relay, `SelectionSync`, drag lock, Undo/Redo, comparison variants, and capability calls
+- `http://127.0.0.1:4190/mcp` for HTTP JSON-RPC MCP requests
+- `http://127.0.0.1:4190/health` for health checks
+
+Key GPUI Studio capabilities:
+
+- Switch between Run Mode and Edit Mode by holding `Option`, pressing `Cmd+E`, clicking the corner HUD pill, or right-clicking any canvas element and choosing Edit
+- Inspect without shrinking the app canvas: draggable floating popover beside the selected element, switchable to an outward-expanding side panel that preserves exact canvas width
+- Edit typography and colors live at 60fps across preset and custom OS fonts, weights, sizes, abstract `:icon/*` icons, and theme tokens showing active `Light`/`Dark` mode and affected usage count
+- Edit layouts visually: drag on-canvas container `:padding` and `:gap` handles, toggle `vstack` and `hstack` axes, and drag-and-drop nodes to reorder or move across stacks with safety checks
+- Stream live `PreviewPatch` updates at 60fps to connected iOS and Android devices while holding a drag lock that defers concurrent AI edits until release
+- Open the floating In-App AI Chat panel to apply natural-language design edits, generate comparison variants, verify, or compile directly on the shared `DevSession` and unified `Cmd+Z` / `Cmd+Shift+Z` Undo/Redo stack
+- Interact with AI-proposed variants side-by-side in Comparison Mode with synced shared state and one-click adoption
+
+### 3. Run a headless dev server
+
+```sh
+nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p fixir-cli -- dev examples/counter.fxr --port 4190
+```
+
+### 4. Connect mobile thin runtimes
+
+iOS and macOS SwiftUI host:
+
+```sh
+cd swift/FixirDevKit
+swift run CounterDevApp --ws-url ws://127.0.0.1:4190/ws
+```
+
+Android Jetpack Compose host in `android/FixirDevKit`:
+
+- Open `android/FixirDevKit` in Android Studio and run `:sample-counter`, or pass `--es ws_url ws://<host-ip>:4190/ws` to `CounterDevActivity`
+- Both SwiftUI and Compose mobile runtimes receive 60fps `PreviewPatch` streams and bidirectional `SelectionSync` from GPUI Studio while preserving live runtime state
+
+### 5. Connect an external AI client via stdio MCP
+
+```sh
+nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p fixir-cli -- mcp --server http://127.0.0.1:4190
+```
+
+Pass `--file examples/counter.fxr` instead of `--server` to run stdio MCP directly against a file without a separate server.
+
+### 6. Compile to 5 native and Web AOT targets
+
+Supported `--target` values are `swiftui`, `web`, `compose`, `winui3`, and `gtk4`. Abstract `:icon/<name>` references compile to native platform icons on every target with zero bundled font or icon files.
+
+```sh
+nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p fixir-cli -- compile examples/counter.fxr --target swiftui --out swift/CounterRelease/Sources/CounterApp
+nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p fixir-cli -- compile examples/counter.fxr --target web --out dist/web
+nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p fixir-cli -- compile examples/counter.fxr --target compose --out dist/compose
+nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p fixir-cli -- compile examples/counter.fxr --target winui3 --out dist/winui3
+nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p fixir-cli -- compile examples/counter.fxr --target gtk4 --out dist/gtk4
+```
+
+Build the generated zero-dependency SwiftUI package for macOS and iOS Simulator:
+
+```sh
+cd swift/CounterRelease
+swift build
+xcodebuild -scheme CounterRelease -destination 'generic/platform=iOS Simulator' build
+```
+
+## MCP Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `get_source` | Read current `.fxr` source, file path, tokens with usage counts, capabilities, and revision |
+| `get_selection` | Read selected node ID, resolved props, provenance, and user AI note |
+| `get_state` | Read live runtime state, active screen, mock mode, connected clients, undo/redo availability, and capability history |
+| `update_node` | Update literals, preset or custom fonts, `:icon/*` refs, token bindings, token definitions, `toggle_stack_axis`, `move_node`, or batch rewrite ops with optional `expected_revision` and drag-lock coordination |
+| `replace_screen` | Replace a screen or full app definition after verification while preserving compatible state and respecting drag lock |
+| `verify` | Run syntax, unique node ID, abstract icon, token, capability, optional target capability compatibility, and type checks |
+| `compile` | Emit zero-dependency source files for `swiftui`, `web`, `compose`, `winui3`, or `gtk4` with no dev runtime or interpreter dependency |
+| `propose_variants` | Propose verified UI variants for live side-by-side comparison with shared state sync |
+
+## Verification Commands
+
+```sh
+nix shell nixpkgs#rustc nixpkgs#cargo nixpkgs#clippy --command cargo clippy --workspace --all-targets -- -D warnings
+nix shell nixpkgs#rustc nixpkgs#cargo --command cargo build --workspace
+nix shell nixpkgs#rustc nixpkgs#cargo --command cargo test --workspace
+cd swift/FixirDevKit && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors
+cd swift/FixirDevKit && xcodebuild -scheme FixirDevKit -destination 'generic/platform=iOS Simulator' build OTHER_SWIFT_FLAGS="-warnings-as-errors"
+cd swift/CounterRelease && swift build -Xswiftc -warnings-as-errors
+cd swift/CounterRelease && xcodebuild -scheme CounterRelease -destination 'generic/platform=iOS Simulator' build OTHER_SWIFT_FLAGS="-warnings-as-errors"
+```

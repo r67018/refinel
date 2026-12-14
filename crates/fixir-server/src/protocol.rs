@@ -1,0 +1,164 @@
+use fixir_core::{
+    ColorPair, RenderDiff, ResolvedProp, ResolvedPropValue, RewriteOp, RuntimeSnapshot,
+    RuntimeValue,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PreviewOverlay {
+    #[serde(default)]
+    pub node_overrides: BTreeMap<String, BTreeMap<String, ResolvedPropValue>>,
+    #[serde(default)]
+    pub color_token_overrides: BTreeMap<String, ColorPair>,
+    #[serde(default)]
+    pub number_token_overrides: BTreeMap<String, f64>,
+}
+
+impl PreviewOverlay {
+    pub fn is_empty(&self) -> bool {
+        self.node_overrides.is_empty()
+            && self.color_token_overrides.is_empty()
+            && self.number_token_overrides.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VariantProposalInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub title: String,
+    pub sexpr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VariantSnapshot {
+    pub id: String,
+    pub title: String,
+    pub snapshot: RuntimeSnapshot,
+    pub shared_state_keys: Vec<String>,
+    pub local_state_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMessage {
+    Snapshot {
+        snapshot: RuntimeSnapshot,
+        source: String,
+        #[serde(default)]
+        can_undo: bool,
+        #[serde(default)]
+        can_redo: bool,
+    },
+    Diff {
+        diff: RenderDiff,
+        #[serde(default)]
+        can_undo: bool,
+        #[serde(default)]
+        can_redo: bool,
+    },
+    Variants {
+        active: bool,
+        variants: Vec<VariantSnapshot>,
+        #[serde(default)]
+        can_undo: bool,
+        #[serde(default)]
+        can_redo: bool,
+    },
+    PreviewPatch {
+        #[serde(flatten)]
+        overlay: PreviewOverlay,
+    },
+    ClearPreview,
+    SelectionSync {
+        selection: Option<SelectionState>,
+    },
+    DragLockState {
+        active: bool,
+    },
+    CapabilityRequest {
+        request_id: String,
+        capability: String,
+        args: Vec<RuntimeValue>,
+    },
+    EditAck {
+        ok: bool,
+        revision: u64,
+        error: Option<String>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMessage {
+    InvokeAction {
+        action: String,
+        #[serde(default)]
+        args: Vec<RuntimeValue>,
+    },
+    SetState {
+        name: String,
+        value: RuntimeValue,
+    },
+    SelectNode {
+        #[serde(default)]
+        node_id: Option<String>,
+        #[serde(default)]
+        property: Option<String>,
+        #[serde(default)]
+        ai_request: Option<String>,
+    },
+    CommitEdit {
+        ops: Vec<RewriteOp>,
+    },
+    PreviewPatch {
+        #[serde(flatten)]
+        overlay: PreviewOverlay,
+    },
+    ClearPreview,
+    SetDragLock {
+        active: bool,
+    },
+    Undo,
+    Redo,
+    InvokeVariantAction {
+        variant_id: String,
+        action: String,
+        #[serde(default)]
+        args: Vec<RuntimeValue>,
+    },
+    SetVariantState {
+        variant_id: String,
+        name: String,
+        value: RuntimeValue,
+    },
+    AdoptVariant {
+        variant_id: String,
+    },
+    DismissVariants,
+    CapabilityResult {
+        request_id: String,
+        ok: bool,
+        #[serde(default)]
+        value: Option<RuntimeValue>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    SetMockMode {
+        enabled: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SelectionState {
+    pub node_id: String,
+    pub node_kind: String,
+    pub screen: String,
+    pub property: Option<String>,
+    pub ai_request: Option<String>,
+    pub props: Vec<ResolvedProp>,
+}

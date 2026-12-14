@@ -1,0 +1,1232 @@
+use crate::theme::ColorSchemePreference;
+use fixir_core::ast::TokenCategory;
+use fixir_core::{
+    ColorPair, PropProvenance, RenderDiff, RenderNode, ResolvedProp, ResolvedPropValue, RewriteOp,
+    RuntimeSnapshot, RuntimeValue,
+};
+use fixir_server::{
+    AiChatEngine, ChatMessage, ChatRole, ClientMessage, DevSession, PreviewOverlay, ServerMessage,
+    VariantSnapshot,
+};
+use futures_util::{SinkExt, StreamExt};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc as std_mpsc};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc as tokio_mpsc;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+/// Launch mode for Fixir Studio: direct in-process `Arc<DevSession>` or remote WebSocket attach.
+#[derive(Clone)]
+pub enum StudioLaunchMode {
+    InProcess {
+        session: Arc<DevSession>,
+        ws_url: String,
+    },
+    RemoteWs {
+        ws_url: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting {
+        attempt: usize,
+        reason: Option<String>,
+    },
+}
+
+impl ConnectionState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Disconnected => "未接続",
+            Self::Connecting => "接続中",
+            Self::Connected => "接続済み",
+            Self::Reconnecting { .. } => "再接続中",
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorPresentation {
+    #[default]
+    Popover,
+    SidePanel,
+}
+
+impl InspectorPresentation {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Popover => Self::SidePanel,
+            Self::SidePanel => Self::Popover,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastState {
+    pub message: String,
+    pub created_at: Instant,
+    pub duration: Duration,
+}
+
+impl ToastState {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            created_at: Instant::now(),
+            duration: Duration::from_millis(2800),
+        }
+    }
+
+    pub fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.created_at) >= self.duration
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingDebouncedCommit {
+    deadline: Instant,
+    ops: Vec<RewriteOp>,
+}
+
+/// Deterministic, UI-independent state for Fixir Studio.
+/// Merges local 60fps preview overrides + remote mobile `PreviewPatch` overrides cleanly
+/// without resetting live runtime state.
+#[derive(Debug)]
+pub struct StudioClientState {
+    pub ws_url: String,
+    pub is_in_process: bool,
+    pub connection_state: ConnectionState,
+    pub snapshot: Option<RuntimeSnapshot>,
+    pub source_code: String,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub variants_active: bool,
+    pub variants: Vec<VariantSnapshot>,
+
+    pub is_pinned_edit_mode: bool,
+    pub is_option_held: bool,
+    pub presentation: InspectorPresentation,
+    pub selected_node_id: Option<String>,
+    pub selected_property: Option<String>,
+    pub ai_request_note: String,
+    pub color_scheme_pref: ColorSchemePreference,
+    pub mock_mode: bool,
+    pub chat_open: bool,
+    pub chat_busy: bool,
+    pub chat_messages: Vec<ChatMessage>,
+    pub drag_lock_active: bool,
+    pub toast: Option<ToastState>,
+    pub last_error: Option<String>,
+    pub mock_last_copied: Option<String>,
+
+    /// 60fps local preview overrides (sent live to mobile via `PreviewPatch`).
+    pub live_node_overrides: BTreeMap<String, BTreeMap<String, ResolvedPropValue>>,
+    pub live_color_token_overrides: BTreeMap<String, ColorPair>,
+    pub live_number_token_overrides: BTreeMap<String, f64>,
+
+    /// Transient remote overrides received from mobile devices via `ServerMessage::PreviewPatch`.
+    pub remote_preview: PreviewOverlay,
+
+    pending_debounced_commits: HashMap<String, PendingDebouncedCommit>,
+    last_preview_broadcast: Instant,
+}
+
+impl StudioClientState {
+    pub fn new(ws_url: String, is_in_process: bool) -> Self {
+        Self {
+            ws_url,
+            is_in_process,
+            connection_state: if is_in_process {
+                ConnectionState::Connected
+            } else {
+                ConnectionState::Connecting
+            },
+            snapshot: None,
+            source_code: String::new(),
+            can_undo: false,
+            can_redo: false,
+            variants_active: false,
+            variants: Vec::new(),
+            is_pinned_edit_mode: false,
+            is_option_held: false,
+            presentation: InspectorPresentation::Popover,
+            selected_node_id: None,
+            selected_property: None,
+            ai_request_note: String::new(),
+            color_scheme_pref: ColorSchemePreference::System,
+            mock_mode: false,
+            chat_open: false,
+            chat_busy: false,
+            chat_messages: Vec::new(),
+            drag_lock_active: false,
+            toast: None,
+            last_error: None,
+            mock_last_copied: None,
+            live_node_overrides: BTreeMap::new(),
+            live_color_token_overrides: BTreeMap::new(),
+            live_number_token_overrides: BTreeMap::new(),
+            remote_preview: PreviewOverlay::default(),
+            pending_debounced_commits: HashMap::new(),
+            last_preview_broadcast: Instant::now() - Duration::from_secs(1),
+        }
+    }
+
+    pub fn is_edit_mode(&self) -> bool {
+        self.is_pinned_edit_mode || self.is_option_held
+    }
+
+    pub fn is_comparing_variants(&self) -> bool {
+        self.variants_active && !self.variants.is_empty()
+    }
+
+    pub fn set_option_held(&mut self, held: bool) {
+        self.is_option_held = held;
+    }
+
+    pub fn toggle_pinned_edit_mode(&mut self) {
+        self.is_pinned_edit_mode = !self.is_pinned_edit_mode;
+    }
+
+    pub fn select_node(
+        &mut self,
+        node_id: Option<String>,
+        property: Option<String>,
+        ai_request: Option<String>,
+    ) -> ClientMessage {
+        self.selected_node_id = node_id.clone();
+        self.selected_property = property.clone();
+        if let Some(ref note) = ai_request {
+            self.ai_request_note = note.clone();
+        } else if node_id.is_none() {
+            self.ai_request_note.clear();
+        }
+        ClientMessage::SelectNode {
+            node_id,
+            property,
+            ai_request,
+        }
+    }
+
+    pub fn selected_node(&self) -> Option<&RenderNode> {
+        let id = self.selected_node_id.as_deref()?;
+        self.snapshot.as_ref()?.tree.find_by_id(id)
+    }
+
+    pub fn show_toast(&mut self, message: impl Into<String>) {
+        self.toast = Some(ToastState::new(message));
+    }
+
+    pub fn expire_toast_if_needed(&mut self, now: Instant) {
+        if self.toast.as_ref().is_some_and(|t| t.is_expired(now)) {
+            self.toast = None;
+        }
+    }
+
+    pub fn set_live_node_override(
+        &mut self,
+        node_id: &str,
+        prop: &str,
+        value: ResolvedPropValue,
+    ) {
+        self.live_node_overrides
+            .entry(node_id.to_string())
+            .or_default()
+            .insert(prop.to_string(), value);
+    }
+
+    pub fn set_live_color_token_override(&mut self, name: &str, light: String, dark: String) {
+        self.live_color_token_overrides
+            .insert(name.to_string(), ColorPair { light, dark });
+    }
+
+    pub fn set_live_number_token_override(
+        &mut self,
+        category: TokenCategory,
+        name: &str,
+        value: f64,
+    ) {
+        self.live_number_token_overrides
+            .insert(number_token_key(category, name), value);
+    }
+
+    pub fn clear_all_live_overrides(&mut self) {
+        self.live_node_overrides.clear();
+        self.live_color_token_overrides.clear();
+        self.live_number_token_overrides.clear();
+    }
+
+    /// Builds a `PreviewOverlay` from current local live overrides for 60fps relay to mobile devices.
+    pub fn build_live_preview_overlay(&self) -> PreviewOverlay {
+        PreviewOverlay {
+            node_overrides: self.live_node_overrides.clone(),
+            color_token_overrides: self.live_color_token_overrides.clone(),
+            number_token_overrides: self.live_number_token_overrides.clone(),
+        }
+    }
+
+    /// Throttles 60fps preview relay broadcasts (16ms interval) so sliders stream smoothly without flooding.
+    pub fn take_throttled_preview_patch(&mut self) -> Option<ClientMessage> {
+        let now = Instant::now();
+        if now.duration_since(self.last_preview_broadcast) < Duration::from_millis(16) {
+            return None;
+        }
+        self.last_preview_broadcast = now;
+        let overlay = self.build_live_preview_overlay();
+        if overlay.is_empty() {
+            None
+        } else {
+            Some(ClientMessage::PreviewPatch { overlay })
+        }
+    }
+
+    pub fn schedule_debounced_commit(
+        &mut self,
+        key: impl Into<String>,
+        delay_ms: u64,
+        ops: Vec<RewriteOp>,
+    ) {
+        if ops.is_empty() {
+            return;
+        }
+        self.pending_debounced_commits.insert(
+            key.into(),
+            PendingDebouncedCommit {
+                deadline: Instant::now() + Duration::from_millis(delay_ms),
+                ops,
+            },
+        );
+    }
+
+    pub fn flush_debounced_commit(&mut self, key: &str) -> Option<Vec<RewriteOp>> {
+        self.pending_debounced_commits.remove(key).map(|p| p.ops)
+    }
+
+    pub fn cancel_pending_debounced_commits(&mut self) {
+        self.pending_debounced_commits.clear();
+    }
+
+    pub fn poll_ready_debounced_commits(&mut self, now: Instant) -> Vec<Vec<RewriteOp>> {
+        let ready_keys: Vec<String> = self
+            .pending_debounced_commits
+            .iter()
+            .filter(|(_, v)| now >= v.deadline)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut ready_ops = Vec::with_capacity(ready_keys.len());
+        for key in ready_keys {
+            if let Some(entry) = self.pending_debounced_commits.remove(&key) {
+                ready_ops.push(entry.ops);
+            }
+        }
+        ready_ops
+    }
+
+    pub fn effective_color_token(&self, name: &str) -> Option<ColorPair> {
+        if let Some(pair) = self.live_color_token_overrides.get(name) {
+            return Some(pair.clone());
+        }
+        if let Some(pair) = self.remote_preview.color_token_overrides.get(name) {
+            return Some(pair.clone());
+        }
+        self.snapshot
+            .as_ref()?
+            .tokens
+            .colors
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| ColorPair {
+                light: c.light.clone(),
+                dark: c.dark.clone(),
+            })
+    }
+
+    pub fn effective_number_token(&self, category: TokenCategory, name: &str) -> Option<f64> {
+        let key = number_token_key(category, name);
+        if let Some(&val) = self.live_number_token_overrides.get(&key) {
+            return Some(val);
+        }
+        if let Some(&val) = self.remote_preview.number_token_overrides.get(&key) {
+            return Some(val);
+        }
+        let tokens = &self.snapshot.as_ref()?.tokens;
+        match category {
+            TokenCategory::Space => tokens.spaces.iter().find(|s| s.name == name).map(|s| s.value),
+            TokenCategory::Radius => tokens.radii.iter().find(|r| r.name == name).map(|r| r.value),
+            TokenCategory::Color => None,
+        }
+    }
+
+    pub fn token_usage_count(&self, category: &str, token_name: &str) -> usize {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return 0;
+        };
+        let key = format!(":{category}/{token_name}");
+        snapshot.tokens.usage_counts.get(&key).copied().unwrap_or(0)
+    }
+
+    /// Resolves a node property incorporating local 60fps overrides + remote mobile `PreviewPatch` overrides.
+    pub fn effective_value(&self, node_id: &str, prop: &ResolvedProp) -> ResolvedPropValue {
+        if let Some(local) = self
+            .live_node_overrides
+            .get(node_id)
+            .and_then(|props| props.get(&prop.name))
+        {
+            return local.clone();
+        }
+        if let Some(remote) = self
+            .remote_preview
+            .node_overrides
+            .get(node_id)
+            .and_then(|props| props.get(&prop.name))
+        {
+            return remote.clone();
+        }
+        if let PropProvenance::Token {
+            category,
+            token_name,
+            ..
+        } = &prop.provenance
+        {
+            if category == "color"
+                && let Some(pair) = self
+                    .live_color_token_overrides
+                    .get(token_name)
+                    .or_else(|| self.remote_preview.color_token_overrides.get(token_name))
+            {
+                return ResolvedPropValue::Color {
+                    light: pair.light.clone(),
+                    dark: pair.dark.clone(),
+                };
+            }
+            if category == "space" {
+                let k = format!("space/{token_name}");
+                if let Some(&val) = self
+                    .live_number_token_overrides
+                    .get(&k)
+                    .or_else(|| self.remote_preview.number_token_overrides.get(&k))
+                {
+                    return ResolvedPropValue::Number { value: val };
+                }
+            }
+            if category == "radius" {
+                let k = format!("radius/{token_name}");
+                if let Some(&val) = self
+                    .live_number_token_overrides
+                    .get(&k)
+                    .or_else(|| self.remote_preview.number_token_overrides.get(&k))
+                {
+                    return ResolvedPropValue::Number { value: val };
+                }
+            }
+        }
+        prop.value.clone()
+    }
+
+    pub fn effective_props(&self, node: &RenderNode) -> HashMap<String, ResolvedPropValue> {
+        let mut out = HashMap::with_capacity(node.props.len());
+        for prop in &node.props {
+            out.insert(prop.name.clone(), self.effective_value(&node.id, prop));
+        }
+        if let Some(overrides) = self.remote_preview.node_overrides.get(&node.id) {
+            for (k, v) in overrides {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(overrides) = self.live_node_overrides.get(&node.id) {
+            for (k, v) in overrides {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
+    }
+
+    /// Applies an incoming `ServerMessage`. Returns an optional immediate reply (`CapabilityResult`).
+    pub fn apply_server_message(&mut self, msg: ServerMessage) -> Option<ClientMessage> {
+        match msg {
+            ServerMessage::Snapshot {
+                snapshot,
+                source,
+                can_undo,
+                can_redo,
+            } => {
+                self.connection_state = ConnectionState::Connected;
+                self.source_code = source;
+                self.can_undo = can_undo;
+                self.can_redo = can_redo;
+                self.clear_all_live_overrides();
+                self.remote_preview = PreviewOverlay::default();
+                if let Some(ref sel) = self.selected_node_id
+                    && snapshot.tree.find_by_id(sel).is_none()
+                {
+                    self.selected_node_id = None;
+                    self.selected_property = None;
+                }
+                self.snapshot = Some(snapshot);
+                None
+            }
+            ServerMessage::Diff {
+                diff,
+                can_undo,
+                can_redo,
+            } => {
+                self.can_undo = can_undo;
+                self.can_redo = can_redo;
+                let should_clear =
+                    !diff.node_patches.is_empty() || diff.tokens_changed || diff.full_tree.is_some();
+                if let Some(ref mut current) = self.snapshot {
+                    apply_diff_to_snapshot(current, diff);
+                    if let Some(ref sel) = self.selected_node_id
+                        && current.tree.find_by_id(sel).is_none()
+                    {
+                        self.selected_node_id = None;
+                        self.selected_property = None;
+                    }
+                }
+                if should_clear {
+                    self.clear_all_live_overrides();
+                    self.remote_preview = PreviewOverlay::default();
+                }
+                None
+            }
+            ServerMessage::Variants {
+                active,
+                variants,
+                can_undo,
+                can_redo,
+            } => {
+                self.variants_active = active && !variants.is_empty();
+                self.variants = if active { variants } else { Vec::new() };
+                self.can_undo = can_undo;
+                self.can_redo = can_redo;
+                None
+            }
+            ServerMessage::PreviewPatch { overlay } => {
+                self.remote_preview = overlay;
+                None
+            }
+            ServerMessage::ClearPreview => {
+                self.remote_preview = PreviewOverlay::default();
+                None
+            }
+            ServerMessage::SelectionSync { selection } => {
+                if let Some(sel) = selection {
+                    self.selected_node_id = Some(sel.node_id);
+                    self.selected_property = sel.property;
+                    if let Some(note) = sel.ai_request {
+                        self.ai_request_note = note;
+                    }
+                } else {
+                    self.selected_node_id = None;
+                    self.selected_property = None;
+                }
+                None
+            }
+            ServerMessage::DragLockState { active } => {
+                self.drag_lock_active = active;
+                None
+            }
+            ServerMessage::CapabilityRequest {
+                request_id,
+                capability,
+                args,
+            } => Some(self.execute_capability_request(request_id, &capability, &args)),
+            ServerMessage::EditAck { ok, error, .. } => {
+                self.clear_all_live_overrides();
+                self.remote_preview = PreviewOverlay::default();
+                if ok {
+                    self.last_error = None;
+                    self.show_toast("保存しました");
+                } else {
+                    let msg = error.unwrap_or_else(|| "更新に失敗しました".to_string());
+                    self.last_error = Some(msg.clone());
+                    self.show_toast(msg);
+                }
+                None
+            }
+            ServerMessage::Error { message } => {
+                self.last_error = Some(message.clone());
+                self.show_toast(message);
+                None
+            }
+        }
+    }
+
+    fn execute_capability_request(
+        &mut self,
+        request_id: String,
+        capability: &str,
+        args: &[RuntimeValue],
+    ) -> ClientMessage {
+        let result = if self.mock_mode {
+            execute_mock_capability(&mut self.mock_last_copied, capability, args)
+        } else {
+            execute_os_capability(capability, args)
+        };
+
+        match result {
+            Ok(val) => {
+                if capability == "clipboard/copy"
+                    && let Some(copied) = args.first().and_then(RuntimeValue::as_str)
+                {
+                    self.show_toast(format!("コピー: {copied}"));
+                }
+                ClientMessage::CapabilityResult {
+                    request_id,
+                    ok: true,
+                    value: Some(val),
+                    error: None,
+                }
+            }
+            Err(err) => {
+                self.last_error = Some(err.clone());
+                self.show_toast(err.clone());
+                ClientMessage::CapabilityResult {
+                    request_id,
+                    ok: false,
+                    value: None,
+                    error: Some(err),
+                }
+            }
+        }
+    }
+}
+
+pub fn number_token_key(category: TokenCategory, name: &str) -> String {
+    let cat = match category {
+        TokenCategory::Color => "color",
+        TokenCategory::Space => "space",
+        TokenCategory::Radius => "radius",
+    };
+    format!("{cat}/{name}")
+}
+
+fn apply_diff_to_snapshot(snapshot: &mut RuntimeSnapshot, diff: RenderDiff) {
+    snapshot.revision = diff.revision;
+    for (k, v) in diff.state_changes {
+        snapshot.state.insert(k, v);
+    }
+    if let Some(tokens) = diff.tokens {
+        snapshot.tokens = tokens;
+    }
+    if let Some(full_tree) = diff.full_tree {
+        snapshot.tree = full_tree;
+    } else if !diff.node_patches.is_empty() {
+        let patch_map: HashMap<&str, &fixir_core::NodePatch> = diff
+            .node_patches
+            .iter()
+            .map(|p| (p.id.as_str(), p))
+            .collect();
+        apply_node_patches(&mut snapshot.tree, &patch_map);
+    }
+}
+
+fn apply_node_patches(
+    node: &mut RenderNode,
+    patches: &HashMap<&str, &fixir_core::NodePatch>,
+) {
+    if let Some(patch) = patches.get(node.id.as_str()) {
+        node.props = patch.props.clone();
+        node.active_branch = patch.active_branch;
+    }
+    for child in &mut node.children {
+        apply_node_patches(child, patches);
+    }
+}
+
+fn execute_mock_capability(
+    mock_last_copied: &mut Option<String>,
+    capability: &str,
+    args: &[RuntimeValue],
+) -> Result<RuntimeValue, String> {
+    match capability {
+        "clipboard/copy" => {
+            let text = args
+                .first()
+                .and_then(RuntimeValue::as_str)
+                .ok_or_else(|| "clipboard/copy requires a string argument".to_string())?;
+            *mock_last_copied = Some(text.to_string());
+            Ok(RuntimeValue::Unit)
+        }
+        "haptics/impact" => Ok(RuntimeValue::Unit),
+        "biometrics/authenticate" => Ok(RuntimeValue::Bool(true)),
+        other => Err(format!("unsupported capability '{other}'")),
+    }
+}
+
+fn execute_os_capability(capability: &str, args: &[RuntimeValue]) -> Result<RuntimeValue, String> {
+    match capability {
+        "clipboard/copy" => {
+            let text = args
+                .first()
+                .and_then(RuntimeValue::as_str)
+                .ok_or_else(|| "clipboard/copy requires a string argument".to_string())?;
+            copy_text_to_os_clipboard(text)?;
+            Ok(RuntimeValue::Unit)
+        }
+        "haptics/impact" => Ok(RuntimeValue::Unit),
+        "biometrics/authenticate" => Ok(RuntimeValue::Bool(true)),
+        other => Err(format!("unsupported capability '{other}'")),
+    }
+}
+
+fn copy_text_to_os_clipboard(text: &str) -> Result<(), String> {
+    match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.to_string())) {
+        Ok(()) => Ok(()),
+        Err(arboard_err) => {
+            #[cfg(target_os = "macos")]
+            {
+                use std::io::Write;
+                use std::process::{Command, Stdio};
+                if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(text.as_bytes());
+                    }
+                    if child.wait().is_ok_and(|st| st.success()) {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(format!("clipboard failed: {arboard_err}"))
+        }
+    }
+}
+
+/// Commands dispatched from the GPUI UI thread to the backend worker.
+enum BackendCommand {
+    ClientMsg(ClientMessage),
+    SendChat(String),
+    ClearChat,
+}
+
+/// Events delivered from the backend worker to the GPUI UI thread.
+#[derive(Debug)]
+pub enum BackendEvent {
+    ConnectionChanged(ConnectionState),
+    ServerMessage(Box<ServerMessage>),
+    ChatHistoryUpdated {
+        messages: Vec<ChatMessage>,
+        busy: bool,
+    },
+}
+
+/// Unified backend bridge supporting BOTH zero-hop in-process `Arc<DevSession>` + `AiChatEngine`
+/// AND remote WebSocket attach mode.
+pub struct StudioBackend {
+    cmd_tx: tokio_mpsc::UnboundedSender<BackendCommand>,
+    event_rx: std_mpsc::Receiver<BackendEvent>,
+    mock_mode_flag: Arc<AtomicBool>,
+    shutdown_flag: Arc<AtomicBool>,
+}
+
+impl StudioBackend {
+    pub fn start(mode: StudioLaunchMode) -> Self {
+        match mode {
+            StudioLaunchMode::InProcess { session, .. } => Self::start_in_process(session),
+            StudioLaunchMode::RemoteWs { ws_url } => Self::start_remote_ws(ws_url),
+        }
+    }
+
+    fn start_in_process(session: Arc<DevSession>) -> Self {
+        let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<BackendCommand>();
+        let (event_tx, event_rx) = std_mpsc::channel::<BackendEvent>();
+        let mock_mode_flag = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = Arc::clone(&shutdown_flag);
+
+        let _ = std::thread::Builder::new()
+            .name("fixir-studio-inproc".to_string())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    tracing::error!("failed to build tokio runtime for in-process studio");
+                    return;
+                };
+
+                rt.block_on(async move {
+                    let _guard = session.register_client();
+                    let chat_engine = AiChatEngine::new(Arc::clone(&session));
+                    let _ = event_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Connected));
+
+                    // Deliver initial snapshot + variants + selection + active preview directly.
+                    let mut broadcast_rx = session.subscribe();
+                    let (snapshot, source, can_undo, can_redo) = session.snapshot_with_history().await;
+                    let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                        ServerMessage::Snapshot {
+                            snapshot,
+                            source,
+                            can_undo,
+                            can_redo,
+                        },
+                    )));
+                    let variants_msg = session.variants_message().await;
+                    let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(variants_msg)));
+                    if let Some(sel) = session.current_selection() {
+                        let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                            ServerMessage::SelectionSync {
+                                selection: Some(sel),
+                            },
+                        )));
+                    }
+                    if let Some(preview) = session.active_preview() {
+                        let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                            ServerMessage::PreviewPatch { overlay: preview },
+                        )));
+                    }
+
+                    // Forward broadcast events from `DevSession` straight into the GPUI event queue.
+                    let event_tx_sub = event_tx.clone();
+                    let session_sub = Arc::clone(&session);
+                    let sub_shutdown = Arc::clone(&thread_shutdown);
+                    tokio::spawn(async move {
+                        while !sub_shutdown.load(Ordering::Relaxed) {
+                            match broadcast_rx.recv().await {
+                                Ok(msg) => {
+                                    if event_tx_sub
+                                        .send(BackendEvent::ServerMessage(Box::new(msg)))
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    let (snap, src, cu, cr) =
+                                        session_sub.snapshot_with_history().await;
+                                    let _ = event_tx_sub.send(BackendEvent::ServerMessage(Box::new(
+                                        ServerMessage::Snapshot {
+                                            snapshot: snap,
+                                            source: src,
+                                            can_undo: cu,
+                                            can_redo: cr,
+                                        },
+                                    )));
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    });
+
+                    while let Some(cmd) = cmd_rx.recv().await {
+                        if thread_shutdown.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match cmd {
+                            BackendCommand::ClientMsg(msg) => {
+                                let sess = Arc::clone(&session);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    dispatch_in_process_message(&sess, &tx, msg).await;
+                                });
+                            }
+                            BackendCommand::SendChat(prompt) => {
+                                let engine = chat_engine.clone();
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    let _ = engine.send_user_message(&prompt).await;
+                                    let history = engine.messages();
+                                    let _ = tx.send(BackendEvent::ChatHistoryUpdated {
+                                        messages: history,
+                                        busy: false,
+                                    });
+                                });
+                            }
+                            BackendCommand::ClearChat => {
+                                chat_engine.clear_history();
+                                let _ = event_tx.send(BackendEvent::ChatHistoryUpdated {
+                                    messages: Vec::new(),
+                                    busy: false,
+                                });
+                            }
+                        }
+                    }
+                });
+            });
+
+        Self {
+            cmd_tx,
+            event_rx,
+            mock_mode_flag,
+            shutdown_flag,
+        }
+    }
+
+    fn start_remote_ws(ws_url: String) -> Self {
+        let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<BackendCommand>();
+        let (event_tx, event_rx) = std_mpsc::channel::<BackendEvent>();
+        let mock_mode_flag = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let thread_mock = Arc::clone(&mock_mode_flag);
+        let thread_shutdown = Arc::clone(&shutdown_flag);
+
+        let _ = std::thread::Builder::new()
+            .name("fixir-studio-ws".to_string())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    tracing::error!("failed to build tokio runtime for remote studio ws");
+                    return;
+                };
+
+                rt.block_on(async move {
+                    let mut attempt: usize = 0;
+                    let mut local_chat: Vec<ChatMessage> = Vec::new();
+                    let mut next_chat_id: u64 = 1;
+
+                    while !thread_shutdown.load(Ordering::Relaxed) {
+                        if attempt == 0 {
+                            let _ = event_tx
+                                .send(BackendEvent::ConnectionChanged(ConnectionState::Connecting));
+                        }
+                        match tokio_tungstenite::connect_async(&ws_url).await {
+                            Ok((ws_stream, _)) => {
+                                attempt = 0;
+                                let _ = event_tx.send(BackendEvent::ConnectionChanged(
+                                    ConnectionState::Connected,
+                                ));
+                                let (mut write, mut read) = ws_stream.split();
+
+                                if thread_mock.load(Ordering::Relaxed)
+                                    && let Ok(text) = serde_json::to_string(
+                                        &ClientMessage::SetMockMode { enabled: true },
+                                    )
+                                {
+                                    let _ = write.send(WsMessage::Text(text.into())).await;
+                                }
+
+                                loop {
+                                    tokio::select! {
+                                        maybe_cmd = cmd_rx.recv() => {
+                                            match maybe_cmd {
+                                                Some(BackendCommand::ClientMsg(msg)) => {
+                                                    if let Ok(text) = serde_json::to_string(&msg)
+                                                        && write.send(WsMessage::Text(text.into())).await.is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                                Some(BackendCommand::SendChat(prompt)) => {
+                                                    let uid = next_chat_id;
+                                                    next_chat_id += 1;
+                                                    local_chat.push(ChatMessage {
+                                                        id: uid,
+                                                        role: ChatRole::User,
+                                                        content: prompt.clone(),
+                                                        tool_summary: None,
+                                                    });
+                                                    // Forward as AI request on current selection over WS.
+                                                    let msg = ClientMessage::SelectNode {
+                                                        node_id: None,
+                                                        property: None,
+                                                        ai_request: Some(prompt),
+                                                    };
+                                                    if let Ok(text) = serde_json::to_string(&msg) {
+                                                        let _ = write.send(WsMessage::Text(text.into())).await;
+                                                    }
+                                                    let aid = next_chat_id;
+                                                    next_chat_id += 1;
+                                                    local_chat.push(ChatMessage {
+                                                        id: aid,
+                                                        role: ChatRole::Assistant,
+                                                        content: "接続先サーバーへAI依頼を送信しました".to_string(),
+                                                        tool_summary: Some("リモート送信".to_string()),
+                                                    });
+                                                    let _ = event_tx.send(BackendEvent::ChatHistoryUpdated {
+                                                        messages: local_chat.clone(),
+                                                        busy: false,
+                                                    });
+                                                }
+                                                Some(BackendCommand::ClearChat) => {
+                                                    local_chat.clear();
+                                                    let _ = event_tx.send(BackendEvent::ChatHistoryUpdated {
+                                                        messages: Vec::new(),
+                                                        busy: false,
+                                                    });
+                                                }
+                                                None => return,
+                                            }
+                                        }
+                                        maybe_frame = read.next() => {
+                                            match maybe_frame {
+                                                Some(Ok(WsMessage::Text(text))) => {
+                                                    if let Ok(msg) = serde_json::from_str::<ServerMessage>(&text) {
+                                                        let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(msg)));
+                                                    }
+                                                }
+                                                Some(Ok(WsMessage::Close(_))) | None => break,
+                                                Some(Err(_)) => break,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                attempt += 1;
+                                let _ = event_tx.send(BackendEvent::ConnectionChanged(
+                                    ConnectionState::Reconnecting {
+                                        attempt,
+                                        reason: Some(err.to_string()),
+                                    },
+                                ));
+                            }
+                        }
+
+                        if thread_shutdown.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                    }
+                });
+            });
+
+        Self {
+            cmd_tx,
+            event_rx,
+            mock_mode_flag,
+            shutdown_flag,
+        }
+    }
+
+    pub fn send(&self, msg: ClientMessage) {
+        if let ClientMessage::SetMockMode { enabled } = msg {
+            self.mock_mode_flag.store(enabled, Ordering::Relaxed);
+        }
+        let _ = self.cmd_tx.send(BackendCommand::ClientMsg(msg));
+    }
+
+    pub fn send_chat(&self, prompt: String) {
+        let _ = self.cmd_tx.send(BackendCommand::SendChat(prompt));
+    }
+
+    pub fn clear_chat(&self) {
+        let _ = self.cmd_tx.send(BackendCommand::ClearChat);
+    }
+
+    pub fn drain_events(&self) -> Vec<BackendEvent> {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.event_rx.try_recv() {
+            events.push(ev);
+        }
+        events
+    }
+}
+
+impl Drop for StudioBackend {
+    fn drop(&mut self) {
+        self.shutdown_flag.store(true, Ordering::Relaxed);
+    }
+}
+
+async fn dispatch_in_process_message(
+    session: &Arc<DevSession>,
+    event_tx: &std_mpsc::Sender<BackendEvent>,
+    msg: ClientMessage,
+) {
+    match msg {
+        ClientMessage::InvokeAction { action, args } => {
+            if let Err(err) = session.invoke_action(&action, args).await {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        }
+        ClientMessage::SetState { name, value } => {
+            if let Err(err) = session.set_state(&name, value).await {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        }
+        ClientMessage::SelectNode {
+            node_id,
+            property,
+            ai_request,
+        } => {
+            session.select_node(node_id, property, ai_request);
+        }
+        ClientMessage::CommitEdit { ops } => match session.commit_ops(ops).await {
+            Ok(result) => {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::EditAck {
+                        ok: true,
+                        revision: result.revision,
+                        error: None,
+                    },
+                )));
+            }
+            Err(err) => {
+                let rev = session.current_revision().await;
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::EditAck {
+                        ok: false,
+                        revision: rev,
+                        error: Some(err.to_string()),
+                    },
+                )));
+            }
+        },
+        ClientMessage::Undo => {
+            if let Err(err) = session.undo().await {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        }
+        ClientMessage::Redo => {
+            if let Err(err) = session.redo().await {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        }
+        ClientMessage::PreviewPatch { overlay } => {
+            session.broadcast_preview_patch(overlay);
+        }
+        ClientMessage::ClearPreview => {
+            session.clear_preview();
+        }
+        ClientMessage::SetDragLock { active } => {
+            session.set_drag_lock(active);
+        }
+        ClientMessage::InvokeVariantAction {
+            variant_id,
+            action,
+            args,
+        } => {
+            if let Err(err) = session.invoke_variant_action(&variant_id, &action, args).await {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        }
+        ClientMessage::SetVariantState {
+            variant_id,
+            name,
+            value,
+        } => {
+            if let Err(err) = session.set_variant_state(&variant_id, &name, value).await {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        }
+        ClientMessage::AdoptVariant { variant_id } => {
+            if let Err(err) = session.adopt_variant(&variant_id).await {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        }
+        ClientMessage::DismissVariants => {
+            session.dismiss_variants().await;
+        }
+        ClientMessage::CapabilityResult {
+            request_id,
+            ok,
+            value,
+            error,
+        } => {
+            session.resolve_capability_result(&request_id, ok, value, error);
+        }
+        ClientMessage::SetMockMode { enabled } => {
+            session.set_mock_mode(enabled);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fixir_core::Runtime;
+
+    const TEST_FXR: &str = r##"(app CounterApp
+  (capabilities (use clipboard/copy))
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (state count :int 0)
+    (state memo :string "")
+    (action increment [] (do (set! count (+ count 1))))
+    (view
+      (vstack :id "home" :gap :space/md :padding :space/md :bg :color/bg
+        (text :id "title" :value (str "Count: " count) :size 42 :color :color/text)
+        (text-field :id "memo_input" :placeholder "Type here" :bind memo :color :color/text)
+        (button :id "inc_btn" :label "+1" :radius :radius/md :on-tap (call increment))))))"##;
+
+    #[test]
+    fn merges_local_and_remote_preview_overrides_and_usage_counts() {
+        let app = fixir_core::parse_app(TEST_FXR).expect("parse");
+        let runtime = Runtime::new(app).expect("runtime");
+        let snap = runtime.snapshot();
+
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client.apply_server_message(ServerMessage::Snapshot {
+            snapshot: snap,
+            source: TEST_FXR.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+
+        assert_eq!(client.token_usage_count("color", "text"), 2);
+
+        // Remote PreviewPatch updates token color without mutating state.
+        let mut remote = PreviewOverlay::default();
+        remote.color_token_overrides.insert(
+            "text".to_string(),
+            ColorPair {
+                light: "#111111".to_string(),
+                dark: "#EEEEEE".to_string(),
+            },
+        );
+        client.apply_server_message(ServerMessage::PreviewPatch { overlay: remote });
+        let pair = client.effective_color_token("text").expect("pair");
+        assert_eq!(pair.dark, "#EEEEEE");
+
+        // Local override takes precedence over remote overlay.
+        client.set_live_color_token_override("text", "#222222".to_string(), "#ABCDEF".to_string());
+        let local_pair = client.effective_color_token("text").expect("local");
+        assert_eq!(local_pair.dark, "#ABCDEF");
+
+        // SelectionSync updates selected node ID cleanly.
+        client.apply_server_message(ServerMessage::SelectionSync {
+            selection: Some(fixir_server::SelectionState {
+                node_id: "memo_input".to_string(),
+                node_kind: "text-field".to_string(),
+                screen: "Home".to_string(),
+                property: None,
+                ai_request: None,
+                props: Vec::new(),
+            }),
+        });
+        assert_eq!(client.selected_node_id.as_deref(), Some("memo_input"));
+    }
+}
