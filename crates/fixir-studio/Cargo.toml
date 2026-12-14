@@ -19,5 +19,5 @@ unicode-segmentation = "1.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString"] }
-objc2-app-kit = { version = "0.3", features = ["NSAppearance", "NSApplication", "NSResponder", "NSWindow"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSGeometry", "NSString"] }
+objc2-app-kit = { version = "0.3", features = ["NSAppearance", "NSApplication", "NSEvent", "NSGraphicsContext", "NSResponder", "NSWindow"] }

@@ -1229,4 +1229,44 @@ mod tests {
         });
         assert_eq!(client.selected_node_id.as_deref(), Some("memo_input"));
     }
+
+    #[test]
+    fn momentary_option_edit_mode_returns_to_run_mode_while_keeping_selection() {
+        let app = fixir_core::parse_app(TEST_FXR).expect("parse");
+        let runtime = Runtime::new(app).expect("runtime");
+        let snap = runtime.snapshot();
+
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client.apply_server_message(ServerMessage::Snapshot {
+            snapshot: snap,
+            source: TEST_FXR.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+
+        assert!(!client.is_pinned_edit_mode);
+        assert!(!client.is_option_held);
+        assert!(!client.is_edit_mode());
+
+        // Hold Option to enter momentary Edit Mode and select a component.
+        client.set_option_held(true);
+        assert!(client.is_edit_mode());
+        let _ = client.select_node(Some("title".to_string()), None, None);
+        assert_eq!(client.selected_node_id.as_deref(), Some("title"));
+
+        // Release Option: returns to Run Mode while keeping the popover selection open.
+        client.set_option_held(false);
+        assert!(!client.is_option_held);
+        assert!(!client.is_edit_mode());
+        assert_eq!(client.selected_node_id.as_deref(), Some("title"));
+
+        // While pinned Edit Mode is active, Option press/release keeps Edit Mode active.
+        client.toggle_pinned_edit_mode();
+        assert!(client.is_edit_mode());
+        client.set_option_held(true);
+        assert!(client.is_edit_mode());
+        client.set_option_held(false);
+        assert!(!client.is_option_held);
+        assert!(client.is_edit_mode());
+    }
 }

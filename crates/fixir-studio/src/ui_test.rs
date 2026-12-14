@@ -30,6 +30,22 @@ pub enum TestStep {
     SetEditMode {
         enabled: bool,
     },
+    SimulateModifiers {
+        alt: bool,
+    },
+    SimulateClickNode {
+        node_id: String,
+        alt: bool,
+    },
+    FocusInspectorInput {
+        key: String,
+    },
+    AssertState {
+        is_option_held: Option<bool>,
+        is_edit_mode: Option<bool>,
+        selected_node_id: Option<Option<String>>,
+        count: Option<i64>,
+    },
     SetTheme {
         pref: ColorSchemePreference,
     },
@@ -328,6 +344,32 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
             "set_edit_mode" => TestStep::SetEditMode {
                 enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             },
+            "simulate_modifiers" => TestStep::SimulateModifiers {
+                alt: item.get("alt").and_then(Value::as_bool).unwrap_or(false),
+            },
+            "simulate_click_node" => TestStep::SimulateClickNode {
+                node_id: item
+                    .get("node_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "simulate_click_node missing 'node_id'".to_string())?
+                    .to_string(),
+                alt: item.get("alt").and_then(Value::as_bool).unwrap_or(false),
+            },
+            "focus_inspector_input" => TestStep::FocusInspectorInput {
+                key: item
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "focus_inspector_input missing 'key'".to_string())?
+                    .to_string(),
+            },
+            "assert_state" => TestStep::AssertState {
+                is_option_held: item.get("is_option_held").and_then(Value::as_bool),
+                is_edit_mode: item.get("is_edit_mode").and_then(Value::as_bool),
+                selected_node_id: item
+                    .get("selected_node_id")
+                    .map(|v| v.as_str().map(ToOwned::to_owned)),
+                count: item.get("count").and_then(Value::as_i64),
+            },
             "set_theme" => {
                 let mode = item.get("mode").and_then(Value::as_str).unwrap_or("dark");
                 let pref = match mode {
@@ -449,9 +491,14 @@ mod tests {
             {"action": "send_chat", "prompt": "2案比較して"},
             {"action": "wait_chat_idle", "timeout_ms": 5000},
             {"action": "set_presentation", "mode": "side_panel"},
+            {"action": "simulate_modifiers", "alt": true},
+            {"action": "simulate_click_node", "node_id": "title", "alt": true},
+            {"action": "focus_inspector_input", "key": "num:title:size"},
+            {"action": "simulate_modifiers", "alt": false},
+            {"action": "assert_state", "is_option_held": false, "is_edit_mode": false, "selected_node_id": "title"},
             {"action": "exit"}
         ]"#;
         let steps = parse_script(json).expect("valid script");
-        assert_eq!(steps.len(), 13);
+        assert_eq!(steps.len(), 18);
     }
 }

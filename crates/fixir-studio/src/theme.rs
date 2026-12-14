@@ -380,6 +380,106 @@ pub fn sync_native_window_appearance(pref: ColorSchemePreference) {
 #[cfg(not(target_os = "macos"))]
 pub fn sync_native_window_appearance(_pref: ColorSchemePreference) {}
 
+/// Queries the OS live modifier flags for the Option key where supported (macOS AppKit),
+/// ensuring momentary Edit Mode cannot stay stuck if a `flagsChanged` event is missed.
+#[cfg(target_os = "macos")]
+pub fn live_os_option_key_pressed() -> Option<bool> {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags};
+
+    Some(NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn live_os_option_key_pressed() -> Option<bool> {
+    None
+}
+
+/// Dispatches a synthetic macOS `NSEvent` (`NSFlagsChanged`) directly to the Fixir Studio
+/// `NSWindow` during opt-in automated UI tests (`FIXIR_UI_TEST_SCRIPT`).
+#[cfg(target_os = "macos")]
+pub fn dispatch_ui_test_option_modifier(alt: bool) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::{NSPoint, NSString};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(win) = app.windows().firstObject() else {
+        return;
+    };
+    let flags = if alt {
+        NSEventModifierFlags::Option
+    } else {
+        NSEventModifierFlags::empty()
+    };
+    let empty = NSString::from_str("");
+    if let Some(ev) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::FlagsChanged,
+        NSPoint::new(0.0, 0.0),
+        flags,
+        0.0,
+        win.windowNumber(),
+        None,
+        &empty,
+        &empty,
+        false,
+        58,
+    ) {
+        win.sendEvent(&ev);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn dispatch_ui_test_option_modifier(_alt: bool) {}
+
+/// Dispatches synthetic macOS mouse move + left click `NSEvent`s directly to the Fixir Studio
+/// `NSWindow` during opt-in automated UI tests (`FIXIR_UI_TEST_SCRIPT`).
+#[cfg(target_os = "macos")]
+pub fn dispatch_ui_test_left_click(x: f64, y: f64, window_height: f64, alt: bool) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::NSPoint;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(win) = app.windows().firstObject() else {
+        return;
+    };
+    let flags = if alt {
+        NSEventModifierFlags::Option
+    } else {
+        NSEventModifierFlags::empty()
+    };
+    let loc = NSPoint::new(x, (window_height - y).max(0.0));
+    let w_num = win.windowNumber();
+    for (ev_type, click_count, pressure) in [
+        (NSEventType::MouseMoved, 0, 0.0_f32),
+        (NSEventType::LeftMouseDown, 1, 1.0_f32),
+        (NSEventType::LeftMouseUp, 1, 0.0_f32),
+    ] {
+        if let Some(ev) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            ev_type,
+            loc,
+            flags,
+            0.0,
+            w_num,
+            None,
+            0,
+            click_count,
+            pressure,
+        ) {
+            win.sendEvent(&ev);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn dispatch_ui_test_left_click(_x: f64, _y: f64, _window_height: f64, _alt: bool) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

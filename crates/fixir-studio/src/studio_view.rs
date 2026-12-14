@@ -156,6 +156,8 @@ pub struct StudioView {
     inspector_drafts: HashMap<String, String>,
     chat_input: Entity<StudioTextInput>,
     _chat_input_sub: Subscription,
+    _focus_lost_sub: Subscription,
+    _activation_sub: Subscription,
     chat_draft: String,
     inspector_scroll: ScrollHandle,
     hierarchy_scroll: ScrollHandle,
@@ -211,37 +213,67 @@ impl StudioView {
 
         let ui_test = UiTestDriver::from_env();
 
-        // Spawn a lightweight background ticker that wakes GPUI immediately when backend events
-        // arrive, debounced commits become ready, toasts expire, or UI test steps advance.
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(16))
-                .await;
-            let keep_going = this.update(cx, |view, cx| {
-                let mut dirty = view.drain_backend_events();
-                let now = Instant::now();
-                let prev_toast = view.client.toast.is_some();
-                view.client.expire_toast_if_needed(now);
-                if prev_toast && view.client.toast.is_none() {
-                    dirty = true;
+        // Restore root focus whenever a focused child input (e.g., canvas `text-field` on entering
+        // Edit Mode, or an Inspector input on node/tab switch) unmounts from the render tree so
+        // `on_modifiers_changed` and studio shortcuts never stop firing.
+        let focus_lost_sub = cx.on_focus_lost(window, |this, window, cx| {
+            window.focus(&this.focus_handle);
+            this.sync_option_modifier(window, cx);
+        });
+
+        // Clear momentary Option-hold when the window resigns key status and re-sync on activation,
+        // matching SwiftUI `FixirDevRootView` macOS behavior.
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.set_option_held_state(false, cx);
+            } else {
+                if window.focused(cx).is_none() {
+                    window.focus(&this.focus_handle);
                 }
-                let ready = view.client.poll_ready_debounced_commits(now);
-                for ops in ready {
-                    view.backend.send(ClientMessage::CommitEdit { ops });
-                    dirty = true;
-                }
-                if view.ui_test.as_ref().is_some_and(UiTestDriver::is_active) {
-                    dirty = true;
-                }
-                if dirty {
-                    cx.notify();
-                }
-            });
-            if keep_going.is_err() {
-                break;
+                this.sync_option_modifier(window, cx);
             }
-        })
-        .detach();
+        });
+
+        // Spawn a lightweight background ticker that wakes GPUI immediately when backend events
+        // arrive, debounced commits become ready, toasts expire, Option modifier state changes, or
+        // UI test steps advance.
+        let weak_self = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = cx.update(|window, cx| {
+                    weak_self.update(cx, |view, cx| {
+                        let mut dirty = view.drain_backend_events();
+                        let held = view.resolve_option_held(window);
+                        if view.apply_option_held(held) {
+                            dirty = true;
+                        }
+                        let now = Instant::now();
+                        let prev_toast = view.client.toast.is_some();
+                        view.client.expire_toast_if_needed(now);
+                        if prev_toast && view.client.toast.is_none() {
+                            dirty = true;
+                        }
+                        let ready = view.client.poll_ready_debounced_commits(now);
+                        for ops in ready {
+                            view.backend.send(ClientMessage::CommitEdit { ops });
+                            dirty = true;
+                        }
+                        if view.ui_test.as_ref().is_some_and(UiTestDriver::is_active) {
+                            dirty = true;
+                        }
+                        if dirty {
+                            cx.notify();
+                        }
+                    })
+                });
+                if !matches!(keep_going, Ok(Ok(()))) {
+                    break;
+                }
+            })
+            .detach();
 
         window.focus(&focus_handle);
 
@@ -260,6 +292,8 @@ impl StudioView {
             inspector_drafts: HashMap::new(),
             chat_input,
             _chat_input_sub: chat_input_sub,
+            _focus_lost_sub: focus_lost_sub,
+            _activation_sub: activation_sub,
             chat_draft: String::new(),
             inspector_scroll: ScrollHandle::new(),
             hierarchy_scroll: ScrollHandle::new(),
@@ -887,9 +921,11 @@ impl StudioView {
     fn on_root_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_option_modifier(window, cx);
+
         if let Some(drag) = self.active_drag.clone() {
             match drag {
                 ActivePointerDrag::Popover {
@@ -1002,6 +1038,11 @@ impl StudioView {
                     engaged,
                     ..
                 } => {
+                    if !engaged && !self.client.is_edit_mode() {
+                        self.active_drag = None;
+                        cx.notify();
+                        return;
+                    }
                     let dx = f32::from(event.position.x) - f32::from(start_pos.x);
                     let dy = f32::from(event.position.y) - f32::from(start_pos.y);
                     let now_engaged = engaged || (dx * dx + dy * dy).sqrt() > 6.0;
@@ -1044,9 +1085,11 @@ impl StudioView {
     fn on_root_mouse_up(
         &mut self,
         _: &MouseUpEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_option_modifier(window, cx);
+
         let Some(drag) = self.active_drag.take() else {
             return;
         };
@@ -1108,16 +1151,71 @@ impl StudioView {
         cx.notify();
     }
 
+    fn is_ui_test_active(&self) -> bool {
+        self.ui_test.as_ref().is_some_and(UiTestDriver::is_active)
+    }
+
+    fn resolve_option_held(&self, window: &Window) -> bool {
+        if self.is_ui_test_active() {
+            return window.modifiers().alt;
+        }
+        if !window.is_window_active() {
+            return false;
+        }
+        if let Some(os_alt) = theme::live_os_option_key_pressed() {
+            return os_alt;
+        }
+        window.modifiers().alt
+    }
+
+    fn apply_option_held(&mut self, held: bool) -> bool {
+        if self.client.is_option_held != held {
+            self.client.set_option_held(held);
+            if !self.client.is_edit_mode() {
+                self.hovered_canvas_node = None;
+                if matches!(
+                    self.active_drag,
+                    Some(ActivePointerDrag::CanvasReorder { engaged: false, .. })
+                ) {
+                    self.active_drag = None;
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn set_option_held_state(&mut self, held: bool, cx: &mut Context<Self>) -> bool {
+        if self.apply_option_held(held) {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_option_modifier(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let held = self.resolve_option_held(window);
+        self.set_option_held_state(held, cx)
+    }
+
     fn on_modifiers_changed(
         &mut self,
         event: &ModifiersChangedEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.client.is_option_held != event.modifiers.alt {
-            self.client.set_option_held(event.modifiers.alt);
-            cx.notify();
-        }
+        let held = if self.is_ui_test_active() {
+            event.modifiers.alt
+        } else if !window.is_window_active() {
+            false
+        } else if let Some(os_alt) = theme::live_os_option_key_pressed() {
+            event.modifiers.alt && os_alt
+        } else {
+            event.modifiers.alt
+        };
+        self.set_option_held_state(held, cx);
     }
 
     fn action_toggle_edit_mode(
@@ -1190,6 +1288,105 @@ impl StudioView {
                 }
                 TestStep::SetEditMode { enabled } => {
                     self.client.is_pinned_edit_mode = enabled;
+                    driver.advance();
+                }
+                TestStep::SimulateModifiers { alt } => {
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1))
+                            .await;
+                        theme::dispatch_ui_test_option_modifier(alt);
+                    })
+                    .detach();
+                    driver.advance();
+                }
+                TestStep::SimulateClickNode { node_id, alt } => {
+                    let maybe_pos = self.bounds_reg.borrow().nodes.get(&node_id).map(|g| {
+                        (
+                            f32::from(g.bounds.origin.x + g.bounds.size.width * 0.5) as f64,
+                            f32::from(g.bounds.origin.y + g.bounds.size.height * 0.5) as f64,
+                        )
+                    });
+                    if let Some((x, y)) = maybe_pos {
+                        let win_h = f32::from(window.viewport_size().height) as f64;
+                        cx.spawn(async move |_, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(1))
+                                .await;
+                            theme::dispatch_ui_test_left_click(x, y, win_h, alt);
+                        })
+                        .detach();
+                    } else {
+                        eprintln!("[ui-test] node '{node_id}' not found in bounds registry");
+                    }
+                    driver.advance();
+                }
+                TestStep::FocusInspectorInput { key } => {
+                    if let Some(entity) = self.inspector_inputs.get(&key) {
+                        let handle = entity.read(cx).focus_handle(cx);
+                        window.focus(&handle);
+                    } else {
+                        eprintln!("[ui-test] inspector input '{key}' not found");
+                    }
+                    driver.advance();
+                }
+                TestStep::AssertState {
+                    is_option_held,
+                    is_edit_mode,
+                    selected_node_id,
+                    count,
+                } => {
+                    let mut failures = Vec::new();
+                    if let Some(expected) = is_option_held
+                        && self.client.is_option_held != expected
+                    {
+                        failures.push(format!(
+                            "is_option_held expected {expected}, got {}",
+                            self.client.is_option_held
+                        ));
+                    }
+                    if let Some(expected) = is_edit_mode
+                        && self.client.is_edit_mode() != expected
+                    {
+                        failures.push(format!(
+                            "is_edit_mode expected {expected}, got {}",
+                            self.client.is_edit_mode()
+                        ));
+                    }
+                    if let Some(ref expected) = selected_node_id
+                        && &self.client.selected_node_id != expected
+                    {
+                        failures.push(format!(
+                            "selected_node_id expected {expected:?}, got {:?}",
+                            self.client.selected_node_id
+                        ));
+                    }
+                    if let Some(expected_count) = count {
+                        let actual_count = self
+                            .client
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.state.get("count"))
+                            .and_then(|v| match v {
+                                RuntimeValue::Int(n) => Some(*n),
+                                _ => None,
+                            });
+                        if actual_count != Some(expected_count) {
+                            failures.push(format!(
+                                "count expected Some({expected_count}), got {actual_count:?}"
+                            ));
+                        }
+                    }
+                    if !failures.is_empty() {
+                        eprintln!("[ui-test] ASSERTION FAILED: {}", failures.join("; "));
+                        std::process::exit(1);
+                    }
+                    eprintln!(
+                        "[ui-test] assert_state OK (option_held={}, edit_mode={}, selected={:?})",
+                        self.client.is_option_held,
+                        self.client.is_edit_mode(),
+                        self.client.selected_node_id
+                    );
                     driver.advance();
                 }
                 TestStep::SetTheme { pref } => {
@@ -1402,6 +1599,8 @@ impl Render for StudioView {
         self.drain_backend_events();
         self.sync_window_appearance(cx);
         self.sync_selection_transitions();
+        let held = self.resolve_option_held(window);
+        self.apply_option_held(held);
         self.step_ui_test(window, cx);
 
         let theme = self.resolve_theme(window);
@@ -1479,10 +1678,12 @@ impl Render for StudioView {
                         this.backend.send(ClientMessage::InvokeAction { action, args });
                     });
                 }),
-                on_select_node: Rc::new(move |nid, _w, cx| {
+                on_select_node: Rc::new(move |nid, window, cx| {
                     vh_sel.update(cx, |this, cx| {
                         this.context_menu = None;
+                        window.focus(&this.focus_handle);
                         this.select_node(Some(nid), None, None);
+                        this.sync_option_modifier(window, cx);
                         cx.notify();
                     });
                 }),
@@ -1562,9 +1763,14 @@ impl Render for StudioView {
         let hud_cbs = HudCallbacks {
             on_set_edit_mode: {
                 let vh = view_handle.clone();
-                Rc::new(move |enabled, _w, cx| {
+                Rc::new(move |enabled, window, cx| {
                     vh.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
                         this.client.is_pinned_edit_mode = enabled;
+                        this.sync_option_modifier(window, cx);
+                        if !this.client.is_edit_mode() {
+                            this.hovered_canvas_node = None;
+                        }
                         cx.notify();
                     });
                 })
@@ -1647,8 +1853,9 @@ impl Render for StudioView {
             },
             on_close: {
                 let vh = view_handle.clone();
-                Rc::new(move |_w, cx| {
+                Rc::new(move |window, cx| {
                     vh.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
                         this.select_node(None, None, None);
                         cx.notify();
                     });
@@ -1667,8 +1874,9 @@ impl Render for StudioView {
             },
             on_select_node: {
                 let vh = view_handle.clone();
-                Rc::new(move |nid, _w, cx| {
+                Rc::new(move |nid, window, cx| {
                     vh.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
                         this.select_node(Some(nid), None, None);
                         cx.notify();
                     });
@@ -1676,8 +1884,9 @@ impl Render for StudioView {
             },
             on_select_category: {
                 let vh = view_handle.clone();
-                Rc::new(move |cat, _w, cx| {
+                Rc::new(move |cat, window, cx| {
                     vh.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
                         this.inspector_ui.set_category(cat);
                         this.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
                         cx.notify();
