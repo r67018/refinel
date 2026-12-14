@@ -28,7 +28,7 @@
 
     (view
       (vstack :id "home" :gap :space/md :padding :space/lg :bg :color/bg
-        (text :id "title" :value (str "Count: " count) :size 42 :weight :medium :color :color/text :font :rounded)
+        (text :id "title" :value (str "Count: " count) :size 48 :weight :semibold :color :color/text)
 
         (text-field :id "memo_input"
                     :placeholder "Type here"
