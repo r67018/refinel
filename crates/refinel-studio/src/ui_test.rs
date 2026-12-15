@@ -58,6 +58,7 @@ pub enum TestStep {
         input_text: Option<String>,
         window_width: Option<f32>,
         window_height: Option<f32>,
+        toast: Option<String>,
     },
     AssertNodeSize {
         node_id: String,
@@ -467,6 +468,10 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .get("window_height")
                     .and_then(Value::as_f64)
                     .map(|v| v as f32),
+                toast: item
+                    .get("toast")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
             },
             "assert_node_size" => TestStep::AssertNodeSize {
                 node_id: item

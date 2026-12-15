@@ -54,11 +54,19 @@ actions!(
 );
 
 const DEV_STUDIO_SUPERVISOR_PID_ENV: &str = "REFINEL_DEV_STUDIO_SUPERVISOR_PID";
+const DEV_STUDIO_STATUS_FILE_ENV: &str = "REFINEL_DEV_STUDIO_STATUS_FILE";
 
 fn dev_studio_supervisor_pid() -> Option<u32> {
     std::env::var(DEV_STUDIO_SUPERVISOR_PID_ENV)
         .ok()
         .and_then(|raw| raw.trim().parse::<u32>().ok())
+}
+
+fn dev_studio_status_file() -> Option<std::path::PathBuf> {
+    std::env::var(DEV_STUDIO_STATUS_FILE_ENV)
+        .ok()
+        .filter(|raw| !raw.trim().is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 /// Launches the cross-platform GPUI Refinel Studio window on the OS main thread.
@@ -272,6 +280,7 @@ pub struct StudioView {
     icon_search_draft: String,
     icon_search_query: String,
     ui_test: Option<UiTestDriver>,
+    dev_studio_build_watch: Option<Instant>,
     next_local_chat_id: u64,
 }
 
@@ -567,6 +576,21 @@ impl StudioView {
                             view.send_commit_ops(ops);
                             dirty = true;
                         }
+                        if let Some(next_poll) = view.dev_studio_build_watch
+                            && now >= next_poll
+                        {
+                            if view.dev_studio_build_status_is_failed() {
+                                view.dev_studio_build_watch = None;
+                                view.client.show_toast_with_duration(
+                                    "再ビルドに失敗しました",
+                                    Duration::from_secs(6),
+                                );
+                                dirty = true;
+                            } else {
+                                view.dev_studio_build_watch =
+                                    Some(now + Duration::from_millis(150));
+                            }
+                        }
                         if view
                             .pending_ai_config_save_at
                             .is_some_and(|deadline| now >= deadline)
@@ -670,6 +694,7 @@ impl StudioView {
             icon_search_draft: String::new(),
             icon_search_query: String::new(),
             ui_test,
+            dev_studio_build_watch: None,
             next_local_chat_id: 1000,
         }
     }
@@ -2486,6 +2511,13 @@ impl StudioView {
         self.backend.flush_edits_blocking(Duration::from_secs(5));
     }
 
+    fn dev_studio_build_status_is_failed(&self) -> bool {
+        let Some(path) = dev_studio_status_file() else {
+            return false;
+        };
+        std::fs::read_to_string(path).is_ok_and(|status| status.trim() == "failed")
+    }
+
     fn request_dev_studio_restart(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         let Some(supervisor_pid) = dev_studio_supervisor_pid() else {
             self.client
@@ -2493,13 +2525,23 @@ impl StudioView {
             cx.notify();
             return false;
         };
+        self.dev_studio_build_watch = None;
         self.prepare_for_restart(window, cx);
+        let status_file = dev_studio_status_file();
+        if let Some(path) = &status_file {
+            // Remove any result left over from a previous build so the watcher only reacts
+            // to the outcome of this request. Clear it before signaling the supervisor.
+            let _ = std::fs::remove_file(path);
+        }
         let sent = std::process::Command::new("kill")
             .arg("-USR1")
             .arg(supervisor_pid.to_string())
             .status()
             .is_ok_and(|status| status.success());
         if sent {
+            if status_file.is_some() {
+                self.dev_studio_build_watch = Some(Instant::now() + Duration::from_millis(150));
+            }
             self.client.show_toast("再ビルドしています…");
         } else {
             self.client
@@ -2673,6 +2715,7 @@ impl StudioView {
                     input_text,
                     window_width,
                     window_height,
+                    toast,
                 } => {
                     let mut failures = Vec::new();
                     if let Some(expected) = is_option_held
@@ -2788,6 +2831,14 @@ impl StudioView {
                         if (actual_h - expected_h).abs() > 1.5 {
                             failures.push(format!(
                                 "window_height expected {expected_h:.1}, got {actual_h:.1}"
+                            ));
+                        }
+                    }
+                    if let Some(ref expected_toast) = toast {
+                        let actual_toast = self.client.toast.as_ref().map(|t| t.message.as_str());
+                        if actual_toast != Some(expected_toast.as_str()) {
+                            failures.push(format!(
+                                "toast expected Some({expected_toast:?}), got {actual_toast:?}"
                             ));
                         }
                     }
