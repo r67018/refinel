@@ -139,6 +139,10 @@ impl InspectorCategory {
 #[derive(Debug, Default)]
 pub struct InspectorUiState {
     pub active_category: InspectorCategory,
+    /// Last opened category tab for each editable element, so selecting an element without a
+    /// category (such as Text on containers) never discards what the previous element had open.
+    category_by_node: HashMap<String, InspectorCategory>,
+    selected_node_key: Option<String>,
     pub token_modes: HashMap<String, TokenEditMode>,
     pub expanded_color_pickers: HashSet<String>,
     pub hsv_cache: HashMap<String, (f32, f32, f32)>,
@@ -162,17 +166,35 @@ impl InspectorUiState {
         self.expanded_color_pickers.clear();
         self.hsv_cache.clear();
         self.color_last_synced_hex.clear();
-        if let Some(n) = node {
-            if let Some(prop) = selected_property {
-                self.active_category = InspectorCategory::for_prop(&n.kind, prop);
-            } else {
-                self.active_category = self.active_category.resolve_for_kind(&n.kind);
-            }
-        }
+        let Some(n) = node else {
+            self.selected_node_key = None;
+            return;
+        };
+        let node_key = editable_node_id(n).to_string();
+        let category = if let Some(prop) = selected_property {
+            InspectorCategory::for_prop(&n.kind, prop)
+        } else {
+            self.category_by_node
+                .get(&node_key)
+                .copied()
+                .unwrap_or_else(|| {
+                    InspectorCategory::for_kind(&n.kind)
+                        .first()
+                        .copied()
+                        .unwrap_or_default()
+                })
+        };
+        let category = category.resolve_for_kind(&n.kind);
+        self.active_category = category;
+        self.category_by_node.insert(node_key.clone(), category);
+        self.selected_node_key = Some(node_key);
     }
 
     pub fn set_category(&mut self, category: InspectorCategory) {
         self.active_category = category;
+        if let Some(node_key) = &self.selected_node_key {
+            self.category_by_node.insert(node_key.clone(), category);
+        }
         self.font_menu_open_key = None;
         self.font_drawer_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         self.expanded_color_pickers.clear();
@@ -3676,12 +3698,41 @@ mod tests {
         let vstack = sample_node("vstack", Vec::new());
         state.on_selection_changed(Some(&vstack), None);
         assert_eq!(state.active_category, InspectorCategory::Color);
+    }
 
-        // Switching to Layout persists across container and text nodes.
+    #[test]
+    fn each_element_restores_its_last_open_category() {
+        let mut state = InspectorUiState::default();
+        let text_a = sample_node("text", Vec::new());
+        let text_b = RenderNode {
+            id: "sample_text_b".to_string(),
+            ..sample_node("text", Vec::new())
+        };
+        let vstack = sample_node("vstack", Vec::new());
+
+        // Text -> container -> Text keeps the Text tab that was open.
+        state.on_selection_changed(Some(&text_a), None);
+        assert_eq!(state.active_category, InspectorCategory::Text);
+        state.on_selection_changed(Some(&vstack), None);
+        assert_eq!(state.active_category, InspectorCategory::Color);
+        state.on_selection_changed(Some(&text_a), None);
+        assert_eq!(state.active_category, InspectorCategory::Text);
+
+        // Layout opened on one element does not leak to another element.
         state.set_category(InspectorCategory::Layout);
-        let text = sample_node("text", Vec::new());
-        state.on_selection_changed(Some(&text), None);
+        state.on_selection_changed(Some(&text_b), None);
+        assert_eq!(state.active_category, InspectorCategory::Text);
+        state.on_selection_changed(Some(&text_a), None);
         assert_eq!(state.active_category, InspectorCategory::Layout);
+        state.on_selection_changed(Some(&text_b), None);
+        assert_eq!(state.active_category, InspectorCategory::Text);
+
+        // A property-driven tab selection is remembered for its element as well.
+        state.on_selection_changed(Some(&text_b), Some("bg"));
+        assert_eq!(state.active_category, InspectorCategory::Color);
+        state.on_selection_changed(Some(&vstack), None);
+        state.on_selection_changed(Some(&text_b), None);
+        assert_eq!(state.active_category, InspectorCategory::Color);
     }
 
     #[test]
