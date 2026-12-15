@@ -1,6 +1,6 @@
 # refinel
 
-Direct-editable app development platform built around a single OS-agnostic S-expression intermediate representation. One `.rfl` file serves as the AI editing target via MCP, the direct-edit writeback target from desktop and mobile developer runtimes, and the AOT compilation source for zero-dependency native and Web apps.
+Direct-editable app development platform built around a single OS-agnostic S-expression intermediate representation. One `.rfl` file serves as the AI editing target via MCP, the direct-edit writeback target from desktop developer tools, and the AOT compilation source for zero-dependency native and Web apps.
 
 ## Repository Layout
 
@@ -15,8 +15,8 @@ Direct-editable app development platform built around a single OS-agnostic S-exp
 | `crates/refinel-server` | WebSocket live sync server, 60fps `PreviewPatch` relay, bidirectional `SelectionSync`, drag-time AI lock, monotonic revision guard, unified Undo/Redo, Comparison Mode coordinator, built-in `AiChatEngine`, and MCP JSON-RPC 2.0 server |
 | `crates/refinel-studio` | Cross-platform Rust GPUI desktop Dev Studio with native CoreText/DirectWrite/Parley typography, Lucide vector icons, floating/outward Inspector, layout editing, In-App AI Chat, and Comparison Mode; strictly dev-only and never linked into compiled release apps |
 | `crates/refinel-cli` | `refinel` CLI binary |
-| `swift/RefinelDevKit` | iOS and macOS SwiftUI thin developer runtime, SF Symbols `:icon/*` renderer, 60fps `PreviewPatch` and `SelectionSync` client, half-sheet/popover Inspector, and `CounterDevApp` |
-| `android/RefinelDevKit` | Android Jetpack Compose thin developer runtime library and `sample-counter` dev app with OkHttp WebSocket sync, Material Symbols `:icon/*` renderer, `ModalBottomSheet` Inspector, and Comparison Mode |
+| `swift/RefinelDevKit` | Run-only iOS SwiftUI live preview runtime with zero phone HUD or editing UI, plus macOS SwiftUI host with SF Symbols `:icon/*` rendering, 60fps `PreviewPatch` sync, popover/side-panel Inspector, Comparison Mode, and `CounterDevApp` |
+| `android/RefinelDevKit` | Run-only Android Jetpack Compose live preview runtime library and `sample-counter` dev app with OkHttp WebSocket sync, 60fps `PreviewPatch` rendering, Material Symbols `:icon/*` icons, and zero phone HUD or editing UI |
 | `swift/CounterRelease` | Pure zero-dependency SwiftUI verification package built from compiled output |
 | `examples/counter.rfl` | Counter example with light/dark tokens, `text-field`, conditional view, and `clipboard/copy` |
 
@@ -70,17 +70,18 @@ nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- dev 
 
 ### 4. Connect mobile thin runtimes
 
-iOS and macOS SwiftUI host:
+macOS SwiftUI host with desktop editing tools, or embed `RefinelDevRootView` in an iOS app:
 
 ```sh
 cd swift/RefinelDevKit
 swift run CounterDevApp --ws-url ws://127.0.0.1:4190/ws
 ```
 
-Android Jetpack Compose host in `android/RefinelDevKit`:
+Android Jetpack Compose runtime in `android/RefinelDevKit`:
 
 - Open `android/RefinelDevKit` in Android Studio and run `:sample-counter`, or pass `--es ws_url ws://<host-ip>:4190/ws` to `CounterDevActivity`
-- Both SwiftUI and Compose mobile runtimes receive 60fps `PreviewPatch` streams and bidirectional `SelectionSync` from GPUI Studio while preserving live runtime state
+- Both iOS and Android mobile runtimes are run-only live preview and interaction clients with zero editing UI or HUD overlays on the phone, rendering live 60fps `PreviewPatch` updates from PC GPUI Studio while preserving runtime state
+- Editing controls, Inspector panels, and Comparison Mode remain available in PC GPUI Studio and the macOS SwiftUI host
 
 ### 5. Connect an external AI client via stdio MCP
 

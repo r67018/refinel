@@ -1,10 +1,16 @@
-use crate::ai_config::{AiBackendKind, AiConfig};
+use crate::ai_config::{AiBackendKind, AiConfig, AvailableModel, SecretUpdate};
 use crate::ai_providers::{
-    CancelHandle, ConversationItem, PromptContext, ProviderError, ToolResultItem,
-    build_system_prompt, is_known_refinel_tool, run_provider_turn,
+    AiEditScope, CancelHandle, ConversationItem, PromptContext, ProviderError, ToolResultItem,
+    build_system_prompt, fetch_available_models_with_secrets, is_known_refinel_tool,
+    run_provider_turn,
 };
 use crate::protocol::{SelectionState, VariantProposalInput};
 use crate::session::{DEFAULT_DRAG_LOCK_TIMEOUT, DevSession, SourceResponse};
+use crate::storage::{
+    CHAT_HISTORY_SCHEMA_VERSION, ChatHistoryBackend, ChatHistoryStore, MemorySecretStore,
+    PersistedChatHistory, SecretStore, StoragePaths, canonical_project_path, current_unix_ms,
+    default_secret_store,
+};
 use refinel_core::ast::{LiteralValue, TokenCategory};
 use refinel_core::{RenderNode, ResolvedPropValue, RewriteOp, apply_rewrites, verify_source};
 use serde::{Deserialize, Serialize};
@@ -12,6 +18,7 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
+use tracing::warn;
 
 const MAX_AGENT_TURNS: usize = 8;
 
@@ -58,6 +65,16 @@ pub struct ChatSnapshot {
     pub session_active: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeAiSnapshot {
+    pub node_id: Option<String>,
+    pub busy: bool,
+    pub streaming_text: String,
+    pub active_tools: Vec<ToolExecutionRecord>,
+    pub last_reply: Option<String>,
+    pub last_error: Option<String>,
+}
+
 struct ChatRuntimeState {
     history: Vec<ChatMessage>,
     conversation: Vec<ConversationItem>,
@@ -81,12 +98,49 @@ impl ChatRuntimeState {
     }
 }
 
+#[derive(Default)]
+struct NodeAiRuntimeState {
+    node_id: Option<String>,
+    busy: bool,
+    streaming_text: String,
+    active_tools: Vec<ToolExecutionRecord>,
+    last_reply: Option<String>,
+    last_error: Option<String>,
+    active_cancel: Option<CancelHandle>,
+}
+
+impl NodeAiRuntimeState {
+    fn snapshot(&self) -> NodeAiSnapshot {
+        NodeAiSnapshot {
+            node_id: self.node_id.clone(),
+            busy: self.busy,
+            streaming_text: self.streaming_text.clone(),
+            active_tools: self.active_tools.clone(),
+            last_reply: self.last_reply.clone(),
+            last_error: self.last_error.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ConfigPersistence {
+    InMemoryOnly,
+    Disk(Option<StoragePaths>),
+}
+
 #[derive(Clone)]
 pub struct AiChatEngine {
     session: Arc<DevSession>,
     state: Arc<Mutex<ChatRuntimeState>>,
     state_tx: Arc<watch::Sender<ChatSnapshot>>,
+    config_tx: Arc<watch::Sender<AiConfig>>,
+    node_state: Arc<Mutex<NodeAiRuntimeState>>,
+    node_state_tx: Arc<watch::Sender<NodeAiSnapshot>>,
     next_id: Arc<AtomicU64>,
+    config_persistence: ConfigPersistence,
+    secret_store: Arc<dyn SecretStore>,
+    chat_store: Option<Arc<dyn ChatHistoryBackend>>,
+    startup_warning: Option<String>,
 }
 
 impl AiChatEngine {
@@ -95,16 +149,129 @@ impl AiChatEngine {
         Self::with_config(session, AiConfig::default())
     }
 
-    /// Creates an engine initialized from persisted user AI settings on disk.
+    /// Creates an engine initialized from persisted user AI settings and project chat history.
     pub fn with_persisted_config(session: Arc<DevSession>) -> Self {
-        Self::with_config(session, AiConfig::load_persisted())
+        let secret_store = default_secret_store();
+        if let Some(paths) = StoragePaths::from_env() {
+            Self::with_storage(session, paths, secret_store)
+        } else {
+            let mut cfg = AiConfig::default_for_studio();
+            cfg.refresh_secret_metadata(secret_store.as_ref());
+            Self::build(
+                session,
+                cfg,
+                ConfigPersistence::Disk(None),
+                secret_store,
+                None,
+                None,
+            )
+        }
     }
 
+    /// Creates an engine backed by explicit `StoragePaths` and `SecretStore` (ideal for isolated tests).
+    pub fn with_storage(
+        session: Arc<DevSession>,
+        storage_paths: StoragePaths,
+        secret_store: Arc<dyn SecretStore>,
+    ) -> Self {
+        let loaded = AiConfig::load_from_storage(&storage_paths, secret_store.as_ref());
+        if let Some(ref warning) = loaded.warning {
+            warn!("{warning}");
+        }
+        let chat_store: Arc<dyn ChatHistoryBackend> =
+            Arc::new(ChatHistoryStore::from_paths(&storage_paths));
+        Self::build(
+            session,
+            loaded.config,
+            ConfigPersistence::Disk(Some(storage_paths)),
+            secret_store,
+            Some(chat_store),
+            loaded.warning,
+        )
+    }
+
+    /// Creates an in-memory engine with an explicit config and `MemorySecretStore`.
     pub fn with_config(session: Arc<DevSession>, config: AiConfig) -> Self {
+        Self::with_config_and_secrets(session, config, Arc::new(MemorySecretStore::new()))
+    }
+
+    /// Creates an in-memory engine with an explicit config and injected `SecretStore`.
+    pub fn with_config_and_secrets(
+        session: Arc<DevSession>,
+        mut config: AiConfig,
+        secret_store: Arc<dyn SecretStore>,
+    ) -> Self {
+        config.sync_active_profiles();
+        config.refresh_secret_metadata(secret_store.as_ref());
+        Self::build(
+            session,
+            config,
+            ConfigPersistence::InMemoryOnly,
+            secret_store,
+            None,
+            None,
+        )
+    }
+
+    /// Creates an engine with fully injectable config, storage paths, secret store, and chat backend.
+    pub fn with_storage_and_chat_backend(
+        session: Arc<DevSession>,
+        mut config: AiConfig,
+        storage_paths: Option<StoragePaths>,
+        secret_store: Arc<dyn SecretStore>,
+        chat_store: Option<Arc<dyn ChatHistoryBackend>>,
+    ) -> Self {
+        config.sync_active_profiles();
+        config.refresh_secret_metadata(secret_store.as_ref());
+        let persistence = match storage_paths {
+            Some(paths) => ConfigPersistence::Disk(Some(paths)),
+            None => ConfigPersistence::InMemoryOnly,
+        };
+        Self::build(session, config, persistence, secret_store, chat_store, None)
+    }
+
+    fn build(
+        session: Arc<DevSession>,
+        config: AiConfig,
+        config_persistence: ConfigPersistence,
+        secret_store: Arc<dyn SecretStore>,
+        chat_store: Option<Arc<dyn ChatHistoryBackend>>,
+        startup_warning: Option<String>,
+    ) -> Self {
+        let mut restored_history = Vec::new();
+        let mut restored_conversation = Vec::new();
+        let mut restored_cli_session_id = None;
+
+        if let (Some(store), Some(project_path)) = (&chat_store, session.source_path()) {
+            match store.load(project_path) {
+                Ok(Some(persisted)) => {
+                    restored_history = persisted.history;
+                    restored_conversation = persisted.conversation;
+                    restored_cli_session_id = persisted.cli_session_id;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(
+                        path = %project_path.display(),
+                        error = %err,
+                        "failed to restore project chat history"
+                    );
+                }
+            }
+        }
+
+        let next_msg_id = restored_history
+            .iter()
+            .map(|m| m.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+
+        let (config_tx, _) = watch::channel(config.clone());
         let initial = ChatRuntimeState {
-            history: Vec::new(),
-            conversation: Vec::new(),
-            cli_session_id: None,
+            history: restored_history,
+            conversation: restored_conversation,
+            cli_session_id: restored_cli_session_id,
             config,
             busy: false,
             streaming_text: String::new(),
@@ -112,16 +279,40 @@ impl AiChatEngine {
             active_cancel: None,
         };
         let (tx, _) = watch::channel(initial.snapshot());
+        let initial_node = NodeAiRuntimeState::default();
+        let (node_tx, _) = watch::channel(initial_node.snapshot());
         Self {
             session,
             state: Arc::new(Mutex::new(initial)),
             state_tx: Arc::new(tx),
-            next_id: Arc::new(AtomicU64::new(1)),
+            config_tx: Arc::new(config_tx),
+            node_state: Arc::new(Mutex::new(initial_node)),
+            node_state_tx: Arc::new(node_tx),
+            next_id: Arc::new(AtomicU64::new(next_msg_id)),
+            config_persistence,
+            secret_store,
+            chat_store,
+            startup_warning,
         }
     }
 
     pub fn session(&self) -> &Arc<DevSession> {
         &self.session
+    }
+
+    pub fn secret_store(&self) -> &Arc<dyn SecretStore> {
+        &self.secret_store
+    }
+
+    pub fn storage_paths(&self) -> Option<&StoragePaths> {
+        match &self.config_persistence {
+            ConfigPersistence::Disk(Some(paths)) => Some(paths),
+            _ => None,
+        }
+    }
+
+    pub fn startup_warning(&self) -> Option<&str> {
+        self.startup_warning.as_deref()
     }
 
     pub fn config(&self) -> AiConfig {
@@ -132,25 +323,118 @@ impl AiChatEngine {
             .clone()
     }
 
+    pub fn subscribe_config(&self) -> watch::Receiver<AiConfig> {
+        self.config_tx.subscribe()
+    }
+
     pub fn set_config(&self, next: AiConfig) {
-        let snapshot = {
+        let _ = self.apply_config_update(next, SecretUpdate::Unchanged, false);
+    }
+
+    pub fn set_config_with_secret(
+        &self,
+        next: AiConfig,
+        secret_update: SecretUpdate,
+    ) -> Result<AiConfig, String> {
+        self.apply_config_update(next, secret_update, false)
+    }
+
+    pub fn save_and_set_config(&self, next: AiConfig) -> Result<(), String> {
+        self.save_and_set_config_with_secret(next, SecretUpdate::Unchanged)
+            .map(|_| ())
+    }
+
+    pub fn save_and_set_config_with_secret(
+        &self,
+        next: AiConfig,
+        secret_update: SecretUpdate,
+    ) -> Result<AiConfig, String> {
+        self.apply_config_update(next, secret_update, true)
+    }
+
+    pub async fn fetch_available_models_for(
+        &self,
+        config: &AiConfig,
+    ) -> Result<Vec<AvailableModel>, String> {
+        let mut merged = config.clone();
+        merged.sync_active_profiles();
+        merged.preserve_secret_refs_from(&self.config());
+        fetch_available_models_with_secrets(&merged, self.secret_store.as_ref()).await
+    }
+
+    fn apply_config_update(
+        &self,
+        mut next: AiConfig,
+        secret_update: SecretUpdate,
+        persist: bool,
+    ) -> Result<AiConfig, String> {
+        let prev = self.config();
+        next.sync_active_profiles();
+        next.preserve_secret_refs_from(&prev);
+        next.apply_secret_update(self.secret_store.as_ref(), secret_update)?;
+
+        if persist {
+            match &self.config_persistence {
+                ConfigPersistence::Disk(Some(paths)) => {
+                    next.save_to_storage(paths)?;
+                }
+                ConfigPersistence::Disk(None) => {
+                    return Err("設定ファイルの保存先パスを特定できませんでした".to_string());
+                }
+                ConfigPersistence::InMemoryOnly => {}
+            }
+        }
+
+        let (snapshot, chat_state_changed, should_persist_chat) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let reset_cli_session = st.config.backend != next.backend
                 || st.config.cli_preset != next.cli_preset
                 || st.config.cli_command != next.cli_command;
-            st.config = next;
+            let had_cli_session = st.cli_session_id.is_some();
+            st.config = next.clone();
             if reset_cli_session {
                 st.cli_session_id = None;
             }
-            st.snapshot()
+            let chat_state_changed = reset_cli_session && had_cli_session;
+            let should_persist_chat =
+                chat_state_changed && (!st.history.is_empty() || !st.conversation.is_empty());
+            (st.snapshot(), chat_state_changed, should_persist_chat)
         };
-        let _ = self.state_tx.send(snapshot);
+        if chat_state_changed {
+            let _ = self.state_tx.send(snapshot);
+        }
+        let _ = self.config_tx.send(next.clone());
+        if should_persist_chat {
+            self.persist_chat_history();
+        }
+        Ok(next)
     }
 
-    pub fn save_and_set_config(&self, next: AiConfig) -> Result<(), String> {
-        next.save_persisted()?;
-        self.set_config(next);
-        Ok(())
+    fn persist_chat_history(&self) {
+        let (Some(store), Some(project_path)) = (&self.chat_store, self.session.source_path())
+        else {
+            return;
+        };
+        let persisted = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            PersistedChatHistory {
+                schema_version: CHAT_HISTORY_SCHEMA_VERSION,
+                project_path: canonical_project_path(project_path)
+                    .to_string_lossy()
+                    .into_owned(),
+                updated_at_unix_ms: current_unix_ms(),
+                cli_session_id: st.cli_session_id.clone(),
+                history: st.history.clone(),
+                conversation: st.conversation.clone(),
+            }
+        };
+        if let Err(err) = store.save(project_path, &persisted) {
+            warn!(
+                path = %project_path.display(),
+                error = %err,
+                "failed to persist project chat history"
+            );
+        }
     }
 
     pub fn messages(&self) -> Vec<ChatMessage> {
@@ -170,6 +454,75 @@ impl AiChatEngine {
 
     pub fn subscribe_state(&self) -> watch::Receiver<ChatSnapshot> {
         self.state_tx.subscribe()
+    }
+
+    pub fn current_node_ai_snapshot(&self) -> NodeAiSnapshot {
+        self.node_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+    }
+
+    pub fn subscribe_node_ai(&self) -> watch::Receiver<NodeAiSnapshot> {
+        self.node_state_tx.subscribe()
+    }
+
+    pub fn cancel_node_request(&self) {
+        let cancel = {
+            self.node_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_cancel
+                .clone()
+        };
+        if let Some(handle) = cancel {
+            handle.cancel();
+        }
+    }
+
+    pub fn clear_node_ai_status(&self) {
+        let snapshot = {
+            let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.busy {
+                st.node_id = None;
+                st.streaming_text.clear();
+                st.active_tools.clear();
+                st.last_reply = None;
+                st.last_error = None;
+            }
+            st.snapshot()
+        };
+        let _ = self.node_state_tx.send(snapshot);
+    }
+
+    fn publish_node_snapshot(&self) {
+        let snap = self
+            .node_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot();
+        let _ = self.node_state_tx.send(snap);
+    }
+
+    fn finish_node_ai(
+        &self,
+        node_id: String,
+        reply: Option<String>,
+        error: Option<String>,
+    ) -> NodeAiSnapshot {
+        let snapshot = {
+            let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.node_id = Some(node_id);
+            st.busy = false;
+            st.streaming_text.clear();
+            st.active_tools.clear();
+            st.last_reply = reply.map(|r| sanitize_reply(&r));
+            st.last_error = error.map(|e| sanitize_reply(&e));
+            st.active_cancel = None;
+            st.snapshot()
+        };
+        let _ = self.node_state_tx.send(snapshot.clone());
+        snapshot
     }
 
     pub fn cancel_active_request(&self) {
@@ -199,6 +552,15 @@ impl AiChatEngine {
         };
         if let Some(handle) = cancel {
             handle.cancel();
+        }
+        if let (Some(store), Some(project_path)) = (&self.chat_store, self.session.source_path())
+            && let Err(err) = store.delete(project_path)
+        {
+            warn!(
+                path = %project_path.display(),
+                error = %err,
+                "failed to delete project chat history"
+            );
         }
         let _ = self.state_tx.send(snapshot);
     }
@@ -245,6 +607,7 @@ impl AiChatEngine {
             st.snapshot()
         };
         let _ = self.state_tx.send(snapshot);
+        self.persist_chat_history();
         msg
     }
 
@@ -356,6 +719,8 @@ impl AiChatEngine {
                 .clone()
         };
         let cli_tool_protocol = cfg.backend == AiBackendKind::CustomCli;
+        let scope = AiEditScope::Screen;
+        let undo_group_id = Some(self.session.next_undo_group_id());
 
         let mut executed_tools: Vec<ToolExecutionRecord> = Vec::new();
         let mut final_reply = String::new();
@@ -368,11 +733,11 @@ impl AiChatEngine {
                 break;
             }
 
-            let selection = self.session.get_selection().await;
             let state = self.session.get_state().await;
             let source_resp = self.session.get_source().await;
             let prompt_ctx = PromptContext {
-                selection: selection.as_ref(),
+                scope: &scope,
+                target_node: None,
                 state: &state,
                 source_resp: &source_resp,
             };
@@ -399,6 +764,8 @@ impl AiChatEngine {
 
             let turn_res = run_provider_turn(
                 cfg,
+                self.secret_store.as_ref(),
+                &scope,
                 &system_prompt,
                 &conversation,
                 cli_session_id.as_deref(),
@@ -549,7 +916,11 @@ impl AiChatEngine {
 
                 match self
                     .session
-                    .call_tool_direct(&call.name, call.arguments.clone())
+                    .call_tool_direct_in_undo_group(
+                        &call.name,
+                        call.arguments.clone(),
+                        undo_group_id,
+                    )
                     .await
                 {
                     Ok(val) => {
@@ -632,6 +1003,433 @@ impl AiChatEngine {
         };
 
         self.push_message(ChatRole::Assistant, content, summary, executed_tools, true)
+    }
+
+    /// Runs a strictly component-scoped AI edit targeting ONLY `node_id` without modifying the
+    /// whole-screen chat history or CLI session.
+    pub async fn send_node_message(&self, node_id: &str, prompt: &str) -> NodeAiSnapshot {
+        let target_id = node_id.trim().to_string();
+        let trimmed = prompt.trim();
+        let cancel = CancelHandle::new();
+
+        {
+            let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = st.active_cancel.take() {
+                prev.cancel();
+            }
+            st.node_id = Some(target_id.clone());
+            st.busy = true;
+            st.streaming_text.clear();
+            st.active_tools.clear();
+            st.last_reply = None;
+            st.last_error = None;
+            st.active_cancel = Some(cancel.clone());
+        }
+        self.publish_node_snapshot();
+
+        if target_id.is_empty() {
+            return self.finish_node_ai(
+                target_id,
+                None,
+                Some("調整対象の要素を選択してください。".to_string()),
+            );
+        }
+        if trimmed.is_empty() {
+            return self.finish_node_ai(
+                target_id,
+                None,
+                Some("調整内容を入力してください。".to_string()),
+            );
+        }
+
+        let lock_released = tokio::select! {
+            biased;
+            _ = cancel.wait_cancelled() => {
+                return self.finish_node_ai(
+                    target_id,
+                    Some("調整を中断しました。".to_string()),
+                    None,
+                );
+            }
+            ok = self.session.wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT) => ok,
+        };
+        if !lock_released {
+            return self.finish_node_ai(
+                target_id,
+                None,
+                Some("ドラッグ操作の完了待機が時間切れになりました。操作後に再度お試しください。".to_string()),
+            );
+        }
+
+        let cfg = self.config();
+        if !is_ai_offline() && cfg.is_active_backend_configured() {
+            return self
+                .run_live_node_ai_agent(&cfg, &target_id, trimmed, &cancel)
+                .await;
+        }
+
+        let source_resp = self.session.get_source().await;
+        let (snapshot, _) = self.session.snapshot().await;
+        let ctx = AssistantContext {
+            selection: None,
+            source_resp,
+            root: snapshot.tree,
+        };
+        match run_deterministic_node_assistant(&self.session, &target_id, trimmed, &ctx).await {
+            Ok(reply) => self.finish_node_ai(target_id, Some(reply), None),
+            Err(err) => self.finish_node_ai(target_id, None, Some(err)),
+        }
+    }
+
+    async fn run_live_node_ai_agent(
+        &self,
+        cfg: &AiConfig,
+        node_id: &str,
+        user_prompt: &str,
+        cancel: &CancelHandle,
+    ) -> NodeAiSnapshot {
+        let mut conversation = vec![ConversationItem::User(user_prompt.to_string())];
+        let cli_tool_protocol = cfg.backend == AiBackendKind::CustomCli;
+        let scope = AiEditScope::Node {
+            node_id: node_id.to_string(),
+        };
+        let undo_group_id = Some(self.session.next_undo_group_id());
+
+        let mut executed_tools: Vec<ToolExecutionRecord> = Vec::new();
+        let mut final_reply = String::new();
+        let mut was_cancelled = false;
+        let mut edited_since_last_verify = false;
+
+        for turn in 0..MAX_AGENT_TURNS {
+            if cancel.is_cancelled() {
+                was_cancelled = true;
+                break;
+            }
+
+            let state = self.session.get_state().await;
+            let source_resp = self.session.get_source().await;
+            let (snapshot, _) = self.session.snapshot().await;
+            let target_node = snapshot.tree.find_by_id(node_id);
+            if target_node.is_none() {
+                return self.finish_node_ai(
+                    node_id.to_string(),
+                    None,
+                    Some(format!("対象の要素 {node_id} が見つかりませんでした。")),
+                );
+            }
+            let prompt_ctx = PromptContext {
+                scope: &scope,
+                target_node,
+                state: &state,
+                source_resp: &source_resp,
+            };
+            let system_prompt = build_system_prompt(&prompt_ctx, cli_tool_protocol);
+
+            {
+                let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.streaming_text.clear();
+            }
+            self.publish_node_snapshot();
+
+            let mut on_delta = |delta: &str| {
+                let cleaned = delta.replace(['(', ')', '（', '）'], "");
+                if cleaned.is_empty() {
+                    return;
+                }
+                let snap = {
+                    let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.streaming_text.push_str(&cleaned);
+                    st.snapshot()
+                };
+                let _ = self.node_state_tx.send(snap);
+            };
+
+            let turn_res = run_provider_turn(
+                cfg,
+                self.secret_store.as_ref(),
+                &scope,
+                &system_prompt,
+                &conversation,
+                None,
+                cancel,
+                &mut on_delta,
+            )
+            .await;
+
+            let turn_out = match turn_res {
+                Ok(out) => out,
+                Err(ProviderError::Cancelled) => {
+                    was_cancelled = true;
+                    break;
+                }
+                Err(ProviderError::Failed(err_msg)) => {
+                    return self.finish_node_ai(node_id.to_string(), None, Some(err_msg));
+                }
+            };
+
+            if !turn_out.text.trim().is_empty() {
+                final_reply = turn_out.text.trim().to_string();
+            }
+
+            if turn_out.tool_calls.is_empty() {
+                conversation.push(ConversationItem::Assistant {
+                    text: turn_out.text,
+                    tool_calls: Vec::new(),
+                });
+                if edited_since_last_verify
+                    && turn + 1 < MAX_AGENT_TURNS
+                    && let Ok(report) = self.session.verify(None, None).await
+                {
+                    edited_since_last_verify = false;
+                    if !report.valid {
+                        let diag_json = serde_json::to_string(&report)
+                            .unwrap_or_else(|_| "verify failed".into());
+                        let rec = ToolExecutionRecord {
+                            id: format!("node-auto-verify-{turn}"),
+                            name: "verify".to_string(),
+                            detail: "自動検証".to_string(),
+                            status: ToolRunStatus::Error,
+                        };
+                        executed_tools.push(rec.clone());
+                        {
+                            let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.active_tools.push(rec);
+                        }
+                        self.publish_node_snapshot();
+                        conversation.push(ConversationItem::User(format!(
+                            "自動検証でエラーが見つかりました。対象コンポーネント {node_id} のみ修正してください: {diag_json}"
+                        )));
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            conversation.push(ConversationItem::Assistant {
+                text: turn_out.text,
+                tool_calls: turn_out.tool_calls.clone(),
+            });
+
+            let mut tool_results: Vec<ToolResultItem> =
+                Vec::with_capacity(turn_out.tool_calls.len());
+            for call in &turn_out.tool_calls {
+                if cancel.is_cancelled() {
+                    was_cancelled = true;
+                    break;
+                }
+                if !is_known_refinel_tool(&call.name) {
+                    let err_json =
+                        json!({ "error": format!("未対応のツールです: {}", call.name) }).to_string();
+                    tool_results.push(ToolResultItem {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        output_json: err_json,
+                        is_error: true,
+                    });
+                    continue;
+                }
+
+                if let Err(scope_err) =
+                    validate_node_scoped_tool_call(node_id, &call.name, &call.arguments)
+                {
+                    tool_results.push(ToolResultItem {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        output_json: json!({ "error": scope_err }).to_string(),
+                        is_error: true,
+                    });
+                    continue;
+                }
+
+                let detail = format_tool_detail(&call.name, &call.arguments);
+                let rec = ToolExecutionRecord {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    detail,
+                    status: ToolRunStatus::Running,
+                };
+                executed_tools.push(rec.clone());
+                {
+                    let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active_tools.push(rec);
+                }
+                self.publish_node_snapshot();
+
+                if call.name == "update_node" {
+                    let unlocked = tokio::select! {
+                        biased;
+                        _ = cancel.wait_cancelled() => {
+                            was_cancelled = true;
+                            false
+                        }
+                        ok = self.session.wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT) => ok,
+                    };
+                    if was_cancelled {
+                        break;
+                    }
+                    if !unlocked {
+                        let err_msg = "ドラッグ操作中のため編集を待機できませんでした".to_string();
+                        update_node_tool_status(
+                            &mut executed_tools,
+                            &self.node_state,
+                            &call.id,
+                            ToolRunStatus::Error,
+                        );
+                        self.publish_node_snapshot();
+                        tool_results.push(ToolResultItem {
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            output_json: json!({ "error": err_msg }).to_string(),
+                            is_error: true,
+                        });
+                        continue;
+                    }
+                }
+
+                match self
+                    .session
+                    .call_tool_direct_in_undo_group(
+                        &call.name,
+                        call.arguments.clone(),
+                        undo_group_id,
+                    )
+                    .await
+                {
+                    Ok(val) => {
+                        if call.name == "update_node" {
+                            edited_since_last_verify = true;
+                        } else if call.name == "verify" {
+                            edited_since_last_verify = false;
+                        }
+                        update_node_tool_status(
+                            &mut executed_tools,
+                            &self.node_state,
+                            &call.id,
+                            ToolRunStatus::Success,
+                        );
+                        self.publish_node_snapshot();
+                        let output_json =
+                            serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
+                        tool_results.push(ToolResultItem {
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            output_json,
+                            is_error: false,
+                        });
+                    }
+                    Err(err_msg) => {
+                        update_node_tool_status(
+                            &mut executed_tools,
+                            &self.node_state,
+                            &call.id,
+                            ToolRunStatus::Error,
+                        );
+                        self.publish_node_snapshot();
+                        tool_results.push(ToolResultItem {
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            output_json: json!({ "error": err_msg }).to_string(),
+                            is_error: true,
+                        });
+                    }
+                }
+            }
+
+            if was_cancelled {
+                break;
+            }
+
+            conversation.push(ConversationItem::ToolResults(tool_results));
+        }
+
+        let summary = summarize_tool_records(&executed_tools);
+        if was_cancelled {
+            self.finish_node_ai(
+                node_id.to_string(),
+                Some("調整を中断しました。".to_string()),
+                None,
+            )
+        } else if !final_reply.trim().is_empty() {
+            self.finish_node_ai(node_id.to_string(), Some(final_reply), None)
+        } else if summary.is_some() {
+            self.finish_node_ai(
+                node_id.to_string(),
+                Some(format!("{node_id} を調整しました。")),
+                None,
+            )
+        } else {
+            self.finish_node_ai(
+                node_id.to_string(),
+                None,
+                Some("応答が空でした。設定を確認して再度お試しください。".to_string()),
+            )
+        }
+    }
+}
+
+pub(crate) fn validate_node_scoped_tool_call(
+    target_node_id: &str,
+    tool_name: &str,
+    arguments: &Value,
+) -> Result<(), String> {
+    match tool_name {
+        "get_source" | "get_selection" | "get_state" | "verify" | "compile" => Ok(()),
+        "replace_screen" => Err(format!(
+            "個別調整モードのため画面全体は置き換えられません。update_node で対象コンポーネント {target_node_id} のプロパティのみ編集してください"
+        )),
+        "propose_variants" => Err(format!(
+            "個別調整モードのため画面全体の比較案は作成できません。update_node で対象コンポーネント {target_node_id} のプロパティのみ直接調整してください"
+        )),
+        "update_node" => {
+            let ops = crate::mcp::parse_update_node_ops(arguments)?;
+            for op in &ops {
+                match op {
+                    RewriteOp::SetNodePropLiteral { node_id, .. }
+                    | RewriteOp::SetNodePropToken { node_id, .. }
+                    | RewriteOp::SetNodePropIcon { node_id, .. }
+                    | RewriteOp::RemoveNodeProp { node_id, .. }
+                    | RewriteOp::ToggleStackAxis { node_id } => {
+                        if node_id != target_node_id {
+                            return Err(format!(
+                                "個別調整モードのため {node_id} は変更できません。対象コンポーネント {target_node_id} のみを編集してください"
+                            ));
+                        }
+                    }
+                    RewriteOp::MoveNode { .. } => {
+                        return Err(format!(
+                            "個別調整モードのため要素の移動はできません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
+                        ));
+                    }
+                    RewriteOp::UpdateColorToken { .. } | RewriteOp::UpdateNumberToken { .. } => {
+                        return Err(format!(
+                            "個別調整モードのため共有トークンは変更できません。対象コンポーネント {target_node_id} へ直接プロパティを設定してください"
+                        ));
+                    }
+                    RewriteOp::ReplaceScreen { .. } => {
+                        return Err(format!(
+                            "個別調整モードのため画面全体は置き換えられません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn update_node_tool_status(
+    executed: &mut [ToolExecutionRecord],
+    state: &Arc<Mutex<NodeAiRuntimeState>>,
+    call_id: &str,
+    status: ToolRunStatus,
+) {
+    if let Some(rec) = executed.iter_mut().find(|r| r.id == call_id) {
+        rec.status = status;
+    }
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rec) = st.active_tools.iter_mut().find(|r| r.id == call_id) {
+        rec.status = status;
     }
 }
 
@@ -775,6 +1573,352 @@ async fn run_deterministic_assistant(
 
     // 6. Node property & token edits (size, font, weight, color, radius, padding, gap)
     handle_property_edits(session, prompt, &normalized, &lower, ctx).await
+}
+
+async fn run_deterministic_node_assistant(
+    session: &Arc<DevSession>,
+    node_id: &str,
+    prompt: &str,
+    ctx: &AssistantContext,
+) -> Result<String, String> {
+    let Some(node) = ctx.root.find_by_id(node_id) else {
+        return Err(format!("対象の要素 {node_id} が見つかりませんでした。"));
+    };
+
+    let norm = normalize_prompt(prompt);
+    let lower = norm.to_ascii_lowercase();
+    let mut ops: Vec<RewriteOp> = Vec::new();
+    let mut descriptions: Vec<String> = Vec::new();
+
+    if let Some(axis_intent) = detect_axis_intent(&norm, &lower)
+        && matches!(node.kind.as_str(), "vstack" | "hstack")
+    {
+        let should_toggle = matches!(
+            (axis_intent, node.kind.as_str()),
+            (AxisIntent::Horizontal, "vstack")
+                | (AxisIntent::Vertical, "hstack")
+                | (AxisIntent::Toggle, _)
+        );
+        if should_toggle {
+            ops.push(RewriteOp::ToggleStackAxis {
+                node_id: node.id.clone(),
+            });
+            let next_label = if node.kind == "vstack" {
+                "横並び"
+            } else {
+                "縦並び"
+            };
+            descriptions.push(format!("{} を{}に変更しました", node.id, next_label));
+        }
+    }
+
+    if is_icon_intent(&norm, &lower) && matches!(node.kind.as_str(), "button" | "text") {
+        let icon = detect_icon_name(&norm, &lower).unwrap_or("sparkles");
+        ops.push(RewriteOp::SetNodePropIcon {
+            node_id: node.id.clone(),
+            prop: "icon".to_string(),
+            icon_ref: format!(":icon/{icon}"),
+        });
+        descriptions.push(format!("{} に {} アイコンを設定しました", node.id, icon));
+    }
+
+    let mentions_radius = norm.contains("角丸")
+        || norm.contains("丸み")
+        || norm.contains("丸く")
+        || lower.contains("radius")
+        || lower.contains("corner");
+    let mentions_padding = norm.contains("余白")
+        || norm.contains("パディング")
+        || lower.contains("padding");
+    let mentions_gap = norm.contains("間隔")
+        || norm.contains("ギャップ")
+        || lower.contains("gap")
+        || lower.contains("spacing");
+    let mentions_size_word = norm.contains("サイズ")
+        || norm.contains("文字の大きさ")
+        || norm.contains("フォントサイズ")
+        || lower.contains("size")
+        || lower.contains("pt");
+
+    if let Some((font_lit, font_label)) = detect_font(prompt, &norm, &lower)
+        && matches!(node.kind.as_str(), "text" | "text-field" | "button")
+    {
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "font".to_string(),
+            value: font_lit,
+        });
+        descriptions.push(format!("{} のフォントを {} に変更しました", node.id, font_label));
+    }
+
+    if let Some(weight_intent) = detect_weight(&norm, &lower)
+        && matches!(node.kind.as_str(), "text" | "text-field" | "button")
+    {
+        let current_weight = current_keyword_prop(node, "weight");
+        let next_weight = match weight_intent {
+            WeightIntent::Exact(w) => w,
+            WeightIntent::Bolder => step_weight(current_weight.as_deref(), 1),
+            WeightIntent::Lighter => step_weight(current_weight.as_deref(), -1),
+        };
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "weight".to_string(),
+            value: LiteralValue::Keyword(next_weight.to_string()),
+        });
+        descriptions.push(format!(
+            "{} の太さを {} に変更しました",
+            node.id,
+            weight_display_name(next_weight)
+        ));
+    }
+
+    if mentions_radius {
+        let current = current_number_prop(node, "radius").unwrap_or(12.0);
+        let next = extract_number_near(&norm, &["角丸", "丸み", "radius", "corner"])
+            .or_else(|| {
+                if !mentions_size_word && !mentions_padding && !mentions_gap {
+                    extract_first_number(&norm)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                if norm.contains("小さく") || norm.contains("減ら") || norm.contains("四角") {
+                    (current - 4.0).max(0.0)
+                } else {
+                    (current + 4.0).min(64.0)
+                }
+            })
+            .clamp(0.0, 64.0)
+            .round() as i64;
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "radius".to_string(),
+            value: LiteralValue::Int(next),
+        });
+        descriptions.push(format!("{} の角丸を {} に変更しました", node.id, next));
+    }
+
+    if mentions_padding {
+        let current = current_number_prop(node, "padding").unwrap_or(16.0);
+        let next = extract_number_near(&norm, &["余白", "パディング", "padding"])
+            .or_else(|| {
+                if !mentions_size_word && !mentions_radius && !mentions_gap {
+                    extract_first_number(&norm)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                if norm.contains("減ら")
+                    || norm.contains("狭く")
+                    || norm.contains("小さく")
+                    || lower.contains("less")
+                    || lower.contains("decrease")
+                {
+                    (current - 4.0).max(0.0)
+                } else {
+                    (current + 4.0).min(96.0)
+                }
+            })
+            .clamp(0.0, 96.0)
+            .round() as i64;
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "padding".to_string(),
+            value: LiteralValue::Int(next),
+        });
+        descriptions.push(format!("{} の余白を {} に変更しました", node.id, next));
+    }
+
+    if mentions_gap && matches!(node.kind.as_str(), "vstack" | "hstack") {
+        let current = current_number_prop(node, "gap").unwrap_or(12.0);
+        let next = extract_number_near(&norm, &["間隔", "ギャップ", "gap", "spacing"])
+            .or_else(|| {
+                if !mentions_size_word && !mentions_radius && !mentions_padding {
+                    extract_first_number(&norm)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                if norm.contains("狭く")
+                    || norm.contains("減ら")
+                    || norm.contains("小さく")
+                    || lower.contains("less")
+                    || lower.contains("tighter")
+                {
+                    (current - 4.0).max(0.0)
+                } else {
+                    (current + 4.0).min(96.0)
+                }
+            })
+            .clamp(0.0, 96.0)
+            .round() as i64;
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "gap".to_string(),
+            value: LiteralValue::Int(next),
+        });
+        descriptions.push(format!("{} の間隔を {} に変更しました", node.id, next));
+    }
+
+    let size_relative_up = norm.contains("大きく")
+        || norm.contains("でかく")
+        || norm.contains("拡大")
+        || lower.contains("bigger")
+        || lower.contains("larger")
+        || lower.contains("increase size");
+    let size_relative_down = norm.contains("小さく")
+        || norm.contains("縮小")
+        || lower.contains("smaller")
+        || lower.contains("decrease size");
+    let wants_size = mentions_size_word
+        || ((size_relative_up || size_relative_down)
+            && !mentions_radius
+            && !mentions_padding
+            && !mentions_gap);
+
+    if wants_size && matches!(node.kind.as_str(), "text" | "text-field" | "button") {
+        let current = current_number_prop(node, "size").unwrap_or(16.0);
+        let explicit = extract_number_near(&norm, &["サイズ", "size", "pt", "px"]).or_else(|| {
+            if mentions_size_word {
+                extract_first_number(&norm)
+            } else {
+                None
+            }
+        });
+        let next = explicit
+            .unwrap_or_else(|| {
+                let delta = if current >= 28.0 { 6.0 } else { 4.0 };
+                if size_relative_down {
+                    (current - delta).max(10.0)
+                } else {
+                    (current + delta).min(96.0)
+                }
+            })
+            .clamp(8.0, 120.0)
+            .round() as i64;
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "size".to_string(),
+            value: LiteralValue::Int(next),
+        });
+        descriptions.push(format!("{} のサイズを {} に変更しました", node.id, next));
+    }
+
+    if let Some((hex, color_name)) = detect_color(prompt, &norm, &lower) {
+        let explicit_bg =
+            norm.contains("背景") || lower.contains("background") || lower.contains(" bg");
+        let explicit_fg =
+            norm.contains("文字色") || norm.contains("テキスト色") || lower.contains("text color");
+        let prop = if explicit_bg {
+            "bg"
+        } else if explicit_fg {
+            "color"
+        } else if matches!(node.kind.as_str(), "vstack" | "hstack" | "box" | "button") {
+            "bg"
+        } else {
+            "color"
+        };
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: prop.to_string(),
+            value: LiteralValue::Str(hex),
+        });
+        let prop_label = if prop == "bg" { "背景色" } else { "文字色" };
+        descriptions.push(format!("{} の{}を {} に変更しました", node.id, prop_label, color_name));
+    }
+
+    // Open-ended aesthetic styling scoped strictly to this single component.
+    if ops.is_empty() && is_node_aesthetic_intent(&norm, &lower) {
+        match node.kind.as_str() {
+            "text" => {
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: node.id.clone(),
+                    prop: "weight".to_string(),
+                    value: LiteralValue::Keyword("bold".to_string()),
+                });
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: node.id.clone(),
+                    prop: "color".to_string(),
+                    value: LiteralValue::Str("#38BDF8".to_string()),
+                });
+                descriptions.push(format!("{} をメリハリのある配色と太字に調整しました", node.id));
+            }
+            "button" => {
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: node.id.clone(),
+                    prop: "bg".to_string(),
+                    value: LiteralValue::Str("#2563EB".to_string()),
+                });
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: node.id.clone(),
+                    prop: "color".to_string(),
+                    value: LiteralValue::Str("#FFFFFF".to_string()),
+                });
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: node.id.clone(),
+                    prop: "radius".to_string(),
+                    value: LiteralValue::Int(14),
+                });
+                descriptions.push(format!("{} の配色と角丸を整えました", node.id));
+            }
+            "text-field" => {
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: node.id.clone(),
+                    prop: "radius".to_string(),
+                    value: LiteralValue::Int(12),
+                });
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: node.id.clone(),
+                    prop: "padding".to_string(),
+                    value: LiteralValue::Int(14),
+                });
+                descriptions.push(format!("{} の角丸と余白を整えました", node.id));
+            }
+            _ => {
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: node.id.clone(),
+                    prop: "radius".to_string(),
+                    value: LiteralValue::Int(16),
+                });
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: node.id.clone(),
+                    prop: "padding".to_string(),
+                    value: LiteralValue::Int(20),
+                });
+                descriptions.push(format!("{} の角丸と余白を整えました", node.id));
+            }
+        }
+    }
+
+    if ops.is_empty() {
+        return Err("調整内容を具体的に入力してください。例: 大きくして、青くして、太字にして、角丸を16に。".to_string());
+    }
+
+    session
+        .call_tool_direct("update_node", json!({ "ops": ops }))
+        .await
+        .map_err(|err| format!("変更の適用に失敗しました: {err}"))?;
+
+    Ok(format!("{}。", descriptions.join("。")))
+}
+
+fn is_node_aesthetic_intent(norm: &str, lower: &str) -> bool {
+    norm.contains("かっこ")
+        || norm.contains("カッコ")
+        || norm.contains("おしゃれ")
+        || norm.contains("オシャレ")
+        || norm.contains("モダン")
+        || norm.contains("洗練")
+        || norm.contains("いい感じ")
+        || norm.contains("スタイリッシュ")
+        || norm.contains("デザイン")
+        || lower.contains("cool")
+        || lower.contains("modern")
+        || lower.contains("stylish")
+        || lower.contains("design")
 }
 
 fn is_comparison_intent(norm: &str, lower: &str) -> bool {

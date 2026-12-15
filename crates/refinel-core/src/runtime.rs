@@ -1,14 +1,17 @@
 use crate::ast::{
-    App, BinaryOp, Expr, LiteralValue, PropEntry, PropValue, Screen, Stmt, TokenCategory, Tokens,
-    UnaryOp, ValueType, ViewKind, ViewNode,
+    App, BinaryOp, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue, Screen, Stmt,
+    TokenCategory, Tokens, UnaryOp, ValueType, ViewKind, ViewNode, is_builtin_pure_fn,
 };
 use crate::sexpr::{escape_string, format_number};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 use thiserror::Error;
+
+const MAX_PURE_CALL_DEPTH: usize = 64;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
@@ -16,6 +19,8 @@ pub enum RuntimeError {
     ScreenNotFound(String),
     #[error("action '{0}' not found")]
     ActionNotFound(String),
+    #[error("pure function '{0}' not found")]
+    FunctionNotFound(String),
     #[error("action '{action}' expects {expected} argument(s), got {got}")]
     ArityMismatch {
         action: String,
@@ -38,6 +43,14 @@ pub enum RuntimeError {
     UnknownToken(String),
     #[error("unsupported function '{0}'")]
     UnknownFunction(String),
+    #[error("pure function '{0}' exceeded maximum call depth ({MAX_PURE_CALL_DEPTH})")]
+    RecursionLimitExceeded(String),
+    #[error("no match arm matched the runtime value")]
+    MatchFailure,
+    #[error("record '{record}' has no field '{field}'")]
+    InvalidField { record: String, field: String },
+    #[error("enum '{enum_name}' has no variant '{variant}'")]
+    InvalidVariant { enum_name: String, variant: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,22 +62,103 @@ pub enum RuntimeValue {
     #[serde(rename = "string")]
     Str(String),
     Unit,
+    List(Vec<RuntimeValue>),
+    Record {
+        type_name: String,
+        fields: BTreeMap<String, RuntimeValue>,
+    },
+    Enum {
+        enum_name: String,
+        variant: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<Box<RuntimeValue>>,
+    },
+    Option(Option<Box<RuntimeValue>>),
+    Result {
+        ok: bool,
+        value: Box<RuntimeValue>,
+    },
 }
 
 impl RuntimeValue {
-    pub fn value_type(&self) -> ValueType {
+    pub fn list(items: Vec<RuntimeValue>) -> Self {
+        RuntimeValue::List(items)
+    }
+
+    pub fn record(type_name: impl Into<String>, fields: BTreeMap<String, RuntimeValue>) -> Self {
+        RuntimeValue::Record {
+            type_name: type_name.into(),
+            fields,
+        }
+    }
+
+    pub fn enum_unit(enum_name: impl Into<String>, variant: impl Into<String>) -> Self {
+        RuntimeValue::Enum {
+            enum_name: enum_name.into(),
+            variant: variant.into(),
+            payload: None,
+        }
+    }
+
+    pub fn enum_payload(
+        enum_name: impl Into<String>,
+        variant: impl Into<String>,
+        payload: RuntimeValue,
+    ) -> Self {
+        RuntimeValue::Enum {
+            enum_name: enum_name.into(),
+            variant: variant.into(),
+            payload: Some(Box::new(payload)),
+        }
+    }
+
+    pub fn some(val: RuntimeValue) -> Self {
+        RuntimeValue::Option(Some(Box::new(val)))
+    }
+
+    pub fn none() -> Self {
+        RuntimeValue::Option(None)
+    }
+
+    pub fn ok(val: RuntimeValue) -> Self {
+        RuntimeValue::Result {
+            ok: true,
+            value: Box::new(val),
+        }
+    }
+
+    pub fn err(val: RuntimeValue) -> Self {
+        RuntimeValue::Result {
+            ok: false,
+            value: Box::new(val),
+        }
+    }
+
+    pub fn type_label(&self) -> String {
         match self {
-            RuntimeValue::Int(_) => ValueType::Int,
-            RuntimeValue::Float(_) => ValueType::Float,
-            RuntimeValue::Bool(_) => ValueType::Bool,
-            RuntimeValue::Str(_) => ValueType::String,
-            RuntimeValue::Unit => ValueType::Unit,
+            RuntimeValue::Int(_) => ":int".to_string(),
+            RuntimeValue::Float(_) => ":float".to_string(),
+            RuntimeValue::Bool(_) => ":bool".to_string(),
+            RuntimeValue::Str(_) => ":string".to_string(),
+            RuntimeValue::Unit => ":unit".to_string(),
+            RuntimeValue::List(_) => "(list ...)".to_string(),
+            RuntimeValue::Record { type_name, .. } => type_name.clone(),
+            RuntimeValue::Enum { enum_name, .. } => enum_name.clone(),
+            RuntimeValue::Option(_) => "(option ...)".to_string(),
+            RuntimeValue::Result { .. } => "(result ...)".to_string(),
         }
     }
 
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             RuntimeValue::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            RuntimeValue::Int(i) => Some(*i),
             _ => None,
         }
     }
@@ -91,10 +185,41 @@ impl RuntimeValue {
             RuntimeValue::Bool(b) => b.to_string(),
             RuntimeValue::Str(s) => s.clone(),
             RuntimeValue::Unit => String::new(),
+            RuntimeValue::List(items) => {
+                let parts: Vec<String> = items.iter().map(Self::to_display_string).collect();
+                format!("[{}]", parts.join(", "))
+            }
+            RuntimeValue::Record { type_name, fields } => {
+                let parts: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", v.to_display_string()))
+                    .collect();
+                format!("{type_name}({})", parts.join(", "))
+            }
+            RuntimeValue::Enum {
+                enum_name,
+                variant,
+                payload,
+            } => match payload {
+                Some(p) => format!("{enum_name}/{variant}({})", p.to_display_string()),
+                None => format!("{enum_name}/{variant}"),
+            },
+            RuntimeValue::Option(Some(v)) => format!("some({})", v.to_display_string()),
+            RuntimeValue::Option(None) => "none".to_string(),
+            RuntimeValue::Result { ok: true, value } => {
+                format!("ok({})", value.to_display_string())
+            }
+            RuntimeValue::Result { ok: false, value } => {
+                format!("err({})", value.to_display_string())
+            }
         }
     }
 
-    fn coerce_to(self, expected: ValueType) -> Result<Self, RuntimeError> {
+    pub fn matches_type(&self, expected: &ValueType, app: &App) -> bool {
+        self.clone().coerce_to(expected, app).is_ok()
+    }
+
+    pub(crate) fn coerce_to(self, expected: &ValueType, app: &App) -> Result<Self, RuntimeError> {
         match (self, expected) {
             (v @ RuntimeValue::Int(_), ValueType::Int) => Ok(v),
             (v @ RuntimeValue::Float(_), ValueType::Float) => Ok(v),
@@ -102,10 +227,106 @@ impl RuntimeValue {
             (v @ RuntimeValue::Bool(_), ValueType::Bool) => Ok(v),
             (v @ RuntimeValue::Str(_), ValueType::String) => Ok(v),
             (v @ RuntimeValue::Unit, ValueType::Unit) => Ok(v),
+            (RuntimeValue::List(items), ValueType::List(elem_ty)) => {
+                let mut coerced = Vec::with_capacity(items.len());
+                for item in items {
+                    coerced.push(item.coerce_to(elem_ty, app)?);
+                }
+                Ok(RuntimeValue::List(coerced))
+            }
+            (RuntimeValue::Option(None), ValueType::Option(_)) => Ok(RuntimeValue::Option(None)),
+            (RuntimeValue::Option(Some(val)), ValueType::Option(inner_ty)) => {
+                Ok(RuntimeValue::Option(Some(Box::new(
+                    val.coerce_to(inner_ty, app)?,
+                ))))
+            }
+            (RuntimeValue::Result { ok: true, value }, ValueType::Result { ok, .. }) => {
+                Ok(RuntimeValue::Result {
+                    ok: true,
+                    value: Box::new(value.coerce_to(ok, app)?),
+                })
+            }
+            (RuntimeValue::Result { ok: false, value }, ValueType::Result { err, .. }) => {
+                Ok(RuntimeValue::Result {
+                    ok: false,
+                    value: Box::new(value.coerce_to(err, app)?),
+                })
+            }
+            (
+                RuntimeValue::Record { type_name, fields },
+                ValueType::Named(expected_name),
+            ) if type_name == *expected_name => {
+                let Some(decl) = app.find_record(expected_name) else {
+                    return Err(RuntimeError::TypeError(format!(
+                        "unknown record type '{expected_name}'"
+                    )));
+                };
+                if fields.len() != decl.fields.len() {
+                    return Err(RuntimeError::TypeError(format!(
+                        "record '{expected_name}' field count mismatch"
+                    )));
+                }
+                let mut coerced_fields = BTreeMap::new();
+                for f_decl in &decl.fields {
+                    let Some(raw) = fields.get(&f_decl.name) else {
+                        return Err(RuntimeError::TypeError(format!(
+                            "record '{expected_name}' is missing field '{}'",
+                            f_decl.name
+                        )));
+                    };
+                    coerced_fields.insert(
+                        f_decl.name.clone(),
+                        raw.clone().coerce_to(&f_decl.ty, app)?,
+                    );
+                }
+                Ok(RuntimeValue::Record {
+                    type_name,
+                    fields: coerced_fields,
+                })
+            }
+            (
+                RuntimeValue::Enum {
+                    enum_name,
+                    variant,
+                    payload,
+                },
+                ValueType::Named(expected_name),
+            ) if enum_name == *expected_name => {
+                let Some(decl) = app.find_enum(expected_name) else {
+                    return Err(RuntimeError::TypeError(format!(
+                        "unknown enum type '{expected_name}'"
+                    )));
+                };
+                let Some(v_decl) = decl.find_variant(&variant) else {
+                    return Err(RuntimeError::InvalidVariant {
+                        enum_name,
+                        variant,
+                    });
+                };
+                let coerced_payload = match (&v_decl.payload, payload) {
+                    (None, None) => None,
+                    (Some(ty), Some(val)) => Some(Box::new(val.coerce_to(ty, app)?)),
+                    (None, Some(_)) => {
+                        return Err(RuntimeError::TypeError(format!(
+                            "enum variant '{enum_name}/{variant}' takes no payload"
+                        )));
+                    }
+                    (Some(_), None) => {
+                        return Err(RuntimeError::TypeError(format!(
+                            "enum variant '{enum_name}/{variant}' requires a payload"
+                        )));
+                    }
+                };
+                Ok(RuntimeValue::Enum {
+                    enum_name,
+                    variant,
+                    payload: coerced_payload,
+                })
+            }
             (other, ty) => Err(RuntimeError::TypeError(format!(
-                "expected :{}, got :{}",
-                ty.as_keyword(),
-                other.value_type().as_keyword()
+                "expected {}, got {}",
+                ty.display_name(),
+                other.type_label()
             ))),
         }
     }
@@ -208,7 +429,11 @@ pub enum ResolvedPropValue {
     Color { light: String, dark: String },
     Keyword { value: String },
     Icon { name: String },
-    Action { name: String },
+    Action {
+        name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<RuntimeValue>,
+    },
     StateBind { state_name: String, value: String },
 }
 
@@ -238,6 +463,8 @@ pub struct ResolvedProp {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderNode {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
     pub kind: String,
     pub props: Vec<ResolvedProp>,
     pub active_branch: Option<bool>,
@@ -347,6 +574,19 @@ impl CapabilityHost for MockCapabilityHost {
     }
 }
 
+/// Evaluates a declared pure function `(fn ...)` directly in isolation with explicit arguments.
+pub fn eval_pure_function(
+    app: &App,
+    screen: Option<&Screen>,
+    fn_name: &str,
+    args: &[RuntimeValue],
+) -> Result<RuntimeValue, RuntimeError> {
+    let Some((_, fn_decl)) = app.resolve_function(screen, fn_name) else {
+        return Err(RuntimeError::FunctionNotFound(fn_name.to_string()));
+    };
+    invoke_fn_decl(fn_decl, args, app, screen, 0)
+}
+
 #[derive(Debug, Clone)]
 pub struct Runtime {
     app: App,
@@ -364,7 +604,7 @@ impl Runtime {
             .first()
             .ok_or_else(|| RuntimeError::ScreenNotFound("<default>".to_string()))?;
         let active_screen = screen.name.clone();
-        let state = init_screen_state(screen)?;
+        let state = init_screen_state(&app, screen)?;
         let tokens = TokensSnapshot::from_tokens_for_view(&app.tokens, &screen.view);
         let tree = render_view(&app, screen, &state)?;
 
@@ -423,6 +663,20 @@ impl Runtime {
         self.tree.find_by_id(node_id)
     }
 
+    /// Calls a declared pure function on the active screen or app without mutating runtime state.
+    pub fn call_function(
+        &self,
+        fn_name: &str,
+        args: &[RuntimeValue],
+    ) -> Result<RuntimeValue, RuntimeError> {
+        let screen = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == self.active_screen);
+        eval_pure_function(&self.app, screen, fn_name, args)
+    }
+
     /// Hot-reloads a new verified `App` AST while preserving all type-compatible live state values.
     pub fn reload(&mut self, new_app: App) -> Result<RenderDiff, RuntimeError> {
         let screen = new_app
@@ -433,16 +687,18 @@ impl Runtime {
             .ok_or_else(|| RuntimeError::ScreenNotFound(self.active_screen.clone()))?;
         let next_screen_name = screen.name.clone();
 
+        let empty = BTreeMap::new();
         let mut new_state = BTreeMap::new();
         for decl in &screen.states {
             let preserved = self
                 .state
                 .get(&decl.name)
                 .cloned()
-                .and_then(|val| val.coerce_to(decl.ty).ok());
+                .and_then(|val| val.coerce_to(&decl.ty, &new_app).ok());
             let val = match preserved {
                 Some(v) => v,
-                None => eval_expr_pure(&decl.init, &BTreeMap::new())?.coerce_to(decl.ty)?,
+                None => eval_expr_pure(&decl.init, &new_app, Some(screen), &empty, 0)?
+                    .coerce_to(&decl.ty, &new_app)?,
             };
             new_state.insert(decl.name.clone(), val);
         }
@@ -454,8 +710,8 @@ impl Runtime {
         let tokens_changed = new_tokens != self.tokens;
 
         let mut node_patches = Vec::new();
-        let structure_changed =
-            next_screen_name != self.active_screen || diff_trees(&self.tree, &new_tree, &mut node_patches);
+        let structure_changed = next_screen_name != self.active_screen
+            || diff_trees(&self.tree, &new_tree, &mut node_patches);
         let full_tree = if structure_changed {
             node_patches.clear();
             Some(new_tree.clone())
@@ -509,15 +765,23 @@ impl Runtime {
 
         let mut locals = BTreeMap::new();
         for (param, arg) in action.params.iter().zip(args.iter()) {
-            let val = match param.ty {
-                Some(ty) => arg.clone().coerce_to(ty)?,
+            let val = match &param.ty {
+                Some(ty) => arg.clone().coerce_to(ty, &self.app)?,
                 None => arg.clone(),
             };
             locals.insert(param.name.clone(), val);
         }
 
         let mut working_state = self.state.clone();
-        eval_stmt_async(&action.body, &self.app, screen, &mut working_state, &locals, host).await?;
+        eval_stmt_async(
+            &action.body,
+            &self.app,
+            screen,
+            &mut working_state,
+            &locals,
+            host,
+        )
+        .await?;
 
         let new_tree = render_view(&self.app, screen, &working_state)?;
         let state_changes = diff_state(&self.state, &working_state);
@@ -565,7 +829,7 @@ impl Runtime {
             .find(|s| s.name == name)
             .ok_or_else(|| RuntimeError::UnknownState(name.to_string()))?;
 
-        let coerced = value.coerce_to(decl.ty)?;
+        let coerced = value.coerce_to(&decl.ty, &self.app)?;
         let mut working_state = self.state.clone();
         working_state.insert(name.to_string(), coerced);
 
@@ -611,9 +875,9 @@ impl Runtime {
         let mut working_state = self.state.clone();
         for decl in &screen.states {
             if let Some(shared_val) = shared.get(&decl.name)
-                && shared_val.value_type() == decl.ty
+                && let Ok(coerced) = shared_val.clone().coerce_to(&decl.ty, &self.app)
             {
-                working_state.insert(decl.name.clone(), shared_val.clone());
+                working_state.insert(decl.name.clone(), coerced);
             }
         }
 
@@ -654,11 +918,15 @@ impl Runtime {
     }
 }
 
-fn init_screen_state(screen: &Screen) -> Result<BTreeMap<String, RuntimeValue>, RuntimeError> {
+fn init_screen_state(
+    app: &App,
+    screen: &Screen,
+) -> Result<BTreeMap<String, RuntimeValue>, RuntimeError> {
     let empty = BTreeMap::new();
     let mut state = BTreeMap::new();
     for decl in &screen.states {
-        let val = eval_expr_pure(&decl.init, &empty)?.coerce_to(decl.ty)?;
+        let val = eval_expr_pure(&decl.init, app, Some(screen), &empty, 0)?
+            .coerce_to(&decl.ty, app)?;
         state.insert(decl.name.clone(), val);
     }
     Ok(state)
@@ -679,6 +947,7 @@ fn diff_state(
 
 fn diff_trees(old: &RenderNode, new: &RenderNode, patches: &mut Vec<NodePatch>) -> bool {
     if old.id != new.id
+        || old.source_id != new.source_id
         || old.kind != new.kind
         || old.active_branch != new.active_branch
         || old.children.len() != new.children.len()
@@ -705,35 +974,48 @@ fn render_view(
     screen: &Screen,
     state: &BTreeMap<String, RuntimeValue>,
 ) -> Result<RenderNode, RuntimeError> {
-    render_node(app, &screen.view, state)
+    render_node(app, screen, &screen.view, state, state, "")
 }
 
 fn render_node(
     app: &App,
+    screen: &Screen,
     node: &ViewNode,
+    env: &BTreeMap<String, RuntimeValue>,
     state: &BTreeMap<String, RuntimeValue>,
+    id_suffix: &str,
 ) -> Result<RenderNode, RuntimeError> {
+    let raw_id = node.id.clone().unwrap_or_default();
+    let (id, source_id) = if id_suffix.is_empty() {
+        (raw_id, None)
+    } else {
+        (format!("{raw_id}{id_suffix}"), Some(raw_id))
+    };
+
     let mut resolved_props = Vec::with_capacity(node.props.len());
     for prop in &node.props {
-        resolved_props.push(resolve_prop(app, prop, state)?);
+        resolved_props.push(resolve_prop(app, screen, prop, env, state)?);
     }
 
     if node.kind == ViewKind::If {
         let cond_expr = node.condition.as_ref().ok_or_else(|| {
             RuntimeError::TypeError("if view node is missing a condition".to_string())
         })?;
-        let cond_val = eval_expr_pure(cond_expr, state)?
+        let cond_val = eval_expr_pure(cond_expr, app, Some(screen), env, 0)?
             .as_bool()
-            .ok_or_else(|| RuntimeError::TypeError("if condition must evaluate to :bool".to_string()))?;
+            .ok_or_else(|| {
+                RuntimeError::TypeError("if condition must evaluate to :bool".to_string())
+            })?;
         let branch = if cond_val {
             node.children.first()
         } else {
             node.children.get(1)
         }
         .ok_or_else(|| RuntimeError::TypeError("if view node must have 2 branches".to_string()))?;
-        let rendered_branch = render_node(app, branch, state)?;
+        let rendered_branch = render_node(app, screen, branch, env, state, id_suffix)?;
         return Ok(RenderNode {
-            id: node.id.clone().unwrap_or_default(),
+            id,
+            source_id,
             kind: node.kind.as_str().to_string(),
             props: resolved_props,
             active_branch: Some(cond_val),
@@ -741,13 +1023,76 @@ fn render_node(
         });
     }
 
+    if node.kind == ViewKind::For {
+        let for_loop = node.for_loop.as_ref().ok_or_else(|| {
+            RuntimeError::TypeError("for view node is missing loop specification".to_string())
+        })?;
+        let body = node.children.first().ok_or_else(|| {
+            RuntimeError::TypeError("for view node must have 1 body child".to_string())
+        })?;
+        let items_val = eval_expr_pure(&for_loop.items, app, Some(screen), env, 0)?;
+        let RuntimeValue::List(items) = items_val else {
+            return Err(RuntimeError::TypeError(format!(
+                "for loop items must evaluate to a list, got {}",
+                items_val.type_label()
+            )));
+        };
+
+        let mut seen_keys: HashMap<String, usize> = HashMap::new();
+        let mut used_keys: HashSet<String> = HashSet::new();
+        let mut children = Vec::with_capacity(items.len());
+
+        for (idx, item_val) in items.into_iter().enumerate() {
+            let mut item_env = env.clone();
+            item_env.insert(for_loop.item_name.clone(), item_val);
+            let base_key = match &for_loop.key {
+                Some(key_expr) => eval_expr_pure(key_expr, app, Some(screen), &item_env, 0)?
+                    .to_display_string(),
+                None => idx.to_string(),
+            };
+            let unique_key = {
+                let count = seen_keys.entry(base_key.clone()).or_insert(0);
+                let mut candidate = if *count == 0 {
+                    base_key.clone()
+                } else {
+                    format!("{base_key}_{}", *count)
+                };
+                *count += 1;
+                while !used_keys.insert(candidate.clone()) {
+                    candidate = format!("{base_key}_{}", *count);
+                    *count += 1;
+                }
+                candidate
+            };
+            let child_suffix = format!("{id_suffix}#{unique_key}");
+            children.push(render_node(
+                app,
+                screen,
+                body,
+                &item_env,
+                state,
+                &child_suffix,
+            )?);
+        }
+
+        return Ok(RenderNode {
+            id,
+            source_id,
+            kind: node.kind.as_str().to_string(),
+            props: resolved_props,
+            active_branch: None,
+            children,
+        });
+    }
+
     let mut children = Vec::with_capacity(node.children.len());
     for child in &node.children {
-        children.push(render_node(app, child, state)?);
+        children.push(render_node(app, screen, child, env, state, id_suffix)?);
     }
 
     Ok(RenderNode {
-        id: node.id.clone().unwrap_or_default(),
+        id,
+        source_id,
         kind: node.kind.as_str().to_string(),
         props: resolved_props,
         active_branch: None,
@@ -757,7 +1102,9 @@ fn render_node(
 
 fn resolve_prop(
     app: &App,
+    screen: &Screen,
     prop: &PropEntry,
+    env: &BTreeMap<String, RuntimeValue>,
     state: &BTreeMap<String, RuntimeValue>,
 ) -> Result<ResolvedProp, RuntimeError> {
     let is_color_prop = matches!(prop.name.as_str(), "bg" | "color");
@@ -825,6 +1172,10 @@ fn resolve_prop(
             },
         ),
         PropValue::ActionCall { name, args } => {
+            let mut resolved_args = Vec::with_capacity(args.len());
+            for arg in args {
+                resolved_args.push(eval_expr_pure(arg, app, Some(screen), env, 0)?);
+            }
             let source = if args.is_empty() {
                 format!("(call {name})")
             } else {
@@ -832,7 +1183,10 @@ fn resolve_prop(
                 format!("(call {name} {})", formatted_args.join(" "))
             };
             (
-                ResolvedPropValue::Action { name: name.clone() },
+                ResolvedPropValue::Action {
+                    name: name.clone(),
+                    args: resolved_args,
+                },
                 PropProvenance::Expression { source },
             )
         }
@@ -844,8 +1198,8 @@ fn resolve_prop(
                 .as_str()
                 .ok_or_else(|| {
                     RuntimeError::TypeError(format!(
-                        "state '{name}' bound to :bind must be :string, got :{}",
-                        current.value_type().as_keyword()
+                        "state '{name}' bound to :bind must be :string, got {}",
+                        current.type_label()
                     ))
                 })?
                 .to_string();
@@ -860,7 +1214,7 @@ fn resolve_prop(
             )
         }
         PropValue::Expr { expr, raw_source } => {
-            let evaluated = eval_expr_pure(expr, state)?;
+            let evaluated = eval_expr_pure(expr, app, Some(screen), env, 0)?;
             let value = match evaluated {
                 RuntimeValue::Str(s) if is_color_prop => ResolvedPropValue::Color {
                     light: s.clone(),
@@ -872,6 +1226,9 @@ fn resolve_prop(
                 RuntimeValue::Bool(b) => ResolvedPropValue::Bool { value: b },
                 RuntimeValue::Unit => ResolvedPropValue::String {
                     value: String::new(),
+                },
+                other => ResolvedPropValue::String {
+                    value: other.to_display_string(),
                 },
             };
             (
@@ -897,7 +1254,76 @@ fn format_expr_brief(expr: &Expr) -> String {
         Expr::Bool(b, _) => b.to_string(),
         Expr::Str(s, _) => escape_string(s),
         Expr::Var(v, _) => v.clone(),
+        Expr::EnumConstruct {
+            enum_name,
+            variant,
+            payload: None,
+            ..
+        } => format!("{enum_name}/{variant}"),
         _ => "<expr>".to_string(),
+    }
+}
+
+fn match_pattern(
+    pattern: &Pattern,
+    value: &RuntimeValue,
+) -> Option<Option<(String, RuntimeValue)>> {
+    match pattern {
+        Pattern::Wildcard(_) => Some(None),
+        Pattern::Binding(name, _) => Some(Some((name.clone(), value.clone()))),
+        Pattern::Int(expected, _) => match value {
+            RuntimeValue::Int(actual) if actual == expected => Some(None),
+            _ => None,
+        },
+        Pattern::Bool(expected, _) => match value {
+            RuntimeValue::Bool(actual) if actual == expected => Some(None),
+            _ => None,
+        },
+        Pattern::Str(expected, _) => match value {
+            RuntimeValue::Str(actual) if actual == expected => Some(None),
+            _ => None,
+        },
+        Pattern::None(_) => match value {
+            RuntimeValue::Option(None) => Some(None),
+            _ => None,
+        },
+        Pattern::Some { inner, .. } => match value {
+            RuntimeValue::Option(Some(val)) => {
+                Some(inner.binding_name().map(|n| (n.to_string(), (**val).clone())))
+            }
+            _ => None,
+        },
+        Pattern::Ok { inner, .. } => match value {
+            RuntimeValue::Result { ok: true, value } => {
+                Some(inner.binding_name().map(|n| (n.to_string(), (**value).clone())))
+            }
+            _ => None,
+        },
+        Pattern::Err { inner, .. } => match value {
+            RuntimeValue::Result { ok: false, value } => {
+                Some(inner.binding_name().map(|n| (n.to_string(), (**value).clone())))
+            }
+            _ => None,
+        },
+        Pattern::EnumVariant {
+            enum_name,
+            variant,
+            payload: pat_payload,
+            ..
+        } => match value {
+            RuntimeValue::Enum {
+                enum_name: v_enum,
+                variant: v_var,
+                payload: v_payload,
+            } if v_enum == enum_name && v_var == variant => match (pat_payload, v_payload) {
+                (None, None) => Some(None),
+                (Some(pp), Some(val)) => {
+                    Some(pp.binding_name().map(|n| (n.to_string(), (**val).clone())))
+                }
+                _ => None,
+            },
+            _ => None,
+        },
     }
 }
 
@@ -923,13 +1349,13 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
                     .iter()
                     .find(|s| s.name == *target)
                     .ok_or_else(|| RuntimeError::UnknownState(target.clone()))?;
-                let val = eval_expr_async(value, app, state, locals, host).await?;
-                let coerced = val.coerce_to(decl.ty)?;
+                let val = eval_expr_async(value, app, screen, state, locals, host).await?;
+                let coerced = val.coerce_to(&decl.ty, app)?;
                 state.insert(target.clone(), coerced);
                 Ok(())
             }
             Stmt::Await { expr, .. } => {
-                let _ = eval_expr_async(expr, app, state, locals, host).await?;
+                let _ = eval_expr_async(expr, app, screen, state, locals, host).await?;
                 Ok(())
             }
             Stmt::If {
@@ -938,7 +1364,7 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
                 else_branch,
                 ..
             } => {
-                let c = eval_expr_async(cond, app, state, locals, host)
+                let c = eval_expr_async(cond, app, screen, state, locals, host)
                     .await?
                     .as_bool()
                     .ok_or_else(|| {
@@ -952,17 +1378,56 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
                     Ok(())
                 }
             }
+            Stmt::Let { bindings, body, .. } => {
+                let mut inner_locals = locals.clone();
+                for binding in bindings {
+                    let val =
+                        eval_expr_async(&binding.value, app, screen, state, &inner_locals, host)
+                            .await?;
+                    inner_locals.insert(binding.name.clone(), val);
+                }
+                eval_stmt_async(body, app, screen, state, &inner_locals, host).await
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                let target =
+                    eval_expr_async(scrutinee, app, screen, state, locals, host).await?;
+                for arm in arms {
+                    if let Some(binding) = match_pattern(&arm.pattern, &target) {
+                        let mut arm_locals = locals.clone();
+                        if let Some((name, val)) = binding {
+                            arm_locals.insert(name, val);
+                        }
+                        return eval_stmt_async(&arm.body, app, screen, state, &arm_locals, host)
+                            .await;
+                    }
+                }
+                Err(RuntimeError::MatchFailure)
+            }
             Stmt::Expr(expr) => {
-                let _ = eval_expr_async(expr, app, state, locals, host).await?;
+                let _ = eval_expr_async(expr, app, screen, state, locals, host).await?;
                 Ok(())
             }
         }
     })
 }
 
+fn merged_env(
+    state: &BTreeMap<String, RuntimeValue>,
+    locals: &BTreeMap<String, RuntimeValue>,
+) -> BTreeMap<String, RuntimeValue> {
+    let mut env = state.clone();
+    for (k, v) in locals {
+        env.insert(k.clone(), v.clone());
+    }
+    env
+}
+
 fn eval_expr_async<'a, H: CapabilityHost>(
     expr: &'a Expr,
     app: &'a App,
+    screen: &'a Screen,
     state: &'a BTreeMap<String, RuntimeValue>,
     locals: &'a BTreeMap<String, RuntimeValue>,
     host: &'a H,
@@ -978,15 +1443,173 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 .or_else(|| state.get(name))
                 .cloned()
                 .ok_or_else(|| RuntimeError::UnknownVariable(name.clone())),
+            Expr::ListLiteral { items, .. } => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(eval_expr_async(item, app, screen, state, locals, host).await?);
+                }
+                Ok(RuntimeValue::List(out))
+            }
+            Expr::RecordConstruct {
+                type_name, fields, ..
+            } => {
+                let rec = app.find_record(type_name).ok_or_else(|| {
+                    RuntimeError::TypeError(format!("unknown record type '{type_name}'"))
+                })?;
+                let mut map = BTreeMap::new();
+                for f in fields {
+                    let f_decl = rec.find_field(&f.name).ok_or_else(|| {
+                        RuntimeError::InvalidField {
+                            record: type_name.clone(),
+                            field: f.name.clone(),
+                        }
+                    })?;
+                    let val = eval_expr_async(&f.value, app, screen, state, locals, host)
+                        .await?
+                        .coerce_to(&f_decl.ty, app)?;
+                    map.insert(f.name.clone(), val);
+                }
+                Ok(RuntimeValue::Record {
+                    type_name: rec.name.clone(),
+                    fields: map,
+                })
+            }
+            Expr::FieldAccess { target, field, .. } => {
+                let val = eval_expr_async(target, app, screen, state, locals, host).await?;
+                match val {
+                    RuntimeValue::Record { type_name, fields } => {
+                        fields.get(field).cloned().ok_or(RuntimeError::InvalidField {
+                            record: type_name,
+                            field: field.clone(),
+                        })
+                    }
+                    other => Err(RuntimeError::TypeError(format!(
+                        "cannot access field '{field}' on {}",
+                        other.type_label()
+                    ))),
+                }
+            }
+            Expr::RecordUpdate { base, updates, .. } => {
+                let val = eval_expr_async(base, app, screen, state, locals, host).await?;
+                let RuntimeValue::Record {
+                    type_name,
+                    mut fields,
+                } = val
+                else {
+                    return Err(RuntimeError::TypeError(format!(
+                        "with expects a record, got {}",
+                        val.type_label()
+                    )));
+                };
+                let rec = app.find_record(&type_name).ok_or_else(|| {
+                    RuntimeError::TypeError(format!("unknown record type '{type_name}'"))
+                })?;
+                for u in updates {
+                    let f_decl = rec.find_field(&u.name).ok_or_else(|| {
+                        RuntimeError::InvalidField {
+                            record: type_name.clone(),
+                            field: u.name.clone(),
+                        }
+                    })?;
+                    let v = eval_expr_async(&u.value, app, screen, state, locals, host)
+                        .await?
+                        .coerce_to(&f_decl.ty, app)?;
+                    fields.insert(u.name.clone(), v);
+                }
+                Ok(RuntimeValue::Record { type_name, fields })
+            }
+            Expr::EnumConstruct {
+                enum_name,
+                variant,
+                payload,
+                ..
+            } => {
+                let en = app.find_enum(enum_name).ok_or_else(|| {
+                    RuntimeError::TypeError(format!("unknown enum type '{enum_name}'"))
+                })?;
+                let v_decl = en.find_variant(variant).ok_or_else(|| {
+                    RuntimeError::InvalidVariant {
+                        enum_name: enum_name.clone(),
+                        variant: variant.clone(),
+                    }
+                })?;
+                let eval_payload = match (&v_decl.payload, payload) {
+                    (None, None) => None,
+                    (Some(ty), Some(p)) => Some(Box::new(
+                        eval_expr_async(p, app, screen, state, locals, host)
+                            .await?
+                            .coerce_to(ty, app)?,
+                    )),
+                    _ => {
+                        return Err(RuntimeError::TypeError(format!(
+                            "payload mismatch for enum variant '{enum_name}/{variant}'"
+                        )));
+                    }
+                };
+                Ok(RuntimeValue::Enum {
+                    enum_name: en.name.clone(),
+                    variant: v_decl.name.clone(),
+                    payload: eval_payload,
+                })
+            }
+            Expr::Some(inner, _) => {
+                let v = eval_expr_async(inner, app, screen, state, locals, host).await?;
+                Ok(RuntimeValue::Option(Some(Box::new(v))))
+            }
+            Expr::None { .. } => Ok(RuntimeValue::Option(None)),
+            Expr::Ok(inner, _) => {
+                let v = eval_expr_async(inner, app, screen, state, locals, host).await?;
+                Ok(RuntimeValue::Result {
+                    ok: true,
+                    value: Box::new(v),
+                })
+            }
+            Expr::Err(inner, _) => {
+                let v = eval_expr_async(inner, app, screen, state, locals, host).await?;
+                Ok(RuntimeValue::Result {
+                    ok: false,
+                    value: Box::new(v),
+                })
+            }
+            Expr::Let { bindings, body, .. } => {
+                let mut inner_locals = locals.clone();
+                for binding in bindings {
+                    let val =
+                        eval_expr_async(&binding.value, app, screen, state, &inner_locals, host)
+                            .await?;
+                    inner_locals.insert(binding.name.clone(), val);
+                }
+                eval_expr_async(body, app, screen, state, &inner_locals, host).await
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                let target =
+                    eval_expr_async(scrutinee, app, screen, state, locals, host).await?;
+                for arm in arms {
+                    if let Some(binding) = match_pattern(&arm.pattern, &target) {
+                        let mut arm_locals = locals.clone();
+                        if let Some((name, val)) = binding {
+                            arm_locals.insert(name, val);
+                        }
+                        return eval_expr_async(&arm.body, app, screen, state, &arm_locals, host)
+                            .await;
+                    }
+                }
+                Err(RuntimeError::MatchFailure)
+            }
+            Expr::Lambda { .. } => Err(RuntimeError::TypeError(
+                "lambda can only be passed to higher-order pure functions".to_string(),
+            )),
             Expr::Unary { op, expr, .. } => {
-                let val = eval_expr_async(expr, app, state, locals, host).await?;
+                let val = eval_expr_async(expr, app, screen, state, locals, host).await?;
                 eval_unary(*op, val)
             }
             Expr::Binary {
                 op, left, right, ..
             } => match op {
                 BinaryOp::And => {
-                    let l = eval_expr_async(left, app, state, locals, host)
+                    let l = eval_expr_async(left, app, screen, state, locals, host)
                         .await?
                         .as_bool()
                         .ok_or_else(|| {
@@ -995,7 +1618,7 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                     if !l {
                         return Ok(RuntimeValue::Bool(false));
                     }
-                    let r = eval_expr_async(right, app, state, locals, host)
+                    let r = eval_expr_async(right, app, screen, state, locals, host)
                         .await?
                         .as_bool()
                         .ok_or_else(|| {
@@ -1004,7 +1627,7 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                     Ok(RuntimeValue::Bool(r))
                 }
                 BinaryOp::Or => {
-                    let l = eval_expr_async(left, app, state, locals, host)
+                    let l = eval_expr_async(left, app, screen, state, locals, host)
                         .await?
                         .as_bool()
                         .ok_or_else(|| {
@@ -1013,7 +1636,7 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                     if l {
                         return Ok(RuntimeValue::Bool(true));
                     }
-                    let r = eval_expr_async(right, app, state, locals, host)
+                    let r = eval_expr_async(right, app, screen, state, locals, host)
                         .await?
                         .as_bool()
                         .ok_or_else(|| {
@@ -1022,15 +1645,15 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                     Ok(RuntimeValue::Bool(r))
                 }
                 _ => {
-                    let lv = eval_expr_async(left, app, state, locals, host).await?;
-                    let rv = eval_expr_async(right, app, state, locals, host).await?;
+                    let lv = eval_expr_async(left, app, screen, state, locals, host).await?;
+                    let rv = eval_expr_async(right, app, screen, state, locals, host).await?;
                     eval_binary(*op, lv, rv)
                 }
             },
             Expr::StrConcat { args, .. } => {
                 let mut out = String::new();
                 for arg in args {
-                    let v = eval_expr_async(arg, app, state, locals, host).await?;
+                    let v = eval_expr_async(arg, app, screen, state, locals, host).await?;
                     out.push_str(&v.to_display_string());
                 }
                 Ok(RuntimeValue::Str(out))
@@ -1041,16 +1664,16 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 else_expr,
                 ..
             } => {
-                let c = eval_expr_async(cond, app, state, locals, host)
+                let c = eval_expr_async(cond, app, screen, state, locals, host)
                     .await?
                     .as_bool()
                     .ok_or_else(|| {
                         RuntimeError::TypeError("if condition must evaluate to :bool".to_string())
                     })?;
                 if c {
-                    eval_expr_async(then_expr, app, state, locals, host).await
+                    eval_expr_async(then_expr, app, screen, state, locals, host).await
                 } else {
-                    eval_expr_async(else_expr, app, state, locals, host).await
+                    eval_expr_async(else_expr, app, screen, state, locals, host).await
                 }
             }
             Expr::CallCapability {
@@ -1061,66 +1684,1133 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 }
                 let mut eval_args = Vec::with_capacity(args.len());
                 for arg in args {
-                    eval_args.push(eval_expr_async(arg, app, state, locals, host).await?);
+                    eval_args.push(eval_expr_async(arg, app, screen, state, locals, host).await?);
                 }
                 host.invoke(capability, &eval_args).await
             }
-            Expr::CallUnknown { name, .. } => Err(RuntimeError::UnknownFunction(name.clone())),
+            Expr::Call { name, args, .. } => {
+                if is_builtin_pure_fn(name) {
+                    // Higher-order built-ins run their callbacks strictly purely, while non-callback
+                    // arguments can be evaluated in the action's async context first.
+                    eval_builtin_pure_async(name, args, app, screen, state, locals, host).await
+                } else if let Some((_, fn_decl)) = app.resolve_function(Some(screen), name) {
+                    let mut eval_args = Vec::with_capacity(args.len());
+                    for arg in args {
+                        eval_args
+                            .push(eval_expr_async(arg, app, screen, state, locals, host).await?);
+                    }
+                    invoke_fn_decl(fn_decl, &eval_args, app, Some(screen), 0)
+                } else {
+                    Err(RuntimeError::UnknownFunction(name.clone()))
+                }
+            }
         }
     })
 }
 
+async fn eval_builtin_pure_async<H: CapabilityHost>(
+    name: &str,
+    args: &[Expr],
+    app: &App,
+    screen: &Screen,
+    state: &BTreeMap<String, RuntimeValue>,
+    locals: &BTreeMap<String, RuntimeValue>,
+    host: &H,
+) -> Result<RuntimeValue, RuntimeError> {
+    match name {
+        "map" | "filter" | "sort-by" | "sort-by-desc" | "find" | "any?" | "all?" | "map-ok"
+        | "map-err" | "map-some" | "and-then" => {
+            if args.len() != 2 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: name.to_string(),
+                    expected: 2,
+                    got: args.len(),
+                });
+            }
+            let first = eval_expr_async(&args[0], app, screen, state, locals, host).await?;
+            let pure_env = merged_env(state, locals);
+            eval_unary_hof(name, first, &args[1], app, Some(screen), &pure_env, 0)
+        }
+        "fold" => {
+            if args.len() != 3 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: name.to_string(),
+                    expected: 3,
+                    got: args.len(),
+                });
+            }
+            let xs = eval_expr_async(&args[0], app, screen, state, locals, host).await?;
+            let init = eval_expr_async(&args[1], app, screen, state, locals, host).await?;
+            let pure_env = merged_env(state, locals);
+            eval_fold_hof(xs, init, &args[2], app, Some(screen), &pure_env, 0)
+        }
+        _ => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval_expr_async(a, app, screen, state, locals, host).await?);
+            }
+            eval_first_order_builtin(name, vals)
+        }
+    }
+}
+
+fn invoke_fn_decl(
+    fn_decl: &FnDecl,
+    args: &[RuntimeValue],
+    app: &App,
+    screen: Option<&Screen>,
+    depth: usize,
+) -> Result<RuntimeValue, RuntimeError> {
+    if depth >= MAX_PURE_CALL_DEPTH {
+        return Err(RuntimeError::RecursionLimitExceeded(fn_decl.name.clone()));
+    }
+    if args.len() != fn_decl.params.len() {
+        return Err(RuntimeError::ArityMismatch {
+            action: fn_decl.name.clone(),
+            expected: fn_decl.params.len(),
+            got: args.len(),
+        });
+    }
+    // Pure functions receive a fresh isolated environment containing ONLY their explicit parameters.
+    let mut fn_env = BTreeMap::new();
+    for (param, arg) in fn_decl.params.iter().zip(args.iter()) {
+        let coerced = arg.clone().coerce_to(&param.ty, app)?;
+        fn_env.insert(param.name.clone(), coerced);
+    }
+    let result = eval_expr_pure(&fn_decl.body, app, screen, &fn_env, depth + 1)?;
+    result.coerce_to(&fn_decl.ret_ty, app)
+}
+
+fn invoke_unary_callback(
+    cb: &Expr,
+    arg: RuntimeValue,
+    app: &App,
+    screen: Option<&Screen>,
+    env: &BTreeMap<String, RuntimeValue>,
+    depth: usize,
+) -> Result<RuntimeValue, RuntimeError> {
+    match cb {
+        Expr::Lambda { params, body, .. } => {
+            if params.len() != 1 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "<lambda>".to_string(),
+                    expected: 1,
+                    got: params.len(),
+                });
+            }
+            let val = match &params[0].ty {
+                Some(ty) => arg.coerce_to(ty, app)?,
+                None => arg,
+            };
+            let mut body_env = env.clone();
+            body_env.insert(params[0].name.clone(), val);
+            eval_expr_pure(body, app, screen, &body_env, depth + 1)
+        }
+        Expr::Var(fn_name, _) => {
+            let Some((_, fn_decl)) = app.resolve_function(screen, fn_name) else {
+                return Err(RuntimeError::FunctionNotFound(fn_name.clone()));
+            };
+            invoke_fn_decl(fn_decl, &[arg], app, screen, depth)
+        }
+        _ => Err(RuntimeError::TypeError(
+            "higher-order callback must be a pure lambda or pure function name".to_string(),
+        )),
+    }
+}
+
+fn invoke_binary_callback(
+    cb: &Expr,
+    arg1: RuntimeValue,
+    arg2: RuntimeValue,
+    app: &App,
+    screen: Option<&Screen>,
+    env: &BTreeMap<String, RuntimeValue>,
+    depth: usize,
+) -> Result<RuntimeValue, RuntimeError> {
+    match cb {
+        Expr::Lambda { params, body, .. } => {
+            if params.len() != 2 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "<lambda>".to_string(),
+                    expected: 2,
+                    got: params.len(),
+                });
+            }
+            let v1 = match &params[0].ty {
+                Some(ty) => arg1.coerce_to(ty, app)?,
+                None => arg1,
+            };
+            let v2 = match &params[1].ty {
+                Some(ty) => arg2.coerce_to(ty, app)?,
+                None => arg2,
+            };
+            let mut body_env = env.clone();
+            body_env.insert(params[0].name.clone(), v1);
+            body_env.insert(params[1].name.clone(), v2);
+            eval_expr_pure(body, app, screen, &body_env, depth + 1)
+        }
+        Expr::Var(fn_name, _) => {
+            let Some((_, fn_decl)) = app.resolve_function(screen, fn_name) else {
+                return Err(RuntimeError::FunctionNotFound(fn_name.clone()));
+            };
+            invoke_fn_decl(fn_decl, &[arg1, arg2], app, screen, depth)
+        }
+        _ => Err(RuntimeError::TypeError(
+            "fold callback must be a pure lambda or pure function name".to_string(),
+        )),
+    }
+}
+
+fn eval_unary_hof(
+    name: &str,
+    first: RuntimeValue,
+    cb: &Expr,
+    app: &App,
+    screen: Option<&Screen>,
+    env: &BTreeMap<String, RuntimeValue>,
+    depth: usize,
+) -> Result<RuntimeValue, RuntimeError> {
+    match name {
+        "map" => {
+            let RuntimeValue::List(items) = first else {
+                return Err(RuntimeError::TypeError(format!(
+                    "map expects (list T), got {}",
+                    first.type_label()
+                )));
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(invoke_unary_callback(cb, item, app, screen, env, depth)?);
+            }
+            Ok(RuntimeValue::List(out))
+        }
+        "filter" => {
+            let RuntimeValue::List(items) = first else {
+                return Err(RuntimeError::TypeError(format!(
+                    "filter expects (list T), got {}",
+                    first.type_label()
+                )));
+            };
+            let mut out = Vec::new();
+            for item in items {
+                let keep = invoke_unary_callback(cb, item.clone(), app, screen, env, depth)?
+                    .as_bool()
+                    .ok_or_else(|| {
+                        RuntimeError::TypeError("filter predicate must return :bool".to_string())
+                    })?;
+                if keep {
+                    out.push(item);
+                }
+            }
+            Ok(RuntimeValue::List(out))
+        }
+        "find" => {
+            let RuntimeValue::List(items) = first else {
+                return Err(RuntimeError::TypeError(format!(
+                    "find expects (list T), got {}",
+                    first.type_label()
+                )));
+            };
+            for item in items {
+                let matched = invoke_unary_callback(cb, item.clone(), app, screen, env, depth)?
+                    .as_bool()
+                    .ok_or_else(|| {
+                        RuntimeError::TypeError("find predicate must return :bool".to_string())
+                    })?;
+                if matched {
+                    return Ok(RuntimeValue::Option(Some(Box::new(item))));
+                }
+            }
+            Ok(RuntimeValue::Option(None))
+        }
+        "any?" => {
+            let RuntimeValue::List(items) = first else {
+                return Err(RuntimeError::TypeError(format!(
+                    "any? expects (list T), got {}",
+                    first.type_label()
+                )));
+            };
+            for item in items {
+                let matched = invoke_unary_callback(cb, item, app, screen, env, depth)?
+                    .as_bool()
+                    .ok_or_else(|| {
+                        RuntimeError::TypeError("any? predicate must return :bool".to_string())
+                    })?;
+                if matched {
+                    return Ok(RuntimeValue::Bool(true));
+                }
+            }
+            Ok(RuntimeValue::Bool(false))
+        }
+        "all?" => {
+            let RuntimeValue::List(items) = first else {
+                return Err(RuntimeError::TypeError(format!(
+                    "all? expects (list T), got {}",
+                    first.type_label()
+                )));
+            };
+            for item in items {
+                let matched = invoke_unary_callback(cb, item, app, screen, env, depth)?
+                    .as_bool()
+                    .ok_or_else(|| {
+                        RuntimeError::TypeError("all? predicate must return :bool".to_string())
+                    })?;
+                if !matched {
+                    return Ok(RuntimeValue::Bool(false));
+                }
+            }
+            Ok(RuntimeValue::Bool(true))
+        }
+        "sort-by" | "sort-by-desc" => {
+            let RuntimeValue::List(items) = first else {
+                return Err(RuntimeError::TypeError(format!(
+                    "{name} expects (list T), got {}",
+                    first.type_label()
+                )));
+            };
+            let mut keyed: Vec<(RuntimeValue, RuntimeValue)> = Vec::with_capacity(items.len());
+            for item in items {
+                let key = invoke_unary_callback(cb, item.clone(), app, screen, env, depth)?;
+                keyed.push((item, key));
+            }
+            let desc = name == "sort-by-desc";
+            let mut sort_err: Option<RuntimeError> = None;
+            keyed.sort_by(|(_, ka), (_, kb)| {
+                match compare_sort_keys(ka, kb) {
+                    Ok(ord) => {
+                        if desc {
+                            ord.reverse()
+                        } else {
+                            ord
+                        }
+                    }
+                    Err(e) => {
+                        if sort_err.is_none() {
+                            sort_err = Some(e);
+                        }
+                        Ordering::Equal
+                    }
+                }
+            });
+            if let Some(err) = sort_err {
+                return Err(err);
+            }
+            Ok(RuntimeValue::List(
+                keyed.into_iter().map(|(item, _)| item).collect(),
+            ))
+        }
+        "map-ok" => match first {
+            RuntimeValue::Result { ok: true, value } => {
+                let next = invoke_unary_callback(cb, *value, app, screen, env, depth)?;
+                Ok(RuntimeValue::Result {
+                    ok: true,
+                    value: Box::new(next),
+                })
+            }
+            err @ RuntimeValue::Result { ok: false, .. } => Ok(err),
+            other => Err(RuntimeError::TypeError(format!(
+                "map-ok expects (result T E), got {}",
+                other.type_label()
+            ))),
+        },
+        "map-err" => match first {
+            ok @ RuntimeValue::Result { ok: true, .. } => Ok(ok),
+            RuntimeValue::Result { ok: false, value } => {
+                let next = invoke_unary_callback(cb, *value, app, screen, env, depth)?;
+                Ok(RuntimeValue::Result {
+                    ok: false,
+                    value: Box::new(next),
+                })
+            }
+            other => Err(RuntimeError::TypeError(format!(
+                "map-err expects (result T E), got {}",
+                other.type_label()
+            ))),
+        },
+        "map-some" => match first {
+            RuntimeValue::Option(Some(val)) => {
+                let next = invoke_unary_callback(cb, *val, app, screen, env, depth)?;
+                Ok(RuntimeValue::Option(Some(Box::new(next))))
+            }
+            RuntimeValue::Option(None) => Ok(RuntimeValue::Option(None)),
+            other => Err(RuntimeError::TypeError(format!(
+                "map-some expects (option T), got {}",
+                other.type_label()
+            ))),
+        },
+        "and-then" => match first {
+            RuntimeValue::Result { ok: true, value } => {
+                invoke_unary_callback(cb, *value, app, screen, env, depth)
+            }
+            err @ RuntimeValue::Result { ok: false, .. } => Ok(err),
+            RuntimeValue::Option(Some(val)) => {
+                invoke_unary_callback(cb, *val, app, screen, env, depth)
+            }
+            RuntimeValue::Option(None) => Ok(RuntimeValue::Option(None)),
+            other => Err(RuntimeError::TypeError(format!(
+                "and-then expects (result T E) or (option T), got {}",
+                other.type_label()
+            ))),
+        },
+        other => Err(RuntimeError::UnknownFunction(other.to_string())),
+    }
+}
+
+fn eval_fold_hof(
+    xs: RuntimeValue,
+    init: RuntimeValue,
+    cb: &Expr,
+    app: &App,
+    screen: Option<&Screen>,
+    env: &BTreeMap<String, RuntimeValue>,
+    depth: usize,
+) -> Result<RuntimeValue, RuntimeError> {
+    let RuntimeValue::List(items) = xs else {
+        return Err(RuntimeError::TypeError(format!(
+            "fold expects (list T), got {}",
+            xs.type_label()
+        )));
+    };
+    let mut acc = init;
+    for item in items {
+        acc = invoke_binary_callback(cb, acc, item, app, screen, env, depth)?;
+    }
+    Ok(acc)
+}
+
+fn eval_first_order_builtin(
+    name: &str,
+    mut args: Vec<RuntimeValue>,
+) -> Result<RuntimeValue, RuntimeError> {
+    match name {
+        "abs" => match args.pop() {
+            Some(RuntimeValue::Int(i)) => Ok(RuntimeValue::Int(i.wrapping_abs())),
+            Some(RuntimeValue::Float(f)) => Ok(RuntimeValue::Float(f.abs())),
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "abs expects numeric value, got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "abs".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "min" | "max" => {
+            if args.len() != 2 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: name.to_string(),
+                    expected: 2,
+                    got: args.len(),
+                });
+            }
+            let b = args.pop().unwrap();
+            let a = args.pop().unwrap();
+            match (a, b) {
+                (RuntimeValue::Int(x), RuntimeValue::Int(y)) => Ok(RuntimeValue::Int(if name == "min" {
+                    x.min(y)
+                } else {
+                    x.max(y)
+                })),
+                (x, y) => match (x.as_f64(), y.as_f64()) {
+                    (Some(xf), Some(yf)) => Ok(RuntimeValue::Float(if name == "min" {
+                        xf.min(yf)
+                    } else {
+                        xf.max(yf)
+                    })),
+                    _ => Err(RuntimeError::TypeError(format!(
+                        "{name} expects numeric operands"
+                    ))),
+                },
+            }
+        }
+        "clamp" => {
+            if args.len() != 3 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "clamp".to_string(),
+                    expected: 3,
+                    got: args.len(),
+                });
+            }
+            let hi = args.pop().unwrap();
+            let lo = args.pop().unwrap();
+            let x = args.pop().unwrap();
+            match (x, lo, hi) {
+                (RuntimeValue::Int(xv), RuntimeValue::Int(lov), RuntimeValue::Int(hiv)) => {
+                    Ok(RuntimeValue::Int(xv.max(lov).min(hiv)))
+                }
+                (xv, lov, hiv) => match (xv.as_f64(), lov.as_f64(), hiv.as_f64()) {
+                    (Some(xf), Some(lf), Some(hf)) => Ok(RuntimeValue::Float(xf.max(lf).min(hf))),
+                    _ => Err(RuntimeError::TypeError(
+                        "clamp expects numeric operands".to_string(),
+                    )),
+                },
+            }
+        }
+        "to-float" => match args.pop() {
+            Some(v) => match v.as_f64() {
+                Some(f) => Ok(RuntimeValue::Float(f)),
+                None => Err(RuntimeError::TypeError(format!(
+                    "to-float expects numeric value, got {}",
+                    v.type_label()
+                ))),
+            },
+            None => Err(RuntimeError::ArityMismatch {
+                action: "to-float".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "to-int" => match args.pop() {
+            Some(RuntimeValue::Int(i)) => Ok(RuntimeValue::Int(i)),
+            Some(RuntimeValue::Float(f)) => Ok(RuntimeValue::Int(f.trunc() as i64)),
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "to-int expects numeric value, got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "to-int".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "trim" => match args.pop() {
+            Some(RuntimeValue::Str(s)) => Ok(RuntimeValue::Str(s.trim().to_string())),
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "trim expects :string, got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "trim".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "lower" => match args.pop() {
+            Some(RuntimeValue::Str(s)) => Ok(RuntimeValue::Str(s.to_lowercase())),
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "lower expects :string, got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "lower".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "upper" => match args.pop() {
+            Some(RuntimeValue::Str(s)) => Ok(RuntimeValue::Str(s.to_uppercase())),
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "upper expects :string, got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "upper".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "starts-with?" | "ends-with?" => {
+            if args.len() != 2 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: name.to_string(),
+                    expected: 2,
+                    got: args.len(),
+                });
+            }
+            let pat = args.pop().unwrap();
+            let s = args.pop().unwrap();
+            match (s, pat) {
+                (RuntimeValue::Str(sv), RuntimeValue::Str(pv)) => Ok(RuntimeValue::Bool(
+                    if name == "starts-with?" {
+                        sv.starts_with(&pv)
+                    } else {
+                        sv.ends_with(&pv)
+                    },
+                )),
+                _ => Err(RuntimeError::TypeError(format!(
+                    "{name} expects (:string, :string)"
+                ))),
+            }
+        }
+        "contains?" => {
+            if args.len() != 2 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "contains?".to_string(),
+                    expected: 2,
+                    got: args.len(),
+                });
+            }
+            let needle = args.pop().unwrap();
+            let haystack = args.pop().unwrap();
+            match (haystack, needle) {
+                (RuntimeValue::Str(s), RuntimeValue::Str(sub)) => {
+                    Ok(RuntimeValue::Bool(s.contains(&sub)))
+                }
+                (RuntimeValue::List(items), item) => Ok(RuntimeValue::Bool(
+                    items.iter().any(|x| runtime_values_equal(x, &item)),
+                )),
+                (h, _) => Err(RuntimeError::TypeError(format!(
+                    "contains? expects :string or (list T), got {}",
+                    h.type_label()
+                ))),
+            }
+        }
+        "replace" => {
+            if args.len() != 3 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "replace".to_string(),
+                    expected: 3,
+                    got: args.len(),
+                });
+            }
+            let to = args.pop().unwrap();
+            let from = args.pop().unwrap();
+            let s = args.pop().unwrap();
+            match (s, from, to) {
+                (RuntimeValue::Str(sv), RuntimeValue::Str(fv), RuntimeValue::Str(tv)) => {
+                    Ok(RuntimeValue::Str(sv.replace(&fv, &tv)))
+                }
+                _ => Err(RuntimeError::TypeError(
+                    "replace expects (:string, :string, :string)".to_string(),
+                )),
+            }
+        }
+        "split" => {
+            if args.len() != 2 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "split".to_string(),
+                    expected: 2,
+                    got: args.len(),
+                });
+            }
+            let sep = args.pop().unwrap();
+            let s = args.pop().unwrap();
+            match (s, sep) {
+                (RuntimeValue::Str(sv), RuntimeValue::Str(sepv)) => {
+                    let parts = sv
+                        .split(&sepv)
+                        .map(|p| RuntimeValue::Str(p.to_string()))
+                        .collect();
+                    Ok(RuntimeValue::List(parts))
+                }
+                _ => Err(RuntimeError::TypeError(
+                    "split expects (:string, :string)".to_string(),
+                )),
+            }
+        }
+        "join" => {
+            if args.len() != 2 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "join".to_string(),
+                    expected: 2,
+                    got: args.len(),
+                });
+            }
+            let sep = args.pop().unwrap();
+            let xs = args.pop().unwrap();
+            match (xs, sep) {
+                (RuntimeValue::List(items), RuntimeValue::Str(sepv)) => {
+                    let mut parts = Vec::with_capacity(items.len());
+                    for item in items {
+                        match item {
+                            RuntimeValue::Str(s) => parts.push(s),
+                            other => {
+                                return Err(RuntimeError::TypeError(format!(
+                                    "join expects (list :string), got element {}",
+                                    other.type_label()
+                                )));
+                            }
+                        }
+                    }
+                    Ok(RuntimeValue::Str(parts.join(&sepv)))
+                }
+                _ => Err(RuntimeError::TypeError(
+                    "join expects ((list :string), :string)".to_string(),
+                )),
+            }
+        }
+        "parse-int" => match args.pop() {
+            Some(RuntimeValue::Str(s)) => match s.trim().parse::<i64>() {
+                Ok(n) => Ok(RuntimeValue::ok(RuntimeValue::Int(n))),
+                Err(_) => Ok(RuntimeValue::err(RuntimeValue::Str(format!(
+                    "invalid integer: {}",
+                    s.trim()
+                )))),
+            },
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "parse-int expects :string, got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "parse-int".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "parse-float" => match args.pop() {
+            Some(RuntimeValue::Str(s)) => match s.trim().parse::<f64>() {
+                Ok(f) if f.is_finite() => Ok(RuntimeValue::ok(RuntimeValue::Float(f))),
+                _ => Ok(RuntimeValue::err(RuntimeValue::Str(format!(
+                    "invalid float: {}",
+                    s.trim()
+                )))),
+            },
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "parse-float expects :string, got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "parse-float".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "len" => match args.pop() {
+            Some(RuntimeValue::Str(s)) => Ok(RuntimeValue::Int(s.chars().count() as i64)),
+            Some(RuntimeValue::List(xs)) => Ok(RuntimeValue::Int(xs.len() as i64)),
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "len expects :string or (list T), got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "len".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "empty?" => match args.pop() {
+            Some(RuntimeValue::Str(s)) => Ok(RuntimeValue::Bool(s.is_empty())),
+            Some(RuntimeValue::List(xs)) => Ok(RuntimeValue::Bool(xs.is_empty())),
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "empty? expects :string or (list T), got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "empty?".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "first" => match args.pop() {
+            Some(RuntimeValue::List(xs)) => Ok(RuntimeValue::Option(
+                xs.into_iter().next().map(Box::new),
+            )),
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "first expects (list T), got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "first".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "last" => match args.pop() {
+            Some(RuntimeValue::List(xs)) => Ok(RuntimeValue::Option(
+                xs.into_iter().last().map(Box::new),
+            )),
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "last expects (list T), got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "last".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "nth" => {
+            if args.len() != 2 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "nth".to_string(),
+                    expected: 2,
+                    got: args.len(),
+                });
+            }
+            let idx = args.pop().unwrap();
+            let xs = args.pop().unwrap();
+            match (xs, idx) {
+                (RuntimeValue::List(items), RuntimeValue::Int(i)) => {
+                    if i < 0 {
+                        Ok(RuntimeValue::Option(None))
+                    } else {
+                        Ok(RuntimeValue::Option(
+                            items.get(i as usize).cloned().map(Box::new),
+                        ))
+                    }
+                }
+                _ => Err(RuntimeError::TypeError(
+                    "nth expects ((list T), :int)".to_string(),
+                )),
+            }
+        }
+        "append" => {
+            if args.len() != 2 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "append".to_string(),
+                    expected: 2,
+                    got: args.len(),
+                });
+            }
+            let item = args.pop().unwrap();
+            let xs = args.pop().unwrap();
+            let RuntimeValue::List(mut items) = xs else {
+                return Err(RuntimeError::TypeError(format!(
+                    "append expects (list T), got {}",
+                    xs.type_label()
+                )));
+            };
+            items.push(item);
+            Ok(RuntimeValue::List(items))
+        }
+        "concat" => {
+            if args.len() != 2 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "concat".to_string(),
+                    expected: 2,
+                    got: args.len(),
+                });
+            }
+            let ys = args.pop().unwrap();
+            let xs = args.pop().unwrap();
+            match (xs, ys) {
+                (RuntimeValue::List(mut a), RuntimeValue::List(b)) => {
+                    a.extend(b);
+                    Ok(RuntimeValue::List(a))
+                }
+                _ => Err(RuntimeError::TypeError(
+                    "concat expects ((list T), (list T))".to_string(),
+                )),
+            }
+        }
+        "reverse" => match args.pop() {
+            Some(RuntimeValue::List(mut xs)) => {
+                xs.reverse();
+                Ok(RuntimeValue::List(xs))
+            }
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "reverse expects (list T), got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "reverse".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "take" | "drop" => {
+            if args.len() != 2 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: name.to_string(),
+                    expected: 2,
+                    got: args.len(),
+                });
+            }
+            let n = args.pop().unwrap();
+            let xs = args.pop().unwrap();
+            match (xs, n) {
+                (RuntimeValue::List(items), RuntimeValue::Int(count)) => {
+                    let k = count.max(0) as usize;
+                    let out = if name == "take" {
+                        items.into_iter().take(k).collect()
+                    } else {
+                        items.into_iter().skip(k).collect()
+                    };
+                    Ok(RuntimeValue::List(out))
+                }
+                _ => Err(RuntimeError::TypeError(format!(
+                    "{name} expects ((list T), :int)"
+                ))),
+            }
+        }
+        "is-ok" => match args.pop() {
+            Some(RuntimeValue::Result { ok, .. }) => Ok(RuntimeValue::Bool(ok)),
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "is-ok expects (result T E), got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "is-ok".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "is-err" => match args.pop() {
+            Some(RuntimeValue::Result { ok, .. }) => Ok(RuntimeValue::Bool(!ok)),
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "is-err expects (result T E), got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "is-err".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "is-some" => match args.pop() {
+            Some(RuntimeValue::Option(opt)) => Ok(RuntimeValue::Bool(opt.is_some())),
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "is-some expects (option T), got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "is-some".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "is-none" => match args.pop() {
+            Some(RuntimeValue::Option(opt)) => Ok(RuntimeValue::Bool(opt.is_none())),
+            Some(other) => Err(RuntimeError::TypeError(format!(
+                "is-none expects (option T), got {}",
+                other.type_label()
+            ))),
+            None => Err(RuntimeError::ArityMismatch {
+                action: "is-none".to_string(),
+                expected: 1,
+                got: 0,
+            }),
+        },
+        "unwrap-or" => {
+            if args.len() != 2 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "unwrap-or".to_string(),
+                    expected: 2,
+                    got: args.len(),
+                });
+            }
+            let default = args.pop().unwrap();
+            let container = args.pop().unwrap();
+            match container {
+                RuntimeValue::Option(Some(v)) => Ok(*v),
+                RuntimeValue::Option(None) => Ok(default),
+                RuntimeValue::Result { ok: true, value } => Ok(*value),
+                RuntimeValue::Result { ok: false, .. } => Ok(default),
+                other => Err(RuntimeError::TypeError(format!(
+                    "unwrap-or expects (option T) or (result T E), got {}",
+                    other.type_label()
+                ))),
+            }
+        }
+        other => Err(RuntimeError::UnknownFunction(other.to_string())),
+    }
+}
+
 fn eval_expr_pure(
     expr: &Expr,
-    state: &BTreeMap<String, RuntimeValue>,
+    app: &App,
+    screen: Option<&Screen>,
+    env: &BTreeMap<String, RuntimeValue>,
+    depth: usize,
 ) -> Result<RuntimeValue, RuntimeError> {
     match expr {
         Expr::Int(i, _) => Ok(RuntimeValue::Int(*i)),
         Expr::Float(f, _) => Ok(RuntimeValue::Float(*f)),
         Expr::Bool(b, _) => Ok(RuntimeValue::Bool(*b)),
         Expr::Str(s, _) => Ok(RuntimeValue::Str(s.clone())),
-        Expr::Var(name, _) => state
+        Expr::Var(name, _) => env
             .get(name)
             .cloned()
             .ok_or_else(|| RuntimeError::UnknownVariable(name.clone())),
-        Expr::Unary { op, expr, .. } => eval_unary(*op, eval_expr_pure(expr, state)?),
+        Expr::ListLiteral { items, .. } => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(eval_expr_pure(item, app, screen, env, depth)?);
+            }
+            Ok(RuntimeValue::List(out))
+        }
+        Expr::RecordConstruct {
+            type_name, fields, ..
+        } => {
+            let rec = app.find_record(type_name).ok_or_else(|| {
+                RuntimeError::TypeError(format!("unknown record type '{type_name}'"))
+            })?;
+            let mut map = BTreeMap::new();
+            for f in fields {
+                let f_decl = rec.find_field(&f.name).ok_or_else(|| {
+                    RuntimeError::InvalidField {
+                        record: type_name.clone(),
+                        field: f.name.clone(),
+                    }
+                })?;
+                let val = eval_expr_pure(&f.value, app, screen, env, depth)?
+                    .coerce_to(&f_decl.ty, app)?;
+                map.insert(f.name.clone(), val);
+            }
+            Ok(RuntimeValue::Record {
+                type_name: rec.name.clone(),
+                fields: map,
+            })
+        }
+        Expr::FieldAccess { target, field, .. } => {
+            let val = eval_expr_pure(target, app, screen, env, depth)?;
+            match val {
+                RuntimeValue::Record { type_name, fields } => {
+                    fields.get(field).cloned().ok_or(RuntimeError::InvalidField {
+                        record: type_name,
+                        field: field.clone(),
+                    })
+                }
+                other => Err(RuntimeError::TypeError(format!(
+                    "cannot access field '{field}' on {}",
+                    other.type_label()
+                ))),
+            }
+        }
+        Expr::RecordUpdate { base, updates, .. } => {
+            let val = eval_expr_pure(base, app, screen, env, depth)?;
+            let RuntimeValue::Record {
+                type_name,
+                mut fields,
+            } = val
+            else {
+                return Err(RuntimeError::TypeError(format!(
+                    "with expects a record, got {}",
+                    val.type_label()
+                )));
+            };
+            let rec = app.find_record(&type_name).ok_or_else(|| {
+                RuntimeError::TypeError(format!("unknown record type '{type_name}'"))
+            })?;
+            for u in updates {
+                let f_decl = rec.find_field(&u.name).ok_or_else(|| {
+                    RuntimeError::InvalidField {
+                        record: type_name.clone(),
+                        field: u.name.clone(),
+                    }
+                })?;
+                let v = eval_expr_pure(&u.value, app, screen, env, depth)?
+                    .coerce_to(&f_decl.ty, app)?;
+                fields.insert(u.name.clone(), v);
+            }
+            Ok(RuntimeValue::Record { type_name, fields })
+        }
+        Expr::EnumConstruct {
+            enum_name,
+            variant,
+            payload,
+            ..
+        } => {
+            let en = app.find_enum(enum_name).ok_or_else(|| {
+                RuntimeError::TypeError(format!("unknown enum type '{enum_name}'"))
+            })?;
+            let v_decl = en.find_variant(variant).ok_or_else(|| {
+                RuntimeError::InvalidVariant {
+                    enum_name: enum_name.clone(),
+                    variant: variant.clone(),
+                }
+            })?;
+            let eval_payload = match (&v_decl.payload, payload) {
+                (None, None) => None,
+                (Some(ty), Some(p)) => Some(Box::new(
+                    eval_expr_pure(p, app, screen, env, depth)?.coerce_to(ty, app)?,
+                )),
+                _ => {
+                    return Err(RuntimeError::TypeError(format!(
+                        "payload mismatch for enum variant '{enum_name}/{variant}'"
+                    )));
+                }
+            };
+            Ok(RuntimeValue::Enum {
+                enum_name: en.name.clone(),
+                variant: v_decl.name.clone(),
+                payload: eval_payload,
+            })
+        }
+        Expr::Some(inner, _) => {
+            let v = eval_expr_pure(inner, app, screen, env, depth)?;
+            Ok(RuntimeValue::Option(Some(Box::new(v))))
+        }
+        Expr::None { .. } => Ok(RuntimeValue::Option(None)),
+        Expr::Ok(inner, _) => {
+            let v = eval_expr_pure(inner, app, screen, env, depth)?;
+            Ok(RuntimeValue::Result {
+                ok: true,
+                value: Box::new(v),
+            })
+        }
+        Expr::Err(inner, _) => {
+            let v = eval_expr_pure(inner, app, screen, env, depth)?;
+            Ok(RuntimeValue::Result {
+                ok: false,
+                value: Box::new(v),
+            })
+        }
+        Expr::Let { bindings, body, .. } => {
+            let mut local_env = env.clone();
+            for b in bindings {
+                let val = eval_expr_pure(&b.value, app, screen, &local_env, depth)?;
+                local_env.insert(b.name.clone(), val);
+            }
+            eval_expr_pure(body, app, screen, &local_env, depth)
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            let target = eval_expr_pure(scrutinee, app, screen, env, depth)?;
+            for arm in arms {
+                if let Some(binding) = match_pattern(&arm.pattern, &target) {
+                    let mut arm_env = env.clone();
+                    if let Some((name, val)) = binding {
+                        arm_env.insert(name, val);
+                    }
+                    return eval_expr_pure(&arm.body, app, screen, &arm_env, depth);
+                }
+            }
+            Err(RuntimeError::MatchFailure)
+        }
+        Expr::Lambda { .. } => Err(RuntimeError::TypeError(
+            "lambda can only be passed to higher-order pure functions".to_string(),
+        )),
+        Expr::Unary { op, expr, .. } => {
+            eval_unary(*op, eval_expr_pure(expr, app, screen, env, depth)?)
+        }
         Expr::Binary {
             op, left, right, ..
         } => match op {
             BinaryOp::And => {
-                let l = eval_expr_pure(left, state)?.as_bool().ok_or_else(|| {
-                    RuntimeError::TypeError("and requires :bool operands".to_string())
-                })?;
+                let l = eval_expr_pure(left, app, screen, env, depth)?
+                    .as_bool()
+                    .ok_or_else(|| {
+                        RuntimeError::TypeError("and requires :bool operands".to_string())
+                    })?;
                 if !l {
                     return Ok(RuntimeValue::Bool(false));
                 }
-                let r = eval_expr_pure(right, state)?.as_bool().ok_or_else(|| {
-                    RuntimeError::TypeError("and requires :bool operands".to_string())
-                })?;
+                let r = eval_expr_pure(right, app, screen, env, depth)?
+                    .as_bool()
+                    .ok_or_else(|| {
+                        RuntimeError::TypeError("and requires :bool operands".to_string())
+                    })?;
                 Ok(RuntimeValue::Bool(r))
             }
             BinaryOp::Or => {
-                let l = eval_expr_pure(left, state)?.as_bool().ok_or_else(|| {
-                    RuntimeError::TypeError("or requires :bool operands".to_string())
-                })?;
+                let l = eval_expr_pure(left, app, screen, env, depth)?
+                    .as_bool()
+                    .ok_or_else(|| {
+                        RuntimeError::TypeError("or requires :bool operands".to_string())
+                    })?;
                 if l {
                     return Ok(RuntimeValue::Bool(true));
                 }
-                let r = eval_expr_pure(right, state)?.as_bool().ok_or_else(|| {
-                    RuntimeError::TypeError("or requires :bool operands".to_string())
-                })?;
+                let r = eval_expr_pure(right, app, screen, env, depth)?
+                    .as_bool()
+                    .ok_or_else(|| {
+                        RuntimeError::TypeError("or requires :bool operands".to_string())
+                    })?;
                 Ok(RuntimeValue::Bool(r))
             }
             _ => {
-                let lv = eval_expr_pure(left, state)?;
-                let rv = eval_expr_pure(right, state)?;
+                let lv = eval_expr_pure(left, app, screen, env, depth)?;
+                let rv = eval_expr_pure(right, app, screen, env, depth)?;
                 eval_binary(*op, lv, rv)
             }
         },
         Expr::StrConcat { args, .. } => {
             let mut out = String::new();
             for arg in args {
-                out.push_str(&eval_expr_pure(arg, state)?.to_display_string());
+                out.push_str(&eval_expr_pure(arg, app, screen, env, depth)?.to_display_string());
             }
             Ok(RuntimeValue::Str(out))
         }
@@ -1130,20 +2820,66 @@ fn eval_expr_pure(
             else_expr,
             ..
         } => {
-            let c = eval_expr_pure(cond, state)?.as_bool().ok_or_else(|| {
-                RuntimeError::TypeError("if condition must evaluate to :bool".to_string())
-            })?;
+            let c = eval_expr_pure(cond, app, screen, env, depth)?
+                .as_bool()
+                .ok_or_else(|| {
+                    RuntimeError::TypeError("if condition must evaluate to :bool".to_string())
+                })?;
             if c {
-                eval_expr_pure(then_expr, state)
+                eval_expr_pure(then_expr, app, screen, env, depth)
             } else {
-                eval_expr_pure(else_expr, state)
+                eval_expr_pure(else_expr, app, screen, env, depth)
             }
         }
         Expr::CallCapability { capability, .. } => Err(RuntimeError::CapabilityFailed {
             capability: capability.clone(),
-            message: "capabilities cannot be invoked in pure view expressions".to_string(),
+            message: "capabilities cannot be invoked in pure expressions".to_string(),
         }),
-        Expr::CallUnknown { name, .. } => Err(RuntimeError::UnknownFunction(name.clone())),
+        Expr::Call { name, args, .. } => {
+            if is_builtin_pure_fn(name) {
+                match name.as_str() {
+                    "map" | "filter" | "sort-by" | "sort-by-desc" | "find" | "any?" | "all?"
+                    | "map-ok" | "map-err" | "map-some" | "and-then" => {
+                        if args.len() != 2 {
+                            return Err(RuntimeError::ArityMismatch {
+                                action: name.clone(),
+                                expected: 2,
+                                got: args.len(),
+                            });
+                        }
+                        let first = eval_expr_pure(&args[0], app, screen, env, depth)?;
+                        eval_unary_hof(name, first, &args[1], app, screen, env, depth)
+                    }
+                    "fold" => {
+                        if args.len() != 3 {
+                            return Err(RuntimeError::ArityMismatch {
+                                action: "fold".to_string(),
+                                expected: 3,
+                                got: args.len(),
+                            });
+                        }
+                        let xs = eval_expr_pure(&args[0], app, screen, env, depth)?;
+                        let init = eval_expr_pure(&args[1], app, screen, env, depth)?;
+                        eval_fold_hof(xs, init, &args[2], app, screen, env, depth)
+                    }
+                    _ => {
+                        let mut vals = Vec::with_capacity(args.len());
+                        for a in args {
+                            vals.push(eval_expr_pure(a, app, screen, env, depth)?);
+                        }
+                        eval_first_order_builtin(name, vals)
+                    }
+                }
+            } else if let Some((_, fn_decl)) = app.resolve_function(screen, name) {
+                let mut eval_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    eval_args.push(eval_expr_pure(arg, app, screen, env, depth)?);
+                }
+                invoke_fn_decl(fn_decl, &eval_args, app, screen, depth)
+            } else {
+                Err(RuntimeError::UnknownFunction(name.clone()))
+            }
+        }
     }
 }
 
@@ -1153,13 +2889,100 @@ fn eval_unary(op: UnaryOp, val: RuntimeValue) -> Result<RuntimeValue, RuntimeErr
         (UnaryOp::Neg, RuntimeValue::Int(i)) => Ok(RuntimeValue::Int(-i)),
         (UnaryOp::Neg, RuntimeValue::Float(f)) => Ok(RuntimeValue::Float(-f)),
         (UnaryOp::Not, other) => Err(RuntimeError::TypeError(format!(
-            "not expects :bool, got :{}",
-            other.value_type().as_keyword()
+            "not expects :bool, got {}",
+            other.type_label()
         ))),
         (UnaryOp::Neg, other) => Err(RuntimeError::TypeError(format!(
-            "unary '-' expects :int or :float, got :{}",
-            other.value_type().as_keyword()
+            "unary '-' expects :int or :float, got {}",
+            other.type_label()
         ))),
+    }
+}
+
+fn compare_sort_keys(a: &RuntimeValue, b: &RuntimeValue) -> Result<Ordering, RuntimeError> {
+    match (a, b) {
+        (RuntimeValue::Int(x), RuntimeValue::Int(y)) => Ok(x.cmp(y)),
+        (RuntimeValue::Float(x), RuntimeValue::Float(y)) => Ok(x.total_cmp(y)),
+        (RuntimeValue::Int(x), RuntimeValue::Float(y)) => Ok((*x as f64).total_cmp(y)),
+        (RuntimeValue::Float(x), RuntimeValue::Int(y)) => Ok(x.total_cmp(&(*y as f64))),
+        (RuntimeValue::Bool(x), RuntimeValue::Bool(y)) => Ok(x.cmp(y)),
+        (RuntimeValue::Str(x), RuntimeValue::Str(y)) => Ok(x.cmp(y)),
+        _ => Err(RuntimeError::TypeError(format!(
+            "cannot sort by non-comparable or mismatched keys {} and {}",
+            a.type_label(),
+            b.type_label()
+        ))),
+    }
+}
+
+fn runtime_values_equal(a: &RuntimeValue, b: &RuntimeValue) -> bool {
+    match (a, b) {
+        (RuntimeValue::Int(x), RuntimeValue::Int(y)) => x == y,
+        (RuntimeValue::Float(x), RuntimeValue::Float(y)) => x == y,
+        (RuntimeValue::Int(x), RuntimeValue::Float(y)) => (*x as f64) == *y,
+        (RuntimeValue::Float(x), RuntimeValue::Int(y)) => *x == (*y as f64),
+        (RuntimeValue::Bool(x), RuntimeValue::Bool(y)) => x == y,
+        (RuntimeValue::Str(x), RuntimeValue::Str(y)) => x == y,
+        (RuntimeValue::Unit, RuntimeValue::Unit) => true,
+        (RuntimeValue::List(xs), RuntimeValue::List(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| runtime_values_equal(x, y))
+        }
+        (
+            RuntimeValue::Record {
+                type_name: ta,
+                fields: fa,
+            },
+            RuntimeValue::Record {
+                type_name: tb,
+                fields: fb,
+            },
+        ) => {
+            ta == tb
+                && fa.len() == fb.len()
+                && fa
+                    .iter()
+                    .all(|(k, va)| fb.get(k).is_some_and(|vb| runtime_values_equal(va, vb)))
+        }
+        (
+            RuntimeValue::Enum {
+                enum_name: ea,
+                variant: va,
+                payload: pa,
+            },
+            RuntimeValue::Enum {
+                enum_name: eb,
+                variant: vb,
+                payload: pb,
+            },
+        ) => {
+            ea == eb
+                && va == vb
+                && match (pa, pb) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => runtime_values_equal(x, y),
+                    _ => false,
+                }
+        }
+        (RuntimeValue::Option(oa), RuntimeValue::Option(ob)) => match (oa, ob) {
+            (None, None) => true,
+            (Some(x), Some(y)) => runtime_values_equal(x, y),
+            _ => false,
+        },
+        (
+            RuntimeValue::Result {
+                ok: oka,
+                value: va,
+            },
+            RuntimeValue::Result {
+                ok: okb,
+                value: vb,
+            },
+        ) => oka == okb && runtime_values_equal(va, vb),
+        _ => false,
     }
 }
 
@@ -1202,10 +3025,32 @@ fn eval_binary(
                 )),
             },
         },
+        BinaryOp::Mod => match (left, right) {
+            (RuntimeValue::Int(a), RuntimeValue::Int(b)) => {
+                if b == 0 {
+                    Err(RuntimeError::DivisionByZero)
+                } else {
+                    Ok(RuntimeValue::Int(a % b))
+                }
+            }
+            _ => Err(RuntimeError::TypeError(
+                "mod requires :int operands".to_string(),
+            )),
+        },
         BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
+            if let (RuntimeValue::Str(a), RuntimeValue::Str(b)) = (&left, &right) {
+                let res = match op {
+                    BinaryOp::Lt => a < b,
+                    BinaryOp::Lte => a <= b,
+                    BinaryOp::Gt => a > b,
+                    BinaryOp::Gte => a >= b,
+                    _ => unreachable!(),
+                };
+                return Ok(RuntimeValue::Bool(res));
+            }
             let (Some(a), Some(b)) = (left.as_f64(), right.as_f64()) else {
                 return Err(RuntimeError::TypeError(
-                    "comparison operator requires numeric operands".to_string(),
+                    "comparison operator requires numeric or :string operands".to_string(),
                 ));
             };
             let res = match op {
@@ -1218,21 +3063,12 @@ fn eval_binary(
             Ok(RuntimeValue::Bool(res))
         }
         BinaryOp::Eq | BinaryOp::Neq => {
-            let eq = match (&left, &right) {
-                (RuntimeValue::Int(a), RuntimeValue::Int(b)) => a == b,
-                (RuntimeValue::Float(a), RuntimeValue::Float(b)) => a == b,
-                (RuntimeValue::Int(a), RuntimeValue::Float(b)) => (*a as f64) == *b,
-                (RuntimeValue::Float(a), RuntimeValue::Int(b)) => *a == (*b as f64),
-                (RuntimeValue::Bool(a), RuntimeValue::Bool(b)) => a == b,
-                (RuntimeValue::Str(a), RuntimeValue::Str(b)) => a == b,
-                _ => {
-                    return Err(RuntimeError::TypeError(format!(
-                        "cannot compare :{} and :{}",
-                        left.value_type().as_keyword(),
-                        right.value_type().as_keyword()
-                    )));
-                }
-            };
+            if matches!(left, RuntimeValue::Unit) || matches!(right, RuntimeValue::Unit) {
+                return Err(RuntimeError::TypeError(
+                    "cannot compare :unit values".to_string(),
+                ));
+            }
+            let eq = runtime_values_equal(&left, &right);
             Ok(RuntimeValue::Bool(if op == BinaryOp::Eq { eq } else { !eq }))
         }
         BinaryOp::And | BinaryOp::Or => unreachable!("handled with short-circuiting"),

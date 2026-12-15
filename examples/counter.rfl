@@ -11,41 +11,49 @@
     (space :sm 8)
     (space :md 16)
     (space :lg 24)
-    (radius :md 12))
+    (radius :md 10))
 
   (screen Home
-    (state count :int 0)
-    (state copied :bool false)
-    (state memo :string "")
+  (state count :int 0)
+  (state copied :bool false)
+  (state memo :string "")
 
-    (action increment []
-      (do (set! count (+ count 1))
-          (set! copied false)))
+  (action increment []
+    (do (set! count (+ count 1))
+        (set! copied false)))
 
-    (action copy-count []
-      (do (await (clipboard/copy (str count)))
-          (set! copied true)))
+  (action increment-five []
+    (do (set! count (+ count 5))
+        (set! copied false)))
 
-    (view
-      (vstack :id "home" :gap :space/md :padding :space/lg :bg :color/bg
-        (text :id "title" :value (str "Count: " count) :size 48 :weight :semibold :color :color/text)
+  (action copy-count []
+    (do (await (clipboard/copy (str count)))
+        (set! copied true)))
 
+  (view
+    (vstack :id "home" :gap :space/lg :padding :space/lg :bg :color/bg
+      (vstack :id "header_group" :gap :space/sm
+        (text :id "subtitle" :value "CURRENT COUNT" :size 12 :font "Futura" :weight :bold :color :color/primary)
+        (text :id "title" :value (str count) :size 72 :font "Helvetica Neue" :weight :bold :color :color/text))
+
+      (box :id "input_card" :padding :space/md :bg :color/surface :radius :radius/md :width 215
         (text-field :id "memo_input"
-                    :placeholder "Type here"
+                    :placeholder "Type a note..."
                     :bind memo
-                    :font :system
+                    :font "Helvei"
                     :size 16
                     :weight :semibold
-                    :color :color/text)
+                    :color :color/text))
 
-        (if :id "copied_notice" copied
-          (box :id "badge" :padding :space/sm :bg :color/surface :radius :radius/md
-            (text :id "badge_text" :value "Copied" :size 14 :color :color/text))
-          (box :id "spacer" :height 0))
+      (if :id "copied_notice" copied
+        (box :id "badge" :padding :space/sm :bg :color/surface :radius :radius/md
+          (text :id "badge_text" :value "Copied" :size 14 :weight :bold :color :color/primary))
+        (box :id "spacer" :height 0))
 
-        (hstack :id "buttons" :gap :space/sm
-          (button :id "inc_btn" :label "+1" :bg :color/surface :radius :radius/md
-                  :on-tap (call increment))
-          (button :id "copy_btn" :label "Copy" :bg :color/primary
-                  :color :color/on-accent :radius :radius/md
-                  :on-tap (call copy-count)))))))
+      (hstack :id "buttons" :gap :space/sm
+        (button :id "inc_btn" :label "+1" :bg :color/text :color :color/bg :radius :radius/md
+                :on-tap (call increment))
+        (button :id "inc5_btn" :label "+5" :bg :color/text :color :color/bg :radius :radius/md
+                :on-tap (call increment-five))
+        (button :id "copy_btn" :label "Copy" :bg :color/primary :color :color/on-accent :radius :radius/md
+                :on-tap (call copy-count)))))))

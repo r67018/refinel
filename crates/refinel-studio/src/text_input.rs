@@ -98,6 +98,7 @@ pub struct TextInputStyle {
     pub masked: bool,
     pub multiline: bool,
     pub max_lines: usize,
+    pub intrinsic_content_width: Option<f32>,
 }
 
 impl Default for TextInputStyle {
@@ -118,6 +119,7 @@ impl Default for TextInputStyle {
             masked: false,
             multiline: false,
             max_lines: 1,
+            intrinsic_content_width: None,
         }
     }
 }
@@ -942,7 +944,27 @@ impl Element for InputTextElement {
             let mut style = Style::default();
             style.size.width = relative(1.0).into();
             style.min_size.width = px(0.0).into();
+            style.flex_grow = 1.0;
+            style.flex_shrink = 1.0;
             style.size.height = px(line_h).into();
+            if let Some(ideal_w) = st.intrinsic_content_width {
+                let min_w = ideal_w.min(96.0);
+                let layout_id = window.request_measured_layout(
+                    style,
+                    move |known_dimensions, available_space, _window, _cx| {
+                        let w = match known_dimensions.width {
+                            Some(w) => w,
+                            None => match available_space.width {
+                                AvailableSpace::Definite(avail) => px(ideal_w).min(avail),
+                                AvailableSpace::MaxContent => px(ideal_w),
+                                AvailableSpace::MinContent => px(min_w),
+                            },
+                        };
+                        size(w, px(line_h))
+                    },
+                );
+                return (layout_id, ());
+            }
             return (window.request_layout(style, [], cx), ());
         }
 

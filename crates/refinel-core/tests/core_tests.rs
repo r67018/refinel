@@ -1,16 +1,17 @@
-use refinel_core::ast::{App, LiteralValue, PropValue, TokenCategory, ViewKind};
+use refinel_core::ast::{App, LiteralValue, PropValue, TokenCategory, ValueType, ViewKind};
 use refinel_core::runtime::{ColorTokenSnapshot, NumberTokenSnapshot};
 use refinel_core::{
     ColorPair, CompileError, CompiledBundle, CompilerRegistry, MockCapabilityHost, PropProvenance,
-    ResolvedPropValue, RewriteError, RewriteOp, Runtime, RuntimeError, RuntimeValue, Severity,
-    TargetCompiler, TargetId, apply_and_verify, apply_rewrites, capability_supported_on,
-    is_known_icon, known_capabilities, known_icons, parse_app, verify_app_for_target,
-    verify_source, verify_source_for_target,
+    RenderNode, ResolvedPropValue, RewriteError, RewriteOp, Runtime, RuntimeError, RuntimeValue,
+    Severity, TargetCompiler, TargetId, apply_and_verify, apply_rewrites, capability_supported_on,
+    eval_pure_function, is_known_icon, known_capabilities, known_icons, parse_app,
+    verify_app_for_target, verify_source, verify_source_for_target,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
 
 const COUNTER_EXAMPLE_RFL: &str = include_str!("../../../examples/counter.rfl");
+const TASKS_EXAMPLE_RFL: &str = include_str!("../../../examples/tasks.rfl");
 
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
@@ -1715,5 +1716,1541 @@ fn rewrite_move_node_reorders_cross_moves_and_enforces_safety_guards() {
     .unwrap_err();
     assert!(matches!(target_for, RewriteError::InvalidMove(_)));
 }
+
+#[test]
+fn parse_and_verify_tasks_example_and_pure_logic_constructs() {
+    let app = parse_app(TASKS_EXAMPLE_RFL).expect("examples/tasks.rfl should parse");
+    assert_eq!(app.name, "TasksApp");
+    assert_eq!(app.capabilities.len(), 1);
+    assert_eq!(app.capabilities[0].name, "clipboard/copy");
+    assert_eq!(app.records.len(), 1);
+    assert_eq!(app.records[0].name, "Task");
+    assert_eq!(app.records[0].fields.len(), 4);
+    assert_eq!(app.enums.len(), 2);
+    assert_eq!(app.enums[0].name, "Filter");
+    assert_eq!(app.enums[1].name, "ValidationError");
+    assert_eq!(app.functions.len(), 5);
+    assert!(app.needs_logic_support());
+
+    let home = &app.screens[0];
+    assert_eq!(home.name, "Home");
+    assert_eq!(home.functions.len(), 3);
+    assert_eq!(home.states.len(), 6);
+    assert_eq!(home.actions.len(), 5);
+    assert_eq!(
+        home.states[0].ty,
+        ValueType::List(Box::new(ValueType::Named("Task".to_string())))
+    );
+    assert_eq!(
+        home.states[3].ty,
+        ValueType::Named("Filter".to_string())
+    );
+    let task_list_node = home
+        .view
+        .find_by_id("task_list")
+        .expect("tasks.rfl should contain task_list for node");
+    assert_eq!(task_list_node.kind, ViewKind::For);
+    let for_loop = task_list_node.for_loop.as_ref().expect("for_loop metadata");
+    assert_eq!(for_loop.item_name, "task");
+    assert!(for_loop.key.is_some());
+    assert_eq!(task_list_node.children.len(), 1);
+    assert_eq!(task_list_node.children[0].id.as_deref(), Some("task_row"));
+
+    let report = verify_source(TASKS_EXAMPLE_RFL);
+    assert!(
+        report.valid,
+        "examples/tasks.rfl must verify cleanly, got: {:?}",
+        report.diagnostics
+    );
+    assert!(
+        report.diagnostics.is_empty(),
+        "examples/tasks.rfl should have zero diagnostics, got: {:?}",
+        report.diagnostics
+    );
+
+    for &target in TargetId::all() {
+        let rep = verify_source_for_target(TASKS_EXAMPLE_RFL, Some(target));
+        assert!(
+            rep.valid,
+            "examples/tasks.rfl should verify for target {}: {:?}",
+            target, rep.diagnostics
+        );
+    }
+
+    // Named pure function callbacks & inline lambdas in all HOFs, plus let & match
+    let hof_src = r##"
+(app HofApp
+  (record Item
+    (id :int)
+    (score :float)
+    (active :bool))
+
+  (enum Mode
+    Fast
+    (Custom :int))
+
+  (fn is-active [it Item] :bool
+    (. it active))
+
+  (fn item-score [it Item] :float
+    (. it score))
+
+  (fn item-id [it Item] :int
+    (. it id))
+
+  (fn sum-ids [acc :int it Item] :int
+    (+ acc (. it id)))
+
+  (fn double-int [n :int] :int
+    (* n 2))
+
+  (fn format-err [msg :string] :string
+    (str "ERR:" msg))
+
+  (fn positive-only [n :int] (result :int :string)
+    (if (> n 0)
+      (ok n)
+      (err "must be positive")))
+
+  (fn named-hof-pipeline [items (list Item) raw :string mode Mode] :int
+    (let [active-items (filter items is-active)
+          sorted (sort-by active-items item-score)
+          ids (map sorted item-id)
+          total (fold sorted 0 sum-ids)
+          found (find sorted is-active)
+          found-id (unwrap-or (map-some found item-id) 0)
+          any-act (any? items is-active)
+          all-act (all? active-items is-active)
+          parsed (map-err
+                   (map-ok (and-then (parse-int raw) positive-only) double-int)
+                   format-err)
+          mode-bonus (match mode
+                       (case Mode/Fast 1)
+                       (case (Mode/Custom n) n))]
+      (+ total (+ found-id (+ (len ids) (+ mode-bonus (+ (unwrap-or parsed 0) (if (and any-act all-act) 1 0))))))))
+
+  (screen Home
+    (fn screen-helper [n :int] :int
+      (let [doubled (double-int n)]
+        (+ doubled 1)))
+
+    (view
+      (vstack :id "root"
+        (text :id "t" :value (str (screen-helper 4)))))))
+"##;
+    let hof_report = verify_source(hof_src);
+    assert!(
+        hof_report.valid,
+        "named HOF callbacks & pure constructs should verify cleanly, got: {:?}",
+        hof_report.diagnostics
+    );
+    assert!(hof_report.diagnostics.is_empty());
+}
+
+#[test]
+fn verify_rejects_pure_function_effect_and_state_violations() {
+    // 1. capability_in_pure_expr (app fn, screen fn, and view expr)
+    let cap_in_pure = r#"
+(app CapPureApp
+  (capabilities
+    (use clipboard/copy))
+  (fn app-bad [s :string] :string
+    (let [u (clipboard/copy s)]
+      s))
+  (screen Home
+    (state msg :string "hi")
+    (fn screen-bad [s :string] :string
+      (let [u (clipboard/copy s)]
+        s))
+    (view
+      (vstack :id "root"
+        (text :id "t" :value (let [u (clipboard/copy msg)] msg))))))
+"#;
+    let rep_cap = verify_source(cap_in_pure);
+    assert!(!rep_cap.valid);
+    let cap_errs = rep_cap
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error && d.code == "capability_in_pure_expr")
+        .count();
+    assert_eq!(
+        cap_errs, 3,
+        "expected capability_in_pure_expr in app fn, screen fn, and view; got: {:?}",
+        rep_cap.diagnostics
+    );
+
+    // 2. impure_in_pure_expr (set!, await, do inside pure fn)
+    let impure_in_pure = r#"
+(app ImpureFormsApp
+  (capabilities
+    (use clipboard/copy))
+  (fn bad-set [x :int] :int
+    (set! x 1))
+  (fn bad-await [s :string] :string
+    (await (clipboard/copy s)))
+  (fn bad-do [x :int] :int
+    (do x (+ x 1)))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "t" :value "ok")))))
+"#;
+    let rep_impure = verify_source(impure_in_pure);
+    assert!(!rep_impure.valid);
+    let impure_errs = rep_impure
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error && d.code == "impure_in_pure_expr")
+        .count();
+    assert_eq!(
+        impure_errs, 3,
+        "expected impure_in_pure_expr for set!, await, and do; got: {:?}",
+        rep_impure.diagnostics
+    );
+
+    // 3. impure_state_access (direct state read inside screen-level pure fn)
+    let state_in_fn = r#"
+(app StateAccessApp
+  (screen Home
+    (state count :int 0)
+    (fn bad-read [] :int
+      (+ count 1))
+    (view
+      (vstack :id "root"
+        (text :id "t" :value (str count))))))
+"#;
+    let rep_state = verify_source(state_in_fn);
+    assert!(!rep_state.valid);
+    assert!(
+        rep_state
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == "impure_state_access"),
+        "expected impure_state_access diagnostic, got: {:?}",
+        rep_state.diagnostics
+    );
+}
+
+#[test]
+fn verify_rejects_recursive_pure_functions_and_direct_recursive_types() {
+    // 1. Direct recursion in app pure fn
+    let direct_rec = r#"
+(app DirectRecApp
+  (fn fact [n :int] :int
+    (if (<= n 1) 1 (* n (fact (- n 1)))))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "t" :value (str (fact 5)))))))
+"#;
+    let rep_direct = verify_source(direct_rec);
+    assert!(!rep_direct.valid);
+    assert!(
+        rep_direct
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == "recursive_pure_function"),
+        "expected recursive_pure_function for direct recursion, got: {:?}",
+        rep_direct.diagnostics
+    );
+
+    // 2. Mutual recursion in app pure fns
+    let mutual_rec = r#"
+(app MutualRecApp
+  (fn is-even [n :int] :bool
+    (if (= n 0) true (is-odd (- n 1))))
+  (fn is-odd [n :int] :bool
+    (if (= n 0) false (is-even (- n 1))))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "t" :value (if (is-even 4) "even" "odd"))))))
+"#;
+    let rep_mutual = verify_source(mutual_rec);
+    assert!(!rep_mutual.valid);
+    assert!(
+        rep_mutual
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == "recursive_pure_function"),
+        "expected recursive_pure_function for mutual recursion, got: {:?}",
+        rep_mutual.diagnostics
+    );
+
+    // 3. Direct & mutual recursive records rejected with recursive_type
+    let direct_rec_type = r#"
+(app BadRecTypeApp
+  (record Node
+    (value :int)
+    (next Node))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "t" :value "hi")))))
+"#;
+    let rep_ty = verify_source(direct_rec_type);
+    assert!(!rep_ty.valid);
+    assert!(
+        rep_ty
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == "recursive_type"),
+        "expected recursive_type for direct self-recursive record, got: {:?}",
+        rep_ty.diagnostics
+    );
+
+    let mutual_rec_type = r#"
+(app MutualRecTypeApp
+  (record Alpha
+    (beta Beta))
+  (record Beta
+    (alpha Alpha))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "t" :value "hi")))))
+"#;
+    let rep_mut_ty = verify_source(mutual_rec_type);
+    assert!(!rep_mut_ty.valid);
+    assert!(
+        rep_mut_ty
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == "recursive_type"),
+        "expected recursive_type for mutually recursive records, got: {:?}",
+        rep_mut_ty.diagnostics
+    );
+
+    // 4. Indirect recursion through (list Self) IS allowed
+    let list_indirected = r#"
+(app TreeApp
+  (record TreeNode
+    (label :string)
+    (children (list TreeNode)))
+  (fn leaf [label :string] TreeNode
+    (TreeNode :label label :children (empty-list TreeNode)))
+  (screen Home
+    (state root TreeNode (leaf "Root"))
+    (view
+      (vstack :id "root"
+        (text :id "t" :value (. root label))))))
+"#;
+    let rep_tree = verify_source(list_indirected);
+    assert!(
+        rep_tree.valid,
+        "(list Self) indirection must be allowed, got: {:?}",
+        rep_tree.diagnostics
+    );
+}
+
+#[test]
+fn verify_rejects_match_exhaustiveness_unreachable_arm_lambda_and_record_field_errors() {
+    // 1. non_exhaustive_match on enum, result, option, and bool
+    let non_exhaustive = r#"
+(app MatchErrApp
+  (enum Color Red Green Blue)
+
+  (fn bad-enum [c Color] :string
+    (match c
+      (case Color/Red "red")
+      (case Color/Green "green")))
+
+  (fn bad-result [r (result :int :string)] :int
+    (match r
+      (case (ok v) v)))
+
+  (fn bad-option [o (option :int)] :int
+    (match o
+      (case (some v) v)))
+
+  (fn bad-bool [b :bool] :int
+    (match b
+      (case true 1)))
+
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "t" :value "ok")))))
+"#;
+    let rep_match = verify_source(non_exhaustive);
+    assert!(!rep_match.valid);
+    let non_ex_count = rep_match
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error && d.code == "non_exhaustive_match")
+        .count();
+    assert_eq!(
+        non_ex_count, 4,
+        "expected 4 non_exhaustive_match errors (enum, result, option, bool), got: {:?}",
+        rep_match.diagnostics
+    );
+
+    // 2. unreachable_match_arm warning after wildcard
+    let unreachable_arm = r#"
+(app UnreachableApp
+  (enum Status Open Closed)
+  (fn describe [s Status] :string
+    (match s
+      (case _ "any")
+      (case Status/Closed "never")))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "t" :value (describe Status/Open))))))
+"#;
+    let rep_unreach = verify_source(unreachable_arm);
+    assert!(rep_unreach.valid, "unreachable_match_arm is a warning, not an error");
+    assert!(
+        rep_unreach
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Warning && d.code == "unreachable_match_arm"),
+        "expected unreachable_match_arm warning, got: {:?}",
+        rep_unreach.diagnostics
+    );
+
+    // 3. lambda_outside_hof
+    let bad_lambda = r#"
+(app LambdaErrApp
+  (fn bad-fn [x :int] :int
+    (let [f (fn [y] (+ y 1))]
+      x))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "t" :value "ok")))))
+"#;
+    let rep_lam = verify_source(bad_lambda);
+    assert!(!rep_lam.valid);
+    assert!(
+        rep_lam
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == "lambda_outside_hof"),
+        "expected lambda_outside_hof error, got: {:?}",
+        rep_lam.diagnostics
+    );
+
+    // 4. unknown_record_field (construct, access, update) & missing_record_field
+    let bad_fields = r#"
+(app FieldErrApp
+  (record User
+    (id :int)
+    (name :string))
+
+  (fn make-missing [] User
+    (User :id 1))
+
+  (fn make-unknown [] User
+    (User :id 1 :name "Ada" :role "admin"))
+
+  (fn read-unknown [u User] :string
+    (. u email))
+
+  (fn update-unknown [u User] User
+    (with u :email "a@b.c"))
+
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "t" :value "ok")))))
+"#;
+    let rep_fields = verify_source(bad_fields);
+    assert!(!rep_fields.valid);
+    let missing_count = rep_fields
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error && d.code == "missing_record_field")
+        .count();
+    let unknown_count = rep_fields
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error && d.code == "unknown_record_field")
+        .count();
+    assert_eq!(missing_count, 1, "got: {:?}", rep_fields.diagnostics);
+    assert_eq!(unknown_count, 3, "got: {:?}", rep_fields.diagnostics);
+}
+
+#[test]
+fn runtime_evaluates_validation_transforms_filtering_and_stable_sorting() {
+    let logic_src = r##"
+(app LogicTestApp
+  (record Entry
+    (id :int)
+    (label :string)
+    (rank :int)
+    (weight :float)
+    (active :bool))
+
+  (fn validate-age [raw :string] (result :int :string)
+    (and-then (parse-int (trim raw))
+      (fn [n]
+        (if (and (>= n 0) (<= n 150))
+          (ok n)
+          (err "out of range")))))
+
+  (fn parse-scaled-price [raw :string] (result :float :string)
+    (map-ok (parse-float (trim raw))
+      (fn [v] (* (clamp v 0.0 1000.0) 1.1))))
+
+  (fn bump-all [entries (list Entry) delta :int] (list Entry)
+    (map entries
+      (fn [e]
+        (with e :rank (+ (. e rank) delta)))))
+
+  (fn sum-active-ranks [entries (list Entry)] :int
+    (fold (filter entries (fn [e] (. e active)))
+          0
+          (fn [acc e] (+ acc (. e rank)))))
+
+  (fn sort-by-rank-asc [entries (list Entry)] (list Entry)
+    (sort-by entries (fn [e] (. e rank))))
+
+  (fn sort-by-rank-desc [entries (list Entry)] (list Entry)
+    (sort-by-desc entries (fn [e] (. e rank))))
+
+  (fn sort-by-weight-asc [entries (list Entry)] (list Entry)
+    (sort-by entries (fn [e] (. e weight))))
+
+  (fn sort-by-weight-desc [entries (list Entry)] (list Entry)
+    (sort-by-desc entries (fn [e] (. e weight))))
+
+  (screen Home
+    (fn screen-format [e Entry] :string
+      (str (upper (trim (. e label))) ":" (. e rank)))
+
+    (view
+      (vstack :id "root"
+        (text :id "t" :value "ready")))))
+"##;
+
+    let report = verify_source(logic_src);
+    assert!(report.valid, "logic fixture failed verify: {:?}", report.diagnostics);
+    let app = parse_app(logic_src).unwrap();
+    let rt = Runtime::new(app.clone()).unwrap();
+
+    // 1. Input validation: trim, parse-int, parse-float, result
+    assert_eq!(
+        eval_pure_function(&app, None, "validate-age", &[RuntimeValue::Str("  42 \n".into())]).unwrap(),
+        RuntimeValue::ok(RuntimeValue::Int(42))
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "validate-age", &[RuntimeValue::Str("-5".into())]).unwrap(),
+        RuntimeValue::err(RuntimeValue::Str("out of range".into()))
+    );
+    let bad_int = eval_pure_function(&app, None, "validate-age", &[RuntimeValue::Str("abc".into())]).unwrap();
+    assert!(matches!(bad_int, RuntimeValue::Result { ok: false, .. }));
+
+    let price_ok = eval_pure_function(
+        &app,
+        None,
+        "parse-scaled-price",
+        &[RuntimeValue::Str(" 20.0 ".into())],
+    )
+    .unwrap();
+    match price_ok {
+        RuntimeValue::Result { ok: true, value } => {
+            let f = value.as_f64().unwrap();
+            assert!((f - 22.0).abs() < 1e-9, "expected 22.0, got {f}");
+        }
+        other => panic!("expected ok float, got {other:?}"),
+    }
+    let price_err = eval_pure_function(
+        &app,
+        None,
+        "parse-scaled-price",
+        &[RuntimeValue::Str("not-a-float".into())],
+    )
+    .unwrap();
+    assert!(matches!(price_err, RuntimeValue::Result { ok: false, .. }));
+
+    // Build test entries with intentional ties in both int `rank` and float `weight`
+    let make_entry = |id: i64, label: &str, rank: i64, weight: f64, active: bool| {
+        let mut fields = BTreeMap::new();
+        fields.insert("id".to_string(), RuntimeValue::Int(id));
+        fields.insert("label".to_string(), RuntimeValue::Str(label.to_string()));
+        fields.insert("rank".to_string(), RuntimeValue::Int(rank));
+        fields.insert("weight".to_string(), RuntimeValue::Float(weight));
+        fields.insert("active".to_string(), RuntimeValue::Bool(active));
+        RuntimeValue::record("Entry", fields)
+    };
+
+    let entries = RuntimeValue::list(vec![
+        make_entry(1, " first ", 2, 1.5, true),
+        make_entry(2, "second", 1, -0.5, false),
+        make_entry(3, "third", 2, 1.5, true),
+        make_entry(4, "fourth", 1, 2.25, true),
+        make_entry(5, "fifth", 3, -0.5, false),
+    ]);
+
+    let extract_ids = |val: RuntimeValue| -> Vec<i64> {
+        match val {
+            RuntimeValue::List(items) => items
+                .into_iter()
+                .map(|item| match item {
+                    RuntimeValue::Record { fields, .. } => fields["id"].as_i64().unwrap(),
+                    other => panic!("expected record, got {other:?}"),
+                })
+                .collect(),
+            other => panic!("expected list, got {other:?}"),
+        }
+    };
+
+    // 2. Data transformation: with, ., map, fold
+    let bumped = rt
+        .call_function("bump-all", &[entries.clone(), RuntimeValue::Int(10)])
+        .unwrap();
+    let sum_after = rt.call_function("sum-active-ranks", &[bumped]).unwrap();
+    // Active entries are id=1 (2+10=12), id=3 (2+10=12), id=4 (1+10=11) => 35
+    assert_eq!(sum_after, RuntimeValue::Int(35));
+
+    // Screen-level pure function via Runtime::call_function & eval_pure_function
+    let first_entry = make_entry(1, " hello ", 7, 1.0, true);
+    assert_eq!(
+        rt.call_function("screen-format", std::slice::from_ref(&first_entry))
+            .unwrap(),
+        RuntimeValue::Str("HELLO:7".to_string())
+    );
+    assert_eq!(
+        eval_pure_function(&app, Some(&app.screens[0]), "screen-format", &[first_entry]).unwrap(),
+        RuntimeValue::Str("HELLO:7".to_string())
+    );
+
+    // 3. Stable sorting: tie-breaking order MUST be preserved for both asc and desc, int & float
+    let asc_int = rt
+        .call_function("sort-by-rank-asc", std::slice::from_ref(&entries))
+        .unwrap();
+    assert_eq!(extract_ids(asc_int), vec![2, 4, 1, 3, 5]);
+
+    let desc_int = rt
+        .call_function("sort-by-rank-desc", std::slice::from_ref(&entries))
+        .unwrap();
+    assert_eq!(extract_ids(desc_int), vec![5, 1, 3, 2, 4]);
+
+    let asc_float = rt
+        .call_function("sort-by-weight-asc", std::slice::from_ref(&entries))
+        .unwrap();
+    assert_eq!(extract_ids(asc_float), vec![2, 5, 1, 3, 4]);
+
+    let desc_float = rt.call_function("sort-by-weight-desc", &[entries]).unwrap();
+    assert_eq!(extract_ids(desc_float), vec![4, 1, 3, 2, 5]);
+}
+
+#[tokio::test]
+async fn runtime_tasks_example_actions_hot_reload_and_surgical_rewrites() {
+    let app = parse_app(TASKS_EXAMPLE_RFL).expect("tasks.rfl should parse");
+    let mut rt = Runtime::new(app).expect("tasks.rfl runtime should initialize");
+    let host = MockCapabilityHost::new();
+
+    // Check initial rendered summary and priority-sorted interactive list rows
+    let summary_text = |rt: &Runtime| -> String {
+        let node = rt.find_rendered_node("summary_title").unwrap();
+        match &node.props.iter().find(|p| p.name == "value").unwrap().value {
+            ResolvedPropValue::String { value } => value.clone(),
+            other => panic!("expected string value, got {other:?}"),
+        }
+    };
+    let rendered_rows = |rt: &Runtime| -> Vec<(String, String, String, String, Vec<RuntimeValue>)> {
+        let list = rt.find_rendered_node("task_list").expect("task_list node");
+        assert_eq!(list.kind, "for");
+        list.children
+            .iter()
+            .map(|row| {
+                assert_eq!(row.source_id.as_deref(), Some("task_row"));
+                let btn = row
+                    .children
+                    .iter()
+                    .find(|c| c.source_id.as_deref() == Some("task_toggle_btn"))
+                    .expect("task_toggle_btn");
+                let title = row
+                    .children
+                    .iter()
+                    .find(|c| c.source_id.as_deref() == Some("task_title"))
+                    .expect("task_title");
+                let prio = row
+                    .children
+                    .iter()
+                    .find(|c| c.source_id.as_deref() == Some("task_priority"))
+                    .expect("task_priority");
+                let label = match &btn.props.iter().find(|p| p.name == "label").unwrap().value {
+                    ResolvedPropValue::String { value } => value.clone(),
+                    other => panic!("expected string label, got {other:?}"),
+                };
+                let args = match &btn.props.iter().find(|p| p.name == "on-tap").unwrap().value {
+                    ResolvedPropValue::Action { name, args } => {
+                        assert_eq!(name, "toggle-item");
+                        args.clone()
+                    }
+                    other => panic!("expected Action prop, got {other:?}"),
+                };
+                let title_val = match &title.props.iter().find(|p| p.name == "value").unwrap().value
+                {
+                    ResolvedPropValue::String { value } => value.clone(),
+                    other => panic!("expected string title, got {other:?}"),
+                };
+                let prio_val = match &prio.props.iter().find(|p| p.name == "value").unwrap().value {
+                    ResolvedPropValue::String { value } => value.clone(),
+                    other => panic!("expected string prio, got {other:?}"),
+                };
+                (row.id.clone(), label, title_val, prio_val, args)
+            })
+            .collect()
+    };
+
+    assert_eq!(summary_text(&rt), "All · 2 shown · 2 open");
+    // Priority 3 ("Ship release", id=2) sorts ahead of Priority 2 ("Review layout", id=1)
+    assert_eq!(
+        rendered_rows(&rt),
+        vec![
+            (
+                "task_row#2".to_string(),
+                "Open".to_string(),
+                "Ship release".to_string(),
+                "P3".to_string(),
+                vec![RuntimeValue::Int(2)],
+            ),
+            (
+                "task_row#1".to_string(),
+                "Open".to_string(),
+                "Review layout".to_string(),
+                "P2".to_string(),
+                vec![RuntimeValue::Int(1)],
+            ),
+        ]
+    );
+
+    // Direct call_function on validate-title & screen format-error
+    assert_eq!(
+        rt.call_function("validate-title", &[RuntimeValue::Str("   ".into())]).unwrap(),
+        RuntimeValue::err(RuntimeValue::enum_unit("ValidationError", "Empty"))
+    );
+    let long_title = "a".repeat(85);
+    let too_long_err = RuntimeValue::enum_payload(
+        "ValidationError",
+        "TooLong",
+        RuntimeValue::Int(85),
+    );
+    assert_eq!(
+        rt.call_function("validate-title", &[RuntimeValue::Str(long_title.clone())]).unwrap(),
+        RuntimeValue::err(too_long_err.clone())
+    );
+    assert_eq!(
+        rt.call_function("format-error", &[too_long_err]).unwrap(),
+        RuntimeValue::Str("Title exceeds 80 characters: 85".to_string())
+    );
+
+    // 1. Submit blank title -> validation error, task list unchanged
+    rt.set_state("draft-title", RuntimeValue::Str("   ".into())).unwrap();
+    rt.dispatch_action("submit-task", &[], &host).await.unwrap();
+    assert_eq!(
+        rt.state().get("error-message"),
+        Some(&RuntimeValue::Str("Enter a task title".to_string()))
+    );
+    assert_eq!(rt.state().get("next-id"), Some(&RuntimeValue::Int(3)));
+
+    // 2. Submit >80 char title -> TooLong error
+    rt.set_state("draft-title", RuntimeValue::Str(long_title)).unwrap();
+    rt.dispatch_action("submit-task", &[], &host).await.unwrap();
+    assert_eq!(
+        rt.state().get("error-message"),
+        Some(&RuntimeValue::Str("Title exceeds 80 characters: 85".to_string()))
+    );
+
+    // 3. Submit valid title with surrounding spaces -> trimmed, appended, next-id incremented
+    rt.set_state("draft-title", RuntimeValue::Str("  Write tests  ".into())).unwrap();
+    let add_diff = rt.dispatch_action("submit-task", &[], &host).await.unwrap();
+    assert!(add_diff.full_tree.is_some(), "adding a list row should emit full_tree");
+    assert_eq!(rt.state().get("error-message"), Some(&RuntimeValue::Str(String::new())));
+    assert_eq!(rt.state().get("draft-title"), Some(&RuntimeValue::Str(String::new())));
+    assert_eq!(rt.state().get("next-id"), Some(&RuntimeValue::Int(4)));
+    assert_eq!(summary_text(&rt), "All · 3 shown · 3 open");
+    // Priority 2 tie between "Review layout" (id 1) and "Write tests" (id 3) keeps stable order!
+    assert_eq!(
+        rendered_rows(&rt),
+        vec![
+            (
+                "task_row#2".to_string(),
+                "Open".to_string(),
+                "Ship release".to_string(),
+                "P3".to_string(),
+                vec![RuntimeValue::Int(2)],
+            ),
+            (
+                "task_row#1".to_string(),
+                "Open".to_string(),
+                "Review layout".to_string(),
+                "P2".to_string(),
+                vec![RuntimeValue::Int(1)],
+            ),
+            (
+                "task_row#3".to_string(),
+                "Open".to_string(),
+                "Write tests".to_string(),
+                "P2".to_string(),
+                vec![RuntimeValue::Int(3)],
+            ),
+        ]
+    );
+
+    // 4. Toggle top task (id 2: "Ship release") -> marked done in-place via NodePatch
+    let toggle_diff = rt.dispatch_action("toggle-top", &[], &host).await.unwrap();
+    assert!(
+        toggle_diff.full_tree.is_none(),
+        "in-place row toggle in All filter should emit targeted node_patches"
+    );
+    assert!(
+        toggle_diff
+            .node_patches
+            .iter()
+            .any(|p| p.id == "task_toggle_btn#2")
+    );
+    assert_eq!(summary_text(&rt), "All · 3 shown · 2 open");
+    assert_eq!(rendered_rows(&rt)[0].1, "Done");
+
+    // 4b. Invoke individual row action toggle-item(1) -> marks id 1 done, then toggle back open
+    rt.dispatch_action("toggle-item", &[RuntimeValue::Int(1)], &host)
+        .await
+        .unwrap();
+    assert_eq!(summary_text(&rt), "All · 3 shown · 1 open");
+    assert_eq!(rendered_rows(&rt)[1].1, "Done");
+    rt.dispatch_action("toggle-item", &[RuntimeValue::Int(1)], &host)
+        .await
+        .unwrap();
+    assert_eq!(summary_text(&rt), "All · 3 shown · 2 open");
+
+    // 5. Filter to Completed & copy visible via clipboard/copy capability
+    rt.dispatch_action(
+        "set-filter",
+        &[RuntimeValue::enum_unit("Filter", "Completed")],
+        &host,
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary_text(&rt), "Completed · 1 shown · 2 open");
+    assert_eq!(
+        rendered_rows(&rt),
+        vec![(
+            "task_row#2".to_string(),
+            "Done".to_string(),
+            "Ship release".to_string(),
+            "P3".to_string(),
+            vec![RuntimeValue::Int(2)],
+        )]
+    );
+
+    rt.dispatch_action("copy-visible", &[], &host).await.unwrap();
+    assert_eq!(rt.state().get("copied"), Some(&RuntimeValue::Bool(true)));
+    assert_eq!(host.calls().len(), 1);
+    assert_eq!(host.last_copied_text().as_deref(), Some("Done · Ship release"));
+
+    // 6. Surgical rewrite preserves comments + record/enum/fn declarations, and hot-reload preserves compound state
+    let commented_tasks = format!(
+        "; Top comment on TasksApp\n{}",
+        TASKS_EXAMPLE_RFL.replace(
+            "(record Task",
+            "; Task record comment\n  (record Task"
+        )
+    );
+    let (rewritten, reloaded_app) = apply_and_verify(
+        &commented_tasks,
+        &[
+            RewriteOp::SetNodePropLiteral {
+                node_id: "summary_title".to_string(),
+                prop: "size".to_string(),
+                value: LiteralValue::Int(28),
+            },
+            RewriteOp::UpdateColorToken {
+                name: "primary".to_string(),
+                light: Some("#1D4ED8".to_string()),
+                dark: None,
+            },
+        ],
+    )
+    .expect("surgical rewrite on tasks.rfl must succeed");
+
+    assert!(rewritten.contains("; Top comment on TasksApp"));
+    assert!(rewritten.contains("; Task record comment"));
+    assert!(rewritten.contains("(record Task"));
+    assert!(rewritten.contains("(enum Filter"));
+    assert!(rewritten.contains("(enum ValidationError"));
+    assert!(rewritten.contains("(fn validate-title"));
+    assert!(rewritten.contains("(fn format-summary"));
+    assert!(rewritten.contains(":size 28"));
+
+    let saved_tasks = rt.state().get("tasks").cloned().unwrap();
+    let saved_filter = rt.state().get("active-filter").cloned().unwrap();
+    let reload_diff = rt.reload(reloaded_app).expect("hot-reload must succeed");
+    assert!(reload_diff.state_changes.is_empty());
+    assert_eq!(rt.state().get("tasks"), Some(&saved_tasks));
+    assert_eq!(rt.state().get("active-filter"), Some(&saved_filter));
+    assert_eq!(rt.state().get("next-id"), Some(&RuntimeValue::Int(4)));
+    assert_eq!(summary_text(&rt), "Completed · 1 shown · 2 open");
+    assert_eq!(
+        rt.find_rendered_node("summary_title")
+            .unwrap()
+            .props
+            .iter()
+            .find(|p| p.name == "size")
+            .unwrap()
+            .value,
+        ResolvedPropValue::Number { value: 28.0 }
+    );
+}
+
+#[test]
+fn runtime_value_json_wire_format_roundtrip_for_all_compound_variants() {
+    let mut task_fields = BTreeMap::new();
+    task_fields.insert("id".to_string(), RuntimeValue::Int(1));
+    task_fields.insert("title".to_string(), RuntimeValue::Str("Ship".to_string()));
+    task_fields.insert("priority".to_string(), RuntimeValue::Int(3));
+    task_fields.insert("done".to_string(), RuntimeValue::Bool(false));
+    let task_record = RuntimeValue::record("Task", task_fields);
+
+    let cases: Vec<(RuntimeValue, serde_json::Value)> = vec![
+        (RuntimeValue::Int(42), json!({"type": "int", "value": 42})),
+        (RuntimeValue::Float(3.5), json!({"type": "float", "value": 3.5})),
+        (RuntimeValue::Bool(true), json!({"type": "bool", "value": true})),
+        (
+            RuntimeValue::Str("hello".to_string()),
+            json!({"type": "string", "value": "hello"}),
+        ),
+        (RuntimeValue::Unit, json!({"type": "unit"})),
+        (
+            RuntimeValue::list(vec![RuntimeValue::Int(1), RuntimeValue::Int(2)]),
+            json!({
+                "type": "list",
+                "value": [
+                    {"type": "int", "value": 1},
+                    {"type": "int", "value": 2}
+                ]
+            }),
+        ),
+        (
+            task_record.clone(),
+            json!({
+                "type": "record",
+                "value": {
+                    "type_name": "Task",
+                    "fields": {
+                        "done": {"type": "bool", "value": false},
+                        "id": {"type": "int", "value": 1},
+                        "priority": {"type": "int", "value": 3},
+                        "title": {"type": "string", "value": "Ship"}
+                    }
+                }
+            }),
+        ),
+        (
+            RuntimeValue::enum_unit("Filter", "Active"),
+            json!({
+                "type": "enum",
+                "value": {
+                    "enum_name": "Filter",
+                    "variant": "Active"
+                }
+            }),
+        ),
+        (
+            RuntimeValue::enum_payload("ValidationError", "TooLong", RuntimeValue::Int(120)),
+            json!({
+                "type": "enum",
+                "value": {
+                    "enum_name": "ValidationError",
+                    "variant": "TooLong",
+                    "payload": {"type": "int", "value": 120}
+                }
+            }),
+        ),
+        (
+            RuntimeValue::some(RuntimeValue::Str("found".to_string())),
+            json!({
+                "type": "option",
+                "value": {"type": "string", "value": "found"}
+            }),
+        ),
+        (
+            RuntimeValue::none(),
+            json!({
+                "type": "option",
+                "value": null
+            }),
+        ),
+        (
+            RuntimeValue::ok(RuntimeValue::list(vec![task_record])),
+            json!({
+                "type": "result",
+                "value": {
+                    "ok": true,
+                    "value": {
+                        "type": "list",
+                        "value": [{
+                            "type": "record",
+                            "value": {
+                                "type_name": "Task",
+                                "fields": {
+                                    "done": {"type": "bool", "value": false},
+                                    "id": {"type": "int", "value": 1},
+                                    "priority": {"type": "int", "value": 3},
+                                    "title": {"type": "string", "value": "Ship"}
+                                }
+                            }
+                        }]
+                    }
+                }
+            }),
+        ),
+        (
+            RuntimeValue::err(RuntimeValue::enum_unit("ValidationError", "Empty")),
+            json!({
+                "type": "result",
+                "value": {
+                    "ok": false,
+                    "value": {
+                        "type": "enum",
+                        "value": {
+                            "enum_name": "ValidationError",
+                            "variant": "Empty"
+                        }
+                    }
+                }
+            }),
+        ),
+    ];
+
+    for (val, expected_json) in cases {
+        let encoded = serde_json::to_value(&val).expect("serialize RuntimeValue");
+        assert_eq!(encoded, expected_json);
+        let decoded: RuntimeValue =
+            serde_json::from_value(encoded).expect("deserialize RuntimeValue");
+        assert_eq!(decoded, val);
+    }
+}
+
+#[test]
+fn parse_for_loop_variants_and_rejects_invalid_syntax() {
+    // 1. :key before [item expr], :key after [item expr], and without :key
+    let valid_for = r#"
+(app ForSyntaxApp
+  (record Row
+    (id :int)
+    (name :string))
+  (screen Home
+    (state rows (list Row) [(Row :id 1 :name "One")])
+    (view
+      (vstack :id "root"
+        (for :id "before_key" :key (. r id) [r rows]
+          (text :id "t1" :value (. r name)))
+        (for :id "after_key" [r rows] :key (. r id)
+          (text :id "t2" :value (. r name)))
+        (for :id "no_key" [r rows]
+          (text :id "t3" :value (. r name)))))))
+"#;
+    let app = parse_app(valid_for).expect("all three (for ...) forms should parse");
+    let root = &app.screens[0].view;
+    let before = root.find_by_id("before_key").unwrap();
+    assert_eq!(before.kind, ViewKind::For);
+    assert_eq!(before.for_loop.as_ref().unwrap().item_name, "r");
+    assert!(before.for_loop.as_ref().unwrap().key.is_some());
+
+    let after = root.find_by_id("after_key").unwrap();
+    assert_eq!(after.kind, ViewKind::For);
+    assert!(after.for_loop.as_ref().unwrap().key.is_some());
+
+    let no_key = root.find_by_id("no_key").unwrap();
+    assert_eq!(no_key.kind, ViewKind::For);
+    assert!(no_key.for_loop.as_ref().unwrap().key.is_none());
+
+    let report = verify_source(valid_for);
+    assert!(report.valid, "valid for syntax should verify: {:?}", report.diagnostics);
+
+    // 2. Reject invalid binding names
+    for bad_name in ["none", "true", "false", "Foo/Bar"] {
+        let src = format!(
+            r#"
+(app BadBindApp
+  (screen Home
+    (state xs (list :string) ["a"])
+    (view
+      (vstack :id "root"
+        (for :id "f" [{bad_name} xs]
+          (text :id "t" :value "hi"))))))
+"#
+        );
+        assert!(
+            parse_app(&src).is_err(),
+            "expected parse error for invalid for binding '{bad_name}'"
+        );
+    }
+
+    // 3. Reject duplicate :key (both before & after, and two before)
+    let dup_key_split = r#"
+(app DupKeyApp
+  (screen Home
+    (state xs (list :string) ["a"])
+    (view
+      (vstack :id "root"
+        (for :id "f" :key x [x xs] :key x
+          (text :id "t" :value x))))))
+"#;
+    assert!(
+        parse_app(dup_key_split)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate :key")
+    );
+
+    let dup_key_leading = r#"
+(app DupKeyApp2
+  (screen Home
+    (state xs (list :string) ["a"])
+    (view
+      (vstack :id "root"
+        (for :id "f" :key x :key x [x xs]
+          (text :id "t" :value x))))))
+"#;
+    assert!(
+        parse_app(dup_key_leading)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate :key")
+    );
+
+    // 4. Reject invalid binding vector length & multiple body nodes
+    let bad_vec = r#"
+(app BadVecApp
+  (screen Home
+    (state xs (list :string) ["a"])
+    (view
+      (vstack :id "root"
+        (for :id "f" [x]
+          (text :id "t" :value "hi"))))))
+"#;
+    assert!(parse_app(bad_vec).is_err());
+
+    let two_bodies = r#"
+(app TwoBodiesApp
+  (screen Home
+    (state xs (list :string) ["a"])
+    (view
+      (vstack :id "root"
+        (for :id "f" [x xs]
+          (text :id "t1" :value x)
+          (text :id "t2" :value x))))))
+"#;
+    assert!(parse_app(two_bodies).is_err());
+}
+
+#[test]
+fn verify_for_loop_types_capabilities_bindings_and_shadowing() {
+    // 1. for_items_not_list
+    let not_list = r#"
+(app NotListApp
+  (screen Home
+    (state count :int 3)
+    (view
+      (vstack :id "root"
+        (for :id "bad_for" [x count]
+          (text :id "t" :value "hi"))))))
+"#;
+    let rep_not_list = verify_source(not_list);
+    assert!(!rep_not_list.valid);
+    assert!(
+        rep_not_list
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == "for_items_not_list"),
+        "expected for_items_not_list, got: {:?}",
+        rep_not_list.diagnostics
+    );
+
+    // 2. invalid_for_key_type (:float and record)
+    let bad_key = r#"
+(app BadKeyApp
+  (record Entry
+    (score :float)
+    (name :string))
+  (screen Home
+    (state items (list Entry) [(Entry :score 1.5 :name "A")])
+    (view
+      (vstack :id "root"
+        (for :id "float_key" [it items] :key (. it score)
+          (text :id "t1" :value (. it name)))
+        (for :id "rec_key" [it items] :key it
+          (text :id "t2" :value (. it name)))))))
+"#;
+    let rep_bad_key = verify_source(bad_key);
+    assert!(!rep_bad_key.valid);
+    let key_errs = rep_bad_key
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error && d.code == "invalid_for_key_type")
+        .count();
+    assert_eq!(key_errs, 2, "got: {:?}", rep_bad_key.diagnostics);
+
+    // 3. Capability forbidden inside :key and for body
+    let cap_in_for = r#"
+(app CapForApp
+  (capabilities
+    (use clipboard/copy))
+  (screen Home
+    (state names (list :string) ["a"])
+    (view
+      (vstack :id "root"
+        (for :id "f" [name names] :key (let [u (clipboard/copy name)] name)
+          (text :id "t" :value (let [u (clipboard/copy name)] name)))))))
+"#;
+    let rep_cap = verify_source(cap_in_for);
+    assert!(!rep_cap.valid);
+    let cap_errs = rep_cap
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error && d.code == "capability_in_pure_expr")
+        .count();
+    assert_eq!(cap_errs, 2, "got: {:?}", rep_cap.diagnostics);
+
+    // 4. :bind inside for checks screen state (loop local variable rejected as unknown_state)
+    let bind_local = r#"
+(app BindLocalForApp
+  (screen Home
+    (state names (list :string) ["a"])
+    (view
+      (vstack :id "root"
+        (for :id "f" [name names]
+          (text-field :id "tf" :bind name))))))
+"#;
+    let rep_bind_local = verify_source(bind_local);
+    assert!(!rep_bind_local.valid);
+    assert!(
+        rep_bind_local
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == "unknown_state"),
+        "expected unknown_state for :bind to loop local, got: {:?}",
+        rep_bind_local.diagnostics
+    );
+
+    // Valid :bind to screen state + loop variable shadowing outer :int state with :string
+    let shadow_and_state_bind = r#"
+(app ShadowForApp
+  (screen Home
+    (state item :int 99)
+    (state note :string "")
+    (state names (list :string) ["alpha" "beta"])
+    (view
+      (vstack :id "root"
+        (for :id "f" [item names] :key item
+          (hstack :id "row"
+            (text :id "lbl" :value (upper item))
+            (text-field :id "tf" :bind note)))
+        (text :id "outer" :value (str (+ item 1)))))))
+"#;
+    let rep_shadow = verify_source(shadow_and_state_bind);
+    assert!(
+        rep_shadow.valid,
+        "loop variable shadowing outer state and binding screen state must verify: {:?}",
+        rep_shadow.diagnostics
+    );
+}
+
+#[tokio::test]
+async fn runtime_for_loop_expansion_dedup_nesting_action_args_wire_format_and_diffs() {
+    // 1. Key deduplication (including collision with an existing suffixed key), index fallback,
+    //    nested for, if inside for, and Action args evaluation + diff behavior
+    let src = r##"
+(app ForRuntimeApp
+  (record Row
+    (id :string)
+    (label :string)
+    (active :bool))
+
+  (record Group
+    (name :string)
+    (tags (list :string)))
+
+  (screen Home
+    (state rows (list Row)
+      [(Row :id "k" :label "First" :active true)
+       (Row :id "k" :label "Second" :active false)
+       (Row :id "k_1" :label "Collision" :active true)
+       (Row :id "k" :label "Third" :active false)])
+    (state plain (list :string) ["x" "y"])
+    (state groups (list Group)
+      [(Group :name "G1" :tags ["a" "b"])
+       (Group :name "G2" :tags ["c"])])
+    (state last-picked :string "")
+
+    (action pick [label :string]
+      (set! last-picked label))
+
+    (action rename-first [next-label :string]
+      (set! rows
+        (map rows
+          (fn [r]
+            (if (= (. r label) "First")
+              (with r :label next-label)
+              r)))))
+
+    (action append-row [id :string label :string]
+      (set! rows (append rows (Row :id id :label label :active true))))
+
+    (action reverse-rows []
+      (set! rows (reverse rows)))
+
+    (action drop-first []
+      (set! rows (drop rows 1)))
+
+    (view
+      (vstack :id "root"
+        (for :id "dedup_list" [row rows] :key (. row id)
+          (hstack :id "row_box"
+            (if :id "row_cond" (. row active)
+              (text :id "active_lbl" :value (. row label))
+              (text :id "inactive_lbl" :value (str "off:" (. row label))))
+            (button :id "pick_btn" :label "Pick" :on-tap (call pick (. row label)))))
+        (for :id "idx_list" [p plain]
+          (text :id "idx_item" :value p))
+        (for :id "group_list" [g groups] :key (. g name)
+          (vstack :id "group_box"
+            (for :id "tag_list" [tag (. g tags)] :key tag
+              (text :id "tag_cell" :value (str (. g name) ":" tag)))))))))
+"##;
+    let report = verify_source(src);
+    assert!(report.valid, "for runtime fixture must verify: {:?}", report.diagnostics);
+    let app = parse_app(src).unwrap();
+    let mut rt = Runtime::new(app).unwrap();
+    let host = MockCapabilityHost::new();
+
+    // Non-loop root has source_id == None
+    assert_eq!(rt.tree().source_id, None);
+
+    // Key deduplication: "k", "k" -> "k_1", literal "k_1" -> "k_1_1" (or deduped), third "k" -> "k_2"
+    let dedup = rt.find_rendered_node("dedup_list").unwrap();
+    assert_eq!(dedup.kind, "for");
+    assert_eq!(dedup.source_id, None);
+    let row_ids: Vec<&str> = dedup.children.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(row_ids.len(), 4);
+    let unique_ids: std::collections::HashSet<&str> = row_ids.iter().copied().collect();
+    assert_eq!(unique_ids.len(), 4, "all deduped row IDs must be unique: {row_ids:?}");
+    assert_eq!(row_ids[0], "row_box#k");
+    assert_eq!(row_ids[1], "row_box#k_1");
+    for child in &dedup.children {
+        assert_eq!(child.source_id.as_deref(), Some("row_box"));
+    }
+
+    // `if` inside `for`: row 0 is active (then), row 1 is inactive (else)
+    let cond0 = &dedup.children[0].children[0];
+    assert_eq!(cond0.id, "row_cond#k");
+    assert_eq!(cond0.source_id.as_deref(), Some("row_cond"));
+    assert_eq!(cond0.active_branch, Some(true));
+    assert_eq!(cond0.children[0].id, "active_lbl#k");
+    assert_eq!(cond0.children[0].source_id.as_deref(), Some("active_lbl"));
+
+    let cond1 = &dedup.children[1].children[0];
+    assert_eq!(cond1.id, "row_cond#k_1");
+    assert_eq!(cond1.active_branch, Some(false));
+    assert_eq!(cond1.children[0].id, "inactive_lbl#k_1");
+
+    // Resolved Action.args per row
+    let btn1 = &dedup.children[1].children[1];
+    assert_eq!(btn1.id, "pick_btn#k_1");
+    assert_eq!(btn1.source_id.as_deref(), Some("pick_btn"));
+    let tap_prop = btn1.props.iter().find(|p| p.name == "on-tap").unwrap();
+    assert_eq!(
+        tap_prop.value,
+        ResolvedPropValue::Action {
+            name: "pick".to_string(),
+            args: vec![RuntimeValue::Str("Second".to_string())],
+        }
+    );
+
+    // Without :key -> index keys #0, #1
+    let idx_list = rt.find_rendered_node("idx_list").unwrap();
+    assert_eq!(idx_list.children[0].id, "idx_item#0");
+    assert_eq!(idx_list.children[0].source_id.as_deref(), Some("idx_item"));
+    assert_eq!(idx_list.children[1].id, "idx_item#1");
+
+    // Nested `for` -> compound suffixes #G1#a, #G1#b, #G2#c
+    let cell_g1_b = rt
+        .find_rendered_node("tag_cell#G1#b")
+        .expect("nested for node tag_cell#G1#b");
+    assert_eq!(cell_g1_b.source_id.as_deref(), Some("tag_cell"));
+    assert_eq!(
+        cell_g1_b.props.iter().find(|p| p.name == "value").unwrap().value,
+        ResolvedPropValue::String {
+            value: "G1:b".to_string()
+        }
+    );
+    assert!(rt.find_rendered_node("tag_cell#G2#c").is_some());
+
+    // Wire format contract: Action with empty args omits "args"; non-empty includes "args"
+    let empty_action = ResolvedPropValue::Action {
+        name: "increment".to_string(),
+        args: vec![],
+    };
+    let empty_json = serde_json::to_value(&empty_action).unwrap();
+    assert_eq!(empty_json, json!({"type": "action", "name": "increment"}));
+    assert_eq!(
+        serde_json::from_value::<ResolvedPropValue>(empty_json).unwrap(),
+        empty_action
+    );
+
+    let arg_action = ResolvedPropValue::Action {
+        name: "toggle-item".to_string(),
+        args: vec![RuntimeValue::Int(2)],
+    };
+    let arg_json = serde_json::to_value(&arg_action).unwrap();
+    assert_eq!(
+        arg_json,
+        json!({
+            "type": "action",
+            "name": "toggle-item",
+            "args": [{"type": "int", "value": 2}]
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ResolvedPropValue>(arg_json).unwrap(),
+        arg_action
+    );
+
+    // Wire format contract: RenderNode omits source_id when None, includes when Some
+    let root_json = serde_json::to_value(rt.tree()).unwrap();
+    assert!(root_json.get("source_id").is_none());
+    let cell_json = serde_json::to_value(cell_g1_b).unwrap();
+    assert_eq!(cell_json["id"], json!("tag_cell#G1#b"));
+    assert_eq!(cell_json["source_id"], json!("tag_cell"));
+    assert_eq!(
+        serde_json::from_value::<RenderNode>(cell_json).unwrap(),
+        cell_g1_b.clone()
+    );
+
+    // diff_trees: in-place update emits NodePatch (full_tree is None)
+    let inplace_diff = rt
+        .dispatch_action("rename-first", &[RuntimeValue::Str("Renamed".into())], &host)
+        .await
+        .unwrap();
+    assert!(
+        inplace_diff.full_tree.is_none(),
+        "in-place list item text update should produce node_patches, not full_tree"
+    );
+    assert!(
+        inplace_diff
+            .node_patches
+            .iter()
+            .any(|p| p.id == "active_lbl#k")
+    );
+    assert!(
+        inplace_diff
+            .node_patches
+            .iter()
+            .any(|p| p.id == "pick_btn#k")
+    );
+
+    // diff_trees: add, reorder, and remove each produce full_tree
+    let add_diff = rt
+        .dispatch_action(
+            "append-row",
+            &[RuntimeValue::Str("z".into()), RuntimeValue::Str("Zed".into())],
+            &host,
+        )
+        .await
+        .unwrap();
+    assert!(add_diff.full_tree.is_some());
+
+    let reorder_diff = rt
+        .dispatch_action("reverse-rows", &[], &host)
+        .await
+        .unwrap();
+    assert!(reorder_diff.full_tree.is_some());
+
+    let remove_diff = rt
+        .dispatch_action("drop-first", &[], &host)
+        .await
+        .unwrap();
+    assert!(remove_diff.full_tree.is_some());
+}
+
+#[test]
+fn rewrite_supports_for_instance_ids_intra_body_moves_and_boundary_guards() {
+    // 1. Editing a prop using a rendered instance ID ("task_row#2", "task_title#1") updates the template node
+    let (updated, app) = apply_and_verify(
+        TASKS_EXAMPLE_RFL,
+        &[
+            RewriteOp::SetNodePropLiteral {
+                node_id: "task_row#2".to_string(),
+                prop: "width".to_string(),
+                value: LiteralValue::Int(400),
+            },
+            RewriteOp::SetNodePropLiteral {
+                node_id: "task_title#1".to_string(),
+                prop: "size".to_string(),
+                value: LiteralValue::Int(18),
+            },
+        ],
+    )
+    .expect("rewriting props via rendered #instance IDs should update template nodes");
+
+    assert!(updated.contains(":width 400"));
+    assert!(updated.contains(":size 18"));
+    let row_ast = app.screens[0].view.find_by_id("task_row").unwrap();
+    assert_eq!(
+        row_ast.prop("width").unwrap().value,
+        PropValue::Literal(LiteralValue::Int(400))
+    );
+    let title_ast = app.screens[0].view.find_by_id("task_title").unwrap();
+    assert_eq!(
+        title_ast.prop("size").unwrap().value,
+        PropValue::Literal(LiteralValue::Int(18))
+    );
+
+    // 2. Moving siblings WITHIN the same `for` body succeeds (even when addressed via #instance IDs)
+    let (_reordered, reordered_app) = apply_and_verify(
+        TASKS_EXAMPLE_RFL,
+        &[RewriteOp::MoveNode {
+            node_id: "task_priority#2".to_string(),
+            target_parent_id: "task_row#2".to_string(),
+            index: 0,
+        }],
+    )
+    .expect("reordering nodes within the same for body should succeed");
+    let row_children: Vec<&str> = reordered_app.screens[0]
+        .view
+        .find_by_id("task_row")
+        .unwrap()
+        .children
+        .iter()
+        .filter_map(|c| c.id.as_deref())
+        .collect();
+    assert_eq!(
+        row_children,
+        vec!["task_priority", "task_toggle_btn", "task_title"]
+    );
+
+    // 3. Moving across `for` loop boundaries MUST be rejected (both template and #instance IDs)
+    let forbidden_moves = [
+        ("task_title", "home"),
+        ("task_title#2", "home"),
+        ("task_row#2", "tasks_list_box"),
+        ("summary_title", "task_row"),
+        ("summary_title", "task_row#2"),
+        ("summary_title", "task_list"),
+    ];
+    for (src_id, dst_id) in forbidden_moves {
+        let err = apply_and_verify(
+            TASKS_EXAMPLE_RFL,
+            &[RewriteOp::MoveNode {
+                node_id: src_id.to_string(),
+                target_parent_id: dst_id.to_string(),
+                index: 0,
+            }],
+        )
+        .expect_err(&format!("move {src_id} -> {dst_id} across for boundary must fail"));
+        assert!(
+            matches!(err, RewriteError::InvalidMove(_)),
+            "expected InvalidMove for {src_id} -> {dst_id}, got {err:?}"
+        );
+    }
+}
+
+
 
 

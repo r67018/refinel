@@ -61,6 +61,21 @@ pub enum TestStep {
     ExpandColorPicker {
         prop: String,
     },
+    ExpandFontMenu {
+        open: bool,
+    },
+    SimulateScrollFontDrawer {
+        target: String,
+        delta_y: f32,
+        y_fraction: f32,
+        steps: usize,
+    },
+    AssertFontDrawerScroll {
+        min_font_scroll_y: Option<f32>,
+        max_font_scroll_y: Option<f32>,
+        min_inspector_scroll_y: Option<f32>,
+        max_inspector_scroll_y: Option<f32>,
+    },
     ScrollInspector {
         offset_y: f32,
     },
@@ -415,6 +430,37 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .unwrap_or("color")
                     .to_string(),
             },
+            "expand_font_menu" => TestStep::ExpandFontMenu {
+                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "simulate_scroll_font_drawer" => TestStep::SimulateScrollFontDrawer {
+                target: item
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("font_drawer")
+                    .to_string(),
+                delta_y: item.get("delta_y").and_then(Value::as_f64).unwrap_or(-40.0) as f32,
+                y_fraction: item.get("y_fraction").and_then(Value::as_f64).unwrap_or(0.5) as f32,
+                steps: item.get("steps").and_then(Value::as_u64).unwrap_or(1) as usize,
+            },
+            "assert_font_drawer_scroll" => TestStep::AssertFontDrawerScroll {
+                min_font_scroll_y: item
+                    .get("min_font_scroll_y")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32),
+                max_font_scroll_y: item
+                    .get("max_font_scroll_y")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32),
+                min_inspector_scroll_y: item
+                    .get("min_inspector_scroll_y")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32),
+                max_inspector_scroll_y: item
+                    .get("max_inspector_scroll_y")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32),
+            },
             "scroll_inspector" => TestStep::ScrollInspector {
                 offset_y: item.get("offset_y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
             },
@@ -510,6 +556,9 @@ mod tests {
             {"action": "select_node", "node_id": "memo_input"},
             {"action": "select_category", "category": "color"},
             {"action": "expand_color_picker", "prop": "color"},
+            {"action": "expand_font_menu", "open": true},
+            {"action": "simulate_scroll_font_drawer", "target": "font_drawer", "delta_y": -30.0, "y_fraction": 0.5, "steps": 4},
+            {"action": "assert_font_drawer_scroll", "min_font_scroll_y": 100.0, "max_inspector_scroll_y": 0.5},
             {"action": "open_context_menu", "node_id": "inc_btn"},
             {"action": "set_chat_open", "open": true},
             {"action": "set_ai_settings_open", "open": false},
@@ -525,6 +574,6 @@ mod tests {
             {"action": "exit"}
         ]"#;
         let steps = parse_script(json).expect("valid script");
-        assert_eq!(steps.len(), 20);
+        assert_eq!(steps.len(), 23);
     }
 }

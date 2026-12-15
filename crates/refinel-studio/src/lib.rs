@@ -12,6 +12,7 @@ pub mod icons;
 pub mod inspector;
 pub mod layout;
 pub mod motion;
+pub mod storage;
 pub mod studio_view;
 pub mod text_input;
 pub mod theme;

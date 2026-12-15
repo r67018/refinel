@@ -1,3 +1,4 @@
+#if os(macOS)
 import SwiftUI
 
 #if canImport(AppKit)
@@ -55,7 +56,7 @@ public struct RefinelInspectorPanel: View {
                 HStack(spacing: 8) {
                     hierarchyStrip(tree: snapshot.tree)
                     if let node = client.selectedNode {
-                        addPropertyMenu(for: node)
+                        addPropertyMenu(for: node, isRoot: isEffectiveRootNode(snapshot.tree, targetID: node.id))
                             .padding(.trailing, 14)
                     }
                 }
@@ -63,7 +64,11 @@ public struct RefinelInspectorPanel: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
                             if let node = client.selectedNode {
-                                selectedNodeSection(node: node, tokens: snapshot.tokens)
+                                selectedNodeSection(
+                                    node: node,
+                                    tokens: snapshot.tokens,
+                                    isRoot: isEffectiveRootNode(snapshot.tree, targetID: node.id)
+                                )
                             } else {
                                 emptySelectionPlaceholder
                             }
@@ -360,13 +365,13 @@ public struct RefinelInspectorPanel: View {
     }
 
     @ViewBuilder
-    private func selectedNodeSection(node: RenderNode, tokens: TokensSnapshot) -> some View {
+    private func selectedNodeSection(node: RenderNode, tokens: TokensSnapshot, isRoot: Bool) -> some View {
         if node.kind == "vstack" || node.kind == "hstack" {
             stackAxisCard(node: node)
                 .id("stack_axis")
         }
 
-        let orderedProps = prioritizedProps(for: node)
+        let orderedProps = prioritizedProps(for: node, isRoot: isRoot)
         if orderedProps.isEmpty {
             Text("プロパティなし")
                 .font(.caption)
@@ -417,7 +422,7 @@ public struct RefinelInspectorPanel: View {
                 expandsEqually: true
             ) { nextAxis in
                 guard nextAxis != currentAxis else { return }
-                client.toggleStackAxis(nodeID: node.id)
+                client.toggleStackAxis(nodeID: node.editableNodeId)
             }
         }
         .padding(12)
@@ -426,28 +431,43 @@ public struct RefinelInspectorPanel: View {
         .shadow(color: Color.black.opacity(0.05), radius: 6, y: 2)
     }
 
-    private func prioritizedProps(for node: RenderNode) -> [ResolvedProp] {
+    private func isEffectiveRootNode(_ tree: RenderNode, targetID: String) -> Bool {
+        if tree.id == targetID {
+            return true
+        }
+        if tree.kind == "if", let active = tree.children.first {
+            return isEffectiveRootNode(active, targetID: targetID)
+        }
+        return false
+    }
+
+    private func prioritizedProps(for node: RenderNode, isRoot: Bool) -> [ResolvedProp] {
+        let visibleProps = isRoot
+            ? node.props.filter { $0.name != "width" && $0.name != "height" }
+            : node.props
         guard ["text-field", "text", "button"].contains(node.kind) else {
-            return node.props
+            return visibleProps
         }
         let priorityOrder = ["font", "weight", "size", "color"]
         var prioritized: [ResolvedProp] = []
         var remainder: [ResolvedProp] = []
         for name in priorityOrder {
-            if let prop = node.props.first(where: { $0.name == name }) {
+            if let prop = visibleProps.first(where: { $0.name == name }) {
                 prioritized.append(prop)
             }
         }
         let prioritySet = Set(priorityOrder)
-        for prop in node.props where !prioritySet.contains(prop.name) {
+        for prop in visibleProps where !prioritySet.contains(prop.name) {
             remainder.append(prop)
         }
         return prioritized + remainder
     }
 
-    private func addPropertyMenu(for node: RenderNode) -> some View {
+    private func addPropertyMenu(for node: RenderNode, isRoot: Bool) -> some View {
         let existing = Set(node.props.map(\.name))
-        let candidates = AddablePropertySpec.available(for: node.kind).filter { !existing.contains($0.name) }
+        let candidates = AddablePropertySpec.available(for: node.kind).filter { spec in
+            !existing.contains(spec.name) && !(isRoot && (spec.name == "width" || spec.name == "height"))
+        }
 
         return Menu {
             if candidates.isEmpty {
@@ -455,7 +475,7 @@ public struct RefinelInspectorPanel: View {
             } else {
                 ForEach(candidates) { spec in
                     Button {
-                        client.commitEdit(ops: [spec.makeRewriteOp(nodeId: node.id)])
+                        client.commitEdit(ops: [spec.makeRewriteOp(nodeId: node.editableNodeId)])
                     } label: {
                         Label(spec.label, systemImage: spec.symbol)
                     }
@@ -545,6 +565,7 @@ public struct RefinelInspectorPanel: View {
         case "button": return "hand.tap"
         case "text-field": return "character.cursor.ibeam"
         case "if": return "arrow.triangle.branch"
+        case "for": return "list.bullet"
         default: return "cube"
         }
     }
@@ -690,6 +711,10 @@ private struct PropertyEditorCard: View {
     @State private var textDraft: String = ""
     @State private var isEditingTextDraft: Bool = false
 
+    private var targetNodeID: String {
+        node.editableNodeId
+    }
+
     private var effectiveValue: ResolvedPropValue {
         client.effectiveValue(for: node.id, prop: prop)
     }
@@ -737,7 +762,7 @@ private struct PropertyEditorCard: View {
 
                 if canRemoveProperty {
                     Button {
-                        client.commitEdit(ops: [.removeNodeProp(nodeId: node.id, prop: prop.name)])
+                        client.commitEdit(ops: [.removeNodeProp(nodeId: targetNodeID, prop: prop.name)])
                     } label: {
                         Image(systemName: "trash")
                             .font(.caption)
@@ -837,14 +862,14 @@ private struct PropertyEditorCard: View {
     private var literalEditor: some View {
         if prop.name == "font" {
             FontPropertyEditor(
-                nodeID: node.id,
+                nodeID: targetNodeID,
                 propName: prop.name,
                 effectiveValue: effectiveValue,
                 client: client
             )
         } else if prop.name == "weight" {
             WeightPropertyEditor(
-                nodeID: node.id,
+                nodeID: targetNodeID,
                 propName: prop.name,
                 effectiveValue: effectiveValue,
                 client: client
@@ -853,7 +878,7 @@ private struct PropertyEditorCard: View {
             literalColorEditor
         } else if isNumericProperty(prop.name) {
             NumericPropertyEditor(
-                nodeID: node.id,
+                nodeID: targetNodeID,
                 prop: prop,
                 effectiveValue: effectiveValue,
                 range: sliderRange(for: prop.name),
@@ -871,7 +896,7 @@ private struct PropertyEditorCard: View {
                 literalStringEditor(current: s)
             case .number:
                 NumericPropertyEditor(
-                    nodeID: node.id,
+                    nodeID: targetNodeID,
                     prop: prop,
                     effectiveValue: effectiveValue,
                     range: sliderRange(for: prop.name),
@@ -883,8 +908,8 @@ private struct PropertyEditorCard: View {
                 Toggle("有効", isOn: Binding(
                     get: { b },
                     set: { newVal in
-                        client.setLiveNodePropOverride(nodeID: node.id, prop: prop.name, value: .bool(value: newVal))
-                        client.commitEdit(ops: [.setNodePropLiteral(nodeId: node.id, prop: prop.name, value: .bool(newVal))])
+                        client.setLiveNodePropOverride(nodeID: targetNodeID, prop: prop.name, value: .bool(value: newVal))
+                        client.commitEdit(ops: [.setNodePropLiteral(nodeId: targetNodeID, prop: prop.name, value: .bool(newVal))])
                     }
                 ))
                 .font(.caption)
@@ -892,7 +917,7 @@ private struct PropertyEditorCard: View {
                 literalColorEditor
             case .keyword(let kw):
                 keywordPillEditor(options: [RefinelTypography.normalizeKeyword(kw) ?? kw])
-            case .action(let name):
+            case .action(let name, _):
                 HStack(spacing: 6) {
                     Image(systemName: "bolt.fill")
                         .font(.caption)
@@ -918,13 +943,13 @@ private struct PropertyEditorCard: View {
                     let isSelected = current == iconName
                     Button {
                         client.setLiveNodePropOverride(
-                            nodeID: node.id,
+                            nodeID: targetNodeID,
                             prop: prop.name,
                             value: .icon(name: iconName),
                             broadcast: true
                         )
                         client.commitEdit(ops: [
-                            .setNodePropIcon(nodeId: node.id, prop: prop.name, iconRef: ":icon/\(iconName)")
+                            .setNodePropIcon(nodeId: targetNodeID, prop: prop.name, iconRef: ":icon/\(iconName)")
                         ])
                     } label: {
                         HStack(spacing: 5) {
@@ -957,16 +982,16 @@ private struct PropertyEditorCard: View {
                 guard hex.caseInsensitiveCompare(currentHex) != .orderedSame else { return }
                 client.setDragLock(true)
                 client.setLiveNodePropOverride(
-                    nodeID: node.id,
+                    nodeID: targetNodeID,
                     prop: prop.name,
                     value: .color(light: hex, dark: hex),
                     broadcast: true
                 )
                 client.scheduleDebouncedCommit(
-                    key: "node:\(node.id):\(prop.name)",
+                    key: "node:\(targetNodeID):\(prop.name)",
                     delayMilliseconds: 350,
                     releaseDragLockAfterCommit: true,
-                    ops: [.setNodePropLiteral(nodeId: node.id, prop: prop.name, value: .str(hex))]
+                    ops: [.setNodePropLiteral(nodeId: targetNodeID, prop: prop.name, value: .str(hex))]
                 )
             }
         )
@@ -994,45 +1019,52 @@ private struct PropertyEditorCard: View {
     }
 
     private func literalStringEditor(current: String) -> some View {
+        let debounceKey = "str:\(targetNodeID):\(prop.name)"
         let binding = Binding<String>(
             get: { isEditingTextDraft ? textDraft : current },
             set: { newValue in
                 isEditingTextDraft = true
                 textDraft = newValue
-                client.setLiveNodePropOverride(nodeID: node.id, prop: prop.name, value: .string(value: newValue))
+                client.setLiveNodePropOverride(
+                    nodeID: targetNodeID,
+                    prop: prop.name,
+                    value: .string(value: newValue),
+                    broadcast: true
+                )
+                client.scheduleDebouncedCommit(
+                    key: debounceKey,
+                    delayMilliseconds: 350,
+                    ops: [
+                        .setNodePropLiteral(nodeId: targetNodeID, prop: prop.name, value: .str(newValue))
+                    ]
+                )
             }
         )
 
-        return HStack(spacing: 8) {
-            TextField("テキスト", text: binding)
-                .textFieldStyle(.plain)
-                .font(.caption)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .onSubmit {
+        return TextField("テキスト", text: binding)
+            .textFieldStyle(.plain)
+            .font(.caption)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .onSubmit {
+                commitStringDraft(fallback: current)
+            }
+            .onDisappear {
+                if isEditingTextDraft {
                     commitStringDraft(fallback: current)
                 }
-
-            Button {
-                commitStringDraft(fallback: current)
-            } label: {
-                Text("適用")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            .buttonStyle(RefinelSpringButtonStyle(shape: RoundedRectangle(cornerRadius: 8, style: .continuous)))
-        }
     }
 
     private func commitStringDraft(fallback: String) {
+        let debounceKey = "str:\(targetNodeID):\(prop.name)"
+        client.cancelDebouncedCommit(key: debounceKey)
         let finalText = isEditingTextDraft ? textDraft : fallback
         isEditingTextDraft = false
+        guard finalText != fallback else { return }
         client.commitEdit(ops: [
-            .setNodePropLiteral(nodeId: node.id, prop: prop.name, value: .str(finalText))
+            .setNodePropLiteral(nodeId: targetNodeID, prop: prop.name, value: .str(finalText))
         ])
     }
 
@@ -1058,12 +1090,12 @@ private struct PropertyEditorCard: View {
                 expandsEqually: true
             ) { option in
                 client.setLiveNodePropOverride(
-                    nodeID: node.id,
+                    nodeID: targetNodeID,
                     prop: prop.name,
                     value: .keyword(value: option)
                 )
                 client.commitEdit(ops: [
-                    .setNodePropLiteral(nodeId: node.id, prop: prop.name, value: .keyword(option))
+                    .setNodePropLiteral(nodeId: targetNodeID, prop: prop.name, value: .keyword(option))
                 ])
             }
         } else {
@@ -1073,12 +1105,12 @@ private struct PropertyEditorCard: View {
                         let isSelected = option.lowercased() == currentKeyword.lowercased()
                         Button {
                             client.setLiveNodePropOverride(
-                                nodeID: node.id,
+                                nodeID: targetNodeID,
                                 prop: prop.name,
                                 value: .keyword(value: option)
                             )
                             client.commitEdit(ops: [
-                                .setNodePropLiteral(nodeId: node.id, prop: prop.name, value: .keyword(option))
+                                .setNodePropLiteral(nodeId: targetNodeID, prop: prop.name, value: .keyword(option))
                             ])
                         } label: {
                             Text(option)
@@ -1273,16 +1305,16 @@ private struct PropertyEditorCard: View {
                         guard hex.caseInsensitiveCompare(currentHex) != .orderedSame else { return }
                         client.setDragLock(true)
                         client.setLiveNodePropOverride(
-                            nodeID: node.id,
+                            nodeID: targetNodeID,
                             prop: prop.name,
                             value: .color(light: hex, dark: hex),
                             broadcast: true
                         )
                         client.scheduleDebouncedCommit(
-                            key: "detach:\(node.id):\(prop.name)",
+                            key: "detach:\(targetNodeID):\(prop.name)",
                             delayMilliseconds: 350,
                             releaseDragLockAfterCommit: true,
-                            ops: [.setNodePropLiteral(nodeId: node.id, prop: prop.name, value: .str(hex))]
+                            ops: [.setNodePropLiteral(nodeId: targetNodeID, prop: prop.name, value: .str(hex))]
                         )
                     }
                 )
@@ -1308,7 +1340,7 @@ private struct PropertyEditorCard: View {
                     set: { newValue in
                         let rounded = newValue.rounded()
                         client.setLiveNodePropOverride(
-                            nodeID: node.id,
+                            nodeID: targetNodeID,
                             prop: prop.name,
                             value: .number(value: rounded),
                             broadcast: true
@@ -1322,7 +1354,7 @@ private struct PropertyEditorCard: View {
                         } else {
                             let finalVal = (extractNumber(from: client.effectiveValue(for: node.id, prop: prop)) ?? currentVal).rounded()
                             client.commitEdit(ops: [
-                                .setNodePropLiteral(nodeId: node.id, prop: prop.name, value: .int(Int64(finalVal)))
+                                .setNodePropLiteral(nodeId: targetNodeID, prop: prop.name, value: .int(Int64(finalVal)))
                             ])
                             client.setDragLock(false)
                         }
@@ -1424,7 +1456,7 @@ private struct PropertyEditorCard: View {
                         let swatchHex = activeColorScheme == .dark ? tok.dark : tok.light
                         Button {
                             client.commitEdit(ops: [
-                                .setNodePropToken(nodeId: node.id, prop: prop.name, tokenRef: ":color/\(tok.name)")
+                                .setNodePropToken(nodeId: targetNodeID, prop: prop.name, tokenRef: ":color/\(tok.name)")
                             ])
                         } label: {
                             HStack(spacing: 5) {
@@ -1451,7 +1483,7 @@ private struct PropertyEditorCard: View {
                         let isCurrent = tok.name == activeTokenName
                         Button {
                             client.commitEdit(ops: [
-                                .setNodePropToken(nodeId: node.id, prop: prop.name, tokenRef: ":space/\(tok.name)")
+                                .setNodePropToken(nodeId: targetNodeID, prop: prop.name, tokenRef: ":space/\(tok.name)")
                             ])
                         } label: {
                             Text("\(tok.name) \(Int(tok.value))")
@@ -1472,7 +1504,7 @@ private struct PropertyEditorCard: View {
                         let isCurrent = tok.name == activeTokenName
                         Button {
                             client.commitEdit(ops: [
-                                .setNodePropToken(nodeId: node.id, prop: prop.name, tokenRef: ":radius/\(tok.name)")
+                                .setNodePropToken(nodeId: targetNodeID, prop: prop.name, tokenRef: ":radius/\(tok.name)")
                             ])
                         } label: {
                             Text("\(tok.name) \(Int(tok.value))")
@@ -1701,6 +1733,28 @@ private struct FontPropertyEditor: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .onChange(of: customFontDraft) { _, newValue in
+                        guard isCustomFieldFocused else { return }
+                        let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let key = "font:\(nodeID):\(propName)"
+                        guard !trimmed.isEmpty, trimmed != activeCustomFontName else {
+                            client.cancelDebouncedCommit(key: key)
+                            return
+                        }
+                        client.setLiveNodePropOverride(
+                            nodeID: nodeID,
+                            prop: propName,
+                            value: .string(value: trimmed),
+                            broadcast: true
+                        )
+                        client.scheduleDebouncedCommit(
+                            key: key,
+                            delayMilliseconds: 450,
+                            ops: [
+                                .setNodePropLiteral(nodeId: nodeID, prop: propName, value: .str(trimmed))
+                            ]
+                        )
+                    }
                     .onSubmit {
                         commitCustomFontDraft()
                     }
@@ -1740,6 +1794,7 @@ private struct FontPropertyEditor: View {
     }
 
     private func commitCustomFontDraft() {
+        client.cancelDebouncedCommit(key: "font:\(nodeID):\(propName)")
         let trimmed = customFontDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != activeCustomFontName else { return }
         client.setLiveNodePropOverride(nodeID: nodeID, prop: propName, value: .string(value: trimmed))
@@ -1931,6 +1986,39 @@ private struct NumericPropertyEditor: View {
                         .multilineTextAlignment(.trailing)
                         .focused($isNumericFieldFocused)
                         .frame(width: 40)
+                        .onChange(of: numericDraft) { _, newValue in
+                            guard isNumericFieldFocused else { return }
+                            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let key = "num:\(nodeID):\(prop.name)"
+                            guard !trimmed.isEmpty, trimmed != "-", trimmed != ".", trimmed != "-.", !trimmed.hasSuffix("."),
+                                  let parsed = Double(trimmed), parsed.isFinite else {
+                                client.cancelDebouncedCommit(key: key)
+                                return
+                            }
+                            let minAllowed: Double = prop.name == "size" ? 1 : 0
+                            let maxAllowed: Double = prop.name == "size" ? 240 : 1200
+                            let clamped = min(max(parsed, minAllowed), maxAllowed)
+                            client.setLiveNodePropOverride(
+                                nodeID: nodeID,
+                                prop: prop.name,
+                                value: .number(value: clamped),
+                                broadcast: true
+                            )
+                            guard abs(clamped - currentNumber) > 0.001 else {
+                                client.cancelDebouncedCommit(key: key)
+                                return
+                            }
+                            let literalValue: LiteralValue = clamped.truncatingRemainder(dividingBy: 1) == 0
+                                ? .int(Int64(clamped.rounded()))
+                                : .float(clamped)
+                            client.scheduleDebouncedCommit(
+                                key: key,
+                                delayMilliseconds: 350,
+                                ops: [
+                                    .setNodePropLiteral(nodeId: nodeID, prop: prop.name, value: literalValue)
+                                ]
+                            )
+                        }
                         .onSubmit {
                             commitNumericDraft()
                         }
@@ -2008,6 +2096,7 @@ private struct NumericPropertyEditor: View {
     }
 
     private func commitNumericDraft() {
+        client.cancelDebouncedCommit(key: "num:\(nodeID):\(prop.name)")
         let trimmed = numericDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let parsed = Double(trimmed) else {
             numericDraft = formatNumber(currentNumber)
@@ -2037,3 +2126,4 @@ private struct NumericPropertyEditor: View {
         return String(format: "%.1f", value)
     }
 }
+#endif

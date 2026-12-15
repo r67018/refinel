@@ -1,0 +1,131 @@
+(app TasksApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#202124")
+    (color :surface :light "#F8F9FA" :dark "#2A2B2D")
+    (color :field :light "#FFFFFF" :dark "#303134")
+    (color :text :light "#202124" :dark "#E8EAED")
+    (color :muted :light "#70757A" :dark "#9AA0A6")
+    (color :g-blue :light "#4285F4" :dark "#8AB4F8")
+    (color :g-red :light "#EA4335" :dark "#F28B82")
+    (color :g-yellow :light "#FBBC05" :dark "#FDD663")
+    (color :g-green :light "#34A853" :dark "#81C995")
+    (color :primary :light "#1A73E8" :dark "#8AB4F8")
+    (color :on-accent :light "#FFFFFF" :dark "#0B1B33")
+    (color :danger :light "#D93025" :dark "#F28B82")
+    (space :sm 8)
+    (space :md 16)
+    (space :lg 24)
+    (radius :md 28))
+
+  (record Task (id :int) (title :string) (priority :int) (done :bool))
+  (enum Filter All Active Completed)
+  (enum ValidationError Empty (TooLong :int))
+
+  (fn validate-title [raw :string] (result :string ValidationError)
+    (let [cleaned (trim raw) length (len cleaned)]
+      (if (empty? cleaned)
+        (err ValidationError/Empty)
+        (if (> length 80) (err (ValidationError/TooLong length)) (ok cleaned)))))
+
+  (fn add-task [tasks (list Task) next-id :int title :string priority :int] (list Task)
+    (append tasks (Task :id next-id :title title :priority (clamp priority 1 5) :done false)))
+
+  (fn toggle-task [tasks (list Task) target-id :int] (list Task)
+    (map tasks (fn [t] (if (= (. t id) target-id) (with t :done (not (. t done))) t))))
+
+  (fn remove-task [tasks (list Task) target-id :int] (list Task)
+    (filter tasks (fn [t] (not (= (. t id) target-id)))))
+
+  (fn filter-tasks [tasks (list Task) active-filter Filter] (list Task)
+    (match active-filter
+      (case Filter/All tasks)
+      (case Filter/Active (filter tasks (fn [t] (not (. t done)))))
+      (case Filter/Completed (filter tasks (fn [t] (. t done))))))
+
+  (fn sort-tasks [tasks (list Task)] (list Task)
+    (sort-by-desc tasks (fn [t] (. t priority))))
+
+  (screen Home
+    (state tasks (list Task)
+      [(Task :id 1 :title "Review layout" :priority 2 :done false)
+       (Task :id 2 :title "Ship release" :priority 3 :done false)])
+    (state next-id :int 3)
+    (state draft-title :string "")
+    (state active-filter Filter Filter/All)
+    (state error-message :string "")
+
+    (fn format-summary [tasks (list Task) active-filter Filter] :string
+      (let [visible (filter-tasks tasks active-filter)
+            remaining (fold tasks 0 (fn [acc t] (if (. t done) acc (+ acc 1))))
+            label (match active-filter
+                    (case Filter/All "All")
+                    (case Filter/Active "Active")
+                    (case Filter/Completed "Completed"))]
+        (str label " · " (len visible) " shown · " remaining " open")))
+
+    (fn format-error [err ValidationError] :string
+      (match err
+        (case ValidationError/Empty "Enter a task title")
+        (case (ValidationError/TooLong count) (str "Title exceeds 80 characters: " count))))
+
+    (action submit-task []
+      (match (validate-title draft-title)
+        (case (ok title)
+          (do (set! tasks (add-task tasks next-id title 2))
+              (set! next-id (+ next-id 1))
+              (set! draft-title "")
+              (set! error-message "")))
+        (case (err e) (set! error-message (format-error e)))))
+
+    (action set-filter [next Filter] (set! active-filter next))
+    (action toggle-item [target-id :int] (set! tasks (toggle-task tasks target-id)))
+    (action delete-item [target-id :int] (set! tasks (remove-task tasks target-id)))
+
+    (view
+      (vstack :id "home" :gap :space/md :padding :space/lg :bg :color/bg :width 420
+        (hstack :id "logo_row" :gap 0 :padding :space/sm
+          (text :id "logo_t" :value "T" :size 40 :weight :bold :color :color/g-blue :font "Roboto")
+          (text :id "logo_a" :value "a" :size 40 :weight :bold :color :color/g-red :font "Roboto")
+          (text :id "logo_s" :value "s" :size 40 :weight :bold :color :color/g-yellow :font "Roboto")
+          (text :id "logo_k" :value "k" :size 40 :weight :bold :color :color/g-green :font "Roboto")
+          (text :id "logo_s2" :value "s" :size 40 :weight :bold :color :color/g-blue :font "Roboto"))
+        (text :id "summary_title" :value (format-summary tasks active-filter)
+              :size 13 :weight :regular :color :color/muted :font "Roboto")
+        (hstack :id "input_surface" :gap 64 :padding :space/md :bg :color/field
+                :radius :radius/md :width 388 :height 56
+          (text-field :id "task_input" :placeholder "Search or add a task" :bind draft-title
+                      :size 16 :weight :regular :color :color/text :width 240 :font "Roboto")
+          (button :id "add_btn" :label "" :icon :icon/plus
+                  :bg :color/primary :color :color/on-accent :radius :radius/md
+                  :width 40 :height 40
+                  :on-tap (call submit-task)))
+        (if :id "error_notice" (not (empty? error-message))
+          (box :id "error_banner" :padding :space/sm :bg :color/field :radius 12 :width 388
+            (text :id "error_text" :value error-message :size 14 :weight :medium :color :color/danger :font "Roboto"))
+          (box :id "error_spacer" :height 0))
+        (hstack :id "filter_bar" :gap :space/sm :padding :space/sm
+          (button :id "filter_all_btn" :label "All"
+                  :bg :color/primary :color :color/on-accent :radius 18
+                  :on-tap (call set-filter Filter/All))
+          (button :id "filter_active_btn" :label "Active"
+                  :bg :color/surface :color :color/muted :radius 18
+                  :on-tap (call set-filter Filter/Active))
+          (button :id "filter_completed_btn" :label "Completed"
+                  :bg :color/surface :color :color/muted :radius 18
+                  :on-tap (call set-filter Filter/Completed)))
+        (if :id "tasks_empty_switch" (empty? (filter-tasks tasks active-filter))
+          (box :id "empty_state" :padding :space/lg :bg :color/surface :radius 16 :width 388
+            (text :id "empty_state_text" :value "No matching tasks" :size 15 :color :color/muted :font "Roboto"))
+          (vstack :id "tasks_list_box" :gap :space/sm :width 388
+            (for :id "task_list" [task (sort-tasks (filter-tasks tasks active-filter))] :key (. task id)
+              (hstack :id "task_row" :gap 64 :padding :space/md :bg :color/field :radius 16 :width 388
+                (button :id "task_toggle_btn" :label "" :icon :icon/check
+                        :bg :color/surface :color :color/g-blue :radius :radius/md
+                        :width 32 :height 32
+                        :on-tap (call toggle-item (. task id)))
+                (text :id "task_title" :value (. task title)
+                      :size 16 :weight :regular :color :color/text :width 220 :font "Roboto")
+                (button :id "task_delete_btn" :label "" :icon :icon/trash
+                        :bg :color/field :color :color/muted :radius :radius/md
+                        :width 36 :height 36
+                        :on-tap (call delete-item (. task id)))))))))))

@@ -396,6 +396,15 @@ pub(crate) async fn execute_local_tool(
     name: &str,
     arguments: Value,
 ) -> Result<Value, String> {
+    execute_local_tool_with_undo_group(session, name, arguments, None).await
+}
+
+pub(crate) async fn execute_local_tool_with_undo_group(
+    session: &Arc<DevSession>,
+    name: &str,
+    arguments: Value,
+    undo_group_id: Option<u64>,
+) -> Result<Value, String> {
     match name {
         "get_source" => {
             let res = session.get_source().await;
@@ -421,7 +430,7 @@ pub(crate) async fn execute_local_tool(
                 );
             }
             let res = session
-                .commit_ops_checked(ops, expected_revision)
+                .commit_ops_checked_with_group(ops, expected_revision, undo_group_id)
                 .await
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(res).map_err(|e| e.to_string())
@@ -451,7 +460,7 @@ pub(crate) async fn execute_local_tool(
                 new_sexpr: sexpr,
             }];
             let res = session
-                .commit_ops_checked(ops, expected_revision)
+                .commit_ops_checked_with_group(ops, expected_revision, undo_group_id)
                 .await
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(res).map_err(|e| e.to_string())
@@ -517,7 +526,7 @@ fn parse_expected_revision(arguments: &Value) -> Result<Option<u64>, String> {
     }
 }
 
-fn parse_update_node_ops(arguments: &Value) -> Result<Vec<RewriteOp>, String> {
+pub(crate) fn parse_update_node_ops(arguments: &Value) -> Result<Vec<RewriteOp>, String> {
     if let Some(ops_val) = arguments.get("ops").filter(|v| !v.is_null()) {
         let ops: Vec<RewriteOp> = serde_json::from_value(ops_val.clone())
             .map_err(|e| format!("invalid 'ops' array: {e}"))?;

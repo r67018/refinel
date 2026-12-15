@@ -442,15 +442,33 @@ pub fn swiftui_slider(
     min: f64,
     max: f64,
     discrete_steps: Option<usize>,
+    emphasized: bool,
     theme: &ResolvedTheme,
     on_start_drag: impl Fn(&MouseDownEvent, Bounds<Pixels>, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let span = (max - min).max(1e-6);
     let frac = ((value - min) / span).clamp(0.0, 1.0) as f32;
     let track_color = theme.slider_track;
-    let accent = theme.accent;
-    let knob_fill = theme.knob_fill;
+    let active_fill = if emphasized {
+        theme.accent
+    } else {
+        theme.text_tertiary.opacity(0.45)
+    };
     let is_dark = theme.is_dark;
+    let knob_fill = if emphasized {
+        theme.knob_fill
+    } else if is_dark {
+        theme::lerp_hsla(theme.card_surface, theme.knob_fill, 0.56)
+    } else {
+        theme::lerp_hsla(theme.recessed_fill, theme.knob_fill, 0.82)
+    };
+    let knob_shadow_alpha = if emphasized {
+        if is_dark { 0.34 } else { 0.16 }
+    } else if is_dark {
+        0.20
+    } else {
+        0.10
+    };
     let captured_bounds: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
     let captured_for_paint = Rc::clone(&captured_bounds);
     let captured_for_click = Rc::clone(&captured_bounds);
@@ -505,7 +523,7 @@ pub fn swiftui_slider(
                             let mut dot = fill(
                                 dot_b,
                                 if t <= frac + 0.001 {
-                                    accent
+                                    active_fill
                                 } else {
                                     track_color
                                 },
@@ -515,7 +533,7 @@ pub fn swiftui_slider(
                         }
                     }
 
-                    // Active blue track fill
+                    // Active track fill (accent blue when explicitly set, muted neutral when unset)
                     let thumb_x = left + frac * track_w;
                     if frac > 0.004 {
                         let active_w = (thumb_x - left).max(2.0);
@@ -523,12 +541,12 @@ pub fn swiftui_slider(
                             point(px(left), px(cy - track_h * 0.5)),
                             size(px(active_w), px(track_h)),
                         );
-                        let mut active_quad = fill(active_bounds, accent);
+                        let mut active_quad = fill(active_bounds, active_fill);
                         active_quad.corner_radii = Corners::all(px(2.0));
                         window.paint_quad(active_quad);
                     }
 
-                    // Soft shadow + elevated circular white knob (ZERO border stroke!)
+                    // Soft shadow + elevated circular knob (ZERO border stroke!)
                     let knob_r = 7.75_f32;
                     let shadow_bounds = Bounds::new(
                         point(px(thumb_x - knob_r - 1.0), px(cy - knob_r + 0.5)),
@@ -536,7 +554,7 @@ pub fn swiftui_slider(
                     );
                     let mut shadow_quad = fill(
                         shadow_bounds,
-                        gpui::hsla(0.0, 0.0, 0.0, if is_dark { 0.34 } else { 0.16 }),
+                        gpui::hsla(0.0, 0.0, 0.0, knob_shadow_alpha),
                     );
                     shadow_quad.corner_radii = Corners::all(px(knob_r + 1.0));
                     window.paint_quad(shadow_quad);

@@ -1,14 +1,15 @@
 //! Android Jetpack Compose target compiler for Refinel.
 
 use refinel_core::ast::{
-    ActionDecl, App, BinaryOp, Expr, LiteralValue, PropValue, Screen, Stmt, TokenCategory, UnaryOp,
-    ValueType, ViewKind, ViewNode,
+    ActionDecl, App, BinaryOp, EnumDecl, Expr, FnDecl, FunctionScope, LiteralValue, Pattern,
+    PropValue, RecordDecl, Screen, Stmt, TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode,
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
     CompileError, CompiledBundle, TargetCompiler, TargetId, capability_supported_on,
-    verify_app_for_target,
+    infer_expr_type, is_builtin_pure_fn, stmt_contains_async_capability, verify_app_for_target,
 };
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -61,7 +62,12 @@ pub fn compile_compose(app: &App) -> Result<CompiledBundle, CompileError> {
         permissions = cap_perms;
     }
 
-    // 3. <Screen>Screen.kt for every screen
+    // 3. RefinelLogic.kt (ONLY emitted when app uses pure functions / compound types)
+    if app.needs_logic_support() {
+        files.insert("RefinelLogic.kt".to_string(), emit_logic_file(app)?);
+    }
+
+    // 4. <Screen>Screen.kt for every screen
     for screen in &app.screens {
         let screen_fn_name = screen_composable_name(&screen.name)?;
         let source = emit_screen_file(app, screen, &screen_fn_name)?;
@@ -243,6 +249,204 @@ fn emit_app_entry_file(app_name: &str, first_screen: &str) -> String {
     )
 }
 
+fn emit_logic_file(app: &App) -> Result<String, CompileError> {
+    let mut out = String::new();
+    out.push_str("sealed interface RefinelOption<out T> {\n");
+    out.push_str("    data class Some<T>(val value: T) : RefinelOption<T>\n");
+    out.push_str("    data object None : RefinelOption<Nothing>\n\n");
+    out.push_str("    val isSome: Boolean get() = this is Some\n");
+    out.push_str("    val isNone: Boolean get() = this is None\n");
+    out.push_str("}\n\n");
+
+    out.push_str("sealed interface RefinelResult<out T, out E> {\n");
+    out.push_str("    data class Ok<T>(val value: T) : RefinelResult<T, Nothing>\n");
+    out.push_str("    data class Err<E>(val value: E) : RefinelResult<Nothing, E>\n\n");
+    out.push_str("    val isOk: Boolean get() = this is Ok\n");
+    out.push_str("    val isErr: Boolean get() = this is Err\n");
+    out.push_str("}\n\n");
+
+    out.push_str("object RefinelRuntime {\n");
+    out.push_str("    fun clamp(x: Int, lo: Int, hi: Int): Int = if (lo > hi) lo else x.coerceIn(lo, hi)\n");
+    out.push_str("    fun clamp(x: Double, lo: Double, hi: Double): Double = if (lo > hi) lo else x.coerceIn(lo, hi)\n\n");
+    out.push_str("    fun strLen(s: String): Int = s.codePointCount(0, s.length)\n\n");
+    out.push_str("    fun split(s: String, sep: String): List<String> =\n");
+    out.push_str("        if (sep.isEmpty()) listOf(\"\") + s.map { it.toString() } + listOf(\"\") else s.split(sep)\n\n");
+    out.push_str("    fun parseInt(s: String): RefinelResult<Int, String> {\n");
+    out.push_str("        val parsed = s.trim().toIntOrNull()\n");
+    out.push_str("        return if (parsed != null) RefinelResult.Ok(parsed) else RefinelResult.Err(\"invalid integer: $s\")\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fun parseFloat(s: String): RefinelResult<Double, String> {\n");
+    out.push_str("        val parsed = s.trim().toDoubleOrNull()\n");
+    out.push_str("        return if (parsed != null && parsed.isFinite()) RefinelResult.Ok(parsed) else RefinelResult.Err(\"invalid float: $s\")\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fun <T> first(xs: List<T>): RefinelOption<T> =\n");
+    out.push_str("        if (xs.isEmpty()) RefinelOption.None else RefinelOption.Some(xs[0])\n\n");
+    out.push_str("    fun <T> last(xs: List<T>): RefinelOption<T> =\n");
+    out.push_str("        if (xs.isEmpty()) RefinelOption.None else RefinelOption.Some(xs[xs.lastIndex])\n\n");
+    out.push_str("    fun <T> nth(xs: List<T>, idx: Int): RefinelOption<T> =\n");
+    out.push_str("        if (idx in xs.indices) RefinelOption.Some(xs[idx]) else RefinelOption.None\n\n");
+    out.push_str("    fun <T> find(xs: List<T>, pred: (T) -> Boolean): RefinelOption<T> {\n");
+    out.push_str("        for (item in xs) {\n");
+    out.push_str("            if (pred(item)) return RefinelOption.Some(item)\n");
+    out.push_str("        }\n");
+    out.push_str("        return RefinelOption.None\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fun <T> append(xs: List<T>, item: T): List<T> = xs + item\n\n");
+    out.push_str("    fun <T> take(xs: List<T>, n: Int): List<T> = if (n <= 0) emptyList() else xs.take(n)\n\n");
+    out.push_str("    fun <T> drop(xs: List<T>, n: Int): List<T> = if (n <= 0) xs else xs.drop(n)\n\n");
+    out.push_str("    fun <T, K : Comparable<K>> sortBy(xs: List<T>, keyFn: (T) -> K): List<T> =\n");
+    out.push_str("        xs.sortedBy(keyFn)\n\n");
+    out.push_str("    fun <T, K : Comparable<K>> sortByDesc(xs: List<T>, keyFn: (T) -> K): List<T> =\n");
+    out.push_str("        xs.sortedByDescending(keyFn)\n\n");
+    out.push_str("    fun <T> optionUnwrapOr(opt: RefinelOption<T>, fallback: T): T = when (opt) {\n");
+    out.push_str("        is RefinelOption.Some -> opt.value\n");
+    out.push_str("        RefinelOption.None -> fallback\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fun <T, U> optionMap(opt: RefinelOption<T>, f: (T) -> U): RefinelOption<U> = when (opt) {\n");
+    out.push_str("        is RefinelOption.Some -> RefinelOption.Some(f(opt.value))\n");
+    out.push_str("        RefinelOption.None -> RefinelOption.None\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fun <T, U> optionAndThen(opt: RefinelOption<T>, f: (T) -> RefinelOption<U>): RefinelOption<U> = when (opt) {\n");
+    out.push_str("        is RefinelOption.Some -> f(opt.value)\n");
+    out.push_str("        RefinelOption.None -> RefinelOption.None\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fun <T, E> resultUnwrapOr(res: RefinelResult<T, E>, fallback: T): T = when (res) {\n");
+    out.push_str("        is RefinelResult.Ok -> res.value\n");
+    out.push_str("        is RefinelResult.Err -> fallback\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fun <T, E, U> resultMapOk(res: RefinelResult<T, E>, f: (T) -> U): RefinelResult<U, E> = when (res) {\n");
+    out.push_str("        is RefinelResult.Ok -> RefinelResult.Ok(f(res.value))\n");
+    out.push_str("        is RefinelResult.Err -> RefinelResult.Err(res.value)\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fun <T, E, F> resultMapErr(res: RefinelResult<T, E>, f: (E) -> F): RefinelResult<T, F> = when (res) {\n");
+    out.push_str("        is RefinelResult.Ok -> RefinelResult.Ok(res.value)\n");
+    out.push_str("        is RefinelResult.Err -> RefinelResult.Err(f(res.value))\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fun <T, E, U> resultAndThen(res: RefinelResult<T, E>, f: (T) -> RefinelResult<U, E>): RefinelResult<U, E> = when (res) {\n");
+    out.push_str("        is RefinelResult.Ok -> f(res.value)\n");
+    out.push_str("        is RefinelResult.Err -> RefinelResult.Err(res.value)\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
+
+    for rec in &app.records {
+        out.push('\n');
+        emit_kotlin_record(&mut out, rec);
+    }
+
+    for en in &app.enums {
+        out.push('\n');
+        emit_kotlin_enum(&mut out, en);
+    }
+
+    if !app.functions.is_empty() {
+        let emit_ctx = EmitCtx::new(app, None);
+        out.push_str("\nobject RefinelLogic {\n");
+        for (idx, func) in app.functions.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            emit_kotlin_pure_fn(&mut out, func, &emit_ctx, "    ", "")?;
+        }
+        out.push_str("}\n");
+    }
+
+    Ok(out)
+}
+
+fn emit_kotlin_record(out: &mut String, rec: &RecordDecl) {
+    let name = pascal_case(&rec.name);
+    if rec.fields.is_empty() {
+        let _ = writeln!(out, "class {name}");
+        return;
+    }
+    let _ = writeln!(out, "data class {name}(");
+    for field in &rec.fields {
+        let _ = writeln!(
+            out,
+            "    val {}: {},",
+            kotlin_ident(&field.name),
+            kotlin_type(&field.ty)
+        );
+    }
+    out.push_str(")\n");
+}
+
+fn emit_kotlin_enum(out: &mut String, en: &EnumDecl) {
+    let name = pascal_case(&en.name);
+    let _ = writeln!(out, "sealed interface {name} {{");
+    for variant in &en.variants {
+        let vname = pascal_case(&variant.name);
+        match &variant.payload {
+            None => {
+                let _ = writeln!(out, "    data object {vname} : {name}");
+            }
+            Some(ty) => {
+                let _ = writeln!(
+                    out,
+                    "    data class {vname}(val value: {}) : {name}",
+                    kotlin_type(ty)
+                );
+            }
+        }
+    }
+    out.push_str("}\n");
+}
+
+fn emit_kotlin_pure_fn(
+    out: &mut String,
+    func: &FnDecl,
+    ctx: &EmitCtx<'_>,
+    indent: &str,
+    visibility: &str,
+) -> Result<(), CompileError> {
+    let fn_name = kotlin_ident(&func.name);
+    let mut env = HashMap::new();
+    let mut params_kt = Vec::with_capacity(func.params.len());
+    for param in &func.params {
+        let p_ident = kotlin_ident(&param.name);
+        env.insert(param.name.as_str(), param.ty.clone());
+        params_kt.push(format!("{p_ident}: {}", kotlin_type(&param.ty)));
+    }
+    let ret_ty = kotlin_type(&func.ret_ty);
+    let body = emit_expr_coerced(&func.body, &env, Some(&func.ret_ty), ctx)?;
+    let _ = writeln!(
+        out,
+        "{indent}{visibility}fun {fn_name}({}): {ret_ty} = {body}",
+        params_kt.join(", ")
+    );
+    Ok(())
+}
+
+struct EmitCtx<'a> {
+    app: &'a App,
+    screen: Option<&'a Screen>,
+    match_counter: Cell<usize>,
+    for_key_counter: Cell<usize>,
+}
+
+impl<'a> EmitCtx<'a> {
+    fn new(app: &'a App, screen: Option<&'a Screen>) -> Self {
+        Self {
+            app,
+            screen,
+            match_counter: Cell::new(0),
+            for_key_counter: Cell::new(0),
+        }
+    }
+
+    fn next_match_var(&self) -> String {
+        let idx = self.match_counter.get();
+        self.match_counter.set(idx + 1);
+        format!("__m{idx}")
+    }
+
+    fn next_for_key_var(&self) -> String {
+        let idx = self.for_key_counter.get();
+        self.for_key_counter.set(idx + 1);
+        format!("__key{idx}")
+    }
+}
+
 #[derive(Default)]
 struct ScreenUsage {
     has_column: bool,
@@ -252,6 +456,7 @@ struct ScreenUsage {
     has_text_field: bool,
     has_clickable: bool,
     has_if: bool,
+    has_for: bool,
     has_custom_font: bool,
     has_text_align: bool,
     has_async_action: bool,
@@ -292,6 +497,7 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
             }
         }
         ViewKind::If => usage.has_if = true,
+        ViewKind::For => usage.has_for = true,
     }
     if let Some(font_prop) = node.prop("font")
         && matches!(font_prop.value, PropValue::Literal(LiteralValue::Str(_)))
@@ -305,6 +511,7 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
 
 struct ScreenCtx<'a> {
     app: &'a App,
+    emit: EmitCtx<'a>,
     state_types: HashMap<&'a str, ValueType>,
     actions: HashMap<&'a str, &'a ActionDecl>,
 }
@@ -316,7 +523,7 @@ fn emit_screen_file(
 ) -> Result<String, CompileError> {
     let mut state_types: HashMap<&str, ValueType> = HashMap::new();
     for st in &screen.states {
-        state_types.insert(st.name.as_str(), st.ty);
+        state_types.insert(st.name.as_str(), st.ty.clone());
     }
     let actions: HashMap<&str, &ActionDecl> = screen
         .actions
@@ -333,12 +540,20 @@ fn emit_screen_file(
 
     let ctx = ScreenCtx {
         app,
+        emit: EmitCtx::new(app, Some(screen)),
         state_types,
         actions,
     };
 
     let mut out = String::new();
     emit_screen_imports(&mut out, screen, &usage);
+
+    if !screen.functions.is_empty() {
+        out.push('\n');
+        for func in &screen.functions {
+            emit_kotlin_pure_fn(&mut out, func, &ctx.emit, "", "private ")?;
+        }
+    }
 
     out.push_str("\n@Composable\n");
     let _ = writeln!(out, "fun {screen_fn_name}() {{");
@@ -352,8 +567,8 @@ fn emit_screen_file(
 
     for st in &screen.states {
         let ident = kotlin_ident(&st.name);
-        let ty = kotlin_type(st.ty);
-        let init_code = emit_expr_coerced(&st.init, &HashMap::new(), Some(st.ty))?;
+        let ty = kotlin_type(&st.ty);
+        let init_code = emit_expr_coerced(&st.init, &HashMap::new(), Some(&st.ty), &ctx.emit)?;
         let _ = writeln!(
             out,
             "    var {ident} by remember {{ mutableStateOf<{ty}>({init_code}) }}"
@@ -365,11 +580,11 @@ fn emit_screen_file(
     }
 
     for action in &screen.actions {
-        emit_action_fn(&mut out, action, &ctx.state_types)?;
+        emit_action_fn(&mut out, action, &ctx.state_types, &ctx.emit)?;
         out.push('\n');
     }
 
-    emit_view_node(&mut out, &ctx, &screen.view, 1, true)?;
+    emit_view_node(&mut out, &ctx, &screen.view, &ctx.state_types, None, 1, true)?;
     out.push_str("}\n");
 
     Ok(out)
@@ -422,7 +637,7 @@ fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
     if !screen.states.is_empty() {
         out.push_str("import androidx.compose.runtime.getValue\n");
     }
-    if usage.has_if {
+    if usage.has_if || usage.has_for {
         out.push_str("import androidx.compose.runtime.key\n");
     }
     if !screen.states.is_empty() {
@@ -463,6 +678,7 @@ fn emit_action_fn(
     out: &mut String,
     action: &ActionDecl,
     state_types: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
 ) -> Result<(), CompileError> {
     let is_async = action_is_async(action);
     let fn_name = kotlin_ident(&action.name);
@@ -471,14 +687,14 @@ fn emit_action_fn(
     let mut params_kt = Vec::with_capacity(action.params.len());
     for param in &action.params {
         let p_ident = kotlin_ident(&param.name);
-        let p_ty = param.ty.unwrap_or(ValueType::String);
+        let p_ty = param.ty.clone().unwrap_or(ValueType::String);
+        params_kt.push(format!("{p_ident}: {}", kotlin_type(&p_ty)));
         env.insert(param.name.as_str(), p_ty);
-        params_kt.push(format!("{p_ident}: {}", kotlin_type(p_ty)));
     }
 
     let prefix = if is_async { "suspend fun" } else { "fun" };
     let _ = writeln!(out, "    {prefix} {fn_name}({}) {{", params_kt.join(", "));
-    emit_stmt(out, &action.body, state_types, &env, 2)?;
+    emit_stmt(out, &action.body, state_types, &env, ctx, 2)?;
     out.push_str("    }\n");
     Ok(())
 }
@@ -488,25 +704,26 @@ fn emit_stmt(
     stmt: &Stmt,
     state_types: &HashMap<&str, ValueType>,
     env: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
     indent: usize,
 ) -> Result<(), CompileError> {
     let pad = "    ".repeat(indent);
     match stmt {
         Stmt::Do { stmts, .. } => {
             for s in stmts {
-                emit_stmt(out, s, state_types, env, indent)?;
+                emit_stmt(out, s, state_types, env, ctx, indent)?;
             }
             Ok(())
         }
         Stmt::Set { target, value, .. } => {
             let target_ident = kotlin_ident(target);
-            let expected = state_types.get(target.as_str()).copied();
-            let val_code = emit_expr_coerced(value, env, expected)?;
+            let expected = state_types.get(target.as_str());
+            let val_code = emit_expr_coerced(value, env, expected, ctx)?;
             let _ = writeln!(out, "{pad}{target_ident} = {val_code}");
             Ok(())
         }
         Stmt::Await { expr, .. } => {
-            let code = emit_expr(expr, env, true)?;
+            let code = emit_expr(expr, env, None, true, ctx)?;
             let _ = writeln!(out, "{pad}{code}");
             Ok(())
         }
@@ -516,20 +733,75 @@ fn emit_stmt(
             else_branch,
             ..
         } => {
-            let cond_code = emit_expr(cond, env, true)?;
+            let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), true, ctx)?;
             let _ = writeln!(out, "{pad}if ({cond_code}) {{");
-            emit_stmt(out, then_branch, state_types, env, indent + 1)?;
+            emit_stmt(out, then_branch, state_types, env, ctx, indent + 1)?;
             if let Some(eb) = else_branch {
                 let _ = writeln!(out, "{pad}}} else {{");
-                emit_stmt(out, eb, state_types, env, indent + 1)?;
+                emit_stmt(out, eb, state_types, env, ctx, indent + 1)?;
+            }
+            let _ = writeln!(out, "{pad}}}");
+            Ok(())
+        }
+        Stmt::Let { bindings, body, .. } => {
+            let mut local_env = env.clone();
+            let _ = writeln!(out, "{pad}run {{");
+            for b in bindings {
+                let b_ty = infer_expr_type(ctx.app, ctx.screen, &b.value, &local_env, None);
+                let b_code = emit_expr(&b.value, &local_env, b_ty.as_ref(), true, ctx)?;
+                let _ = writeln!(out, "{pad}    val {} = {b_code}", kotlin_ident(&b.name));
+                if let Some(ty) = b_ty {
+                    local_env.insert(b.name.as_str(), ty);
+                }
+            }
+            emit_stmt(out, body, state_types, &local_env, ctx, indent + 1)?;
+            let _ = writeln!(out, "{pad}}}");
+            Ok(())
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            let scrut_ty = infer_expr_type(ctx.app, ctx.screen, scrutinee, env, None);
+            let scrut_code = emit_expr(scrutinee, env, scrut_ty.as_ref(), true, ctx)?;
+            let mvar = ctx.next_match_var();
+            let _ = writeln!(out, "{pad}when (val {mvar} = {scrut_code}) {{");
+            for arm in arms {
+                let mut arm_env = env.clone();
+                let (cond_pat, binding_line) = emit_kotlin_pattern(
+                    &arm.pattern,
+                    scrut_ty.as_ref(),
+                    &mvar,
+                    &mut arm_env,
+                    ctx.app,
+                );
+                let _ = writeln!(out, "{pad}    {cond_pat} -> {{");
+                if let Some(bind) = binding_line {
+                    let _ = writeln!(out, "{pad}        {bind}");
+                }
+                emit_stmt(out, &arm.body, state_types, &arm_env, ctx, indent + 2)?;
+                let _ = writeln!(out, "{pad}    }}");
             }
             let _ = writeln!(out, "{pad}}}");
             Ok(())
         }
         Stmt::Expr(expr) => {
-            let code = emit_expr(expr, env, true)?;
+            let code = emit_expr(expr, env, None, true, ctx)?;
             let _ = writeln!(out, "{pad}{code}");
             Ok(())
+        }
+    }
+}
+
+fn emit_test_tag_expr(node_id: &str, key_suffix: Option<&str>) -> String {
+    match key_suffix {
+        None => kotlin_string_literal(node_id),
+        Some(suffix) => {
+            let mut out = String::with_capacity(node_id.len() + suffix.len() + 2);
+            out.push('"');
+            push_kotlin_escaped(&mut out, node_id);
+            out.push_str(suffix);
+            out.push('"');
+            out
         }
     }
 }
@@ -538,12 +810,14 @@ fn emit_view_node(
     out: &mut String,
     ctx: &ScreenCtx<'_>,
     node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    key_suffix: Option<&str>,
     indent: usize,
     is_root: bool,
 ) -> Result<(), CompileError> {
     let pad = "    ".repeat(indent);
     let node_id = node.id.as_deref().unwrap_or("");
-    let env = &ctx.state_types;
+    let test_tag = emit_test_tag_expr(node_id, key_suffix);
 
     match node.kind {
         ViewKind::VStack => {
@@ -553,10 +827,10 @@ fn emit_view_node(
                 _ => "Alignment.CenterHorizontally",
             };
             let spacing = match node.prop("gap") {
-                Some(p) => emit_dp_prop(ctx.app, &p.value, env)?,
+                Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
                 None => "0.dp".to_string(),
             };
-            let modifier = build_container_modifier(ctx.app, node, env, is_root, node_id)?;
+            let modifier = build_container_modifier(&ctx.emit, node, env, is_root, &test_tag)?;
             let _ = writeln!(out, "{pad}Column(");
             let _ = writeln!(out, "{pad}    modifier = {modifier},");
             let _ = writeln!(
@@ -566,7 +840,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    horizontalAlignment = {align},");
             let _ = writeln!(out, "{pad}) {{");
             for child in &node.children {
-                emit_view_node(out, ctx, child, indent + 1, false)?;
+                emit_view_node(out, ctx, child, env, key_suffix, indent + 1, false)?;
             }
             let _ = writeln!(out, "{pad}}}");
         }
@@ -577,10 +851,10 @@ fn emit_view_node(
                 _ => "Alignment.CenterVertically",
             };
             let spacing = match node.prop("gap") {
-                Some(p) => emit_dp_prop(ctx.app, &p.value, env)?,
+                Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
                 None => "0.dp".to_string(),
             };
-            let modifier = build_container_modifier(ctx.app, node, env, is_root, node_id)?;
+            let modifier = build_container_modifier(&ctx.emit, node, env, is_root, &test_tag)?;
             let _ = writeln!(out, "{pad}Row(");
             let _ = writeln!(out, "{pad}    modifier = {modifier},");
             let _ = writeln!(
@@ -590,7 +864,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    verticalAlignment = {align},");
             let _ = writeln!(out, "{pad}) {{");
             for child in &node.children {
-                emit_view_node(out, ctx, child, indent + 1, false)?;
+                emit_view_node(out, ctx, child, env, key_suffix, indent + 1, false)?;
             }
             let _ = writeln!(out, "{pad}}}");
         }
@@ -606,13 +880,13 @@ fn emit_view_node(
                 Some("bottom-trailing") => "Alignment.BottomEnd",
                 _ => "Alignment.Center",
             };
-            let modifier = build_container_modifier(ctx.app, node, env, is_root, node_id)?;
+            let modifier = build_container_modifier(&ctx.emit, node, env, is_root, &test_tag)?;
             let _ = writeln!(out, "{pad}Box(");
             let _ = writeln!(out, "{pad}    modifier = {modifier},");
             let _ = writeln!(out, "{pad}    contentAlignment = {align},");
             let _ = writeln!(out, "{pad}) {{");
             for child in &node.children {
-                emit_view_node(out, ctx, child, indent + 1, false)?;
+                emit_view_node(out, ctx, child, env, key_suffix, indent + 1, false)?;
             }
             let _ = writeln!(out, "{pad}}}");
         }
@@ -620,9 +894,9 @@ fn emit_view_node(
             let val_prop = node
                 .prop("value")
                 .ok_or_else(|| CompileError::Internal("text node missing :value".to_string()))?;
-            let text_expr = emit_string_prop(&val_prop.value, env)?;
+            let text_expr = emit_string_prop(&ctx.emit, &val_prop.value, env)?;
             let size = match node.prop("size") {
-                Some(p) => emit_sp_prop(ctx.app, &p.value, env)?,
+                Some(p) => emit_sp_prop(&ctx.emit, &p.value, env)?,
                 None => "16.sp".to_string(),
             };
             let weight = kotlin_font_weight(prop_keyword(node, "weight").unwrap_or("regular"));
@@ -631,43 +905,76 @@ fn emit_view_node(
                 Some(p) => emit_color_prop(ctx.app, &p.value)?,
                 None => "RefinelTokens.defaultForeground".to_string(),
             };
-            let modifier = build_leaf_modifier(ctx.app, node, env, is_root, node_id, None, false)?;
+            let modifier =
+                build_leaf_modifier(&ctx.emit, node, env, is_root, &test_tag, None, false)?;
 
             if let Some(icon_name) = prop_icon(node) {
                 let mat_icon = compose_material_icon(icon_name);
                 let icon_dp = match node.prop("size") {
-                    Some(p) => emit_dp_prop(ctx.app, &p.value, env)?,
+                    Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
                     None => "16.dp".to_string(),
                 };
-                let _ = writeln!(out, "{pad}Row(");
-                let _ = writeln!(out, "{pad}    modifier = {modifier},");
-                let _ = writeln!(
-                    out,
-                    "{pad}    horizontalArrangement = Arrangement.spacedBy(6.dp),"
-                );
-                let _ = writeln!(
-                    out,
-                    "{pad}    verticalAlignment = Alignment.CenterVertically,"
-                );
-                let _ = writeln!(out, "{pad}) {{");
-                let _ = writeln!(
-                    out,
-                    "{pad}    Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"
-                );
-                let _ = writeln!(out, "{pad}    BasicText(");
-                let _ = writeln!(out, "{pad}        text = {text_expr},");
-                let _ = writeln!(out, "{pad}        style = TextStyle(");
-                let _ = writeln!(out, "{pad}            fontSize = {size},");
-                let _ = writeln!(out, "{pad}            fontWeight = {weight},");
-                let _ = writeln!(out, "{pad}            fontFamily = {family},");
-                let _ = writeln!(out, "{pad}            color = {fg},");
-                if let Some(align_kw) = prop_keyword(node, "align") {
-                    let text_align = kotlin_text_align(align_kw);
-                    let _ = writeln!(out, "{pad}            textAlign = {text_align},");
+                if matches!(&val_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty()) {
+                    let _ = writeln!(out, "{pad}Box(");
+                    let _ = writeln!(out, "{pad}    modifier = {modifier},");
+                    let _ = writeln!(out, "{pad}    contentAlignment = Alignment.Center,");
+                    let _ = writeln!(out, "{pad}) {{");
+                    let _ = writeln!(
+                        out,
+                        "{pad}    Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"
+                    );
+                    let _ = writeln!(out, "{pad}}}");
+                } else {
+                    let is_dynamic = !matches!(&val_prop.value, PropValue::Literal(_));
+                    let _ = writeln!(out, "{pad}Row(");
+                    let _ = writeln!(out, "{pad}    modifier = {modifier},");
+                    let _ = writeln!(
+                        out,
+                        "{pad}    horizontalArrangement = Arrangement.spacedBy(6.dp),"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{pad}    verticalAlignment = Alignment.CenterVertically,"
+                    );
+                    let _ = writeln!(out, "{pad}) {{");
+                    let _ = writeln!(
+                        out,
+                        "{pad}    Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"
+                    );
+                    if is_dynamic {
+                        let _ = writeln!(out, "{pad}    val refinelText = {text_expr}");
+                        let _ = writeln!(out, "{pad}    if (refinelText.isNotEmpty()) {{");
+                        let _ = writeln!(out, "{pad}        BasicText(");
+                        let _ = writeln!(out, "{pad}            text = refinelText,");
+                        let _ = writeln!(out, "{pad}            style = TextStyle(");
+                        let _ = writeln!(out, "{pad}                fontSize = {size},");
+                        let _ = writeln!(out, "{pad}                fontWeight = {weight},");
+                        let _ = writeln!(out, "{pad}                fontFamily = {family},");
+                        let _ = writeln!(out, "{pad}                color = {fg},");
+                        if let Some(align_kw) = prop_keyword(node, "align") {
+                            let text_align = kotlin_text_align(align_kw);
+                            let _ = writeln!(out, "{pad}                textAlign = {text_align},");
+                        }
+                        let _ = writeln!(out, "{pad}            ),");
+                        let _ = writeln!(out, "{pad}        )");
+                        let _ = writeln!(out, "{pad}    }}");
+                    } else {
+                        let _ = writeln!(out, "{pad}    BasicText(");
+                        let _ = writeln!(out, "{pad}        text = {text_expr},");
+                        let _ = writeln!(out, "{pad}        style = TextStyle(");
+                        let _ = writeln!(out, "{pad}            fontSize = {size},");
+                        let _ = writeln!(out, "{pad}            fontWeight = {weight},");
+                        let _ = writeln!(out, "{pad}            fontFamily = {family},");
+                        let _ = writeln!(out, "{pad}            color = {fg},");
+                        if let Some(align_kw) = prop_keyword(node, "align") {
+                            let text_align = kotlin_text_align(align_kw);
+                            let _ = writeln!(out, "{pad}            textAlign = {text_align},");
+                        }
+                        let _ = writeln!(out, "{pad}        ),");
+                        let _ = writeln!(out, "{pad}    )");
+                    }
+                    let _ = writeln!(out, "{pad}}}");
                 }
-                let _ = writeln!(out, "{pad}        ),");
-                let _ = writeln!(out, "{pad}    )");
-                let _ = writeln!(out, "{pad}}}");
             } else {
                 let _ = writeln!(out, "{pad}BasicText(");
                 let _ = writeln!(out, "{pad}    text = {text_expr},");
@@ -689,9 +996,9 @@ fn emit_view_node(
             let label_prop = node
                 .prop("label")
                 .ok_or_else(|| CompileError::Internal("button node missing :label".to_string()))?;
-            let label_expr = emit_string_prop(&label_prop.value, env)?;
+            let label_expr = emit_string_prop(&ctx.emit, &label_prop.value, env)?;
             let size = match node.prop("size") {
-                Some(p) => emit_sp_prop(ctx.app, &p.value, env)?,
+                Some(p) => emit_sp_prop(&ctx.emit, &p.value, env)?,
                 None => "16.sp".to_string(),
             };
             let weight = kotlin_font_weight(prop_keyword(node, "weight").unwrap_or("medium"));
@@ -711,8 +1018,8 @@ fn emit_view_node(
                 for (idx, arg) in args.iter().enumerate() {
                     let expected = action_decl
                         .and_then(|a| a.params.get(idx))
-                        .and_then(|p| p.ty);
-                    call_args.push(emit_expr_coerced(arg, env, expected)?);
+                        .and_then(|p| p.ty.as_ref());
+                    call_args.push(emit_expr_coerced(arg, env, expected, &ctx.emit)?);
                 }
                 let call = format!("{fn_name}({})", call_args.join(", "));
                 if is_async {
@@ -725,9 +1032,9 @@ fn emit_view_node(
             };
 
             let mut modifier = String::from("Modifier");
-            append_size_modifiers(&mut modifier, ctx.app, node, env, is_root)?;
+            append_size_modifiers(&mut modifier, &ctx.emit, node, env, is_root)?;
             let radius = match node.prop("radius") {
-                Some(r) => emit_dp_prop(ctx.app, &r.value, env)?,
+                Some(r) => emit_dp_prop(&ctx.emit, &r.value, env)?,
                 None => "0.dp".to_string(),
             };
             let _ = write!(modifier, ".clip(RoundedCornerShape({radius}))");
@@ -740,13 +1047,21 @@ fn emit_view_node(
             } else {
                 let _ = write!(modifier, ".clickable {{ {click_body} }}");
             }
+            let is_icon_only = prop_icon(node).is_some()
+                && matches!(&label_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty());
+            let has_explicit_size =
+                !is_root && (node.prop("width").is_some() || node.prop("height").is_some());
             if let Some(p) = node.prop("padding") {
-                let p_val = emit_dp_prop(ctx.app, &p.value, env)?;
+                let p_val = emit_dp_prop(&ctx.emit, &p.value, env)?;
                 let _ = write!(modifier, ".padding({p_val})");
+            } else if is_icon_only && has_explicit_size {
+                // Sized icon-only buttons avoid default text-button padding that would crush inner width.
+            } else if is_icon_only {
+                modifier.push_str(".padding(10.dp)");
             } else {
                 modifier.push_str(".padding(horizontal = 16.dp, vertical = 10.dp)");
             }
-            let _ = write!(modifier, ".testTag({})", kotlin_string_literal(node_id));
+            let _ = write!(modifier, ".testTag({test_tag})");
 
             let _ = writeln!(out, "{pad}Box(");
             let _ = writeln!(out, "{pad}    modifier = {modifier},");
@@ -755,33 +1070,56 @@ fn emit_view_node(
             if let Some(icon_name) = prop_icon(node) {
                 let mat_icon = compose_material_icon(icon_name);
                 let icon_dp = match node.prop("size") {
-                    Some(p) => emit_dp_prop(ctx.app, &p.value, env)?,
+                    Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
                     None => "16.dp".to_string(),
                 };
-                let _ = writeln!(out, "{pad}    Row(");
-                let _ = writeln!(
-                    out,
-                    "{pad}        horizontalArrangement = Arrangement.spacedBy(6.dp),"
-                );
-                let _ = writeln!(
-                    out,
-                    "{pad}        verticalAlignment = Alignment.CenterVertically,"
-                );
-                let _ = writeln!(out, "{pad}    ) {{");
-                let _ = writeln!(
-                    out,
-                    "{pad}        Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"
-                );
-                let _ = writeln!(out, "{pad}        BasicText(");
-                let _ = writeln!(out, "{pad}            text = {label_expr},");
-                let _ = writeln!(out, "{pad}            style = TextStyle(");
-                let _ = writeln!(out, "{pad}                fontSize = {size},");
-                let _ = writeln!(out, "{pad}                fontWeight = {weight},");
-                let _ = writeln!(out, "{pad}                fontFamily = {family},");
-                let _ = writeln!(out, "{pad}                color = {fg},");
-                let _ = writeln!(out, "{pad}            ),");
-                let _ = writeln!(out, "{pad}        )");
-                let _ = writeln!(out, "{pad}    }}");
+                if matches!(&label_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty()) {
+                    let _ = writeln!(
+                        out,
+                        "{pad}    Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"
+                    );
+                } else {
+                    let is_dynamic = !matches!(&label_prop.value, PropValue::Literal(_));
+                    let _ = writeln!(out, "{pad}    Row(");
+                    let _ = writeln!(
+                        out,
+                        "{pad}        horizontalArrangement = Arrangement.spacedBy(6.dp),"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{pad}        verticalAlignment = Alignment.CenterVertically,"
+                    );
+                    let _ = writeln!(out, "{pad}    ) {{");
+                    let _ = writeln!(
+                        out,
+                        "{pad}        Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"
+                    );
+                    if is_dynamic {
+                        let _ = writeln!(out, "{pad}        val refinelLabel = {label_expr}");
+                        let _ = writeln!(out, "{pad}        if (refinelLabel.isNotEmpty()) {{");
+                        let _ = writeln!(out, "{pad}            BasicText(");
+                        let _ = writeln!(out, "{pad}                text = refinelLabel,");
+                        let _ = writeln!(out, "{pad}                style = TextStyle(");
+                        let _ = writeln!(out, "{pad}                    fontSize = {size},");
+                        let _ = writeln!(out, "{pad}                    fontWeight = {weight},");
+                        let _ = writeln!(out, "{pad}                    fontFamily = {family},");
+                        let _ = writeln!(out, "{pad}                    color = {fg},");
+                        let _ = writeln!(out, "{pad}                ),");
+                        let _ = writeln!(out, "{pad}            )");
+                        let _ = writeln!(out, "{pad}        }}");
+                    } else {
+                        let _ = writeln!(out, "{pad}        BasicText(");
+                        let _ = writeln!(out, "{pad}            text = {label_expr},");
+                        let _ = writeln!(out, "{pad}            style = TextStyle(");
+                        let _ = writeln!(out, "{pad}                fontSize = {size},");
+                        let _ = writeln!(out, "{pad}                fontWeight = {weight},");
+                        let _ = writeln!(out, "{pad}                fontFamily = {family},");
+                        let _ = writeln!(out, "{pad}                color = {fg},");
+                        let _ = writeln!(out, "{pad}            ),");
+                        let _ = writeln!(out, "{pad}        )");
+                    }
+                    let _ = writeln!(out, "{pad}    }}");
+                }
             } else {
                 let _ = writeln!(out, "{pad}    BasicText(");
                 let _ = writeln!(out, "{pad}        text = {label_expr},");
@@ -797,7 +1135,7 @@ fn emit_view_node(
         }
         ViewKind::TextField => {
             let placeholder_expr = match node.prop("placeholder") {
-                Some(p) => emit_string_prop(&p.value, env)?,
+                Some(p) => emit_string_prop(&ctx.emit, &p.value, env)?,
                 None => "\"\"".to_string(),
             };
             let bind_prop = node
@@ -812,7 +1150,7 @@ fn emit_view_node(
                 }
             };
             let size = match node.prop("size") {
-                Some(p) => emit_sp_prop(ctx.app, &p.value, env)?,
+                Some(p) => emit_sp_prop(&ctx.emit, &p.value, env)?,
                 None => "16.sp".to_string(),
             };
             let weight = kotlin_font_weight(prop_keyword(node, "weight").unwrap_or("regular"));
@@ -822,11 +1160,11 @@ fn emit_view_node(
                 None => "RefinelTokens.defaultForeground".to_string(),
             };
             let modifier = build_leaf_modifier(
-                ctx.app,
+                &ctx.emit,
                 node,
                 env,
                 is_root,
-                node_id,
+                &test_tag,
                 Some("horizontal = 12.dp, vertical = 10.dp"),
                 true,
             )?;
@@ -869,14 +1207,79 @@ fn emit_view_node(
                 .condition
                 .as_ref()
                 .ok_or_else(|| CompileError::Internal("if view node missing condition".to_string()))?;
-            let cond_code = emit_expr(cond, env, true)?;
-            let _ = writeln!(out, "{pad}key({}) {{", kotlin_string_literal(node_id));
+            let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), true, &ctx.emit)?;
+            let _ = writeln!(out, "{pad}key({test_tag}) {{");
             let _ = writeln!(out, "{pad}    if ({cond_code}) {{");
-            emit_view_node(out, ctx, &node.children[0], indent + 2, is_root)?;
+            emit_view_node(out, ctx, &node.children[0], env, key_suffix, indent + 2, is_root)?;
             let _ = writeln!(out, "{pad}    }} else {{");
-            emit_view_node(out, ctx, &node.children[1], indent + 2, is_root)?;
+            emit_view_node(out, ctx, &node.children[1], env, key_suffix, indent + 2, is_root)?;
             let _ = writeln!(out, "{pad}    }}");
             let _ = writeln!(out, "{pad}}}");
+        }
+        ViewKind::For => {
+            let for_loop = node
+                .for_loop
+                .as_ref()
+                .ok_or_else(|| CompileError::Internal("for view node missing loop info".to_string()))?;
+            let body = node.children.first().ok_or_else(|| {
+                CompileError::Internal("for view node missing body child".to_string())
+            })?;
+            let items_ty = infer_expr_type(ctx.app, ctx.emit.screen, &for_loop.items, env, None);
+            let elem_ty = match &items_ty {
+                Some(ValueType::List(inner)) => (**inner).clone(),
+                _ => {
+                    return Err(CompileError::Internal(format!(
+                        "for view node '{node_id}' items expression did not infer to a list type"
+                    )));
+                }
+            };
+            let items_code =
+                emit_expr(&for_loop.items, env, items_ty.as_ref(), true, &ctx.emit)?;
+            let item_ident = kotlin_ident(&for_loop.item_name);
+            let key_var = ctx.emit.next_for_key_var();
+
+            let mut loop_env = env.clone();
+            loop_env.insert(for_loop.item_name.as_str(), elem_ty);
+
+            let next_suffix = match key_suffix {
+                Some(existing) => format!("{existing}#${{{key_var}}}"),
+                None => format!("#${{{key_var}}}"),
+            };
+
+            if let Some(key_expr) = &for_loop.key {
+                let key_code = emit_expr(key_expr, &loop_env, None, true, &ctx.emit)?;
+                let _ = writeln!(out, "{pad}for ({item_ident} in {items_code}) {{");
+                let _ = writeln!(out, "{pad}    val {key_var} = {key_code}");
+                let _ = writeln!(out, "{pad}    key({key_var}) {{");
+                emit_view_node(
+                    out,
+                    ctx,
+                    body,
+                    &loop_env,
+                    Some(&next_suffix),
+                    indent + 2,
+                    false,
+                )?;
+                let _ = writeln!(out, "{pad}    }}");
+                let _ = writeln!(out, "{pad}}}");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{pad}({items_code}).forEachIndexed {{ {key_var}, {item_ident} ->"
+                );
+                let _ = writeln!(out, "{pad}    key({key_var}) {{");
+                emit_view_node(
+                    out,
+                    ctx,
+                    body,
+                    &loop_env,
+                    Some(&next_suffix),
+                    indent + 2,
+                    false,
+                )?;
+                let _ = writeln!(out, "{pad}    }}");
+                let _ = writeln!(out, "{pad}}}");
+            }
         }
     }
 
@@ -884,76 +1287,81 @@ fn emit_view_node(
 }
 
 fn build_container_modifier(
-    app: &App,
+    ctx: &EmitCtx<'_>,
     node: &ViewNode,
     env: &HashMap<&str, ValueType>,
     is_root: bool,
-    node_id: &str,
+    test_tag: &str,
 ) -> Result<String, CompileError> {
     let mut modifier = String::from("Modifier");
-    append_size_modifiers(&mut modifier, app, node, env, is_root)?;
+    append_size_modifiers(&mut modifier, ctx, node, env, is_root)?;
     if let Some(rad) = node.prop("radius") {
-        let rad_val = emit_dp_prop(app, &rad.value, env)?;
+        let rad_val = emit_dp_prop(ctx, &rad.value, env)?;
         let _ = write!(modifier, ".clip(RoundedCornerShape({rad_val}))");
     }
     if let Some(bg) = node.prop("bg") {
-        let bg_val = emit_color_prop(app, &bg.value)?;
+        let bg_val = emit_color_prop(ctx.app, &bg.value)?;
         let _ = write!(modifier, ".background({bg_val})");
     }
     let padding = match node.prop("padding") {
-        Some(p) => emit_dp_prop(app, &p.value, env)?,
+        Some(p) => emit_dp_prop(ctx, &p.value, env)?,
         None => "0.dp".to_string(),
     };
     let _ = write!(modifier, ".padding({padding})");
-    let _ = write!(modifier, ".testTag({})", kotlin_string_literal(node_id));
+    let _ = write!(modifier, ".testTag({test_tag})");
     Ok(modifier)
 }
 
 fn build_leaf_modifier(
-    app: &App,
+    ctx: &EmitCtx<'_>,
     node: &ViewNode,
     env: &HashMap<&str, ValueType>,
     is_root: bool,
-    node_id: &str,
+    test_tag: &str,
     default_padding: Option<&str>,
     always_clip: bool,
 ) -> Result<String, CompileError> {
     let mut modifier = String::from("Modifier");
-    append_size_modifiers(&mut modifier, app, node, env, is_root)?;
+    append_size_modifiers(&mut modifier, ctx, node, env, is_root)?;
     if let Some(rad) = node.prop("radius") {
-        let rad_val = emit_dp_prop(app, &rad.value, env)?;
+        let rad_val = emit_dp_prop(ctx, &rad.value, env)?;
         let _ = write!(modifier, ".clip(RoundedCornerShape({rad_val}))");
     } else if always_clip {
         modifier.push_str(".clip(RoundedCornerShape(0.dp))");
     }
     if let Some(bg) = node.prop("bg") {
-        let bg_val = emit_color_prop(app, &bg.value)?;
+        let bg_val = emit_color_prop(ctx.app, &bg.value)?;
         let _ = write!(modifier, ".background({bg_val})");
     }
     if let Some(p) = node.prop("padding") {
-        let p_val = emit_dp_prop(app, &p.value, env)?;
+        let p_val = emit_dp_prop(ctx, &p.value, env)?;
         let _ = write!(modifier, ".padding({p_val})");
     } else if let Some(default_pad) = default_padding {
         let _ = write!(modifier, ".padding({default_pad})");
     }
-    let _ = write!(modifier, ".testTag({})", kotlin_string_literal(node_id));
+    let _ = write!(modifier, ".testTag({test_tag})");
     Ok(modifier)
 }
 
 fn append_size_modifiers(
     modifier: &mut String,
-    app: &App,
+    ctx: &EmitCtx<'_>,
     node: &ViewNode,
     env: &HashMap<&str, ValueType>,
     is_root: bool,
 ) -> Result<(), CompileError> {
+    if is_root {
+        modifier.push_str(".fillMaxSize()");
+        return Ok(());
+    }
+
     let width = node
         .prop("width")
-        .map(|p| emit_dp_prop(app, &p.value, env))
+        .map(|p| emit_dp_prop(ctx, &p.value, env))
         .transpose()?;
     let height = node
         .prop("height")
-        .map(|p| emit_dp_prop(app, &p.value, env))
+        .map(|p| emit_dp_prop(ctx, &p.value, env))
         .transpose()?;
 
     match (width, height) {
@@ -961,24 +1369,12 @@ fn append_size_modifiers(
             let _ = write!(modifier, ".width({w}).height({h})");
         }
         (Some(w), None) => {
-            if is_root {
-                let _ = write!(modifier, ".width({w}).fillMaxHeight()");
-            } else {
-                let _ = write!(modifier, ".width({w})");
-            }
+            let _ = write!(modifier, ".width({w})");
         }
         (None, Some(h)) => {
-            if is_root {
-                let _ = write!(modifier, ".fillMaxWidth().height({h})");
-            } else {
-                let _ = write!(modifier, ".height({h})");
-            }
+            let _ = write!(modifier, ".height({h})");
         }
-        (None, None) => {
-            if is_root {
-                modifier.push_str(".fillMaxSize()");
-            }
-        }
+        (None, None) => {}
     }
     Ok(())
 }
@@ -1009,7 +1405,7 @@ fn emit_color_prop(app: &App, val: &PropValue) -> Result<String, CompileError> {
 }
 
 fn emit_dp_prop(
-    app: &App,
+    ctx: &EmitCtx<'_>,
     val: &PropValue,
     env: &HashMap<&str, ValueType>,
 ) -> Result<String, CompileError> {
@@ -1022,8 +1418,8 @@ fn emit_dp_prop(
             raw,
         } => {
             let exists = match category {
-                TokenCategory::Space => app.tokens.find_space(name).is_some(),
-                TokenCategory::Radius => app.tokens.find_radius(name).is_some(),
+                TokenCategory::Space => ctx.app.tokens.find_space(name).is_some(),
+                TokenCategory::Radius => ctx.app.tokens.find_radius(name).is_some(),
                 TokenCategory::Color => false,
             };
             if !exists {
@@ -1032,7 +1428,7 @@ fn emit_dp_prop(
             Ok(format!("RefinelTokens.{}", token_ident(*category, name)))
         }
         PropValue::Expr { expr, .. } => {
-            let code = emit_expr(expr, env, true)?;
+            let code = emit_expr(expr, env, None, true, ctx)?;
             Ok(format!("({code}).dp"))
         }
         _ => Err(CompileError::Internal(
@@ -1042,7 +1438,7 @@ fn emit_dp_prop(
 }
 
 fn emit_sp_prop(
-    app: &App,
+    ctx: &EmitCtx<'_>,
     val: &PropValue,
     env: &HashMap<&str, ValueType>,
 ) -> Result<String, CompileError> {
@@ -1054,7 +1450,7 @@ fn emit_sp_prop(
             name,
             raw,
         } => {
-            if app.tokens.find_space(name).is_none() {
+            if ctx.app.tokens.find_space(name).is_none() {
                 return Err(CompileError::Internal(format!("unknown token '{raw}'")));
             }
             Ok(format!(
@@ -1063,7 +1459,7 @@ fn emit_sp_prop(
             ))
         }
         PropValue::Expr { expr, .. } => {
-            let code = emit_expr(expr, env, true)?;
+            let code = emit_expr(expr, env, None, true, ctx)?;
             Ok(format!("({code}).sp"))
         }
         _ => Err(CompileError::Internal(
@@ -1073,25 +1469,111 @@ fn emit_sp_prop(
 }
 
 fn emit_string_prop(
+    ctx: &EmitCtx<'_>,
     val: &PropValue,
     env: &HashMap<&str, ValueType>,
 ) -> Result<String, CompileError> {
     match val {
         PropValue::Literal(LiteralValue::Str(s)) => Ok(kotlin_string_literal(s)),
-        PropValue::Expr { expr, .. } => emit_expr(expr, env, true),
+        PropValue::Expr { expr, .. } => emit_expr(expr, env, Some(&ValueType::String), true, ctx),
         _ => Err(CompileError::Internal(
             "invalid string property value".to_string(),
         )),
     }
 }
 
+fn emit_kotlin_pattern<'a>(
+    pattern: &'a Pattern,
+    scrut_ty: Option<&ValueType>,
+    mvar: &str,
+    arm_env: &mut HashMap<&'a str, ValueType>,
+    app: &App,
+) -> (String, Option<String>) {
+    match pattern {
+        Pattern::Wildcard(_) => ("else".to_string(), None),
+        Pattern::Binding(name, _) => {
+            if let Some(ty) = scrut_ty {
+                arm_env.insert(name.as_str(), ty.clone());
+            }
+            (
+                "else".to_string(),
+                Some(format!("val {} = {mvar}", kotlin_ident(name))),
+            )
+        }
+        Pattern::Int(i, _) => (i.to_string(), None),
+        Pattern::Bool(b, _) => (b.to_string(), None),
+        Pattern::Str(s, _) => (kotlin_string_literal(s), None),
+        Pattern::None(_) => ("RefinelOption.None".to_string(), None),
+        Pattern::Some { inner, .. } => {
+            let bind = if let Some(name) = inner.binding_name() {
+                if let Some(ValueType::Option(t)) = scrut_ty {
+                    arm_env.insert(name, (**t).clone());
+                }
+                Some(format!("val {} = {mvar}.value", kotlin_ident(name)))
+            } else {
+                None
+            };
+            ("is RefinelOption.Some".to_string(), bind)
+        }
+        Pattern::Ok { inner, .. } => {
+            let bind = if let Some(name) = inner.binding_name() {
+                if let Some(ValueType::Result { ok, .. }) = scrut_ty {
+                    arm_env.insert(name, (**ok).clone());
+                }
+                Some(format!("val {} = {mvar}.value", kotlin_ident(name)))
+            } else {
+                None
+            };
+            ("is RefinelResult.Ok".to_string(), bind)
+        }
+        Pattern::Err { inner, .. } => {
+            let bind = if let Some(name) = inner.binding_name() {
+                if let Some(ValueType::Result { err, .. }) = scrut_ty {
+                    arm_env.insert(name, (**err).clone());
+                }
+                Some(format!("val {} = {mvar}.value", kotlin_ident(name)))
+            } else {
+                None
+            };
+            ("is RefinelResult.Err".to_string(), bind)
+        }
+        Pattern::EnumVariant {
+            enum_name,
+            variant,
+            payload,
+            ..
+        } => {
+            let ename = pascal_case(enum_name);
+            let vname = pascal_case(variant);
+            let has_payload = app
+                .find_enum(enum_name)
+                .and_then(|e| e.find_variant(variant))
+                .and_then(|v| v.payload.as_ref());
+            if let (Some(p_ty), Some(pp)) = (has_payload, payload) {
+                let bind = if let Some(name) = pp.binding_name() {
+                    arm_env.insert(name, p_ty.clone());
+                    Some(format!("val {} = {mvar}.value", kotlin_ident(name)))
+                } else {
+                    None
+                };
+                (format!("is {ename}.{vname}"), bind)
+            } else {
+                (format!("{ename}.{vname}"), None)
+            }
+        }
+    }
+}
+
 fn emit_expr_coerced(
     expr: &Expr,
     env: &HashMap<&str, ValueType>,
-    expected: Option<ValueType>,
+    expected: Option<&ValueType>,
+    ctx: &EmitCtx<'_>,
 ) -> Result<String, CompileError> {
-    let code = emit_expr(expr, env, true)?;
-    if expected == Some(ValueType::Float) && infer_expr_type(expr, env) == Some(ValueType::Int) {
+    let code = emit_expr(expr, env, expected, true, ctx)?;
+    if expected == Some(&ValueType::Float)
+        && infer_expr_type(ctx.app, ctx.screen, expr, env, None) == Some(ValueType::Int)
+    {
         if matches!(expr, Expr::Int(_, _)) {
             return Ok(format!("{code}.0"));
         }
@@ -1103,7 +1585,9 @@ fn emit_expr_coerced(
 fn emit_expr(
     expr: &Expr,
     env: &HashMap<&str, ValueType>,
+    expected: Option<&ValueType>,
     top_level: bool,
+    ctx: &EmitCtx<'_>,
 ) -> Result<String, CompileError> {
     match expr {
         Expr::Int(i, _) => Ok(i.to_string()),
@@ -1111,8 +1595,164 @@ fn emit_expr(
         Expr::Bool(b, _) => Ok(b.to_string()),
         Expr::Str(s, _) => Ok(kotlin_string_literal(s)),
         Expr::Var(name, _) => Ok(kotlin_ident(name)),
+        Expr::ListLiteral { items, elem_ty, .. } => {
+            let resolved_elem = elem_ty.as_ref().or_else(|| match expected {
+                Some(ValueType::List(inner)) => Some(inner.as_ref()),
+                _ => None,
+            });
+            if items.is_empty() {
+                if let Some(et) = resolved_elem {
+                    return Ok(format!("emptyList<{}>()", kotlin_type(et)));
+                }
+                return Ok("emptyList()".to_string());
+            }
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(emit_expr_coerced(item, env, resolved_elem, ctx)?);
+            }
+            Ok(format!("listOf({})", parts.join(", ")))
+        }
+        Expr::RecordConstruct {
+            type_name, fields, ..
+        } => {
+            let rec = ctx.app.find_record(type_name).ok_or_else(|| {
+                CompileError::Internal(format!("unknown record '{type_name}'"))
+            })?;
+            let field_map: HashMap<&str, &Expr> = fields
+                .iter()
+                .map(|f| (f.name.as_str(), &f.value))
+                .collect();
+            let mut args = Vec::with_capacity(rec.fields.len());
+            for f_decl in &rec.fields {
+                let val_expr = field_map.get(f_decl.name.as_str()).ok_or_else(|| {
+                    CompileError::Internal(format!(
+                        "missing field '{}' on record '{type_name}'",
+                        f_decl.name
+                    ))
+                })?;
+                let val_code = emit_expr_coerced(val_expr, env, Some(&f_decl.ty), ctx)?;
+                args.push(format!("{} = {val_code}", kotlin_ident(&f_decl.name)));
+            }
+            Ok(format!("{}({})", pascal_case(&rec.name), args.join(", ")))
+        }
+        Expr::FieldAccess { target, field, .. } => {
+            let t_code = emit_expr(target, env, None, false, ctx)?;
+            Ok(format!("{t_code}.{}", kotlin_ident(field)))
+        }
+        Expr::RecordUpdate { base, updates, .. } => {
+            let base_ty = infer_expr_type(ctx.app, ctx.screen, base, env, expected);
+            let rec = match &base_ty {
+                Some(ValueType::Named(n)) => ctx.app.find_record(n),
+                _ => None,
+            };
+            let base_code = emit_expr(base, env, base_ty.as_ref(), false, ctx)?;
+            let mut args = Vec::with_capacity(updates.len());
+            for u in updates {
+                let f_ty = rec.and_then(|r| r.find_field(&u.name)).map(|f| &f.ty);
+                let val_code = emit_expr_coerced(&u.value, env, f_ty, ctx)?;
+                args.push(format!("{} = {val_code}", kotlin_ident(&u.name)));
+            }
+            Ok(format!("{base_code}.copy({})", args.join(", ")))
+        }
+        Expr::EnumConstruct {
+            enum_name,
+            variant,
+            payload,
+            ..
+        } => {
+            let en = ctx.app.find_enum(enum_name).ok_or_else(|| {
+                CompileError::Internal(format!("unknown enum '{enum_name}'"))
+            })?;
+            let v_decl = en.find_variant(variant).ok_or_else(|| {
+                CompileError::Internal(format!("unknown variant '{enum_name}/{variant}'"))
+            })?;
+            let ename = pascal_case(&en.name);
+            let vname = pascal_case(&v_decl.name);
+            match (&v_decl.payload, payload) {
+                (None, None) => Ok(format!("{ename}.{vname}")),
+                (Some(p_ty), Some(p_expr)) => {
+                    let p_code = emit_expr_coerced(p_expr, env, Some(p_ty), ctx)?;
+                    Ok(format!("{ename}.{vname}({p_code})"))
+                }
+                _ => Err(CompileError::Internal(format!(
+                    "enum payload mismatch for '{enum_name}/{variant}'"
+                ))),
+            }
+        }
+        Expr::Some(inner, _) => {
+            let exp_inner = match expected {
+                Some(ValueType::Option(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let inner_code = emit_expr_coerced(inner, env, exp_inner, ctx)?;
+            Ok(format!("RefinelOption.Some({inner_code})"))
+        }
+        Expr::None { .. } => Ok("RefinelOption.None".to_string()),
+        Expr::Ok(inner, _) => {
+            let exp_ok = match expected {
+                Some(ValueType::Result { ok, .. }) => Some(ok.as_ref()),
+                _ => None,
+            };
+            let inner_code = emit_expr_coerced(inner, env, exp_ok, ctx)?;
+            Ok(format!("RefinelResult.Ok({inner_code})"))
+        }
+        Expr::Err(inner, _) => {
+            let exp_err = match expected {
+                Some(ValueType::Result { err, .. }) => Some(err.as_ref()),
+                _ => None,
+            };
+            let inner_code = emit_expr_coerced(inner, env, exp_err, ctx)?;
+            Ok(format!("RefinelResult.Err({inner_code})"))
+        }
+        Expr::Let { bindings, body, .. } => {
+            let mut local_env = env.clone();
+            let mut stmts = Vec::with_capacity(bindings.len() + 1);
+            for b in bindings {
+                let b_ty = infer_expr_type(ctx.app, ctx.screen, &b.value, &local_env, None);
+                let b_code = emit_expr(&b.value, &local_env, b_ty.as_ref(), true, ctx)?;
+                stmts.push(format!("val {} = {b_code}", kotlin_ident(&b.name)));
+                if let Some(ty) = b_ty {
+                    local_env.insert(b.name.as_str(), ty);
+                }
+            }
+            let body_code = emit_expr_coerced(body, &local_env, expected, ctx)?;
+            stmts.push(body_code);
+            Ok(format!("run {{ {} }}", stmts.join("; ")))
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            let scrut_ty = infer_expr_type(ctx.app, ctx.screen, scrutinee, env, None);
+            let scrut_code = emit_expr(scrutinee, env, scrut_ty.as_ref(), true, ctx)?;
+            let ret_ty = expected
+                .cloned()
+                .or_else(|| infer_expr_type(ctx.app, ctx.screen, expr, env, expected));
+            let mvar = ctx.next_match_var();
+            let mut branches = Vec::with_capacity(arms.len());
+            for arm in arms {
+                let mut arm_env = env.clone();
+                let (cond_pat, bind) = emit_kotlin_pattern(
+                    &arm.pattern,
+                    scrut_ty.as_ref(),
+                    &mvar,
+                    &mut arm_env,
+                    ctx.app,
+                );
+                let body_code = emit_expr_coerced(&arm.body, &arm_env, ret_ty.as_ref(), ctx)?;
+                if let Some(b) = bind {
+                    branches.push(format!("{cond_pat} -> {{ {b}; {body_code} }}"));
+                } else {
+                    branches.push(format!("{cond_pat} -> {body_code}"));
+                }
+            }
+            let s = format!("when (val {mvar} = {scrut_code}) {{ {} }}", branches.join("; "));
+            Ok(if top_level { s } else { format!("({s})") })
+        }
+        Expr::Lambda { .. } => Err(CompileError::Internal(
+            "inline lambda cannot appear outside higher-order pure call".to_string(),
+        )),
         Expr::Unary { op, expr, .. } => {
-            let inner = emit_expr(expr, env, false)?;
+            let inner = emit_expr(expr, env, None, false, ctx)?;
             let s = match op {
                 UnaryOp::Not => format!("!{inner}"),
                 UnaryOp::Neg => format!("-{inner}"),
@@ -1122,16 +1762,16 @@ fn emit_expr(
         Expr::Binary {
             op, left, right, ..
         } => {
-            let lt = infer_expr_type(left, env);
-            let rt = infer_expr_type(right, env);
+            let lt = infer_expr_type(ctx.app, ctx.screen, left, env, None);
+            let rt = infer_expr_type(ctx.app, ctx.screen, right, env, lt.as_ref());
             let promote_float = matches!(
-                (lt, rt),
+                (&lt, &rt),
                 (Some(ValueType::Int), Some(ValueType::Float))
                     | (Some(ValueType::Float), Some(ValueType::Int))
             );
 
-            let mut l_code = emit_expr(left, env, false)?;
-            let mut r_code = emit_expr(right, env, false)?;
+            let mut l_code = emit_expr(left, env, lt.as_ref(), false, ctx)?;
+            let mut r_code = emit_expr(right, env, rt.as_ref().or(lt.as_ref()), false, ctx)?;
             if promote_float {
                 if lt == Some(ValueType::Int) {
                     l_code = format!("({l_code}).toDouble()");
@@ -1146,6 +1786,7 @@ fn emit_expr(
                 BinaryOp::Sub => "-",
                 BinaryOp::Mul => "*",
                 BinaryOp::Div => "/",
+                BinaryOp::Mod => "%",
                 BinaryOp::Eq => "==",
                 BinaryOp::Neq => "!=",
                 BinaryOp::Lt => "<",
@@ -1167,7 +1808,7 @@ fn emit_expr(
                 match arg {
                     Expr::Str(s, _) => push_kotlin_escaped(&mut out, s),
                     other => {
-                        let inner = emit_expr(other, env, true)?;
+                        let inner = emit_expr(other, env, None, true, ctx)?;
                         let _ = write!(out, "${{{inner}}}");
                     }
                 }
@@ -1181,9 +1822,12 @@ fn emit_expr(
             else_expr,
             ..
         } => {
-            let c = emit_expr(cond, env, true)?;
-            let t = emit_expr(then_expr, env, false)?;
-            let e = emit_expr(else_expr, env, false)?;
+            let branch_ty = expected
+                .cloned()
+                .or_else(|| infer_expr_type(ctx.app, ctx.screen, expr, env, expected));
+            let c = emit_expr(cond, env, Some(&ValueType::Bool), true, ctx)?;
+            let t = emit_expr_coerced(then_expr, env, branch_ty.as_ref(), ctx)?;
+            let e = emit_expr_coerced(else_expr, env, branch_ty.as_ref(), ctx)?;
             let s = format!("if ({c}) {t} else {e}");
             Ok(if top_level { s } else { format!("({s})") })
         }
@@ -1193,7 +1837,7 @@ fn emit_expr(
             let arg0 = args.first().ok_or_else(|| {
                 CompileError::Internal(format!("capability '{capability}' requires 1 argument"))
             })?;
-            let arg_code = emit_expr(arg0, env, true)?;
+            let arg_code = emit_expr(arg0, env, Some(&ValueType::String), true, ctx)?;
             match capability.as_str() {
                 "clipboard/copy" => Ok(format!("RefinelClipboard.copy(context, {arg_code})")),
                 "haptics/impact" => Ok(format!("RefinelHaptics.impact(context, {arg_code})")),
@@ -1205,106 +1849,496 @@ fn emit_expr(
                 ))),
             }
         }
-        Expr::CallUnknown { name, .. } => Err(CompileError::Internal(format!(
-            "unknown function '{name}' cannot be compiled"
-        ))),
+        Expr::Call { name, args, .. } => {
+            if is_builtin_pure_fn(name) {
+                emit_builtin_kotlin(name, args, env, expected, ctx)
+            } else if let Some((scope, f_decl)) = ctx.app.resolve_function(ctx.screen, name) {
+                let mut call_args = Vec::with_capacity(args.len());
+                for (arg, param) in args.iter().zip(f_decl.params.iter()) {
+                    call_args.push(emit_expr_coerced(arg, env, Some(&param.ty), ctx)?);
+                }
+                let callee = kotlin_fn_ref(scope, &f_decl.name, ctx.screen.is_some());
+                Ok(format!("{callee}({})", call_args.join(", ")))
+            } else {
+                Err(CompileError::Internal(format!(
+                    "unknown function '{name}' cannot be compiled"
+                )))
+            }
+        }
     }
 }
 
-fn infer_expr_type(expr: &Expr, env: &HashMap<&str, ValueType>) -> Option<ValueType> {
-    match expr {
-        Expr::Int(_, _) => Some(ValueType::Int),
-        Expr::Float(_, _) => Some(ValueType::Float),
-        Expr::Bool(_, _) => Some(ValueType::Bool),
-        Expr::Str(_, _) | Expr::StrConcat { .. } => Some(ValueType::String),
-        Expr::Var(name, _) => env.get(name.as_str()).copied(),
-        Expr::Unary { op, expr, .. } => match op {
-            UnaryOp::Not => Some(ValueType::Bool),
-            UnaryOp::Neg => infer_expr_type(expr, env),
-        },
-        Expr::Binary {
-            op, left, right, ..
-        } => match op {
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
-                match (infer_expr_type(left, env), infer_expr_type(right, env)) {
-                    (Some(ValueType::Float), _) | (_, Some(ValueType::Float)) => {
-                        Some(ValueType::Float)
-                    }
-                    (Some(ValueType::Int), Some(ValueType::Int)) => Some(ValueType::Int),
+fn kotlin_fn_ref(scope: FunctionScope, name: &str, in_screen: bool) -> String {
+    let ident = kotlin_ident(name);
+    match scope {
+        FunctionScope::App => {
+            if in_screen {
+                format!("RefinelLogic.{ident}")
+            } else {
+                ident
+            }
+        }
+        FunctionScope::Screen => ident,
+    }
+}
+
+fn emit_kotlin_unary_cb(
+    cb: &Expr,
+    param_ty: Option<&ValueType>,
+    expected_ret: Option<&ValueType>,
+    env: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
+) -> Result<String, CompileError> {
+    match cb {
+        Expr::Lambda { params, body, .. } => {
+            let p = &params[0];
+            let eff_ty = p.ty.as_ref().or(param_ty).cloned();
+            let mut body_env = env.clone();
+            if let Some(t) = &eff_ty {
+                body_env.insert(p.name.as_str(), t.clone());
+            }
+            let body_code = emit_expr_coerced(body, &body_env, expected_ret, ctx)?;
+            let p_ident = kotlin_ident(&p.name);
+            let p_sig = match eff_ty {
+                Some(t) => format!("{p_ident}: {}", kotlin_type(&t)),
+                None => p_ident,
+            };
+            Ok(format!("{{ {p_sig} -> {body_code} }}"))
+        }
+        Expr::Var(fn_name, _) => {
+            let Some((scope, f_decl)) = ctx.app.resolve_function(ctx.screen, fn_name) else {
+                return Err(CompileError::Internal(format!(
+                    "unknown pure function callback '{fn_name}'"
+                )));
+            };
+            let callee = kotlin_fn_ref(scope, &f_decl.name, ctx.screen.is_some());
+            Ok(format!("{{ {callee}(it) }}"))
+        }
+        _ => Err(CompileError::Internal(
+            "expected lambda or pure function callback".to_string(),
+        )),
+    }
+}
+
+fn emit_kotlin_binary_cb(
+    cb: &Expr,
+    p1_ty: Option<&ValueType>,
+    p2_ty: Option<&ValueType>,
+    expected_ret: Option<&ValueType>,
+    env: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
+) -> Result<String, CompileError> {
+    match cb {
+        Expr::Lambda { params, body, .. } => {
+            let p1 = &params[0];
+            let p2 = &params[1];
+            let t1 = p1.ty.as_ref().or(p1_ty).cloned();
+            let t2 = p2.ty.as_ref().or(p2_ty).cloned();
+            let mut body_env = env.clone();
+            if let Some(t) = &t1 {
+                body_env.insert(p1.name.as_str(), t.clone());
+            }
+            if let Some(t) = &t2 {
+                body_env.insert(p2.name.as_str(), t.clone());
+            }
+            let body_code = emit_expr_coerced(body, &body_env, expected_ret, ctx)?;
+            Ok(format!(
+                "{{ {}, {} -> {body_code} }}",
+                kotlin_ident(&p1.name),
+                kotlin_ident(&p2.name)
+            ))
+        }
+        Expr::Var(fn_name, _) => {
+            let Some((scope, f_decl)) = ctx.app.resolve_function(ctx.screen, fn_name) else {
+                return Err(CompileError::Internal(format!(
+                    "unknown pure function callback '{fn_name}'"
+                )));
+            };
+            let callee = kotlin_fn_ref(scope, &f_decl.name, ctx.screen.is_some());
+            Ok(format!("{{ acc, item -> {callee}(acc, item) }}"))
+        }
+        _ => Err(CompileError::Internal(
+            "expected binary lambda or pure function callback".to_string(),
+        )),
+    }
+}
+
+fn emit_builtin_kotlin(
+    name: &str,
+    args: &[Expr],
+    env: &HashMap<&str, ValueType>,
+    expected: Option<&ValueType>,
+    ctx: &EmitCtx<'_>,
+) -> Result<String, CompileError> {
+    match name {
+        "abs" => {
+            let a = emit_expr(&args[0], env, expected, true, ctx)?;
+            Ok(format!("kotlin.math.abs({a})"))
+        }
+        "min" | "max" => {
+            let lt = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let rt = infer_expr_type(ctx.app, ctx.screen, &args[1], env, None);
+            let target = if lt == Some(ValueType::Float) || rt == Some(ValueType::Float) {
+                Some(ValueType::Float)
+            } else {
+                None
+            };
+            let a = emit_expr_coerced(&args[0], env, target.as_ref(), ctx)?;
+            let b = emit_expr_coerced(&args[1], env, target.as_ref(), ctx)?;
+            Ok(format!("kotlin.math.{name}({a}, {b})"))
+        }
+        "clamp" => {
+            let t0 = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let t1 = infer_expr_type(ctx.app, ctx.screen, &args[1], env, None);
+            let t2 = infer_expr_type(ctx.app, ctx.screen, &args[2], env, None);
+            let target = if t0 == Some(ValueType::Float)
+                || t1 == Some(ValueType::Float)
+                || t2 == Some(ValueType::Float)
+            {
+                Some(ValueType::Float)
+            } else {
+                None
+            };
+            let x = emit_expr_coerced(&args[0], env, target.as_ref(), ctx)?;
+            let lo = emit_expr_coerced(&args[1], env, target.as_ref(), ctx)?;
+            let hi = emit_expr_coerced(&args[2], env, target.as_ref(), ctx)?;
+            Ok(format!("RefinelRuntime.clamp({x}, {lo}, {hi})"))
+        }
+        "to-float" => {
+            let a = emit_expr(&args[0], env, None, false, ctx)?;
+            Ok(format!("{a}.toDouble()"))
+        }
+        "to-int" => {
+            let a = emit_expr(&args[0], env, None, false, ctx)?;
+            Ok(format!("{a}.toInt()"))
+        }
+        "trim" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), false, ctx)?;
+            Ok(format!("{s}.trim()"))
+        }
+        "lower" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), false, ctx)?;
+            Ok(format!("{s}.lowercase()"))
+        }
+        "upper" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), false, ctx)?;
+            Ok(format!("{s}.uppercase()"))
+        }
+        "starts-with?" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), false, ctx)?;
+            let p = emit_expr(&args[1], env, Some(&ValueType::String), true, ctx)?;
+            Ok(format!("{s}.startsWith({p})"))
+        }
+        "ends-with?" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), false, ctx)?;
+            let p = emit_expr(&args[1], env, Some(&ValueType::String), true, ctx)?;
+            Ok(format!("{s}.endsWith({p})"))
+        }
+        "contains?" => {
+            let coll_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            if coll_ty == Some(ValueType::String) {
+                let s = emit_expr(&args[0], env, Some(&ValueType::String), false, ctx)?;
+                let sub = emit_expr(&args[1], env, Some(&ValueType::String), true, ctx)?;
+                Ok(format!("{s}.contains({sub})"))
+            } else {
+                let elem_ty = match &coll_ty {
+                    Some(ValueType::List(t)) => Some(t.as_ref()),
                     _ => None,
+                };
+                let xs = emit_expr(&args[0], env, coll_ty.as_ref(), false, ctx)?;
+                let item = emit_expr_coerced(&args[1], env, elem_ty, ctx)?;
+                Ok(format!("{xs}.contains({item})"))
+            }
+        }
+        "replace" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), false, ctx)?;
+            let from = emit_expr(&args[1], env, Some(&ValueType::String), true, ctx)?;
+            let to = emit_expr(&args[2], env, Some(&ValueType::String), true, ctx)?;
+            Ok(format!("{s}.replace({from}, {to})"))
+        }
+        "split" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), true, ctx)?;
+            let sep = emit_expr(&args[1], env, Some(&ValueType::String), true, ctx)?;
+            Ok(format!("RefinelRuntime.split({s}, {sep})"))
+        }
+        "join" => {
+            let list_ty = ValueType::List(Box::new(ValueType::String));
+            let xs = emit_expr(&args[0], env, Some(&list_ty), false, ctx)?;
+            let sep = emit_expr(&args[1], env, Some(&ValueType::String), true, ctx)?;
+            Ok(format!("{xs}.joinToString({sep})"))
+        }
+        "parse-int" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), true, ctx)?;
+            Ok(format!("RefinelRuntime.parseInt({s})"))
+        }
+        "parse-float" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), true, ctx)?;
+            Ok(format!("RefinelRuntime.parseFloat({s})"))
+        }
+        "len" => {
+            let t = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            if t == Some(ValueType::String) {
+                let s = emit_expr(&args[0], env, Some(&ValueType::String), true, ctx)?;
+                Ok(format!("RefinelRuntime.strLen({s})"))
+            } else {
+                let xs = emit_expr(&args[0], env, t.as_ref(), false, ctx)?;
+                Ok(format!("{xs}.size"))
+            }
+        }
+        "empty?" => {
+            let a = emit_expr(&args[0], env, None, false, ctx)?;
+            Ok(format!("{a}.isEmpty()"))
+        }
+        "first" => {
+            let exp_list = match expected {
+                Some(ValueType::Option(t)) => Some(ValueType::List(t.clone())),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, exp_list.as_ref(), true, ctx)?;
+            Ok(format!("RefinelRuntime.first({xs})"))
+        }
+        "last" => {
+            let exp_list = match expected {
+                Some(ValueType::Option(t)) => Some(ValueType::List(t.clone())),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, exp_list.as_ref(), true, ctx)?;
+            Ok(format!("RefinelRuntime.last({xs})"))
+        }
+        "nth" => {
+            let exp_list = match expected {
+                Some(ValueType::Option(t)) => Some(ValueType::List(t.clone())),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, exp_list.as_ref(), true, ctx)?;
+            let idx = emit_expr(&args[1], env, Some(&ValueType::Int), true, ctx)?;
+            Ok(format!("RefinelRuntime.nth({xs}, {idx})"))
+        }
+        "append" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, expected);
+            let elem_ty = match list_ty.as_ref().or(expected) {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, list_ty.as_ref().or(expected), true, ctx)?;
+            let item = emit_expr_coerced(&args[1], env, elem_ty, ctx)?;
+            Ok(format!("RefinelRuntime.append({xs}, {item})"))
+        }
+        "concat" => {
+            let a = emit_expr(&args[0], env, expected, false, ctx)?;
+            let b = emit_expr(&args[1], env, expected, false, ctx)?;
+            Ok(format!("({a} + {b})"))
+        }
+        "reverse" => {
+            let xs = emit_expr(&args[0], env, expected, false, ctx)?;
+            Ok(format!("{xs}.reversed()"))
+        }
+        "take" => {
+            let xs = emit_expr(&args[0], env, expected, true, ctx)?;
+            let n = emit_expr(&args[1], env, Some(&ValueType::Int), true, ctx)?;
+            Ok(format!("RefinelRuntime.take({xs}, {n})"))
+        }
+        "drop" => {
+            let xs = emit_expr(&args[0], env, expected, true, ctx)?;
+            let n = emit_expr(&args[1], env, Some(&ValueType::Int), true, ctx)?;
+            Ok(format!("RefinelRuntime.drop({xs}, {n})"))
+        }
+        "map" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let elem_ty = match &list_ty {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let out_elem = match expected {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, list_ty.as_ref(), false, ctx)?;
+            let cb = emit_kotlin_unary_cb(&args[1], elem_ty, out_elem, env, ctx)?;
+            Ok(format!("{xs}.map({cb})"))
+        }
+        "filter" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, expected);
+            let elem_ty = match list_ty.as_ref().or(expected) {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, list_ty.as_ref().or(expected), false, ctx)?;
+            let cb = emit_kotlin_unary_cb(&args[1], elem_ty, Some(&ValueType::Bool), env, ctx)?;
+            Ok(format!("{xs}.filter({cb})"))
+        }
+        "find" => {
+            let exp_list = match expected {
+                Some(ValueType::Option(t)) => Some(ValueType::List(t.clone())),
+                _ => None,
+            };
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, exp_list.as_ref());
+            let elem_ty = match list_ty.as_ref().or(exp_list.as_ref()) {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let xs = emit_expr(
+                &args[0],
+                env,
+                list_ty.as_ref().or(exp_list.as_ref()),
+                true,
+                ctx,
+            )?;
+            let cb = emit_kotlin_unary_cb(&args[1], elem_ty, Some(&ValueType::Bool), env, ctx)?;
+            Ok(format!("RefinelRuntime.find({xs}, {cb})"))
+        }
+        "any?" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let elem_ty = match &list_ty {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, list_ty.as_ref(), false, ctx)?;
+            let cb = emit_kotlin_unary_cb(&args[1], elem_ty, Some(&ValueType::Bool), env, ctx)?;
+            Ok(format!("{xs}.any({cb})"))
+        }
+        "all?" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let elem_ty = match &list_ty {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, list_ty.as_ref(), false, ctx)?;
+            let cb = emit_kotlin_unary_cb(&args[1], elem_ty, Some(&ValueType::Bool), env, ctx)?;
+            Ok(format!("{xs}.all({cb})"))
+        }
+        "sort-by" | "sort-by-desc" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, expected);
+            let elem_ty = match list_ty.as_ref().or(expected) {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, list_ty.as_ref().or(expected), true, ctx)?;
+            let cb = emit_kotlin_unary_cb(&args[1], elem_ty, None, env, ctx)?;
+            let helper = if name == "sort-by" {
+                "sortBy"
+            } else {
+                "sortByDesc"
+            };
+            Ok(format!("RefinelRuntime.{helper}({xs}, {cb})"))
+        }
+        "fold" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let elem_ty = match &list_ty {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let init_ty = infer_expr_type(ctx.app, ctx.screen, &args[1], env, expected);
+            let acc_ty = init_ty.as_ref().or(expected);
+            let xs = emit_expr(&args[0], env, list_ty.as_ref(), false, ctx)?;
+            let init = emit_expr_coerced(&args[1], env, acc_ty, ctx)?;
+            let cb = emit_kotlin_binary_cb(&args[2], acc_ty, elem_ty, acc_ty, env, ctx)?;
+            Ok(format!("{xs}.fold({init}, {cb})"))
+        }
+        "is-ok" => {
+            let r = emit_expr(&args[0], env, None, false, ctx)?;
+            Ok(format!("{r}.isOk"))
+        }
+        "is-err" => {
+            let r = emit_expr(&args[0], env, None, false, ctx)?;
+            Ok(format!("{r}.isErr"))
+        }
+        "is-some" => {
+            let o = emit_expr(&args[0], env, None, false, ctx)?;
+            Ok(format!("{o}.isSome"))
+        }
+        "is-none" => {
+            let o = emit_expr(&args[0], env, None, false, ctx)?;
+            Ok(format!("{o}.isNone"))
+        }
+        "unwrap-or" => {
+            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            match &src_ty {
+                Some(ValueType::Result { ok, .. }) => {
+                    let r = emit_expr(&args[0], env, src_ty.as_ref(), true, ctx)?;
+                    let def = emit_expr_coerced(&args[1], env, Some(ok.as_ref()), ctx)?;
+                    Ok(format!("RefinelRuntime.resultUnwrapOr({r}, {def})"))
+                }
+                _ => {
+                    let inner_ty = match &src_ty {
+                        Some(ValueType::Option(t)) => Some(t.as_ref()),
+                        _ => expected,
+                    };
+                    let o = emit_expr(&args[0], env, src_ty.as_ref(), true, ctx)?;
+                    let def = emit_expr_coerced(&args[1], env, inner_ty, ctx)?;
+                    Ok(format!("RefinelRuntime.optionUnwrapOr({o}, {def})"))
                 }
             }
-            _ => Some(ValueType::Bool),
-        },
-        Expr::If {
-            then_expr,
-            else_expr,
-            ..
-        } => infer_expr_type(then_expr, env).or_else(|| infer_expr_type(else_expr, env)),
-        Expr::CallCapability { capability, .. } => match capability.as_str() {
-            "biometrics/authenticate" => Some(ValueType::Bool),
-            _ => Some(ValueType::Unit),
-        },
-        Expr::CallUnknown { .. } => None,
+        }
+        "map-ok" => {
+            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let ok_ty = match &src_ty {
+                Some(ValueType::Result { ok, .. }) => Some(ok.as_ref()),
+                _ => None,
+            };
+            let exp_ok = match expected {
+                Some(ValueType::Result { ok, .. }) => Some(ok.as_ref()),
+                _ => None,
+            };
+            let r = emit_expr(&args[0], env, src_ty.as_ref(), true, ctx)?;
+            let cb = emit_kotlin_unary_cb(&args[1], ok_ty, exp_ok, env, ctx)?;
+            Ok(format!("RefinelRuntime.resultMapOk({r}, {cb})"))
+        }
+        "map-err" => {
+            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let err_ty = match &src_ty {
+                Some(ValueType::Result { err, .. }) => Some(err.as_ref()),
+                _ => None,
+            };
+            let exp_err = match expected {
+                Some(ValueType::Result { err, .. }) => Some(err.as_ref()),
+                _ => None,
+            };
+            let r = emit_expr(&args[0], env, src_ty.as_ref(), true, ctx)?;
+            let cb = emit_kotlin_unary_cb(&args[1], err_ty, exp_err, env, ctx)?;
+            Ok(format!("RefinelRuntime.resultMapErr({r}, {cb})"))
+        }
+        "map-some" => {
+            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let inner_ty = match &src_ty {
+                Some(ValueType::Option(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let exp_inner = match expected {
+                Some(ValueType::Option(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let o = emit_expr(&args[0], env, src_ty.as_ref(), true, ctx)?;
+            let cb = emit_kotlin_unary_cb(&args[1], inner_ty, exp_inner, env, ctx)?;
+            Ok(format!("RefinelRuntime.optionMap({o}, {cb})"))
+        }
+        "and-then" => {
+            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            match &src_ty {
+                Some(ValueType::Result { ok, .. }) => {
+                    let r = emit_expr(&args[0], env, src_ty.as_ref(), true, ctx)?;
+                    let cb = emit_kotlin_unary_cb(&args[1], Some(ok.as_ref()), expected, env, ctx)?;
+                    Ok(format!("RefinelRuntime.resultAndThen({r}, {cb})"))
+                }
+                _ => {
+                    let inner_ty = match &src_ty {
+                        Some(ValueType::Option(t)) => Some(t.as_ref()),
+                        _ => None,
+                    };
+                    let o = emit_expr(&args[0], env, src_ty.as_ref(), true, ctx)?;
+                    let cb = emit_kotlin_unary_cb(&args[1], inner_ty, expected, env, ctx)?;
+                    Ok(format!("RefinelRuntime.optionAndThen({o}, {cb})"))
+                }
+            }
+        }
+        other => Err(CompileError::Internal(format!(
+            "unsupported pure built-in '{other}' in compose target"
+        ))),
     }
 }
 
 fn action_is_async(action: &ActionDecl) -> bool {
     action.is_async() || stmt_contains_async_capability(&action.body)
-}
-
-fn stmt_contains_async_capability(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Do { stmts, .. } => stmts.iter().any(stmt_contains_async_capability),
-        Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
-            expr_contains_async_capability(value)
-        }
-        Stmt::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            expr_contains_async_capability(cond)
-                || stmt_contains_async_capability(then_branch)
-                || else_branch
-                    .as_deref()
-                    .is_some_and(stmt_contains_async_capability)
-        }
-    }
-}
-
-fn expr_contains_async_capability(expr: &Expr) -> bool {
-    match expr {
-        Expr::CallCapability { capability, .. } => {
-            matches!(
-                capability.as_str(),
-                "clipboard/copy" | "biometrics/authenticate"
-            )
-        }
-        Expr::Unary { expr, .. } => expr_contains_async_capability(expr),
-        Expr::Binary { left, right, .. } => {
-            expr_contains_async_capability(left) || expr_contains_async_capability(right)
-        }
-        Expr::StrConcat { args, .. } | Expr::CallUnknown { args, .. } => {
-            args.iter().any(expr_contains_async_capability)
-        }
-        Expr::If {
-            cond,
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            expr_contains_async_capability(cond)
-                || expr_contains_async_capability(then_expr)
-                || expr_contains_async_capability(else_expr)
-        }
-        Expr::Int(_, _)
-        | Expr::Float(_, _)
-        | Expr::Bool(_, _)
-        | Expr::Str(_, _)
-        | Expr::Var(_, _) => false,
-    }
 }
 
 fn prop_keyword<'a>(node: &'a ViewNode, prop_name: &str) -> Option<&'a str> {
@@ -1342,13 +2376,19 @@ fn compose_material_icon(icon_name: &str) -> &'static str {
     }
 }
 
-fn kotlin_type(ty: ValueType) -> &'static str {
+fn kotlin_type(ty: &ValueType) -> String {
     match ty {
-        ValueType::Int => "Int",
-        ValueType::Float => "Double",
-        ValueType::Bool => "Boolean",
-        ValueType::String => "String",
-        ValueType::Unit => "Unit",
+        ValueType::Int => "Int".to_string(),
+        ValueType::Float => "Double".to_string(),
+        ValueType::Bool => "Boolean".to_string(),
+        ValueType::String => "String".to_string(),
+        ValueType::Unit => "Unit".to_string(),
+        ValueType::List(inner) => format!("List<{}>", kotlin_type(inner)),
+        ValueType::Option(inner) => format!("RefinelOption<{}>", kotlin_type(inner)),
+        ValueType::Result { ok, err } => {
+            format!("RefinelResult<{}, {}>", kotlin_type(ok), kotlin_type(err))
+        }
+        ValueType::Named(name) => pascal_case(name),
     }
 }
 

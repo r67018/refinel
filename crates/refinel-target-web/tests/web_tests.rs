@@ -1,7 +1,13 @@
-use refinel_core::{CompileError, CompilerRegistry, TargetCompiler, TargetId, parse_app};
+use refinel_core::{
+    CompileError, CompilerRegistry, Runtime, RuntimeValue, TargetCompiler, TargetId, parse_app,
+};
 use refinel_target_web::{WebCompiler, compile_web};
+use std::collections::BTreeMap;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+const TASKS_EXAMPLE_RFL: &str = include_str!("../../../examples/tasks.rfl");
 
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
@@ -389,4 +395,599 @@ fn compile_web_maps_abstract_icons_to_inline_lucide_svg() {
     assert!(js.contains(".querySelector('.refinel-label')"));
     assert_valid_js_if_node_available(js);
 }
+
+fn task_value(id: i64, title: &str, priority: i64, done: bool) -> RuntimeValue {
+    let mut fields = BTreeMap::new();
+    fields.insert("id".to_string(), RuntimeValue::Int(id));
+    fields.insert("title".to_string(), RuntimeValue::Str(title.to_string()));
+    fields.insert("priority".to_string(), RuntimeValue::Int(priority));
+    fields.insert("done".to_string(), RuntimeValue::Bool(done));
+    RuntimeValue::record("Task", fields)
+}
+
+fn format_tasks_canonical(val: &RuntimeValue) -> String {
+    match val {
+        RuntimeValue::List(items) => items
+            .iter()
+            .map(|item| match item {
+                RuntimeValue::Record { fields, .. } => format!(
+                    "{}|{}|{}|{}",
+                    fields["id"].as_i64().unwrap(),
+                    fields["title"].as_str().unwrap(),
+                    fields["priority"].as_i64().unwrap(),
+                    fields["done"].as_bool().unwrap()
+                ),
+                other => panic!("expected Task record, got {other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join(";"),
+        other => panic!("expected Task list, got {other:?}"),
+    }
+}
+
+fn format_validate_result_canonical(val: &RuntimeValue) -> String {
+    match val {
+        RuntimeValue::Result { ok: true, value } => format!("ok:{}", value.as_str().unwrap()),
+        RuntimeValue::Result { ok: false, value } => match value.as_ref() {
+            RuntimeValue::Enum {
+                variant, payload, ..
+            } => match payload {
+                Some(p) => format!("err:{}:{}", variant, p.as_i64().unwrap()),
+                None => format!("err:{variant}"),
+            },
+            other => panic!("expected ValidationError enum, got {other:?}"),
+        },
+        other => panic!("expected Result, got {other:?}"),
+    }
+}
+
+#[test]
+fn compile_web_tasks_example_checks_js_and_matches_rust_runtime_parity() {
+    let app = parse_app(TASKS_EXAMPLE_RFL).expect("examples/tasks.rfl should parse");
+    let bundle = compile_web(&app).expect("compile_web should succeed for tasks.rfl");
+
+    assert_eq!(bundle.target, "web");
+    assert_eq!(bundle.permissions, vec!["clipboard/copy".to_string()]);
+    assert_eq!(bundle.files.len(), 3);
+    assert!(bundle.files.contains_key("index.html"));
+    assert!(bundle.files.contains_key("styles.css"));
+    assert!(bundle.files.contains_key("app.js"));
+
+    let html = &bundle.files["index.html"];
+    assert!(html.contains("data-refinel-id=\"summary_title\""));
+    assert!(html.contains("All · 2 shown · 2 open"));
+    assert!(html.contains("data-refinel-id=\"task_list\" data-refinel-kind=\"for\" style=\"display: contents\""));
+    assert!(html.contains("class=\"refinel-hstack refinel-node-task_row\""));
+    assert!(html.contains("data-refinel-id=\"task_row#2\""));
+    assert!(html.contains("data-refinel-id=\"task_row#1\""));
+    assert!(html.contains("Ship release"));
+    assert!(html.contains("Review layout"));
+
+    let css = &bundle.files["styles.css"];
+    assert!(css.contains(".refinel-node-task_row {"));
+    assert!(css.contains(".refinel-node-task_toggle_btn {"));
+    assert!(css.contains(".refinel-node-task_title {"));
+
+    let js = &bundle.files["app.js"];
+    assert!(js.contains("export function fn_validateTitle("));
+    assert!(js.contains("export function fn_addTask("));
+    assert!(js.contains("export function fn_toggleTask("));
+    assert!(js.contains("export function fn_filterTasks("));
+    assert!(js.contains("export function fn_sortTasks("));
+    assert!(js.contains("function fn_formatSummary("));
+    assert!(js.contains("function fn_formatError("));
+    assert!(js.contains("function fn_formatTaskLines("));
+    assert!(js.contains("function renderFor_0_taskList()"));
+    assert!(js.contains("action_toggleItem(task.id);"));
+    assert!(js.contains("refinelSortByDesc("));
+    assert!(js.contains("clipboardCopy("));
+    assert_valid_js_if_node_available(js);
+
+    // Execute generated pure functions in Node and assert exact parity with Rust core Runtime
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+
+    let tmp_path: PathBuf = std::env::temp_dir().join(format!(
+        "refinel_web_tasks_parity_{}.mjs",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, js).expect("write temp app.js module");
+
+    let module_url = format!("file://{}", tmp_path.display().to_string().replace('\\', "/"));
+    let driver = format!(
+        r##"
+globalThis.window = {{
+  location: {{ pathname: "/" }},
+  history: {{ pushState() {{}}, replaceState() {{}} }},
+  addEventListener() {{}},
+}};
+globalThis.document = {{
+  querySelector: () => null,
+  querySelectorAll: () => [],
+}};
+
+const mod = await import("{module_url}");
+
+const fmtTasks = (xs) => xs.map((t) => `${{t.id}}|${{t.title}}|${{t.priority}}|${{t.done}}`).join(";");
+const fmtValidate = (r) => r.ok
+  ? `ok:${{r.value}}`
+  : (r.error.value !== undefined ? `err:${{r.error.tag}}:${{r.error.value}}` : `err:${{r.error.tag}}`);
+
+const seed = [
+  {{ id: 1, title: "Alpha", priority: 2, done: false }},
+  {{ id: 2, title: "Beta", priority: 3, done: true }},
+  {{ id: 3, title: "Gamma", priority: 2, done: false }},
+];
+
+const added = mod.fn_addTask(seed, 4, "Delta", 99);
+const toggled = mod.fn_toggleTask(added, 1);
+const active = mod.fn_filterTasks(toggled, {{ tag: "Active" }});
+const completed = mod.fn_filterTasks(toggled, {{ tag: "Completed" }});
+const sorted = mod.fn_sortTasks(added);
+
+const lines = [
+  `validOk=${{fmtValidate(mod.fn_validateTitle("  Ship it  "))}}`,
+  `validEmpty=${{fmtValidate(mod.fn_validateTitle("   "))}}`,
+  `validTooLong=${{fmtValidate(mod.fn_validateTitle("x".repeat(82)))}}`,
+  `added=${{fmtTasks(added)}}`,
+  `toggled=${{fmtTasks(toggled)}}`,
+  `active=${{fmtTasks(active)}}`,
+  `completed=${{fmtTasks(completed)}}`,
+  `sorted=${{fmtTasks(sorted)}}`,
+];
+process.stdout.write(lines.join("\n"));
+"##
+    );
+
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &driver])
+        .output()
+        .expect("run node parity driver");
+
+    let _ = std::fs::remove_file(&tmp_path);
+
+    assert!(
+        output.status.success(),
+        "node parity execution failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let js_stdout = String::from_utf8(output.stdout).expect("utf8 node stdout");
+    let js_map: BTreeMap<&str, &str> = js_stdout
+        .lines()
+        .map(|line| line.split_once('=').expect("key=value line"))
+        .collect();
+
+    // Compute ground-truth results using Rust core Runtime
+    let rt = Runtime::new(app).unwrap();
+    let seed = RuntimeValue::list(vec![
+        task_value(1, "Alpha", 2, false),
+        task_value(2, "Beta", 3, true),
+        task_value(3, "Gamma", 2, false),
+    ]);
+
+    let rust_valid_ok = rt
+        .call_function("validate-title", &[RuntimeValue::Str("  Ship it  ".into())])
+        .unwrap();
+    let rust_valid_empty = rt
+        .call_function("validate-title", &[RuntimeValue::Str("   ".into())])
+        .unwrap();
+    let rust_valid_long = rt
+        .call_function("validate-title", &[RuntimeValue::Str("x".repeat(82))])
+        .unwrap();
+    let rust_added = rt
+        .call_function(
+            "add-task",
+            &[
+                seed,
+                RuntimeValue::Int(4),
+                RuntimeValue::Str("Delta".into()),
+                RuntimeValue::Int(99),
+            ],
+        )
+        .unwrap();
+    let rust_toggled = rt
+        .call_function("toggle-task", &[rust_added.clone(), RuntimeValue::Int(1)])
+        .unwrap();
+    let rust_active = rt
+        .call_function(
+            "filter-tasks",
+            &[rust_toggled.clone(), RuntimeValue::enum_unit("Filter", "Active")],
+        )
+        .unwrap();
+    let rust_completed = rt
+        .call_function(
+            "filter-tasks",
+            &[rust_toggled.clone(), RuntimeValue::enum_unit("Filter", "Completed")],
+        )
+        .unwrap();
+    let rust_sorted = rt
+        .call_function("sort-tasks", std::slice::from_ref(&rust_added))
+        .unwrap();
+
+    assert_eq!(js_map["validOk"], format_validate_result_canonical(&rust_valid_ok));
+    assert_eq!(js_map["validEmpty"], format_validate_result_canonical(&rust_valid_empty));
+    assert_eq!(js_map["validTooLong"], format_validate_result_canonical(&rust_valid_long));
+    assert_eq!(js_map["added"], format_tasks_canonical(&rust_added));
+    assert_eq!(js_map["toggled"], format_tasks_canonical(&rust_toggled));
+    assert_eq!(js_map["active"], format_tasks_canonical(&rust_active));
+    assert_eq!(js_map["completed"], format_tasks_canonical(&rust_completed));
+    assert_eq!(js_map["sorted"], format_tasks_canonical(&rust_sorted));
+
+    // Specifically verify tie-breaking stability on priority 2 (Alpha before Gamma) and clamped priority 5 (Delta first)
+    assert_eq!(
+        js_map["sorted"],
+        "4|Delta|5|false;2|Beta|3|true;1|Alpha|2|false;3|Gamma|2|false"
+    );
+}
+
+#[test]
+fn compile_web_for_loops_render_handle_clicks_and_rerender_in_node() {
+    let app = parse_app(TASKS_EXAMPLE_RFL).expect("examples/tasks.rfl should parse");
+    let bundle = compile_web(&app).expect("compile_web should succeed for tasks.rfl");
+    let js = &bundle.files["app.js"];
+    assert_valid_js_if_node_available(js);
+
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+
+    let tmp_path: PathBuf = std::env::temp_dir().join(format!(
+        "refinel_web_for_dom_{}.mjs",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, js).expect("write temp tasks app.js");
+    let module_url = format!("file://{}", tmp_path.display().to_string().replace('\\', "/"));
+
+    let driver = format!(
+        r##"
+class MockElement {{
+  constructor(tag, attrs = {{}}) {{
+    this.tagName = tag.toUpperCase();
+    this.attrs = new Map(Object.entries(attrs));
+    this.children = [];
+    this.listeners = new Map();
+    this.style = {{}};
+    this.hidden = false;
+    this.className = "";
+    this.type = "";
+    this.value = "";
+    this.placeholder = "";
+    this._text = "";
+    this.innerHTML = "";
+  }}
+  get firstChild() {{ return this.children[0] || null; }}
+  get textContent() {{
+    if (this.children.length > 0) return this.children.map((c) => c.textContent).join("");
+    return this._text;
+  }}
+  set textContent(v) {{
+    this._text = String(v);
+    this.children = [];
+  }}
+  setAttribute(k, v) {{ this.attrs.set(k, String(v)); }}
+  getAttribute(k) {{ return this.attrs.has(k) ? this.attrs.get(k) : null; }}
+  appendChild(child) {{ this.children.push(child); return child; }}
+  removeChild(child) {{
+    const idx = this.children.indexOf(child);
+    if (idx >= 0) this.children.splice(idx, 1);
+    return child;
+  }}
+  addEventListener(evt, fn) {{
+    if (!this.listeners.has(evt)) this.listeners.set(evt, []);
+    this.listeners.get(evt).push(fn);
+  }}
+  click() {{
+    for (const fn of (this.listeners.get("click") || [])) fn({{ target: this }});
+  }}
+  _matches(sel) {{
+    if (sel.startsWith(".")) {{
+      const cls = sel.slice(1);
+      return this.className.split(/\s+/).includes(cls);
+    }}
+    const m = sel.match(/^\[([^=\]]+)="([^"]*)"\]$/);
+    if (m) return this.getAttribute(m[1]) === m[2];
+    return false;
+  }}
+  querySelector(sel) {{
+    if (sel.startsWith(":scope > ")) {{
+      const sub = sel.slice(":scope > ".length);
+      return this.children.find((c) => c._matches(sub)) || null;
+    }}
+    for (const c of this.children) {{
+      if (c._matches(sel)) return c;
+      const found = c.querySelector(sel);
+      if (found) return found;
+    }}
+    return null;
+  }}
+  querySelectorAll(sel) {{
+    const out = [];
+    for (const c of this.children) {{
+      if (c._matches(sel)) out.push(c);
+      out.push(...c.querySelectorAll(sel));
+    }}
+    return out;
+  }}
+}}
+
+const root = new MockElement("main");
+const screen = new MockElement("section", {{ "data-refinel-screen": "Home" }});
+root.appendChild(screen);
+const summaryTitle = new MockElement("span", {{ "data-refinel-id": "summary_title" }});
+const taskInput = new MockElement("input", {{ "data-refinel-id": "task_input" }});
+const addBtn = new MockElement("button", {{ "data-refinel-id": "add_btn" }});
+const filterAll = new MockElement("button", {{ "data-refinel-id": "filter_all_btn" }});
+const filterActive = new MockElement("button", {{ "data-refinel-id": "filter_active_btn" }});
+const filterCompleted = new MockElement("button", {{ "data-refinel-id": "filter_completed_btn" }});
+const emptySwitch = new MockElement("div", {{ "data-refinel-id": "tasks_empty_switch" }});
+const thenBranch = new MockElement("div", {{ "data-refinel-branch": "then" }});
+const elseBranch = new MockElement("div", {{ "data-refinel-branch": "else" }});
+const taskList = new MockElement("div", {{ "data-refinel-id": "task_list", "data-refinel-kind": "for" }});
+elseBranch.appendChild(taskList);
+emptySwitch.appendChild(thenBranch);
+emptySwitch.appendChild(elseBranch);
+for (const el of [summaryTitle, taskInput, addBtn, filterAll, filterActive, filterCompleted, emptySwitch]) {{
+  screen.appendChild(el);
+}}
+
+globalThis.window = {{
+  location: {{ pathname: "/" }},
+  history: {{ pushState() {{}}, replaceState() {{}} }},
+  addEventListener() {{}},
+}};
+globalThis.document = {{
+  createElement: (tag) => new MockElement(tag),
+  querySelector: (sel) => root.querySelector(sel),
+  querySelectorAll: (sel) => root.querySelectorAll(sel),
+}};
+
+await import("{module_url}");
+
+const snapshotRows = () => taskList.children.map((row) => ({{
+  id: row.getAttribute("data-refinel-id"),
+  sourceId: row.getAttribute("data-refinel-source-id"),
+  cls: row.className,
+  btnId: row.children[0].getAttribute("data-refinel-id"),
+  btnText: row.children[0].querySelector(".refinel-label").textContent,
+  title: row.children[1].textContent,
+  priority: row.children[2].textContent,
+}}));
+
+const initial = {{
+  summary: summaryTitle.textContent,
+  emptyHidden: thenBranch.hidden,
+  listHidden: elseBranch.hidden,
+  rows: snapshotRows(),
+}};
+
+// Click row #2's toggle button ("Ship release")
+taskList.children[0].children[0].click();
+const afterToggle = {{
+  summary: summaryTitle.textContent,
+  rows: snapshotRows(),
+}};
+
+// Switch to Active filter (should show only #1)
+filterActive.click();
+const afterActive = {{
+  summary: summaryTitle.textContent,
+  rows: snapshotRows(),
+}};
+
+// Switch to Completed filter (should show only #2)
+filterCompleted.click();
+const afterCompleted = {{
+  summary: summaryTitle.textContent,
+  rows: snapshotRows(),
+}};
+
+// Toggle #2 back to open while on Completed -> empty state visible
+taskList.children[0].children[0].click();
+const afterEmpty = {{
+  summary: summaryTitle.textContent,
+  emptyHidden: thenBranch.hidden,
+  listHidden: elseBranch.hidden,
+  rowCount: taskList.children.length,
+}};
+
+const fmtRow = (r) => `${{r.id}}|${{r.sourceId}}|${{r.cls}}|${{r.btnId}}|${{r.btnText}}|${{r.title}}|${{r.priority}}`;
+const lines = [
+  `initSummary=${{initial.summary}}`,
+  `initEmpty=${{initial.emptyHidden}},${{initial.listHidden}}`,
+  `initRows=${{initial.rows.map(fmtRow).join(";")}}`,
+  `toggleSummary=${{afterToggle.summary}}`,
+  `toggleRows=${{afterToggle.rows.map(fmtRow).join(";")}}`,
+  `activeSummary=${{afterActive.summary}}`,
+  `activeRows=${{afterActive.rows.map(fmtRow).join(";")}}`,
+  `completedSummary=${{afterCompleted.summary}}`,
+  `completedRows=${{afterCompleted.rows.map(fmtRow).join(";")}}`,
+  `emptySummary=${{afterEmpty.summary}}`,
+  `emptyState=${{afterEmpty.emptyHidden}},${{afterEmpty.listHidden}},${{afterEmpty.rowCount}}`,
+];
+process.stdout.write(lines.join("\n"));
+"##
+    );
+
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &driver])
+        .output()
+        .expect("run node DOM test");
+    let _ = std::fs::remove_file(&tmp_path);
+
+    assert!(
+        output.status.success(),
+        "node DOM execution failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).expect("utf8 node stdout");
+    let map: BTreeMap<&str, &str> = stdout
+        .lines()
+        .map(|line| line.split_once('=').expect("key=value line"))
+        .collect();
+
+    // Initial render: sorted by priority desc (#2 P3 before #1 P2)
+    assert_eq!(map["initSummary"], "All · 2 shown · 2 open");
+    assert_eq!(map["initEmpty"], "true,false");
+    assert_eq!(
+        map["initRows"],
+        "task_row#2|task_row|refinel-hstack refinel-node-task_row|task_toggle_btn#2|Open|Ship release|P3;\
+task_row#1|task_row|refinel-hstack refinel-node-task_row|task_toggle_btn#1|Open|Review layout|P2"
+    );
+
+    // After toggling row #2 via its own click handler
+    assert_eq!(map["toggleSummary"], "All · 2 shown · 1 open");
+    assert_eq!(
+        map["toggleRows"],
+        "task_row#2|task_row|refinel-hstack refinel-node-task_row|task_toggle_btn#2|Done|Ship release|P3;\
+task_row#1|task_row|refinel-hstack refinel-node-task_row|task_toggle_btn#1|Open|Review layout|P2"
+    );
+
+    // Active filter
+    assert_eq!(map["activeSummary"], "Active · 1 shown · 1 open");
+    assert_eq!(
+        map["activeRows"],
+        "task_row#1|task_row|refinel-hstack refinel-node-task_row|task_toggle_btn#1|Open|Review layout|P2"
+    );
+
+    // Completed filter
+    assert_eq!(map["completedSummary"], "Completed · 1 shown · 1 open");
+    assert_eq!(
+        map["completedRows"],
+        "task_row#2|task_row|refinel-hstack refinel-node-task_row|task_toggle_btn#2|Done|Ship release|P3"
+    );
+
+    // Toggling #2 back to open empties Completed view
+    assert_eq!(map["emptySummary"], "Completed · 0 shown · 2 open");
+    assert_eq!(map["emptyState"], "false,true,0");
+}
+
+#[test]
+fn compile_web_nested_for_unkeyed_if_and_duplicate_key_dedup() {
+    let source = r##"
+(app MatrixApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8))
+
+  (record Row
+    (group :string)
+    (active :bool)
+    (cells (list :string)))
+
+  (screen Main
+    (state rows (list Row)
+      [(Row :group "g" :active true :cells ["a" "b"])
+       (Row :group "g" :active false :cells ["c"])])
+
+    (view
+      (vstack :id "root" :gap :space/sm :bg :color/bg
+        (for :id "outer_list" [row rows] :key (. row group)
+          (vstack :id "row_box" :gap :space/sm
+            (if :id "row_flag" (. row active)
+              (text :id "active_lbl" :value "Active" :color :color/text)
+              (text :id "idle_lbl" :value "Idle" :color :color/text))
+            (for :id "cell_list" [cell (. row cells)]
+              (text :id "cell_lbl" :value cell :color :color/text))))))))
+"##;
+
+    let app = parse_app(source).expect("nested for app should parse");
+    let bundle = compile_web(&app).expect("compile_web should succeed for nested for app");
+
+    let html = &bundle.files["index.html"];
+    assert!(html.contains("data-refinel-id=\"outer_list\" data-refinel-kind=\"for\" style=\"display: contents\""));
+    assert!(html.contains("data-refinel-id=\"row_box#g\""));
+    assert!(html.contains("data-refinel-id=\"row_box#g_1\""));
+    assert!(html.contains("data-refinel-id=\"cell_lbl#g#0\""));
+    assert!(html.contains("data-refinel-id=\"cell_lbl#g#1\""));
+    assert!(html.contains("data-refinel-id=\"cell_lbl#g_1#0\""));
+
+    let css = &bundle.files["styles.css"];
+    assert!(css.contains(".refinel-node-row_box {"));
+    assert!(css.contains(".refinel-node-active_lbl {"));
+    assert!(css.contains(".refinel-node-cell_lbl {"));
+
+    let js = &bundle.files["app.js"];
+    assert!(js.contains("function renderFor_0_outerList()"));
+    assert!(js.contains("const __seen0 = new Map();"));
+    assert!(js.contains("const __sfx1 = `${__sfx0}#${__idx1}`;"));
+    assert_valid_js_if_node_available(js);
+}
+
+#[test]
+fn compile_web_hides_empty_label_for_icon_only_buttons_and_text() {
+    let source = r##"
+(app IconCenterApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :fg :light "#FFFFFF" :dark "#0F172A"))
+  (screen Home
+    (state count :int 0)
+    (action noop [] (set! count (+ count 1)))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (button :id "check_btn" :label "" :icon :icon/check :width 32 :height 32 :bg :color/accent :color :color/fg :on-tap (call noop))
+        (button :id "add_btn" :label "Add" :icon :icon/plus :bg :color/accent :color :color/fg :on-tap (call noop))
+        (text :id "badge_icon" :value "" :icon :icon/star :color :color/accent)))))
+"##;
+
+    let app = parse_app(source).expect("icon center app parses");
+    let bundle = compile_web(&app).expect("compile_web succeeds");
+    let css = &bundle.files["styles.css"];
+    assert!(
+        css.contains(".refinel-has-icon > .refinel-label:empty {\n  display: none;\n}"),
+        "web CSS should hide empty labels inside icon containers so gap does not shift icons"
+    );
+    assert!(
+        css.contains("[data-refinel-id=\"check_btn\"]") && css.contains("padding: 0px;"),
+        "fixed-size icon-only button should default to 0px padding instead of 10px 16px"
+    );
+}
+
+#[test]
+fn compile_web_ignores_root_width_and_height_and_fills_viewport() {
+    let source = r##"
+(app RootFullViewportApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#000000")
+    (color :surface :light "#F1F5F9" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#FFFFFF"))
+  (screen Home
+    (state dyn_w :int 420)
+    (view
+      (vstack :id "home" :bg :color/bg :width 420 :height dyn_w
+        (box :id "card" :bg :color/surface :width 388 :height 120
+          (text :id "title" :value "Hello" :color :color/text))))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_web(&app).expect("compile_web succeeds");
+    let css = &bundle.files["styles.css"];
+    let js = &bundle.files["app.js"];
+
+    let home_start = css.find("[data-refinel-id=\"home\"]").expect("home rule");
+    let home_end = css[home_start..].find('}').expect("closing brace") + home_start;
+    let home_rule = &css[home_start..=home_end];
+    assert!(home_rule.contains("min-height: 100vh;"));
+    assert!(home_rule.contains("width: 100%;"));
+    assert!(!home_rule.contains("width: 420px;"));
+    assert!(!home_rule.contains("\n  height:"));
+
+    let card_start = css.find("[data-refinel-id=\"card\"]").expect("card rule");
+    let card_end = css[card_start..].find('}').expect("closing brace") + card_start;
+    let card_rule = &css[card_start..=card_end];
+    assert!(card_rule.contains("width: 388px;"));
+    assert!(card_rule.contains("height: 120px;"));
+
+    assert!(!js.contains("data-refinel-id=\"home\""));
+    assert_valid_js_if_node_available(js);
+}
+
+
 

@@ -171,6 +171,7 @@ public struct RefinelNodeRenderer: View {
     public let client: RefinelDevClient
     public let isRoot: Bool
     public let allowEditing: Bool
+    public let applyPreviewOverrides: Bool
     public let onInvokeAction: ((String, [RuntimeValue]) -> Void)?
     public let onSetState: ((String, RuntimeValue) -> Void)?
 
@@ -181,31 +182,49 @@ public struct RefinelNodeRenderer: View {
         client: RefinelDevClient,
         isRoot: Bool = false,
         allowEditing: Bool = true,
+        applyPreviewOverrides: Bool = true,
         onInvokeAction: ((String, [RuntimeValue]) -> Void)? = nil,
         onSetState: ((String, RuntimeValue) -> Void)? = nil
     ) {
         self.node = node
         self.client = client
         self.isRoot = isRoot
+        #if os(iOS)
+        self.allowEditing = false
+        #else
         self.allowEditing = allowEditing
+        #endif
+        self.applyPreviewOverrides = applyPreviewOverrides
         self.onInvokeAction = onInvokeAction
         self.onSetState = onSetState
     }
 
     private var activeColorScheme: ColorScheme {
-        client.colorSchemeOverride.preferredColorScheme ?? environmentColorScheme
+        #if os(iOS)
+        return environmentColorScheme
+        #else
+        return client.colorSchemeOverride.preferredColorScheme ?? environmentColorScheme
+        #endif
     }
 
     private var isEditModeActive: Bool {
-        allowEditing && client.isEditMode
+        #if os(iOS)
+        return false
+        #else
+        return allowEditing && client.isEditMode
+        #endif
     }
 
     private var isSelected: Bool {
-        isEditModeActive && client.selectedNodeID == node.id
+        #if os(iOS)
+        return false
+        #else
+        return isEditModeActive && client.selectedNodeID == node.id
+        #endif
     }
 
-    private var resolvedProps: [String: ResolvedPropValue] {
-        if allowEditing {
+    public var resolvedProps: [String: ResolvedPropValue] {
+        if applyPreviewOverrides {
             return client.effectiveProps(for: node)
         }
         var result: [String: ResolvedPropValue] = [:]
@@ -216,17 +235,27 @@ public struct RefinelNodeRenderer: View {
     }
 
     public var body: some View {
-        renderedBody(props: resolvedProps)
-            .background {
-                if allowEditing {
-                    GeometryReader { proxy in
-                        Color.clear.preference(
-                            key: RefinelNodeFramePreferenceKey.self,
-                            value: [node.id: proxy.frame(in: .named(RefinelCanvasCoordinateSpace.name))]
-                        )
+        if node.kind == "for" {
+            ForEach(node.children) { child in
+                childRenderer(for: child, isRoot: false)
+            }
+        } else {
+            #if os(iOS)
+            renderedBody(props: resolvedProps)
+            #else
+            renderedBody(props: resolvedProps)
+                .background {
+                    if allowEditing {
+                        GeometryReader { proxy in
+                            Color.clear.preference(
+                                key: RefinelNodeFramePreferenceKey.self,
+                                value: [node.id: proxy.frame(in: .named(RefinelCanvasCoordinateSpace.name))]
+                            )
+                        }
                     }
                 }
-            }
+            #endif
+        }
     }
 
     @ViewBuilder
@@ -287,19 +316,25 @@ public struct RefinelNodeRenderer: View {
 
             let baseText = Group {
                 if let iconName {
-                    HStack(spacing: 6) {
+                    if textValue.isEmpty {
                         Image(systemName: RefinelIcons.sfSymbolName(for: iconName))
                             .font(font)
-                        if let alignKeyword {
-                            Text(textValue)
+                            .foregroundStyle(fgColor ?? Color.primary)
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: RefinelIcons.sfSymbolName(for: iconName))
                                 .font(font)
-                                .multilineTextAlignment(textAlignment(from: alignKeyword))
-                        } else {
-                            Text(textValue)
-                                .font(font)
+                            if let alignKeyword {
+                                Text(textValue)
+                                    .font(font)
+                                    .multilineTextAlignment(textAlignment(from: alignKeyword))
+                            } else {
+                                Text(textValue)
+                                    .font(font)
+                            }
                         }
+                        .foregroundStyle(fgColor ?? Color.primary)
                     }
-                    .foregroundStyle(fgColor ?? Color.primary)
                 } else if let alignKeyword {
                     Text(textValue)
                         .font(font)
@@ -318,9 +353,10 @@ public struct RefinelNodeRenderer: View {
                 width: widthVal,
                 height: heightVal,
                 bg: bgColor,
-                radius: radiusVal
+                radius: radiusVal,
+                isRoot: isRoot
             )
-            .modifier(EditSelectionModifier(
+            .refinelEditSelection(
                 nodeID: node.id,
                 cornerRadius: radiusVal ?? 6,
                 isEditMode: isEditModeActive,
@@ -328,7 +364,7 @@ public struct RefinelNodeRenderer: View {
                 isRoot: isRoot,
                 interceptTapWithGesture: true,
                 onSelect: { client.selectNode(node.id) }
-            ))
+            )
             .id(node.id)
 
         case "button":
@@ -347,13 +383,17 @@ public struct RefinelNodeRenderer: View {
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"]) ?? 0
-            let actionName = actionValue(props["on-tap"])
+            let action = actionValue(props["on-tap"])
 
             Button {
+                #if !os(iOS)
                 if isEditModeActive {
                     client.selectNode(node.id)
-                } else if let actionName {
-                    triggerAction(actionName, args: [])
+                    return
+                }
+                #endif
+                if let action {
+                    triggerAction(action.name, args: action.args)
                 }
             } label: {
                 buttonLabelView(
@@ -420,6 +460,11 @@ public struct RefinelNodeRenderer: View {
             }
             .id(node.id)
 
+        case "for":
+            ForEach(node.children) { child in
+                childRenderer(for: child, isRoot: false)
+            }
+
         default:
             Text(node.kind)
                 .font(.caption.monospaced())
@@ -434,6 +479,7 @@ public struct RefinelNodeRenderer: View {
             client: client,
             isRoot: isRoot,
             allowEditing: allowEditing,
+            applyPreviewOverrides: applyPreviewOverrides,
             onInvokeAction: onInvokeAction,
             onSetState: onSetState
         )
@@ -478,7 +524,7 @@ public struct RefinelNodeRenderer: View {
         }
 
         decorated
-            .modifier(EditSelectionModifier(
+            .refinelEditSelection(
                 nodeID: node.id,
                 cornerRadius: radiusVal,
                 isEditMode: isEditModeActive,
@@ -486,7 +532,7 @@ public struct RefinelNodeRenderer: View {
                 isRoot: isRoot,
                 interceptTapWithGesture: true,
                 onSelect: { client.selectNode(node.id) }
-            ))
+            )
             .id(node.id)
     }
 
@@ -498,14 +544,7 @@ public struct RefinelNodeRenderer: View {
         isRoot: Bool
     ) -> some View {
         if isRoot {
-            if width != nil || height != nil {
-                content
-                    .frame(width: width, height: height)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                content
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+            content.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if width != nil || height != nil {
             content.frame(width: width, height: height)
         } else {
@@ -520,7 +559,8 @@ public struct RefinelNodeRenderer: View {
         width: CGFloat?,
         height: CGFloat?,
         bg: Color?,
-        radius: CGFloat?
+        radius: CGFloat?,
+        isRoot: Bool
     ) -> some View {
         let step1 = Group {
             if let padding {
@@ -530,7 +570,9 @@ public struct RefinelNodeRenderer: View {
             }
         }
         let step2 = Group {
-            if width != nil || height != nil {
+            if isRoot {
+                step1.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if width != nil || height != nil {
                 step1.frame(width: width, height: height)
             } else {
                 step1
@@ -564,13 +606,19 @@ public struct RefinelNodeRenderer: View {
     ) -> some View {
         let base = Group {
             if let iconName {
-                HStack(spacing: 6) {
+                if labelText.isEmpty {
                     Image(systemName: RefinelIcons.sfSymbolName(for: iconName))
                         .font(font)
-                    Text(labelText)
-                        .font(font)
+                        .foregroundStyle(fgColor ?? Color.primary)
+                } else {
+                    HStack(spacing: 6) {
+                        Image(systemName: RefinelIcons.sfSymbolName(for: iconName))
+                            .font(font)
+                        Text(labelText)
+                            .font(font)
+                    }
+                    .foregroundStyle(fgColor ?? Color.primary)
                 }
-                .foregroundStyle(fgColor ?? Color.primary)
             } else {
                 Text(labelText)
                     .font(font)
@@ -578,16 +626,24 @@ public struct RefinelNodeRenderer: View {
             }
         }
 
+        let isIconOnly = iconName != nil && labelText.isEmpty
+        let hasExplicitSize = !isRoot && (width != nil || height != nil)
         let padded = Group {
             if let padding {
                 base.padding(padding)
+            } else if isIconOnly && hasExplicitSize {
+                base
+            } else if isIconOnly {
+                base.padding(10)
             } else {
                 base.padding(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
             }
         }
 
         let framed = Group {
-            if width != nil || height != nil {
+            if isRoot {
+                padded.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if width != nil || height != nil {
                 padded.frame(width: width, height: height)
             } else {
                 padded
@@ -597,7 +653,7 @@ public struct RefinelNodeRenderer: View {
         framed
             .background(bgColor ?? Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .modifier(EditSelectionModifier(
+            .refinelEditSelection(
                 nodeID: node.id,
                 cornerRadius: radius,
                 isEditMode: isEditModeActive,
@@ -605,7 +661,7 @@ public struct RefinelNodeRenderer: View {
                 isRoot: false,
                 interceptTapWithGesture: false,
                 onSelect: {}
-            ))
+            )
     }
 
     // MARK: - Prop Value Converters
@@ -666,9 +722,9 @@ public struct RefinelNodeRenderer: View {
         }
     }
 
-    private func actionValue(_ value: ResolvedPropValue?) -> String? {
-        guard case .action(let name) = value else { return nil }
-        return name
+    private func actionValue(_ value: ResolvedPropValue?) -> (name: String, args: [RuntimeValue])? {
+        guard case .action(let name, let args) = value else { return nil }
+        return (name, args)
     }
 
     private func stateBindValue(_ value: ResolvedPropValue?) -> (stateName: String, value: String)? {
@@ -811,25 +867,23 @@ private struct RefinelTextFieldView: View {
                     .focused($isFocused)
             }
         }
-        .allowsHitTesting(!isEditMode)
+        #if !os(iOS)
+        let effectiveField = baseField.allowsHitTesting(!isEditMode)
+        #else
+        let effectiveField = baseField
+        #endif
 
         let padded = Group {
             if let padding {
-                baseField.padding(padding)
+                effectiveField.padding(padding)
             } else {
-                baseField.padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+                effectiveField.padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
             }
         }
 
         let framed = Group {
             if isRoot {
-                if width != nil || height != nil {
-                    padded
-                        .frame(width: width, height: height)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    padded.frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+                padded.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if width != nil || height != nil {
                 padded.frame(width: width, height: height)
             } else {
@@ -847,6 +901,7 @@ private struct RefinelTextFieldView: View {
         }
 
         clipped
+            #if !os(iOS)
             .overlay {
                 if isEditMode {
                     Color.clear
@@ -856,7 +911,8 @@ private struct RefinelTextFieldView: View {
                         }
                 }
             }
-            .modifier(EditSelectionModifier(
+            #endif
+            .refinelEditSelection(
                 nodeID: nodeID,
                 cornerRadius: radius ?? 6,
                 isEditMode: isEditMode,
@@ -864,7 +920,7 @@ private struct RefinelTextFieldView: View {
                 isRoot: isRoot,
                 interceptTapWithGesture: false,
                 onSelect: onSelect
-            ))
+            )
             .onChange(of: externalValue) { _, incoming in
                 if let echoIndex = pendingEchoValues.firstIndex(of: incoming) {
                     pendingEchoValues.removeSubrange(0...echoIndex)
@@ -879,16 +935,46 @@ private struct RefinelTextFieldView: View {
                 pendingEchoValues.removeAll()
                 localText = externalValue
             }
+            #if !os(iOS)
             .onChange(of: isEditMode) { _, editing in
                 if editing {
                     isFocused = false
                 }
             }
+            #endif
     }
 }
 
-// MARK: - Borderless Edit Selection Highlight
+// MARK: - Dashed Edit Selection Outline
 
+private extension View {
+    @ViewBuilder
+    func refinelEditSelection(
+        nodeID: String,
+        cornerRadius: CGFloat,
+        isEditMode: Bool,
+        isSelected: Bool,
+        isRoot: Bool,
+        interceptTapWithGesture: Bool,
+        onSelect: @escaping () -> Void
+    ) -> some View {
+        #if os(iOS)
+        self
+        #else
+        self.modifier(EditSelectionModifier(
+            nodeID: nodeID,
+            cornerRadius: cornerRadius,
+            isEditMode: isEditMode,
+            isSelected: isSelected,
+            isRoot: isRoot,
+            interceptTapWithGesture: interceptTapWithGesture,
+            onSelect: onSelect
+        ))
+        #endif
+    }
+}
+
+#if !os(iOS)
 private struct EditSelectionModifier: ViewModifier {
     let nodeID: String
     let cornerRadius: CGFloat
@@ -900,67 +986,49 @@ private struct EditSelectionModifier: ViewModifier {
 
     @State private var isHovered: Bool = false
 
-    private var showSelectionWash: Bool {
+    private var showSelectionOutline: Bool {
         isEditMode && isSelected
     }
 
-    private var showHoverWash: Bool {
+    private var showHoverOutline: Bool {
         isEditMode && !isSelected && isHovered && !isRoot
     }
 
-    private var washOpacity: Double {
-        if showSelectionWash {
-            return 0.065
-        }
-        if showHoverWash {
-            return 0.038
-        }
-        return 0.0
+    private var outlinePadding: CGFloat {
+        isRoot ? 4 : -3.5
     }
 
-    private var elevationShadowColor: Color {
-        guard isEditMode && !isRoot else { return .clear }
-        if isSelected {
-            return Color.black.opacity(0.14)
+    private var outlineCornerRadius: CGFloat {
+        if isRoot {
+            return cornerRadius > 0.5 ? max(cornerRadius - 4, 6) : 8
         }
-        if isHovered {
-            return Color.black.opacity(0.08)
-        }
-        return .clear
-    }
-
-    private var elevationShadowRadius: CGFloat {
-        guard isEditMode && !isRoot else { return 0 }
-        if isSelected { return 10 }
-        if isHovered { return 6 }
-        return 0
-    }
-
-    private var elevationShadowY: CGFloat {
-        guard isEditMode && !isRoot else { return 0 }
-        if isSelected { return 3 }
-        if isHovered { return 2 }
-        return 0
+        return cornerRadius > 0.5 ? cornerRadius + 3.5 : 6
     }
 
     func body(content: Content) -> some View {
         let decorated = content
             .overlay {
-                RoundedRectangle(cornerRadius: max(cornerRadius, 6), style: .continuous)
-                    .fill(Color.primary.opacity(washOpacity))
-                    .allowsHitTesting(false)
-                    .animation(RefinelMotion.selectionSnappy, value: washOpacity)
+                if showSelectionOutline || showHoverOutline {
+                    RoundedRectangle(cornerRadius: outlineCornerRadius, style: .continuous)
+                        .stroke(
+                            showSelectionOutline
+                                ? Color.accentColor
+                                : Color.accentColor.opacity(0.48),
+                            style: StrokeStyle(
+                                lineWidth: showSelectionOutline ? 1.5 : 1.25,
+                                lineCap: .round,
+                                dash: showSelectionOutline ? [5.5, 4.0] : [5.0, 4.0]
+                            )
+                        )
+                        .padding(outlinePadding)
+                        .allowsHitTesting(false)
+                }
             }
-            .shadow(
-                color: elevationShadowColor,
-                radius: elevationShadowRadius,
-                y: elevationShadowY
-            )
-            .animation(RefinelMotion.selectionSnappy, value: showSelectionWash)
-            .animation(RefinelMotion.selectionSnappy, value: showHoverWash)
+            .animation(RefinelMotion.selectionSnappy, value: showSelectionOutline)
+            .animation(RefinelMotion.selectionSnappy, value: showHoverOutline)
             .overlay(alignment: .topLeading) {
                 ZStack(alignment: .topLeading) {
-                    if showSelectionWash {
+                    if showSelectionOutline {
                         Text(nodeID)
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .lineLimit(1)
@@ -971,13 +1039,13 @@ private struct EditSelectionModifier: ViewModifier {
                             .fixedSize()
                             .shadow(color: Color.black.opacity(0.08), radius: 1.5, y: 0.5)
                             .shadow(color: Color.black.opacity(0.18), radius: 5, y: 2)
-                            .padding(isRoot ? 10 : 0)
-                            .offset(y: isRoot ? 0 : -24)
+                            .padding(isRoot ? 12 : 0)
+                            .offset(y: isRoot ? 0 : -26)
                             .allowsHitTesting(false)
                             .transition(RefinelMotion.selectionPillTransition)
                     }
                 }
-                .animation(RefinelMotion.selectionSnappy, value: showSelectionWash)
+                .animation(RefinelMotion.selectionSnappy, value: showSelectionOutline)
             }
             .onHover { hovering in
                 isHovered = isEditMode ? hovering : false
@@ -1002,3 +1070,4 @@ private struct EditSelectionModifier: ViewModifier {
         }
     }
 }
+#endif

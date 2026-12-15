@@ -1,5 +1,9 @@
 use refinel_core::{CompileError, CompilerRegistry, TargetCompiler, TargetId, parse_app};
 use refinel_target_swiftui::{SwiftUiCompiler, compile_swiftui};
+use std::path::PathBuf;
+use std::process::Command;
+
+const TASKS_EXAMPLE_RFL: &str = include_str!("../../../examples/tasks.rfl");
 
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
@@ -318,4 +322,267 @@ fn compile_swiftui_maps_abstract_icons_to_sf_symbols_without_anyview() {
     assert!(home.contains("if ready {"));
     assert!(home.contains("} else {"));
     assert!(!home.contains("AnyView"));
+}
+
+fn swiftc_typecheck_bundle(files: &std::collections::BTreeMap<String, String>, label: &str) {
+    if !std::path::Path::new("/usr/bin/swiftc").exists() {
+        return;
+    }
+    let sdk_out = Command::new("/usr/bin/xcrun")
+        .args(["--show-sdk-path"])
+        .env_remove("DEVELOPER_DIR")
+        .env_remove("SDKROOT")
+        .env_remove("MACOSX_DEPLOYMENT_TARGET")
+        .output();
+    let Ok(sdk_out) = sdk_out else {
+        return;
+    };
+    if !sdk_out.status.success() {
+        return;
+    }
+    let sdk_path = String::from_utf8_lossy(&sdk_out.stdout).trim().to_string();
+    if sdk_path.is_empty() {
+        return;
+    }
+
+    let tmp_dir: PathBuf = std::env::temp_dir().join(format!(
+        "refinel_swiftui_typecheck_{}_{}",
+        label,
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir for swiftc typecheck");
+
+    let mut swift_paths = Vec::new();
+    for (name, content) in files {
+        if name.ends_with(".swift") {
+            let p = tmp_dir.join(name);
+            std::fs::write(&p, content).expect("write generated swift file");
+            swift_paths.push(p);
+        }
+    }
+
+    let output = Command::new("/usr/bin/swiftc")
+        .arg("-typecheck")
+        .arg("-parse-as-library")
+        .arg("-sdk")
+        .arg(&sdk_path)
+        .args(&swift_paths)
+        .env_remove("DEVELOPER_DIR")
+        .env_remove("SDKROOT")
+        .env_remove("MACOSX_DEPLOYMENT_TARGET")
+        .output()
+        .expect("failed to invoke /usr/bin/swiftc");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(
+        output.status.success(),
+        "swiftc -typecheck failed for {label}:\nSTDOUT:\n{}\nSTDERR:\n{}\n--- GENERATED FILES ---\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        files
+            .iter()
+            .map(|(k, v)| format!("=== {k} ===\n{v}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+#[test]
+fn compile_swiftui_tasks_example_generates_logic_and_passes_swiftc_typecheck() {
+    let app = parse_app(TASKS_EXAMPLE_RFL).expect("examples/tasks.rfl should parse");
+    let bundle = compile_swiftui(&app).expect("compile_swiftui should succeed for tasks.rfl");
+
+    assert_eq!(bundle.target, "swiftui");
+    assert_eq!(bundle.permissions, vec!["clipboard/copy".to_string()]);
+    assert!(bundle.files.contains_key("RefinelTokens.swift"));
+    assert!(bundle.files.contains_key("RefinelCapabilities.swift"));
+    assert!(bundle.files.contains_key("RefinelLogic.swift"));
+    assert!(bundle.files.contains_key("HomeView.swift"));
+    assert!(bundle.files.contains_key("TasksApp.swift"));
+
+    for (name, content) in &bundle.files {
+        assert!(
+            !content.contains("RefinelDevKit"),
+            "generated {name} must not depend on RefinelDevKit"
+        );
+    }
+
+    let logic = &bundle.files["RefinelLogic.swift"];
+    assert!(logic.contains("public enum RefinelResult<T: Equatable, E: Equatable>: Equatable"));
+    assert!(logic.contains("public struct RefinelKeyedItem<K: Hashable, V>: Identifiable"));
+    assert!(logic.contains("public static func keyedItems<T, K: Hashable>("));
+    assert!(logic.contains("public static func indexedItems<T>("));
+    assert!(logic.contains("public struct Task: Equatable"));
+    assert!(logic.contains("public enum Filter: Equatable"));
+    assert!(logic.contains("public enum ValidationError: Equatable"));
+    assert!(logic.contains("case tooLong(Int)"));
+    assert!(logic.contains("public enum RefinelLogic"));
+    assert!(logic.contains("public static func validateTitle("));
+    assert!(logic.contains("public static func addTask("));
+    assert!(logic.contains("public static func toggleTask("));
+    assert!(logic.contains("public static func filterTasks("));
+    assert!(logic.contains("public static func sortTasks("));
+    assert!(logic.contains("RefinelRuntime.sortByDesc("));
+
+    let home = &bundle.files["HomeView.swift"];
+    assert!(home.contains("@State private var tasks: [Task]"));
+    assert!(home.contains("@State private var activeFilter: Filter = Filter.all"));
+    assert!(home.contains("private static func formatSummary("));
+    assert!(home.contains("private static func formatError("));
+    assert!(home.contains("private static func formatTaskLines("));
+    assert!(home.contains("RefinelLogic.validateTitle("));
+    assert!(home.contains("ForEach(RefinelRuntime.keyedItems("));
+    assert!(home.contains("toggleItem(task.id)"));
+    assert!(home.contains("_Concurrency.Task {"));
+    assert!(home.contains("await RefinelClipboard.copy("));
+
+    swiftc_typecheck_bundle(&bundle.files, "tasks");
+}
+
+#[test]
+fn compile_swiftui_for_loops_cover_keyed_indexed_if_nested_and_typecheck() {
+    let source = r##"
+(app BoardApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (space :sm 8)
+    (space :md 16)
+    (radius :md 8))
+
+  (record Card
+    (id :int)
+    (title :string)
+    (done :bool))
+
+  (record Group
+    (name :string)
+    (members (list :string)))
+
+  (fn flip-card [cards (list Card) target-id :int] (list Card)
+    (map cards
+         (fn [c]
+           (if (= (. c id) target-id)
+             (with c :done (not (. c done)))
+             c))))
+
+  (screen Board
+    (state cards (list Card)
+      [(Card :id 10 :title "Wire list" :done false)
+       (Card :id 20 :title "Typecheck" :done true)])
+    (state tags (list :string) ["alpha" "beta"])
+    (state groups (list Group)
+      [(Group :name "Core" :members ["A" "B"])
+       (Group :name "UI" :members ["C"])])
+
+    (action toggle-card [target-id :int]
+      (set! cards (flip-card cards target-id)))
+
+    (view
+      (vstack :id "root" :gap :space/md :padding :space/md :bg :color/bg
+        (for :id "card_list" [card cards] :key (. card id)
+          (hstack :id "card_row" :gap :space/sm :padding :space/sm :bg :color/surface :radius :radius/md
+            (text :id "card_title" :value (. card title) :color :color/text)
+            (if :id "card_state" (. card done)
+              (text :id "done_lbl" :value "Done" :color :color/primary)
+              (button :id "complete_btn" :label "Complete"
+                      :bg :color/primary :color :color/on-accent :radius :radius/md
+                      :on-tap (call toggle-card (. card id))))))
+        (hstack :id "tag_bar" :gap :space/sm
+          (for :id "tag_list" [tag tags]
+            (text :id "tag_lbl" :value tag :color :color/text)))
+        (vstack :id "group_col" :gap :space/sm
+          (for :id "group_list" :key (. grp name) [grp groups]
+            (vstack :id "group_box" :gap :space/sm :padding :space/sm :bg :color/surface
+              (text :id "group_name" :value (. grp name) :weight :bold :color :color/text)
+              (for :id "member_list" [member (. grp members)]
+                (text :id "member_lbl" :value member :color :color/text)))))))))
+"##;
+
+    let app = parse_app(source).expect("for-loop app should parse");
+    let bundle = compile_swiftui(&app).expect("compile_swiftui should succeed for for-loop app");
+
+    let logic = &bundle.files["RefinelLogic.swift"];
+    assert!(logic.contains("public struct RefinelKeyedItem<K: Hashable, V>: Identifiable"));
+    assert!(logic.contains("public static func keyedItems<T, K: Hashable>("));
+    assert!(logic.contains("public static func indexedItems<T>("));
+
+    let board = &bundle.files["BoardView.swift"];
+    assert!(board.contains("ForEach(RefinelRuntime.keyedItems(cards, { (card: Card) in card.id })) { __entry0 in"));
+    assert!(board.contains("let card = __entry0.value"));
+    assert!(board.contains("if card.done {"));
+    assert!(board.contains("toggleCard(card.id)"));
+    assert!(board.contains("ForEach(RefinelRuntime.indexedItems(tags)) { __entry1 in"));
+    assert!(board.contains("ForEach(RefinelRuntime.keyedItems(groups, { (grp: Group) in grp.name })) { __entry2 in"));
+    assert!(board.contains("ForEach(RefinelRuntime.indexedItems(grp.members)) { __entry3 in"));
+    assert!(board.contains(".id(\"member_lbl#\\(__entry2.id)#\\(__entry3.id)\")"));
+
+    swiftc_typecheck_bundle(&bundle.files, "for_loops");
+}
+
+#[test]
+fn icon_only_buttons_and_texts_omit_empty_label_and_spacing() {
+    let source = r##"
+(app IconCenterApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :fg :light "#FFFFFF" :dark "#0F172A"))
+  (screen Home
+    (state dyn_label :string "")
+    (state dyn_text :string "")
+    (action noop [] (set! dyn_label ""))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (button :id "check_btn" :label "" :icon :icon/check :width 32 :height 32 :bg :color/accent :color :color/fg :on-tap (call noop))
+        (button :id "dyn_btn" :label dyn_label :icon :icon/star :bg :color/accent :color :color/fg :on-tap (call noop))
+        (button :id "add_btn" :label "Add" :icon :icon/plus :bg :color/accent :color :color/fg :on-tap (call noop))
+        (text :id "icon_only_txt" :value "" :icon :icon/trash :color :color/accent)
+        (text :id "dyn_icon_txt" :value dyn_text :icon :icon/search :color :color/accent)))))
+"##;
+
+    let app = parse_app(source).expect("icon center app parses");
+    let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
+    let home = &bundle.files["HomeView.swift"];
+
+    assert!(!home.contains("Text(\"\")"), "empty static labels/values must not emit Text(\"\") alongside icons");
+    assert!(home.contains("if !__refinelLabel.isEmpty {"));
+    assert!(home.contains("if !__refinelText.isEmpty {"));
+    assert!(home.contains("Text(\"Add\")"));
+    assert!(home.contains("Image(systemName: \"checkmark\")"));
+    assert!(home.contains("Image(systemName: \"trash\")"));
+
+    swiftc_typecheck_bundle(&bundle.files, "icon_only_centering");
+}
+
+#[test]
+fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
+    let source = r##"
+(app RootFullViewportApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#000000")
+    (color :surface :light "#F1F5F9" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#FFFFFF"))
+  (screen Home
+    (view
+      (vstack :id "home" :bg :color/bg :width 420 :height 800
+        (box :id "card" :bg :color/surface :width 388 :height 120
+          (text :id "title" :value "Hello" :color :color/text))))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
+    let home = &bundle.files["HomeView.swift"];
+
+    assert!(home.contains(".frame(maxWidth: .infinity, maxHeight: .infinity)"));
+    assert!(!home.contains(".frame(width: 420"));
+    assert!(!home.contains("height: 800"));
+    assert!(home.contains(".frame(width: 388, height: 120)"));
+
+    swiftc_typecheck_bundle(&bundle.files, "root_full_viewport");
 }

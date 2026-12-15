@@ -32,6 +32,221 @@ final class RefinelDevKitTests: XCTestCase {
         XCTAssertNil(unitJSON["value"])
     }
 
+    func testCompoundRuntimeValueWireFormatAndRoundtrip() throws {
+        let taskRecord = RuntimeValue.record(
+            typeName: "Task",
+            fields: [
+                "id": .int(1),
+                "title": .string("Ship pure functions"),
+                "priority": .int(2),
+                "done": .bool(false)
+            ]
+        )
+        let filterAll = RuntimeValue.enumValue(enumName: "Filter", variant: "All", payload: nil)
+        let tooLongErr = RuntimeValue.enumValue(
+            enumName: "ValidationError",
+            variant: "TooLong",
+            payload: .int(100)
+        )
+        let enumWithOptionNonePayload = RuntimeValue.enumValue(
+            enumName: "Wrapper",
+            variant: "Boxed",
+            payload: .option(nil)
+        )
+        let optNone = RuntimeValue.option(nil)
+        let optSome = RuntimeValue.option(.string("hello"))
+        let optNestedNone = RuntimeValue.option(.option(nil))
+        let resOk = RuntimeValue.result(ok: true, value: .string("valid"))
+        let resErr = RuntimeValue.result(ok: false, value: tooLongErr)
+        let emptyList = RuntimeValue.list([])
+        let taskList = RuntimeValue.list([taskRecord, filterAll, optNone, resErr])
+
+        let values: [RuntimeValue] = [
+            emptyList,
+            taskList,
+            taskRecord,
+            filterAll,
+            tooLongErr,
+            enumWithOptionNonePayload,
+            optNone,
+            optSome,
+            optNestedNone,
+            resOk,
+            resErr
+        ]
+
+        // 1. Codable roundtrip & Hashable/Set compatibility
+        var seen = Set<RuntimeValue>()
+        for value in values {
+            let data = try encoder.encode(value)
+            let decoded = try decoder.decode(RuntimeValue.self, from: data)
+            XCTAssertEqual(decoded, value)
+            seen.insert(decoded)
+        }
+        XCTAssertEqual(seen.count, values.count)
+
+        // 2. Exact Rust serde JSON wire format checks
+        let emptyListJSON = try jsonObject(for: emptyList)
+        XCTAssertEqual(emptyListJSON["type"] as? String, "list")
+        let emptyArr = try XCTUnwrap(emptyListJSON["value"] as? [Any])
+        XCTAssertTrue(emptyArr.isEmpty)
+
+        let recordJSON = try jsonObject(for: taskRecord)
+        XCTAssertEqual(recordJSON["type"] as? String, "record")
+        let recordVal = try XCTUnwrap(recordJSON["value"] as? [String: Any])
+        XCTAssertEqual(recordVal["type_name"] as? String, "Task")
+        let fields = try XCTUnwrap(recordVal["fields"] as? [String: Any])
+        let idField = try XCTUnwrap(fields["id"] as? [String: Any])
+        XCTAssertEqual(idField["type"] as? String, "int")
+        XCTAssertEqual(idField["value"] as? Int, 1)
+        let titleField = try XCTUnwrap(fields["title"] as? [String: Any])
+        XCTAssertEqual(titleField["type"] as? String, "string")
+        XCTAssertEqual(titleField["value"] as? String, "Ship pure functions")
+
+        // Enum without payload MUST omit "payload" key (matching Rust skip_serializing_if)
+        let enumUnitJSON = try jsonObject(for: filterAll)
+        XCTAssertEqual(enumUnitJSON["type"] as? String, "enum")
+        let enumUnitVal = try XCTUnwrap(enumUnitJSON["value"] as? [String: Any])
+        XCTAssertEqual(enumUnitVal["enum_name"] as? String, "Filter")
+        XCTAssertEqual(enumUnitVal["variant"] as? String, "All")
+        XCTAssertFalse(enumUnitVal.keys.contains("payload"))
+
+        // Enum with payload encodes "payload"
+        let enumPayloadJSON = try jsonObject(for: tooLongErr)
+        XCTAssertEqual(enumPayloadJSON["type"] as? String, "enum")
+        let enumPayloadVal = try XCTUnwrap(enumPayloadJSON["value"] as? [String: Any])
+        XCTAssertEqual(enumPayloadVal["enum_name"] as? String, "ValidationError")
+        XCTAssertEqual(enumPayloadVal["variant"] as? String, "TooLong")
+        let innerPayload = try XCTUnwrap(enumPayloadVal["payload"] as? [String: Any])
+        XCTAssertEqual(innerPayload["type"] as? String, "int")
+        XCTAssertEqual(innerPayload["value"] as? Int, 100)
+
+        // Enum whose payload is Option(None) keeps "payload" key containing {"type":"option","value":null}
+        let enumOptNoneJSON = try jsonObject(for: enumWithOptionNonePayload)
+        let enumOptNoneVal = try XCTUnwrap(enumOptNoneJSON["value"] as? [String: Any])
+        let enumOptInner = try XCTUnwrap(enumOptNoneVal["payload"] as? [String: Any])
+        XCTAssertEqual(enumOptInner["type"] as? String, "option")
+        XCTAssertTrue(enumOptInner["value"] is NSNull)
+
+        // Option(nil) MUST explicitly encode "value": null
+        let optNoneJSON = try jsonObject(for: optNone)
+        XCTAssertEqual(optNoneJSON["type"] as? String, "option")
+        XCTAssertTrue(optNoneJSON.keys.contains("value"))
+        XCTAssertTrue(optNoneJSON["value"] is NSNull)
+
+        // Option(Some) encodes nested RuntimeValue under "value"
+        let optSomeJSON = try jsonObject(for: optSome)
+        XCTAssertEqual(optSomeJSON["type"] as? String, "option")
+        let optSomeVal = try XCTUnwrap(optSomeJSON["value"] as? [String: Any])
+        XCTAssertEqual(optSomeVal["type"] as? String, "string")
+        XCTAssertEqual(optSomeVal["value"] as? String, "hello")
+
+        // Nested Option(Some(Option(None))) preserves outer Some vs inner None
+        let optNestedJSON = try jsonObject(for: optNestedNone)
+        XCTAssertEqual(optNestedJSON["type"] as? String, "option")
+        let optNestedInner = try XCTUnwrap(optNestedJSON["value"] as? [String: Any])
+        XCTAssertEqual(optNestedInner["type"] as? String, "option")
+        XCTAssertTrue(optNestedInner["value"] is NSNull)
+
+        // Result ok / err
+        let resOkJSON = try jsonObject(for: resOk)
+        XCTAssertEqual(resOkJSON["type"] as? String, "result")
+        let resOkVal = try XCTUnwrap(resOkJSON["value"] as? [String: Any])
+        XCTAssertEqual(resOkVal["ok"] as? Bool, true)
+        let resOkInner = try XCTUnwrap(resOkVal["value"] as? [String: Any])
+        XCTAssertEqual(resOkInner["type"] as? String, "string")
+        XCTAssertEqual(resOkInner["value"] as? String, "valid")
+
+        let resErrJSON = try jsonObject(for: resErr)
+        XCTAssertEqual(resErrJSON["type"] as? String, "result")
+        let resErrVal = try XCTUnwrap(resErrJSON["value"] as? [String: Any])
+        XCTAssertEqual(resErrVal["ok"] as? Bool, false)
+        let resErrInner = try XCTUnwrap(resErrVal["value"] as? [String: Any])
+        XCTAssertEqual(resErrInner["type"] as? String, "enum")
+
+        // 3. Verbatim Rust serde JSON decoding (including optional null payload on enum)
+        let rustFixtures: [(String, RuntimeValue)] = [
+            (
+                #"{"type":"list","value":[{"type":"int","value":1},{"type":"string","value":"a"}]}"#,
+                .list([.int(1), .string("a")])
+            ),
+            (
+                #"{"type":"record","value":{"type_name":"Task","fields":{"done":{"type":"bool","value":false},"id":{"type":"int","value":1},"priority":{"type":"int","value":2},"title":{"type":"string","value":"Ship pure functions"}}}}"#,
+                taskRecord
+            ),
+            (
+                #"{"type":"enum","value":{"enum_name":"Filter","variant":"All"}}"#,
+                filterAll
+            ),
+            (
+                #"{"type":"enum","value":{"enum_name":"Filter","variant":"All","payload":null}}"#,
+                filterAll
+            ),
+            (
+                #"{"type":"enum","value":{"enum_name":"ValidationError","variant":"TooLong","payload":{"type":"int","value":100}}}"#,
+                tooLongErr
+            ),
+            (
+                #"{"type":"option","value":null}"#,
+                optNone
+            ),
+            (
+                #"{"type":"option","value":{"type":"string","value":"hello"}}"#,
+                optSome
+            ),
+            (
+                #"{"type":"result","value":{"ok":true,"value":{"type":"string","value":"valid"}}}"#,
+                resOk
+            ),
+            (
+                #"{"type":"result","value":{"ok":false,"value":{"type":"enum","value":{"enum_name":"ValidationError","variant":"TooLong","payload":{"type":"int","value":100}}}}}"#,
+                resErr
+            )
+        ]
+        for (rawJSON, expected) in rustFixtures {
+            let decoded = try decoder.decode(RuntimeValue.self, from: Data(rawJSON.utf8))
+            XCTAssertEqual(decoded, expected)
+        }
+
+        // 4. Compound values embedded inside ClientMessage / RenderDiff roundtrip cleanly
+        let setStateMsg = ClientMessage.setState(name: "tasks", value: taskList)
+        XCTAssertEqual(
+            try decoder.decode(ClientMessage.self, from: try encoder.encode(setStateMsg)),
+            setStateMsg
+        )
+        let diff = RenderDiff(
+            revision: 4,
+            stateChanges: [
+                "tasks": taskList,
+                "filter": filterAll,
+                "selected": optNone,
+                "last_result": resErr
+            ]
+        )
+        XCTAssertEqual(
+            try decoder.decode(RenderDiff.self, from: try encoder.encode(diff)),
+            diff
+        )
+
+        // 5. displayString and stringValue helpers
+        XCTAssertEqual(RuntimeValue.list([.int(1), .string("a")]).displayString, #"[1, "a"]"#)
+        XCTAssertEqual(filterAll.displayString, "Filter/All")
+        XCTAssertEqual(tooLongErr.displayString, "ValidationError/TooLong(100)")
+        XCTAssertEqual(optNone.displayString, "none")
+        XCTAssertEqual(optSome.displayString, #"some("hello")"#)
+        XCTAssertEqual(resOk.displayString, #"ok("valid")"#)
+        XCTAssertEqual(resErr.displayString, "err(ValidationError/TooLong(100))")
+        XCTAssertEqual(
+            RuntimeValue.record(typeName: "Point", fields: ["y": .int(2), "x": .int(1)]).displayString,
+            "Point(x: 1, y: 2)"
+        )
+        XCTAssertNil(taskList.stringValue)
+        XCTAssertNil(taskRecord.stringValue)
+        XCTAssertNil(filterAll.stringValue)
+        XCTAssertNil(optNone.stringValue)
+        XCTAssertNil(resOk.stringValue)
+    }
+
     func testServerMessagesCodableRoundtrip() throws {
         let snapshot = makeSampleSnapshot(count: 1)
         let diff = RenderDiff(
@@ -1144,6 +1359,244 @@ final class RefinelDevKitTests: XCTestCase {
 
         XCTAssertTrue(sent.contains(.commitEdit(ops: [.toggleStackAxis(nodeId: "home")])))
         XCTAssertTrue(sent.contains(.commitEdit(ops: [.moveNode(nodeId: "copy_btn", targetParentId: "home", index: 0)])))
+    }
+
+    // MARK: - List Rendering (`for`), `source_id`, and Resolved Action Arguments
+
+    @MainActor
+    func testForRenderTreeSourceIdEditableNodeIdAndActionArgs() async throws {
+        // 1. ResolvedPropValue.action with 0 args omits "args" key and defaults to []
+        let zeroArgAction = ResolvedPropValue.action(name: "increment")
+        let zeroArgJSON = try jsonObject(for: zeroArgAction)
+        XCTAssertEqual(zeroArgJSON["type"] as? String, "action")
+        XCTAssertEqual(zeroArgJSON["name"] as? String, "increment")
+        XCTAssertFalse(zeroArgJSON.keys.contains("args"))
+        let decodedZeroArg = try decoder.decode(
+            ResolvedPropValue.self,
+            from: Data(#"{"type":"action","name":"increment"}"#.utf8)
+        )
+        XCTAssertEqual(decodedZeroArg, .action(name: "increment", args: []))
+
+        // 2. ResolvedPropValue.action with args encodes/decodes exact Rust wire format
+        let toggleAction = ResolvedPropValue.action(
+            name: "toggle-task",
+            args: [
+                .int(42),
+                .enumValue(enumName: "Filter", variant: "Active", payload: nil)
+            ]
+        )
+        let toggleActionJSON = try jsonObject(for: toggleAction)
+        XCTAssertEqual(toggleActionJSON["type"] as? String, "action")
+        XCTAssertEqual(toggleActionJSON["name"] as? String, "toggle-task")
+        let encodedArgs = try XCTUnwrap(toggleActionJSON["args"] as? [[String: Any]])
+        XCTAssertEqual(encodedArgs.count, 2)
+        XCTAssertEqual(encodedArgs[0]["type"] as? String, "int")
+        XCTAssertEqual(encodedArgs[0]["value"] as? Int, 42)
+        XCTAssertEqual(encodedArgs[1]["type"] as? String, "enum")
+        XCTAssertEqual(
+            try decoder.decode(ResolvedPropValue.self, from: try encoder.encode(toggleAction)),
+            toggleAction
+        )
+
+        // 3. RenderNode.source_id omitted when nil, encoded when present, preserved across patches
+        let plainNode = RenderNode(id: "header", kind: "text")
+        XCTAssertNil(plainNode.sourceId)
+        XCTAssertEqual(plainNode.editableNodeId, "header")
+        let plainNodeJSON = try jsonObject(for: plainNode)
+        XCTAssertFalse(plainNodeJSON.keys.contains("source_id"))
+
+        // 4. Full "for" render tree decoded verbatim from Rust wire format
+        let forTreeJSON = """
+        {
+            "id": "home",
+            "kind": "vstack",
+            "props": [],
+            "children": [
+                {
+                    "id": "task_list",
+                    "kind": "for",
+                    "props": [],
+                    "children": [
+                        {
+                            "id": "task_row#1",
+                            "source_id": "task_row",
+                            "kind": "hstack",
+                            "props": [
+                                {
+                                    "name": "gap",
+                                    "value": { "type": "number", "value": 12 },
+                                    "provenance": { "kind": "literal", "source": "12" }
+                                }
+                            ],
+                            "children": [
+                                {
+                                    "id": "toggle_btn#1",
+                                    "source_id": "toggle_btn",
+                                    "kind": "button",
+                                    "props": [
+                                        {
+                                            "name": "label",
+                                            "value": { "type": "string", "value": "Toggle" },
+                                            "provenance": { "kind": "literal", "source": "\\"Toggle\\"" }
+                                        },
+                                        {
+                                            "name": "on-tap",
+                                            "value": {
+                                                "type": "action",
+                                                "name": "toggle-task",
+                                                "args": [{ "type": "int", "value": 1 }]
+                                            },
+                                            "provenance": { "kind": "literal", "source": "(call toggle-task (. task id))" }
+                                        }
+                                    ],
+                                    "children": []
+                                }
+                            ]
+                        },
+                        {
+                            "id": "task_row#2",
+                            "source_id": "task_row",
+                            "kind": "hstack",
+                            "props": [
+                                {
+                                    "name": "gap",
+                                    "value": { "type": "number", "value": 12 },
+                                    "provenance": { "kind": "literal", "source": "12" }
+                                }
+                            ],
+                            "children": []
+                        }
+                    ]
+                }
+            ]
+        }
+        """
+
+        let tree = try decoder.decode(RenderNode.self, from: Data(forTreeJSON.utf8))
+        let roundtrippedTree = try decoder.decode(RenderNode.self, from: try encoder.encode(tree))
+        XCTAssertEqual(roundtrippedTree, tree)
+
+        let forNode = try XCTUnwrap(tree.findNode(id: "task_list"))
+        XCTAssertEqual(forNode.kind, "for")
+        XCTAssertNil(forNode.sourceId)
+        XCTAssertEqual(forNode.children.count, 2)
+
+        let row1 = try XCTUnwrap(tree.findNode(id: "task_row#1"))
+        let row2 = try XCTUnwrap(tree.findNode(id: "task_row#2"))
+        XCTAssertEqual(row1.sourceId, "task_row")
+        XCTAssertEqual(row1.editableNodeId, "task_row")
+        XCTAssertEqual(row2.sourceId, "task_row")
+        XCTAssertEqual(row2.editableNodeId, "task_row")
+
+        let row1JSON = try jsonObject(for: row1)
+        XCTAssertEqual(row1JSON["source_id"] as? String, "task_row")
+
+        let toggleBtn = try XCTUnwrap(tree.findNode(id: "toggle_btn#1"))
+        XCTAssertEqual(toggleBtn.sourceId, "toggle_btn")
+        XCTAssertEqual(toggleBtn.editableNodeId, "toggle_btn")
+        XCTAssertEqual(
+            toggleBtn.prop(named: "on-tap")?.value,
+            .action(name: "toggle-task", args: [.int(1)])
+        )
+
+        // Patching preserves sourceId
+        let patchedTree = tree.applyingPatches([
+            "task_row#1": NodePatch(
+                id: "task_row#1",
+                props: [
+                    ResolvedProp(name: "gap", value: .number(value: 20), provenance: .literal(source: "20"))
+                ]
+            )
+        ])
+        XCTAssertEqual(patchedTree.findNode(id: "task_row#1")?.sourceId, "task_row")
+        XCTAssertEqual(patchedTree.findNode(id: "task_row#1")?.prop(named: "gap")?.value, .number(value: 20))
+
+        // Client resolves rendered loop IDs to template editableNodeId on commit & shares template live overrides
+        let client = RefinelDevClient()
+        var sent: [ClientMessage] = []
+        client.outgoingMessageHandler = { message in
+            sent.append(message)
+        }
+        let snapshot = RuntimeSnapshot(
+            appName: "TasksApp",
+            screen: "Home",
+            tokens: TokensSnapshot(),
+            capabilities: [],
+            state: [:],
+            tree: tree,
+            revision: 1
+        )
+        await client.handleServerMessage(.snapshot(snapshot: snapshot, source: "(app TasksApp ...)"))
+
+        client.setLiveNodePropOverride(nodeID: row1.editableNodeId, prop: "gap", value: .number(value: 24))
+        XCTAssertEqual(client.effectiveProps(for: row1)["gap"], .number(value: 24))
+        XCTAssertEqual(client.effectiveProps(for: row2)["gap"], .number(value: 24))
+
+        client.commitEdit(ops: [.setNodePropLiteral(nodeId: "task_row#1", prop: "gap", value: .int(24))])
+        client.toggleStackAxis(nodeID: "task_row#2")
+        await Task.yield()
+
+        XCTAssertTrue(sent.contains(.commitEdit(ops: [.setNodePropLiteral(nodeId: "task_row", prop: "gap", value: .int(24))])))
+        XCTAssertTrue(sent.contains(.commitEdit(ops: [.toggleStackAxis(nodeId: "task_row")])))
+    }
+
+    @MainActor
+    func testNonEditingRendererStillAppliesRemotePreviewPatches() async throws {
+        let client = RefinelDevClient()
+        let snapshot = makeSampleSnapshot(count: 4)
+        await client.handleServerMessage(.snapshot(snapshot: snapshot, source: "(app CounterApp ...)"))
+
+        let titleNode = try XCTUnwrap(client.snapshot?.tree.findNode(id: "title"))
+        let copyBtn = try XCTUnwrap(client.snapshot?.tree.findNode(id: "copy_btn"))
+
+        let remoteOverlay = RefinelPreviewOverlay(
+            nodeOverrides: [
+                "title": ["size": .number(value: 40)]
+            ],
+            colorTokenOverrides: [
+                "primary": RefinelColorPair(light: "#16A34A", dark: "#4ADE80")
+            ],
+            numberTokenOverrides: [:]
+        )
+        await client.handleServerMessage(.previewPatch(remoteOverlay))
+
+        // Runtime mode (allowEditing: false) keeps 60fps remote PreviewPatch rendering active
+        let runtimeTitleRenderer = RefinelNodeRenderer(
+            node: titleNode,
+            client: client,
+            isRoot: false,
+            allowEditing: false
+        )
+        XCTAssertFalse(runtimeTitleRenderer.allowEditing)
+        XCTAssertTrue(runtimeTitleRenderer.applyPreviewOverrides)
+        XCTAssertEqual(runtimeTitleRenderer.resolvedProps["size"], .number(value: 40))
+
+        let runtimeButtonRenderer = RefinelNodeRenderer(
+            node: copyBtn,
+            client: client,
+            isRoot: false,
+            allowEditing: false
+        )
+        XCTAssertEqual(
+            runtimeButtonRenderer.resolvedProps["bg"],
+            .color(light: "#16A34A", dark: "#4ADE80")
+        )
+
+        // Comparison variant renderer (applyPreviewOverrides: false) isolates variant snapshots
+        let variantTitleRenderer = RefinelNodeRenderer(
+            node: titleNode,
+            client: client,
+            isRoot: false,
+            allowEditing: false,
+            applyPreviewOverrides: false
+        )
+        XCTAssertFalse(variantTitleRenderer.applyPreviewOverrides)
+        XCTAssertEqual(variantTitleRenderer.resolvedProps["size"], .number(value: 28))
+
+        // Clearing preview restores base props without disturbing runtime state
+        await client.handleServerMessage(.clearPreview)
+        XCTAssertEqual(runtimeTitleRenderer.resolvedProps["size"], .number(value: 28))
+        XCTAssertEqual(client.snapshot?.state["count"], .int(4))
     }
 
     // MARK: - Fixtures

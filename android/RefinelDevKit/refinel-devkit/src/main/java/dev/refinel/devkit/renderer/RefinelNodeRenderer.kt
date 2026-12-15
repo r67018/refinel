@@ -3,20 +3,17 @@ package dev.refinel.devkit.renderer
 import android.graphics.Typeface
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
@@ -48,7 +45,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -64,7 +60,6 @@ import dev.refinel.devkit.protocol.RefinelRgba
 import dev.refinel.devkit.protocol.RenderNode
 import dev.refinel.devkit.protocol.ResolvedPropValue
 import dev.refinel.devkit.protocol.RuntimeValue
-import dev.refinel.devkit.transport.RefinelColorSchemePreference
 import dev.refinel.devkit.transport.RefinelUiState
 
 /** Abstract `:icon/<name>` mapper matching `refinel-target-compose` 100% using Material Symbols Rounded. */
@@ -169,192 +164,167 @@ fun RefinelRgba.toComposeColor(): Color = Color(red = red, green = green, blue =
 
 fun parseRefinelHexColor(hex: String): Color? = RefinelRgba.parseHex(hex)?.toComposeColor()
 
-@Composable
-fun resolveActiveDarkTheme(preference: RefinelColorSchemePreference): Boolean = when (preference) {
-    RefinelColorSchemePreference.System -> isSystemInDarkTheme()
-    RefinelColorSchemePreference.Light -> false
-    RefinelColorSchemePreference.Dark -> true
-}
-
 /**
  * Recursively renders a Refinel [RenderNode] tree with visual parity to `refinel-target-compose`.
- * Merges 60fps local and remote `PreviewPatch` overlays without disturbing live runtime state.
+ * Merges 60fps remote `PreviewPatch` overlays without disturbing live runtime state.
  */
 @Composable
 fun RefinelNodeRenderer(
     node: RenderNode,
     uiState: RefinelUiState,
     isRoot: Boolean = false,
-    allowEditing: Boolean = true,
-    onSelectNode: (String) -> Unit = {},
     onInvokeAction: (String, List<RuntimeValue>) -> Unit = { _, _ -> },
     onSetState: (String, RuntimeValue) -> Unit = { _, _ -> },
 ) {
-    val isDark = resolveActiveDarkTheme(uiState.colorSchemeOverride)
+    val isDark = isSystemInDarkTheme()
     val defaultForeground = if (isDark) Color(0xFFF8FAFC) else Color(0xFF0F172A)
-    val editModeActive = allowEditing && uiState.isEditMode
-    val isSelected = editModeActive && uiState.selectedNodeId == node.id
 
     val props: Map<String, ResolvedPropValue> = remember(
         node,
-        allowEditing,
-        uiState.liveNodeOverrides,
-        uiState.liveColorTokenOverrides,
-        uiState.liveNumberTokenOverrides,
         uiState.remotePreviewOverrides,
     ) {
-        if (allowEditing) {
-            uiState.effectiveProps(node)
-        } else {
-            node.props.associate { it.name to it.value }
-        }
+        uiState.effectiveProps(node)
     }
 
-    val renderInner: @Composable () -> Unit = {
-        when (node.kind) {
-            "vstack" -> {
-                val alignment = when (keywordValue(props["align"])?.lowercase()) {
-                    "leading", "left" -> Alignment.Start
-                    "trailing", "right" -> Alignment.End
-                    else -> Alignment.CenterHorizontally
-                }
-                val spacing = (numberValue(props["gap"]) ?: 0.0).dp
-                val modifier = buildContainerModifier(
-                    props = props,
-                    isRoot = isRoot,
-                    isDark = isDark,
-                    nodeId = node.id,
-                    editModeActive = editModeActive,
-                    isSelected = isSelected,
-                    onSelectNode = { onSelectNode(node.id) },
-                )
-                Column(
-                    modifier = modifier,
-                    verticalArrangement = Arrangement.spacedBy(spacing),
-                    horizontalAlignment = alignment,
-                ) {
-                    node.children.forEach { child ->
-                        key(child.id) {
-                            RefinelNodeRenderer(
-                                node = child,
-                                uiState = uiState,
-                                isRoot = false,
-                                allowEditing = allowEditing,
-                                onSelectNode = onSelectNode,
-                                onInvokeAction = onInvokeAction,
-                                onSetState = onSetState,
-                            )
-                        }
+    when (node.kind) {
+        "vstack" -> {
+            val alignment = when (keywordValue(props["align"])?.lowercase()) {
+                "leading", "left" -> Alignment.Start
+                "trailing", "right" -> Alignment.End
+                else -> Alignment.CenterHorizontally
+            }
+            val spacing = (numberValue(props["gap"]) ?: 0.0).dp
+            val modifier = buildContainerModifier(
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+            )
+            Column(
+                modifier = modifier,
+                verticalArrangement = Arrangement.spacedBy(spacing),
+                horizontalAlignment = alignment,
+            ) {
+                node.children.forEach { child ->
+                    key(child.id) {
+                        RefinelNodeRenderer(
+                            node = child,
+                            uiState = uiState,
+                            isRoot = false,
+                            onInvokeAction = onInvokeAction,
+                            onSetState = onSetState,
+                        )
                     }
                 }
             }
+        }
 
-            "hstack" -> {
-                val alignment = when (keywordValue(props["align"])?.lowercase()) {
-                    "top" -> Alignment.Top
-                    "bottom" -> Alignment.Bottom
-                    else -> Alignment.CenterVertically
-                }
-                val spacing = (numberValue(props["gap"]) ?: 0.0).dp
-                val modifier = buildContainerModifier(
-                    props = props,
-                    isRoot = isRoot,
-                    isDark = isDark,
-                    nodeId = node.id,
-                    editModeActive = editModeActive,
-                    isSelected = isSelected,
-                    onSelectNode = { onSelectNode(node.id) },
-                )
-                Row(
-                    modifier = modifier,
-                    horizontalArrangement = Arrangement.spacedBy(spacing),
-                    verticalAlignment = alignment,
-                ) {
-                    node.children.forEach { child ->
-                        key(child.id) {
-                            RefinelNodeRenderer(
-                                node = child,
-                                uiState = uiState,
-                                isRoot = false,
-                                allowEditing = allowEditing,
-                                onSelectNode = onSelectNode,
-                                onInvokeAction = onInvokeAction,
-                                onSetState = onSetState,
-                            )
-                        }
+        "hstack" -> {
+            val alignment = when (keywordValue(props["align"])?.lowercase()) {
+                "top" -> Alignment.Top
+                "bottom" -> Alignment.Bottom
+                else -> Alignment.CenterVertically
+            }
+            val spacing = (numberValue(props["gap"]) ?: 0.0).dp
+            val modifier = buildContainerModifier(
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+            )
+            Row(
+                modifier = modifier,
+                horizontalArrangement = Arrangement.spacedBy(spacing),
+                verticalAlignment = alignment,
+            ) {
+                node.children.forEach { child ->
+                    key(child.id) {
+                        RefinelNodeRenderer(
+                            node = child,
+                            uiState = uiState,
+                            isRoot = false,
+                            onInvokeAction = onInvokeAction,
+                            onSetState = onSetState,
+                        )
                     }
                 }
             }
+        }
 
-            "box" -> {
-                val alignment = when (keywordValue(props["align"])?.lowercase()) {
-                    "leading", "left" -> Alignment.CenterStart
-                    "trailing", "right" -> Alignment.CenterEnd
-                    "top" -> Alignment.TopCenter
-                    "bottom" -> Alignment.BottomCenter
-                    "top-leading" -> Alignment.TopStart
-                    "top-trailing" -> Alignment.TopEnd
-                    "bottom-leading" -> Alignment.BottomStart
-                    "bottom-trailing" -> Alignment.BottomEnd
-                    else -> Alignment.Center
-                }
-                val modifier = buildContainerModifier(
-                    props = props,
-                    isRoot = isRoot,
-                    isDark = isDark,
-                    nodeId = node.id,
-                    editModeActive = editModeActive,
-                    isSelected = isSelected,
-                    onSelectNode = { onSelectNode(node.id) },
-                )
-                Box(
-                    modifier = modifier,
-                    contentAlignment = alignment,
-                ) {
-                    node.children.forEach { child ->
-                        key(child.id) {
-                            RefinelNodeRenderer(
-                                node = child,
-                                uiState = uiState,
-                                isRoot = false,
-                                allowEditing = allowEditing,
-                                onSelectNode = onSelectNode,
-                                onInvokeAction = onInvokeAction,
-                                onSetState = onSetState,
-                            )
-                        }
+        "box" -> {
+            val alignment = when (keywordValue(props["align"])?.lowercase()) {
+                "leading", "left" -> Alignment.CenterStart
+                "trailing", "right" -> Alignment.CenterEnd
+                "top" -> Alignment.TopCenter
+                "bottom" -> Alignment.BottomCenter
+                "top-leading" -> Alignment.TopStart
+                "top-trailing" -> Alignment.TopEnd
+                "bottom-leading" -> Alignment.BottomStart
+                "bottom-trailing" -> Alignment.BottomEnd
+                else -> Alignment.Center
+            }
+            val modifier = buildContainerModifier(
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+            )
+            Box(
+                modifier = modifier,
+                contentAlignment = alignment,
+            ) {
+                node.children.forEach { child ->
+                    key(child.id) {
+                        RefinelNodeRenderer(
+                            node = child,
+                            uiState = uiState,
+                            isRoot = false,
+                            onInvokeAction = onInvokeAction,
+                            onSetState = onSetState,
+                        )
                     }
                 }
             }
+        }
 
-            "text" -> {
-                val textValue = stringValue(props["value"]) ?: ""
-                val iconName = iconValue(props["icon"])
-                val sizeNum = numberValue(props["size"]) ?: 16.0
-                val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Normal)
-                val fontFamily = RefinelTypography.fontFamily(props["font"])
-                val fg = colorValue(props["color"], isDark) ?: defaultForeground
-                val alignKw = keywordValue(props["align"])
-                val style = TextStyle(
-                    fontSize = sizeNum.sp,
-                    fontWeight = fontWeight,
-                    fontFamily = fontFamily,
-                    color = fg,
-                    textAlign = if (alignKw != null) RefinelTypography.textAlign(alignKw) else TextAlign.Unspecified,
-                )
-                val modifier = buildLeafModifier(
-                    props = props,
-                    isRoot = isRoot,
-                    isDark = isDark,
-                    nodeId = node.id,
-                    defaultHorizontalPadding = null,
-                    defaultVerticalPadding = null,
-                    alwaysClip = false,
-                    editModeActive = editModeActive,
-                    isSelected = isSelected,
-                    onSelectNode = { onSelectNode(node.id) },
-                )
-                if (iconName != null) {
+        "text" -> {
+            val textValue = stringValue(props["value"]) ?: ""
+            val iconName = iconValue(props["icon"])
+            val sizeNum = numberValue(props["size"]) ?: 16.0
+            val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Normal)
+            val fontFamily = RefinelTypography.fontFamily(props["font"])
+            val fg = colorValue(props["color"], isDark) ?: defaultForeground
+            val alignKw = keywordValue(props["align"])
+            val style = TextStyle(
+                fontSize = sizeNum.sp,
+                fontWeight = fontWeight,
+                fontFamily = fontFamily,
+                color = fg,
+                textAlign = if (alignKw != null) RefinelTypography.textAlign(alignKw) else TextAlign.Unspecified,
+            )
+            val modifier = buildLeafModifier(
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+                defaultHorizontalPadding = null,
+                defaultVerticalPadding = null,
+                alwaysClip = false,
+            )
+            if (iconName != null) {
+                if (textValue.isEmpty()) {
+                    Box(
+                        modifier = modifier,
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = RefinelIcons.vectorFor(iconName),
+                            contentDescription = null,
+                            tint = fg,
+                            modifier = Modifier.size(sizeNum.dp),
+                        )
+                    }
+                } else {
                     Row(
                         modifier = modifier,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -368,63 +338,76 @@ fun RefinelNodeRenderer(
                         )
                         BasicText(text = textValue, style = style)
                     }
-                } else {
-                    BasicText(
-                        text = textValue,
-                        style = style,
-                        modifier = modifier,
-                    )
+                }
+            } else {
+                BasicText(
+                    text = textValue,
+                    style = style,
+                    modifier = modifier,
+                )
+            }
+        }
+
+        "button" -> {
+            val labelText = stringValue(props["label"]) ?: ""
+            val iconName = iconValue(props["icon"])
+            val sizeNum = numberValue(props["size"]) ?: 16.0
+            val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Medium)
+            val fontFamily = RefinelTypography.fontFamily(props["font"])
+            val fg = colorValue(props["color"], isDark) ?: defaultForeground
+            val radiusNum = numberValue(props["radius"]) ?: 0.0
+            val radius = radiusNum.dp
+            val bg = colorValue(props["bg"], isDark)
+            val paddingVal = numberValue(props["padding"])
+            val action = actionValue(props["on-tap"])
+
+            var modifier = Modifier
+                .applySizeModifiers(props, isRoot)
+                .clip(RoundedCornerShape(radius))
+            if (bg != null) {
+                modifier = modifier.background(bg)
+            }
+            modifier = modifier.clickable {
+                if (action != null) {
+                    onInvokeAction(action.name, action.args)
                 }
             }
+            if (isRoot) {
+                modifier = modifier.safeDrawingPadding()
+            }
+            val isIconOnly = iconName != null && labelText.isEmpty()
+            val hasExplicitSize = numberValue(props["width"]) != null || numberValue(props["height"]) != null
+            modifier = if (paddingVal != null) {
+                modifier.padding(paddingVal.dp)
+            } else if (isIconOnly && hasExplicitSize) {
+                modifier
+            } else if (isIconOnly) {
+                modifier.padding(10.dp)
+            } else {
+                modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+            }
+            modifier = modifier.testTag(node.id)
 
-            "button" -> {
-                val labelText = stringValue(props["label"]) ?: ""
-                val iconName = iconValue(props["icon"])
-                val sizeNum = numberValue(props["size"]) ?: 16.0
-                val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Medium)
-                val fontFamily = RefinelTypography.fontFamily(props["font"])
-                val fg = colorValue(props["color"], isDark) ?: defaultForeground
-                val radius = (numberValue(props["radius"]) ?: 0.0).dp
-                val bg = colorValue(props["bg"], isDark)
-                val paddingVal = numberValue(props["padding"])
-                val actionName = actionValue(props["on-tap"])
+            val textStyle = TextStyle(
+                fontSize = sizeNum.sp,
+                fontWeight = fontWeight,
+                fontFamily = fontFamily,
+                color = fg,
+            )
 
-                var modifier = Modifier.applySizeModifiers(props, isRoot)
-                modifier = modifier.clip(RoundedCornerShape(radius))
-                if (bg != null) {
-                    modifier = modifier.background(bg)
-                }
-                if (isSelected) {
-                    modifier = modifier.background(
-                        (if (isDark) Color.White else Color.Black).copy(alpha = 0.065f)
-                    )
-                }
-                modifier = modifier.clickable {
-                    if (editModeActive) {
-                        onSelectNode(node.id)
-                    } else if (actionName != null) {
-                        onInvokeAction(actionName, emptyList())
-                    }
-                }
-                modifier = if (paddingVal != null) {
-                    modifier.padding(paddingVal.dp)
-                } else {
-                    modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                }
-                modifier = modifier.testTag(node.id)
-
-                val textStyle = TextStyle(
-                    fontSize = sizeNum.sp,
-                    fontWeight = fontWeight,
-                    fontFamily = fontFamily,
-                    color = fg,
-                )
-
-                Box(
-                    modifier = modifier,
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (iconName != null) {
+            Box(
+                modifier = modifier,
+                contentAlignment = Alignment.Center,
+            ) {
+                if (iconName != null) {
+                    if (labelText.isEmpty()) {
+                        Icon(
+                            imageVector = RefinelIcons.vectorFor(iconName),
+                            contentDescription = null,
+                            tint = fg,
+                            modifier = Modifier.size(sizeNum.dp),
+                        )
+                    } else {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -437,105 +420,89 @@ fun RefinelNodeRenderer(
                             )
                             BasicText(text = labelText, style = textStyle)
                         }
-                    } else {
-                        BasicText(text = labelText, style = textStyle)
                     }
+                } else {
+                    BasicText(text = labelText, style = textStyle)
                 }
             }
+        }
 
-            "text-field" -> {
-                val placeholder = stringValue(props["placeholder"]) ?: ""
-                val bound = props["bind"] as? ResolvedPropValue.StateBind
-                val sizeNum = numberValue(props["size"]) ?: 16.0
-                val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Normal)
-                val fontFamily = RefinelTypography.fontFamily(props["font"])
-                val fg = colorValue(props["color"], isDark) ?: defaultForeground
-                val alignKw = keywordValue(props["align"])
+        "text-field" -> {
+            val placeholder = stringValue(props["placeholder"]) ?: ""
+            val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val sizeNum = numberValue(props["size"]) ?: 16.0
+            val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Normal)
+            val fontFamily = RefinelTypography.fontFamily(props["font"])
+            val fg = colorValue(props["color"], isDark) ?: defaultForeground
+            val alignKw = keywordValue(props["align"])
 
-                RefinelTextFieldNode(
-                    nodeId = node.id,
-                    placeholder = placeholder,
-                    stateName = bound?.stateName,
-                    externalValue = bound?.value ?: "",
-                    props = props,
-                    isRoot = isRoot,
-                    isDark = isDark,
-                    textStyle = TextStyle(
-                        fontSize = sizeNum.sp,
-                        fontWeight = fontWeight,
-                        fontFamily = fontFamily,
-                        color = fg,
-                        textAlign = if (alignKw != null) RefinelTypography.textAlign(alignKw) else TextAlign.Unspecified,
-                    ),
-                    placeholderStyle = TextStyle(
-                        fontSize = sizeNum.sp,
-                        fontWeight = fontWeight,
-                        fontFamily = fontFamily,
-                        color = fg.copy(alpha = 0.5f),
-                    ),
-                    editModeActive = editModeActive,
-                    isSelected = isSelected,
-                    onSelectNode = { onSelectNode(node.id) },
-                    onSetState = onSetState,
-                )
-            }
+            RefinelTextFieldNode(
+                nodeId = node.id,
+                placeholder = placeholder,
+                stateName = bound?.stateName,
+                externalValue = bound?.value ?: "",
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                textStyle = TextStyle(
+                    fontSize = sizeNum.sp,
+                    fontWeight = fontWeight,
+                    fontFamily = fontFamily,
+                    color = fg,
+                    textAlign = if (alignKw != null) RefinelTypography.textAlign(alignKw) else TextAlign.Unspecified,
+                ),
+                placeholderStyle = TextStyle(
+                    fontSize = sizeNum.sp,
+                    fontWeight = fontWeight,
+                    fontFamily = fontFamily,
+                    color = fg.copy(alpha = 0.5f),
+                ),
+                onSetState = onSetState,
+            )
+        }
 
-            "if" -> {
-                val activeChild = node.children.firstOrNull()
-                if (activeChild != null) {
-                    key(node.id) {
-                        RefinelNodeRenderer(
-                            node = activeChild,
-                            uiState = uiState,
-                            isRoot = isRoot,
-                            allowEditing = allowEditing,
-                            onSelectNode = onSelectNode,
-                            onInvokeAction = onInvokeAction,
-                            onSetState = onSetState,
-                        )
-                    }
+        "if" -> {
+            val activeChild = node.children.firstOrNull()
+            if (activeChild != null) {
+                key(node.id) {
+                    RefinelNodeRenderer(
+                        node = activeChild,
+                        uiState = uiState,
+                        isRoot = isRoot,
+                        onInvokeAction = onInvokeAction,
+                        onSetState = onSetState,
+                    )
                 }
             }
+        }
 
-            else -> {
-                BasicText(
-                    text = node.kind,
-                    style = TextStyle(
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = defaultForeground.copy(alpha = 0.6f),
-                    ),
-                    modifier = Modifier.testTag(node.id),
-                )
+        "for" -> {
+            node.children.forEach { child ->
+                key(child.id) {
+                    RefinelNodeRenderer(
+                        node = child,
+                        uiState = uiState,
+                        isRoot = false,
+                        onInvokeAction = onInvokeAction,
+                        onSetState = onSetState,
+                    )
+                }
             }
         }
-    }
 
-    if (isSelected) {
-        Box {
-            renderInner()
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(if (isRoot) 10.dp else 2.dp)
-                    .shadow(elevation = 4.dp, shape = CircleShape)
-                    .clip(CircleShape)
-                    .background(if (isDark) Color(0xFF0A84FF) else Color(0xFF007AFF))
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-            ) {
-                BasicText(
-                    text = node.id,
-                    style = TextStyle(
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                        color = Color.White,
-                    ),
-                )
-            }
+        else -> {
+            val modifier = (if (isRoot) Modifier.fillMaxSize().safeDrawingPadding() else Modifier)
+                .testTag(node.id)
+            BasicText(
+                text = node.kind,
+                style = TextStyle(
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = defaultForeground.copy(alpha = 0.6f),
+                ),
+                modifier = modifier,
+            )
         }
-    } else {
-        renderInner()
     }
 }
 
@@ -550,9 +517,6 @@ private fun RefinelTextFieldNode(
     isDark: Boolean,
     textStyle: TextStyle,
     placeholderStyle: TextStyle,
-    editModeActive: Boolean,
-    isSelected: Boolean,
-    onSelectNode: () -> Unit,
     onSetState: (String, RuntimeValue) -> Unit,
 ) {
     var localText by remember(nodeId, stateName) { mutableStateOf(externalValue) }
@@ -578,66 +542,47 @@ private fun RefinelTextFieldNode(
         defaultHorizontalPadding = 12.dp,
         defaultVerticalPadding = 10.dp,
         alwaysClip = true,
-        editModeActive = false,
-        isSelected = isSelected,
-        onSelectNode = {},
     )
 
-    Box {
-        BasicTextField(
-            value = localText,
-            onValueChange = { nextValue ->
-                if (editModeActive || nextValue == localText) return@BasicTextField
-                localText = nextValue
-                if (stateName != null) {
-                    pendingEchoes.add(nextValue)
-                    if (pendingEchoes.size > 32) {
-                        pendingEchoes.removeAt(0)
-                    }
-                    onSetState(stateName, RuntimeValue.StringVal(nextValue))
+    BasicTextField(
+        value = localText,
+        onValueChange = { nextValue ->
+            if (nextValue == localText) return@BasicTextField
+            localText = nextValue
+            if (stateName != null) {
+                pendingEchoes.add(nextValue)
+                if (pendingEchoes.size > 32) {
+                    pendingEchoes.removeAt(0)
                 }
-            },
-            enabled = !editModeActive,
-            singleLine = true,
-            textStyle = textStyle,
-            cursorBrush = SolidColor(textStyle.color),
-            modifier = fieldModifier,
-            decorationBox = { innerTextField ->
-                Box(contentAlignment = Alignment.CenterStart) {
-                    if (localText.isEmpty()) {
-                        BasicText(text = placeholder, style = placeholderStyle)
-                    }
-                    innerTextField()
+                onSetState(stateName, RuntimeValue.StringVal(nextValue))
+            }
+        },
+        singleLine = true,
+        textStyle = textStyle,
+        cursorBrush = SolidColor(textStyle.color),
+        modifier = fieldModifier,
+        decorationBox = { innerTextField ->
+            Box(contentAlignment = Alignment.CenterStart) {
+                if (localText.isEmpty()) {
+                    BasicText(text = placeholder, style = placeholderStyle)
                 }
-            },
-        )
-        if (editModeActive) {
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onSelectNode,
-                    ),
-            )
-        }
-    }
+                innerTextField()
+            }
+        },
+    )
 }
 
 private fun Modifier.applySizeModifiers(
     props: Map<String, ResolvedPropValue>,
     isRoot: Boolean,
 ): Modifier {
+    if (isRoot) return this.fillMaxSize()
     val width = numberValue(props["width"])
     val height = numberValue(props["height"])
     return when {
         width != null && height != null -> this.width(width.dp).height(height.dp)
-        width != null && isRoot -> this.width(width.dp).fillMaxHeight()
         width != null -> this.width(width.dp)
-        height != null && isRoot -> this.fillMaxWidth().height(height.dp)
         height != null -> this.height(height.dp)
-        isRoot -> this.fillMaxSize()
         else -> this
     }
 }
@@ -647,12 +592,9 @@ private fun buildContainerModifier(
     isRoot: Boolean,
     isDark: Boolean,
     nodeId: String,
-    editModeActive: Boolean,
-    isSelected: Boolean,
-    onSelectNode: () -> Unit,
 ): Modifier {
-    var modifier = Modifier.applySizeModifiers(props, isRoot)
     val radius = numberValue(props["radius"])
+    var modifier = Modifier.applySizeModifiers(props, isRoot)
     if (radius != null) {
         modifier = modifier.clip(RoundedCornerShape(radius.dp))
     }
@@ -660,11 +602,8 @@ private fun buildContainerModifier(
     if (bg != null) {
         modifier = modifier.background(bg)
     }
-    if (isSelected) {
-        modifier = modifier.background((if (isDark) Color.White else Color.Black).copy(alpha = 0.065f))
-    }
-    if (editModeActive) {
-        modifier = modifier.clickable(onClick = onSelectNode)
+    if (isRoot) {
+        modifier = modifier.safeDrawingPadding()
     }
     val padding = (numberValue(props["padding"]) ?: 0.0).dp
     modifier = modifier.padding(padding)
@@ -679,12 +618,9 @@ private fun buildLeafModifier(
     defaultHorizontalPadding: Dp?,
     defaultVerticalPadding: Dp?,
     alwaysClip: Boolean,
-    editModeActive: Boolean,
-    isSelected: Boolean,
-    onSelectNode: () -> Unit,
 ): Modifier {
-    var modifier = Modifier.applySizeModifiers(props, isRoot)
     val radius = numberValue(props["radius"])
+    var modifier = Modifier.applySizeModifiers(props, isRoot)
     when {
         radius != null -> modifier = modifier.clip(RoundedCornerShape(radius.dp))
         alwaysClip -> modifier = modifier.clip(RoundedCornerShape(0.dp))
@@ -693,11 +629,8 @@ private fun buildLeafModifier(
     if (bg != null) {
         modifier = modifier.background(bg)
     }
-    if (isSelected) {
-        modifier = modifier.background((if (isDark) Color.White else Color.Black).copy(alpha = 0.065f))
-    }
-    if (editModeActive) {
-        modifier = modifier.clickable(onClick = onSelectNode)
+    if (isRoot) {
+        modifier = modifier.safeDrawingPadding()
     }
     val paddingVal = numberValue(props["padding"])
     modifier = when {
@@ -734,8 +667,8 @@ private fun colorValue(value: ResolvedPropValue?, isDark: Boolean): Color? = whe
     else -> null
 }
 
-private fun actionValue(value: ResolvedPropValue?): String? =
-    (value as? ResolvedPropValue.Action)?.name
+private fun actionValue(value: ResolvedPropValue?): ResolvedPropValue.Action? =
+    value as? ResolvedPropValue.Action
 
 private fun iconValue(value: ResolvedPropValue?): String? = when (value) {
     is ResolvedPropValue.Icon -> RefinelIcons.normalize(value.name)

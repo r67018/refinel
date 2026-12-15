@@ -1,6 +1,8 @@
 use refinel_core::{CompileError, TargetCompiler, TargetId, parse_app};
 use refinel_target_compose::{ComposeCompiler, compile_compose};
 
+const TASKS_EXAMPLE_RFL: &str = include_str!("../../../examples/tasks.rfl");
+
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
     (use clipboard/copy))
@@ -236,4 +238,244 @@ fn maps_abstract_icons_to_material_symbols() {
     assert!(screen.contains("Icon(Icons.Rounded.ContentCopy, contentDescription = null"));
     assert!(screen.contains("Icon(Icons.Rounded.AutoAwesome, contentDescription = null"));
     assert!(screen.contains("Row("));
+}
+
+#[test]
+fn compiles_tasks_example_with_logic_records_enums_and_screen_pure_fns() {
+    let app = parse_app(TASKS_EXAMPLE_RFL).expect("examples/tasks.rfl should parse");
+    let bundle = compile_compose(&app).expect("compose compile should succeed for tasks.rfl");
+
+    assert_eq!(bundle.target, "compose");
+    assert_eq!(bundle.permissions, vec!["clipboard/copy"]);
+    assert!(bundle.files.contains_key("RefinelTokens.kt"));
+    assert!(bundle.files.contains_key("RefinelCapabilities.kt"));
+    assert!(bundle.files.contains_key("RefinelLogic.kt"));
+    assert!(bundle.files.contains_key("HomeScreen.kt"));
+    assert!(bundle.files.contains_key("TasksApp.kt"));
+
+    let logic = &bundle.files["RefinelLogic.kt"];
+    assert!(logic.contains("sealed interface RefinelOption<out T>"));
+    assert!(logic.contains("sealed interface RefinelResult<out T, out E>"));
+    assert!(logic.contains("data class Task("));
+    assert!(logic.contains("sealed interface Filter"));
+    assert!(logic.contains("data object All : Filter"));
+    assert!(logic.contains("data object Active : Filter"));
+    assert!(logic.contains("data object Completed : Filter"));
+    assert!(logic.contains("sealed interface ValidationError"));
+    assert!(logic.contains("data object Empty : ValidationError"));
+    assert!(logic.contains("data class TooLong(val value: Int) : ValidationError"));
+    assert!(logic.contains("object RefinelLogic"));
+    assert!(logic.contains("fun validateTitle("));
+    assert!(logic.contains("fun addTask("));
+    assert!(logic.contains("fun toggleTask("));
+    assert!(logic.contains("fun filterTasks("));
+    assert!(logic.contains("fun sortTasks("));
+    assert!(logic.contains("when ("));
+    assert!(logic.contains(".copy("));
+    assert!(logic.contains("sortBy"));
+    assert!(logic.contains("RefinelRuntime.sortByDesc("));
+
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(screen.contains("import androidx.compose.runtime.key"));
+    assert!(screen.contains("private fun formatSummary("));
+    assert!(screen.contains("private fun formatError("));
+    assert!(screen.contains("private fun formatTaskLines("));
+    assert!(screen.contains("fun toggleItem(targetId: Int)"));
+    assert!(screen.contains("RefinelLogic.validateTitle("));
+    assert!(screen.contains("RefinelClipboard.copy(context,"));
+    assert!(screen.contains("when ("));
+    assert!(screen.contains(
+        "for (task in RefinelLogic.sortTasks(RefinelLogic.filterTasks(tasks, activeFilter))) {"
+    ));
+    assert!(screen.contains("val __key0 = task.id"));
+    assert!(screen.contains("key(__key0) {"));
+    assert!(screen.contains(".testTag(\"task_row#${__key0}\")"));
+    assert!(screen.contains(".testTag(\"task_toggle_btn#${__key0}\")"));
+    assert!(screen.contains(".clickable { toggleItem(task.id) }"));
+    assert!(screen.contains(".testTag(\"task_title#${__key0}\")"));
+    assert!(screen.contains(".testTag(\"task_priority#${__key0}\")"));
+}
+
+#[test]
+fn compiles_for_loop_with_key_action_args_and_state_shadowing() {
+    let source = r##"
+(app ListKeyApp
+  (capabilities
+    (use clipboard/copy))
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#F1F5F9" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8)
+    (radius :md 8))
+  (record Entry
+    (id :int)
+    (title :string))
+  (screen Home
+    (state entry :string "outer-state")
+    (state entries (list Entry)
+      [(Entry :id 1 :title "Alpha")
+       (Entry :id 2 :title "Beta")])
+    (state selected :int 0)
+    (action pick [id :int]
+      (set! selected id))
+    (action copy-entry [title :string]
+      (await (clipboard/copy title)))
+    (view
+      (vstack :id "root" :gap :space/sm :bg :color/bg
+        (text :id "outer_label" :value entry :color :color/text)
+        (for :id "entry_list" [entry entries] :key (. entry id)
+          (hstack :id "entry_row" :gap :space/sm :bg :color/surface :radius :radius/md
+            (text :id "entry_title" :value (. entry title) :color :color/text)
+            (button :id "pick_btn" :label "Pick" :on-tap (call pick (. entry id)))
+            (button :id "copy_btn" :label "Copy" :on-tap (call copy-entry (. entry title)))))))))
+"##;
+    let app = parse_app(source).expect("parse should succeed");
+    let bundle = compile_compose(&app).expect("compose compile should succeed");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    // No `if` node in this screen, so `key` import must come from `has_for`
+    assert!(screen.contains("import androidx.compose.runtime.key"));
+    assert!(screen.contains("for (entry in entries) {"));
+    assert!(screen.contains("val __key0 = entry.id"));
+    assert!(screen.contains("key(__key0) {"));
+    assert!(screen.contains(".testTag(\"outer_label\")"));
+    assert!(screen.contains(".testTag(\"entry_row#${__key0}\")"));
+    assert!(screen.contains(".testTag(\"entry_title#${__key0}\")"));
+    assert!(screen.contains("text = entry.title,"));
+    assert!(screen.contains(".clickable { pick(entry.id) }"));
+    assert!(screen.contains(".clickable { coroutineScope.launch { copyEntry(entry.title) } }"));
+}
+
+#[test]
+fn compiles_for_loop_without_key_using_for_each_indexed() {
+    let source = r##"
+(app UnkeyedListApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8))
+  (screen Home
+    (state tags (list :string) ["rust" "kotlin"])
+    (view
+      (hstack :id "root" :gap :space/sm :bg :color/bg
+        (for :id "tag_list" [tag tags]
+          (text :id "tag_chip" :value tag :color :color/text))))))
+"##;
+    let app = parse_app(source).expect("parse should succeed");
+    let bundle = compile_compose(&app).expect("compose compile should succeed");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(screen.contains("import androidx.compose.runtime.key"));
+    assert!(screen.contains("(tags).forEachIndexed { __key0, tag ->"));
+    assert!(screen.contains("key(__key0) {"));
+    assert!(screen.contains("text = tag,"));
+    assert!(screen.contains(".testTag(\"tag_chip#${__key0}\")"));
+}
+
+#[test]
+fn compiles_nested_for_loops_and_if_inside_for_with_unique_key_vars() {
+    let source = r##"
+(app NestedForApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8))
+  (record Cell
+    (id :int)
+    (label :string)
+    (active :bool))
+  (record Group
+    (id :string)
+    (cells (list Cell)))
+  (screen Home
+    (state groups (list Group)
+      [(Group :id "g1" :cells [(Cell :id 10 :label "One" :active true)])])
+    (view
+      (vstack :id "root" :gap :space/sm :bg :color/bg
+        (for :id "group_list" [group groups] :key (. group id)
+          (vstack :id "group_col" :gap :space/sm
+            (text :id "group_header" :value (. group id) :color :color/text)
+            (for :id "cell_list" [cell (. group cells)] :key (. cell id)
+              (if :id "cell_switch" (. cell active)
+                (text :id "cell_active" :value (. cell label) :color :color/text)
+                (text :id "cell_inactive" :value "Hidden" :color :color/text)))))))))
+"##;
+    let app = parse_app(source).expect("parse should succeed");
+    let bundle = compile_compose(&app).expect("compose compile should succeed");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(screen.contains("for (group in groups) {"));
+    assert!(screen.contains("val __key0 = group.id"));
+    assert!(screen.contains("key(__key0) {"));
+    assert!(screen.contains(".testTag(\"group_col#${__key0}\")"));
+    assert!(screen.contains(".testTag(\"group_header#${__key0}\")"));
+    assert!(screen.contains("for (cell in group.cells) {"));
+    assert!(screen.contains("val __key1 = cell.id"));
+    assert!(screen.contains("key(__key1) {"));
+    assert!(screen.contains("key(\"cell_switch#${__key0}#${__key1}\") {"));
+    assert!(screen.contains("if (cell.active) {"));
+    assert!(screen.contains(".testTag(\"cell_active#${__key0}#${__key1}\")"));
+    assert!(screen.contains(".testTag(\"cell_inactive#${__key0}#${__key1}\")"));
+}
+
+#[test]
+fn icon_only_buttons_and_texts_omit_empty_label_and_spacing() {
+    let source = r##"
+(app IconCenterApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :fg :light "#FFFFFF" :dark "#0F172A"))
+  (screen Home
+    (state dyn_label :string "")
+    (state dyn_text :string "")
+    (action noop [] (set! dyn_label ""))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (button :id "check_btn" :label "" :icon :icon/check :width 32 :height 32 :bg :color/accent :color :color/fg :on-tap (call noop))
+        (button :id "dyn_btn" :label dyn_label :icon :icon/star :bg :color/accent :color :color/fg :on-tap (call noop))
+        (button :id "add_btn" :label "Add" :icon :icon/plus :bg :color/accent :color :color/fg :on-tap (call noop))
+        (text :id "icon_only_txt" :value "" :icon :icon/trash :color :color/accent)
+        (text :id "dyn_icon_txt" :value dyn_text :icon :icon/search :color :color/accent)))))
+"##;
+
+    let app = parse_app(source).expect("icon center app parses");
+    let bundle = compile_compose(&app).expect("compile_compose succeeds");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(!screen.contains("text = \"\","), "empty static labels/values must not emit BasicText alongside icons");
+    assert!(screen.contains("if (refinelLabel.isNotEmpty()) {"));
+    assert!(screen.contains("if (refinelText.isNotEmpty()) {"));
+    assert!(screen.contains("text = \"Add\","));
+    assert!(screen.contains("contentAlignment = Alignment.Center"));
+    assert!(
+        !screen.contains(".width(32.dp).height(32.dp).clip(RoundedCornerShape(0.dp)).background(RefinelTokens.Color.accent).clickable { noop() }.padding(horizontal = 16.dp, vertical = 10.dp)"),
+        "fixed-size icon-only button must not apply horizontal 16.dp default padding that crushes inner width"
+    );
+}
+
+#[test]
+fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
+    let source = r##"
+(app RootFullViewportApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#000000")
+    (color :surface :light "#F1F5F9" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#FFFFFF"))
+  (screen Home
+    (view
+      (vstack :id "home" :bg :color/bg :width 420 :height 800
+        (box :id "card" :bg :color/surface :width 388 :height 120
+          (text :id "title" :value "Hello" :color :color/text))))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_compose(&app).expect("compile_compose succeeds");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(screen.contains("Modifier.fillMaxSize().background(RefinelTokens.colorBg)"));
+    assert!(!screen.contains(".width(420.dp)"));
+    assert!(!screen.contains(".height(800.dp)"));
+    assert!(screen.contains(".width(388.dp).height(120.dp)"));
 }

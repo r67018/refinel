@@ -271,6 +271,93 @@ impl FontCatalog {
     pub fn mono(&self) -> SharedString {
         mono_font_family(&self.exact)
     }
+
+    /// Returns the canonical installed font name if `raw` matches a curated or system font
+    /// case-insensitively.
+    pub fn find_exact(&self, raw: &str) -> Option<&str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(found) = self.exact.get(trimmed) {
+            return Some(found.as_str());
+        }
+        if let Some(&curated) = CURATED_CUSTOM_FONTS
+            .iter()
+            .find(|c| c.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(curated);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if self.lower.contains(&lower) {
+            return self
+                .sorted_public
+                .iter()
+                .find(|name| name.eq_ignore_ascii_case(trimmed))
+                .map(String::as_str);
+        }
+        None
+    }
+
+    /// Returns custom font picker candidates across curated and all installed system fonts.
+    /// When `query` is empty or matches `active_custom`, returns the full browse list with curated
+    /// fonts first; otherwise filters across every installed font and ranks exact/prefix matches first.
+    pub fn filter_choices(&self, query: &str, active_custom: Option<&str>) -> Vec<String> {
+        let mut all: Vec<String> = Vec::with_capacity(CURATED_CUSTOM_FONTS.len() + self.sorted_public.len());
+        let mut seen_lower: HashSet<String> =
+            HashSet::with_capacity(CURATED_CUSTOM_FONTS.len() + self.sorted_public.len());
+
+        for &curated in CURATED_CUSTOM_FONTS {
+            let lower = curated.to_ascii_lowercase();
+            if seen_lower.insert(lower) {
+                all.push(curated.to_string());
+            }
+        }
+        for name in &self.sorted_public {
+            let lower = name.to_ascii_lowercase();
+            if seen_lower.insert(lower) {
+                all.push(name.clone());
+            }
+        }
+
+        let trimmed = query.trim();
+        let is_browse_mode = trimmed.is_empty()
+            || active_custom.is_some_and(|cur| cur.trim().eq_ignore_ascii_case(trimmed));
+        if is_browse_mode {
+            let mut browse = all;
+            if let Some(active) = active_custom.map(str::trim).filter(|s| !s.is_empty())
+                && !browse.iter().any(|c| c.eq_ignore_ascii_case(active))
+            {
+                browse.insert(0, active.to_string());
+            }
+            return browse;
+        }
+
+        let query_lower = trimmed.to_ascii_lowercase();
+        let tokens: Vec<&str> = query_lower.split_whitespace().collect();
+        let mut ranked: Vec<(u8, usize, String)> = Vec::new();
+        for (idx, name) in all.into_iter().enumerate() {
+            let lower = name.to_ascii_lowercase();
+            if !tokens.iter().all(|tok| lower.contains(tok)) {
+                continue;
+            }
+            let tier = if lower == query_lower {
+                0
+            } else if lower.starts_with(&query_lower) {
+                1
+            } else if lower
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word.starts_with(&query_lower))
+            {
+                2
+            } else {
+                3
+            };
+            ranked.push((tier, idx, name));
+        }
+        ranked.sort_by_key(|(tier, idx, _)| (*tier, *idx));
+        ranked.into_iter().map(|(_, _, name)| name).collect()
+    }
 }
 
 #[cfg(test)]
@@ -299,5 +386,47 @@ mod tests {
             value: "DefinitelyNotInstalledFont12345".to_string(),
         }));
         assert_eq!(missing, ui_font_family());
+    }
+
+    #[test]
+    fn font_catalog_searches_all_fonts_and_ranks_matches() {
+        let catalog = FontCatalog::from_names(vec![
+            "Academy Engraved LET".to_string(),
+            "Helvetica".to_string(),
+            "Helvetica Neue".to_string(),
+            "Hiragino Kaku Gothic ProN".to_string(),
+            "Hiragino Maru Gothic ProN".to_string(),
+            "Times New Roman".to_string(),
+            "Zapfino".to_string(),
+        ]);
+
+        assert_eq!(catalog.find_exact("times new roman"), Some("Times New Roman"));
+        assert_eq!(catalog.find_exact("times"), None);
+
+        // Browse mode when query equals currently active font shows full list, not just 1 item.
+        let browse = catalog.filter_choices("Helvetica Neue", Some("Helvetica Neue"));
+        assert!(browse.iter().any(|f| f == "Zapfino"));
+        assert!(browse.iter().any(|f| f == "Times New Roman"));
+
+        // Prefix & multi-word search finds fonts anywhere in catalog regardless of alphabetical position.
+        let zap = catalog.filter_choices("zap", Some("Helvetica Neue"));
+        assert_eq!(zap, vec!["Zapfino".to_string()]);
+
+        let multi = catalog.filter_choices("hira goth", None);
+        assert_eq!(
+            multi,
+            vec![
+                "Hiragino Kaku Gothic ProN".to_string(),
+                "Hiragino Maru Gothic ProN".to_string(),
+            ]
+        );
+
+        // Exact match ranks ahead of prefix match.
+        let helv = catalog.filter_choices("helvetica", None);
+        assert_eq!(helv[0], "Helvetica");
+        assert_eq!(helv[1], "Helvetica Neue");
+
+        // No matches yields empty vec.
+        assert!(catalog.filter_choices("no_such_font_xyz", None).is_empty());
     }
 }

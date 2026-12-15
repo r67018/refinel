@@ -1,7 +1,9 @@
 use crate::icons::Icon;
 use gpui::{BoxShadow, Hsla, Rgba, hsla, point, px};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ColorSchemePreference {
     #[default]
     System,
@@ -89,6 +91,8 @@ pub struct ResolvedTheme {
     pub status_red: Hsla,
     pub selection_wash: Hsla,
     pub hover_wash: Hsla,
+    pub selection_outline: Hsla,
+    pub hover_outline: Hsla,
     pub knob_fill: Hsla,
 }
 
@@ -123,6 +127,8 @@ impl ResolvedTheme {
                 status_red: rgb_u8(255, 69, 58),
                 selection_wash: rgba_u8(10, 132, 255, 24),
                 hover_wash: rgba_u8(186, 202, 228, 16),
+                selection_outline: rgb_u8(10, 132, 255),
+                hover_outline: rgba_u8(10, 132, 255, 122),
                 knob_fill: rgb_u8(255, 255, 255),
             }
         } else {
@@ -154,6 +160,8 @@ impl ResolvedTheme {
                 status_red: rgb_u8(255, 59, 48),
                 selection_wash: rgba_u8(0, 122, 255, 18),
                 hover_wash: rgba_u8(17, 24, 39, 10),
+                selection_outline: rgb_u8(0, 122, 255),
+                hover_outline: rgba_u8(0, 122, 255, 122),
                 knob_fill: rgb_u8(255, 255, 255),
             }
         }
@@ -488,6 +496,133 @@ pub fn dispatch_ui_test_left_click(x: f64, y: f64, window_height: f64, alt: bool
 
 #[cfg(not(target_os = "macos"))]
 pub fn dispatch_ui_test_left_click(_x: f64, _y: f64, _window_height: f64, _alt: bool) {}
+
+/// Dispatches a synthetic macOS `NSScrollWheel` `NSEvent` directly to the Refinel Studio
+/// content view during opt-in automated UI tests (`REFINEL_UI_TEST_SCRIPT`).
+#[cfg(target_os = "macos")]
+pub fn dispatch_ui_test_scroll_wheel(x: f64, y: f64, window_height: f64, delta_y: f32) {
+    use objc2::encode::{Encoding, RefEncode};
+    use objc2::rc::Retained;
+    use objc2::{ClassType, MainThreadMarker, msg_send};
+    use objc2_app_kit::{NSApplication, NSEvent};
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct RawCgEvent {
+        _priv: [u8; 0],
+    }
+
+    unsafe impl RefEncode for RawCgEvent {
+        const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CGEvent", &[]));
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgRect {
+        origin: CgPoint,
+        size: CgSize,
+    }
+
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CgRect;
+        fn CGEventCreateScrollWheelEvent2(
+            source: *const c_void,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+            wheel2: i32,
+            wheel3: i32,
+        ) -> *mut RawCgEvent;
+        fn CGEventSetLocation(event: *mut RawCgEvent, location: CgPoint);
+        fn CFRelease(cf: *const c_void);
+    }
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(win) = app.windows().firstObject() else {
+        return;
+    };
+
+    let target_loc_y = (window_height - y).max(0.0);
+    unsafe {
+        let main_bounds = CGDisplayBounds(CGMainDisplayID());
+        let win_frame = win.frame();
+        let content_rect = win.contentRectForFrameRect(win_frame);
+        let cg_ev = CGEventCreateScrollWheelEvent2(
+            std::ptr::null(),
+            0, // kCGScrollEventUnitPixel
+            1,
+            delta_y.round() as i32,
+            0,
+            0,
+        );
+        if cg_ev.is_null() {
+            return;
+        }
+        // Check if eventWithCGEvent returns window-local or screen coordinates.
+        CGEventSetLocation(
+            cg_ev,
+            CgPoint {
+                x: content_rect.origin.x + x,
+                y: main_bounds.size.height - (content_rect.origin.y + target_loc_y),
+            },
+        );
+        let ns_ev: Option<Retained<NSEvent>> =
+            msg_send![NSEvent::class(), eventWithCGEvent: cg_ev];
+        CFRelease(cg_ev.cast());
+        if let Some(ev) = ns_ev {
+            let loc = ev.locationInWindow();
+            // If windowNumber is 0, NSEvent.locationInWindow returns AppKit screen coords;
+            // re-create CGEvent in direct window coords so GPUI receives (x, target_loc_y).
+            let ev = if (loc.x - x).abs() > 1.0 || (loc.y - target_loc_y).abs() > 1.0 {
+                let cg2 = CGEventCreateScrollWheelEvent2(
+                    std::ptr::null(),
+                    0,
+                    1,
+                    delta_y.round() as i32,
+                    0,
+                    0,
+                );
+                if !cg2.is_null() {
+                    CGEventSetLocation(
+                        cg2,
+                        CgPoint {
+                            x,
+                            y: main_bounds.size.height - target_loc_y,
+                        },
+                    );
+                    let ns2: Option<Retained<NSEvent>> =
+                        msg_send![NSEvent::class(), eventWithCGEvent: cg2];
+                    CFRelease(cg2.cast());
+                    ns2.unwrap_or(ev)
+                } else {
+                    ev
+                }
+            } else {
+                ev
+            };
+            win.sendEvent(&ev);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn dispatch_ui_test_scroll_wheel(_x: f64, _y: f64, _window_height: f64, _delta_y: f32) {}
 
 #[cfg(test)]
 mod tests {

@@ -1,3 +1,4 @@
+#if os(macOS)
 import SwiftUI
 
 #if canImport(AppKit)
@@ -83,6 +84,7 @@ public struct RefinelComparisonView: View {
                 client: client,
                 isRoot: true,
                 allowEditing: false,
+                applyPreviewOverrides: false,
                 onInvokeAction: { action, args in
                     client.invokeVariantAction(variantId: variant.id, action: action, args: args)
                 },
@@ -100,3 +102,4 @@ public struct RefinelComparisonView: View {
         .shadow(color: Color.black.opacity(0.09), radius: 16, y: 6)
     }
 }
+#endif

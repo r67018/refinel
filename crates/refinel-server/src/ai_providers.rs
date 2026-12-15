@@ -1,7 +1,9 @@
 use crate::ai_config::{AiBackendKind, AiConfig, AvailableModel, ResolvedCliInvocation};
 use crate::mcp::tool_definitions;
-use crate::protocol::SelectionState;
 use crate::session::{SourceResponse, StateResponse};
+use crate::storage::{SecretStore, default_secret_store};
+use refinel_core::RenderNode;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -62,14 +64,14 @@ impl CancelHandle {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolResultItem {
     pub tool_call_id: String,
     pub tool_name: String,
@@ -77,7 +79,8 @@ pub struct ToolResultItem {
     pub is_error: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConversationItem {
     User(String),
     Assistant {
@@ -100,47 +103,108 @@ pub enum ProviderError {
     Failed(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AiEditScope {
+    #[default]
+    Screen,
+    Node {
+        node_id: String,
+    },
+}
+
 pub struct PromptContext<'a> {
-    pub selection: Option<&'a SelectionState>,
+    pub scope: &'a AiEditScope,
+    pub target_node: Option<&'a RenderNode>,
     pub state: &'a StateResponse,
     pub source_resp: &'a SourceResponse,
 }
 
 pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> String {
-    let selection_json = serde_json::to_string(&ctx.selection).unwrap_or_else(|_| "null".into());
     let state_json = serde_json::to_string(&ctx.state.state).unwrap_or_else(|_| "{}".into());
 
-    let mut prompt = format!(
-        "あなたは Refinel Studio 内蔵のUI編集アシスタントです。日本語で簡潔に回答し、括弧は使わないでください。\n\
-         ユーザーはデザイナーとして使うため、回答本文にS式・Lisp・DSL・.rfl・内部ツール名・コロン付きの内部記法などの技術的な仕組みを書かず、画面の見た目や動きの変更内容だけを自然な日本語で伝えてください。\n\
-         ファイルを直接書き換えず、必ず用意された Refinel ツールのみを使って編集してください。\n\
-         自律判断ルール:\n\
-         - 明確な数値・色・文言・単一プロパティの指示は update_node または replace_screen で直接適用してください。\n\
-         - 雰囲気や配色の刷新、モダン化、レイアウト見直しなど方向性の選択肢が複数あり好みが分かれるデザイン依頼では、ユーザーから比較を指定されなくても自律的に propose_variants を使い、方向性の異なる2案または3案を提示してください。\n\
-         - 編集を適用したらユーザーから指示されなくても自動で整合性を検証し、エラーや不整合があれば自分で修正してから完了報告してください。出力確認の指示がある場合は compile を使ってください。\n\
-         S式ルール: 部品は vstack, hstack, box, text, button, text-field, if を使用し、全ノードに一意の :id 文字列を付けます。トークンは :color/name :space/name :radius/name、アイコンは :icon/name 形式です。\n\
-         現在の画面: {}\n\
-         選択中の要素: {}\n\
-         実行中の状態: {}\n\
-         現在の .rfl ソース:\n{}\n",
-        ctx.state.screen, selection_json, state_json, ctx.source_resp.source
-    );
+    let mut prompt = match ctx.scope {
+        AiEditScope::Screen => format!(
+            "あなたは Refinel Studio 内蔵のUI編集アシスタントです。日本語で簡潔に回答し、括弧は使わないでください。\n\
+             ユーザーはデザイナーとして使うため、回答本文にS式・Lisp・DSL・.rfl・内部ツール名・コロン付きの内部記法などの技術的な仕組みを書かず、画面の見た目や動きの変更内容だけを自然な日本語で伝えてください。\n\
+             ファイルを直接書き換えず、必ず用意された Refinel ツールのみを使って編集してください。\n\
+             対象スコープ: 画面全体。画面全体のデザイン・レイアウト・配色・構成を調整対象としてください。\n\
+             自律判断ルール:\n\
+             - 明確な数値・色・文言・単一プロパティの指示は update_node または replace_screen で直接適用してください。\n\
+             - 雰囲気や配色の刷新、モダン化、レイアウト見直しなど方向性の選択肢が複数あり好みが分かれるデザイン依頼では、ユーザーから比較を指定されなくても自律的に propose_variants を使い、方向性の異なる2案または3案を提示してください。\n\
+             - 編集を適用したらユーザーから指示されなくても自動で整合性を検証し、エラーや不整合があれば自分で修正してから完了報告してください。出力確認の指示がある場合は compile を使ってください。\n\
+             S式ルール: 部品は vstack, hstack, box, text, button, text-field, if, for を使用し、全ノードに一意の :id 文字列を付けます。トークンは :color/name :space/name :radius/name、アイコンは :icon/name 形式です。画面のルートノードは常に画面全体を満たすため :width や :height を付けず、コンテンツ幅を制限したい場合は子コンテナに指定します。\n\
+             ロジック方針: 入力バリデーション・データ加工・リスト絞り込みや並び替え・次の状態の計算は record, enum, list, option, result, let, match を使った純粋関数 (fn name [param Type] Ret expr) で記述し、副作用や状態更新は action 内の set! と宣言済み capabilities に限定します。\n\
+             リスト描画: リスト要素の繰り返し描画は (for :id \"...\" [item expr] :key (. item id) <body>) で記述し、要素単位の操作は :on-tap (call action-name (. item id)) のように引数を渡します。\n\
+             現在の画面: {}\n\
+             実行中の状態: {}\n\
+             現在の .rfl ソース:\n{}\n",
+            ctx.state.screen, state_json, ctx.source_resp.source
+        ),
+        AiEditScope::Node { node_id } => {
+            let target_json = ctx
+                .target_node
+                .and_then(|n| {
+                    serde_json::to_string(&json!({
+                        "id": n.id,
+                        "kind": n.kind,
+                        "props": n.props,
+                    }))
+                    .ok()
+                })
+                .unwrap_or_else(|| json!({ "id": node_id }).to_string());
+            format!(
+                "あなたは Refinel Studio 内蔵のコンポーネント個別調整アシスタントです。日本語で簡潔に回答し、括弧は使わないでください。\n\
+                 ユーザーはデザイナーとして使うため、回答本文にS式・Lisp・DSL・.rfl・内部ツール名・コロン付きの内部記法などの技術的な仕組みを書かず、対象コンポーネントの見た目や配置の変更内容だけを自然な日本語で伝えてください。\n\
+                 ファイルを直接書き換えず、必ず用意された Refinel ツールのみを使って編集してください。\n\
+                 対象スコープ: 選択中コンポーネント {node_id} のみ。\n\
+                 厳守ルール:\n\
+                 - 編集してよいのは {node_id} だけです。他のコンポーネントは一切変更しないでください。\n\
+                 - 画面全体の再構成や比較案の作成は絶対に行わないでください。\n\
+                 - 必ず update_node を使い、node_id に {node_id} を指定してそのコンポーネントのプロパティだけを調整してください。\n\
+                 - 共有トークン定義を書き換えると他の要素にも影響するため、色や余白や角丸を変更するときはトークン更新ではなく {node_id} への直接プロパティ設定または既存トークン参照の変更を使ってください。\n\
+                 - 編集を適用したら自動で整合性を検証し、エラーや不整合があれば自分で修正してから完了報告してください。\n\
+                 S式ルール: トークン参照は :color/name :space/name :radius/name、アイコンは :icon/name 形式です。\n\
+                 現在の画面: {}\n\
+                 対象コンポーネント: {}\n\
+                 実行中の状態: {}\n\
+                 現在の .rfl ソース:\n{}\n",
+                ctx.state.screen, target_json, state_json, ctx.source_resp.source
+            )
+        }
+    };
 
     if cli_tool_protocol {
-        prompt.push_str(
-            "\nツールを呼び出すときは、応答内に次の形式のブロックを含めてください。複数同時呼び出しも可能です。\n\
-             <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>\n\
-             利用可能ツール:\n\
-             - get_source: {}\n\
-             - get_selection: {}\n\
-             - get_state: {}\n\
-             - update_node: {\"node_id\":\"...\",\"prop\":\"...\",\"value\":...} または token_ref / icon_ref / toggle_stack_axis / move_node / light / dark / ops\n\
-             - replace_screen: {\"screen_name\":\"...\",\"sexpr\":\"(screen ...)\"}\n\
-             - propose_variants: {\"variants\":[{\"id\":\"...\",\"title\":\"...\",\"sexpr\":\"...\"}]}\n\
-             - verify: {\"source\":\"...\",\"target\":\"swiftui|web|compose|winui3|gtk4\"}\n\
-             - compile: {\"target\":\"swiftui|web|compose|winui3|gtk4\"}\n\
-             ツール結果を受け取った後、エラーがあれば修正して再呼び出しし、完了したらツールタグなしで日本語の短い完了報告だけを返してください。\n",
-        );
+        match ctx.scope {
+            AiEditScope::Screen => {
+                prompt.push_str(
+                    "\nツールを呼び出すときは、応答内に次の形式のブロックを含めてください。複数同時呼び出しも可能です。\n\
+                     <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>\n\
+                     利用可能ツール:\n\
+                     - get_source: {}\n\
+                     - get_selection: {}\n\
+                     - get_state: {}\n\
+                     - update_node: {\"node_id\":\"...\",\"prop\":\"...\",\"value\":...} または token_ref / icon_ref / toggle_stack_axis / move_node / light / dark / ops\n\
+                     - replace_screen: {\"screen_name\":\"...\",\"sexpr\":\"(screen ...)\"}\n\
+                     - propose_variants: {\"variants\":[{\"id\":\"...\",\"title\":\"...\",\"sexpr\":\"...\"}]}\n\
+                     - verify: {\"source\":\"...\",\"target\":\"swiftui|web|compose|winui3|gtk4\"}\n\
+                     - compile: {\"target\":\"swiftui|web|compose|winui3|gtk4\"}\n\
+                     ツール結果を受け取った後、エラーがあれば修正して再呼び出しし、完了したらツールタグなしで日本語の短い完了報告だけを返してください。\n",
+                );
+            }
+            AiEditScope::Node { node_id } => {
+                prompt.push_str(&format!(
+                    "\nツールを呼び出すときは、応答内に次の形式のブロックを含めてください。複数同時呼び出しも可能です。\n\
+                     <refinel_tool>{{\"name\":\"ツール名\",\"arguments\":{{...}}}}</refinel_tool>\n\
+                     利用可能ツール:\n\
+                     - get_source: {{}}\n\
+                     - get_state: {{}}\n\
+                     - update_node: {{\"node_id\":\"{node_id}\",\"prop\":\"...\",\"value\":...}} または token_ref / icon_ref / toggle_stack_axis / remove / ops\n\
+                     - verify: {{\"source\":\"...\",\"target\":\"swiftui|web|compose|winui3|gtk4\"}}\n\
+                     ツール結果を受け取った後、エラーがあれば修正して再呼び出しし、完了したらツールタグなしで日本語の短い完了報告だけを返してください。\n"
+                ));
+            }
+        }
     }
 
     prompt
@@ -208,8 +272,11 @@ fn append_conversation_item_text(out: &mut String, item: &ConversationItem) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_provider_turn<F>(
     config: &AiConfig,
+    secret_store: &dyn SecretStore,
+    scope: &AiEditScope,
     system_prompt: &str,
     conversation: &[ConversationItem],
     cli_session_id: Option<&str>,
@@ -238,6 +305,8 @@ where
         AiBackendKind::OpenAiCompatibleApi => {
             run_openai_compatible_api_turn(
                 config,
+                secret_store,
+                scope,
                 system_prompt,
                 conversation,
                 cancel,
@@ -253,9 +322,19 @@ where
 // ---------------------------------------------------------------------------
 
 pub async fn fetch_available_models(config: &AiConfig) -> Result<Vec<AvailableModel>, String> {
+    let secrets = default_secret_store();
+    fetch_available_models_with_secrets(config, secrets.as_ref()).await
+}
+
+pub async fn fetch_available_models_with_secrets(
+    config: &AiConfig,
+    secret_store: &dyn SecretStore,
+) -> Result<Vec<AvailableModel>, String> {
     match config.backend {
         AiBackendKind::CustomCli => fetch_cli_models(config).await,
-        AiBackendKind::OpenAiCompatibleApi => fetch_openai_compatible_models(config).await,
+        AiBackendKind::OpenAiCompatibleApi => {
+            fetch_openai_compatible_models(config, secret_store).await
+        }
     }
 }
 
@@ -489,12 +568,15 @@ pub fn parse_codex_model_list_result(result: &Value) -> Result<Vec<AvailableMode
     Ok(grouped)
 }
 
-async fn fetch_openai_compatible_models(config: &AiConfig) -> Result<Vec<AvailableModel>, String> {
+async fn fetch_openai_compatible_models(
+    config: &AiConfig,
+    secret_store: &dyn SecretStore,
+) -> Result<Vec<AvailableModel>, String> {
     let base = config.api_base_url.trim();
     if base.is_empty() {
         return Err("API URLが設定されていません".to_string());
     }
-    let api_key = config.effective_api_key();
+    let api_key = config.resolve_api_key(secret_store)?;
     if config.api_requires_key() && api_key.is_none() {
         return Err("APIキーが設定されていません".to_string());
     }
@@ -1468,6 +1550,8 @@ pub fn is_known_refinel_tool(name: &str) -> bool {
 
 async fn run_openai_compatible_api_turn<F>(
     config: &AiConfig,
+    secret_store: &dyn SecretStore,
+    scope: &AiEditScope,
     system_prompt: &str,
     conversation: &[ConversationItem],
     cancel: &CancelHandle,
@@ -1486,14 +1570,16 @@ where
             "モデルが未選択です。設定画面でモデル一覧を取得して選択してください".to_string(),
         ));
     }
-    let api_key = config.effective_api_key();
+    let api_key = config
+        .resolve_api_key(secret_store)
+        .map_err(ProviderError::Failed)?;
     if config.api_requires_key() && api_key.is_none() {
         return Err(ProviderError::Failed("APIキーが設定されていません".to_string()));
     }
 
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
     let messages = build_openai_messages(system_prompt, conversation);
-    let tools = build_openai_tools();
+    let tools = build_openai_tools(scope);
     let mut body = json!({
         "model": model,
         "stream": true,
@@ -1831,9 +1917,16 @@ fn build_openai_messages(system_prompt: &str, conversation: &[ConversationItem])
     out
 }
 
-fn build_openai_tools() -> Vec<Value> {
+fn build_openai_tools(scope: &AiEditScope) -> Vec<Value> {
     tool_definitions()
         .into_iter()
+        .filter(|def| match scope {
+            AiEditScope::Screen => true,
+            AiEditScope::Node { .. } => matches!(
+                def["name"].as_str(),
+                Some("get_source" | "get_state" | "update_node" | "verify")
+            ),
+        })
         .map(|def| {
             json!({
                 "type": "function",

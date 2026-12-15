@@ -1,13 +1,14 @@
 //! Linux GTK 4 target compiler for Refinel.
 
 use refinel_core::ast::{
-    ActionDecl, App, BinaryOp, Expr, LiteralValue, PropValue, Screen, Stmt, TokenCategory, UnaryOp,
-    ValueType, ViewKind, ViewNode,
+    ActionDecl, App, BinaryOp, EnumDecl, Expr, FnDecl, ForLoop, FunctionScope, LiteralValue,
+    Pattern, PropValue, RecordDecl, Screen, Stmt, TokenCategory, UnaryOp, ValueType, ViewKind,
+    ViewNode,
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
     CompileError, CompiledBundle, TargetCompiler, TargetId, capability_supported_on,
-    verify_app_for_target,
+    infer_expr_type, is_builtin_pure_fn, stmt_contains_async_capability, verify_app_for_target,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -61,7 +62,12 @@ pub fn compile_gtk4(app: &App) -> Result<CompiledBundle, CompileError> {
         permissions = cap_perms;
     }
 
-    // 3. <screen>.rs for every screen
+    // 3. logic.rs (ONLY emitted when app uses pure functions / compound types)
+    if app.needs_logic_support() {
+        files.insert("logic.rs".to_string(), emit_logic_file(app)?);
+    }
+
+    // 4. <screen>.rs for every screen
     for screen in &app.screens {
         let file_stem = snake_case(&screen.name);
         if file_stem.is_empty() {
@@ -116,7 +122,7 @@ fn emit_stylesheet(app: &App) -> Result<String, CompileError> {
         } else {
             None
         };
-        emit_node_css(&mut out, app, &screen.view, screen_scope.as_deref())?;
+        emit_node_css(&mut out, app, &screen.view, screen_scope.as_deref(), true)?;
     }
 
     Ok(out)
@@ -127,6 +133,7 @@ fn emit_node_css(
     app: &App,
     node: &ViewNode,
     screen_scope: Option<&str>,
+    is_root: bool,
 ) -> Result<(), CompileError> {
     let node_id = node.id.as_deref().unwrap_or("node");
     let class_name = format!(".refinel-node-{}", css_ident(node_id));
@@ -148,11 +155,13 @@ fn emit_node_css(
             if let Some(rad) = resolve_css_dimension(app, node.prop("radius"))? {
                 decls.push(format!("border-radius: {rad};"));
             }
-            if let Some(w) = resolve_css_dimension(app, node.prop("width"))? {
-                decls.push(format!("min-width: {w};"));
-            }
-            if let Some(h) = resolve_css_dimension(app, node.prop("height"))? {
-                decls.push(format!("min-height: {h};"));
+            if !is_root {
+                if let Some(w) = resolve_css_dimension(app, node.prop("width"))? {
+                    decls.push(format!("min-width: {w};"));
+                }
+                if let Some(h) = resolve_css_dimension(app, node.prop("height"))? {
+                    decls.push(format!("min-height: {h};"));
+                }
             }
         }
         ViewKind::Text => {
@@ -175,11 +184,13 @@ fn emit_node_css(
             if let Some(rad) = resolve_css_dimension(app, node.prop("radius"))? {
                 decls.push(format!("border-radius: {rad};"));
             }
-            if let Some(w) = resolve_css_dimension(app, node.prop("width"))? {
-                decls.push(format!("min-width: {w};"));
-            }
-            if let Some(h) = resolve_css_dimension(app, node.prop("height"))? {
-                decls.push(format!("min-height: {h};"));
+            if !is_root {
+                if let Some(w) = resolve_css_dimension(app, node.prop("width"))? {
+                    decls.push(format!("min-width: {w};"));
+                }
+                if let Some(h) = resolve_css_dimension(app, node.prop("height"))? {
+                    decls.push(format!("min-height: {h};"));
+                }
             }
         }
         ViewKind::Button => {
@@ -187,8 +198,19 @@ fn emit_node_css(
                 .unwrap_or_else(|| "16px".to_string());
             let weight = css_font_weight(prop_keyword(node, "weight").unwrap_or("medium"));
             let family = css_font_family(node);
-            let pad = resolve_css_dimension(app, node.prop("padding"))?
-                .unwrap_or_else(|| "10px 16px".to_string());
+            let is_icon_only = prop_icon(node).is_some()
+                && matches!(
+                    node.prop("label").map(|p| &p.value),
+                    Some(PropValue::Literal(LiteralValue::Str(s))) if s.is_empty()
+                );
+            let has_explicit_size =
+                !is_root && (node.prop("width").is_some() || node.prop("height").is_some());
+            let pad = match resolve_css_dimension(app, node.prop("padding"))? {
+                Some(p) => p,
+                None if is_icon_only && has_explicit_size => "0px".to_string(),
+                None if is_icon_only => "10px".to_string(),
+                None => "10px 16px".to_string(),
+            };
             let rad = resolve_css_dimension(app, node.prop("radius"))?
                 .unwrap_or_else(|| "0px".to_string());
             decls.push(format!("font-size: {size};"));
@@ -202,11 +224,13 @@ fn emit_node_css(
             if let Some(bg) = node.prop("bg") {
                 decls.push(format!("background-color: {};", emit_css_color(app, &bg.value)?));
             }
-            if let Some(w) = resolve_css_dimension(app, node.prop("width"))? {
-                decls.push(format!("min-width: {w};"));
-            }
-            if let Some(h) = resolve_css_dimension(app, node.prop("height"))? {
-                decls.push(format!("min-height: {h};"));
+            if !is_root {
+                if let Some(w) = resolve_css_dimension(app, node.prop("width"))? {
+                    decls.push(format!("min-width: {w};"));
+                }
+                if let Some(h) = resolve_css_dimension(app, node.prop("height"))? {
+                    decls.push(format!("min-height: {h};"));
+                }
             }
         }
         ViewKind::TextField => {
@@ -229,14 +253,16 @@ fn emit_node_css(
             if let Some(bg) = node.prop("bg") {
                 decls.push(format!("background-color: {};", emit_css_color(app, &bg.value)?));
             }
-            if let Some(w) = resolve_css_dimension(app, node.prop("width"))? {
-                decls.push(format!("min-width: {w};"));
-            }
-            if let Some(h) = resolve_css_dimension(app, node.prop("height"))? {
-                decls.push(format!("min-height: {h};"));
+            if !is_root {
+                if let Some(w) = resolve_css_dimension(app, node.prop("width"))? {
+                    decls.push(format!("min-width: {w};"));
+                }
+                if let Some(h) = resolve_css_dimension(app, node.prop("height"))? {
+                    decls.push(format!("min-height: {h};"));
+                }
             }
         }
-        ViewKind::If => {}
+        ViewKind::If | ViewKind::For => {}
     }
 
     if !decls.is_empty() {
@@ -248,8 +274,9 @@ fn emit_node_css(
         out.push_str("}\n");
     }
 
+    let child_is_root = is_root && node.kind == ViewKind::If;
     for child in &node.children {
-        emit_node_css(out, app, child, screen_scope)?;
+        emit_node_css(out, app, child, screen_scope, child_is_root)?;
     }
 
     Ok(())
@@ -320,9 +347,245 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
     Ok((out, permissions))
 }
 
+#[derive(Clone, Copy)]
+struct EmitCtx<'a> {
+    app: &'a App,
+    screen: Option<&'a Screen>,
+}
+
+fn emit_logic_file(app: &App) -> Result<String, CompileError> {
+    let mut out = String::new();
+    out.push_str("#![allow(dead_code, unused_variables, clippy::all)]\n\n");
+
+    out.push_str("pub trait RefinelSortKey {\n");
+    out.push_str("    fn refinel_cmp(&self, other: &Self) -> std::cmp::Ordering;\n");
+    out.push_str("}\n\n");
+    out.push_str("impl RefinelSortKey for i64 {\n");
+    out.push_str("    fn refinel_cmp(&self, other: &Self) -> std::cmp::Ordering {\n");
+    out.push_str("        self.cmp(other)\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+    out.push_str("impl RefinelSortKey for f64 {\n");
+    out.push_str("    fn refinel_cmp(&self, other: &Self) -> std::cmp::Ordering {\n");
+    out.push_str("        self.total_cmp(other)\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+    out.push_str("impl RefinelSortKey for bool {\n");
+    out.push_str("    fn refinel_cmp(&self, other: &Self) -> std::cmp::Ordering {\n");
+    out.push_str("        self.cmp(other)\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+    out.push_str("impl RefinelSortKey for String {\n");
+    out.push_str("    fn refinel_cmp(&self, other: &Self) -> std::cmp::Ordering {\n");
+    out.push_str("        self.cmp(other)\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    out.push_str("pub fn refinel_clamp_int(x: i64, lo: i64, hi: i64) -> i64 {\n");
+    out.push_str("    if lo > hi { lo } else { x.clamp(lo, hi) }\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_clamp_float(x: f64, lo: f64, hi: f64) -> f64 {\n");
+    out.push_str("    if lo > hi { lo } else { x.clamp(lo, hi) }\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_min_float(a: f64, b: f64) -> f64 {\n");
+    out.push_str("    if a < b { a } else { b }\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_max_float(a: f64, b: f64) -> f64 {\n");
+    out.push_str("    if a > b { a } else { b }\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_str_len(s: String) -> i64 {\n");
+    out.push_str("    s.chars().count() as i64\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_list_len<T>(xs: Vec<T>) -> i64 {\n");
+    out.push_str("    xs.len() as i64\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_str_contains(s: String, sub: String) -> bool {\n");
+    out.push_str("    s.contains(&sub)\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_str_starts_with(s: String, prefix: String) -> bool {\n");
+    out.push_str("    s.starts_with(&prefix)\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_str_ends_with(s: String, suffix: String) -> bool {\n");
+    out.push_str("    s.ends_with(&suffix)\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_str_replace(s: String, from: String, to: String) -> String {\n");
+    out.push_str("    s.replace(&from, &to)\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_split(s: String, sep: String) -> Vec<String> {\n");
+    out.push_str("    s.split(&sep).map(String::from).collect()\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_join(xs: Vec<String>, sep: String) -> String {\n");
+    out.push_str("    xs.join(&sep)\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_parse_int(s: String) -> Result<i64, String> {\n");
+    out.push_str("    s.trim().parse::<i64>().map_err(|_| format!(\"invalid integer: {s}\"))\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_parse_float(s: String) -> Result<f64, String> {\n");
+    out.push_str("    match s.trim().parse::<f64>() {\n");
+    out.push_str("        Ok(v) if v.is_finite() => Ok(v),\n");
+    out.push_str("        _ => Err(format!(\"invalid float: {s}\")),\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_first<T>(xs: Vec<T>) -> Option<T> {\n");
+    out.push_str("    xs.into_iter().next()\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_last<T>(xs: Vec<T>) -> Option<T> {\n");
+    out.push_str("    xs.into_iter().next_back()\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_nth<T>(xs: Vec<T>, idx: i64) -> Option<T> {\n");
+    out.push_str("    if idx < 0 { None } else { xs.into_iter().nth(idx as usize) }\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_contains<T: PartialEq>(xs: Vec<T>, item: T) -> bool {\n");
+    out.push_str("    xs.contains(&item)\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_append<T>(mut xs: Vec<T>, item: T) -> Vec<T> {\n");
+    out.push_str("    xs.push(item);\n");
+    out.push_str("    xs\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_concat<T>(mut a: Vec<T>, mut b: Vec<T>) -> Vec<T> {\n");
+    out.push_str("    a.append(&mut b);\n");
+    out.push_str("    a\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_reverse<T>(mut xs: Vec<T>) -> Vec<T> {\n");
+    out.push_str("    xs.reverse();\n");
+    out.push_str("    xs\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_take<T>(xs: Vec<T>, n: i64) -> Vec<T> {\n");
+    out.push_str("    if n <= 0 { Vec::new() } else { xs.into_iter().take(n as usize).collect() }\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_drop<T>(xs: Vec<T>, n: i64) -> Vec<T> {\n");
+    out.push_str("    if n <= 0 { xs } else { xs.into_iter().skip(n as usize).collect() }\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_map<T, U, F: Fn(T) -> U>(xs: Vec<T>, f: F) -> Vec<U> {\n");
+    out.push_str("    xs.into_iter().map(f).collect()\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_filter<T: Clone, F: Fn(T) -> bool>(xs: Vec<T>, pred: F) -> Vec<T> {\n");
+    out.push_str("    xs.into_iter().filter(|x| pred(x.clone())).collect()\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_find<T: Clone, F: Fn(T) -> bool>(xs: Vec<T>, pred: F) -> Option<T> {\n");
+    out.push_str("    xs.into_iter().find(|x| pred(x.clone()))\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_any<T, F: Fn(T) -> bool>(xs: Vec<T>, pred: F) -> bool {\n");
+    out.push_str("    xs.into_iter().any(pred)\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_all<T, F: Fn(T) -> bool>(xs: Vec<T>, pred: F) -> bool {\n");
+    out.push_str("    xs.into_iter().all(pred)\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_fold<T, A, F: Fn(A, T) -> A>(xs: Vec<T>, init: A, f: F) -> A {\n");
+    out.push_str("    xs.into_iter().fold(init, f)\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_sort_by<T: Clone, K: RefinelSortKey, F: Fn(T) -> K>(xs: Vec<T>, key_fn: F) -> Vec<T> {\n");
+    out.push_str("    let mut keyed: Vec<(K, T)> = xs.into_iter().map(|item| { let k = key_fn(item.clone()); (k, item) }).collect();\n");
+    out.push_str("    keyed.sort_by(|a, b| a.0.refinel_cmp(&b.0));\n");
+    out.push_str("    keyed.into_iter().map(|(_, item)| item).collect()\n");
+    out.push_str("}\n\n");
+    out.push_str("pub fn refinel_sort_by_desc<T: Clone, K: RefinelSortKey, F: Fn(T) -> K>(xs: Vec<T>, key_fn: F) -> Vec<T> {\n");
+    out.push_str("    let mut keyed: Vec<(K, T)> = xs.into_iter().map(|item| { let k = key_fn(item.clone()); (k, item) }).collect();\n");
+    out.push_str("    keyed.sort_by(|a, b| b.0.refinel_cmp(&a.0));\n");
+    out.push_str("    keyed.into_iter().map(|(_, item)| item).collect()\n");
+    out.push_str("}\n");
+
+    for rec in &app.records {
+        out.push('\n');
+        emit_rust_record(&mut out, rec);
+    }
+
+    for en in &app.enums {
+        out.push('\n');
+        emit_rust_enum(&mut out, en);
+    }
+
+    if !app.functions.is_empty() {
+        let emit_ctx = EmitCtx { app, screen: None };
+        for func in &app.functions {
+            out.push('\n');
+            emit_rust_pure_fn(&mut out, func, &emit_ctx, "pub ")?;
+        }
+    }
+
+    Ok(out)
+}
+
+fn emit_rust_record(out: &mut String, rec: &RecordDecl) {
+    let name = pascal_case(&rec.name);
+    out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
+    let _ = writeln!(out, "pub struct {name} {{");
+    for field in &rec.fields {
+        let _ = writeln!(
+            out,
+            "    pub {}: {},",
+            rust_ident(&field.name),
+            rust_type(&field.ty)
+        );
+    }
+    out.push_str("}\n");
+}
+
+fn emit_rust_enum(out: &mut String, en: &EnumDecl) {
+    let name = pascal_case(&en.name);
+    out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
+    let _ = writeln!(out, "pub enum {name} {{");
+    for variant in &en.variants {
+        let vname = pascal_case(&variant.name);
+        match &variant.payload {
+            None => {
+                let _ = writeln!(out, "    {vname},");
+            }
+            Some(ty) => {
+                let _ = writeln!(out, "    {vname}({}),", rust_type(ty));
+            }
+        }
+    }
+    out.push_str("}\n");
+}
+
+fn emit_rust_pure_fn(
+    out: &mut String,
+    func: &FnDecl,
+    ctx: &EmitCtx<'_>,
+    visibility: &str,
+) -> Result<(), CompileError> {
+    let fn_name = rust_ident(&func.name);
+    let mut env = HashMap::new();
+    let empty_state = HashSet::new();
+    let mut params_rs = Vec::with_capacity(func.params.len());
+    for param in &func.params {
+        let p_ident = rust_ident(&param.name);
+        env.insert(param.name.as_str(), param.ty.clone());
+        params_rs.push(format!("{p_ident}: {}", rust_type(&param.ty)));
+    }
+    let ret_ty = rust_type(&func.ret_ty);
+    let body = emit_rust_expr_coerced(&func.body, &env, &empty_state, Some(&func.ret_ty), ctx)?;
+    let _ = writeln!(
+        out,
+        "{visibility}fn {fn_name}({}) -> {ret_ty} {{",
+        params_rs.join(", ")
+    );
+    let _ = writeln!(out, "    {body}");
+    out.push_str("}\n");
+    Ok(())
+}
+
 struct SyncBinding {
     widget_var: String,
-    update_line: String,
+    update_code: String,
+    is_block: bool,
+    reads_state: bool,
+}
+
+#[derive(Clone, Copy)]
+struct GtkParentLayout {
+    orientation: &'static str,
+    spacing: i32,
+}
+
+impl Default for GtkParentLayout {
+    fn default() -> Self {
+        Self {
+            orientation: "gtk4::Orientation::Vertical",
+            spacing: 0,
+        }
+    }
 }
 
 struct ButtonBinding {
@@ -339,6 +602,7 @@ struct EntryBinding {
 
 struct GtkScreenCtx<'a> {
     app: &'a App,
+    screen: &'a Screen,
     screen_css_class: Option<String>,
     state_types: HashMap<&'a str, ValueType>,
     actions: HashMap<&'a str, &'a ActionDecl>,
@@ -346,6 +610,8 @@ struct GtkScreenCtx<'a> {
     button_bindings: Vec<ButtonBinding>,
     entry_bindings: Vec<EntryBinding>,
     uses_icons: bool,
+    has_for: bool,
+    uses_sync_ui_slot: bool,
     next_id: usize,
 }
 
@@ -370,7 +636,7 @@ fn emit_screen_file(
     let struct_name = format!("{}State", pascal_case(&screen.name));
     let mut state_types: HashMap<&str, ValueType> = HashMap::new();
     for st in &screen.states {
-        state_types.insert(st.name.as_str(), st.ty);
+        state_types.insert(st.name.as_str(), st.ty.clone());
     }
     let actions: HashMap<&str, &ActionDecl> = screen
         .actions
@@ -380,6 +646,7 @@ fn emit_screen_file(
 
     let mut ctx = GtkScreenCtx {
         app,
+        screen,
         screen_css_class: if app.screens.len() > 1 {
             Some(format!("refinel-screen-{}", css_ident(&screen.name)))
         } else {
@@ -391,15 +658,32 @@ fn emit_screen_file(
         button_bindings: Vec::new(),
         entry_bindings: Vec::new(),
         uses_icons: false,
+        has_for: false,
+        uses_sync_ui_slot: false,
         next_id: 0,
     };
 
+    let emit_ctx = EmitCtx {
+        app,
+        screen: Some(screen),
+    };
+
     let mut widget_code = String::new();
-    let root_var = emit_gtk_widget(&mut widget_code, &mut ctx, &screen.view, true)?;
+    let root_var = emit_gtk_widget(
+        &mut widget_code,
+        &mut ctx,
+        &screen.view,
+        true,
+        GtkParentLayout::default(),
+    )?;
 
     let mut out = String::new();
     if !app.capabilities.is_empty() {
         out.push_str("use crate::capabilities;\n");
+    }
+    if app.needs_logic_support() {
+        out.push_str("#[allow(unused_imports)]\n");
+        out.push_str("use crate::logic::*;\n");
     }
     out.push_str("use gtk4::prelude::*;\n");
     out.push_str("use std::cell::RefCell;\n");
@@ -422,12 +706,19 @@ fn emit_screen_file(
         emit_gtk_lucide_icon_helper(&mut out);
     }
 
+    // Screen-scoped pure functions
+    for func in &screen.functions {
+        out.push_str("#[allow(dead_code)]\n");
+        emit_rust_pure_fn(&mut out, func, &emit_ctx, "")?;
+        out.push('\n');
+    }
+
     // State struct
     out.push_str("#[derive(Debug, Clone)]\n");
     let _ = writeln!(out, "struct {struct_name} {{");
     for st in &screen.states {
         let field = rust_ident(&st.name);
-        let ty = rust_type(st.ty);
+        let ty = rust_type(&st.ty);
         let _ = writeln!(out, "    {field}: {ty},");
     }
     out.push_str("}\n\n");
@@ -437,7 +728,13 @@ fn emit_screen_file(
     out.push_str("        Self {\n");
     for st in &screen.states {
         let field = rust_ident(&st.name);
-        let init = emit_rust_expr_coerced(&st.init, &HashMap::new(), &HashSet::new(), Some(st.ty))?;
+        let init = emit_rust_expr_coerced(
+            &st.init,
+            &HashMap::new(),
+            &HashSet::new(),
+            Some(&st.ty),
+            &emit_ctx,
+        )?;
         let _ = writeln!(out, "            {field}: {init},");
     }
     out.push_str("        }\n");
@@ -447,7 +744,14 @@ fn emit_screen_file(
     // Action helper functions
     let state_set: HashSet<&str> = ctx.state_types.keys().copied().collect();
     for action in &screen.actions {
-        emit_rust_action_fn(&mut out, action, &struct_name, &ctx.state_types, &state_set)?;
+        emit_rust_action_fn(
+            &mut out,
+            action,
+            &struct_name,
+            &ctx.state_types,
+            &state_set,
+            &emit_ctx,
+        )?;
         out.push('\n');
     }
 
@@ -462,8 +766,19 @@ fn emit_screen_file(
 
     // Sync UI closure
     out.push('\n');
+    let any_sync_reads_state = ctx.sync_bindings.iter().any(|b| b.reads_state);
+    if ctx.uses_sync_ui_slot {
+        out.push_str(
+            "    let sync_ui_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));\n",
+        );
+    }
     out.push_str("    let sync_ui: Rc<dyn Fn()> = {\n");
-    out.push_str("        let state = Rc::clone(&state);\n");
+    if any_sync_reads_state || ctx.uses_sync_ui_slot || !ctx.has_for {
+        out.push_str("        let state = Rc::clone(&state);\n");
+    }
+    if ctx.uses_sync_ui_slot {
+        out.push_str("        let sync_ui_slot = Rc::clone(&sync_ui_slot);\n");
+    }
     let mut cloned_vars = HashSet::new();
     for binding in &ctx.sync_bindings {
         if cloned_vars.insert(binding.widget_var.clone()) {
@@ -473,13 +788,22 @@ fn emit_screen_file(
     }
     out.push_str("        Rc::new(move || {\n");
     if !ctx.sync_bindings.is_empty() {
-        out.push_str("            let st = state.borrow();\n");
+        if any_sync_reads_state || !ctx.has_for {
+            out.push_str("            let st = state.borrow();\n");
+        }
         for binding in &ctx.sync_bindings {
-            let _ = writeln!(out, "            {}", binding.update_line);
+            if binding.is_block {
+                out.push_str(&binding.update_code);
+            } else {
+                let _ = writeln!(out, "            {}", binding.update_code);
+            }
         }
     }
     out.push_str("        })\n");
     out.push_str("    };\n");
+    if ctx.uses_sync_ui_slot {
+        out.push_str("    *sync_ui_slot.borrow_mut() = Some(Rc::clone(&sync_ui));\n");
+    }
 
     // Entry two-way bindings
     for entry in &ctx.entry_bindings {
@@ -545,10 +869,15 @@ fn emit_gtk_widget(
     ctx: &mut GtkScreenCtx<'_>,
     node: &ViewNode,
     is_root: bool,
+    parent_layout: GtkParentLayout,
 ) -> Result<String, CompileError> {
     let node_id = node.id.as_deref().unwrap_or("node");
     let css_class = format!("refinel-node-{}", css_ident(node_id));
     let state_set: HashSet<&str> = ctx.state_types.keys().copied().collect();
+    let emit_ctx = EmitCtx {
+        app: ctx.app,
+        screen: Some(ctx.screen),
+    };
 
     let var = match node.kind {
         ViewKind::VStack => {
@@ -586,9 +915,15 @@ fn emit_gtk_widget(
                 };
                 let _ = writeln!(out, "    {var}.set_halign({halign});");
             }
-            emit_gtk_size_request(out, ctx.app, node, &var)?;
+            if !is_root {
+                emit_gtk_size_request(out, ctx.app, node, &var)?;
+            }
+            let child_layout = GtkParentLayout {
+                orientation: "gtk4::Orientation::Vertical",
+                spacing,
+            };
             for child in &node.children {
-                let child_var = emit_gtk_widget(out, ctx, child, false)?;
+                let child_var = emit_gtk_widget(out, ctx, child, false, child_layout)?;
                 let _ = writeln!(out, "    {var}.append(&{child_var});");
             }
             var
@@ -628,9 +963,15 @@ fn emit_gtk_widget(
                 };
                 let _ = writeln!(out, "    {var}.set_valign({valign});");
             }
-            emit_gtk_size_request(out, ctx.app, node, &var)?;
+            if !is_root {
+                emit_gtk_size_request(out, ctx.app, node, &var)?;
+            }
+            let child_layout = GtkParentLayout {
+                orientation: "gtk4::Orientation::Horizontal",
+                spacing,
+            };
             for child in &node.children {
-                let child_var = emit_gtk_widget(out, ctx, child, false)?;
+                let child_var = emit_gtk_widget(out, ctx, child, false, child_layout)?;
                 let _ = writeln!(out, "    {var}.append(&{child_var});");
             }
             var
@@ -676,9 +1017,12 @@ fn emit_gtk_widget(
                 let _ = writeln!(out, "    {var}.set_halign({halign});");
                 let _ = writeln!(out, "    {var}.set_valign({valign});");
             }
-            emit_gtk_size_request(out, ctx.app, node, &var)?;
+            if !is_root {
+                emit_gtk_size_request(out, ctx.app, node, &var)?;
+            }
+            let child_layout = GtkParentLayout::default();
             for child in &node.children {
-                let child_var = emit_gtk_widget(out, ctx, child, false)?;
+                let child_var = emit_gtk_widget(out, ctx, child, false, child_layout)?;
                 let _ = writeln!(out, "    {var}.append(&{child_var});");
             }
             var
@@ -688,81 +1032,165 @@ fn emit_gtk_widget(
             let val_prop = node
                 .prop("value")
                 .ok_or_else(|| CompileError::Internal("text node missing :value".to_string()))?;
-            match &val_prop.value {
-                PropValue::Literal(LiteralValue::Str(s)) => {
-                    let _ = writeln!(
-                        out,
-                        "    let {var} = gtk4::Label::new(Some({}));",
-                        rust_string_literal(s)
-                    );
-                }
-                PropValue::Expr { expr, .. } => {
-                    let _ = writeln!(out, "    let {var} = gtk4::Label::new(None);");
-                    let expr_code = emit_rust_expr(expr, &ctx.state_types, &state_set, true)?;
-                    ctx.sync_bindings.push(SyncBinding {
-                        widget_var: var.clone(),
-                        update_line: format!("{var}.set_text(&({expr_code}));"),
-                    });
-                }
-                _ => {
-                    return Err(CompileError::Internal(
-                        "invalid text :value property".to_string(),
-                    ));
-                }
-            }
-            // Mandatory per Section 6: GTK 4 labels must enable wrapping
-            let _ = writeln!(out, "    {var}.set_wrap(true);");
-            if let Some(align_kw) = prop_keyword(node, "align") {
-                let (xalign, justify) = match align_kw {
-                    "leading" => ("0.0", "gtk4::Justification::Left"),
-                    "trailing" => ("1.0", "gtk4::Justification::Right"),
-                    _ => ("0.5", "gtk4::Justification::Center"),
-                };
-                let _ = writeln!(out, "    {var}.set_xalign({xalign});");
-                let _ = writeln!(out, "    {var}.set_justify({justify});");
-            }
+            let icon_opt = prop_icon(node);
+            let is_empty_static =
+                matches!(&val_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty());
 
-            if let Some(icon_name) = prop_icon(node) {
+            if let Some(icon_name) = icon_opt
+                && is_empty_static
+            {
                 ctx.uses_icons = true;
                 let icon_px = resolve_i32_dimension(ctx.app, node.prop("size"))?.unwrap_or(16);
-                let row_var = format!("{var}_row");
                 let icon_var = format!("{var}_icon");
-                let _ = writeln!(
-                    out,
-                    "    let {row_var} = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);"
-                );
-                let _ = writeln!(
-                    out,
-                    "    {row_var}.set_widget_name({});",
-                    rust_string_literal(node_id)
-                );
-                let _ = writeln!(
-                    out,
-                    "    {row_var}.add_css_class({});",
-                    rust_string_literal(&css_class)
-                );
                 let _ = writeln!(
                     out,
                     "    let {icon_var} = build_lucide_icon({}, {icon_px});",
                     rust_string_literal(icon_name)
                 );
-                let _ = writeln!(out, "    {row_var}.append(&{icon_var});");
-                let _ = writeln!(out, "    {row_var}.append(&{var});");
-                emit_gtk_size_request(out, ctx.app, node, &row_var)?;
-                row_var
-            } else {
                 let _ = writeln!(
                     out,
-                    "    {var}.set_widget_name({});",
+                    "    {icon_var}.set_widget_name({});",
                     rust_string_literal(node_id)
                 );
                 let _ = writeln!(
                     out,
-                    "    {var}.add_css_class({});",
+                    "    {icon_var}.add_css_class({});",
                     rust_string_literal(&css_class)
                 );
-                emit_gtk_size_request(out, ctx.app, node, &var)?;
-                var
+                if is_root {
+                    if let Some(screen_cls) = &ctx.screen_css_class {
+                        let _ = writeln!(
+                            out,
+                            "    {icon_var}.add_css_class({});",
+                            rust_string_literal(screen_cls)
+                        );
+                    }
+                    let _ = writeln!(out, "    {icon_var}.set_hexpand(true);");
+                    let _ = writeln!(out, "    {icon_var}.set_vexpand(true);");
+                } else {
+                    emit_gtk_size_request(out, ctx.app, node, &icon_var)?;
+                }
+                icon_var
+            } else {
+                match &val_prop.value {
+                    PropValue::Literal(LiteralValue::Str(s)) => {
+                        let _ = writeln!(
+                            out,
+                            "    let {var} = gtk4::Label::new(Some({}));",
+                            rust_string_literal(s)
+                        );
+                    }
+                    PropValue::Expr { expr, .. } => {
+                        let _ = writeln!(out, "    let {var} = gtk4::Label::new(None);");
+                        let expr_code = emit_rust_expr(
+                            expr,
+                            &ctx.state_types,
+                            &state_set,
+                            Some(&ValueType::String),
+                            true,
+                            &emit_ctx,
+                        )?;
+                        let (update_code, is_block) = if icon_opt.is_some() {
+                            (
+                                format!(
+                                    "{{ let __t = {expr_code}; {var}.set_text(&__t); {var}.set_visible(!__t.is_empty()); }}"
+                                ),
+                                true,
+                            )
+                        } else {
+                            (format!("{var}.set_text(&{expr_code});"), false)
+                        };
+                        ctx.sync_bindings.push(SyncBinding {
+                            widget_var: var.clone(),
+                            update_code,
+                            is_block,
+                            reads_state: expr_references_state(expr, &state_set),
+                        });
+                    }
+                    _ => {
+                        return Err(CompileError::Internal(
+                            "invalid text :value property".to_string(),
+                        ));
+                    }
+                }
+                // Mandatory per Section 6: GTK 4 labels must enable wrapping
+                let _ = writeln!(out, "    {var}.set_wrap(true);");
+                if let Some(align_kw) = prop_keyword(node, "align") {
+                    let (xalign, justify) = match align_kw {
+                        "leading" => ("0.0", "gtk4::Justification::Left"),
+                        "trailing" => ("1.0", "gtk4::Justification::Right"),
+                        _ => ("0.5", "gtk4::Justification::Center"),
+                    };
+                    let _ = writeln!(out, "    {var}.set_xalign({xalign});");
+                    let _ = writeln!(out, "    {var}.set_justify({justify});");
+                }
+
+                if let Some(icon_name) = icon_opt {
+                    ctx.uses_icons = true;
+                    let icon_px = resolve_i32_dimension(ctx.app, node.prop("size"))?.unwrap_or(16);
+                    let row_var = format!("{var}_row");
+                    let icon_var = format!("{var}_icon");
+                    let _ = writeln!(
+                        out,
+                        "    let {icon_var} = build_lucide_icon({}, {icon_px});",
+                        rust_string_literal(icon_name)
+                    );
+                    let _ = writeln!(
+                        out,
+                        "    let {row_var} = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "    {row_var}.set_widget_name({});",
+                        rust_string_literal(node_id)
+                    );
+                    let _ = writeln!(
+                        out,
+                        "    {row_var}.add_css_class({});",
+                        rust_string_literal(&css_class)
+                    );
+                    let _ = writeln!(out, "    {row_var}.append(&{icon_var});");
+                    let _ = writeln!(out, "    {row_var}.append(&{var});");
+                    if is_root {
+                        if let Some(screen_cls) = &ctx.screen_css_class {
+                            let _ = writeln!(
+                                out,
+                                "    {row_var}.add_css_class({});",
+                                rust_string_literal(screen_cls)
+                            );
+                        }
+                        let _ = writeln!(out, "    {row_var}.set_hexpand(true);");
+                        let _ = writeln!(out, "    {row_var}.set_vexpand(true);");
+                    } else {
+                        emit_gtk_size_request(out, ctx.app, node, &row_var)?;
+                    }
+                    row_var
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    {var}.set_widget_name({});",
+                        rust_string_literal(node_id)
+                    );
+                    let _ = writeln!(
+                        out,
+                        "    {var}.add_css_class({});",
+                        rust_string_literal(&css_class)
+                    );
+                    if is_root {
+                        if let Some(screen_cls) = &ctx.screen_css_class {
+                            let _ = writeln!(
+                                out,
+                                "    {var}.add_css_class({});",
+                                rust_string_literal(screen_cls)
+                            );
+                        }
+                        let _ = writeln!(out, "    {var}.set_hexpand(true);");
+                        let _ = writeln!(out, "    {var}.set_vexpand(true);");
+                    } else {
+                        emit_gtk_size_request(out, ctx.app, node, &var)?;
+                    }
+                    var
+                }
             }
         }
         ViewKind::Button => {
@@ -773,44 +1201,65 @@ fn emit_gtk_widget(
             if let Some(icon_name) = prop_icon(node) {
                 ctx.uses_icons = true;
                 let icon_px = resolve_i32_dimension(ctx.app, node.prop("size"))?.unwrap_or(16);
-                let content_var = format!("{var}_content");
+                let is_empty_static =
+                    matches!(&label_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty());
                 let icon_var = format!("{var}_icon");
-                let lbl_var = format!("{var}_label");
                 let _ = writeln!(out, "    let {var} = gtk4::Button::new();");
-                let _ = writeln!(
-                    out,
-                    "    let {content_var} = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);"
-                );
                 let _ = writeln!(
                     out,
                     "    let {icon_var} = build_lucide_icon({}, {icon_px});",
                     rust_string_literal(icon_name)
                 );
-                match &label_prop.value {
-                    PropValue::Literal(LiteralValue::Str(s)) => {
-                        let _ = writeln!(
-                            out,
-                            "    let {lbl_var} = gtk4::Label::new(Some({}));",
-                            rust_string_literal(s)
-                        );
+                if is_empty_static {
+                    let _ = writeln!(out, "    {icon_var}.set_halign(gtk4::Align::Center);");
+                    let _ = writeln!(out, "    {icon_var}.set_valign(gtk4::Align::Center);");
+                    let _ = writeln!(out, "    {var}.set_child(Some(&{icon_var}));");
+                } else {
+                    let content_var = format!("{var}_content");
+                    let lbl_var = format!("{var}_label");
+                    let _ = writeln!(
+                        out,
+                        "    let {content_var} = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);"
+                    );
+                    let _ = writeln!(out, "    {content_var}.set_halign(gtk4::Align::Center);");
+                    let _ = writeln!(out, "    {content_var}.set_valign(gtk4::Align::Center);");
+                    match &label_prop.value {
+                        PropValue::Literal(LiteralValue::Str(s)) => {
+                            let _ = writeln!(
+                                out,
+                                "    let {lbl_var} = gtk4::Label::new(Some({}));",
+                                rust_string_literal(s)
+                            );
+                        }
+                        PropValue::Expr { expr, .. } => {
+                            let _ = writeln!(out, "    let {lbl_var} = gtk4::Label::new(None);");
+                            let expr_code = emit_rust_expr(
+                                expr,
+                                &ctx.state_types,
+                                &state_set,
+                                Some(&ValueType::String),
+                                true,
+                                &emit_ctx,
+                            )?;
+                            ctx.sync_bindings.push(SyncBinding {
+                                widget_var: lbl_var.clone(),
+                                update_code: format!(
+                                    "{{ let __t = {expr_code}; {lbl_var}.set_text(&__t); {lbl_var}.set_visible(!__t.is_empty()); }}"
+                                ),
+                                is_block: true,
+                                reads_state: expr_references_state(expr, &state_set),
+                            });
+                        }
+                        _ => {
+                            return Err(CompileError::Internal(
+                                "invalid button :label property".to_string(),
+                            ));
+                        }
                     }
-                    PropValue::Expr { expr, .. } => {
-                        let _ = writeln!(out, "    let {lbl_var} = gtk4::Label::new(None);");
-                        let expr_code = emit_rust_expr(expr, &ctx.state_types, &state_set, true)?;
-                        ctx.sync_bindings.push(SyncBinding {
-                            widget_var: lbl_var.clone(),
-                            update_line: format!("{lbl_var}.set_text(&({expr_code}));"),
-                        });
-                    }
-                    _ => {
-                        return Err(CompileError::Internal(
-                            "invalid button :label property".to_string(),
-                        ));
-                    }
+                    let _ = writeln!(out, "    {content_var}.append(&{icon_var});");
+                    let _ = writeln!(out, "    {content_var}.append(&{lbl_var});");
+                    let _ = writeln!(out, "    {var}.set_child(Some(&{content_var}));");
                 }
-                let _ = writeln!(out, "    {content_var}.append(&{icon_var});");
-                let _ = writeln!(out, "    {content_var}.append(&{lbl_var});");
-                let _ = writeln!(out, "    {var}.set_child(Some(&{content_var}));");
             } else {
                 match &label_prop.value {
                     PropValue::Literal(LiteralValue::Str(s)) => {
@@ -822,10 +1271,19 @@ fn emit_gtk_widget(
                     }
                     PropValue::Expr { expr, .. } => {
                         let _ = writeln!(out, "    let {var} = gtk4::Button::new();");
-                        let expr_code = emit_rust_expr(expr, &ctx.state_types, &state_set, true)?;
+                        let expr_code = emit_rust_expr(
+                            expr,
+                            &ctx.state_types,
+                            &state_set,
+                            Some(&ValueType::String),
+                            true,
+                            &emit_ctx,
+                        )?;
                         ctx.sync_bindings.push(SyncBinding {
                             widget_var: var.clone(),
-                            update_line: format!("{var}.set_label(&({expr_code}));"),
+                            update_code: format!("{var}.set_label(&{expr_code});"),
+                            is_block: false,
+                            reads_state: expr_references_state(expr, &state_set),
                         });
                     }
                     _ => {
@@ -845,7 +1303,19 @@ fn emit_gtk_widget(
                 "    {var}.add_css_class({});",
                 rust_string_literal(&css_class)
             );
-            emit_gtk_size_request(out, ctx.app, node, &var)?;
+            if is_root {
+                if let Some(screen_cls) = &ctx.screen_css_class {
+                    let _ = writeln!(
+                        out,
+                        "    {var}.add_css_class({});",
+                        rust_string_literal(screen_cls)
+                    );
+                }
+                let _ = writeln!(out, "    {var}.set_hexpand(true);");
+                let _ = writeln!(out, "    {var}.set_vexpand(true);");
+            } else {
+                emit_gtk_size_request(out, ctx.app, node, &var)?;
+            }
 
             if let Some(tap) = node.prop("on-tap")
                 && let PropValue::ActionCall { name, args } = &tap.value
@@ -857,12 +1327,13 @@ fn emit_gtk_widget(
                 for (idx, arg) in args.iter().enumerate() {
                     let expected = action_decl
                         .and_then(|a| a.params.get(idx))
-                        .and_then(|p| p.ty);
+                        .and_then(|p| p.ty.as_ref());
                     let code = emit_rust_expr_coerced(
                         arg,
                         &ctx.state_types,
                         &state_set,
                         expected,
+                        &emit_ctx,
                     )?;
                     let reads_state = expr_references_state(arg, &state_set);
                     arg_exprs.push((code, reads_state));
@@ -911,12 +1382,19 @@ fn emit_gtk_widget(
                         );
                     }
                     PropValue::Expr { expr, .. } => {
-                        let expr_code = emit_rust_expr(expr, &ctx.state_types, &state_set, true)?;
+                        let expr_code = emit_rust_expr(
+                            expr,
+                            &ctx.state_types,
+                            &state_set,
+                            Some(&ValueType::String),
+                            true,
+                            &emit_ctx,
+                        )?;
                         ctx.sync_bindings.push(SyncBinding {
                             widget_var: var.clone(),
-                            update_line: format!(
-                                "{var}.set_placeholder_text(Some(&({expr_code})));"
-                            ),
+                            update_code: format!("{var}.set_placeholder_text(Some(&{expr_code}));"),
+                            is_block: false,
+                            reads_state: expr_references_state(expr, &state_set),
                         });
                     }
                     _ => {}
@@ -930,7 +1408,19 @@ fn emit_gtk_widget(
                 };
                 let _ = writeln!(out, "    {var}.set_alignment({xalign});");
             }
-            emit_gtk_size_request(out, ctx.app, node, &var)?;
+            if is_root {
+                if let Some(screen_cls) = &ctx.screen_css_class {
+                    let _ = writeln!(
+                        out,
+                        "    {var}.add_css_class({});",
+                        rust_string_literal(screen_cls)
+                    );
+                }
+                let _ = writeln!(out, "    {var}.set_hexpand(true);");
+                let _ = writeln!(out, "    {var}.set_vexpand(true);");
+            } else {
+                emit_gtk_size_request(out, ctx.app, node, &var)?;
+            }
 
             ctx.entry_bindings.push(EntryBinding {
                 widget_var: var.clone(),
@@ -938,9 +1428,11 @@ fn emit_gtk_widget(
             });
             ctx.sync_bindings.push(SyncBinding {
                 widget_var: var.clone(),
-                update_line: format!(
+                update_code: format!(
                     "if {var}.text().as_str() != st.{state_field}.as_str() {{ {var}.set_text(&st.{state_field}); }}"
                 ),
+                is_block: false,
+                reads_state: true,
             });
             var
         }
@@ -950,7 +1442,14 @@ fn emit_gtk_widget(
                 .condition
                 .as_ref()
                 .ok_or_else(|| CompileError::Internal("if view node missing condition".to_string()))?;
-            let cond_code = emit_rust_expr(cond, &ctx.state_types, &state_set, true)?;
+            let cond_code = emit_rust_expr(
+                cond,
+                &ctx.state_types,
+                &state_set,
+                Some(&ValueType::Bool),
+                true,
+                &emit_ctx,
+            )?;
 
             let _ = writeln!(out, "    let {var} = gtk4::Stack::new();");
             let _ = writeln!(
@@ -960,17 +1459,803 @@ fn emit_gtk_widget(
             );
             let _ = writeln!(out, "    {var}.set_vhomogeneous(false);");
             let _ = writeln!(out, "    {var}.set_hhomogeneous(false);");
-            let then_var = emit_gtk_widget(out, ctx, &node.children[0], false)?;
-            let else_var = emit_gtk_widget(out, ctx, &node.children[1], false)?;
+            if is_root {
+                let _ = writeln!(out, "    {var}.set_hexpand(true);");
+                let _ = writeln!(out, "    {var}.set_vexpand(true);");
+            }
+            let then_var = emit_gtk_widget(out, ctx, &node.children[0], is_root, parent_layout)?;
+            let else_var = emit_gtk_widget(out, ctx, &node.children[1], is_root, parent_layout)?;
             let _ = writeln!(out, "    {var}.add_named(&{then_var}, Some(\"then\"));");
             let _ = writeln!(out, "    {var}.add_named(&{else_var}, Some(\"else\"));");
 
             ctx.sync_bindings.push(SyncBinding {
                 widget_var: var.clone(),
-                update_line: format!(
+                update_code: format!(
                     "{var}.set_visible_child_name(if {cond_code} {{ \"then\" }} else {{ \"else\" }});"
                 ),
+                is_block: false,
+                reads_state: expr_references_state(cond, &state_set),
             });
+            var
+        }
+        ViewKind::For => {
+            ctx.has_for = true;
+            let var = ctx.next_var("for_box", node_id);
+            let for_loop = node.for_loop.as_ref().ok_or_else(|| {
+                CompileError::Internal("for view node missing for_loop".to_string())
+            })?;
+            let body = node.children.first().ok_or_else(|| {
+                CompileError::Internal("for view node missing body child".to_string())
+            })?;
+
+            let _ = writeln!(
+                out,
+                "    let {var} = gtk4::Box::new({}, {});",
+                parent_layout.orientation, parent_layout.spacing
+            );
+            let _ = writeln!(
+                out,
+                "    {var}.set_widget_name({});",
+                rust_string_literal(node_id)
+            );
+            if is_root {
+                if let Some(screen_cls) = &ctx.screen_css_class {
+                    let _ = writeln!(
+                        out,
+                        "    {var}.add_css_class({});",
+                        rust_string_literal(screen_cls)
+                    );
+                }
+                let _ = writeln!(out, "    {var}.set_hexpand(true);");
+                let _ = writeln!(out, "    {var}.set_vexpand(true);");
+            }
+
+            let base_env = ctx.state_types.clone();
+            let mut rebuild = String::new();
+            let mut dyn_reads_state = false;
+            emit_gtk_for_loop_body(
+                &mut rebuild,
+                ctx,
+                &var,
+                for_loop,
+                body,
+                &base_env,
+                &state_set,
+                parent_layout,
+                &[],
+                3,
+                true,
+                &mut dyn_reads_state,
+            )?;
+
+            ctx.sync_bindings.push(SyncBinding {
+                widget_var: var.clone(),
+                update_code: rebuild,
+                is_block: true,
+                reads_state: dyn_reads_state,
+            });
+            var
+        }
+    };
+
+    Ok(var)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_gtk_for_loop_body(
+    out: &mut String,
+    ctx: &mut GtkScreenCtx<'_>,
+    container_var: &str,
+    for_loop: &ForLoop,
+    body: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    state_set: &HashSet<&str>,
+    parent_layout: GtkParentLayout,
+    key_vars: &[String],
+    indent: usize,
+    clear_first: bool,
+    reads_state: &mut bool,
+) -> Result<(), CompileError> {
+    let pad = "    ".repeat(indent);
+    let inner_pad = "    ".repeat(indent + 1);
+    let emit_ctx = EmitCtx {
+        app: ctx.app,
+        screen: Some(ctx.screen),
+    };
+
+    if clear_first {
+        let _ = writeln!(
+            out,
+            "{pad}while let Some(child) = {container_var}.first_child() {{"
+        );
+        let _ = writeln!(out, "{inner_pad}{container_var}.remove(&child);");
+        let _ = writeln!(out, "{pad}}}");
+    }
+
+    let list_ty = infer_expr_type(ctx.app, Some(ctx.screen), &for_loop.items, env, None);
+    let elem_ty = match &list_ty {
+        Some(ValueType::List(inner)) => Some((**inner).clone()),
+        _ => None,
+    };
+    let fallback_list = ValueType::List(Box::new(ValueType::Unit));
+    let items_code = emit_rust_expr(
+        &for_loop.items,
+        env,
+        state_set,
+        list_ty.as_ref().or(Some(&fallback_list)),
+        true,
+        &emit_ctx,
+    )?;
+    if expr_references_state(&for_loop.items, state_set) {
+        *reads_state = true;
+    }
+
+    let mut loop_env = env.clone();
+    if let Some(et) = elem_ty {
+        loop_env.insert(for_loop.item_name.as_str(), et);
+    } else {
+        loop_env.remove(for_loop.item_name.as_str());
+    }
+    let mut loop_state_set = state_set.clone();
+    loop_state_set.remove(for_loop.item_name.as_str());
+
+    let item_ident = rust_ident(&for_loop.item_name);
+    let depth = key_vars.len();
+    let items_var = format!("__items_{depth}");
+    let key_var = format!("__key_{depth}");
+
+    let _ = writeln!(out, "{pad}let {items_var} = {items_code};");
+    if let Some(key_expr) = &for_loop.key {
+        let key_code = emit_rust_expr(
+            key_expr,
+            &loop_env,
+            &loop_state_set,
+            None,
+            true,
+            &emit_ctx,
+        )?;
+        if expr_references_state(key_expr, &loop_state_set) {
+            *reads_state = true;
+        }
+        let _ = writeln!(out, "{pad}for {item_ident} in {items_var} {{");
+        let _ = writeln!(out, "{inner_pad}let _ = &{item_ident};");
+        let _ = writeln!(out, "{inner_pad}let {key_var} = {key_code};");
+    } else {
+        let _ = writeln!(
+            out,
+            "{pad}for ({key_var}, {item_ident}) in {items_var}.into_iter().enumerate() {{"
+        );
+        let _ = writeln!(out, "{inner_pad}let _ = &{item_ident};");
+    }
+
+    let mut next_keys = key_vars.to_vec();
+    next_keys.push(key_var);
+
+    let item_widget_var = emit_gtk_dynamic_widget(
+        out,
+        ctx,
+        body,
+        &loop_env,
+        &loop_state_set,
+        parent_layout,
+        &next_keys,
+        indent + 1,
+        reads_state,
+    )?;
+    let _ = writeln!(
+        out,
+        "{inner_pad}{container_var}.append(&{item_widget_var});"
+    );
+    let _ = writeln!(out, "{pad}}}");
+    Ok(())
+}
+
+fn emit_dynamic_widget_name(node_id: &str, key_vars: &[String]) -> String {
+    let mut fmt_str = String::new();
+    push_rust_format_escaped(&mut fmt_str, node_id);
+    for _ in key_vars {
+        fmt_str.push_str("#{}");
+    }
+    format!(
+        "&format!({}, {})",
+        rust_string_literal(&fmt_str),
+        key_vars.join(", ")
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_gtk_dynamic_widget(
+    out: &mut String,
+    ctx: &mut GtkScreenCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    state_set: &HashSet<&str>,
+    parent_layout: GtkParentLayout,
+    key_vars: &[String],
+    indent: usize,
+    reads_state: &mut bool,
+) -> Result<String, CompileError> {
+    let pad = "    ".repeat(indent);
+    let node_id = node.id.as_deref().unwrap_or("node");
+    let css_class = format!("refinel-node-{}", css_ident(node_id));
+    let dyn_name = emit_dynamic_widget_name(node_id, key_vars);
+    let emit_ctx = EmitCtx {
+        app: ctx.app,
+        screen: Some(ctx.screen),
+    };
+
+    let var = match node.kind {
+        ViewKind::VStack => {
+            let var = ctx.next_var("vstack", node_id);
+            let spacing = resolve_i32_dimension(ctx.app, node.prop("gap"))?.unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "{pad}let {var} = gtk4::Box::new(gtk4::Orientation::Vertical, {spacing});"
+            );
+            let _ = writeln!(out, "{pad}{var}.set_widget_name({dyn_name});");
+            let _ = writeln!(
+                out,
+                "{pad}{var}.add_css_class({});",
+                rust_string_literal(&css_class)
+            );
+            let halign = match prop_keyword(node, "align") {
+                Some("leading") => "gtk4::Align::Start",
+                Some("trailing") => "gtk4::Align::End",
+                _ => "gtk4::Align::Center",
+            };
+            let _ = writeln!(out, "{pad}{var}.set_halign({halign});");
+            emit_gtk_size_request_indented(out, ctx.app, node, &var, &pad)?;
+            let child_layout = GtkParentLayout {
+                orientation: "gtk4::Orientation::Vertical",
+                spacing,
+            };
+            for child in &node.children {
+                let child_var = emit_gtk_dynamic_widget(
+                    out,
+                    ctx,
+                    child,
+                    env,
+                    state_set,
+                    child_layout,
+                    key_vars,
+                    indent,
+                    reads_state,
+                )?;
+                let _ = writeln!(out, "{pad}{var}.append(&{child_var});");
+            }
+            var
+        }
+        ViewKind::HStack => {
+            let var = ctx.next_var("hstack", node_id);
+            let spacing = resolve_i32_dimension(ctx.app, node.prop("gap"))?.unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "{pad}let {var} = gtk4::Box::new(gtk4::Orientation::Horizontal, {spacing});"
+            );
+            let _ = writeln!(out, "{pad}{var}.set_widget_name({dyn_name});");
+            let _ = writeln!(
+                out,
+                "{pad}{var}.add_css_class({});",
+                rust_string_literal(&css_class)
+            );
+            let valign = match prop_keyword(node, "align") {
+                Some("top") => "gtk4::Align::Start",
+                Some("bottom") => "gtk4::Align::End",
+                _ => "gtk4::Align::Center",
+            };
+            let _ = writeln!(out, "{pad}{var}.set_valign({valign});");
+            emit_gtk_size_request_indented(out, ctx.app, node, &var, &pad)?;
+            let child_layout = GtkParentLayout {
+                orientation: "gtk4::Orientation::Horizontal",
+                spacing,
+            };
+            for child in &node.children {
+                let child_var = emit_gtk_dynamic_widget(
+                    out,
+                    ctx,
+                    child,
+                    env,
+                    state_set,
+                    child_layout,
+                    key_vars,
+                    indent,
+                    reads_state,
+                )?;
+                let _ = writeln!(out, "{pad}{var}.append(&{child_var});");
+            }
+            var
+        }
+        ViewKind::Box => {
+            let var = ctx.next_var("box", node_id);
+            let _ = writeln!(
+                out,
+                "{pad}let {var} = gtk4::Box::new(gtk4::Orientation::Vertical, 0);"
+            );
+            let _ = writeln!(out, "{pad}{var}.set_widget_name({dyn_name});");
+            let _ = writeln!(
+                out,
+                "{pad}{var}.add_css_class({});",
+                rust_string_literal(&css_class)
+            );
+            let (halign, valign) = match prop_keyword(node, "align") {
+                Some("leading") => ("gtk4::Align::Start", "gtk4::Align::Center"),
+                Some("trailing") => ("gtk4::Align::End", "gtk4::Align::Center"),
+                Some("top") => ("gtk4::Align::Center", "gtk4::Align::Start"),
+                Some("bottom") => ("gtk4::Align::Center", "gtk4::Align::End"),
+                Some("top-leading") => ("gtk4::Align::Start", "gtk4::Align::Start"),
+                Some("top-trailing") => ("gtk4::Align::End", "gtk4::Align::Start"),
+                Some("bottom-leading") => ("gtk4::Align::Start", "gtk4::Align::End"),
+                Some("bottom-trailing") => ("gtk4::Align::End", "gtk4::Align::End"),
+                _ => ("gtk4::Align::Center", "gtk4::Align::Center"),
+            };
+            let _ = writeln!(out, "{pad}{var}.set_halign({halign});");
+            let _ = writeln!(out, "{pad}{var}.set_valign({valign});");
+            emit_gtk_size_request_indented(out, ctx.app, node, &var, &pad)?;
+            let child_layout = GtkParentLayout::default();
+            for child in &node.children {
+                let child_var = emit_gtk_dynamic_widget(
+                    out,
+                    ctx,
+                    child,
+                    env,
+                    state_set,
+                    child_layout,
+                    key_vars,
+                    indent,
+                    reads_state,
+                )?;
+                let _ = writeln!(out, "{pad}{var}.append(&{child_var});");
+            }
+            var
+        }
+        ViewKind::Text => {
+            let var = ctx.next_var("label", node_id);
+            let val_prop = node
+                .prop("value")
+                .ok_or_else(|| CompileError::Internal("text node missing :value".to_string()))?;
+            let icon_opt = prop_icon(node);
+            let is_empty_static =
+                matches!(&val_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty());
+
+            if let Some(icon_name) = icon_opt
+                && is_empty_static
+            {
+                ctx.uses_icons = true;
+                let icon_px = resolve_i32_dimension(ctx.app, node.prop("size"))?.unwrap_or(16);
+                let icon_var = format!("{var}_icon");
+                let _ = writeln!(
+                    out,
+                    "{pad}let {icon_var} = build_lucide_icon({}, {icon_px});",
+                    rust_string_literal(icon_name)
+                );
+                let _ = writeln!(out, "{pad}{icon_var}.set_widget_name({dyn_name});");
+                let _ = writeln!(
+                    out,
+                    "{pad}{icon_var}.add_css_class({});",
+                    rust_string_literal(&css_class)
+                );
+                emit_gtk_size_request_indented(out, ctx.app, node, &icon_var, &pad)?;
+                icon_var
+            } else {
+                match &val_prop.value {
+                    PropValue::Literal(LiteralValue::Str(s)) => {
+                        let _ = writeln!(
+                            out,
+                            "{pad}let {var} = gtk4::Label::new(Some({}));",
+                            rust_string_literal(s)
+                        );
+                    }
+                    PropValue::Expr { expr, .. } => {
+                        let expr_code = emit_rust_expr(
+                            expr,
+                            env,
+                            state_set,
+                            Some(&ValueType::String),
+                            true,
+                            &emit_ctx,
+                        )?;
+                        if expr_references_state(expr, state_set) {
+                            *reads_state = true;
+                        }
+                        let _ = writeln!(out, "{pad}let {var}_text = {expr_code};");
+                        let _ =
+                            writeln!(out, "{pad}let {var} = gtk4::Label::new(Some(&{var}_text));");
+                        if icon_opt.is_some() {
+                            let _ =
+                                writeln!(out, "{pad}{var}.set_visible(!{var}_text.is_empty());");
+                        }
+                    }
+                    _ => {
+                        return Err(CompileError::Internal(
+                            "invalid text :value property".to_string(),
+                        ));
+                    }
+                }
+                let _ = writeln!(out, "{pad}{var}.set_wrap(true);");
+                if let Some(align_kw) = prop_keyword(node, "align") {
+                    let (xalign, justify) = match align_kw {
+                        "leading" => ("0.0", "gtk4::Justification::Left"),
+                        "trailing" => ("1.0", "gtk4::Justification::Right"),
+                        _ => ("0.5", "gtk4::Justification::Center"),
+                    };
+                    let _ = writeln!(out, "{pad}{var}.set_xalign({xalign});");
+                    let _ = writeln!(out, "{pad}{var}.set_justify({justify});");
+                }
+
+                if let Some(icon_name) = icon_opt {
+                    ctx.uses_icons = true;
+                    let icon_px = resolve_i32_dimension(ctx.app, node.prop("size"))?.unwrap_or(16);
+                    let row_var = format!("{var}_row");
+                    let icon_var = format!("{var}_icon");
+                    let _ = writeln!(
+                        out,
+                        "{pad}let {row_var} = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);"
+                    );
+                    let _ = writeln!(out, "{pad}{row_var}.set_widget_name({dyn_name});");
+                    let _ = writeln!(
+                        out,
+                        "{pad}{row_var}.add_css_class({});",
+                        rust_string_literal(&css_class)
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{pad}let {icon_var} = build_lucide_icon({}, {icon_px});",
+                        rust_string_literal(icon_name)
+                    );
+                    let _ = writeln!(out, "{pad}{row_var}.append(&{icon_var});");
+                    let _ = writeln!(out, "{pad}{row_var}.append(&{var});");
+                    emit_gtk_size_request_indented(out, ctx.app, node, &row_var, &pad)?;
+                    row_var
+                } else {
+                    let _ = writeln!(out, "{pad}{var}.set_widget_name({dyn_name});");
+                    let _ = writeln!(
+                        out,
+                        "{pad}{var}.add_css_class({});",
+                        rust_string_literal(&css_class)
+                    );
+                    emit_gtk_size_request_indented(out, ctx.app, node, &var, &pad)?;
+                    var
+                }
+            }
+        }
+        ViewKind::Button => {
+            let var = ctx.next_var("button", node_id);
+            let label_prop = node
+                .prop("label")
+                .ok_or_else(|| CompileError::Internal("button node missing :label".to_string()))?;
+            if let Some(icon_name) = prop_icon(node) {
+                ctx.uses_icons = true;
+                let icon_px = resolve_i32_dimension(ctx.app, node.prop("size"))?.unwrap_or(16);
+                let is_empty_static =
+                    matches!(&label_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty());
+                let icon_var = format!("{var}_icon");
+                let _ = writeln!(out, "{pad}let {var} = gtk4::Button::new();");
+                let _ = writeln!(
+                    out,
+                    "{pad}let {icon_var} = build_lucide_icon({}, {icon_px});",
+                    rust_string_literal(icon_name)
+                );
+                if is_empty_static {
+                    let _ = writeln!(out, "{pad}{icon_var}.set_halign(gtk4::Align::Center);");
+                    let _ = writeln!(out, "{pad}{icon_var}.set_valign(gtk4::Align::Center);");
+                    let _ = writeln!(out, "{pad}{var}.set_child(Some(&{icon_var}));");
+                } else {
+                    let content_var = format!("{var}_content");
+                    let lbl_var = format!("{var}_label");
+                    let _ = writeln!(
+                        out,
+                        "{pad}let {content_var} = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);"
+                    );
+                    let _ = writeln!(out, "{pad}{content_var}.set_halign(gtk4::Align::Center);");
+                    let _ = writeln!(out, "{pad}{content_var}.set_valign(gtk4::Align::Center);");
+                    match &label_prop.value {
+                        PropValue::Literal(LiteralValue::Str(s)) => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}let {lbl_var} = gtk4::Label::new(Some({}));",
+                                rust_string_literal(s)
+                            );
+                        }
+                        PropValue::Expr { expr, .. } => {
+                            let expr_code = emit_rust_expr(
+                                expr,
+                                env,
+                                state_set,
+                                Some(&ValueType::String),
+                                true,
+                                &emit_ctx,
+                            )?;
+                            if expr_references_state(expr, state_set) {
+                                *reads_state = true;
+                            }
+                            let _ = writeln!(out, "{pad}let {lbl_var}_text = {expr_code};");
+                            let _ = writeln!(
+                                out,
+                                "{pad}let {lbl_var} = gtk4::Label::new(Some(&{lbl_var}_text));"
+                            );
+                            let _ = writeln!(
+                                out,
+                                "{pad}{lbl_var}.set_visible(!{lbl_var}_text.is_empty());"
+                            );
+                        }
+                        _ => {
+                            return Err(CompileError::Internal(
+                                "invalid button :label property".to_string(),
+                            ));
+                        }
+                    }
+                    let _ = writeln!(out, "{pad}{content_var}.append(&{icon_var});");
+                    let _ = writeln!(out, "{pad}{content_var}.append(&{lbl_var});");
+                    let _ = writeln!(out, "{pad}{var}.set_child(Some(&{content_var}));");
+                }
+            } else {
+                match &label_prop.value {
+                    PropValue::Literal(LiteralValue::Str(s)) => {
+                        let _ = writeln!(
+                            out,
+                            "{pad}let {var} = gtk4::Button::with_label({});",
+                            rust_string_literal(s)
+                        );
+                    }
+                    PropValue::Expr { expr, .. } => {
+                        let expr_code = emit_rust_expr(
+                            expr,
+                            env,
+                            state_set,
+                            Some(&ValueType::String),
+                            true,
+                            &emit_ctx,
+                        )?;
+                        if expr_references_state(expr, state_set) {
+                            *reads_state = true;
+                        }
+                        let _ = writeln!(out, "{pad}let {var}_text = {expr_code};");
+                        let _ = writeln!(
+                            out,
+                            "{pad}let {var} = gtk4::Button::with_label(&{var}_text);"
+                        );
+                    }
+                    _ => {
+                        return Err(CompileError::Internal(
+                            "invalid button :label property".to_string(),
+                        ));
+                    }
+                }
+            }
+            let _ = writeln!(out, "{pad}{var}.set_widget_name({dyn_name});");
+            let _ = writeln!(
+                out,
+                "{pad}{var}.add_css_class({});",
+                rust_string_literal(&css_class)
+            );
+            emit_gtk_size_request_indented(out, ctx.app, node, &var, &pad)?;
+
+            if let Some(tap) = node.prop("on-tap")
+                && let PropValue::ActionCall { name, args } = &tap.value
+            {
+                ctx.uses_sync_ui_slot = true;
+                let action_decl = ctx.actions.get(name.as_str()).copied();
+                let is_async = action_decl.is_some_and(action_is_async);
+                let action_fn = format!("action_{}", snake_case(name));
+                let mut pre_eval_args = Vec::with_capacity(args.len());
+                for (idx, arg) in args.iter().enumerate() {
+                    let expected = action_decl
+                        .and_then(|a| a.params.get(idx))
+                        .and_then(|p| p.ty.as_ref());
+                    let arg_ty = expected
+                        .cloned()
+                        .or_else(|| infer_expr_type(ctx.app, Some(ctx.screen), arg, env, expected));
+                    let is_copy = arg_ty.as_ref().is_some_and(is_rust_copy);
+                    let code = emit_rust_expr_coerced(arg, env, state_set, expected, &emit_ctx)?;
+                    if expr_references_state(arg, state_set) {
+                        *reads_state = true;
+                    }
+                    pre_eval_args.push((idx, code, is_copy));
+                }
+
+                let _ = writeln!(out, "{pad}{{");
+                let _ = writeln!(out, "{pad}    let state = Rc::clone(&state);");
+                let _ = writeln!(out, "{pad}    let sync_ui_slot = Rc::clone(&sync_ui_slot);");
+                for (idx, code, _) in &pre_eval_args {
+                    let _ = writeln!(out, "{pad}    let arg_{idx} = {code};");
+                }
+                let _ = writeln!(out, "{pad}    {var}.connect_clicked(move |_| {{");
+                let _ = writeln!(
+                    out,
+                    "{pad}        let sync_ui = sync_ui_slot.borrow().as_ref().cloned();"
+                );
+                let _ = writeln!(out, "{pad}        if let Some(sync_ui) = sync_ui {{");
+                let mut call_args = Vec::with_capacity(pre_eval_args.len());
+                for (idx, _, is_copy) in &pre_eval_args {
+                    if *is_copy {
+                        call_args.push(format!("arg_{idx}"));
+                    } else {
+                        call_args.push(format!("arg_{idx}.clone()"));
+                    }
+                }
+                if is_async {
+                    let mut full_args = vec!["Rc::clone(&state)".to_string(), "sync_ui".to_string()];
+                    full_args.extend(call_args);
+                    let _ = writeln!(
+                        out,
+                        "{pad}            {action_fn}({});",
+                        full_args.join(", ")
+                    );
+                } else {
+                    let mut full_args = vec!["&state".to_string(), "&sync_ui".to_string()];
+                    full_args.extend(call_args);
+                    let _ = writeln!(
+                        out,
+                        "{pad}            {action_fn}({});",
+                        full_args.join(", ")
+                    );
+                }
+                let _ = writeln!(out, "{pad}        }}");
+                let _ = writeln!(out, "{pad}    }});");
+                let _ = writeln!(out, "{pad}}}");
+            }
+            var
+        }
+        ViewKind::TextField => {
+            ctx.uses_sync_ui_slot = true;
+            *reads_state = true;
+            let var = ctx.next_var("entry", node_id);
+            let bind_prop = node
+                .prop("bind")
+                .ok_or_else(|| CompileError::Internal("text-field node missing :bind".to_string()))?;
+            let state_field = match &bind_prop.value {
+                PropValue::StateBind { name } => rust_ident(name),
+                _ => {
+                    return Err(CompileError::Internal(
+                        "text-field :bind must be a state binding".to_string(),
+                    ));
+                }
+            };
+
+            let _ = writeln!(out, "{pad}let {var} = gtk4::Entry::new();");
+            let _ = writeln!(out, "{pad}{var}.set_widget_name({dyn_name});");
+            let _ = writeln!(
+                out,
+                "{pad}{var}.add_css_class({});",
+                rust_string_literal(&css_class)
+            );
+            if let Some(ph) = node.prop("placeholder") {
+                match &ph.value {
+                    PropValue::Literal(LiteralValue::Str(s)) => {
+                        let _ = writeln!(
+                            out,
+                            "{pad}{var}.set_placeholder_text(Some({}));",
+                            rust_string_literal(s)
+                        );
+                    }
+                    PropValue::Expr { expr, .. } => {
+                        let expr_code = emit_rust_expr(
+                            expr,
+                            env,
+                            state_set,
+                            Some(&ValueType::String),
+                            true,
+                            &emit_ctx,
+                        )?;
+                        let _ = writeln!(out, "{pad}let {var}_ph = {expr_code};");
+                        let _ = writeln!(
+                            out,
+                            "{pad}{var}.set_placeholder_text(Some(&{var}_ph));"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(align_kw) = prop_keyword(node, "align") {
+                let xalign = match align_kw {
+                    "leading" => "0.0",
+                    "trailing" => "1.0",
+                    _ => "0.5",
+                };
+                let _ = writeln!(out, "{pad}{var}.set_alignment({xalign});");
+            }
+            emit_gtk_size_request_indented(out, ctx.app, node, &var, &pad)?;
+            let _ = writeln!(out, "{pad}{var}.set_text(&st.{state_field});");
+            let _ = writeln!(out, "{pad}{{");
+            let _ = writeln!(out, "{pad}    let state = Rc::clone(&state);");
+            let _ = writeln!(out, "{pad}    let sync_ui_slot = Rc::clone(&sync_ui_slot);");
+            let _ = writeln!(out, "{pad}    {var}.connect_changed(move |entry| {{");
+            let _ = writeln!(out, "{pad}        let next = entry.text().to_string();");
+            let _ = writeln!(
+                out,
+                "{pad}        if state.borrow().{state_field} != next {{"
+            );
+            let _ = writeln!(
+                out,
+                "{pad}            state.borrow_mut().{state_field} = next;"
+            );
+            let _ = writeln!(
+                out,
+                "{pad}            let sync_ui = sync_ui_slot.borrow().as_ref().cloned();"
+            );
+            let _ = writeln!(out, "{pad}            if let Some(sync_ui) = sync_ui {{");
+            let _ = writeln!(out, "{pad}                sync_ui();");
+            let _ = writeln!(out, "{pad}            }}");
+            let _ = writeln!(out, "{pad}        }}");
+            let _ = writeln!(out, "{pad}    }});");
+            let _ = writeln!(out, "{pad}}}");
+            var
+        }
+        ViewKind::If => {
+            let var = ctx.next_var("if_branch", node_id);
+            let cond = node
+                .condition
+                .as_ref()
+                .ok_or_else(|| CompileError::Internal("if view node missing condition".to_string()))?;
+            let cond_code = emit_rust_expr(
+                cond,
+                env,
+                state_set,
+                Some(&ValueType::Bool),
+                true,
+                &emit_ctx,
+            )?;
+            if expr_references_state(cond, state_set) {
+                *reads_state = true;
+            }
+            let inner_pad = "    ".repeat(indent + 1);
+            let _ = writeln!(out, "{pad}let {var}: gtk4::Widget = if {cond_code} {{");
+            let then_var = emit_gtk_dynamic_widget(
+                out,
+                ctx,
+                &node.children[0],
+                env,
+                state_set,
+                parent_layout,
+                key_vars,
+                indent + 1,
+                reads_state,
+            )?;
+            let _ = writeln!(out, "{inner_pad}{then_var}.upcast()");
+            let _ = writeln!(out, "{pad}}} else {{");
+            let else_var = emit_gtk_dynamic_widget(
+                out,
+                ctx,
+                &node.children[1],
+                env,
+                state_set,
+                parent_layout,
+                key_vars,
+                indent + 1,
+                reads_state,
+            )?;
+            let _ = writeln!(out, "{inner_pad}{else_var}.upcast()");
+            let _ = writeln!(out, "{pad}}};");
+            var
+        }
+        ViewKind::For => {
+            let var = ctx.next_var("for_box", node_id);
+            let for_loop = node.for_loop.as_ref().ok_or_else(|| {
+                CompileError::Internal("for view node missing for_loop".to_string())
+            })?;
+            let body = node.children.first().ok_or_else(|| {
+                CompileError::Internal("for view node missing body child".to_string())
+            })?;
+            let _ = writeln!(
+                out,
+                "{pad}let {var} = gtk4::Box::new({}, {});",
+                parent_layout.orientation, parent_layout.spacing
+            );
+            let _ = writeln!(out, "{pad}{var}.set_widget_name({dyn_name});");
+            emit_gtk_for_loop_body(
+                out,
+                ctx,
+                &var,
+                for_loop,
+                body,
+                env,
+                state_set,
+                parent_layout,
+                key_vars,
+                indent,
+                false,
+                reads_state,
+            )?;
             var
         }
     };
@@ -984,12 +2269,22 @@ fn emit_gtk_size_request(
     node: &ViewNode,
     var: &str,
 ) -> Result<(), CompileError> {
+    emit_gtk_size_request_indented(out, app, node, var, "    ")
+}
+
+fn emit_gtk_size_request_indented(
+    out: &mut String,
+    app: &App,
+    node: &ViewNode,
+    var: &str,
+    pad: &str,
+) -> Result<(), CompileError> {
     let width = resolve_i32_dimension(app, node.prop("width"))?;
     let height = resolve_i32_dimension(app, node.prop("height"))?;
     if width.is_some() || height.is_some() {
         let w = width.unwrap_or(-1);
         let h = height.unwrap_or(-1);
-        let _ = writeln!(out, "    {var}.set_size_request({w}, {h});");
+        let _ = writeln!(out, "{pad}{var}.set_size_request({w}, {h});");
     }
     Ok(())
 }
@@ -1000,6 +2295,7 @@ fn emit_rust_action_fn(
     struct_name: &str,
     state_types: &HashMap<&str, ValueType>,
     state_set: &HashSet<&str>,
+    ctx: &EmitCtx<'_>,
 ) -> Result<(), CompileError> {
     let is_async = action_is_async(action);
     let fn_name = format!("action_{}", snake_case(&action.name));
@@ -1017,20 +2313,20 @@ fn emit_rust_action_fn(
 
     for param in &action.params {
         let p_ident = rust_ident(&param.name);
-        let p_ty = param.ty.unwrap_or(ValueType::String);
+        let p_ty = param.ty.clone().unwrap_or(ValueType::String);
+        params_rs.push(format!("{p_ident}: {}", rust_type(&p_ty)));
         env.insert(param.name.as_str(), p_ty);
         local_state_set.remove(param.name.as_str());
-        params_rs.push(format!("{p_ident}: {}", rust_type(p_ty)));
     }
 
     let _ = writeln!(out, "fn {fn_name}({}) {{", params_rs.join(", "));
     if is_async {
         out.push_str("    gtk4::glib::MainContext::default().spawn_local(async move {\n");
-        emit_rust_stmt(out, &action.body, state_types, &env, &local_state_set, 2)?;
+        emit_rust_stmt(out, &action.body, state_types, &env, &local_state_set, ctx, 2)?;
         out.push_str("        sync_ui();\n");
         out.push_str("    });\n");
     } else {
-        emit_rust_stmt(out, &action.body, state_types, &env, &local_state_set, 1)?;
+        emit_rust_stmt(out, &action.body, state_types, &env, &local_state_set, ctx, 1)?;
         out.push_str("    sync_ui();\n");
     }
     out.push_str("}\n");
@@ -1043,20 +2339,21 @@ fn emit_rust_stmt(
     state_types: &HashMap<&str, ValueType>,
     env: &HashMap<&str, ValueType>,
     state_set: &HashSet<&str>,
+    ctx: &EmitCtx<'_>,
     indent: usize,
 ) -> Result<(), CompileError> {
     let pad = "    ".repeat(indent);
     match stmt {
         Stmt::Do { stmts, .. } => {
             for s in stmts {
-                emit_rust_stmt(out, s, state_types, env, state_set, indent)?;
+                emit_rust_stmt(out, s, state_types, env, state_set, ctx, indent)?;
             }
             Ok(())
         }
         Stmt::Set { target, value, .. } => {
             let field = rust_ident(target);
-            let expected = state_types.get(target.as_str()).copied();
-            let val_code = emit_rust_expr_coerced(value, env, state_set, expected)?;
+            let expected = state_types.get(target.as_str());
+            let val_code = emit_rust_expr_coerced(value, env, state_set, expected, ctx)?;
             if expr_references_state(value, state_set) {
                 let _ = writeln!(out, "{pad}let next_{field} = {{");
                 let _ = writeln!(out, "{pad}    let st = state.borrow();");
@@ -1069,7 +2366,7 @@ fn emit_rust_stmt(
             Ok(())
         }
         Stmt::Await { expr, .. } => {
-            emit_rust_cap_or_expr_stmt(out, expr, env, state_set, &pad)
+            emit_rust_cap_or_expr_stmt(out, expr, env, state_set, ctx, &pad)
         }
         Stmt::If {
             cond,
@@ -1077,7 +2374,14 @@ fn emit_rust_stmt(
             else_branch,
             ..
         } => {
-            let cond_code = emit_rust_expr(cond, env, state_set, true)?;
+            let cond_code = emit_rust_expr(
+                cond,
+                env,
+                state_set,
+                Some(&ValueType::Bool),
+                true,
+                ctx,
+            )?;
             if expr_references_state(cond, state_set) {
                 let _ = writeln!(out, "{pad}let cond = {{");
                 let _ = writeln!(out, "{pad}    let st = state.borrow();");
@@ -1087,15 +2391,126 @@ fn emit_rust_stmt(
             } else {
                 let _ = writeln!(out, "{pad}if {cond_code} {{");
             }
-            emit_rust_stmt(out, then_branch, state_types, env, state_set, indent + 1)?;
+            emit_rust_stmt(out, then_branch, state_types, env, state_set, ctx, indent + 1)?;
             if let Some(eb) = else_branch {
                 let _ = writeln!(out, "{pad}}} else {{");
-                emit_rust_stmt(out, eb, state_types, env, state_set, indent + 1)?;
+                emit_rust_stmt(out, eb, state_types, env, state_set, ctx, indent + 1)?;
             }
             let _ = writeln!(out, "{pad}}}");
             Ok(())
         }
-        Stmt::Expr(expr) => emit_rust_cap_or_expr_stmt(out, expr, env, state_set, &pad),
+        Stmt::Let { bindings, body, .. } => {
+            let _ = writeln!(out, "{pad}{{");
+            let mut local_env = env.clone();
+            let mut local_state_set = state_set.clone();
+            for b in bindings {
+                let b_ident = rust_ident(&b.name);
+                let b_ty = infer_expr_type(ctx.app, ctx.screen, &b.value, &local_env, None);
+                let val_code = emit_rust_expr(
+                    &b.value,
+                    &local_env,
+                    &local_state_set,
+                    b_ty.as_ref(),
+                    true,
+                    ctx,
+                )?;
+                if expr_references_state(&b.value, &local_state_set) {
+                    let _ = writeln!(out, "{pad}    let {b_ident} = {{");
+                    let _ = writeln!(out, "{pad}        let st = state.borrow();");
+                    let _ = writeln!(out, "{pad}        {val_code}");
+                    let _ = writeln!(out, "{pad}    }};");
+                } else {
+                    let _ = writeln!(out, "{pad}    let {b_ident} = {val_code};");
+                }
+                if let Some(ty) = b_ty {
+                    local_env.insert(b.name.as_str(), ty);
+                } else {
+                    local_env.remove(b.name.as_str());
+                }
+                local_state_set.remove(b.name.as_str());
+            }
+            emit_rust_stmt(
+                out,
+                body,
+                state_types,
+                &local_env,
+                &local_state_set,
+                ctx,
+                indent + 1,
+            )?;
+            let _ = writeln!(out, "{pad}}}");
+            Ok(())
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            let scrut_ty = infer_expr_type(ctx.app, ctx.screen, scrutinee, env, None).or_else(|| {
+                match scrutinee {
+                    Expr::None { .. } => disambiguate_option_arg(scrutinee, env, ctx),
+                    Expr::Ok(_, _) | Expr::Err(_, _) => {
+                        disambiguate_result_arg(scrutinee, env, ctx)
+                    }
+                    _ => None,
+                }
+            });
+            let scrut_code = emit_rust_expr(
+                scrutinee,
+                env,
+                state_set,
+                scrut_ty.as_ref(),
+                true,
+                ctx,
+            )?;
+            let is_str_scrut = scrut_ty == Some(ValueType::String)
+                || arms.iter().any(|a| matches!(a.pattern, Pattern::Str(_, _)));
+            let _ = writeln!(out, "{pad}{{");
+            if expr_references_state(scrutinee, state_set) {
+                let _ = writeln!(out, "{pad}    let __scrut = {{");
+                let _ = writeln!(out, "{pad}        let st = state.borrow();");
+                let _ = writeln!(out, "{pad}        {scrut_code}");
+                let _ = writeln!(out, "{pad}    }};");
+            } else {
+                let _ = writeln!(out, "{pad}    let __scrut = {scrut_code};");
+            }
+            if is_str_scrut {
+                let _ = writeln!(out, "{pad}    match __scrut.as_str() {{");
+            } else {
+                let _ = writeln!(out, "{pad}    match __scrut {{");
+            }
+            for arm in arms {
+                let mut arm_env = env.clone();
+                let mut arm_state_set = state_set.clone();
+                let (pat_code, str_binding_convert) = emit_rust_pattern(
+                    &arm.pattern,
+                    scrut_ty.as_ref(),
+                    is_str_scrut,
+                    &mut arm_env,
+                    Some(&mut arm_state_set),
+                    ctx.app,
+                );
+                let _ = writeln!(out, "{pad}        {pat_code} => {{");
+                if let Some(b_ident) = str_binding_convert {
+                    let _ = writeln!(
+                        out,
+                        "{pad}            let {b_ident} = String::from({b_ident});"
+                    );
+                }
+                emit_rust_stmt(
+                    out,
+                    &arm.body,
+                    state_types,
+                    &arm_env,
+                    &arm_state_set,
+                    ctx,
+                    indent + 3,
+                )?;
+                let _ = writeln!(out, "{pad}        }}");
+            }
+            let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{pad}}}");
+            Ok(())
+        }
+        Stmt::Expr(expr) => emit_rust_cap_or_expr_stmt(out, expr, env, state_set, ctx, &pad),
     }
 }
 
@@ -1104,6 +2519,7 @@ fn emit_rust_cap_or_expr_stmt(
     expr: &Expr,
     env: &HashMap<&str, ValueType>,
     state_set: &HashSet<&str>,
+    ctx: &EmitCtx<'_>,
     pad: &str,
 ) -> Result<(), CompileError> {
     if let Expr::CallCapability {
@@ -1113,7 +2529,14 @@ fn emit_rust_cap_or_expr_stmt(
         let arg0 = args.first().ok_or_else(|| {
             CompileError::Internal(format!("capability '{capability}' requires 1 argument"))
         })?;
-        let arg_code = emit_rust_expr(arg0, env, state_set, true)?;
+        let arg_code = emit_rust_expr(
+            arg0,
+            env,
+            state_set,
+            Some(&ValueType::String),
+            true,
+            ctx,
+        )?;
         if expr_references_state(arg0, state_set) {
             let _ = writeln!(out, "{pad}let cap_arg = {{");
             let _ = writeln!(out, "{pad}    let st = state.borrow();");
@@ -1144,7 +2567,7 @@ fn emit_rust_cap_or_expr_stmt(
         return Ok(());
     }
 
-    let code = emit_rust_expr(expr, env, state_set, true)?;
+    let code = emit_rust_expr(expr, env, state_set, None, true, ctx)?;
     if expr_references_state(expr, state_set) {
         let _ = writeln!(out, "{pad}let _ = {{");
         let _ = writeln!(out, "{pad}    let st = state.borrow();");
@@ -1156,18 +2579,223 @@ fn emit_rust_cap_or_expr_stmt(
     Ok(())
 }
 
+fn pattern_binding_name(pattern: &Pattern) -> Option<&str> {
+    match pattern {
+        Pattern::Binding(name, _) => Some(name.as_str()),
+        Pattern::Some { inner, .. } | Pattern::Ok { inner, .. } | Pattern::Err { inner, .. } => {
+            inner.binding_name()
+        }
+        Pattern::EnumVariant { payload, .. } => payload.as_ref().and_then(|p| p.binding_name()),
+        Pattern::Wildcard(_)
+        | Pattern::Int(_, _)
+        | Pattern::Bool(_, _)
+        | Pattern::Str(_, _)
+        | Pattern::None(_) => None,
+    }
+}
+
+fn emit_rust_pattern<'a>(
+    pattern: &'a Pattern,
+    scrut_ty: Option<&ValueType>,
+    is_str_scrut: bool,
+    arm_env: &mut HashMap<&'a str, ValueType>,
+    arm_state_set: Option<&mut HashSet<&'a str>>,
+    app: &App,
+) -> (String, Option<String>) {
+    match pattern {
+        Pattern::Wildcard(_) => ("_".to_string(), None),
+        Pattern::Binding(name, _) => {
+            let ident = rust_ident(name);
+            if let Some(ty) = scrut_ty {
+                arm_env.insert(name.as_str(), ty.clone());
+            } else {
+                arm_env.remove(name.as_str());
+            }
+            if let Some(ss) = arm_state_set {
+                ss.remove(name.as_str());
+            }
+            let convert = if is_str_scrut {
+                Some(ident.clone())
+            } else {
+                None
+            };
+            (ident, convert)
+        }
+        Pattern::Int(i, _) => (i.to_string(), None),
+        Pattern::Bool(b, _) => (b.to_string(), None),
+        Pattern::Str(s, _) => (rust_string_literal(s), None),
+        Pattern::None(_) => ("None".to_string(), None),
+        Pattern::Some { inner, .. } => {
+            let pat = match inner.binding_name() {
+                Some(name) => {
+                    if let Some(ValueType::Option(t)) = scrut_ty {
+                        arm_env.insert(name, (**t).clone());
+                    } else {
+                        arm_env.remove(name);
+                    }
+                    if let Some(ss) = arm_state_set {
+                        ss.remove(name);
+                    }
+                    format!("Some({})", rust_ident(name))
+                }
+                None => "Some(_)".to_string(),
+            };
+            (pat, None)
+        }
+        Pattern::Ok { inner, .. } => {
+            let pat = match inner.binding_name() {
+                Some(name) => {
+                    if let Some(ValueType::Result { ok, .. }) = scrut_ty {
+                        arm_env.insert(name, (**ok).clone());
+                    } else {
+                        arm_env.remove(name);
+                    }
+                    if let Some(ss) = arm_state_set {
+                        ss.remove(name);
+                    }
+                    format!("Ok({})", rust_ident(name))
+                }
+                None => "Ok(_)".to_string(),
+            };
+            (pat, None)
+        }
+        Pattern::Err { inner, .. } => {
+            let pat = match inner.binding_name() {
+                Some(name) => {
+                    if let Some(ValueType::Result { err, .. }) = scrut_ty {
+                        arm_env.insert(name, (**err).clone());
+                    } else {
+                        arm_env.remove(name);
+                    }
+                    if let Some(ss) = arm_state_set {
+                        ss.remove(name);
+                    }
+                    format!("Err({})", rust_ident(name))
+                }
+                None => "Err(_)".to_string(),
+            };
+            (pat, None)
+        }
+        Pattern::EnumVariant {
+            enum_name,
+            variant,
+            payload,
+            ..
+        } => {
+            let enum_ty = pascal_case(enum_name);
+            let var_name = pascal_case(variant);
+            let payload_ty = app
+                .find_enum(enum_name)
+                .and_then(|e| e.find_variant(variant))
+                .and_then(|v| v.payload.as_ref());
+            let pat = match payload {
+                None => format!("{enum_ty}::{var_name}"),
+                Some(pp) => match pp.binding_name() {
+                    Some(name) => {
+                        if let Some(p_ty) = payload_ty {
+                            arm_env.insert(name, p_ty.clone());
+                        } else {
+                            arm_env.remove(name);
+                        }
+                        if let Some(ss) = arm_state_set {
+                            ss.remove(name);
+                        }
+                        format!("{enum_ty}::{var_name}({})", rust_ident(name))
+                    }
+                    None => format!("{enum_ty}::{var_name}(_)"),
+                },
+            };
+            (pat, None)
+        }
+    }
+}
+
 fn expr_references_state(expr: &Expr, state_set: &HashSet<&str>) -> bool {
     match expr {
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::None { .. } => false,
         Expr::Var(name, _) => state_set.contains(name.as_str()),
+        Expr::ListLiteral { items, .. } => items.iter().any(|i| expr_references_state(i, state_set)),
+        Expr::RecordConstruct { fields, .. } => fields
+            .iter()
+            .any(|f| expr_references_state(&f.value, state_set)),
+        Expr::FieldAccess { target, .. } => expr_references_state(target, state_set),
+        Expr::RecordUpdate { base, updates, .. } => {
+            expr_references_state(base, state_set)
+                || updates
+                    .iter()
+                    .any(|u| expr_references_state(&u.value, state_set))
+        }
+        Expr::EnumConstruct { payload, .. } => payload
+            .as_deref()
+            .is_some_and(|p| expr_references_state(p, state_set)),
+        Expr::Some(inner, _) | Expr::Ok(inner, _) | Expr::Err(inner, _) => {
+            expr_references_state(inner, state_set)
+        }
+        Expr::Let { bindings, body, .. } => {
+            let mut inner_state = state_set.clone();
+            for b in bindings {
+                if expr_references_state(&b.value, &inner_state) {
+                    return true;
+                }
+                inner_state.remove(b.name.as_str());
+            }
+            expr_references_state(body, &inner_state)
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            if expr_references_state(scrutinee, state_set) {
+                return true;
+            }
+            arms.iter().any(|arm| {
+                let mut arm_state = state_set.clone();
+                if let Some(bound) = pattern_binding_name(&arm.pattern) {
+                    arm_state.remove(bound);
+                }
+                expr_references_state(&arm.body, &arm_state)
+            })
+        }
+        Expr::Lambda { params, body, .. } => {
+            let mut inner_state = state_set.clone();
+            for p in params {
+                inner_state.remove(p.name.as_str());
+            }
+            expr_references_state(body, &inner_state)
+        }
         Expr::Unary { expr, .. } => expr_references_state(expr, state_set),
         Expr::Binary { left, right, .. } => {
             expr_references_state(left, state_set) || expr_references_state(right, state_set)
         }
-        Expr::StrConcat { args, .. }
-        | Expr::CallCapability { args, .. }
-        | Expr::CallUnknown { args, .. } => {
+        Expr::StrConcat { args, .. } | Expr::CallCapability { args, .. } => {
             args.iter().any(|a| expr_references_state(a, state_set))
         }
+        Expr::Call { name, args, .. } => match name.as_str() {
+            "map" | "filter" | "find" | "any?" | "all?" | "sort-by" | "sort-by-desc"
+            | "map-ok" | "map-err" | "map-some" | "and-then" => {
+                args.first()
+                    .is_some_and(|a| expr_references_state(a, state_set))
+                    || args.get(1).is_some_and(|cb| match cb {
+                        Expr::Var(_, _) => false,
+                        other => expr_references_state(other, state_set),
+                    })
+            }
+            "fold" => {
+                args.first()
+                    .is_some_and(|a| expr_references_state(a, state_set))
+                    || args
+                        .get(1)
+                        .is_some_and(|a| expr_references_state(a, state_set))
+                    || args.get(2).is_some_and(|cb| match cb {
+                        Expr::Var(_, _) => false,
+                        other => expr_references_state(other, state_set),
+                    })
+            }
+            _ => args.iter().any(|a| expr_references_state(a, state_set)),
+        },
         Expr::If {
             cond,
             then_expr,
@@ -1178,7 +2806,6 @@ fn expr_references_state(expr: &Expr, state_set: &HashSet<&str>) -> bool {
                 || expr_references_state(then_expr, state_set)
                 || expr_references_state(else_expr, state_set)
         }
-        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) => false,
     }
 }
 
@@ -1267,23 +2894,28 @@ fn emit_rust_expr_coerced(
     expr: &Expr,
     env: &HashMap<&str, ValueType>,
     state_set: &HashSet<&str>,
-    expected: Option<ValueType>,
+    expected: Option<&ValueType>,
+    ctx: &EmitCtx<'_>,
 ) -> Result<String, CompileError> {
-    let code = emit_rust_expr(expr, env, state_set, true)?;
-    if expected == Some(ValueType::Float) && infer_expr_type(expr, env) == Some(ValueType::Int) {
-        if matches!(expr, Expr::Int(_, _)) {
-            return Ok(format!("{code}.0"));
+    if expected == Some(&ValueType::Float)
+        && infer_expr_type(ctx.app, ctx.screen, expr, env, None) == Some(ValueType::Int)
+    {
+        if let Expr::Int(i, _) = expr {
+            return Ok(format!("{i}.0"));
         }
+        let code = emit_rust_expr(expr, env, state_set, None, true, ctx)?;
         return Ok(format!("({code}) as f64"));
     }
-    Ok(code)
+    emit_rust_expr(expr, env, state_set, expected, true, ctx)
 }
 
 fn emit_rust_expr(
     expr: &Expr,
     env: &HashMap<&str, ValueType>,
     state_set: &HashSet<&str>,
+    expected: Option<&ValueType>,
     top_level: bool,
+    ctx: &EmitCtx<'_>,
 ) -> Result<String, CompileError> {
     match expr {
         Expr::Int(i, _) => Ok(i.to_string()),
@@ -1292,21 +2924,283 @@ fn emit_rust_expr(
         Expr::Str(s, _) => Ok(format!("String::from({})", rust_string_literal(s))),
         Expr::Var(name, _) => {
             let ident = rust_ident(name);
-            let is_string = env.get(name.as_str()).copied() == Some(ValueType::String);
+            let is_copy = env.get(name.as_str()).is_some_and(is_rust_copy);
             if state_set.contains(name.as_str()) {
-                if is_string {
-                    Ok(format!("st.{ident}.clone()"))
-                } else {
+                if is_copy {
                     Ok(format!("st.{ident}"))
+                } else {
+                    Ok(format!("st.{ident}.clone()"))
                 }
-            } else if is_string {
-                Ok(format!("{ident}.clone()"))
-            } else {
+            } else if is_copy {
                 Ok(ident)
+            } else {
+                Ok(format!("{ident}.clone()"))
             }
         }
+        Expr::ListLiteral { items, elem_ty, .. } => {
+            let inferred_list = if elem_ty.is_none() && expected.is_none() && !items.is_empty() {
+                infer_expr_type(ctx.app, ctx.screen, expr, env, None)
+            } else {
+                None
+            };
+            let resolved_elem = elem_ty
+                .as_ref()
+                .or_else(|| match expected {
+                    Some(ValueType::List(inner)) => Some(inner.as_ref()),
+                    _ => None,
+                })
+                .or_else(|| match inferred_list.as_ref() {
+                    Some(ValueType::List(inner)) => Some(inner.as_ref()),
+                    _ => None,
+                });
+            if items.is_empty() {
+                if let Some(et) = resolved_elem {
+                    return Ok(format!("Vec::<{}>::new()", rust_type(et)));
+                }
+                return Ok("Vec::new()".to_string());
+            }
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(emit_rust_expr_coerced(
+                    item,
+                    env,
+                    state_set,
+                    resolved_elem,
+                    ctx,
+                )?);
+            }
+            Ok(format!("vec![{}]", parts.join(", ")))
+        }
+        Expr::RecordConstruct {
+            type_name, fields, ..
+        } => {
+            let rec = ctx.app.find_record(type_name).ok_or_else(|| {
+                CompileError::Internal(format!("unknown record '{type_name}'"))
+            })?;
+            let field_map: HashMap<&str, &Expr> = fields
+                .iter()
+                .map(|f| (f.name.as_str(), &f.value))
+                .collect();
+            let mut parts = Vec::with_capacity(rec.fields.len());
+            for f_decl in &rec.fields {
+                let val_expr = field_map.get(f_decl.name.as_str()).ok_or_else(|| {
+                    CompileError::Internal(format!(
+                        "missing field '{}' on record '{type_name}'",
+                        f_decl.name
+                    ))
+                })?;
+                let val_code =
+                    emit_rust_expr_coerced(val_expr, env, state_set, Some(&f_decl.ty), ctx)?;
+                parts.push(format!("{}: {val_code}", rust_ident(&f_decl.name)));
+            }
+            let ty_name = pascal_case(&rec.name);
+            let s = if parts.is_empty() {
+                format!("{ty_name} {{}}")
+            } else {
+                format!("{ty_name} {{ {} }}", parts.join(", "))
+            };
+            Ok(if top_level { s } else { format!("({s})") })
+        }
+        Expr::FieldAccess { target, field, .. } => {
+            let t_code = emit_rust_expr(target, env, state_set, None, false, ctx)?;
+            Ok(format!("{t_code}.{}", rust_ident(field)))
+        }
+        Expr::RecordUpdate { base, updates, .. } => {
+            let base_ty = infer_expr_type(ctx.app, ctx.screen, base, env, expected);
+            let rec = match &base_ty {
+                Some(ValueType::Named(n)) => ctx.app.find_record(n),
+                _ => None,
+            };
+            let base_code = emit_rust_expr(base, env, state_set, base_ty.as_ref(), true, ctx)?;
+            let mut stmts = vec![format!("let mut __r = {base_code};")];
+            for u in updates {
+                let f_ty = rec.and_then(|r| r.find_field(&u.name)).map(|f| &f.ty);
+                let val_code = emit_rust_expr_coerced(&u.value, env, state_set, f_ty, ctx)?;
+                stmts.push(format!("__r.{} = {val_code};", rust_ident(&u.name)));
+            }
+            stmts.push("__r".to_string());
+            Ok(format!("{{ {} }}", stmts.join(" ")))
+        }
+        Expr::EnumConstruct {
+            enum_name,
+            variant,
+            payload,
+            ..
+        } => {
+            let en = ctx.app.find_enum(enum_name).ok_or_else(|| {
+                CompileError::Internal(format!("unknown enum '{enum_name}'"))
+            })?;
+            let v_decl = en.find_variant(variant).ok_or_else(|| {
+                CompileError::Internal(format!("unknown variant '{enum_name}/{variant}'"))
+            })?;
+            let ty_ident = pascal_case(&en.name);
+            let var_ident = pascal_case(&v_decl.name);
+            match (&v_decl.payload, payload) {
+                (None, None) => Ok(format!("{ty_ident}::{var_ident}")),
+                (Some(p_ty), Some(p_expr)) => {
+                    let p_code =
+                        emit_rust_expr_coerced(p_expr, env, state_set, Some(p_ty), ctx)?;
+                    Ok(format!("{ty_ident}::{var_ident}({p_code})"))
+                }
+                _ => Err(CompileError::Internal(format!(
+                    "enum payload mismatch for '{enum_name}/{variant}'"
+                ))),
+            }
+        }
+        Expr::Some(inner, _) => {
+            let exp_inner = match expected {
+                Some(ValueType::Option(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let inner_code = emit_rust_expr_coerced(inner, env, state_set, exp_inner, ctx)?;
+            Ok(format!("Some({inner_code})"))
+        }
+        Expr::None { ty, .. } => {
+            let inner = ty.as_ref().or_else(|| match expected {
+                Some(ValueType::Option(t)) => Some(t.as_ref()),
+                _ => None,
+            });
+            match inner {
+                Some(t) => Ok(format!("None::<{}>", rust_type(t))),
+                None => Ok("None".to_string()),
+            }
+        }
+        Expr::Ok(inner, _) => {
+            let (exp_ok, exp_err) = match expected {
+                Some(ValueType::Result { ok, err }) => (Some(ok.as_ref()), Some(err.as_ref())),
+                _ => (None, None),
+            };
+            let inner_code = emit_rust_expr_coerced(inner, env, state_set, exp_ok, ctx)?;
+            let ok_ty = exp_ok
+                .cloned()
+                .or_else(|| infer_expr_type(ctx.app, ctx.screen, inner, env, None));
+            match (ok_ty, exp_err) {
+                (Some(ot), Some(et)) => Ok(format!(
+                    "Ok::<{}, {}>({inner_code})",
+                    rust_type(&ot),
+                    rust_type(et)
+                )),
+                _ => Ok(format!("Ok({inner_code})")),
+            }
+        }
+        Expr::Err(inner, _) => {
+            let (exp_ok, exp_err) = match expected {
+                Some(ValueType::Result { ok, err }) => (Some(ok.as_ref()), Some(err.as_ref())),
+                _ => (None, None),
+            };
+            let inner_code = emit_rust_expr_coerced(inner, env, state_set, exp_err, ctx)?;
+            let err_ty = exp_err
+                .cloned()
+                .or_else(|| infer_expr_type(ctx.app, ctx.screen, inner, env, None));
+            match (exp_ok, err_ty) {
+                (Some(ot), Some(et)) => Ok(format!(
+                    "Err::<{}, {}>({inner_code})",
+                    rust_type(ot),
+                    rust_type(&et)
+                )),
+                _ => Ok(format!("Err({inner_code})")),
+            }
+        }
+        Expr::Let { bindings, body, .. } => {
+            let mut local_env = env.clone();
+            let mut local_state_set = state_set.clone();
+            let mut stmts = Vec::with_capacity(bindings.len() + 1);
+            for b in bindings {
+                let b_ty = infer_expr_type(ctx.app, ctx.screen, &b.value, &local_env, None);
+                let b_code = emit_rust_expr(
+                    &b.value,
+                    &local_env,
+                    &local_state_set,
+                    b_ty.as_ref(),
+                    true,
+                    ctx,
+                )?;
+                stmts.push(format!("let {} = {b_code};", rust_ident(&b.name)));
+                if let Some(ty) = b_ty {
+                    local_env.insert(b.name.as_str(), ty);
+                } else {
+                    local_env.remove(b.name.as_str());
+                }
+                local_state_set.remove(b.name.as_str());
+            }
+            let body_code =
+                emit_rust_expr_coerced(body, &local_env, &local_state_set, expected, ctx)?;
+            stmts.push(body_code);
+            Ok(format!("{{ {} }}", stmts.join(" ")))
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            let scrut_ty = infer_expr_type(ctx.app, ctx.screen, scrutinee, env, None).or_else(|| {
+                match scrutinee.as_ref() {
+                    Expr::None { .. } => disambiguate_option_arg(scrutinee, env, ctx),
+                    Expr::Ok(_, _) | Expr::Err(_, _) => {
+                        disambiguate_result_arg(scrutinee, env, ctx)
+                    }
+                    _ => None,
+                }
+            });
+            let scrut_code = emit_rust_expr(
+                scrutinee,
+                env,
+                state_set,
+                scrut_ty.as_ref(),
+                true,
+                ctx,
+            )?;
+            let is_str_scrut = scrut_ty == Some(ValueType::String)
+                || arms.iter().any(|a| matches!(a.pattern, Pattern::Str(_, _)));
+            let ret_ty = expected
+                .cloned()
+                .or_else(|| infer_expr_type(ctx.app, ctx.screen, expr, env, expected));
+            let mut arm_codes = Vec::with_capacity(arms.len());
+            for arm in arms {
+                let mut arm_env = env.clone();
+                let mut arm_state_set = state_set.clone();
+                let (pat_code, str_binding_convert) = emit_rust_pattern(
+                    &arm.pattern,
+                    scrut_ty.as_ref(),
+                    is_str_scrut,
+                    &mut arm_env,
+                    Some(&mut arm_state_set),
+                    ctx.app,
+                );
+                let body_code = emit_rust_expr_coerced(
+                    &arm.body,
+                    &arm_env,
+                    &arm_state_set,
+                    ret_ty.as_ref(),
+                    ctx,
+                )?;
+                if let Some(b_ident) = str_binding_convert {
+                    arm_codes.push(format!(
+                        "{pat_code} => {{ let {b_ident} = String::from({b_ident}); {body_code} }}"
+                    ));
+                } else {
+                    arm_codes.push(format!("{pat_code} => {body_code}"));
+                }
+            }
+            if is_str_scrut {
+                Ok(format!(
+                    "{{ let __scrut = {scrut_code}; match __scrut.as_str() {{ {} }} }}",
+                    arm_codes.join(", ")
+                ))
+            } else {
+                Ok(format!(
+                    "{{ let __scrut = {scrut_code}; match __scrut {{ {} }} }}",
+                    arm_codes.join(", ")
+                ))
+            }
+        }
+        Expr::Lambda { .. } => Err(CompileError::Internal(
+            "inline lambda cannot appear outside higher-order pure call".to_string(),
+        )),
         Expr::Unary { op, expr, .. } => {
-            let inner = emit_rust_expr(expr, env, state_set, false)?;
+            let inner_exp = match op {
+                UnaryOp::Not => Some(&ValueType::Bool),
+                UnaryOp::Neg => None,
+            };
+            let inner = emit_rust_expr(expr, env, state_set, inner_exp, false, ctx)?;
             let s = match op {
                 UnaryOp::Not => format!("!{inner}"),
                 UnaryOp::Neg => format!("-{inner}"),
@@ -1316,15 +3210,79 @@ fn emit_rust_expr(
         Expr::Binary {
             op, left, right, ..
         } => {
-            let lt = infer_expr_type(left, env);
-            let rt = infer_expr_type(right, env);
+            let lt_raw = infer_expr_type(ctx.app, ctx.screen, left, env, None);
+            let rt = infer_expr_type(ctx.app, ctx.screen, right, env, lt_raw.as_ref());
+            let lt = lt_raw
+                .or_else(|| infer_expr_type(ctx.app, ctx.screen, left, env, rt.as_ref()));
             let promote_float = matches!(
-                (lt, rt),
+                (&lt, &rt),
                 (Some(ValueType::Int), Some(ValueType::Float))
                     | (Some(ValueType::Float), Some(ValueType::Int))
             );
-            let mut l_code = emit_rust_expr(left, env, state_set, false)?;
-            let mut r_code = emit_rust_expr(right, env, state_set, false)?;
+            let fallback_eq = if matches!(op, BinaryOp::Eq | BinaryOp::Neq)
+                && lt.is_none()
+                && rt.is_none()
+            {
+                if matches!(left.as_ref(), Expr::None { .. })
+                    && matches!(right.as_ref(), Expr::None { .. })
+                {
+                    Some(ValueType::Option(Box::new(ValueType::Unit)))
+                } else if matches!(
+                    left.as_ref(),
+                    Expr::ListLiteral { items, .. } if items.is_empty()
+                ) && matches!(
+                    right.as_ref(),
+                    Expr::ListLiteral { items, .. } if items.is_empty()
+                ) {
+                    Some(ValueType::List(Box::new(ValueType::Unit)))
+                } else {
+                    match (left.as_ref(), right.as_ref()) {
+                        (Expr::Ok(a, _), Expr::Ok(b, _)) => {
+                            let ok_t = infer_expr_type(ctx.app, ctx.screen, a, env, None)
+                                .or_else(|| infer_expr_type(ctx.app, ctx.screen, b, env, None))
+                                .unwrap_or(ValueType::Unit);
+                            Some(ValueType::Result {
+                                ok: Box::new(ok_t),
+                                err: Box::new(ValueType::Unit),
+                            })
+                        }
+                        (Expr::Err(a, _), Expr::Err(b, _)) => {
+                            let err_t = infer_expr_type(ctx.app, ctx.screen, a, env, None)
+                                .or_else(|| infer_expr_type(ctx.app, ctx.screen, b, env, None))
+                                .unwrap_or(ValueType::Unit);
+                            Some(ValueType::Result {
+                                ok: Box::new(ValueType::Unit),
+                                err: Box::new(err_t),
+                            })
+                        }
+                        (Expr::Ok(a, _), Expr::Err(b, _)) | (Expr::Err(b, _), Expr::Ok(a, _)) => {
+                            let ok_t = infer_expr_type(ctx.app, ctx.screen, a, env, None)
+                                .unwrap_or(ValueType::Unit);
+                            let err_t = infer_expr_type(ctx.app, ctx.screen, b, env, None)
+                                .unwrap_or(ValueType::Unit);
+                            Some(ValueType::Result {
+                                ok: Box::new(ok_t),
+                                err: Box::new(err_t),
+                            })
+                        }
+                        _ => None,
+                    }
+                }
+            } else {
+                None
+            };
+            let (l_exp, r_exp) = match op {
+                BinaryOp::And | BinaryOp::Or => {
+                    (Some(&ValueType::Bool), Some(&ValueType::Bool))
+                }
+                _ if promote_float => (lt.as_ref(), rt.as_ref()),
+                _ => (
+                    lt.as_ref().or(rt.as_ref()).or(fallback_eq.as_ref()),
+                    rt.as_ref().or(lt.as_ref()).or(fallback_eq.as_ref()),
+                ),
+            };
+            let mut l_code = emit_rust_expr(left, env, state_set, l_exp, false, ctx)?;
+            let mut r_code = emit_rust_expr(right, env, state_set, r_exp, false, ctx)?;
             if promote_float {
                 if lt == Some(ValueType::Int) {
                     l_code = format!("({l_code} as f64)");
@@ -1338,6 +3296,7 @@ fn emit_rust_expr(
                 BinaryOp::Sub => "-",
                 BinaryOp::Mul => "*",
                 BinaryOp::Div => "/",
+                BinaryOp::Mod => "%",
                 BinaryOp::Eq => "==",
                 BinaryOp::Neq => "!=",
                 BinaryOp::Lt => "<",
@@ -1361,7 +3320,7 @@ fn emit_rust_expr(
                     Expr::Str(s, _) => push_rust_format_escaped(&mut template, s),
                     other => {
                         template.push_str("{}");
-                        fmt_args.push(emit_rust_expr(other, env, state_set, true)?);
+                        fmt_args.push(emit_rust_expr(other, env, state_set, None, true, ctx)?);
                     }
                 }
             }
@@ -1381,9 +3340,12 @@ fn emit_rust_expr(
             else_expr,
             ..
         } => {
-            let c = emit_rust_expr(cond, env, state_set, true)?;
-            let t = emit_rust_expr(then_expr, env, state_set, true)?;
-            let e = emit_rust_expr(else_expr, env, state_set, true)?;
+            let branch_ty = expected
+                .cloned()
+                .or_else(|| infer_expr_type(ctx.app, ctx.screen, expr, env, expected));
+            let c = emit_rust_expr(cond, env, state_set, Some(&ValueType::Bool), true, ctx)?;
+            let t = emit_rust_expr_coerced(then_expr, env, state_set, branch_ty.as_ref(), ctx)?;
+            let e = emit_rust_expr_coerced(else_expr, env, state_set, branch_ty.as_ref(), ctx)?;
             let s = format!("if {c} {{ {t} }} else {{ {e} }}");
             Ok(if top_level { s } else { format!("({s})") })
         }
@@ -1393,118 +3355,1200 @@ fn emit_rust_expr(
             let arg0 = args.first().ok_or_else(|| {
                 CompileError::Internal(format!("capability '{capability}' requires 1 argument"))
             })?;
-            let arg_code = emit_rust_expr(arg0, env, state_set, true)?;
+            let arg_code = emit_rust_expr(
+                arg0,
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
             match capability.as_str() {
-                "clipboard/copy" => Ok(format!("capabilities::clipboard_copy(&({arg_code}))")),
-                "haptics/impact" => Ok(format!("capabilities::haptics_impact(&({arg_code}))")),
+                "clipboard/copy" => Ok(format!("capabilities::clipboard_copy(&{arg_code})")),
+                "haptics/impact" => Ok(format!("capabilities::haptics_impact(&{arg_code})")),
                 "biometrics/authenticate" => {
-                    Ok(format!("capabilities::biometrics_authenticate(&({arg_code}))"))
+                    Ok(format!("capabilities::biometrics_authenticate(&{arg_code})"))
                 }
                 other => Err(CompileError::Internal(format!(
                     "unsupported capability '{other}' for gtk4 target"
                 ))),
             }
         }
-        Expr::CallUnknown { name, .. } => Err(CompileError::Internal(format!(
-            "unknown function '{name}' cannot be compiled"
-        ))),
+        Expr::Call { name, args, .. } => {
+            if is_builtin_pure_fn(name) {
+                emit_builtin_rust(expr, name, args, env, state_set, expected, top_level, ctx)
+            } else if let Some((scope, f_decl)) = ctx.app.resolve_function(ctx.screen, name) {
+                let mut call_args = Vec::with_capacity(args.len());
+                for (arg, param) in args.iter().zip(f_decl.params.iter()) {
+                    call_args.push(emit_rust_expr_coerced(
+                        arg,
+                        env,
+                        state_set,
+                        Some(&param.ty),
+                        ctx,
+                    )?);
+                }
+                let callee = rust_fn_ref(scope, &f_decl.name, ctx.screen.is_some());
+                Ok(format!("{callee}({})", call_args.join(", ")))
+            } else {
+                Err(CompileError::Internal(format!(
+                    "unknown function '{name}' cannot be compiled"
+                )))
+            }
+        }
     }
 }
 
-fn infer_expr_type(expr: &Expr, env: &HashMap<&str, ValueType>) -> Option<ValueType> {
-    match expr {
-        Expr::Int(_, _) => Some(ValueType::Int),
-        Expr::Float(_, _) => Some(ValueType::Float),
-        Expr::Bool(_, _) => Some(ValueType::Bool),
-        Expr::Str(_, _) | Expr::StrConcat { .. } => Some(ValueType::String),
-        Expr::Var(name, _) => env.get(name.as_str()).copied(),
-        Expr::Unary { op, expr, .. } => match op {
-            UnaryOp::Not => Some(ValueType::Bool),
-            UnaryOp::Neg => infer_expr_type(expr, env),
-        },
-        Expr::Binary {
-            op, left, right, ..
-        } => match op {
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
-                match (infer_expr_type(left, env), infer_expr_type(right, env)) {
-                    (Some(ValueType::Float), _) | (_, Some(ValueType::Float)) => {
-                        Some(ValueType::Float)
-                    }
-                    (Some(ValueType::Int), Some(ValueType::Int)) => Some(ValueType::Int),
-                    _ => None,
-                }
+fn rust_fn_ref(scope: FunctionScope, name: &str, in_screen: bool) -> String {
+    let ident = rust_ident(name);
+    match scope {
+        FunctionScope::App => {
+            if in_screen {
+                format!("crate::logic::{ident}")
+            } else {
+                ident
             }
-            _ => Some(ValueType::Bool),
-        },
-        Expr::If {
-            then_expr,
-            else_expr,
-            ..
-        } => infer_expr_type(then_expr, env).or_else(|| infer_expr_type(else_expr, env)),
-        Expr::CallCapability { capability, .. } => match capability.as_str() {
-            "biometrics/authenticate" => Some(ValueType::Bool),
-            _ => Some(ValueType::Unit),
-        },
-        Expr::CallUnknown { .. } => None,
+        }
+        FunctionScope::Screen => ident,
+    }
+}
+
+fn infer_unary_cb_param_ty(cb: &Expr, ctx: &EmitCtx<'_>) -> Option<ValueType> {
+    match cb {
+        Expr::Lambda { params, .. } => params.first().and_then(|p| p.ty.clone()),
+        Expr::Var(fn_name, _) => ctx
+            .app
+            .resolve_function(ctx.screen, fn_name)
+            .and_then(|(_, f)| f.params.first().map(|p| p.ty.clone())),
+        _ => None,
+    }
+}
+
+fn infer_binary_cb_second_param_ty(cb: &Expr, ctx: &EmitCtx<'_>) -> Option<ValueType> {
+    match cb {
+        Expr::Lambda { params, .. } => params.get(1).and_then(|p| p.ty.clone()),
+        Expr::Var(fn_name, _) => ctx
+            .app
+            .resolve_function(ctx.screen, fn_name)
+            .and_then(|(_, f)| f.params.get(1).map(|p| p.ty.clone())),
+        _ => None,
+    }
+}
+
+fn emit_rust_unary_cb(
+    cb: &Expr,
+    param_ty: Option<&ValueType>,
+    expected_ret: Option<&ValueType>,
+    env: &HashMap<&str, ValueType>,
+    state_set: &HashSet<&str>,
+    ctx: &EmitCtx<'_>,
+) -> Result<String, CompileError> {
+    match cb {
+        Expr::Lambda { params, body, .. } => {
+            let p = &params[0];
+            let p_ident = if p.name == "_" {
+                "_".to_string()
+            } else {
+                rust_ident(&p.name)
+            };
+            let mut body_env = env.clone();
+            let mut body_state_set = state_set.clone();
+            body_state_set.remove(p.name.as_str());
+
+            if param_ty == Some(&ValueType::Int) && p.ty == Some(ValueType::Float) {
+                body_env.insert(p.name.as_str(), ValueType::Float);
+                let body_code = emit_rust_expr_coerced(
+                    body,
+                    &body_env,
+                    &body_state_set,
+                    expected_ret,
+                    ctx,
+                )?;
+                return Ok(format!(
+                    "|__arg: i64| {{ let {p_ident}: f64 = __arg as f64; {body_code} }}"
+                ));
+            }
+
+            let eff_ty = p.ty.as_ref().or(param_ty).cloned();
+            if let Some(t) = &eff_ty {
+                body_env.insert(p.name.as_str(), t.clone());
+            } else {
+                body_env.remove(p.name.as_str());
+            }
+            let body_code = emit_rust_expr_coerced(
+                body,
+                &body_env,
+                &body_state_set,
+                expected_ret,
+                ctx,
+            )?;
+            let param_sig = match eff_ty {
+                Some(t) => format!("{p_ident}: {}", rust_type(&t)),
+                None => p_ident,
+            };
+            Ok(format!("|{param_sig}| {body_code}"))
+        }
+        Expr::Var(fn_name, _) => {
+            let Some((scope, f_decl)) = ctx.app.resolve_function(ctx.screen, fn_name) else {
+                return Err(CompileError::Internal(format!(
+                    "unknown pure function callback '{fn_name}'"
+                )));
+            };
+            let callee = rust_fn_ref(scope, &f_decl.name, ctx.screen.is_some());
+            let coerce_in = param_ty == Some(&ValueType::Int)
+                && f_decl
+                    .params
+                    .first()
+                    .is_some_and(|p| p.ty == ValueType::Float);
+            let coerce_out =
+                expected_ret == Some(&ValueType::Float) && f_decl.ret_ty == ValueType::Int;
+            if coerce_in || coerce_out {
+                let arg_expr = if coerce_in { "__v as f64" } else { "__v" };
+                let call = format!("{callee}({arg_expr})");
+                if coerce_out {
+                    Ok(format!("|__v| ({call}) as f64"))
+                } else {
+                    Ok(format!("|__v| {call}"))
+                }
+            } else {
+                Ok(callee)
+            }
+        }
+        _ => Err(CompileError::Internal(
+            "expected lambda or pure function callback".to_string(),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_rust_binary_cb(
+    cb: &Expr,
+    p1_ty: Option<&ValueType>,
+    p2_ty: Option<&ValueType>,
+    expected_ret: Option<&ValueType>,
+    env: &HashMap<&str, ValueType>,
+    state_set: &HashSet<&str>,
+    ctx: &EmitCtx<'_>,
+) -> Result<String, CompileError> {
+    match cb {
+        Expr::Lambda { params, body, .. } => {
+            let p1 = &params[0];
+            let p2 = &params[1];
+            let p1_ident = if p1.name == "_" {
+                "_".to_string()
+            } else {
+                rust_ident(&p1.name)
+            };
+            let p2_ident = if p2.name == "_" {
+                "_".to_string()
+            } else {
+                rust_ident(&p2.name)
+            };
+            let mut body_env = env.clone();
+            let mut body_state_set = state_set.clone();
+            body_state_set.remove(p1.name.as_str());
+            body_state_set.remove(p2.name.as_str());
+
+            let coerce_p1 = p1_ty == Some(&ValueType::Int) && p1.ty == Some(ValueType::Float);
+            let coerce_p2 = p2_ty == Some(&ValueType::Int) && p2.ty == Some(ValueType::Float);
+
+            let t1 = p1.ty.as_ref().or(p1_ty).cloned();
+            let t2 = p2.ty.as_ref().or(p2_ty).cloned();
+            if let Some(t) = &t1 {
+                body_env.insert(p1.name.as_str(), t.clone());
+            } else {
+                body_env.remove(p1.name.as_str());
+            }
+            if let Some(t) = &t2 {
+                body_env.insert(p2.name.as_str(), t.clone());
+            } else {
+                body_env.remove(p2.name.as_str());
+            }
+            let body_code = emit_rust_expr_coerced(
+                body,
+                &body_env,
+                &body_state_set,
+                expected_ret,
+                ctx,
+            )?;
+
+            if coerce_p1 || coerce_p2 {
+                let sig1 = if coerce_p1 {
+                    "__arg1: i64".to_string()
+                } else {
+                    match t1 {
+                        Some(t) => format!("{p1_ident}: {}", rust_type(&t)),
+                        None => p1_ident.clone(),
+                    }
+                };
+                let sig2 = if coerce_p2 {
+                    "__arg2: i64".to_string()
+                } else {
+                    match t2 {
+                        Some(t) => format!("{p2_ident}: {}", rust_type(&t)),
+                        None => p2_ident.clone(),
+                    }
+                };
+                let mut conv = String::new();
+                if coerce_p1 {
+                    let _ = write!(conv, "let {p1_ident}: f64 = __arg1 as f64; ");
+                }
+                if coerce_p2 {
+                    let _ = write!(conv, "let {p2_ident}: f64 = __arg2 as f64; ");
+                }
+                return Ok(format!("|{sig1}, {sig2}| {{ {conv}{body_code} }}"));
+            }
+
+            let sig1 = match t1 {
+                Some(t) => format!("{p1_ident}: {}", rust_type(&t)),
+                None => p1_ident,
+            };
+            let sig2 = match t2 {
+                Some(t) => format!("{p2_ident}: {}", rust_type(&t)),
+                None => p2_ident,
+            };
+            Ok(format!("|{sig1}, {sig2}| {body_code}"))
+        }
+        Expr::Var(fn_name, _) => {
+            let Some((scope, f_decl)) = ctx.app.resolve_function(ctx.screen, fn_name) else {
+                return Err(CompileError::Internal(format!(
+                    "unknown pure function callback '{fn_name}'"
+                )));
+            };
+            let callee = rust_fn_ref(scope, &f_decl.name, ctx.screen.is_some());
+            let coerce_1 = p1_ty == Some(&ValueType::Int)
+                && f_decl
+                    .params
+                    .first()
+                    .is_some_and(|p| p.ty == ValueType::Float);
+            let coerce_2 = p2_ty == Some(&ValueType::Int)
+                && f_decl
+                    .params
+                    .get(1)
+                    .is_some_and(|p| p.ty == ValueType::Float);
+            let coerce_out =
+                expected_ret == Some(&ValueType::Float) && f_decl.ret_ty == ValueType::Int;
+            if coerce_1 || coerce_2 || coerce_out {
+                let a1 = if coerce_1 { "__a as f64" } else { "__a" };
+                let a2 = if coerce_2 { "__b as f64" } else { "__b" };
+                let call = format!("{callee}({a1}, {a2})");
+                if coerce_out {
+                    Ok(format!("|__a, __b| ({call}) as f64"))
+                } else {
+                    Ok(format!("|__a, __b| {call}"))
+                }
+            } else {
+                Ok(callee)
+            }
+        }
+        _ => Err(CompileError::Internal(
+            "expected binary lambda or pure function callback".to_string(),
+        )),
+    }
+}
+
+fn disambiguate_option_arg(
+    arg: &Expr,
+    env: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
+) -> Option<ValueType> {
+    infer_expr_type(ctx.app, ctx.screen, arg, env, None)
+        .or_else(|| Some(ValueType::Option(Box::new(ValueType::Unit))))
+}
+
+fn disambiguate_result_arg(
+    arg: &Expr,
+    env: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
+) -> Option<ValueType> {
+    if let Some(ty) = infer_expr_type(ctx.app, ctx.screen, arg, env, None) {
+        return Some(ty);
+    }
+    match arg {
+        Expr::Ok(inner, _) => {
+            let ok_t = infer_expr_type(ctx.app, ctx.screen, inner, env, None)
+                .unwrap_or(ValueType::Unit);
+            Some(ValueType::Result {
+                ok: Box::new(ok_t),
+                err: Box::new(ValueType::Unit),
+            })
+        }
+        Expr::Err(inner, _) => {
+            let err_t = infer_expr_type(ctx.app, ctx.screen, inner, env, None)
+                .unwrap_or(ValueType::Unit);
+            Some(ValueType::Result {
+                ok: Box::new(ValueType::Unit),
+                err: Box::new(err_t),
+            })
+        }
+        _ => Some(ValueType::Result {
+            ok: Box::new(ValueType::Unit),
+            err: Box::new(ValueType::Unit),
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_builtin_rust(
+    whole_expr: &Expr,
+    name: &str,
+    args: &[Expr],
+    env: &HashMap<&str, ValueType>,
+    state_set: &HashSet<&str>,
+    expected: Option<&ValueType>,
+    top_level: bool,
+    ctx: &EmitCtx<'_>,
+) -> Result<String, CompileError> {
+    match name {
+        // --- Numeric ---
+        "abs" => {
+            let arg_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            if arg_ty == Some(ValueType::Float) {
+                let a = emit_rust_expr(
+                    &args[0],
+                    env,
+                    state_set,
+                    Some(&ValueType::Float),
+                    true,
+                    ctx,
+                )?;
+                Ok(format!("f64::abs({a})"))
+            } else {
+                let a = emit_rust_expr(
+                    &args[0],
+                    env,
+                    state_set,
+                    Some(&ValueType::Int),
+                    true,
+                    ctx,
+                )?;
+                Ok(format!("i64::abs({a})"))
+            }
+        }
+        "min" | "max" => {
+            let lt = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let rt = infer_expr_type(ctx.app, ctx.screen, &args[1], env, None);
+            let is_float = lt == Some(ValueType::Float) || rt == Some(ValueType::Float);
+            if is_float {
+                let a = emit_rust_expr_coerced(
+                    &args[0],
+                    env,
+                    state_set,
+                    Some(&ValueType::Float),
+                    ctx,
+                )?;
+                let b = emit_rust_expr_coerced(
+                    &args[1],
+                    env,
+                    state_set,
+                    Some(&ValueType::Float),
+                    ctx,
+                )?;
+                let helper = if name == "min" {
+                    "refinel_min_float"
+                } else {
+                    "refinel_max_float"
+                };
+                Ok(format!("{helper}({a}, {b})"))
+            } else {
+                let a = emit_rust_expr_coerced(
+                    &args[0],
+                    env,
+                    state_set,
+                    Some(&ValueType::Int),
+                    ctx,
+                )?;
+                let b = emit_rust_expr_coerced(
+                    &args[1],
+                    env,
+                    state_set,
+                    Some(&ValueType::Int),
+                    ctx,
+                )?;
+                Ok(format!("i64::{name}({a}, {b})"))
+            }
+        }
+        "clamp" => {
+            let t0 = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let t1 = infer_expr_type(ctx.app, ctx.screen, &args[1], env, None);
+            let t2 = infer_expr_type(ctx.app, ctx.screen, &args[2], env, None);
+            let is_float = t0 == Some(ValueType::Float)
+                || t1 == Some(ValueType::Float)
+                || t2 == Some(ValueType::Float);
+            if is_float {
+                let x = emit_rust_expr_coerced(
+                    &args[0],
+                    env,
+                    state_set,
+                    Some(&ValueType::Float),
+                    ctx,
+                )?;
+                let lo = emit_rust_expr_coerced(
+                    &args[1],
+                    env,
+                    state_set,
+                    Some(&ValueType::Float),
+                    ctx,
+                )?;
+                let hi = emit_rust_expr_coerced(
+                    &args[2],
+                    env,
+                    state_set,
+                    Some(&ValueType::Float),
+                    ctx,
+                )?;
+                Ok(format!("refinel_clamp_float({x}, {lo}, {hi})"))
+            } else {
+                let x = emit_rust_expr_coerced(
+                    &args[0],
+                    env,
+                    state_set,
+                    Some(&ValueType::Int),
+                    ctx,
+                )?;
+                let lo = emit_rust_expr_coerced(
+                    &args[1],
+                    env,
+                    state_set,
+                    Some(&ValueType::Int),
+                    ctx,
+                )?;
+                let hi = emit_rust_expr_coerced(
+                    &args[2],
+                    env,
+                    state_set,
+                    Some(&ValueType::Int),
+                    ctx,
+                )?;
+                Ok(format!("refinel_clamp_int({x}, {lo}, {hi})"))
+            }
+        }
+        "to-float" => {
+            let a = emit_rust_expr(&args[0], env, state_set, None, false, ctx)?;
+            let s = format!("({a}) as f64");
+            Ok(if top_level { s } else { format!("({s})") })
+        }
+        "to-int" => {
+            let a = emit_rust_expr(&args[0], env, state_set, None, false, ctx)?;
+            let s = format!("({a}) as i64");
+            Ok(if top_level { s } else { format!("({s})") })
+        }
+
+        // --- String ---
+        "trim" => {
+            let s = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                false,
+                ctx,
+            )?;
+            Ok(format!("{s}.trim().to_string()"))
+        }
+        "lower" => {
+            let s = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                false,
+                ctx,
+            )?;
+            Ok(format!("{s}.to_lowercase()"))
+        }
+        "upper" => {
+            let s = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                false,
+                ctx,
+            )?;
+            Ok(format!("{s}.to_uppercase()"))
+        }
+        "starts-with?" => {
+            let s = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
+            let p = emit_rust_expr(
+                &args[1],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
+            Ok(format!("refinel_str_starts_with({s}, {p})"))
+        }
+        "ends-with?" => {
+            let s = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
+            let p = emit_rust_expr(
+                &args[1],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
+            Ok(format!("refinel_str_ends_with({s}, {p})"))
+        }
+        "contains?" => {
+            let coll_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            if coll_ty == Some(ValueType::String) {
+                let s = emit_rust_expr(
+                    &args[0],
+                    env,
+                    state_set,
+                    Some(&ValueType::String),
+                    true,
+                    ctx,
+                )?;
+                let sub = emit_rust_expr(
+                    &args[1],
+                    env,
+                    state_set,
+                    Some(&ValueType::String),
+                    true,
+                    ctx,
+                )?;
+                Ok(format!("refinel_str_contains({s}, {sub})"))
+            } else {
+                let elem_ty = match &coll_ty {
+                    Some(ValueType::List(t)) => Some((**t).clone()),
+                    _ => infer_expr_type(ctx.app, ctx.screen, &args[1], env, None),
+                };
+                let list_exp = elem_ty
+                    .as_ref()
+                    .map(|t| ValueType::List(Box::new(t.clone())));
+                let xs = emit_rust_expr(
+                    &args[0],
+                    env,
+                    state_set,
+                    coll_ty.as_ref().or(list_exp.as_ref()),
+                    true,
+                    ctx,
+                )?;
+                let item =
+                    emit_rust_expr_coerced(&args[1], env, state_set, elem_ty.as_ref(), ctx)?;
+                Ok(format!("refinel_contains({xs}, {item})"))
+            }
+        }
+        "replace" => {
+            let s = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
+            let from = emit_rust_expr(
+                &args[1],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
+            let to = emit_rust_expr(
+                &args[2],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
+            Ok(format!("refinel_str_replace({s}, {from}, {to})"))
+        }
+        "split" => {
+            let s = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
+            let sep = emit_rust_expr(
+                &args[1],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
+            Ok(format!("refinel_split({s}, {sep})"))
+        }
+        "join" => {
+            let list_ty = ValueType::List(Box::new(ValueType::String));
+            let xs = emit_rust_expr(&args[0], env, state_set, Some(&list_ty), true, ctx)?;
+            let sep = emit_rust_expr(
+                &args[1],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
+            Ok(format!("refinel_join({xs}, {sep})"))
+        }
+        "parse-int" => {
+            let s = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
+            Ok(format!("refinel_parse_int({s})"))
+        }
+        "parse-float" => {
+            let s = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
+            Ok(format!("refinel_parse_float({s})"))
+        }
+
+        // --- Shared string / list ---
+        "len" => {
+            let arg_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            if arg_ty == Some(ValueType::String) {
+                let s = emit_rust_expr(
+                    &args[0],
+                    env,
+                    state_set,
+                    Some(&ValueType::String),
+                    true,
+                    ctx,
+                )?;
+                Ok(format!("refinel_str_len({s})"))
+            } else {
+                let fallback = ValueType::List(Box::new(ValueType::Unit));
+                let xs = emit_rust_expr(
+                    &args[0],
+                    env,
+                    state_set,
+                    arg_ty.as_ref().or(Some(&fallback)),
+                    true,
+                    ctx,
+                )?;
+                Ok(format!("refinel_list_len({xs})"))
+            }
+        }
+        "empty?" => {
+            let arg_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            if arg_ty == Some(ValueType::String) {
+                let s = emit_rust_expr(
+                    &args[0],
+                    env,
+                    state_set,
+                    Some(&ValueType::String),
+                    false,
+                    ctx,
+                )?;
+                Ok(format!("{s}.is_empty()"))
+            } else {
+                let fallback = ValueType::List(Box::new(ValueType::Unit));
+                let xs = emit_rust_expr(
+                    &args[0],
+                    env,
+                    state_set,
+                    arg_ty.as_ref().or(Some(&fallback)),
+                    false,
+                    ctx,
+                )?;
+                Ok(format!("{xs}.is_empty()"))
+            }
+        }
+
+        // --- List structural ---
+        "first" | "last" => {
+            let exp_list = match expected {
+                Some(ValueType::Option(t)) => Some(ValueType::List(t.clone())),
+                _ => None,
+            };
+            let xs = emit_rust_expr(&args[0], env, state_set, exp_list.as_ref(), true, ctx)?;
+            Ok(format!("refinel_{name}({xs})"))
+        }
+        "nth" => {
+            let exp_list = match expected {
+                Some(ValueType::Option(t)) => Some(ValueType::List(t.clone())),
+                _ => None,
+            };
+            let xs = emit_rust_expr(&args[0], env, state_set, exp_list.as_ref(), true, ctx)?;
+            let idx = emit_rust_expr_coerced(
+                &args[1],
+                env,
+                state_set,
+                Some(&ValueType::Int),
+                ctx,
+            )?;
+            Ok(format!("refinel_nth({xs}, {idx})"))
+        }
+        "append" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, expected);
+            let elem_ty = match list_ty.as_ref().or(expected) {
+                Some(ValueType::List(t)) => Some((**t).clone()),
+                _ => infer_expr_type(ctx.app, ctx.screen, &args[1], env, None),
+            };
+            let list_exp = elem_ty
+                .as_ref()
+                .map(|t| ValueType::List(Box::new(t.clone())));
+            let xs = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                list_ty.as_ref().or(expected).or(list_exp.as_ref()),
+                true,
+                ctx,
+            )?;
+            let item =
+                emit_rust_expr_coerced(&args[1], env, state_set, elem_ty.as_ref(), ctx)?;
+            Ok(format!("refinel_append({xs}, {item})"))
+        }
+        "concat" => {
+            let a_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, expected);
+            let b_ty = infer_expr_type(
+                ctx.app,
+                ctx.screen,
+                &args[1],
+                env,
+                expected.or(a_ty.as_ref()),
+            );
+            let eff_ty = expected.cloned().or(a_ty).or(b_ty);
+            let a = emit_rust_expr(&args[0], env, state_set, eff_ty.as_ref(), true, ctx)?;
+            let b = emit_rust_expr(&args[1], env, state_set, eff_ty.as_ref(), true, ctx)?;
+            Ok(format!("refinel_concat({a}, {b})"))
+        }
+        "reverse" => {
+            let xs = emit_rust_expr(&args[0], env, state_set, expected, true, ctx)?;
+            Ok(format!("refinel_reverse({xs})"))
+        }
+        "take" | "drop" => {
+            let xs = emit_rust_expr(&args[0], env, state_set, expected, true, ctx)?;
+            let n = emit_rust_expr_coerced(
+                &args[1],
+                env,
+                state_set,
+                Some(&ValueType::Int),
+                ctx,
+            )?;
+            Ok(format!("refinel_{name}({xs}, {n})"))
+        }
+
+        // --- Higher-order list ---
+        "map" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let elem_ty = match &list_ty {
+                Some(ValueType::List(t)) => Some((**t).clone()),
+                _ => infer_unary_cb_param_ty(&args[1], ctx),
+            };
+            let cb_list_ty = elem_ty
+                .as_ref()
+                .map(|t| ValueType::List(Box::new(t.clone())));
+            let out_elem = match expected {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let xs = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                list_ty.as_ref().or(cb_list_ty.as_ref()),
+                true,
+                ctx,
+            )?;
+            let cb = emit_rust_unary_cb(
+                &args[1],
+                elem_ty.as_ref(),
+                out_elem,
+                env,
+                state_set,
+                ctx,
+            )?;
+            Ok(format!("refinel_map({xs}, {cb})"))
+        }
+        "filter" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, expected);
+            let elem_ty = match list_ty.as_ref().or(expected) {
+                Some(ValueType::List(t)) => Some((**t).clone()),
+                _ => infer_unary_cb_param_ty(&args[1], ctx),
+            };
+            let cb_list_ty = elem_ty
+                .as_ref()
+                .map(|t| ValueType::List(Box::new(t.clone())));
+            let xs = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                list_ty.as_ref().or(expected).or(cb_list_ty.as_ref()),
+                true,
+                ctx,
+            )?;
+            let cb = emit_rust_unary_cb(
+                &args[1],
+                elem_ty.as_ref(),
+                Some(&ValueType::Bool),
+                env,
+                state_set,
+                ctx,
+            )?;
+            Ok(format!("refinel_filter({xs}, {cb})"))
+        }
+        "find" => {
+            let exp_list = match expected {
+                Some(ValueType::Option(t)) => Some(ValueType::List(t.clone())),
+                _ => None,
+            };
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, exp_list.as_ref());
+            let elem_ty = match list_ty.as_ref().or(exp_list.as_ref()) {
+                Some(ValueType::List(t)) => Some((**t).clone()),
+                _ => infer_unary_cb_param_ty(&args[1], ctx),
+            };
+            let cb_list_ty = elem_ty
+                .as_ref()
+                .map(|t| ValueType::List(Box::new(t.clone())));
+            let xs = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                list_ty
+                    .as_ref()
+                    .or(exp_list.as_ref())
+                    .or(cb_list_ty.as_ref()),
+                true,
+                ctx,
+            )?;
+            let cb = emit_rust_unary_cb(
+                &args[1],
+                elem_ty.as_ref(),
+                Some(&ValueType::Bool),
+                env,
+                state_set,
+                ctx,
+            )?;
+            Ok(format!("refinel_find({xs}, {cb})"))
+        }
+        "any?" | "all?" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let elem_ty = match &list_ty {
+                Some(ValueType::List(t)) => Some((**t).clone()),
+                _ => infer_unary_cb_param_ty(&args[1], ctx),
+            };
+            let cb_list_ty = elem_ty
+                .as_ref()
+                .map(|t| ValueType::List(Box::new(t.clone())));
+            let xs = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                list_ty.as_ref().or(cb_list_ty.as_ref()),
+                true,
+                ctx,
+            )?;
+            let cb = emit_rust_unary_cb(
+                &args[1],
+                elem_ty.as_ref(),
+                Some(&ValueType::Bool),
+                env,
+                state_set,
+                ctx,
+            )?;
+            let helper = if name == "any?" {
+                "refinel_any"
+            } else {
+                "refinel_all"
+            };
+            Ok(format!("{helper}({xs}, {cb})"))
+        }
+        "sort-by" | "sort-by-desc" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, expected);
+            let elem_ty = match list_ty.as_ref().or(expected) {
+                Some(ValueType::List(t)) => Some((**t).clone()),
+                _ => infer_unary_cb_param_ty(&args[1], ctx),
+            };
+            let cb_list_ty = elem_ty
+                .as_ref()
+                .map(|t| ValueType::List(Box::new(t.clone())));
+            let xs = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                list_ty.as_ref().or(expected).or(cb_list_ty.as_ref()),
+                true,
+                ctx,
+            )?;
+            let cb = emit_rust_unary_cb(&args[1], elem_ty.as_ref(), None, env, state_set, ctx)?;
+            let helper = if name == "sort-by" {
+                "refinel_sort_by"
+            } else {
+                "refinel_sort_by_desc"
+            };
+            Ok(format!("{helper}({xs}, {cb})"))
+        }
+        "fold" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let elem_ty = match &list_ty {
+                Some(ValueType::List(t)) => Some((**t).clone()),
+                _ => infer_binary_cb_second_param_ty(&args[2], ctx),
+            };
+            let cb_list_ty = elem_ty
+                .as_ref()
+                .map(|t| ValueType::List(Box::new(t.clone())));
+            let init_ty = infer_expr_type(ctx.app, ctx.screen, &args[1], env, expected);
+            let acc_ty = expected
+                .cloned()
+                .or_else(|| infer_expr_type(ctx.app, ctx.screen, whole_expr, env, expected))
+                .or(init_ty);
+            let xs = emit_rust_expr(
+                &args[0],
+                env,
+                state_set,
+                list_ty.as_ref().or(cb_list_ty.as_ref()),
+                true,
+                ctx,
+            )?;
+            let init =
+                emit_rust_expr_coerced(&args[1], env, state_set, acc_ty.as_ref(), ctx)?;
+            let cb = emit_rust_binary_cb(
+                &args[2],
+                acc_ty.as_ref(),
+                elem_ty.as_ref(),
+                acc_ty.as_ref(),
+                env,
+                state_set,
+                ctx,
+            )?;
+            Ok(format!("refinel_fold({xs}, {init}, {cb})"))
+        }
+
+        // --- Option & Result ---
+        "is-ok" => {
+            let r_exp = disambiguate_result_arg(&args[0], env, ctx);
+            let r = emit_rust_expr(&args[0], env, state_set, r_exp.as_ref(), false, ctx)?;
+            Ok(format!("{r}.is_ok()"))
+        }
+        "is-err" => {
+            let r_exp = disambiguate_result_arg(&args[0], env, ctx);
+            let r = emit_rust_expr(&args[0], env, state_set, r_exp.as_ref(), false, ctx)?;
+            Ok(format!("{r}.is_err()"))
+        }
+        "is-some" => {
+            let o_exp = disambiguate_option_arg(&args[0], env, ctx);
+            let o = emit_rust_expr(&args[0], env, state_set, o_exp.as_ref(), false, ctx)?;
+            Ok(format!("{o}.is_some()"))
+        }
+        "is-none" => {
+            let o_exp = disambiguate_option_arg(&args[0], env, ctx);
+            let o = emit_rust_expr(&args[0], env, state_set, o_exp.as_ref(), false, ctx)?;
+            Ok(format!("{o}.is_none()"))
+        }
+        "unwrap-or" => {
+            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let def_ty = infer_expr_type(ctx.app, ctx.screen, &args[1], env, expected);
+            let inner_ty = match &src_ty {
+                Some(ValueType::Option(t)) => Some((**t).clone()),
+                Some(ValueType::Result { ok, .. }) => Some((**ok).clone()),
+                _ => expected.cloned().or(def_ty),
+            };
+            let src_exp = src_ty.clone().or_else(|| match &args[0] {
+                Expr::Ok(inner, _) => {
+                    let ok_t = inner_ty
+                        .clone()
+                        .or_else(|| infer_expr_type(ctx.app, ctx.screen, inner, env, None))
+                        .unwrap_or(ValueType::Unit);
+                    Some(ValueType::Result {
+                        ok: Box::new(ok_t),
+                        err: Box::new(ValueType::Unit),
+                    })
+                }
+                Expr::Err(inner, _) => {
+                    let ok_t = inner_ty.clone().unwrap_or(ValueType::Unit);
+                    let err_t = infer_expr_type(ctx.app, ctx.screen, inner, env, None)
+                        .unwrap_or(ValueType::Unit);
+                    Some(ValueType::Result {
+                        ok: Box::new(ok_t),
+                        err: Box::new(err_t),
+                    })
+                }
+                _ => inner_ty
+                    .as_ref()
+                    .map(|t| ValueType::Option(Box::new(t.clone()))),
+            });
+            let recv = emit_rust_expr(&args[0], env, state_set, src_exp.as_ref(), false, ctx)?;
+            let def = emit_rust_expr_coerced(&args[1], env, state_set, inner_ty.as_ref(), ctx)?;
+            Ok(format!("{recv}.unwrap_or({def})"))
+        }
+        "map-ok" => {
+            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let ok_ty = match &src_ty {
+                Some(ValueType::Result { ok, .. }) => Some((**ok).clone()),
+                _ => match &args[0] {
+                    Expr::Ok(inner, _) => infer_expr_type(ctx.app, ctx.screen, inner, env, None),
+                    _ => infer_unary_cb_param_ty(&args[1], ctx),
+                },
+            };
+            let (exp_ok, exp_err) = match expected {
+                Some(ValueType::Result { ok, err }) => (Some(ok.as_ref()), Some(err.as_ref())),
+                _ => (None, None),
+            };
+            let src_exp = src_ty.clone().or_else(|| match &args[0] {
+                Expr::Ok(_, _) => Some(ValueType::Result {
+                    ok: Box::new(ok_ty.clone().unwrap_or(ValueType::Unit)),
+                    err: Box::new(exp_err.cloned().unwrap_or(ValueType::Unit)),
+                }),
+                Expr::Err(inner, _) => {
+                    let err_t = infer_expr_type(ctx.app, ctx.screen, inner, env, exp_err)
+                        .or_else(|| exp_err.cloned())
+                        .unwrap_or(ValueType::Unit);
+                    Some(ValueType::Result {
+                        ok: Box::new(ok_ty.clone().unwrap_or(ValueType::Unit)),
+                        err: Box::new(err_t),
+                    })
+                }
+                _ => None,
+            });
+            let r = emit_rust_expr(&args[0], env, state_set, src_exp.as_ref(), false, ctx)?;
+            let cb =
+                emit_rust_unary_cb(&args[1], ok_ty.as_ref(), exp_ok, env, state_set, ctx)?;
+            Ok(format!("{r}.map({cb})"))
+        }
+        "map-err" => {
+            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let err_ty = match &src_ty {
+                Some(ValueType::Result { err, .. }) => Some((**err).clone()),
+                _ => match &args[0] {
+                    Expr::Err(inner, _) => infer_expr_type(ctx.app, ctx.screen, inner, env, None),
+                    _ => infer_unary_cb_param_ty(&args[1], ctx),
+                },
+            };
+            let (exp_ok, exp_err) = match expected {
+                Some(ValueType::Result { ok, err }) => (Some(ok.as_ref()), Some(err.as_ref())),
+                _ => (None, None),
+            };
+            let src_exp = src_ty.clone().or_else(|| match &args[0] {
+                Expr::Ok(inner, _) => {
+                    let ok_t = infer_expr_type(ctx.app, ctx.screen, inner, env, exp_ok)
+                        .or_else(|| exp_ok.cloned())
+                        .unwrap_or(ValueType::Unit);
+                    Some(ValueType::Result {
+                        ok: Box::new(ok_t),
+                        err: Box::new(err_ty.clone().unwrap_or(ValueType::Unit)),
+                    })
+                }
+                Expr::Err(_, _) => Some(ValueType::Result {
+                    ok: Box::new(exp_ok.cloned().unwrap_or(ValueType::Unit)),
+                    err: Box::new(err_ty.clone().unwrap_or(ValueType::Unit)),
+                }),
+                _ => None,
+            });
+            let r = emit_rust_expr(&args[0], env, state_set, src_exp.as_ref(), false, ctx)?;
+            let cb =
+                emit_rust_unary_cb(&args[1], err_ty.as_ref(), exp_err, env, state_set, ctx)?;
+            Ok(format!("{r}.map_err({cb})"))
+        }
+        "map-some" => {
+            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let inner_ty = match &src_ty {
+                Some(ValueType::Option(t)) => Some((**t).clone()),
+                _ => infer_unary_cb_param_ty(&args[1], ctx),
+            };
+            let exp_inner = match expected {
+                Some(ValueType::Option(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let src_exp = src_ty.clone().or_else(|| {
+                inner_ty
+                    .as_ref()
+                    .map(|t| ValueType::Option(Box::new(t.clone())))
+                    .or_else(|| {
+                        matches!(&args[0], Expr::None { .. })
+                            .then(|| ValueType::Option(Box::new(ValueType::Unit)))
+                    })
+            });
+            let o = emit_rust_expr(&args[0], env, state_set, src_exp.as_ref(), false, ctx)?;
+            let cb = emit_rust_unary_cb(
+                &args[1],
+                inner_ty.as_ref(),
+                exp_inner,
+                env,
+                state_set,
+                ctx,
+            )?;
+            Ok(format!("{o}.map({cb})"))
+        }
+        "and-then" => {
+            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let param_ty = match &src_ty {
+                Some(ValueType::Result { ok, .. }) => Some((**ok).clone()),
+                Some(ValueType::Option(t)) => Some((**t).clone()),
+                _ => match &args[0] {
+                    Expr::Ok(inner, _) => infer_expr_type(ctx.app, ctx.screen, inner, env, None),
+                    _ => infer_unary_cb_param_ty(&args[1], ctx),
+                },
+            };
+            let exp_err = match expected {
+                Some(ValueType::Result { err, .. }) => Some(err.as_ref()),
+                _ => None,
+            };
+            let src_exp = src_ty.clone().or_else(|| match &args[0] {
+                Expr::None { .. } => Some(ValueType::Option(Box::new(
+                    param_ty.clone().unwrap_or(ValueType::Unit),
+                ))),
+                Expr::Ok(_, _) => Some(ValueType::Result {
+                    ok: Box::new(param_ty.clone().unwrap_or(ValueType::Unit)),
+                    err: Box::new(exp_err.cloned().unwrap_or(ValueType::Unit)),
+                }),
+                Expr::Err(inner, _) => {
+                    let err_t = infer_expr_type(ctx.app, ctx.screen, inner, env, exp_err)
+                        .or_else(|| exp_err.cloned())
+                        .unwrap_or(ValueType::Unit);
+                    Some(ValueType::Result {
+                        ok: Box::new(param_ty.clone().unwrap_or(ValueType::Unit)),
+                        err: Box::new(err_t),
+                    })
+                }
+                _ => None,
+            });
+            let recv = emit_rust_expr(&args[0], env, state_set, src_exp.as_ref(), false, ctx)?;
+            let cb = emit_rust_unary_cb(
+                &args[1],
+                param_ty.as_ref(),
+                expected,
+                env,
+                state_set,
+                ctx,
+            )?;
+            Ok(format!("{recv}.and_then({cb})"))
+        }
+        other => Err(CompileError::Internal(format!(
+            "unsupported pure built-in '{other}' in gtk4 target"
+        ))),
     }
 }
 
 fn action_is_async(action: &ActionDecl) -> bool {
     action.is_async() || stmt_contains_async_capability(&action.body)
-}
-
-fn stmt_contains_async_capability(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Do { stmts, .. } => stmts.iter().any(stmt_contains_async_capability),
-        Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
-            expr_contains_async_capability(value)
-        }
-        Stmt::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            expr_contains_async_capability(cond)
-                || stmt_contains_async_capability(then_branch)
-                || else_branch
-                    .as_deref()
-                    .is_some_and(stmt_contains_async_capability)
-        }
-    }
-}
-
-fn expr_contains_async_capability(expr: &Expr) -> bool {
-    match expr {
-        Expr::CallCapability { capability, .. } => {
-            matches!(
-                capability.as_str(),
-                "clipboard/copy" | "biometrics/authenticate"
-            )
-        }
-        Expr::Unary { expr, .. } => expr_contains_async_capability(expr),
-        Expr::Binary { left, right, .. } => {
-            expr_contains_async_capability(left) || expr_contains_async_capability(right)
-        }
-        Expr::StrConcat { args, .. } | Expr::CallUnknown { args, .. } => {
-            args.iter().any(expr_contains_async_capability)
-        }
-        Expr::If {
-            cond,
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            expr_contains_async_capability(cond)
-                || expr_contains_async_capability(then_expr)
-                || expr_contains_async_capability(else_expr)
-        }
-        Expr::Int(_, _)
-        | Expr::Float(_, _)
-        | Expr::Bool(_, _)
-        | Expr::Str(_, _)
-        | Expr::Var(_, _) => false,
-    }
 }
 
 fn prop_keyword<'a>(node: &'a ViewNode, prop_name: &str) -> Option<&'a str> {
@@ -1552,13 +4596,26 @@ fn emit_gtk_lucide_icon_helper(out: &mut String) {
     out.push_str("}\n\n");
 }
 
-fn rust_type(ty: ValueType) -> &'static str {
+fn is_rust_copy(ty: &ValueType) -> bool {
+    matches!(
+        ty,
+        ValueType::Int | ValueType::Float | ValueType::Bool | ValueType::Unit
+    )
+}
+
+fn rust_type(ty: &ValueType) -> String {
     match ty {
-        ValueType::Int => "i64",
-        ValueType::Float => "f64",
-        ValueType::Bool => "bool",
-        ValueType::String => "String",
-        ValueType::Unit => "()",
+        ValueType::Int => "i64".to_string(),
+        ValueType::Float => "f64".to_string(),
+        ValueType::Bool => "bool".to_string(),
+        ValueType::String => "String".to_string(),
+        ValueType::Unit => "()".to_string(),
+        ValueType::List(inner) => format!("Vec<{}>", rust_type(inner)),
+        ValueType::Option(inner) => format!("Option<{}>", rust_type(inner)),
+        ValueType::Result { ok, err } => {
+            format!("Result<{}, {}>", rust_type(ok), rust_type(err))
+        }
+        ValueType::Named(name) => pascal_case(name),
     }
 }
 

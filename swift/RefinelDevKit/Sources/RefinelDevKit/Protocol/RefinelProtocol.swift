@@ -9,16 +9,57 @@ import UIKit
 
 // MARK: - Runtime Values
 
-public enum RuntimeValue: Codable, Sendable, Equatable, Hashable {
+public indirect enum RuntimeValue: Codable, Sendable, Equatable, Hashable {
     case int(Int64)
     case float(Double)
     case bool(Bool)
     case string(String)
     case unit
+    case list([RuntimeValue])
+    case record(typeName: String, fields: [String: RuntimeValue])
+    case enumValue(enumName: String, variant: String, payload: RuntimeValue?)
+    case option(RuntimeValue?)
+    case result(ok: Bool, value: RuntimeValue)
 
     private enum CodingKeys: String, CodingKey {
         case type
         case value
+    }
+
+    private struct RecordPayload: Codable {
+        let typeName: String
+        let fields: [String: RuntimeValue]
+
+        private enum CodingKeys: String, CodingKey {
+            case typeName = "type_name"
+            case fields
+        }
+    }
+
+    private struct EnumPayload: Codable {
+        let enumName: String
+        let variant: String
+        let payload: RuntimeValue?
+
+        private enum CodingKeys: String, CodingKey {
+            case enumName = "enum_name"
+            case variant
+            case payload
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(enumName, forKey: .enumName)
+            try container.encode(variant, forKey: .variant)
+            if let payload {
+                try container.encode(payload, forKey: .payload)
+            }
+        }
+    }
+
+    private struct ResultPayload: Codable {
+        let ok: Bool
+        let value: RuntimeValue
     }
 
     public init(from decoder: Decoder) throws {
@@ -35,6 +76,23 @@ public enum RuntimeValue: Codable, Sendable, Equatable, Hashable {
             self = .string(try container.decode(String.self, forKey: .value))
         case "unit":
             self = .unit
+        case "list":
+            self = .list(try container.decode([RuntimeValue].self, forKey: .value))
+        case "record":
+            let payload = try container.decode(RecordPayload.self, forKey: .value)
+            self = .record(typeName: payload.typeName, fields: payload.fields)
+        case "enum":
+            let payload = try container.decode(EnumPayload.self, forKey: .value)
+            self = .enumValue(
+                enumName: payload.enumName,
+                variant: payload.variant,
+                payload: payload.payload
+            )
+        case "option":
+            self = .option(try container.decodeIfPresent(RuntimeValue.self, forKey: .value))
+        case "result":
+            let payload = try container.decode(ResultPayload.self, forKey: .value)
+            self = .result(ok: payload.ok, value: payload.value)
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -61,6 +119,28 @@ public enum RuntimeValue: Codable, Sendable, Equatable, Hashable {
             try container.encode(v, forKey: .value)
         case .unit:
             try container.encode("unit", forKey: .type)
+        case .list(let items):
+            try container.encode("list", forKey: .type)
+            try container.encode(items, forKey: .value)
+        case .record(let typeName, let fields):
+            try container.encode("record", forKey: .type)
+            try container.encode(RecordPayload(typeName: typeName, fields: fields), forKey: .value)
+        case .enumValue(let enumName, let variant, let payload):
+            try container.encode("enum", forKey: .type)
+            try container.encode(
+                EnumPayload(enumName: enumName, variant: variant, payload: payload),
+                forKey: .value
+            )
+        case .option(let v):
+            try container.encode("option", forKey: .type)
+            if let v {
+                try container.encode(v, forKey: .value)
+            } else {
+                try container.encodeNil(forKey: .value)
+            }
+        case .result(let ok, let value):
+            try container.encode("result", forKey: .type)
+            try container.encode(ResultPayload(ok: ok, value: value), forKey: .value)
         }
     }
 
@@ -76,6 +156,25 @@ public enum RuntimeValue: Codable, Sendable, Equatable, Hashable {
             return "\"\(v)\""
         case .unit:
             return "()"
+        case .list(let items):
+            return "[\(items.map(\.displayString).joined(separator: ", "))]"
+        case .record(let typeName, let fields):
+            let parts = fields.keys.sorted().compactMap { key in
+                fields[key].map { "\(key): \($0.displayString)" }
+            }
+            return "\(typeName)(\(parts.joined(separator: ", ")))"
+        case .enumValue(let enumName, let variant, let payload):
+            if let payload {
+                return "\(enumName)/\(variant)(\(payload.displayString))"
+            }
+            return "\(enumName)/\(variant)"
+        case .option(let value):
+            if let value {
+                return "some(\(value.displayString))"
+            }
+            return "none"
+        case .result(let ok, let value):
+            return ok ? "ok(\(value.displayString))" : "err(\(value.displayString))"
         }
     }
 
@@ -85,7 +184,7 @@ public enum RuntimeValue: Codable, Sendable, Equatable, Hashable {
         case .int(let i): return "\(i)"
         case .float(let f): return "\(f)"
         case .bool(let b): return b ? "true" : "false"
-        case .unit: return nil
+        case .unit, .list, .record, .enumValue, .option, .result: return nil
         }
     }
 }
@@ -201,7 +300,7 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
     case bool(value: Bool)
     case color(light: String, dark: String)
     case keyword(value: String)
-    case action(name: String)
+    case action(name: String, args: [RuntimeValue] = [])
     case stateBind(stateName: String, value: String)
     case icon(name: String)
 
@@ -211,6 +310,7 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
         case light
         case dark
         case name
+        case args
         case stateName = "state_name"
     }
 
@@ -232,7 +332,10 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
         case "keyword":
             self = .keyword(value: try container.decode(String.self, forKey: .value))
         case "action":
-            self = .action(name: try container.decode(String.self, forKey: .name))
+            self = .action(
+                name: try container.decode(String.self, forKey: .name),
+                args: try container.decodeIfPresent([RuntimeValue].self, forKey: .args) ?? []
+            )
         case "state_bind":
             self = .stateBind(
                 stateName: try container.decode(String.self, forKey: .stateName),
@@ -268,9 +371,12 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
         case .keyword(let value):
             try container.encode("keyword", forKey: .type)
             try container.encode(value, forKey: .value)
-        case .action(let name):
+        case .action(let name, let args):
             try container.encode("action", forKey: .type)
             try container.encode(name, forKey: .name)
+            if !args.isEmpty {
+                try container.encode(args, forKey: .args)
+            }
         case .stateBind(let stateName, let value):
             try container.encode("state_bind", forKey: .type)
             try container.encode(stateName, forKey: .stateName)
@@ -353,13 +459,19 @@ public struct ResolvedProp: Codable, Sendable, Equatable, Identifiable {
 
 public struct RenderNode: Codable, Sendable, Equatable, Identifiable {
     public let id: String
+    public let sourceId: String?
     public let kind: String
     public let props: [ResolvedProp]
     public let activeBranch: Bool?
     public let children: [RenderNode]
 
+    public var editableNodeId: String {
+        sourceId ?? id
+    }
+
     private enum CodingKeys: String, CodingKey {
         case id
+        case sourceId = "source_id"
         case kind
         case props
         case activeBranch = "active_branch"
@@ -371,9 +483,11 @@ public struct RenderNode: Codable, Sendable, Equatable, Identifiable {
         kind: String,
         props: [ResolvedProp] = [],
         activeBranch: Bool? = nil,
-        children: [RenderNode] = []
+        children: [RenderNode] = [],
+        sourceId: String? = nil
     ) {
         self.id = id
+        self.sourceId = sourceId
         self.kind = kind
         self.props = props
         self.activeBranch = activeBranch
@@ -411,7 +525,8 @@ public struct RenderNode: Codable, Sendable, Equatable, Identifiable {
             kind: kind,
             props: updatedProps,
             activeBranch: updatedActiveBranch,
-            children: children.map { $0.applyingPatches(patches) }
+            children: children.map { $0.applyingPatches(patches) },
+            sourceId: sourceId
         )
     }
 

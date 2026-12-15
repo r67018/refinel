@@ -234,3 +234,1173 @@ fn maps_abstract_icons_to_lucide_icon_helper() {
     assert!(home.contains("build_lucide_icon(\"check\", 16)"));
     assert!(home.contains("gtk4::gdk::Texture::from_bytes"));
 }
+
+const PURE_LOGIC_APP_RFL: &str = r##"(app TaskBoardApp
+  (capabilities
+    (use clipboard/copy)
+    (use haptics/impact))
+
+  (tokens
+    (color :bg        :light "#F8FAFC" :dark "#0F172A")
+    (color :surface   :light "#FFFFFF" :dark "#1E293B")
+    (color :text      :light "#0F172A" :dark "#F8FAFC")
+    (color :primary   :light "#2563EB" :dark "#60A5FA")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (space :sm 8)
+    (space :md 16)
+    (radius :md 10))
+
+  (record Task
+    (id :int)
+    (title :string)
+    (priority :int)
+    (done :bool)
+    (score :float))
+
+  (enum Filter
+    All
+    Active
+    Done
+    (ByTag :string))
+
+  (enum LoadState
+    Idle
+    (Loaded (list Task))
+    (Failed :string))
+
+  (fn make-task [id :int title :string priority :int score :float] Task
+    (Task :id id :title (trim title) :priority (clamp priority 1 5) :done false :score score))
+
+  (fn toggle-task [t Task] Task
+    (with t
+      :done (not (. t done))
+      :priority (min 5 (+ (. t priority) 1))))
+
+  (fn is-active [t Task] :bool
+    (not (. t done)))
+
+  (fn task-title [t Task] :string
+    (. t title))
+
+  (fn filter-label [f Filter] :string
+    (match f
+      (case Filter/All "All")
+      (case Filter/Active "Active")
+      (case Filter/Done "Done")
+      (case (Filter/ByTag tag) (str "#" (lower (trim tag))))))
+
+  (fn classify-command [raw :string] :string
+    (let [clean (lower (trim raw))]
+      (match clean
+        (case "all" "cmd:all")
+        (case "done" "cmd:done")
+        (case other (str "custom:" (upper other) ":" (len other))))))
+
+  (fn visible-tasks [tasks (list Task) f Filter] (list Task)
+    (match f
+      (case Filter/All tasks)
+      (case Filter/Active (filter tasks is-active))
+      (case Filter/Done (filter tasks (fn [t] (. t done))))
+      (case (Filter/ByTag tag)
+        (let [needle (lower tag)]
+          (filter tasks (fn [t] (contains? (lower (. t title)) needle)))))))
+
+  (fn ranked-titles [tasks (list Task)] (list :string)
+    (let [sorted (sort-by-desc tasks (fn [t] (. t priority)))]
+      (map sorted task-title)))
+
+  (fn sorted-by-score [tasks (list Task)] (list Task)
+    (sort-by tasks (fn [t] (. t score))))
+
+  (fn sorted-by-title [tasks (list Task)] (list Task)
+    (sort-by tasks (fn [t] (. t title))))
+
+  (fn sorted-by-done [tasks (list Task)] (list Task)
+    (sort-by tasks (fn [t] (. t done))))
+
+  (fn total-priority [tasks (list Task)] :int
+    (fold tasks 0 (fn [acc t] (+ acc (. t priority)))))
+
+  (fn total-score [tasks (list Task)] :float
+    (fold tasks 0 (fn [acc t] (+ acc (. t score)))))
+
+  (fn numeric-smoke [x :int y :float] :int
+    (let [a (abs x)
+          b (max a (min 10 (clamp x 0 20)))
+          c (mod (+ b 7) 5)
+          f (clamp (max (abs y) (min (to-float a) y)) 0.0 100.0)]
+      (+ c (to-int f))))
+
+  (fn string-smoke [s :string] :string
+    (let [parts (split (replace (trim s) ";" ",") ",")
+          non-empty (filter parts (fn [p] (not (empty? (trim p)))))
+          cleaned (map non-empty (fn [p] (lower (trim p))))
+          joined (join cleaned "|")]
+      (if (and (starts-with? joined "a") (ends-with? joined "z"))
+        joined
+        (str joined ":" (len joined)))))
+
+  (fn list-smoke [xs (list :int)] :int
+    (let [rev (reverse (concat (take xs 2) (drop xs 1)))
+          with-extra (append rev 99)
+          has-99 (contains? with-extra 99)
+          first-v (unwrap-or (first with-extra) 0)
+          last-v (unwrap-or (last with-extra) 0)
+          second-v (unwrap-or (nth with-extra 1) 0)
+          found-big (find with-extra (fn [n] (> n 50)))
+          any-big (any? with-extra (fn [n] (> n 50)))
+          all-pos (all? with-extra (fn [n] (>= n 0)))
+          empty-check (empty? (empty-list :int))]
+      (+ first-v last-v second-v
+         (unwrap-or (map-some found-big (fn [n] (+ n 1))) 0)
+         (if (and has-99 any-big all-pos empty-check) (len with-extra) 0))))
+
+  (fn parse-and-double [raw :string] (result :int :string)
+    (let [parsed (parse-int raw)
+          checked (and-then parsed (fn [n] (if (>= n 0) (ok (* n 2)) (err "negative"))))]
+      (map-err (map-ok checked (fn [n] (+ n 1))) (fn [e] (str "ERR:" e)))))
+
+  (fn parse-float-or-zero [raw :string] :float
+    (let [r (parse-float raw)]
+      (if (is-ok r)
+        (unwrap-or r 0.0)
+        (if (is-err r) -1.0 0.0))))
+
+  (fn option-chain [xs (list :int)] (option :int)
+    (let [head (first xs)]
+      (if (is-some head)
+        (and-then head (fn [n] (if (> n 0) (some (* n 10)) (none :int))))
+        (if (is-none head) (none :int) head))))
+
+  (fn option-result-edge-cases [] :bool
+    (and (is-ok (ok 1))
+         (is-err (err "boom"))
+         (is-none none)
+         (empty? [])
+         (= (unwrap-or (first []) 42) 42)
+         (= (unwrap-or (ok 7) 0) 7)
+         (= (unwrap-or (err "x") 9) 9)
+         (= (ok 5) (ok 5))))
+
+  (fn load-state-summary [ls LoadState] :string
+    (match ls
+      (case LoadState/Idle "Idle")
+      (case (LoadState/Loaded items) (str "Loaded " (len items)))
+      (case (LoadState/Failed msg) (str "Error: " msg))))
+
+  (fn add-ints [a :int b :int] :int
+    (+ a b))
+
+  (fn sum-with-fn [xs (list :int)] :int
+    (fold xs 0 add-ints))
+
+  (fn match-primitives-and-wrappers [n :int flag :bool opt (option :int) res (result :int :string)] :string
+    (let [n-label (match n
+                    (case 0 "zero")
+                    (case 1 "one")
+                    (case other (str "n=" other)))
+          b-label (match flag
+                    (case true "yes")
+                    (case false "no"))
+          o-label (match opt
+                    (case (some v) (str "some:" v))
+                    (case none "none"))
+          r-label (match res
+                    (case (ok v) (str "ok:" v))
+                    (case (err e) (str "err:" e)))
+          mixed-list [1 2.5]
+          mixed-if (if flag 1 2.5)]
+      (str n-label "|" b-label "|" o-label "|" r-label "|" (len mixed-list) "|" (to-int (+ mixed-if 0.5)))))
+
+  (screen Board
+    (state tasks (list Task)
+      [(make-task 1 "Write GTK4 compiler" 3 4.5)
+       (make-task 2 "Ship release" 5 9.0)])
+    (state active-filter Filter Filter/All)
+    (state load-state LoadState LoadState/Idle)
+    (state selected (option Task) none)
+    (state memo :string "42")
+    (state status :string "Ready")
+    (state min-priority :int 2)
+
+    (fn screen-badge [tasks (list Task) f Filter] :string
+      (str (filter-label f) " (" (len (visible-tasks tasks f)) ")"))
+
+    (fn screen-summary [tasks (list Task) f Filter] :string
+      (str (screen-badge tasks f) " / sum=" (total-priority tasks)))
+
+    (action apply-filter [next Filter]
+      (do
+        (set! active-filter next)
+        (haptics/impact "light")
+        (match next
+          (case Filter/All (set! status "Showing all"))
+          (case Filter/Active (set! status "Showing active"))
+          (case Filter/Done (set! status "Showing done"))
+          (case (Filter/ByTag tag) (set! status (str "Tag: " (filter-label (Filter/ByTag tag))))))))
+
+    (action parse-and-copy []
+      (let [memo (trim memo)
+            parsed (parse-and-double memo)]
+        (match parsed
+          (case (ok n)
+            (do
+              (set! status (str "Parsed: " n))
+              (await (clipboard/copy (str n)))))
+          (case (err msg)
+            (set! status msg)))))
+
+    (action handle-command []
+      (match memo
+        (case "clear"
+          (do
+            (set! tasks [])
+            (set! selected none)
+            (set! load-state LoadState/Idle)))
+        (case "load"
+          (set! load-state (LoadState/Loaded tasks)))
+        (case other
+          (let [next-task (make-task (+ (len tasks) 1) other 4 7.5)]
+            (do
+              (set! tasks (append tasks next-task))
+              (set! selected (some next-task))
+              (set! status (classify-command other)))))))
+
+    (action inspect-selected []
+      (match selected
+        (case (some t)
+          (set! status (str "Selected: " (. (toggle-task t) title))))
+        (case none
+          (set! status "None"))))
+
+    (view
+      (vstack :id "root" :gap :space/md :bg :color/bg
+        (text :id "header"
+              :value (screen-summary tasks active-filter)
+              :size 22
+              :weight :bold
+              :color :color/text)
+        (text :id "high_count"
+              :value (str "High: " (len (filter tasks (fn [t] (>= (. t priority) min-priority)))))
+              :size 14
+              :color :color/text)
+        (text :id "load_lbl"
+              :value (load-state-summary load-state)
+              :size 14
+              :color :color/text)
+        (text :id "status_lbl" :value status :size 14 :color :color/text)
+        (text-field :id "cmd_input" :placeholder "Command" :bind memo)
+        (hstack :id "actions" :gap :space/sm
+          (button :id "tag_btn" :label "Tag" :bg :color/primary :color :color/on-accent :radius :radius/md
+                  :on-tap (call apply-filter (Filter/ByTag "GTK4")))
+          (button :id "parse_btn" :label "Parse" :bg :color/surface :radius :radius/md
+                  :on-tap (call parse-and-copy))
+          (button :id "cmd_btn" :label "Run" :bg :color/surface :radius :radius/md
+                  :on-tap (call handle-command))
+          (button :id "sel_btn" :label "Inspect" :bg :color/surface :radius :radius/md
+                  :on-tap (call inspect-selected)))))))
+"##;
+
+#[test]
+fn omits_logic_file_when_app_uses_only_primitives() {
+    let app = parse_app(COUNTER_RFL).expect("counter.rfl should parse");
+    assert!(!app.needs_logic_support());
+    let bundle = compile_gtk4(&app).expect("compile should succeed");
+    assert!(!bundle.files.contains_key("logic.rs"));
+    let home = &bundle.files["home.rs"];
+    assert!(!home.contains("use crate::logic::*;"));
+}
+
+#[test]
+fn compiles_pure_logic_compound_types_and_actions_to_gtk4() {
+    let app = parse_app(PURE_LOGIC_APP_RFL).expect("pure logic app should parse");
+    assert!(app.needs_logic_support());
+
+    let bundle = compile_gtk4(&app).expect("gtk4 pure logic compile should succeed");
+    assert!(bundle.files.contains_key("logic.rs"));
+    assert!(bundle.files.contains_key("board.rs"));
+    assert!(bundle.files.contains_key("capabilities.rs"));
+    assert!(bundle.files.contains_key("style.css"));
+
+    let logic = &bundle.files["logic.rs"];
+    assert!(logic.contains("pub struct Task {"));
+    assert!(logic.contains("pub enum Filter {"));
+    assert!(logic.contains("ByTag(String),"));
+    assert!(logic.contains("pub enum LoadState {"));
+    assert!(logic.contains("Loaded(Vec<Task>),"));
+    assert!(logic.contains("pub fn make_task("));
+    assert!(logic.contains("let mut __r = "));
+    assert!(logic.contains("refinel_sort_by_desc("));
+    assert!(logic.contains("refinel_sort_by("));
+    assert!(logic.contains("refinel_fold("));
+    assert!(logic.contains("refinel_filter("));
+    assert!(logic.contains("refinel_map("));
+    assert!(logic.contains("match __scrut.as_str()"));
+
+    let board = &bundle.files["board.rs"];
+    assert!(board.contains("use crate::logic::*;"));
+    assert!(board.contains("fn screen_badge("));
+    assert!(board.contains("fn screen_summary("));
+    assert!(board.contains("crate::logic::filter_label("));
+    assert!(board.contains("crate::logic::visible_tasks("));
+    assert!(board.contains("crate::logic::total_priority("));
+    assert!(board.contains("crate::logic::parse_and_double("));
+    assert!(board.contains("crate::logic::classify_command("));
+    assert!(board.contains("crate::logic::make_task("));
+    assert!(board.contains("crate::logic::toggle_task("));
+    assert!(board.contains("crate::logic::load_state_summary("));
+    assert!(board.contains("tasks: Vec<Task>,"));
+    assert!(board.contains("active_filter: Filter,"));
+    assert!(board.contains("selected: Option<Task>,"));
+    assert!(board.contains("Filter::ByTag(String::from(\"GTK4\"))"));
+    assert!(board.contains("match __scrut.as_str()"));
+    assert!(board.contains("let other = String::from(other);"));
+    assert!(board.contains("gtk4::glib::MainContext::default().spawn_local"));
+    assert!(board.contains("capabilities::clipboard_copy(&cap_arg);"));
+    assert!(board.contains("capabilities::haptics_impact(&cap_arg);"));
+}
+
+#[test]
+fn emitted_logic_rs_compiles_with_rustc_and_executes_correctly() {
+    let app = parse_app(PURE_LOGIC_APP_RFL).expect("pure logic app should parse");
+    let bundle = compile_gtk4(&app).expect("gtk4 pure logic compile should succeed");
+    let logic_src = &bundle.files["logic.rs"];
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "refinel_gtk4_logic_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    let logic_path = tmp_dir.join("logic.rs");
+    let rlib_path = tmp_dir.join("liblogic.rlib");
+    std::fs::write(&logic_path, logic_src).expect("write logic.rs");
+
+    // 1. Compile emitted logic.rs directly as a standalone Rust 2021 library
+    let output = std::process::Command::new("rustc")
+        .arg("--crate-type")
+        .arg("lib")
+        .arg("--edition")
+        .arg("2021")
+        .arg("-D")
+        .arg("warnings")
+        .arg("--crate-name")
+        .arg("logic")
+        .arg(&logic_path)
+        .arg("-o")
+        .arg(&rlib_path)
+        .output()
+        .expect("rustc must be available");
+
+    if !output.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        panic!(
+            "rustc failed to compile emitted logic.rs:\nSTDOUT:\n{}\nSTDERR:\n{}\nSOURCE:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            logic_src
+        );
+    }
+
+    // 2. Link against liblogic.rlib and execute assertions on the compiled functions
+    let driver_path = tmp_dir.join("driver.rs");
+    let bin_path = tmp_dir.join("driver_bin");
+    let driver_src = r##"
+fn main() {
+    use logic::*;
+
+    let t1 = make_task(1, String::from("  Alpha  "), 2, 3.5);
+    let t2 = make_task(2, String::from("Beta"), 9, 1.5);
+    let t3 = toggle_task(make_task(3, String::from("Gamma"), 4, 2.5));
+    assert_eq!(t1.title, "Alpha");
+    assert_eq!(t2.priority, 5);
+    assert!(t3.done);
+    assert_eq!(t3.priority, 5);
+
+    let tasks = vec![t1.clone(), t2.clone(), t3.clone()];
+    assert_eq!(filter_label(Filter::All), "All");
+    assert_eq!(filter_label(Filter::ByTag(String::from("  Urgent "))), "#urgent");
+    assert_eq!(classify_command(String::from("  ALL ")), "cmd:all");
+    assert_eq!(classify_command(String::from("hello")), "custom:HELLO:5");
+
+    assert_eq!(visible_tasks(tasks.clone(), Filter::Active).len(), 2);
+    assert_eq!(visible_tasks(tasks.clone(), Filter::Done).len(), 1);
+    assert_eq!(visible_tasks(tasks.clone(), Filter::ByTag(String::from("alp"))).len(), 1);
+
+    let ranked = ranked_titles(tasks.clone());
+    assert_eq!(ranked, vec!["Beta", "Gamma", "Alpha"]);
+
+    let by_score = sorted_by_score(tasks.clone());
+    assert_eq!(by_score.iter().map(|t| t.id).collect::<Vec<_>>(), vec![2, 3, 1]);
+
+    let by_title = sorted_by_title(vec![t3.clone(), t1.clone(), t2.clone()]);
+    assert_eq!(by_title.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["Alpha", "Beta", "Gamma"]);
+
+    let by_done = sorted_by_done(vec![t3.clone(), t1.clone()]);
+    assert!(!by_done[0].done);
+    assert!(by_done[1].done);
+
+    assert_eq!(total_priority(tasks.clone()), 12);
+    assert!((total_score(tasks.clone()) - 7.5).abs() < 1e-9);
+
+    assert_eq!(numeric_smoke(-4, -2.5), 3);
+    assert_eq!(string_smoke(String::from("  a ; B ; z ")), "a|b|z");
+    assert_eq!(list_smoke(vec![10, 20, 30]), 254);
+
+    assert_eq!(parse_and_double(String::from("21")), Ok(43));
+    assert_eq!(parse_and_double(String::from("-3")), Err(String::from("ERR:negative")));
+    assert!((parse_float_or_zero(String::from("3.25")) - 3.25).abs() < 1e-9);
+    assert!((parse_float_or_zero(String::from("nope")) - (-1.0)).abs() < 1e-9);
+
+    assert_eq!(option_chain(vec![5, 6]), Some(50));
+    assert_eq!(option_chain(vec![-2]), None);
+    assert_eq!(option_chain(vec![]), None);
+    assert!(option_result_edge_cases());
+
+    assert_eq!(load_state_summary(LoadState::Idle), "Idle");
+    assert_eq!(load_state_summary(LoadState::Loaded(tasks)), "Loaded 3");
+    assert_eq!(load_state_summary(LoadState::Failed(String::from("net"))), "Error: net");
+
+    assert_eq!(sum_with_fn(vec![1, 2, 3, 4]), 10);
+    assert_eq!(
+        match_primitives_and_wrappers(0, true, Some(7), Ok(9)),
+        "zero|yes|some:7|ok:9|2|1"
+    );
+    assert_eq!(
+        match_primitives_and_wrappers(5, false, None, Err(String::from("no"))),
+        "n=5|no|none|err:no|2|3"
+    );
+}
+"##;
+    std::fs::write(&driver_path, driver_src).expect("write driver.rs");
+
+    let compile_driver = std::process::Command::new("rustc")
+        .arg("--edition")
+        .arg("2021")
+        .arg("--extern")
+        .arg(format!("logic={}", rlib_path.display()))
+        .arg(&driver_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("rustc driver compile");
+
+    if !compile_driver.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        panic!(
+            "driver failed to compile:\nSTDOUT:\n{}\nSTDERR:\n{}",
+            String::from_utf8_lossy(&compile_driver.stdout),
+            String::from_utf8_lossy(&compile_driver.stderr)
+        );
+    }
+
+    let run_driver = std::process::Command::new(&bin_path)
+        .output()
+        .expect("execute compiled logic driver");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(
+        run_driver.status.success(),
+        "compiled logic driver assertions failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        String::from_utf8_lossy(&run_driver.stdout),
+        String::from_utf8_lossy(&run_driver.stderr)
+    );
+}
+
+#[test]
+fn emitted_screen_rs_typechecks_and_borrowchecks_with_rustc() {
+    let app = parse_app(PURE_LOGIC_APP_RFL).expect("pure logic app should parse");
+    let bundle = compile_gtk4(&app).expect("gtk4 pure logic compile should succeed");
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "refinel_gtk4_screen_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    for (name, content) in &bundle.files {
+        std::fs::write(tmp_dir.join(name), content).expect("write bundle file");
+    }
+
+    // Compile a minimal `gtk4` stub crate so emitted board.rs + capabilities.rs + logic.rs
+    // can be typechecked and borrowchecked unmodified by rustc.
+    let gtk4_stub_rs = r##"#![allow(dead_code, unused_variables, unused_imports)]
+pub const STYLE_PROVIDER_PRIORITY_APPLICATION: u32 = 600;
+pub enum Orientation { Vertical, Horizontal }
+pub enum Align { Start, Center, End }
+pub enum Justification { Left, Center, Right }
+#[derive(Clone)] pub struct Widget;
+#[derive(Clone)] pub struct Box;
+#[derive(Clone)] pub struct Label;
+#[derive(Clone)] pub struct Button;
+#[derive(Clone)] pub struct Entry;
+#[derive(Clone)] pub struct Stack;
+#[derive(Clone)] pub struct CssProvider;
+#[derive(Clone)] pub struct GString(String);
+impl GString {
+    pub fn as_str(&self) -> &str { &self.0 }
+}
+impl std::fmt::Display for GString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+pub mod prelude {
+    use super::*;
+    pub trait WidgetExt {
+        fn set_widget_name(&self, _: &str) {}
+        fn add_css_class(&self, _: &str) {}
+        fn set_hexpand(&self, _: bool) {}
+        fn set_vexpand(&self, _: bool) {}
+        fn set_halign(&self, _: Align) {}
+        fn set_valign(&self, _: Align) {}
+        fn set_size_request(&self, _: i32, _: i32) {}
+        fn set_visible(&self, _: bool) {}
+        fn upcast(self) -> Widget where Self: Sized { Widget }
+    }
+    pub trait BoxExt {
+        fn append(&self, _: &impl WidgetExt) {}
+    }
+    pub trait EditableExt {
+        fn text(&self) -> GString { GString(String::new()) }
+        fn set_text(&self, _: &str) {}
+        fn connect_changed<F: Fn(&Entry) + 'static>(&self, _: F) {}
+    }
+    pub trait ButtonExt {
+        fn set_label(&self, _: &str) {}
+        fn set_child(&self, _: Option<&impl WidgetExt>) {}
+        fn connect_clicked<F: Fn(&Button) + 'static>(&self, _: F) {}
+    }
+    impl WidgetExt for Box {}
+    impl WidgetExt for Label {}
+    impl WidgetExt for Button {}
+    impl WidgetExt for Entry {}
+    impl WidgetExt for Stack {}
+    impl BoxExt for Box {}
+    impl EditableExt for Entry {}
+    impl ButtonExt for Button {}
+}
+impl Box { pub fn new(_: Orientation, _: i32) -> Self { Self } }
+impl Label {
+    pub fn new(_: Option<&str>) -> Self { Self }
+    pub fn set_text(&self, _: &str) {}
+    pub fn set_wrap(&self, _: bool) {}
+    pub fn set_xalign(&self, _: f32) {}
+    pub fn set_justify(&self, _: Justification) {}
+}
+impl Button {
+    pub fn new() -> Self { Self }
+    pub fn with_label(_: &str) -> Self { Self }
+}
+impl Entry {
+    pub fn new() -> Self { Self }
+    pub fn set_placeholder_text(&self, _: Option<&str>) {}
+    pub fn set_alignment(&self, _: f32) {}
+}
+impl Stack {
+    pub fn new() -> Self { Self }
+    pub fn set_vhomogeneous(&self, _: bool) {}
+    pub fn set_hhomogeneous(&self, _: bool) {}
+    pub fn add_named(&self, _: &impl prelude::WidgetExt, _: Option<&str>) {}
+    pub fn set_visible_child_name(&self, _: &str) {}
+}
+impl CssProvider {
+    pub fn new() -> Self { Self }
+    pub fn load_from_data(&self, _: &str) {}
+}
+pub fn style_context_add_provider_for_display(_: &gdk::Display, _: &CssProvider, _: u32) {}
+pub mod gdk {
+    pub struct Clipboard;
+    impl Clipboard { pub fn set_text(&self, _: &str) {} }
+    pub struct Display;
+    impl Display {
+        pub fn default() -> Option<Self> { Some(Self) }
+        pub fn clipboard(&self) -> Clipboard { Clipboard }
+        pub fn beep(&self) {}
+    }
+}
+pub mod glib {
+    pub struct MainContext;
+    impl MainContext {
+        pub fn default() -> Self { Self }
+        pub fn spawn_local<F: std::future::Future<Output = ()> + 'static>(&self, _: F) {}
+    }
+}
+"##;
+
+    let gtk4_src = tmp_dir.join("gtk4_stub.rs");
+    let gtk4_rlib = tmp_dir.join("libgtk4.rlib");
+    std::fs::write(&gtk4_src, gtk4_stub_rs).expect("write gtk4_stub.rs");
+
+    let stub_out = std::process::Command::new("rustc")
+        .arg("--crate-type")
+        .arg("lib")
+        .arg("--edition")
+        .arg("2021")
+        .arg("--crate-name")
+        .arg("gtk4")
+        .arg(&gtk4_src)
+        .arg("-o")
+        .arg(&gtk4_rlib)
+        .output()
+        .expect("rustc stub compile");
+    assert!(
+        stub_out.status.success(),
+        "gtk4 stub failed:\n{}",
+        String::from_utf8_lossy(&stub_out.stderr)
+    );
+
+    let lib_rs = "pub mod capabilities;\npub mod logic;\npub mod board;\n";
+    let lib_path = tmp_dir.join("lib.rs");
+    let rlib_path = tmp_dir.join("libscreen_check.rlib");
+    std::fs::write(&lib_path, lib_rs).expect("write lib.rs");
+
+    let output = std::process::Command::new("rustc")
+        .arg("--crate-type")
+        .arg("lib")
+        .arg("--edition")
+        .arg("2021")
+        .arg("--extern")
+        .arg(format!("gtk4={}", gtk4_rlib.display()))
+        .arg(&lib_path)
+        .arg("-o")
+        .arg(&rlib_path)
+        .output()
+        .expect("rustc must be available");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(
+        output.status.success(),
+        "rustc failed to typecheck/borrowcheck emitted screen + logic + capabilities:\nSTDOUT:\n{}\nSTDERR:\n{}\nBOARD.RS:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        bundle.files["board.rs"]
+    );
+}
+
+#[test]
+fn compiles_tasks_example_to_gtk4_and_rustc_validates_logic() {
+    let tasks_rfl = include_str!("../../../examples/tasks.rfl");
+    let app = parse_app(tasks_rfl).expect("examples/tasks.rfl should parse");
+    let bundle = compile_gtk4(&app).expect("examples/tasks.rfl should compile for gtk4");
+
+    assert!(bundle.files.contains_key("style.css"));
+    assert!(bundle.files.contains_key("capabilities.rs"));
+    assert!(bundle.files.contains_key("logic.rs"));
+    assert!(bundle.files.contains_key("home.rs"));
+    assert_eq!(bundle.permissions, vec!["clipboard/copy"]);
+
+    let logic_src = &bundle.files["logic.rs"];
+    assert!(logic_src.contains("pub struct Task {"));
+    assert!(logic_src.contains("pub enum Filter {"));
+    assert!(logic_src.contains("pub enum ValidationError {"));
+    assert!(logic_src.contains("pub fn validate_title("));
+    assert!(logic_src.contains("pub fn sort_tasks("));
+
+    let home_src = &bundle.files["home.rs"];
+    assert!(home_src.contains("use crate::logic::*;"));
+    assert!(home_src.contains("fn format_summary("));
+    assert!(home_src.contains("fn format_error("));
+    assert!(home_src.contains("fn format_task_lines("));
+    assert!(home_src.contains("crate::logic::validate_title("));
+    assert!(home_src.contains("crate::logic::filter_tasks("));
+    assert!(home_src.contains("crate::logic::sort_tasks("));
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "refinel_gtk4_tasks_example_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let logic_path = tmp_dir.join("logic.rs");
+    let rlib_path = tmp_dir.join("libtasks_logic.rlib");
+    std::fs::write(&logic_path, logic_src).expect("write logic.rs");
+
+    let output = std::process::Command::new("rustc")
+        .arg("--crate-type")
+        .arg("lib")
+        .arg("--edition")
+        .arg("2021")
+        .arg("-D")
+        .arg("warnings")
+        .arg(&logic_path)
+        .arg("-o")
+        .arg(&rlib_path)
+        .output()
+        .expect("rustc must be available");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(
+        output.status.success(),
+        "rustc failed to compile examples/tasks.rfl logic.rs:\nSTDOUT:\n{}\nSTDERR:\n{}\nSOURCE:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        logic_src
+    );
+}
+
+fn assert_gtk4_bundle_compiles_with_rustc(
+    tag: &str,
+    bundle: &refinel_core::CompiledBundle,
+    screen_mods: &[&str],
+) {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "refinel_gtk4_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    for (name, content) in &bundle.files {
+        std::fs::write(tmp_dir.join(name), content).expect("write bundle file");
+    }
+
+    let gtk4_stub_rs = r##"#![allow(dead_code, unused_variables, unused_imports)]
+pub const STYLE_PROVIDER_PRIORITY_APPLICATION: u32 = 600;
+pub enum Orientation { Vertical, Horizontal }
+pub enum Align { Start, Center, End }
+pub enum Justification { Left, Center, Right }
+#[derive(Clone)] pub struct Widget;
+#[derive(Clone)] pub struct Box;
+#[derive(Clone)] pub struct Label;
+#[derive(Clone)] pub struct Button;
+#[derive(Clone)] pub struct Entry;
+#[derive(Clone)] pub struct Stack;
+#[derive(Clone)] pub struct Image;
+#[derive(Clone)] pub struct CssProvider;
+#[derive(Clone)] pub struct GString(String);
+impl GString {
+    pub fn as_str(&self) -> &str { &self.0 }
+}
+impl std::fmt::Display for GString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+pub mod prelude {
+    use super::*;
+    pub trait WidgetExt {
+        fn set_widget_name(&self, _: &str) {}
+        fn add_css_class(&self, _: &str) {}
+        fn set_hexpand(&self, _: bool) {}
+        fn set_vexpand(&self, _: bool) {}
+        fn set_halign(&self, _: Align) {}
+        fn set_valign(&self, _: Align) {}
+        fn set_size_request(&self, _: i32, _: i32) {}
+        fn set_visible(&self, _: bool) {}
+        fn first_child(&self) -> Option<Widget> { None }
+        fn upcast(self) -> Widget where Self: Sized { Widget }
+    }
+    pub trait BoxExt {
+        fn append(&self, _: &impl WidgetExt) {}
+        fn remove(&self, _: &impl WidgetExt) {}
+    }
+    pub trait EditableExt {
+        fn text(&self) -> GString { GString(String::new()) }
+        fn set_text(&self, _: &str) {}
+        fn connect_changed<F: Fn(&Entry) + 'static>(&self, _: F) {}
+    }
+    pub trait ButtonExt {
+        fn set_label(&self, _: &str) {}
+        fn set_child(&self, _: Option<&impl WidgetExt>) {}
+        fn connect_clicked<F: Fn(&Button) + 'static>(&self, _: F) {}
+    }
+    pub trait DisplayExt {
+        fn clipboard(&self) -> gdk::Clipboard { gdk::Clipboard }
+        fn beep(&self) {}
+    }
+    impl WidgetExt for Widget {}
+    impl WidgetExt for Box {}
+    impl WidgetExt for Label {}
+    impl WidgetExt for Button {}
+    impl WidgetExt for Entry {}
+    impl WidgetExt for Stack {}
+    impl WidgetExt for Image {}
+    impl BoxExt for Box {}
+    impl EditableExt for Entry {}
+    impl ButtonExt for Button {}
+    impl DisplayExt for gdk::Display {}
+}
+impl Box { pub fn new(_: Orientation, _: i32) -> Self { Self } }
+impl Label {
+    pub fn new(_: Option<&str>) -> Self { Self }
+    pub fn set_text(&self, _: &str) {}
+    pub fn set_wrap(&self, _: bool) {}
+    pub fn set_xalign(&self, _: f32) {}
+    pub fn set_justify(&self, _: Justification) {}
+}
+impl Button {
+    pub fn new() -> Self { Self }
+    pub fn with_label(_: &str) -> Self { Self }
+}
+impl Entry {
+    pub fn new() -> Self { Self }
+    pub fn set_placeholder_text(&self, _: Option<&str>) {}
+    pub fn set_alignment(&self, _: f32) {}
+}
+impl Stack {
+    pub fn new() -> Self { Self }
+    pub fn set_vhomogeneous(&self, _: bool) {}
+    pub fn set_hhomogeneous(&self, _: bool) {}
+    pub fn add_named(&self, _: &impl prelude::WidgetExt, _: Option<&str>) {}
+    pub fn set_visible_child_name(&self, _: &str) {}
+}
+impl Image {
+    pub fn from_paintable(_: Option<&gdk::Texture>) -> Self { Self }
+    pub fn from_icon_name(_: &str) -> Self { Self }
+    pub fn set_pixel_size(&self, _: i32) {}
+}
+impl CssProvider {
+    pub fn new() -> Self { Self }
+    pub fn load_from_data(&self, _: &str) {}
+}
+pub fn style_context_add_provider_for_display(_: &gdk::Display, _: &CssProvider, _: u32) {}
+pub mod gdk {
+    pub struct Clipboard;
+    impl Clipboard { pub fn set_text(&self, _: &str) {} }
+    pub struct Display;
+    impl Display {
+        pub fn default() -> Option<Self> { Some(Self) }
+    }
+    pub struct Texture;
+    impl Texture {
+        pub fn from_bytes(_: &super::glib::Bytes) -> Result<Self, ()> { Ok(Self) }
+    }
+}
+pub mod glib {
+    pub struct Bytes;
+    impl Bytes {
+        pub fn from_static(_: &'static [u8]) -> Self { Self }
+    }
+    pub struct MainContext;
+    impl MainContext {
+        pub fn default() -> Self { Self }
+        pub fn spawn_local<F: std::future::Future<Output = ()> + 'static>(&self, _: F) {}
+    }
+}
+"##;
+
+    let gtk4_src = tmp_dir.join("gtk4_stub.rs");
+    let gtk4_rlib = tmp_dir.join("libgtk4.rlib");
+    std::fs::write(&gtk4_src, gtk4_stub_rs).expect("write gtk4_stub.rs");
+
+    let stub_out = std::process::Command::new("rustc")
+        .arg("--crate-type")
+        .arg("lib")
+        .arg("--edition")
+        .arg("2021")
+        .arg("--crate-name")
+        .arg("gtk4")
+        .arg(&gtk4_src)
+        .arg("-o")
+        .arg(&gtk4_rlib)
+        .output()
+        .expect("rustc stub compile");
+    assert!(
+        stub_out.status.success(),
+        "gtk4 stub failed:\n{}",
+        String::from_utf8_lossy(&stub_out.stderr)
+    );
+
+    let mut lib_rs = String::new();
+    if bundle.files.contains_key("capabilities.rs") {
+        lib_rs.push_str("pub mod capabilities;\n");
+    }
+    if bundle.files.contains_key("logic.rs") {
+        lib_rs.push_str("pub mod logic;\n");
+    }
+    for m in screen_mods {
+        lib_rs.push_str(&format!("pub mod {m};\n"));
+    }
+
+    let lib_path = tmp_dir.join("lib.rs");
+    let rlib_path = tmp_dir.join(format!("lib{tag}.rlib"));
+    std::fs::write(&lib_path, &lib_rs).expect("write lib.rs");
+
+    let output = std::process::Command::new("rustc")
+        .arg("--crate-type")
+        .arg("lib")
+        .arg("--edition")
+        .arg("2021")
+        .arg("-D")
+        .arg("warnings")
+        .arg("--extern")
+        .arg(format!("gtk4={}", gtk4_rlib.display()))
+        .arg(&lib_path)
+        .arg("-o")
+        .arg(&rlib_path)
+        .output()
+        .expect("rustc must be available");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(
+        output.status.success(),
+        "rustc -D warnings failed for {tag}:\nSTDOUT:\n{}\nSTDERR:\n{}\nFILES:\n{:#?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        screen_mods
+            .iter()
+            .map(|m| (*m, &bundle.files[&format!("{m}.rs")]))
+            .collect::<Vec<_>>()
+    );
+}
+
+const FOR_LIST_APP_RFL: &str = r##"(app ListDemoApp
+  (capabilities
+    (use clipboard/copy))
+
+  (tokens
+    (color :bg        :light "#F8FAFC" :dark "#0F172A")
+    (color :surface   :light "#FFFFFF" :dark "#1E293B")
+    (color :text      :light "#0F172A" :dark "#F8FAFC")
+    (color :primary   :light "#2563EB" :dark "#60A5FA")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (space :sm 8)
+    (space :md 16)
+    (radius :md 10))
+
+  (record Item
+    (id :int)
+    (title :string)
+    (done :bool)
+    (tags (list :string)))
+
+  (fn toggle-item-in-list [items (list Item) target-id :int] (list Item)
+    (map items (fn [it]
+      (if (= (. it id) target-id)
+        (with it :done (not (. it done)))
+        it))))
+
+  (screen ListScreen
+    (state items (list Item)
+      [(Item :id 1 :title "First" :done false :tags ["ui" "gtk"])
+       (Item :id 2 :title "Second" :done true :tags ["rust"])])
+    (state item :string "outer-state-shadowed")
+    (state last-action :string "none")
+
+    (action toggle-one [id :int]
+      (do
+        (set! items (toggle-item-in-list items id))
+        (set! last-action (str "toggled:" id))))
+
+    (action copy-tag [tag :string]
+      (do
+        (await (clipboard/copy tag))
+        (set! last-action (str "copied:" tag))))
+
+    (view
+      (vstack :id "root" :gap :space/md :bg :color/bg
+        (text :id "status" :value (str item " / " last-action) :size 16 :color :color/text)
+
+        (vstack :id "keyed_list_wrap" :gap :space/sm
+          (for :id "item_list" [item items] :key (. item id)
+            (vstack :id "item_card" :gap :space/sm :padding :space/sm :bg :color/surface :radius :radius/md
+              (hstack :id "item_header" :gap :space/sm
+                (button :id "row_toggle_btn"
+                        :label (if (. item done) "Done" "Open")
+                        :icon :icon/check
+                        :bg :color/primary
+                        :color :color/on-accent
+                        :radius :radius/md
+                        :on-tap (call toggle-one (. item id)))
+                (if :id "row_state_badge" (. item done)
+                  (text :id "done_lbl" :value (str "[x] " (. item title)) :size 15 :color :color/primary)
+                  (text :id "open_lbl" :value (str "[ ] " (. item title)) :size 15 :color :color/text)))
+              (hstack :id "tag_bar" :gap :space/sm
+                (for :id "tag_list" [tag (. item tags)]
+                  (button :id "tag_chip"
+                          :label (str "#" tag)
+                          :bg :color/bg
+                          :color :color/text
+                          :radius :radius/md
+                          :on-tap (call copy-tag tag)))))))
+
+        (hstack :id "unkeyed_bar" :gap :space/md
+          (for :id "plain_chips" [label ["Alpha" "Beta"]]
+            (text :id "chip_lbl" :value label :size 13 :color :color/text)))))))
+"##;
+
+#[test]
+fn compiles_for_loops_keyed_unkeyed_nested_if_and_buttons_to_gtk4() {
+    let app = parse_app(FOR_LIST_APP_RFL).expect("for list app should parse");
+    assert!(app.needs_logic_support());
+
+    let bundle = compile_gtk4(&app).expect("gtk4 for list compile should succeed");
+    assert!(bundle.files.contains_key("style.css"));
+    assert!(bundle.files.contains_key("logic.rs"));
+    assert!(bundle.files.contains_key("capabilities.rs"));
+    assert!(bundle.files.contains_key("list_screen.rs"));
+
+    // CSS traverses into ViewKind::For children so template nodes receive CSS classes
+    let css = &bundle.files["style.css"];
+    assert!(css.contains(".refinel-node-item-card {"));
+    assert!(css.contains(".refinel-node-row-toggle-btn {"));
+    assert!(css.contains(".refinel-node-done-lbl {"));
+    assert!(css.contains(".refinel-node-open-lbl {"));
+    assert!(css.contains(".refinel-node-tag-chip {"));
+    assert!(css.contains(".refinel-node-chip-lbl {"));
+
+    let screen = &bundle.files["list_screen.rs"];
+    // Parent orientation & spacing inherited by `for` containers
+    assert!(screen.contains("let for_box_item_list = gtk4::Box::new(gtk4::Orientation::Vertical, 8);"));
+    assert!(screen.contains("let for_box_plain_chips = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);"));
+    assert!(screen.contains("let for_box_tag_list = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);"));
+
+    // sync_ui_slot pattern emitted for dynamic row button handlers
+    assert!(screen.contains("let sync_ui_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));"));
+    assert!(screen.contains("*sync_ui_slot.borrow_mut() = Some(Rc::clone(&sync_ui));"));
+
+    // Clearing and rebuilding dynamic rows, keyed & unkeyed enumeration, nested keys
+    assert!(screen.contains("while let Some(child) = for_box_item_list.first_child() {"));
+    assert!(screen.contains("for_box_item_list.remove(&child);"));
+    assert!(screen.contains("for item in __items_0 {"));
+    assert!(screen.contains("let __key_0 = item.clone().id;"));
+    assert!(screen.contains("for (__key_1, tag) in __items_1.into_iter().enumerate() {"));
+    assert!(screen.contains("&format!(\"tag_chip#{}#{}\", __key_0, __key_1)"));
+    assert!(screen.contains("for (__key_0, label) in __items_0.into_iter().enumerate() {"));
+
+    // Loop variable `item` shadows screen state `item` inside loop, while outer `status` reads `st.item`
+    assert!(screen.contains("st.item.clone()"));
+    assert!(screen.contains("let arg_0 = item.clone().id;"));
+    assert!(screen.contains("let arg_0 = tag.clone();"));
+    assert!(screen.contains("action_toggle_one(&state, &sync_ui, arg_0);"));
+    assert!(screen.contains("action_copy_tag(Rc::clone(&state), sync_ui, arg_0.clone());"));
+
+    // `if` inside `for` builds dynamic gtk4::Widget via upcast
+    assert!(screen.contains("let if_branch_row_state_badge: gtk4::Widget = if item.clone().done {"));
+
+    // CounterApp stays 100% unchanged without sync_ui_slot or first_child clearing
+    let counter_app = parse_app(COUNTER_RFL).expect("counter parses");
+    let counter_bundle = compile_gtk4(&counter_app).expect("counter compiles");
+    assert!(!counter_bundle.files["home.rs"].contains("sync_ui_slot"));
+    assert!(!counter_bundle.files["home.rs"].contains("first_child"));
+
+    // Full rustc --edition 2021 -D warnings check across logic.rs + capabilities.rs + list_screen.rs
+    assert_gtk4_bundle_compiles_with_rustc("for_list_screen", &bundle, &["list_screen"]);
+}
+
+#[test]
+fn tasks_example_with_for_list_compiles_cleanly_with_rustc_deny_warnings() {
+    let tasks_rfl = include_str!("../../../examples/tasks.rfl");
+    let app = parse_app(tasks_rfl).expect("examples/tasks.rfl should parse");
+    let bundle = compile_gtk4(&app).expect("examples/tasks.rfl should compile for gtk4");
+
+    let css = &bundle.files["style.css"];
+    assert!(css.contains(".refinel-node-task-row {"));
+    assert!(css.contains(".refinel-node-task-toggle-btn {"));
+    assert!(css.contains(".refinel-node-task-title {"));
+
+    let home = &bundle.files["home.rs"];
+    assert!(home.contains("let for_box_task_list = gtk4::Box::new(gtk4::Orientation::Vertical, 8);"));
+    assert!(home.contains("let sync_ui_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>>"));
+    assert!(home.contains("action_toggle_item(&state, &sync_ui, arg_0);"));
+
+    // Full rustc --edition 2021 -D warnings check on examples/tasks.rfl
+    assert_gtk4_bundle_compiles_with_rustc("tasks_example_full", &bundle, &["home"]);
+}
+
+#[test]
+fn icon_only_buttons_and_texts_omit_empty_label_and_compile_without_warnings() {
+    let source = r##"
+(app IconCenterApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :fg :light "#FFFFFF" :dark "#0F172A"))
+  (record Row
+    (id :int)
+    (lbl :string))
+  (screen Home
+    (state dyn_label :string "")
+    (state dyn_text :string "")
+    (state rows (list Row) [(Row :id 1 :lbl "")])
+    (action noop [] (set! dyn_label ""))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (button :id "check_btn" :label "" :icon :icon/check :width 32 :height 32 :bg :color/accent :color :color/fg :on-tap (call noop))
+        (button :id "dyn_btn" :label dyn_label :icon :icon/star :bg :color/accent :color :color/fg :on-tap (call noop))
+        (button :id "add_btn" :label "Add" :icon :icon/plus :bg :color/accent :color :color/fg :on-tap (call noop))
+        (text :id "icon_only_txt" :value "" :icon :icon/trash :color :color/accent)
+        (text :id "dyn_icon_txt" :value dyn_text :icon :icon/search :color :color/accent)
+        (for :id "row_list" [row rows] :key (. row id)
+          (hstack :id "row_item"
+            (button :id "row_check" :label "" :icon :icon/check :width 32 :height 32 :on-tap (call noop))
+            (button :id "row_dyn" :label (. row lbl) :icon :icon/star :on-tap (call noop))
+            (text :id "row_icon_txt" :value "" :icon :icon/trash :color :color/accent)
+            (text :id "row_dyn_txt" :value (. row lbl) :icon :icon/search :color :color/accent)))))))
+"##;
+
+    let app = parse_app(source).expect("icon center app parses");
+    let bundle = compile_gtk4(&app).expect("compile_gtk4 succeeds");
+    let home = &bundle.files["home.rs"];
+    let css = &bundle.files["style.css"];
+
+    assert!(
+        css.contains(".refinel-node-check-btn") && css.contains("padding: 0px;"),
+        "fixed-size icon-only button should default to 0px padding in GTK4 CSS"
+    );
+    assert!(
+        !home.contains("gtk4::Label::new(Some(\"\"))"),
+        "empty static labels/values must not construct unused gtk4::Label alongside icons"
+    );
+    assert!(home.contains("button_check_btn.set_child(Some(&button_check_btn_icon));"));
+    assert!(home.contains("button_dyn_btn_label.set_visible(!__t.is_empty());"));
+    assert!(home.contains("label_dyn_icon_txt.set_visible(!__t.is_empty());"));
+    assert!(home.contains("button_row_check.set_child(Some(&button_row_check_icon));"));
+
+    assert_gtk4_bundle_compiles_with_rustc("icon_only_centering", &bundle, &["home"]);
+}
+
+#[test]
+fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
+    let source = r##"
+(app RootFullViewportApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#000000")
+    (color :surface :light "#F1F5F9" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#FFFFFF"))
+  (screen Home
+    (state label :string "Hello")
+    (view
+      (vstack :id "home" :bg :color/bg :width 420 :height 800
+        (box :id "card" :bg :color/surface :width 388 :height 120
+          (text :id "title" :value label :color :color/text))))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_gtk4(&app).expect("compile_gtk4 succeeds");
+    let css = &bundle.files["style.css"];
+    let home = &bundle.files["home.rs"];
+
+    let home_css_start = css.find(".refinel-node-home {").expect("home css");
+    let home_css_end = css[home_css_start..].find('}').expect("closing brace") + home_css_start;
+    let home_css = &css[home_css_start..=home_css_end];
+    assert!(!home_css.contains("min-width: 420px;"));
+    assert!(!home_css.contains("min-height: 800px;"));
+
+    let card_css_start = css.find(".refinel-node-card {").expect("card css");
+    let card_css_end = css[card_css_start..].find('}').expect("closing brace") + card_css_start;
+    let card_css = &css[card_css_start..=card_css_end];
+    assert!(card_css.contains("min-width: 388px;"));
+    assert!(card_css.contains("min-height: 120px;"));
+
+    assert!(home.contains("vstack_home.set_hexpand(true);"));
+    assert!(home.contains("vstack_home.set_vexpand(true);"));
+    assert!(!home.contains("vstack_home.set_size_request("));
+    assert!(home.contains("box_card.set_size_request(388, 120);"));
+
+    assert_gtk4_bundle_compiles_with_rustc("root_full_viewport", &bundle, &["home"]);
+}

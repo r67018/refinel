@@ -1,8 +1,8 @@
 use clap::{Parser, Subcommand};
 use refinel_core::{Severity, TargetId, parse_app, verify_source_for_target};
 use refinel_server::{
-    DevSession, McpBackend, McpServer, check_server_health, default_compiler_registry,
-    run_stdio_mcp, serve, serve_listener,
+    AiChatEngine, DevSession, McpBackend, McpServer, check_server_health,
+    default_compiler_registry, run_stdio_mcp, serve, serve_listener, serve_listener_with_ai,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
@@ -139,7 +139,9 @@ fn run_studio_command(
     if let Some(file_path) = file {
         let session = DevSession::load_file(&file_path)
             .map_err(|e| format!("failed to load '{}': {e}", file_path.display()))?;
+        let ai_chat = Arc::new(AiChatEngine::with_persisted_config(Arc::clone(&session)));
         let server_session = Arc::clone(&session);
+        let server_ai_chat = Arc::clone(&ai_chat);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<SocketAddr, String>>(1);
         let bg_host = host.clone();
 
@@ -171,7 +173,9 @@ fn run_studio_command(
                     let bound_addr = listener.local_addr().unwrap_or(addr);
                     let _ = ready_tx.send(Ok(bound_addr));
                     let _watcher = server_session.spawn_file_watcher();
-                    if let Err(err) = serve_listener(listener, server_session).await {
+                    if let Err(err) =
+                        serve_listener_with_ai(listener, server_session, server_ai_chat).await
+                    {
                         tracing::error!("embedded studio server failed: {err}");
                     }
                 });
@@ -191,6 +195,7 @@ fn run_studio_command(
         // GPUI MUST run on the OS main thread (macOS Cocoa / Metal requirement).
         refinel_studio::run_studio(refinel_studio::StudioLaunchMode::InProcess {
             session,
+            ai_chat,
             ws_url: ws,
         })?;
         return Ok(ExitCode::SUCCESS);

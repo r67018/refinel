@@ -13,6 +13,9 @@ public struct RefinelUndoCommands: Commands {
     }
 
     public var body: some Commands {
+        #if os(iOS)
+        EmptyCommands()
+        #else
         CommandGroup(replacing: .undoRedo) {
             Button("元に戻す") {
                 performUndo()
@@ -26,8 +29,10 @@ public struct RefinelUndoCommands: Commands {
             .keyboardShortcut("z", modifiers: [.command, .shift])
             .disabled(!canPerformRedo)
         }
+        #endif
     }
 
+    #if !os(iOS)
     @MainActor
     private var canPerformUndo: Bool {
         client.canUndo || client.isNativeTextEditingActive
@@ -63,6 +68,7 @@ public struct RefinelUndoCommands: Commands {
         #endif
         client.redo()
     }
+    #endif
 }
 
 /// Menu-bar Edit Mode toggle command (`Cmd+E`) pinned independently of momentary Option-key editing.
@@ -74,12 +80,17 @@ public struct RefinelEditModeCommands: Commands {
     }
 
     public var body: some Commands {
+        #if os(iOS)
+        EmptyCommands()
+        #else
         CommandGroup(after: .undoRedo) {
             Toggle("編集モード", isOn: editModeBinding)
                 .keyboardShortcut("e", modifiers: .command)
         }
+        #endif
     }
 
+    #if !os(iOS)
     @MainActor
     private var editModeBinding: Binding<Bool> {
         Binding(
@@ -87,6 +98,7 @@ public struct RefinelEditModeCommands: Commands {
             set: { client.isPinnedEditMode = $0 }
         )
     }
+    #endif
 }
 
 /// Unified Refinel developer commands bundling Undo / Redo (`Cmd+Z`, `Cmd+Shift+Z`) and Edit Mode (`Cmd+E`).
@@ -104,12 +116,13 @@ public struct RefinelDevCommands: Commands {
 }
 
 /// Root developer-mode SwiftUI view embedded into the developer's app.
-/// Preserves exact app canvas width across Run Mode, Edit Mode, Popover, outward-expanding Side Panel, and iOS Sheet.
+/// On macOS, preserves exact app canvas width across Run Mode, Edit Mode, Popover, and outward-expanding Side Panel.
+/// On iOS, runs as a pure live runtime without editing UI or always-visible HUD overlays.
 public struct RefinelDevRootView: View {
     @State private var client: RefinelDevClient
-    @State private var nodeFrames: [String: CGRect] = [:]
 
     #if os(macOS)
+    @State private var nodeFrames: [String: CGRect] = [:]
     @State private var macKeyMonitor = RefinelMacKeyMonitor()
     @State private var popoverCommittedOffset: CGSize = .zero
     @State private var popoverActiveDrag: CGSize = .zero
@@ -126,6 +139,7 @@ public struct RefinelDevRootView: View {
         _client = State(initialValue: client)
     }
 
+    #if os(macOS)
     private var isComparingVariants: Bool {
         client.variantsActive && !client.variants.isEmpty
     }
@@ -134,7 +148,6 @@ public struct RefinelDevRootView: View {
         !isComparingVariants && client.selectedNodeID != nil
     }
 
-    #if os(macOS)
     private var isSidePanelVisible: Bool {
         isInspectorVisible && client.inspectorPresentation == .sidePanel
     }
@@ -148,22 +161,11 @@ public struct RefinelDevRootView: View {
     }
     #endif
 
-    #if os(iOS)
-    private var isIOSSheetPresented: Binding<Bool> {
-        Binding(
-            get: { isInspectorVisible },
-            set: { presented in
-                if !presented && client.selectedNodeID != nil {
-                    client.selectNode(nil)
-                }
-            }
-        )
-    }
-    #endif
-
     public var body: some View {
         platformRoot
+            #if !os(iOS)
             .preferredColorScheme(client.colorSchemeOverride.preferredColorScheme)
+            #endif
             .onAppear {
                 client.connect()
                 #if os(macOS)
@@ -229,30 +231,71 @@ public struct RefinelDevRootView: View {
                 .allowsHitTesting(false)
         }
         #elseif os(iOS)
-        canvasWorkspace
-            .sheet(isPresented: isIOSSheetPresented) {
-                RefinelInspectorPanel(
-                    client: client,
-                    chromeStyle: .sheet,
-                    onClose: {
-                        client.selectNode(nil)
-                    }
-                )
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-            }
+        iosRuntimeWorkspace
         #else
-        canvasWorkspace
+        if let snapshot = client.snapshot {
+            RefinelNodeRenderer(
+                node: snapshot.tree,
+                client: client,
+                isRoot: true,
+                allowEditing: false
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            connectingPlaceholder
+        }
         #endif
     }
 
+    #if os(iOS)
+    private var iosRuntimeWorkspace: some View {
+        ZStack {
+            if let snapshot = client.snapshot {
+                RefinelNodeRenderer(
+                    node: snapshot.tree,
+                    client: client,
+                    isRoot: true,
+                    allowEditing: false
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                connectingPlaceholder
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .top) {
+            if client.snapshot != nil, client.connectionState != .connected {
+                iosConnectionStatusPill
+                    .padding(.top, 12)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: client.connectionState.isConnected)
+    }
+
+    private var iosConnectionStatusPill: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(connectionDotColor)
+                .frame(width: 7, height: 7)
+            Text(client.connectionState.label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .shadow(color: Color.black.opacity(0.08), radius: 8, y: 2)
+        .allowsHitTesting(false)
+    }
+    #endif
+
+    #if os(macOS)
     private var canvasWorkspace: some View {
         GeometryReader { canvasProxy in
-            #if os(macOS)
             let activePopoverState = computePopoverState(canvasSize: canvasProxy.size)
             let effectivePopoverOrigin = activePopoverState?.placement.origin ?? lastKnownPopoverOrigin
-            #endif
 
             ZStack {
                 if isComparingVariants {
@@ -275,7 +318,6 @@ public struct RefinelDevRootView: View {
                     nodeFrames = frames
                 }
             }
-            #if os(macOS)
             .overlay(alignment: .topTrailing) {
                 macFloatingHUD
                     .padding(.top, 12)
@@ -318,18 +360,6 @@ public struct RefinelDevRootView: View {
                     lastKnownPopoverOrigin = newOrigin
                 }
             }
-            #elseif os(iOS)
-            .overlay(alignment: .topTrailing) {
-                iosUtilityHUD
-                    .padding(.top, 8)
-                    .padding(.trailing, 14)
-            }
-            .overlay(alignment: .bottomTrailing) {
-                iosModeEdgeSwitch
-                    .padding(.trailing, 14)
-                    .padding(.bottom, 14)
-            }
-            #endif
             .overlay(alignment: .bottom) {
                 ZStack {
                     if let toast = client.lastWritebackToast {
@@ -345,7 +375,6 @@ public struct RefinelDevRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    #if os(macOS)
     private struct ActivePopoverState {
         let nodeID: String
         let popSize: CGSize
@@ -442,14 +471,24 @@ public struct RefinelDevRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Floating HUD Controls
+    #if os(macOS) || os(iOS)
+    private var connectionDotColor: Color {
+        switch client.connectionState {
+        case .connected: return .green
+        case .connecting, .reconnecting: return .orange
+        case .disconnected: return .red
+        }
+    }
+    #endif
 
+    // MARK: - Floating HUD Controls (macOS)
+
+    #if os(macOS)
     private enum RefinelInteractionMode: Hashable, Sendable {
         case run
         case edit
     }
 
-    #if os(macOS)
     private var macFloatingHUD: some View {
         HStack(spacing: 8) {
             connectionDot
@@ -493,50 +532,6 @@ public struct RefinelDevRootView: View {
         .background(Color.primary.opacity(0.07), in: Capsule())
         .help("Optionキーで一時編集中")
     }
-    #endif
-
-    #if os(iOS)
-    private var iosUtilityHUD: some View {
-        HStack(spacing: 6) {
-            undoRedoGroup
-            appearanceIconButton
-            mockCapabilityIconButton
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(.ultraThinMaterial, in: Capsule())
-        .shadow(color: Color.black.opacity(0.06), radius: 2, y: 1)
-        .shadow(color: Color.black.opacity(0.12), radius: 14, y: 4)
-    }
-
-    private var iosModeEdgeSwitch: some View {
-        HStack(spacing: 8) {
-            connectionDot
-            if isComparingVariants {
-                dismissComparisonButton
-                    .transition(.scale(scale: 0.92).combined(with: .opacity))
-            } else {
-                modeToggle
-                    .transition(.scale(scale: 0.92).combined(with: .opacity))
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: Capsule())
-        .shadow(color: Color.black.opacity(0.07), radius: 2, y: 1)
-        .shadow(color: Color.black.opacity(0.14), radius: 14, y: 4)
-        .animation(RefinelMotion.segmentedSpring, value: isComparingVariants)
-        .background {
-            Button("編集モード") {
-                client.togglePinnedEditMode()
-            }
-            .keyboardShortcut("e", modifiers: .command)
-            .opacity(0)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
-    }
-    #endif
 
     private var connectionDot: some View {
         Circle()
@@ -585,9 +580,8 @@ public struct RefinelDevRootView: View {
         }
     }
 
-    @ViewBuilder
     private var undoButton: some View {
-        let button = Button {
+        Button {
             client.undo()
         } label: {
             Image(systemName: "arrow.uturn.backward")
@@ -603,17 +597,10 @@ public struct RefinelDevRootView: View {
         .disabled(!client.canUndo)
         .animation(RefinelMotion.hoverTransition, value: client.canUndo)
         .help("元に戻す")
-
-        #if os(iOS)
-        button.keyboardShortcut("z", modifiers: .command)
-        #else
-        button
-        #endif
     }
 
-    @ViewBuilder
     private var redoButton: some View {
-        let button = Button {
+        Button {
             client.redo()
         } label: {
             Image(systemName: "arrow.uturn.forward")
@@ -629,12 +616,6 @@ public struct RefinelDevRootView: View {
         .disabled(!client.canRedo)
         .animation(RefinelMotion.hoverTransition, value: client.canRedo)
         .help("やり直す")
-
-        #if os(iOS)
-        button.keyboardShortcut("z", modifiers: [.command, .shift])
-        #else
-        button
-        #endif
     }
 
     private var appearanceIconButton: some View {
@@ -675,14 +656,6 @@ public struct RefinelDevRootView: View {
         .help(client.mockCapabilitiesEnabled ? "モック有効" : "OS機能を使用")
     }
 
-    private var connectionDotColor: Color {
-        switch client.connectionState {
-        case .connected: return .green
-        case .connecting, .reconnecting: return .orange
-        case .disconnected: return .red
-        }
-    }
-
     private func toastView(message: String) -> some View {
         HStack(spacing: 7) {
             Circle()
@@ -699,6 +672,7 @@ public struct RefinelDevRootView: View {
         .shadow(color: Color.black.opacity(0.07), radius: 2, y: 1)
         .shadow(color: Color.black.opacity(0.14), radius: 12, y: 4)
     }
+    #endif
 }
 
 // MARK: - macOS Option-Key Monitor & Outward Window Resizer

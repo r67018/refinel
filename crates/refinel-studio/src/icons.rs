@@ -30,6 +30,8 @@ pub enum Icon {
     Wifi,
     Lock,
     ChevronUpDown,
+    ChevronRight,
+    ChevronDown,
     NodeVStack,
     NodeHStack,
     NodeBox,
@@ -37,6 +39,7 @@ pub enum Icon {
     NodeButton,
     NodeTextField,
     NodeIf,
+    NodeFor,
     // Inspector category icons
     Palette,
     Spacing,
@@ -47,6 +50,7 @@ pub enum Icon {
     Settings,
     ArrowRight,
     Refresh,
+    RotateCcw,
     Share,
     Heart,
     Star,
@@ -81,6 +85,7 @@ impl Icon {
             "button" => Self::NodeButton,
             "text-field" => Self::NodeTextField,
             "if" => Self::NodeIf,
+            "for" => Self::NodeFor,
             _ => Self::NodeBox,
         }
     }
@@ -480,6 +485,12 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: Icon, color
             paint_stroke(window, &[p(7.5, 9.2), p(12.0, 5.0), p(16.5, 9.2)], false);
             paint_stroke(window, &[p(7.5, 14.8), p(12.0, 19.0), p(16.5, 14.8)], false);
         }
+        Icon::ChevronRight => {
+            paint_stroke(window, &[p(9.0, 6.0), p(15.0, 12.0), p(9.0, 18.0)], false);
+        }
+        Icon::ChevronDown => {
+            paint_stroke(window, &[p(6.0, 9.0), p(12.0, 15.0), p(18.0, 9.0)], false);
+        }
         Icon::NodeVStack => {
             paint_rounded_rect_stroke(window, 3.5, 4.0, 20.5, 20.0, 2.6);
             paint_stroke(window, &[p(3.8, 12.0), p(20.2, 12.0)], false);
@@ -520,6 +531,12 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: Icon, color
             paint_circle_stroke(window, 17.5, 12.0, 2.2);
             paint_stroke(window, &[p(6.8, 8.8), p(6.8, 15.2)], false);
             paint_stroke(window, &[p(9.0, 6.5), p(13.5, 12.0), p(15.2, 12.0)], false);
+        }
+        Icon::NodeFor => {
+            for y in [6.5_f32, 12.0, 17.5] {
+                paint_circle_fill(window, 4.5, y, 1.35);
+                paint_stroke(window, &[p(9.0, y), p(20.5, y)], false);
+            }
         }
         // Inspector category icons
         Icon::Palette => {
@@ -590,9 +607,18 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: Icon, color
             );
         }
         Icon::Refresh => {
-            let arc = arc_pts(12.0, 12.0, 7.2, -PI * 0.85, PI * 0.72, 18);
-            paint_stroke(window, &arc, false);
-            paint_stroke(window, &[p(16.2, 4.5), p(19.2, 8.2), p(14.8, 9.0)], false);
+            let (arc, head) = circular_arrow_geometry(true);
+            let arc_px: Vec<Point<Pixels>> = arc.into_iter().map(|(x, y)| p(x, y)).collect();
+            let head_px: Vec<Point<Pixels>> = head.into_iter().map(|(x, y)| p(x, y)).collect();
+            paint_stroke(window, &arc_px, false);
+            paint_stroke(window, &head_px, false);
+        }
+        Icon::RotateCcw => {
+            let (arc, head) = circular_arrow_geometry(false);
+            let arc_px: Vec<Point<Pixels>> = arc.into_iter().map(|(x, y)| p(x, y)).collect();
+            let head_px: Vec<Point<Pixels>> = head.into_iter().map(|(x, y)| p(x, y)).collect();
+            paint_stroke(window, &arc_px, false);
+            paint_stroke(window, &head_px, false);
         }
         Icon::Share => {
             paint_stroke(window, &[p(12.0, 3.8), p(12.0, 15.0)], false);
@@ -634,6 +660,33 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: Icon, color
     }
 }
 
+/// Computes normalized 24x24 stroke coordinates for a clockwise (`Refresh`) or
+/// counter-clockwise (`RotateCcw`) circular arrow with the arrowhead vertex anchored
+/// exactly on the arc endpoint.
+fn circular_arrow_geometry(clockwise: bool) -> (Vec<(f32, f32)>, [(f32, f32); 3]) {
+    let (cx, cy, r, arm) = (12.0_f32, 12.0_f32, 7.6_f32, 4.0_f32);
+    let (a_start, a_end) = if clockwise {
+        (0.14 * PI, 1.82 * PI)
+    } else {
+        (0.86 * PI, -0.82 * PI)
+    };
+    let segs = 20_usize;
+    let arc: Vec<(f32, f32)> = (0..=segs)
+        .map(|i| {
+            let t = i as f32 / segs as f32;
+            let a = a_start + (a_end - a_start) * t;
+            (cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect();
+    let (tip_x, tip_y) = *arc.last().expect("circular arrow arc has endpoints");
+    let head = if clockwise {
+        [(tip_x, tip_y - arm), (tip_x, tip_y), (tip_x - arm, tip_y)]
+    } else {
+        [(tip_x, tip_y - arm), (tip_x, tip_y), (tip_x + arm, tip_y)]
+    };
+    (arc, head)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,6 +702,31 @@ mod tests {
                 Icon::from_abstract_name(&format!(":icon/{name}")).is_some(),
                 "missing prefixed icon mapping for :icon/{name}"
             );
+        }
+    }
+
+    #[test]
+    fn maps_for_node_kind_to_list_icon() {
+        assert_eq!(Icon::for_node_kind("for"), Icon::NodeFor);
+        assert_eq!(Icon::for_node_kind("if"), Icon::NodeIf);
+    }
+
+    #[test]
+    fn circular_arrow_head_anchors_on_arc_endpoint_within_viewbox() {
+        for clockwise in [true, false] {
+            let (arc, head) = circular_arrow_geometry(clockwise);
+            let end = *arc.last().expect("arc endpoint");
+            assert!((head[1].0 - end.0).abs() < 1e-4);
+            assert!((head[1].1 - end.1).abs() < 1e-4);
+            // Every vertex stays inside the 24x24 icon bounds with margin for stroke width.
+            for (x, y) in arc.iter().chain(head.iter()) {
+                assert!((2.0..=22.0).contains(x), "x out of bounds: {x}");
+                assert!((2.0..=22.0).contains(y), "y out of bounds: {y}");
+            }
+            // Start and end leave an open gap (do not collide or overlap the arrowhead).
+            let start = arc[0];
+            let gap = (end.0 - start.0).hypot(end.1 - start.1);
+            assert!(gap > 5.0, "expected clear open arc gap, got {gap}");
         }
     }
 }

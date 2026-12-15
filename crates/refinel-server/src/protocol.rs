@@ -1,5 +1,5 @@
-use crate::ai_chat::ChatSnapshot;
-use crate::ai_config::{AiConfig, AvailableModel};
+use crate::ai_chat::{ChatSnapshot, NodeAiSnapshot};
+use crate::ai_config::{AiConfig, AvailableModel, SecretUpdate};
 use refinel_core::{
     ColorPair, RenderDiff, ResolvedProp, ResolvedPropValue, RewriteOp, RuntimeSnapshot,
     RuntimeValue,
@@ -92,6 +92,9 @@ pub enum ServerMessage {
     AiChatState {
         state: ChatSnapshot,
     },
+    NodeAiState {
+        state: NodeAiSnapshot,
+    },
     AiConfigSync {
         config: AiConfig,
     },
@@ -168,8 +171,16 @@ pub enum ClientMessage {
     },
     CancelAiChat,
     ClearAiChat,
+    SendNodeAi {
+        node_id: String,
+        prompt: String,
+    },
+    CancelNodeAi,
+    ClearNodeAi,
     UpdateAiConfig {
         config: AiConfig,
+        #[serde(default)]
+        secret_update: SecretUpdate,
         #[serde(default)]
         persist: bool,
     },

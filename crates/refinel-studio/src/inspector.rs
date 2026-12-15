@@ -1,5 +1,8 @@
-use crate::backend::{InspectorPresentation, StudioClientState};
-use crate::fonts::{self, CURATED_CUSTOM_FONTS, RefinelWeight, FontCatalog};
+use crate::backend::{
+    InspectorPresentation, StudioClientState, display_node_label, editable_node_id,
+};
+use crate::chat_panel;
+use crate::fonts::{self, FontCatalog, RefinelWeight};
 use crate::icons::{ABSTRACT_ICON_NAMES, Icon, lucide_icon};
 use crate::motion::MotionStore;
 use crate::text_input::StudioTextInput;
@@ -22,7 +25,6 @@ pub enum TokenEditMode {
     #[default]
     EditToken,
     DetachNode,
-    AskAi,
 }
 
 impl TokenEditMode {
@@ -30,15 +32,13 @@ impl TokenEditMode {
         match self {
             Self::EditToken => 0,
             Self::DetachNode => 1,
-            Self::AskAi => 2,
         }
     }
 
     pub fn from_index(idx: usize) -> Self {
         match idx {
             0 => Self::EditToken,
-            1 => Self::DetachNode,
-            _ => Self::AskAi,
+            _ => Self::DetachNode,
         }
     }
 }
@@ -133,6 +133,7 @@ pub struct InspectorUiState {
     pub hsv_cache: HashMap<String, (f32, f32, f32)>,
     pub color_last_synced_hex: HashMap<String, String>,
     pub font_menu_open_key: Option<String>,
+    pub font_drawer_scroll: ScrollHandle,
 }
 
 impl InspectorUiState {
@@ -142,6 +143,7 @@ impl InspectorUiState {
         selected_property: Option<&str>,
     ) {
         self.font_menu_open_key = None;
+        self.font_drawer_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         self.expanded_color_pickers.clear();
         self.hsv_cache.clear();
         self.color_last_synced_hex.clear();
@@ -157,6 +159,7 @@ impl InspectorUiState {
     pub fn set_category(&mut self, category: InspectorCategory) {
         self.active_category = category;
         self.font_menu_open_key = None;
+        self.font_drawer_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         self.expanded_color_pickers.clear();
     }
 
@@ -240,9 +243,11 @@ pub struct InspectorCallbacks {
     pub on_toggle_presentation: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_close: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_start_popover_drag: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut gpui::App)>,
-    pub on_select_node: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_select_category: Rc<dyn Fn(InspectorCategory, &mut Window, &mut gpui::App)>,
     pub on_toggle_font_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_open_font_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_pick_custom_font:
+        Rc<dyn Fn(String, String, String, String, &mut Window, &mut gpui::App)>,
     pub on_set_token_mode: Rc<dyn Fn(String, TokenEditMode, &mut Window, &mut gpui::App)>,
     pub on_toggle_color_picker: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_commit_ops: Rc<dyn Fn(Vec<RewriteOp>, &mut Window, &mut gpui::App)>,
@@ -252,15 +257,19 @@ pub struct InspectorCallbacks {
         Rc<dyn Fn(ColorTarget, Bounds<Pixels>, &MouseDownEvent, &mut Window, &mut gpui::App)>,
     pub on_start_hsv_hue_drag:
         Rc<dyn Fn(ColorTarget, Bounds<Pixels>, &MouseDownEvent, &mut Window, &mut gpui::App)>,
-    pub on_send_ai_request:
-        Rc<dyn Fn(String, Option<String>, String, &mut Window, &mut gpui::App)>,
+    pub on_send_node_ai: Rc<dyn Fn(String, String, &mut Window, &mut gpui::App)>,
+    pub on_cancel_node_ai: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_clear_node_ai: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_open_ai_settings: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
-/// Keyed inspector `StudioTextInput` entities + current drafts so every text/numeric/hex/AI field
+/// Keyed inspector `StudioTextInput` entities + current drafts so every text/numeric/hex field
 /// renders natively in GPUI with full IME and keyboard support.
 pub struct InspectorInputs<'a> {
     pub entities: &'a HashMap<String, Entity<StudioTextInput>>,
     pub drafts: &'a HashMap<String, String>,
+    pub node_ai_input: &'a Entity<StudioTextInput>,
+    pub node_ai_draft: &'a str,
 }
 
 /// Renders the full Inspector body inside either the draggable floating Popover (`336px`)
@@ -275,7 +284,6 @@ pub fn render_inspector(
     presentation: InspectorPresentation,
     panel_width: f32,
     scroll_handle: &ScrollHandle,
-    hierarchy_scroll: &ScrollHandle,
     inputs: &InspectorInputs<'_>,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
@@ -299,7 +307,8 @@ pub fn render_inspector(
         })
         .when(!is_popover, |el| el.shadow(theme.side_panel_shadows()))
         .overflow_hidden()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
 
     // Header (drag grabber in Popover mode + node icon/name + presentation toggle + close)
     root = root.child(render_header(
@@ -329,15 +338,6 @@ pub fn render_inspector(
             )
             .into_any_element();
     };
-
-    // Full-width horizontal hierarchy strip (`26px` tall row)
-    root = root.child(render_hierarchy_row(
-        &snapshot.tree,
-        client,
-        theme,
-        hierarchy_scroll,
-        callbacks,
-    ));
 
     // Photoshop-style category tab bar (`テキスト` / `色` / `余白` / `サイズ`)
     let active_category = client.selected_node().map(|node| {
@@ -383,7 +383,8 @@ pub fn render_inspector(
             ));
         }
 
-        let slots = category_prop_slots(node, cat);
+        let is_root = client.is_root_node(&node.id);
+        let slots = category_prop_slots_for_node(node, cat, is_root);
         if slots.is_empty() && !(cat == InspectorCategory::Spacing && (node.kind == "vstack" || node.kind == "hstack")) {
             cards_inner = cards_inner.child(inspector_card(theme, card_outer_w, false, |d| {
                 d.child(
@@ -413,15 +414,6 @@ pub fn render_inspector(
                 ));
             }
         }
-
-        // Node-level AI Request card
-        cards_inner = cards_inner.child(render_node_ai_card(
-            node,
-            card_outer_w,
-            theme,
-            inputs,
-            callbacks,
-        ));
     } else {
         cards_inner = cards_inner.child(
             div()
@@ -451,7 +443,241 @@ pub fn render_inspector(
         .track_scroll(scroll_handle)
         .child(cards_inner);
 
-    root.child(cards_col).into_any_element()
+    root = root.child(cards_col);
+
+    if let Some(node) = client.selected_node() {
+        root = root.child(render_node_ai_footer(
+            node,
+            client,
+            theme,
+            fonts,
+            inputs,
+            callbacks,
+        ));
+    }
+
+    root.into_any_element()
+}
+
+fn render_node_ai_footer(
+    node: &RenderNode,
+    client: &StudioClientState,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let matches_this_node = client.node_ai.node_id.as_deref() == Some(node.id.as_str());
+    let is_busy_here = client.node_ai.busy && matches_this_node;
+    let is_busy_any = client.node_ai.busy;
+    let reply_text = if matches_this_node {
+        client.node_ai.last_reply.as_deref()
+    } else {
+        None
+    };
+    let error_text = if matches_this_node {
+        client.node_ai.last_error.as_deref()
+    } else {
+        None
+    };
+
+    let mut footer = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .w_full()
+        .min_w_0()
+        .gap(px(6.0))
+        .px(px(12.0))
+        .pt(px(8.0))
+        .pb(px(12.0));
+
+    if is_busy_here || reply_text.is_some() || error_text.is_some() {
+        let mut status_card = div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(10.0))
+            .bg(theme.card_surface)
+            .shadow(theme.card_shadows(false));
+
+        let (body_text, body_color) = if is_busy_here {
+            let s = client.node_ai.streaming_text.trim();
+            if s.is_empty() {
+                ("調整中...".to_string(), theme.text_secondary)
+            } else {
+                (s.to_string(), theme.text_primary)
+            }
+        } else if let Some(err) = error_text {
+            (err.to_string(), theme.text_primary)
+        } else {
+            (
+                reply_text.unwrap_or_default().to_string(),
+                theme.text_primary,
+            )
+        };
+
+        let mut header_row = div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .justify_between()
+            .gap(px(6.0))
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .max_h(px(72.0))
+                    .overflow_hidden()
+                    .whitespace_normal()
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .text_color(body_color)
+                    .child(body_text),
+            );
+
+        if !is_busy_here {
+            let on_clear = Rc::clone(&callbacks.on_clear_node_ai);
+            header_row = header_row.child(widgets::icon_circle_button(
+                "node_ai_dismiss",
+                Icon::CloseX,
+                20.0,
+                false,
+                true,
+                theme,
+                move |window, cx| on_clear(window, cx),
+            ));
+        }
+        status_card = status_card.child(header_row);
+
+        if is_busy_here && !client.node_ai.active_tools.is_empty() {
+            status_card = status_card.child(chat_panel::render_tool_log(
+                &client.node_ai.active_tools,
+                fonts,
+                theme,
+            ));
+        }
+
+        if error_text.is_some() && !client.ai_config.is_active_backend_configured() {
+            let on_open_settings = Rc::clone(&callbacks.on_open_ai_settings);
+            status_card = status_card.child(
+                div().flex().flex_row().child(widgets::pill_button(
+                    "node_ai_open_settings",
+                    "接続設定を開く",
+                    Some(Icon::Settings),
+                    true,
+                    true,
+                    true,
+                    None,
+                    24.0,
+                    11.0,
+                    theme,
+                    move |window, cx| on_open_settings(window, cx),
+                )),
+            );
+        }
+
+        footer = footer.child(status_card);
+    }
+
+    let can_send = !is_busy_any && !inputs.node_ai_draft.trim().is_empty();
+    let on_send = Rc::clone(&callbacks.on_send_node_ai);
+    let on_cancel = Rc::clone(&callbacks.on_cancel_node_ai);
+    let target_node_id = node.id.clone();
+    let draft_owned = inputs.node_ai_draft.trim().to_string();
+
+    let action_btn = if is_busy_any {
+        div()
+            .id("node_ai_cancel_btn")
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded_full()
+            .bg(theme.status_red)
+            .shadow(theme.pill_shadows())
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_cancel(window, cx);
+            })
+            .child(lucide_icon(Icon::StopSquare, 13.0, theme.on_accent))
+            .into_any_element()
+    } else {
+        let mut btn = div()
+            .id("node_ai_send_btn")
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded_full()
+            .bg(if can_send {
+                theme.accent
+            } else {
+                theme.control_disabled
+            })
+            .child(lucide_icon(
+                Icon::ArrowUp,
+                14.5,
+                if can_send {
+                    theme.on_accent
+                } else {
+                    theme.text_tertiary
+                },
+            ));
+        if can_send {
+            let hover_bg = theme.accent_hover;
+            btn = btn
+                .shadow(theme.pill_shadows())
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    if !draft_owned.is_empty() {
+                        on_send(target_node_id.clone(), draft_owned.clone(), window, cx);
+                    }
+                });
+        }
+        btn.into_any_element()
+    };
+
+    let input_bg = if theme.is_dark {
+        theme.card_surface
+    } else {
+        theme.recessed_fill
+    };
+
+    footer = footer.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_end()
+            .gap(px(6.0))
+            .w_full()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h(px(28.0))
+                    .rounded(px(9.0))
+                    .bg(input_bg)
+                    .child(inputs.node_ai_input.clone()),
+            )
+            .child(action_btn),
+    );
+
+    footer.into_any_element()
 }
 
 fn render_header(
@@ -510,6 +736,12 @@ fn render_header(
     }
 
     if let Some(node) = client.selected_node() {
+        let raw_label = display_node_label(&node.id, node.source_id.as_deref());
+        let label = if raw_label.is_empty() {
+            node_kind_display_name(&node.kind).to_string()
+        } else {
+            raw_label
+        };
         title_area = title_area
             .child(lucide_icon(
                 Icon::for_node_kind(&node.kind),
@@ -522,7 +754,7 @@ fn render_header(
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text_primary)
                     .whitespace_nowrap()
-                    .child(node.id.clone()),
+                    .child(label),
             );
     } else {
         title_area = title_area.child(
@@ -584,95 +816,6 @@ fn render_header(
     .into_any_element()
 }
 
-fn render_hierarchy_row(
-    tree: &RenderNode,
-    client: &StudioClientState,
-    theme: &ResolvedTheme,
-    hierarchy_scroll: &ScrollHandle,
-    callbacks: &InspectorCallbacks,
-) -> AnyElement {
-    let mut flat = Vec::new();
-    flatten_nodes(tree, &mut flat);
-
-    let mut strip = div()
-        .id("hierarchy_strip")
-        .flex()
-        .flex_row()
-        .items_center()
-        .flex_1()
-        .min_w_0()
-        .h(px(26.0))
-        .gap(px(6.0))
-        .overflow_x_scroll()
-        .track_scroll(hierarchy_scroll);
-
-    for node in &flat {
-        let is_sel = client.selected_node_id.as_deref() == Some(node.id.as_str());
-        let fg = if is_sel {
-            theme.on_accent
-        } else {
-            theme.text_primary
-        };
-        let fill = if is_sel {
-            theme.accent
-        } else {
-            theme.card_surface
-        };
-        let hover_fill = if is_sel {
-            theme.accent_hover
-        } else {
-            theme.control_hover
-        };
-        let on_sel = Rc::clone(&callbacks.on_select_node);
-        let nid = node.id.clone();
-
-        strip = strip.child(
-            div()
-                .id(SharedString::from(format!("hier_chip:{}", node.id)))
-                .flex()
-                .flex_row()
-                .items_center()
-                .flex_shrink_0()
-                .gap(px(5.0))
-                .h(px(26.0))
-                .px(px(8.0))
-                .rounded(px(8.0))
-                .bg(fill)
-                .when(is_sel, |el| el.shadow(theme.pill_shadows()))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_fill))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_sel(nid.clone(), window, cx);
-                })
-                .child(lucide_icon(Icon::for_node_kind(&node.kind), 11.5, fg))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .font_weight(if is_sel {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(fg)
-                        .whitespace_nowrap()
-                        .child(node.id.clone()),
-                ),
-        );
-    }
-
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .w_full()
-        .h(px(30.0))
-        .px(px(14.0))
-        .flex_shrink_0()
-        .child(strip)
-        .into_any_element()
-}
-
 fn render_category_bar(
     node: &RenderNode,
     tabs: &'static [InspectorCategory],
@@ -721,7 +864,7 @@ fn render_stack_axis_card(
 ) -> AnyElement {
     let is_hstack = node.kind == "hstack";
     let on_commit = Rc::clone(&callbacks.on_commit_ops);
-    let nid = node.id.clone();
+    let nid = editable_node_id(node).to_string();
 
     inspector_card(theme, card_outer_w, false, |card| {
         card.child(
@@ -802,88 +945,13 @@ fn render_property_card(
     inputs: &InspectorInputs<'_>,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
-    let has_live_override = live_override_value(client, &node.id, &slot.name).is_some();
+    let has_live_override = live_override_value(client, node, &slot.name).is_some();
     let is_set = slot.prop.is_some();
     let is_set_or_live = is_set || has_live_override;
     let effective = effective_slot_value(client, node, slot, theme.is_dark);
 
     inspector_card(theme, card_outer_w, focused, |mut card| {
-        // Card header: title + provenance dot pill / unset badge + optional reset button
-        let mut left = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_wrap()
-            .gap(px(5.0))
-            .flex_1()
-            .min_w_0()
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_primary)
-                    .whitespace_nowrap()
-                    .child(prop_display_title(&node.kind, &slot.name).to_string()),
-            );
-
-        if let Some(prop) = slot.prop.as_ref() {
-            match &prop.provenance {
-                PropProvenance::Literal { .. } => {
-                    left = left.child(widgets::status_dot_pill(
-                        theme.status_green,
-                        "設定済み",
-                        false,
-                        fonts.mono(),
-                        theme,
-                    ));
-                }
-                PropProvenance::Token {
-                    category,
-                    token_name,
-                    ..
-                } => {
-                    left = left.child(widgets::status_dot_pill(
-                        theme.accent,
-                        token_name.clone(),
-                        false,
-                        fonts.mono(),
-                        theme,
-                    ));
-                    if category == "color" {
-                        left = left.child(widgets::neutral_badge_pill(
-                            if theme.is_dark { "Dark" } else { "Light" },
-                            true,
-                            theme,
-                        ));
-                    }
-                    let count = client.token_usage_count(category, token_name);
-                    if count > 0 {
-                        left = left.child(widgets::neutral_badge_pill(
-                            format!("{count}箇所"),
-                            false,
-                            theme,
-                        ));
-                    }
-                }
-                PropProvenance::Expression { .. } => {
-                    let badge = if matches!(effective, ResolvedPropValue::Action { .. }) {
-                        "連動"
-                    } else {
-                        "動的"
-                    };
-                    left = left.child(widgets::status_dot_pill(
-                        theme.status_orange,
-                        badge,
-                        false,
-                        fonts.mono(),
-                        theme,
-                    ));
-                }
-            }
-        } else {
-            left = left.child(widgets::neutral_badge_pill("未設定", false, theme));
-        }
-
+        // Minimal header: title emphasis distinguishes set vs unset, reset button only when set.
         let mut header = div()
             .flex()
             .flex_row()
@@ -891,15 +959,31 @@ fn render_property_card(
             .justify_between()
             .gap(px(6.0))
             .w_full()
-            .child(left);
+            .min_h(px(24.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(if is_set_or_live {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_set_or_live {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    })
+                    .whitespace_nowrap()
+                    .child(prop_display_title(&node.kind, &slot.name).to_string()),
+            );
 
         if is_set && can_remove_prop(&node.kind, &slot.name) {
             let on_commit = Rc::clone(&callbacks.on_commit_ops);
-            let nid = node.id.clone();
+            let nid = editable_node_id(node).to_string();
             let pname = slot.name.clone();
             header = header.child(widgets::icon_circle_button(
                 format!("del:{}:{}", node.id, slot.name),
-                Icon::Refresh,
+                Icon::RotateCcw,
                 24.0,
                 false,
                 true,
@@ -955,15 +1039,9 @@ fn render_property_card(
                 inputs,
                 callbacks,
             ),
-            Some(PropProvenance::Expression { .. }) => render_expression_editor(
-                node,
-                slot.prop.as_ref().expect("expression prop"),
-                &effective,
-                theme,
-                fonts,
-                inputs,
-                callbacks,
-            ),
+            Some(PropProvenance::Expression { .. }) => {
+                render_expression_editor(&effective, theme, fonts)
+            }
         };
         card.child(body)
     })
@@ -986,7 +1064,7 @@ fn render_literal_editor(
 ) -> AnyElement {
     match prop_name {
         "font" => render_font_editor(
-            &node.id,
+            node,
             prop_name,
             effective,
             is_set_or_live,
@@ -999,7 +1077,7 @@ fn render_literal_editor(
             callbacks,
         ),
         "weight" => render_weight_editor(
-            &node.id,
+            node,
             prop_name,
             effective,
             is_set_or_live,
@@ -1008,7 +1086,7 @@ fn render_literal_editor(
             callbacks,
         ),
         "bg" | "color" => render_literal_color_editor(
-            &node.id,
+            node,
             prop_name,
             effective,
             is_set_or_live,
@@ -1020,9 +1098,9 @@ fn render_literal_editor(
             inputs,
             callbacks,
         ),
-        "icon" => render_icon_editor(&node.id, prop_name, effective, theme, callbacks),
+        "icon" => render_icon_editor(node, prop_name, effective, theme, callbacks),
         "size" | "padding" | "gap" | "radius" | "width" | "height" => render_numeric_editor(
-            &node.id,
+            node,
             prop_name,
             effective,
             is_set_or_live,
@@ -1034,7 +1112,7 @@ fn render_literal_editor(
             callbacks,
         ),
         "align" => render_keyword_pills(
-            &node.id,
+            node,
             prop_name,
             effective,
             is_set_or_live,
@@ -1046,13 +1124,11 @@ fn render_literal_editor(
             ResolvedPropValue::String { .. } => render_literal_string_editor(
                 &node.id,
                 prop_name,
-                is_set_or_live,
                 theme,
                 inputs,
-                callbacks,
             ),
             ResolvedPropValue::Number { .. } => render_numeric_editor(
-                &node.id,
+                node,
                 prop_name,
                 effective,
                 is_set_or_live,
@@ -1066,7 +1142,7 @@ fn render_literal_editor(
             ResolvedPropValue::Bool { value } => {
                 let current = *value;
                 let on_commit = Rc::clone(&callbacks.on_commit_ops);
-                let nid = node.id.clone();
+                let nid = editable_node_id(node).to_string();
                 let pname = prop_name.to_string();
                 widgets::segmented_control(
                     "bool_seg",
@@ -1095,7 +1171,7 @@ fn render_literal_editor(
                 .into_any_element()
             }
             ResolvedPropValue::Color { .. } => render_literal_color_editor(
-                &node.id,
+                node,
                 prop_name,
                 effective,
                 is_set_or_live,
@@ -1108,12 +1184,12 @@ fn render_literal_editor(
                 callbacks,
             ),
             ResolvedPropValue::Icon { .. } => {
-                render_icon_editor(&node.id, prop_name, effective, theme, callbacks)
+                render_icon_editor(node, prop_name, effective, theme, callbacks)
             }
             ResolvedPropValue::Keyword { value } => {
                 let kw = fonts::normalize_keyword(value).to_string();
                 render_keyword_pills(
-                    &node.id,
+                    node,
                     prop_name,
                     effective,
                     is_set_or_live,
@@ -1123,7 +1199,7 @@ fn render_literal_editor(
                 )
             }
             ResolvedPropValue::Action { .. } | ResolvedPropValue::StateBind { .. } => {
-                render_prop_ai_row(&node.id, prop_name, theme, inputs, callbacks)
+                render_expression_editor(effective, theme, fonts)
             }
         },
     }
@@ -1131,7 +1207,7 @@ fn render_literal_editor(
 
 #[allow(clippy::too_many_arguments)]
 fn render_font_editor(
-    node_id: &str,
+    node: &RenderNode,
     prop_name: &str,
     effective: &ResolvedPropValue,
     is_set_or_live: bool,
@@ -1143,6 +1219,8 @@ fn render_font_editor(
     inputs: &InspectorInputs<'_>,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
+    let ui_id = node.id.as_str();
+    let edit_id = editable_node_id(node);
     const PRESETS: [(&str, &str); 4] = [
         ("system", "System"),
         ("rounded", "Rounded"),
@@ -1161,7 +1239,7 @@ fn render_font_editor(
         }
         _ => None,
     };
-    let key = format!("{node_id}:{prop_name}");
+    let key = format!("{ui_id}:{prop_name}");
     let mut col = div().flex().flex_col().gap(px(8.0)).w_full();
 
     if let Some(preset_kw) = active_preset {
@@ -1170,7 +1248,7 @@ fn render_font_editor(
             .position(|(k, _)| *k == preset_kw)
             .unwrap_or(0);
         let on_commit = Rc::clone(&callbacks.on_commit_ops);
-        let nid = node_id.to_string();
+        let nid = edit_id.to_string();
         let pname = prop_name.to_string();
         col = col.child(widgets::segmented_control(
             "font_seg",
@@ -1207,7 +1285,7 @@ fn render_font_editor(
         let mut row = div().flex().flex_row().gap(px(gap)).w_full();
         for (kw, label) in PRESETS {
             let on_commit = Rc::clone(&callbacks.on_commit_ops);
-            let nid = node_id.to_string();
+            let nid = edit_id.to_string();
             let pname = prop_name.to_string();
             row = row.child(widgets::pill_button(
                 format!("font_preset:{key}:{kw}"),
@@ -1236,10 +1314,9 @@ fn render_font_editor(
         col = col.child(row);
     }
 
-    // Custom font picker dropdown button + direct custom font text input
+    // Custom font picker dropdown button (fixed label, never overflows) + searchable font input
     let on_menu = Rc::clone(&callbacks.on_toggle_font_menu);
     let key_menu = key.clone();
-    let btn_label = active_custom.as_deref().unwrap_or("カスタム").to_string();
     let input_key = format!("font_custom:{key}");
 
     let mut custom_row = div()
@@ -1250,12 +1327,12 @@ fn render_font_editor(
         .w_full()
         .child(widgets::pill_button(
             format!("font_custom_menu:{key}"),
-            btn_label,
+            "カスタム",
             Some(Icon::ChevronUpDown),
             active_custom.is_some(),
             true,
             false,
-            Some(94.0),
+            Some(84.0),
             28.0,
             11.5,
             theme,
@@ -1263,77 +1340,136 @@ fn render_font_editor(
         ));
 
     if let Some(entity) = inputs.entities.get(&input_key) {
+        let on_open = Rc::clone(&callbacks.on_open_font_menu);
+        let key_open = key.clone();
         custom_row = custom_row.child(
             div()
                 .flex_1()
                 .min_w_0()
                 .h(px(28.0))
+                .pl(px(8.0))
                 .rounded(px(8.0))
                 .bg(theme.recessed_fill)
                 .flex()
+                .flex_row()
                 .items_center()
-                .child(entity.clone()),
+                .overflow_hidden()
+                .capture_any_mouse_down(move |_, window, cx| {
+                    on_open(key_open.clone(), window, cx);
+                })
+                .child(lucide_icon(Icon::Search, 12.0, theme.text_tertiary))
+                .child(div().flex_1().min_w_0().child(entity.clone())),
         );
     }
     col = col.child(custom_row);
 
-    // Inline borderless curated + system font picker drawer
+    // Inline borderless searchable curated + system font picker drawer
     if ui_state.font_menu_open_key.as_deref() == Some(key.as_str()) {
-        let mut choices: Vec<String> = CURATED_CUSTOM_FONTS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        for f in fonts.sorted_public.iter().take(48) {
-            if !choices.iter().any(|c| c.eq_ignore_ascii_case(f)) {
-                choices.push(f.clone());
-            }
-        }
+        let query = inputs
+            .drafts
+            .get(&input_key)
+            .map(String::as_str)
+            .unwrap_or("");
+        let choices = fonts.filter_choices(query, active_custom.as_deref());
+        let row_w = (card_inner_w - 12.0).max(120.0);
 
         let mut list = div()
             .id(SharedString::from(format!("font_drawer:{key}")))
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap(px(3.0))
             .w_full()
             .max_h(px(156.0))
             .p(px(6.0))
             .rounded(px(10.0))
             .bg(theme.recessed_fill)
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&ui_state.font_drawer_scroll)
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
 
-        for font_name in choices {
-            let selected = active_custom.as_deref() == Some(font_name.as_str());
-            let on_commit = Rc::clone(&callbacks.on_commit_ops);
-            let on_close_menu = Rc::clone(&callbacks.on_toggle_font_menu);
-            let nid = node_id.to_string();
-            let pname = prop_name.to_string();
-            let fname = font_name.clone();
-            let k_close = key.clone();
+        if choices.is_empty() {
+            list = list.child(
+                div()
+                    .w(px(row_w))
+                    .py(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_tertiary)
+                    .child("一致するフォントなし"),
+            );
+        } else {
+            for font_name in choices {
+                let selected = active_custom
+                    .as_deref()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(&font_name));
+                let on_pick = Rc::clone(&callbacks.on_pick_custom_font);
+                let nid = edit_id.to_string();
+                let pname = prop_name.to_string();
+                let fname = font_name.clone();
+                let k_close = key.clone();
+                let base_fill = if selected {
+                    theme.accent
+                } else {
+                    theme.control_fill
+                };
+                let hover_fill = if selected {
+                    theme.accent_hover
+                } else {
+                    theme.control_hover
+                };
+                let fg = if selected {
+                    theme.on_accent
+                } else {
+                    theme.text_primary
+                };
 
-            list = list.child(widgets::pill_button(
-                format!("font_pick:{key}:{font_name}"),
-                font_name,
-                selected.then_some(Icon::Check),
-                selected,
-                true,
-                false,
-                Some((card_inner_w - 14.0).max(120.0)),
-                26.0,
-                11.5,
-                theme,
-                move |window, cx| {
-                    on_commit(
-                        vec![RewriteOp::SetNodePropLiteral {
-                            node_id: nid.clone(),
-                            prop: pname.clone(),
-                            value: LiteralValue::Str(fname.clone()),
-                        }],
-                        window,
-                        cx,
-                    );
-                    on_close_menu(k_close.clone(), window, cx);
-                },
-            ));
+                let mut item = div()
+                    .id(SharedString::from(format!("font_pick:{key}:{font_name}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .flex_shrink_0()
+                    .gap(px(6.0))
+                    .w(px(row_w))
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(base_fill)
+                    .text_size(px(11.5))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(fg)
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_fill))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_pick(
+                            nid.clone(),
+                            pname.clone(),
+                            fname.clone(),
+                            k_close.clone(),
+                            window,
+                            cx,
+                        );
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(font_name));
+                if selected {
+                    item = item.shadow(theme.pill_shadows()).child(lucide_icon(
+                        Icon::Check,
+                        12.0,
+                        fg,
+                    ));
+                }
+                list = list.child(item);
+            }
         }
         col = col.child(list);
     }
@@ -1343,7 +1479,7 @@ fn render_font_editor(
 
 #[allow(clippy::too_many_arguments)]
 fn render_weight_editor(
-    node_id: &str,
+    node: &RenderNode,
     prop_name: &str,
     effective: &ResolvedPropValue,
     is_set_or_live: bool,
@@ -1351,6 +1487,8 @@ fn render_weight_editor(
     card_inner_w: f32,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
+    let ui_id = node.id.as_str();
+    let edit_id = editable_node_id(node);
     let current = match effective {
         ResolvedPropValue::Keyword { value } => {
             RefinelWeight::from_keyword(Some(value), RefinelWeight::Regular)
@@ -1366,7 +1504,7 @@ fn render_weight_editor(
 
     let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
     let target = SliderTarget::Weight {
-        node_id: node_id.to_string(),
+        node_id: edit_id.to_string(),
         prop: prop_name.to_string(),
         steps: steps.clone(),
     };
@@ -1377,12 +1515,13 @@ fn render_weight_editor(
         .gap(px(6.0))
         .w_full()
         .child(widgets::swiftui_slider(
-            format!("weight_slider:{node_id}:{prop_name}"),
+            format!("weight_slider:{ui_id}:{prop_name}"),
             card_inner_w,
             current_idx as f64,
             0.0,
             (steps.len() - 1) as f64,
             Some(steps.len()),
+            is_set_or_live,
             theme,
             move |ev, bounds, window, cx| {
                 on_drag(target.clone(), bounds, ev, window, cx);
@@ -1400,10 +1539,10 @@ fn render_weight_editor(
         for &w in row_weights {
             let is_sel = is_set_or_live && w == current;
             let on_commit = Rc::clone(&callbacks.on_commit_ops);
-            let nid = node_id.to_string();
+            let nid = edit_id.to_string();
             let pname = prop_name.to_string();
             row = row.child(widgets::pill_button(
-                format!("w_pill:{node_id}:{}", w.keyword()),
+                format!("w_pill:{ui_id}:{}", w.keyword()),
                 w.label(),
                 None,
                 is_sel,
@@ -1434,7 +1573,7 @@ fn render_weight_editor(
 
 #[allow(clippy::too_many_arguments)]
 fn render_numeric_editor(
-    node_id: &str,
+    node: &RenderNode,
     prop_name: &str,
     effective: &ResolvedPropValue,
     is_set_or_live: bool,
@@ -1445,21 +1584,23 @@ fn render_numeric_editor(
     inputs: &InspectorInputs<'_>,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
+    let ui_id = node.id.as_str();
+    let edit_id = editable_node_id(node);
     let (min_v, max_v) = slider_range(prop_name);
     let current = match effective {
         ResolvedPropValue::Number { value } => *value,
         _ => 0.0,
     };
     let clamped = current.clamp(min_v, max_v);
-    let key = format!("{node_id}:{prop_name}");
-    let is_auto_dimension = !is_set_or_live && matches!(prop_name, "width" | "height");
+    let key = format!("{ui_id}:{prop_name}");
+    let is_auto = !is_set_or_live;
     let num_box_w = 68.0_f32;
     let gap = 8.0_f32;
     let slider_w = (card_inner_w - num_box_w - gap).max(70.0);
 
     let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
     let target = SliderTarget::NodeNumber {
-        node_id: node_id.to_string(),
+        node_id: edit_id.to_string(),
         prop: prop_name.to_string(),
         min: min_v,
         max: max_v,
@@ -1480,12 +1621,12 @@ fn render_numeric_editor(
         .flex_shrink_0();
 
     if let Some(entity) = inputs.entities.get(&input_key) {
-        if is_auto_dimension {
+        if is_auto {
             num_box = num_box.child(div().flex_1().min_w_0().child(entity.clone()));
         } else {
             num_box = num_box.child(div().w(px(36.0)).child(entity.clone()));
         }
-    } else if is_auto_dimension {
+    } else if is_auto {
         num_box = num_box.child(
             div()
                 .text_size(px(11.0))
@@ -1497,15 +1638,11 @@ fn render_numeric_editor(
             div()
                 .font_family(fonts.mono())
                 .text_size(px(11.5))
-                .text_color(if is_set_or_live {
-                    theme.text_primary
-                } else {
-                    theme.text_tertiary
-                })
+                .text_color(theme.text_primary)
                 .child(format_number(current)),
         );
     }
-    if !is_auto_dimension {
+    if !is_auto {
         num_box = num_box.child(
             div()
                 .text_size(px(10.5))
@@ -1533,6 +1670,7 @@ fn render_numeric_editor(
                     min_v,
                     max_v,
                     None,
+                    is_set_or_live,
                     theme,
                     move |ev, bounds, window, cx| {
                         on_drag(target.clone(), bounds, ev, window, cx);
@@ -1543,7 +1681,7 @@ fn render_numeric_editor(
 
     if let Some(cat) = suggested_token_category(prop_name, tokens) {
         col = col.child(render_token_picker_strip(
-            node_id, prop_name, cat, None, tokens, theme, callbacks,
+            node, prop_name, cat, None, tokens, theme, callbacks,
         ));
     }
 
@@ -1551,12 +1689,14 @@ fn render_numeric_editor(
 }
 
 fn render_icon_editor(
-    node_id: &str,
+    node: &RenderNode,
     prop_name: &str,
     effective: &ResolvedPropValue,
     theme: &ResolvedTheme,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
+    let ui_id = node.id.as_str();
+    let edit_id = editable_node_id(node);
     let current = match effective {
         ResolvedPropValue::Icon { name } => name.as_str(),
         ResolvedPropValue::Keyword { value } => value
@@ -1574,11 +1714,11 @@ fn render_icon_editor(
         };
         let selected = name.eq_ignore_ascii_case(current);
         let on_commit = Rc::clone(&callbacks.on_commit_ops);
-        let nid = node_id.to_string();
+        let nid = edit_id.to_string();
         let pname = prop_name.to_string();
         let ref_str = format!(":icon/{name}");
         grid = grid.child(widgets::icon_circle_button(
-            format!("icon_pick:{node_id}:{name}"),
+            format!("icon_pick:{ui_id}:{name}"),
             ic,
             28.0,
             selected,
@@ -1603,7 +1743,7 @@ fn render_icon_editor(
 
 #[allow(clippy::too_many_arguments)]
 fn render_literal_color_editor(
-    node_id: &str,
+    node: &RenderNode,
     prop_name: &str,
     effective: &ResolvedPropValue,
     is_set_or_live: bool,
@@ -1615,10 +1755,12 @@ fn render_literal_color_editor(
     inputs: &InspectorInputs<'_>,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
+    let ui_id = node.id.as_str();
+    let edit_id = editable_node_id(node);
     let mut col = div().flex().flex_col().gap(px(8.0)).w_full();
     if !tokens.colors.is_empty() {
         col = col.child(render_token_picker_strip(
-            node_id,
+            node,
             prop_name,
             TokenCategory::Color,
             None,
@@ -1630,10 +1772,10 @@ fn render_literal_color_editor(
     let current_hex = extract_hex(effective, theme.is_dark)
         .unwrap_or("#2563EB")
         .to_string();
-    let picker_key = format!("lit_color:{node_id}:{prop_name}");
+    let picker_key = format!("lit_color:{ui_id}:{prop_name}");
     let target = ColorTarget::LiteralNodeProp {
         picker_key: picker_key.clone(),
-        node_id: node_id.to_string(),
+        node_id: edit_id.to_string(),
         prop: prop_name.to_string(),
     };
     col = col.child(render_inline_color_picker(
@@ -1837,10 +1979,10 @@ fn render_token_editor(
         .get(&mode_key)
         .unwrap_or(&TokenEditMode::EditToken);
 
-    let labels: [&'static str; 3] = if is_color {
-        ["テーマ色を変更", "この要素だけ変更", "AIに任せる"]
+    let labels: [&'static str; 2] = if is_color {
+        ["テーマ色を変更", "この要素だけ変更"]
     } else {
-        ["共通設定を変更", "この要素だけ変更", "AIに任せる"]
+        ["共通設定を変更", "この要素だけ変更"]
     };
 
     let on_mode = Rc::clone(&callbacks.on_set_token_mode);
@@ -1870,6 +2012,12 @@ fn render_token_editor(
 
     match current_mode {
         TokenEditMode::EditToken => {
+            let count = client.token_usage_count(category, token_name);
+            let shared_label = if count > 0 {
+                format!("{token_name} · {count}箇所")
+            } else {
+                token_name.to_string()
+            };
             if is_color {
                 let pair = client
                     .effective_color_token(token_name)
@@ -1890,7 +2038,7 @@ fn render_token_editor(
                 col = col
                     .child(render_inline_color_picker(
                         &picker_key,
-                        if is_dark { "Dark" } else { "Light" },
+                        &shared_label,
                         active_hex,
                         true,
                         false,
@@ -1938,9 +2086,6 @@ fn render_token_editor(
                     .unwrap_or(12.0)
                     .clamp(min_v, max_v);
 
-                let label_w = 46.0_f32;
-                let gap = 8.0_f32;
-                let slider_w = (card_inner_w - label_w - gap).max(70.0);
                 let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
                 let target = SliderTarget::TokenNumber {
                     category: cat,
@@ -1949,42 +2094,49 @@ fn render_token_editor(
                     max: max_v,
                 };
 
-                col = col.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(gap))
-                        .w_full()
-                        .child(widgets::swiftui_slider(
-                            format!("tok_num:{}:{}:{}", node.id, prop.name, token_name),
-                            slider_w,
-                            current_val,
-                            min_v,
-                            max_v,
-                            None,
-                            theme,
-                            move |ev, bounds, window, cx| {
-                                on_drag(target.clone(), bounds, ev, window, cx);
-                            },
-                        ))
-                        .child(
-                            div()
-                                .w(px(label_w))
-                                .flex()
-                                .justify_end()
-                                .font_family(fonts.mono())
-                                .text_size(px(11.5))
-                                .text_color(theme.text_secondary)
-                                .child(format!("{} pt", current_val.round() as i64)),
-                        ),
-                );
+                col = col
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .w_full()
+                            .px(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .child(shared_label),
+                            )
+                            .child(
+                                div()
+                                    .font_family(fonts.mono())
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_primary)
+                                    .child(format!("{} pt", current_val.round() as i64)),
+                            ),
+                    )
+                    .child(widgets::swiftui_slider(
+                        format!("tok_num:{}:{}:{}", node.id, prop.name, token_name),
+                        card_inner_w,
+                        current_val,
+                        min_v,
+                        max_v,
+                        None,
+                        true,
+                        theme,
+                        move |ev, bounds, window, cx| {
+                            on_drag(target.clone(), bounds, ev, window, cx);
+                        },
+                    ));
             }
         }
         TokenEditMode::DetachNode => {
+            let edit_id = editable_node_id(node);
             if let Some(cat) = parse_token_category(category) {
                 col = col.child(render_token_picker_strip(
-                    &node.id,
+                    node,
                     &prop.name,
                     cat,
                     Some(token_name),
@@ -2000,7 +2152,7 @@ fn render_token_editor(
                 let picker_key = format!("detach_color:{}:{}", node.id, prop.name);
                 let target = ColorTarget::LiteralNodeProp {
                     picker_key: picker_key.clone(),
-                    node_id: node.id.clone(),
+                    node_id: edit_id.to_string(),
                     prop: prop.name.clone(),
                 };
                 col = col.child(render_inline_color_picker(
@@ -2029,7 +2181,7 @@ fn render_token_editor(
                 let slider_w = (card_inner_w - label_w - gap).max(70.0);
                 let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
                 let target = SliderTarget::NodeNumber {
-                    node_id: node.id.clone(),
+                    node_id: edit_id.to_string(),
                     prop: prop.name.clone(),
                     min: min_v,
                     max: max_v,
@@ -2048,6 +2200,7 @@ fn render_token_editor(
                             min_v,
                             max_v,
                             None,
+                            true,
                             theme,
                             move |ev, bounds, window, cx| {
                                 on_drag(target.clone(), bounds, ev, window, cx);
@@ -2066,44 +2219,47 @@ fn render_token_editor(
                 );
             }
         }
-        TokenEditMode::AskAi => {
-            col = col.child(render_prop_ai_row(
-                &node.id,
-                &prop.name,
-                theme,
-                inputs,
-                callbacks,
-            ));
-        }
     }
 
     col.into_any_element()
 }
 
 fn render_expression_editor(
-    node: &RenderNode,
-    prop: &ResolvedProp,
     effective: &ResolvedPropValue,
     theme: &ResolvedTheme,
     fonts: &FontCatalog,
-    inputs: &InspectorInputs<'_>,
-    callbacks: &InspectorCallbacks,
 ) -> AnyElement {
-    let mut col = div().flex().flex_col().gap(px(8.0)).w_full();
-
-    // Show the live rendered value cleanly for designers without ever exposing raw Lisp/DSL source.
     if let Some(preview_row) = render_dynamic_value_preview(effective, theme, fonts) {
-        col = col.child(preview_row);
+        preview_row
+    } else {
+        let (left_label, right_label) = match effective {
+            ResolvedPropValue::Action { .. } => ("状態", "設定済み"),
+            _ => ("現在の表示", "連動中"),
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .h(px(32.0))
+            .px(px(10.0))
+            .rounded(px(8.0))
+            .bg(theme.recessed_fill)
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_secondary)
+                    .child(left_label),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_tertiary)
+                    .child(right_label),
+            )
+            .into_any_element()
     }
-
-    col.child(render_prop_ai_row(
-        &node.id,
-        &prop.name,
-        theme,
-        inputs,
-        callbacks,
-    ))
-    .into_any_element()
 }
 
 fn render_dynamic_value_preview(
@@ -2210,201 +2366,28 @@ fn render_dynamic_value_preview(
     )
 }
 
-fn render_prop_ai_row(
-    node_id: &str,
-    prop_name: &str,
-    theme: &ResolvedTheme,
-    inputs: &InspectorInputs<'_>,
-    callbacks: &InspectorCallbacks,
-) -> AnyElement {
-    let key = format!("prop_ai:{node_id}:{prop_name}");
-    let draft = inputs
-        .drafts
-        .get(&key)
-        .map(String::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let can_send = !draft.is_empty();
-    let on_send = Rc::clone(&callbacks.on_send_ai_request);
-    let nid = node_id.to_string();
-    let pname = prop_name.to_string();
-
-    let mut row = div()
-        .flex()
-        .flex_row()
-        .items_end()
-        .gap(px(6.0))
-        .w_full();
-
-    if let Some(entity) = inputs.entities.get(&key) {
-        row = row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h(px(28.0))
-                .rounded(px(8.0))
-                .bg(theme.recessed_fill)
-                .child(entity.clone()),
-        );
-    }
-
-    row.child(widgets::pill_button(
-        format!("prop_ai_send:{node_id}:{prop_name}"),
-        "送信",
-        None,
-        can_send,
-        can_send,
-        false,
-        Some(52.0),
-        28.0,
-        11.5,
-        theme,
-        move |window, cx| {
-            on_send(nid.clone(), Some(pname.clone()), draft.clone(), window, cx);
-        },
-    ))
-    .into_any_element()
-}
-
-fn render_node_ai_card(
-    node: &RenderNode,
-    card_outer_w: f32,
-    theme: &ResolvedTheme,
-    inputs: &InspectorInputs<'_>,
-    callbacks: &InspectorCallbacks,
-) -> AnyElement {
-    let key = "node_ai".to_string();
-    let draft = inputs
-        .drafts
-        .get(&key)
-        .map(String::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let can_send = !draft.is_empty();
-    let on_send = Rc::clone(&callbacks.on_send_ai_request);
-    let nid = node.id.clone();
-
-    inspector_card(theme, card_outer_w, false, |card| {
-        let mut row = div()
-            .flex()
-            .flex_row()
-            .items_end()
-            .gap(px(6.0))
-            .w_full();
-        if let Some(entity) = inputs.entities.get(&key) {
-            row = row.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h(px(28.0))
-                    .rounded(px(8.0))
-                    .bg(theme.recessed_fill)
-                    .child(entity.clone()),
-            );
-        }
-        row = row.child(widgets::pill_button(
-            "node_ai_send",
-            "送信",
-            None,
-            can_send,
-            can_send,
-            false,
-            Some(52.0),
-            28.0,
-            11.5,
-            theme,
-            move |window, cx| {
-                on_send(nid.clone(), None, draft.clone(), window, cx);
-            },
-        ));
-
-        card.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(lucide_icon(Icon::Sparkles, 13.0, theme.text_secondary))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_secondary)
-                        .child("AIに依頼"),
-                ),
-        )
-        .child(row)
-    })
-}
-
 fn render_literal_string_editor(
     node_id: &str,
     prop_name: &str,
-    is_set_or_live: bool,
     theme: &ResolvedTheme,
     inputs: &InspectorInputs<'_>,
-    callbacks: &InspectorCallbacks,
 ) -> AnyElement {
     let key = format!("str:{node_id}:{prop_name}");
-    let draft = inputs
-        .drafts
-        .get(&key)
-        .cloned()
-        .unwrap_or_default();
-    let can_apply = is_set_or_live || !draft.is_empty();
-    let on_commit = Rc::clone(&callbacks.on_commit_ops);
-    let nid = node_id.to_string();
-    let pname = prop_name.to_string();
-
-    let mut row = div()
+    let mut box_el = div()
+        .w_full()
+        .h(px(28.0))
+        .rounded(px(8.0))
+        .bg(theme.recessed_fill)
         .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .w_full();
+        .items_center();
     if let Some(entity) = inputs.entities.get(&key) {
-        row = row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .h(px(28.0))
-                .rounded(px(8.0))
-                .bg(theme.recessed_fill)
-                .flex()
-                .items_center()
-                .child(entity.clone()),
-        );
+        box_el = box_el.child(entity.clone());
     }
-    row.child(widgets::pill_button(
-        format!("str_apply:{node_id}:{prop_name}"),
-        "適用",
-        None,
-        false,
-        can_apply,
-        false,
-        Some(52.0),
-        28.0,
-        11.5,
-        theme,
-        move |window, cx| {
-            on_commit(
-                vec![RewriteOp::SetNodePropLiteral {
-                    node_id: nid.clone(),
-                    prop: pname.clone(),
-                    value: LiteralValue::Str(draft.clone()),
-                }],
-                window,
-                cx,
-            );
-        },
-    ))
-    .into_any_element()
+    box_el.into_any_element()
 }
 
 fn render_keyword_pills(
-    node_id: &str,
+    node: &RenderNode,
     prop_name: &str,
     effective: &ResolvedPropValue,
     is_set_or_live: bool,
@@ -2412,6 +2395,8 @@ fn render_keyword_pills(
     theme: &ResolvedTheme,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
+    let ui_id = node.id.as_str();
+    let edit_id = editable_node_id(node);
     let current = match effective {
         ResolvedPropValue::Keyword { value } => fonts::normalize_keyword(value).to_string(),
         _ => options.first().copied().unwrap_or("center").to_string(),
@@ -2420,11 +2405,11 @@ fn render_keyword_pills(
     for &opt in options {
         let is_sel = is_set_or_live && opt.eq_ignore_ascii_case(&current);
         let on_commit = Rc::clone(&callbacks.on_commit_ops);
-        let nid = node_id.to_string();
+        let nid = edit_id.to_string();
         let pname = prop_name.to_string();
         let opt_s = opt.to_string();
         wrap = wrap.child(widgets::pill_button(
-            format!("kw:{node_id}:{prop_name}:{opt}"),
+            format!("kw:{ui_id}:{prop_name}:{opt}"),
             keyword_display_label(opt).to_string(),
             None,
             is_sel,
@@ -2452,7 +2437,7 @@ fn render_keyword_pills(
 
 #[allow(clippy::too_many_arguments)]
 fn render_token_picker_strip(
-    node_id: &str,
+    node: &RenderNode,
     prop_name: &str,
     category: TokenCategory,
     active_token: Option<&str>,
@@ -2460,8 +2445,10 @@ fn render_token_picker_strip(
     theme: &ResolvedTheme,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
+    let ui_id = node.id.as_str();
+    let edit_id = editable_node_id(node);
     let mut row = div()
-        .id(SharedString::from(format!("tok_strip:{node_id}:{prop_name}")))
+        .id(SharedString::from(format!("tok_strip:{ui_id}:{prop_name}")))
         .flex()
         .flex_row()
         .items_center()
@@ -2491,14 +2478,14 @@ fn render_token_picker_strip(
                     theme.text_primary
                 };
                 let on_commit = Rc::clone(&callbacks.on_commit_ops);
-                let nid = node_id.to_string();
+                let nid = edit_id.to_string();
                 let pname = prop_name.to_string();
                 let tref = format!(":color/{}", tok.name);
 
                 row = row.child(
                     div()
                         .id(SharedString::from(format!(
-                            "ctok:{node_id}:{prop_name}:{}",
+                            "ctok:{ui_id}:{prop_name}:{}",
                             tok.name
                         )))
                         .flex()
@@ -2546,11 +2533,11 @@ fn render_token_picker_strip(
             for tok in &tokens.spaces {
                 let is_cur = active_token == Some(tok.name.as_str());
                 let on_commit = Rc::clone(&callbacks.on_commit_ops);
-                let nid = node_id.to_string();
+                let nid = edit_id.to_string();
                 let pname = prop_name.to_string();
                 let tref = format!(":space/{}", tok.name);
                 row = row.child(widgets::pill_button(
-                    format!("stok:{node_id}:{prop_name}:{}", tok.name),
+                    format!("stok:{ui_id}:{prop_name}:{}", tok.name),
                     format!("{} {}", tok.name, tok.value.round() as i64),
                     None,
                     is_cur,
@@ -2578,11 +2565,11 @@ fn render_token_picker_strip(
             for tok in &tokens.radii {
                 let is_cur = active_token == Some(tok.name.as_str());
                 let on_commit = Rc::clone(&callbacks.on_commit_ops);
-                let nid = node_id.to_string();
+                let nid = edit_id.to_string();
                 let pname = prop_name.to_string();
                 let tref = format!(":radius/{}", tok.name);
                 row = row.child(widgets::pill_button(
-                    format!("rtok:{node_id}:{prop_name}:{}", tok.name),
+                    format!("rtok:{ui_id}:{prop_name}:{}", tok.name),
                     format!("{} {}", tok.name, tok.value.round() as i64),
                     None,
                     is_cur,
@@ -2678,20 +2665,10 @@ pub fn collect_inspector_input_specs(
         return specs;
     };
 
-    specs.push(InspectorInputSpec {
-        key: "node_ai".to_string(),
-        initial_value: String::new(),
-        placeholder: "変更内容を入力".to_string(),
-        monospace: false,
-        align_right: false,
-        sync_from_external: false,
-        multiline: true,
-        max_lines: 4,
-    });
-
     let active_cat = ui_state.active_category.resolve_for_kind(&node.kind);
-    for slot in category_prop_slots(node, active_cat) {
-        let has_live = live_override_value(client, &node.id, &slot.name).is_some();
+    let is_root = client.is_root_node(&node.id);
+    for slot in category_prop_slots_for_node(node, active_cat, is_root) {
+        let has_live = live_override_value(client, node, &slot.name).is_some();
         let is_set_or_live = slot.prop.is_some() || has_live;
         let effective = effective_slot_value(client, node, &slot, is_dark);
 
@@ -2705,7 +2682,7 @@ pub fn collect_inspector_input_specs(
                     specs.push(InspectorInputSpec {
                         key: format!("font_custom:{}:{}", node.id, slot.name),
                         initial_value: custom,
-                        placeholder: "フォント名".to_string(),
+                        placeholder: "フォントを検索".to_string(),
                         monospace: false,
                         align_right: false,
                         sync_from_external: true,
@@ -2714,23 +2691,20 @@ pub fn collect_inspector_input_specs(
                     });
                 }
                 "size" | "padding" | "gap" | "radius" | "width" | "height" => {
-                    let is_auto_dim = !is_set_or_live && matches!(slot.name.as_str(), "width" | "height");
                     let val_str = match &effective {
                         ResolvedPropValue::Number { value } => format_number(*value),
                         _ => "0".to_string(),
                     };
                     let (initial_value, placeholder) = if is_set_or_live {
                         (val_str, "0".to_string())
-                    } else if is_auto_dim {
-                        (String::new(), "自動".to_string())
                     } else {
-                        (String::new(), val_str)
+                        (String::new(), "自動".to_string())
                     };
                     specs.push(InspectorInputSpec {
                         key: format!("num:{}:{}", node.id, slot.name),
                         initial_value,
                         placeholder,
-                        monospace: !is_auto_dim,
+                        monospace: is_set_or_live,
                         align_right: true,
                         sync_from_external: true,
                         multiline: false,
@@ -2832,38 +2806,10 @@ pub fn collect_inspector_input_specs(
                             });
                         }
                     }
-                    TokenEditMode::AskAi => {
-                        specs.push(InspectorInputSpec {
-                            key: format!("prop_ai:{}:{}", node.id, slot.name),
-                            initial_value: String::new(),
-                            placeholder: "変更内容を入力".to_string(),
-                            monospace: false,
-                            align_right: false,
-                            sync_from_external: false,
-                            multiline: true,
-                            max_lines: 4,
-                        });
-                    }
                     _ => {}
                 }
             }
-            Some(PropProvenance::Expression { .. }) => {
-                let placeholder = if slot.name == "on-tap" {
-                    "タップ時の動作を依頼"
-                } else {
-                    "表示内容の変更を依頼"
-                };
-                specs.push(InspectorInputSpec {
-                    key: format!("prop_ai:{}:{}", node.id, slot.name),
-                    initial_value: String::new(),
-                    placeholder: placeholder.to_string(),
-                    monospace: false,
-                    align_right: false,
-                    sync_from_external: false,
-                    multiline: true,
-                    max_lines: 4,
-                });
-            }
+            Some(PropProvenance::Expression { .. }) => {}
         }
     }
 
@@ -2880,25 +2826,12 @@ pub struct PropertySlot {
 
 fn live_override_value(
     client: &StudioClientState,
-    node_id: &str,
+    node: &RenderNode,
     prop_name: &str,
 ) -> Option<ResolvedPropValue> {
-    if let Some(local) = client
-        .live_node_overrides
-        .get(node_id)
-        .and_then(|m| m.get(prop_name))
-    {
-        return Some(local.clone());
-    }
-    if let Some(remote) = client
-        .remote_preview
-        .node_overrides
-        .get(node_id)
-        .and_then(|m| m.get(prop_name))
-    {
-        return Some(remote.clone());
-    }
-    None
+    client
+        .live_node_prop_override(&node.id, node.source_id.as_deref(), prop_name)
+        .cloned()
 }
 
 fn effective_slot_value(
@@ -2908,9 +2841,9 @@ fn effective_slot_value(
     is_dark: bool,
 ) -> ResolvedPropValue {
     if let Some(prop) = slot.prop.as_ref() {
-        return client.effective_value(&node.id, prop);
+        return client.effective_value_for_node(node, prop);
     }
-    if let Some(live) = live_override_value(client, &node.id, &slot.name) {
+    if let Some(live) = live_override_value(client, node, &slot.name) {
         return live;
     }
     default_prop_value(&node.kind, &slot.name, is_dark)
@@ -2982,11 +2915,27 @@ fn standard_category_props(kind: &str, category: InspectorCategory) -> &'static 
 /// all supported properties for the node kind in that category (whether explicitly set or unset),
 /// followed by any non-standard existing properties that belong to the category (e.g. `on-tap`, `bind`).
 pub fn category_prop_slots(node: &RenderNode, category: InspectorCategory) -> Vec<PropertySlot> {
+    category_prop_slots_for_node(node, category, false)
+}
+
+/// Same as `category_prop_slots`, excluding `width` and `height` for the screen root node
+/// because screen roots always fill the viewport across Studio and all compiled targets.
+pub fn category_prop_slots_for_node(
+    node: &RenderNode,
+    category: InspectorCategory,
+    is_root: bool,
+) -> Vec<PropertySlot> {
+    if node.kind == "if" || node.kind == "for" {
+        return Vec::new();
+    }
     let standard = standard_category_props(&node.kind, category);
     let mut out = Vec::with_capacity(standard.len() + 2);
     let mut included: HashSet<&str> = HashSet::with_capacity(standard.len() + 2);
 
     for &name in standard {
+        if is_root && matches!(name, "width" | "height") {
+            continue;
+        }
         let existing = node.props.iter().find(|p| p.name == name).cloned();
         out.push(PropertySlot {
             name: name.to_string(),
@@ -2996,7 +2945,10 @@ pub fn category_prop_slots(node: &RenderNode, category: InspectorCategory) -> Ve
     }
 
     for p in &node.props {
-        if p.name == "bind" {
+        if matches!(p.name.as_str(), "bind" | "on-tap") {
+            continue;
+        }
+        if is_root && matches!(p.name.as_str(), "width" | "height") {
             continue;
         }
         if !included.contains(p.name.as_str())
@@ -3013,8 +2965,22 @@ pub fn category_prop_slots(node: &RenderNode, category: InspectorCategory) -> Ve
     out
 }
 
+pub fn node_kind_display_name(kind: &str) -> &'static str {
+    match kind {
+        "vstack" => "縦並び",
+        "hstack" => "横並び",
+        "box" => "ボックス",
+        "text" => "テキスト",
+        "button" => "ボタン",
+        "text-field" => "入力欄",
+        "if" => "条件分岐",
+        "for" => "リスト",
+        _ => "要素",
+    }
+}
+
 pub fn flatten_nodes<'a>(node: &'a RenderNode, out: &mut Vec<&'a RenderNode>) {
-    if !node.id.is_empty() && node.kind != "if" {
+    if !node.id.is_empty() && node.kind != "if" && node.kind != "for" {
         out.push(node);
     }
     for child in &node.children {
@@ -3152,6 +3118,7 @@ mod tests {
     fn sample_node(kind: &str, props: Vec<ResolvedProp>) -> RenderNode {
         RenderNode {
             id: format!("sample_{kind}"),
+            source_id: None,
             kind: kind.to_string(),
             props,
             active_branch: None,
@@ -3224,7 +3191,7 @@ mod tests {
     }
 
     #[test]
-    fn button_and_text_field_keep_special_existing_props_in_text_category() {
+    fn button_and_text_field_hide_non_manual_action_and_bind_props() {
         let btn = sample_node(
             "button",
             vec![
@@ -3241,6 +3208,7 @@ mod tests {
                     name: "on-tap".to_string(),
                     value: ResolvedPropValue::Action {
                         name: "increment".to_string(),
+                        args: Vec::new(),
                     },
                     provenance: PropProvenance::Literal {
                         source: "(call increment)".to_string(),
@@ -3252,7 +3220,7 @@ mod tests {
             .into_iter()
             .map(|s| s.name)
             .collect();
-        assert_eq!(btn_names, vec!["label", "font", "weight", "size", "icon", "on-tap"]);
+        assert_eq!(btn_names, vec!["label", "font", "weight", "size", "icon"]);
 
         let tf = sample_node(
             "text-field",
@@ -3277,5 +3245,252 @@ mod tests {
         );
         assert_eq!(keyword_display_label("leading"), "左揃え");
         assert_eq!(keyword_display_label("top-trailing"), "右上");
+    }
+
+    #[test]
+    fn unset_numeric_shows_auto_while_explicit_zero_shows_zero() {
+        let mut client = StudioClientState::new("ws://localhost:0/ws".to_string(), true);
+        let box_node = sample_node(
+            "box",
+            vec![ResolvedProp {
+                name: "radius".to_string(),
+                value: ResolvedPropValue::Number { value: 0.0 },
+                provenance: PropProvenance::Literal {
+                    source: "0".to_string(),
+                },
+            }],
+        );
+        let mut root_node = sample_node("vstack", Vec::new());
+        root_node.id = "home".to_string();
+        root_node.children.push(box_node);
+        client.snapshot = Some(refinel_core::RuntimeSnapshot {
+            app_name: "Test".to_string(),
+            screen: "Home".to_string(),
+            tokens: TokensSnapshot {
+                colors: Vec::new(),
+                spaces: Vec::new(),
+                radii: Vec::new(),
+                usage_counts: std::collections::BTreeMap::new(),
+            },
+            capabilities: Vec::new(),
+            state: std::collections::BTreeMap::new(),
+            tree: root_node,
+            revision: 1,
+        });
+        client.selected_node_id = Some("sample_box".to_string());
+
+        let mut ui = InspectorUiState::default();
+        ui.set_category(InspectorCategory::Size);
+        let specs = collect_inspector_input_specs(&client, &ui, true);
+
+        let radius = specs
+            .iter()
+            .find(|s| s.key == "num:sample_box:radius")
+            .expect("explicit zero radius spec");
+        assert_eq!(radius.initial_value, "0");
+        assert!(radius.monospace);
+
+        let width = specs
+            .iter()
+            .find(|s| s.key == "num:sample_box:width")
+            .expect("unset width spec");
+        assert_eq!(width.initial_value, "");
+        assert_eq!(width.placeholder, "自動");
+        assert!(!width.monospace);
+
+        ui.set_category(InspectorCategory::Spacing);
+        let spacing_specs = collect_inspector_input_specs(&client, &ui, true);
+        let padding = spacing_specs
+            .iter()
+            .find(|s| s.key == "num:sample_box:padding")
+            .expect("unset padding spec");
+        assert_eq!(padding.initial_value, "");
+        assert_eq!(padding.placeholder, "自動");
+        assert!(!padding.monospace);
+    }
+
+    #[test]
+    fn for_node_is_skipped_from_static_prop_editing_and_labeled_in_japanese() {
+        assert_eq!(node_kind_display_name("for"), "リスト");
+        assert_eq!(node_kind_display_name("if"), "条件分岐");
+        assert!(InspectorCategory::for_kind("for").is_empty());
+
+        let row = RenderNode {
+            id: "task_row#1".to_string(),
+            source_id: Some("task_row".to_string()),
+            kind: "hstack".to_string(),
+            props: Vec::new(),
+            active_branch: None,
+            children: Vec::new(),
+        };
+        let for_node = RenderNode {
+            id: "task_list".to_string(),
+            source_id: None,
+            kind: "for".to_string(),
+            props: Vec::new(),
+            active_branch: None,
+            children: vec![row],
+        };
+
+        assert!(category_prop_slots(&for_node, InspectorCategory::Text).is_empty());
+        assert!(category_prop_slots(&for_node, InspectorCategory::Spacing).is_empty());
+        assert!(category_prop_slots(&for_node, InspectorCategory::Color).is_empty());
+        assert!(category_prop_slots(&for_node, InspectorCategory::Size).is_empty());
+
+        let mut flat = Vec::new();
+        flatten_nodes(&for_node, &mut flat);
+        let ids: Vec<&str> = flat.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["task_row#1"]);
+    }
+
+    #[test]
+    fn inspector_specs_reflect_template_live_overrides_for_loop_items() {
+        let mut client = StudioClientState::new("ws://localhost:0/ws".to_string(), true);
+        let row1 = RenderNode {
+            id: "task_row#1".to_string(),
+            source_id: Some("task_row".to_string()),
+            kind: "hstack".to_string(),
+            props: Vec::new(),
+            active_branch: None,
+            children: Vec::new(),
+        };
+        let row2 = RenderNode {
+            id: "task_row#2".to_string(),
+            source_id: Some("task_row".to_string()),
+            kind: "hstack".to_string(),
+            props: Vec::new(),
+            active_branch: None,
+            children: Vec::new(),
+        };
+        let root = RenderNode {
+            id: "home".to_string(),
+            source_id: None,
+            kind: "vstack".to_string(),
+            props: Vec::new(),
+            active_branch: None,
+            children: vec![RenderNode {
+                id: "task_list".to_string(),
+                source_id: None,
+                kind: "for".to_string(),
+                props: Vec::new(),
+                active_branch: None,
+                children: vec![row1, row2],
+            }],
+        };
+        client.snapshot = Some(refinel_core::RuntimeSnapshot {
+            app_name: "Test".to_string(),
+            screen: "Home".to_string(),
+            tokens: TokensSnapshot {
+                colors: Vec::new(),
+                spaces: Vec::new(),
+                radii: Vec::new(),
+                usage_counts: std::collections::BTreeMap::new(),
+            },
+            capabilities: Vec::new(),
+            state: std::collections::BTreeMap::new(),
+            tree: root,
+            revision: 1,
+        });
+
+        // Apply live override from row #1, then inspect sibling row #2!
+        client.set_live_node_override(
+            "task_row#1",
+            "radius",
+            ResolvedPropValue::Number { value: 18.0 },
+        );
+        client.selected_node_id = Some("task_row#2".to_string());
+
+        let mut ui = InspectorUiState::default();
+        ui.set_category(InspectorCategory::Size);
+        let specs = collect_inspector_input_specs(&client, &ui, false);
+        let radius = specs
+            .iter()
+            .find(|s| s.key == "num:task_row#2:radius")
+            .expect("radius input spec for row #2");
+        assert_eq!(radius.initial_value, "18");
+        assert!(radius.monospace);
+    }
+
+    #[test]
+    fn root_node_hides_width_and_height_even_when_present_while_children_keep_them() {
+        let mut client = StudioClientState::new("ws://localhost:0/ws".to_string(), true);
+        let child_box = RenderNode {
+            id: "card".to_string(),
+            source_id: None,
+            kind: "box".to_string(),
+            props: vec![ResolvedProp {
+                name: "width".to_string(),
+                value: ResolvedPropValue::Number { value: 388.0 },
+                provenance: PropProvenance::Literal {
+                    source: "388".to_string(),
+                },
+            }],
+            active_branch: None,
+            children: Vec::new(),
+        };
+        let root = RenderNode {
+            id: "home".to_string(),
+            source_id: None,
+            kind: "vstack".to_string(),
+            props: vec![
+                ResolvedProp {
+                    name: "width".to_string(),
+                    value: ResolvedPropValue::Number { value: 420.0 },
+                    provenance: PropProvenance::Literal {
+                        source: "420".to_string(),
+                    },
+                },
+                ResolvedProp {
+                    name: "height".to_string(),
+                    value: ResolvedPropValue::Number { value: 800.0 },
+                    provenance: PropProvenance::Literal {
+                        source: "800".to_string(),
+                    },
+                },
+            ],
+            active_branch: None,
+            children: vec![child_box],
+        };
+        client.snapshot = Some(refinel_core::RuntimeSnapshot {
+            app_name: "Test".to_string(),
+            screen: "Home".to_string(),
+            tokens: TokensSnapshot {
+                colors: Vec::new(),
+                spaces: Vec::new(),
+                radii: Vec::new(),
+                usage_counts: std::collections::BTreeMap::new(),
+            },
+            capabilities: Vec::new(),
+            state: std::collections::BTreeMap::new(),
+            tree: root,
+            revision: 1,
+        });
+
+        let mut ui = InspectorUiState::default();
+        ui.set_category(InspectorCategory::Size);
+
+        // Selecting root hides width and height while keeping radius.
+        client.selected_node_id = Some("home".to_string());
+        let root_node = client.selected_node().expect("root selected");
+        assert!(client.is_root_node(&root_node.id));
+        let root_slot_names: Vec<String> =
+            category_prop_slots_for_node(root_node, InspectorCategory::Size, true)
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+        assert_eq!(root_slot_names, vec!["radius"]);
+
+        let root_specs = collect_inspector_input_specs(&client, &ui, false);
+        assert!(root_specs.iter().any(|s| s.key == "num:home:radius"));
+        assert!(!root_specs.iter().any(|s| s.key == "num:home:width"));
+        assert!(!root_specs.iter().any(|s| s.key == "num:home:height"));
+
+        // Selecting child preserves width and height editing.
+        client.selected_node_id = Some("card".to_string());
+        let child_node = client.selected_node().expect("child selected");
+        assert!(!client.is_root_node(&child_node.id));
+        let child_specs = collect_inspector_input_specs(&client, &ui, false);
+        assert!(child_specs.iter().any(|s| s.key == "num:card:width"));
+        assert!(child_specs.iter().any(|s| s.key == "num:card:height"));
     }
 }

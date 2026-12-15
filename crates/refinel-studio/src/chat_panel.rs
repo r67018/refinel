@@ -6,8 +6,8 @@ use crate::text_input::StudioTextInput;
 use crate::theme::ResolvedTheme;
 use crate::widgets::{self, SegmentStyle};
 use refinel_server::{
-    AiBackendKind, AiConfig, ApiEndpointPreset, ChatRole, CliPreset, STANDARD_EFFORT_LEVELS,
-    ToolExecutionRecord, ToolRunStatus,
+    AiBackendKind, AiConfig, ChatRole, CliPreset, STANDARD_EFFORT_LEVELS, ToolExecutionRecord,
+    ToolRunStatus,
 };
 use gpui::{
     AnyElement, Entity, FontWeight, MouseButton, Pixels, Point, ScrollHandle, Window, div,
@@ -52,12 +52,26 @@ pub struct ChatPanelCallbacks {
     pub on_toggle_settings: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_select_backend: Rc<dyn Fn(AiBackendKind, &mut Window, &mut gpui::App)>,
     pub on_select_cli_preset: Rc<dyn Fn(CliPreset, &mut Window, &mut gpui::App)>,
-    pub on_select_api_endpoint: Rc<dyn Fn(ApiEndpointPreset, &mut Window, &mut gpui::App)>,
     pub on_select_model_preset: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_select_effort: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_refresh_models: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_key_visibility: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
-    pub on_save_settings: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_clear_api_key: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_toggle_advanced_settings: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+}
+
+/// Returns a concise, designer-friendly placeholder for the API key field without exposing
+/// raw secrets or internal storage/environment variable names.
+pub fn api_key_placeholder(draft: &AiConfig) -> &'static str {
+    if draft.api_key_saved || draft.api_key_source.is_keychain() {
+        "保存済み"
+    } else if !draft.api_requires_key() {
+        "不要"
+    } else if draft.api_key_source.env_var().is_some() {
+        "環境変数を使用中"
+    } else {
+        "APIキーを入力"
+    }
 }
 
 /// Built-in In-App AI Chat panel rendered either as a draggable floating Popover
@@ -66,7 +80,9 @@ pub struct ChatPanelCallbacks {
 pub fn render_chat_panel(
     client: &StudioClientState,
     config_draft: &AiConfig,
+    has_api_key_draft: bool,
     api_key_visible: bool,
+    advanced_settings_open: bool,
     theme: &ResolvedTheme,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
@@ -277,7 +293,9 @@ pub fn render_chat_panel(
         panel = panel.child(render_settings_body(
             client,
             config_draft,
+            has_api_key_draft,
             api_key_visible,
+            advanced_settings_open,
             panel_width,
             panel_surface,
             theme,
@@ -290,53 +308,23 @@ pub fn render_chat_panel(
         return panel.into_any_element();
     }
 
-    // Selected element & active session context strip (single clean horizontal row)
-    let has_selected = client.selected_node().is_some();
-    if has_selected || client.chat_session_active {
-        let mut ctx_row = div()
+    // Active whole-screen session pill (Left AI panel is always whole-screen scope)
+    if client.chat_session_active {
+        let ctx_row = div()
             .flex()
             .flex_row()
             .flex_wrap()
             .items_center()
             .gap(px(6.0))
             .px(px(14.0))
-            .pb(px(8.0));
-
-        if let Some(node) = client.selected_node() {
-            ctx_row = ctx_row.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .h(px(20.0))
-                    .px(px(8.0))
-                    .rounded_full()
-                    .bg(theme.badge_fill)
-                    .child(lucide_icon(
-                        Icon::for_node_kind(&node.kind),
-                        11.0,
-                        theme.text_secondary,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_primary)
-                            .child(node.id.clone()),
-                    ),
-            );
-        }
-
-        if client.chat_session_active {
-            ctx_row = ctx_row.child(widgets::status_dot_pill(
+            .pb(px(8.0))
+            .child(widgets::status_dot_pill(
                 theme.accent,
                 "会話継続中",
                 false,
                 fonts.mono(),
                 theme,
             ));
-        }
 
         panel = panel.child(ctx_row);
     }
@@ -369,7 +357,7 @@ pub fn render_chat_panel(
                 div()
                     .text_size(px(12.5))
                     .text_color(theme.text_secondary)
-                    .child("デザイン変更を指示"),
+                    .child("画面全体のデザインを指示"),
             );
 
         if !configured {
@@ -646,6 +634,14 @@ pub fn render_chat_panel(
         .into_any_element()
 }
 
+pub(crate) fn render_tool_log(
+    tools: &[ToolExecutionRecord],
+    fonts: &FontCatalog,
+    theme: &ResolvedTheme,
+) -> AnyElement {
+    render_tool_pills(tools, fonts, theme)
+}
+
 fn render_tool_pills(
     tools: &[ToolExecutionRecord],
     fonts: &FontCatalog,
@@ -692,7 +688,9 @@ fn render_tool_pills(
 fn render_settings_body(
     client: &StudioClientState,
     draft: &AiConfig,
+    has_api_key_draft: bool,
     api_key_visible: bool,
+    advanced_settings_open: bool,
     panel_width: f32,
     panel_surface: gpui::Hsla,
     theme: &ResolvedTheme,
@@ -756,63 +754,109 @@ fn render_settings_body(
                     move |window, cx| on_preset(preset, window, cx),
                 ));
             }
+            let on_toggle_adv = Rc::clone(&callbacks.on_toggle_advanced_settings);
+            let adv_hover_text = theme.text_primary;
+            let mut advanced_section = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .w_full()
+                .min_w_0()
+                .pt(px(2.0))
+                .child(
+                    div()
+                        .id("ai_advanced_settings_toggle")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .w_full()
+                        .py(px(2.0))
+                        .cursor_pointer()
+                        .text_color(if advanced_settings_open {
+                            theme.text_primary
+                        } else {
+                            theme.text_secondary
+                        })
+                        .hover(move |s| s.text_color(adv_hover_text))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_toggle_adv(window, cx);
+                        })
+                        .child(lucide_icon(
+                            if advanced_settings_open {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            12.0,
+                            theme.text_secondary,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("高度な設定"),
+                        ),
+                );
+
+            if advanced_settings_open {
+                advanced_section = advanced_section.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .w_full()
+                        .min_w_0()
+                        .pl(px(17.0))
+                        .child(setting_field(
+                            "コマンド",
+                            input_box(inputs.cli_command, theme),
+                            theme,
+                        ))
+                        .child(setting_field(
+                            "継続コマンド",
+                            input_box(inputs.cli_resume, theme),
+                            theme,
+                        )),
+                );
+            }
+
             content = content
                 .child(setting_field("テンプレート", preset_row, theme))
-                .child(setting_field(
-                    "コマンド",
-                    input_box(inputs.cli_command, theme),
-                    theme,
-                ))
-                .child(setting_field(
-                    "継続コマンド",
-                    input_box(inputs.cli_resume, theme),
-                    theme,
-                ))
                 .child(render_model_section(
                     client,
                     draft,
+                    has_api_key_draft,
                     inputs.model,
                     fonts,
                     theme,
                     callbacks,
                 ))
-                .child(render_effort_section(client, draft, theme, callbacks));
+                .child(render_effort_section(client, draft, theme, callbacks))
+                .child(advanced_section);
         }
         AiBackendKind::OpenAiCompatibleApi => {
-            let matched_preset = draft.matching_api_endpoint_preset();
-            let mut endpoint_row = div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0));
-            for preset in ApiEndpointPreset::ALL {
-                let on_ep = Rc::clone(&callbacks.on_select_api_endpoint);
-                let active = matched_preset == Some(preset);
-                endpoint_row = endpoint_row.child(widgets::pill_button(
-                    format!("api_endpoint:{}", preset.label()),
-                    preset.label(),
+            let show_clear = !has_api_key_draft && draft.api_key_saved;
+            let action_btn = if show_clear {
+                let on_clear = Rc::clone(&callbacks.on_clear_api_key);
+                widgets::pill_button(
+                    "ai_key_clear",
+                    "削除",
                     None,
-                    active,
+                    false,
                     true,
-                    true,
-                    None,
-                    24.0,
+                    false,
+                    Some(46.0),
+                    26.0,
                     11.0,
                     theme,
-                    move |window, cx| on_ep(preset, window, cx),
-                ));
-            }
-
-            let toggle_vis = Rc::clone(&callbacks.on_toggle_key_visibility);
-            let key_row = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .w_full()
-                .child(div().flex_1().min_w_0().child(input_box(inputs.api_key, theme)))
-                .child(widgets::pill_button(
+                    move |window, cx| on_clear(window, cx),
+                )
+                .into_any_element()
+            } else {
+                let toggle_vis = Rc::clone(&callbacks.on_toggle_key_visibility);
+                widgets::pill_button(
                     "ai_key_vis_toggle",
                     if api_key_visible { "隠す" } else { "表示" },
                     None,
@@ -824,10 +868,19 @@ fn render_settings_body(
                     11.0,
                     theme,
                     move |window, cx| toggle_vis(window, cx),
-                ));
+                )
+                .into_any_element()
+            };
+            let key_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .w_full()
+                .child(div().flex_1().min_w_0().child(input_box(inputs.api_key, theme)))
+                .child(action_btn);
 
             content = content
-                .child(setting_field("接続先", endpoint_row, theme))
                 .child(setting_field(
                     "URL",
                     input_box(inputs.api_base_url, theme),
@@ -837,6 +890,7 @@ fn render_settings_body(
                 .child(render_model_section(
                     client,
                     draft,
+                    has_api_key_draft,
                     inputs.model,
                     fonts,
                     theme,
@@ -862,13 +916,12 @@ fn render_settings_body(
         theme.status_orange
     };
     let status_text = if ready { "接続可能" } else { "未設定" };
-    let on_save = Rc::clone(&callbacks.on_save_settings);
 
     let footer = div()
         .flex()
         .flex_row()
         .items_center()
-        .justify_between()
+        .justify_start()
         .w_full()
         .px(px(14.0))
         .py(px(10.0))
@@ -879,19 +932,6 @@ fn render_settings_body(
             false,
             fonts.mono(),
             theme,
-        ))
-        .child(widgets::pill_button(
-            "ai_settings_save_btn",
-            "保存",
-            Some(Icon::Check),
-            true,
-            true,
-            false,
-            Some(74.0),
-            28.0,
-            11.5,
-            theme,
-            move |window, cx| on_save(window, cx),
         ));
 
     div()
@@ -908,6 +948,7 @@ fn render_settings_body(
 fn render_model_section(
     client: &StudioClientState,
     draft: &AiConfig,
+    has_api_key_draft: bool,
     model_input: &Entity<StudioTextInput>,
     fonts: &FontCatalog,
     theme: &ResolvedTheme,
@@ -952,7 +993,11 @@ fn render_model_section(
     }
     matched.truncate(12);
 
-    let can_refresh = !client.models_loading && draft.can_fetch_models();
+    let can_refresh = !client.models_loading
+        && (draft.can_fetch_models()
+            || (draft.backend == AiBackendKind::OpenAiCompatibleApi
+                && !draft.api_base_url.trim().is_empty()
+                && has_api_key_draft));
     let on_refresh = Rc::clone(&callbacks.on_refresh_models);
 
     let mut header_right = div().flex().flex_row().items_center().gap(px(5.0));
@@ -1203,7 +1248,7 @@ fn input_surface(theme: &ResolvedTheme) -> gpui::Hsla {
     }
 }
 
-fn format_designer_tool_label(tool: &ToolExecutionRecord) -> String {
+pub(crate) fn format_designer_tool_label(tool: &ToolExecutionRecord) -> String {
     let trimmed = tool.detail.trim();
     if trimmed.starts_with("update_node:")
         || trimmed.starts_with("propose_variants:")
@@ -1326,7 +1371,7 @@ fn humanize_prop_token(token: &str) -> String {
     }
 }
 
-fn truncate_badge(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_badge(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (idx, ch) in text.chars().enumerate() {
         if idx >= max_chars {
@@ -1385,6 +1430,45 @@ mod tests {
             "エメラルド案 / バイオレット案"
         );
         assert_eq!(format_designer_tool_summary("verify: valid"), "整合性を確認");
+    }
+
+    #[test]
+    fn api_key_placeholder_hides_secrets_and_internal_env_names() {
+        use refinel_server::ApiKeySource;
+
+        let empty = AiConfig {
+            backend: AiBackendKind::OpenAiCompatibleApi,
+            api_base_url: "https://api.openai.com/v1".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(api_key_placeholder(&empty), "APIキーを入力");
+
+        let saved = AiConfig {
+            backend: AiBackendKind::OpenAiCompatibleApi,
+            api_base_url: "https://api.openai.com/v1".to_string(),
+            api_key_saved: true,
+            api_key_source: ApiKeySource::Keychain,
+            ..Default::default()
+        };
+        assert_eq!(api_key_placeholder(&saved), "保存済み");
+
+        let from_env = AiConfig {
+            backend: AiBackendKind::OpenAiCompatibleApi,
+            api_base_url: "https://api.openai.com/v1".to_string(),
+            api_key_saved: false,
+            api_key_source: ApiKeySource::Env {
+                env_var: "OPENAI_API_KEY".to_string(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(api_key_placeholder(&from_env), "環境変数を使用中");
+
+        let local = AiConfig {
+            backend: AiBackendKind::OpenAiCompatibleApi,
+            api_base_url: "http://127.0.0.1:11434/v1".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(api_key_placeholder(&local), "不要");
     }
 
     #[test]

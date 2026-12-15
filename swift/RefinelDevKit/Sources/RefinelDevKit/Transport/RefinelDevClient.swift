@@ -105,7 +105,11 @@ public final class RefinelDevClient {
     public var isOptionKeyHeld: Bool = false
 
     public var isEditMode: Bool {
-        isPinnedEditMode || isOptionKeyHeld
+        #if os(iOS)
+        return false
+        #else
+        return isPinnedEditMode || isOptionKeyHeld
+        #endif
     }
 
     public var inspectorPresentation: RefinelInspectorPresentation = .popover
@@ -128,7 +132,9 @@ public final class RefinelDevClient {
     public var uiTestScrollTarget: String?
     public private(set) var isUITestMode: Bool = false
 
+    #if !os(iOS)
     private var pendingUITestSelectNodeID: String?
+    #endif
 
     /// 60fps in-memory overrides applied directly during drag/edit without WebSocket spam or state reset.
     public var liveNodeOverrides: [String: [String: ResolvedPropValue]] = [:]
@@ -210,6 +216,7 @@ public final class RefinelDevClient {
             }
         }
 
+        #if !os(iOS)
         var explicitEditMode: Bool?
         if let rawEditMode = environment["REFINEL_UI_TEST_EDIT_MODE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -248,6 +255,7 @@ public final class RefinelDevClient {
         } else if let explicitEditMode {
             isPinnedEditMode = explicitEditMode
         }
+        #endif
 
         if appliedAny {
             isUITestMode = true
@@ -385,7 +393,9 @@ public final class RefinelDevClient {
     }
 
     public func togglePinnedEditMode() {
+        #if !os(iOS)
         isPinnedEditMode.toggle()
+        #endif
     }
 
     public func toggleInspectorPresentation() {
@@ -393,6 +403,12 @@ public final class RefinelDevClient {
     }
 
     public func selectNode(_ nodeID: String?, property: String? = nil, aiRequest: String? = nil) {
+        #if os(iOS)
+        _ = (nodeID, property, aiRequest)
+        self.selectedNodeID = nil
+        self.selectedProperty = nil
+        self.aiRequestNote = ""
+        #else
         self.selectedNodeID = nodeID
         self.selectedProperty = property
         if let aiRequest {
@@ -401,6 +417,7 @@ public final class RefinelDevClient {
             self.aiRequestNote = ""
         }
         sendClientMessage(.selectNode(nodeId: nodeID, property: property, aiRequest: aiRequest))
+        #endif
     }
 
     public func sendAIRequest(nodeID: String, property: String?, note: String) {
@@ -413,10 +430,37 @@ public final class RefinelDevClient {
         showToast("AIへ依頼を送信しました")
     }
 
+    public func resolveEditableNodeId(_ nodeID: String) -> String {
+        snapshot?.tree.findNode(id: nodeID)?.editableNodeId ?? nodeID
+    }
+
+    private func normalizingRewriteOp(_ op: RewriteOp) -> RewriteOp {
+        switch op {
+        case .setNodePropLiteral(let nodeId, let prop, let value):
+            return .setNodePropLiteral(nodeId: resolveEditableNodeId(nodeId), prop: prop, value: value)
+        case .setNodePropToken(let nodeId, let prop, let tokenRef):
+            return .setNodePropToken(nodeId: resolveEditableNodeId(nodeId), prop: prop, tokenRef: tokenRef)
+        case .setNodePropIcon(let nodeId, let prop, let iconRef):
+            return .setNodePropIcon(nodeId: resolveEditableNodeId(nodeId), prop: prop, iconRef: iconRef)
+        case .removeNodeProp(let nodeId, let prop):
+            return .removeNodeProp(nodeId: resolveEditableNodeId(nodeId), prop: prop)
+        case .toggleStackAxis(let nodeId):
+            return .toggleStackAxis(nodeId: resolveEditableNodeId(nodeId))
+        case .moveNode(let nodeId, let targetParentId, let index):
+            return .moveNode(
+                nodeId: resolveEditableNodeId(nodeId),
+                targetParentId: resolveEditableNodeId(targetParentId),
+                index: index
+            )
+        case .updateColorToken, .updateNumberToken, .replaceScreen:
+            return op
+        }
+    }
+
     public func commitEdit(ops: [RewriteOp]) {
         guard !ops.isEmpty else { return }
         cancelPendingPreviewBroadcast()
-        sendClientMessage(.commitEdit(ops: ops))
+        sendClientMessage(.commitEdit(ops: ops.map(normalizingRewriteOp)))
     }
 
     public func toggleStackAxis(nodeID: String) {
@@ -498,6 +542,10 @@ public final class RefinelDevClient {
         }
     }
 
+    public func cancelDebouncedCommit(key: String) {
+        debouncedCommitTasks.removeValue(forKey: key)?.cancel()
+    }
+
     public func cancelPendingDebouncedCommits() {
         for (_, task) in debouncedCommitTasks {
             task.cancel()
@@ -539,6 +587,7 @@ public final class RefinelDevClient {
             self.canRedo = canRedo
             self.connectionState = .connected
             clearAllLiveOverrides()
+            #if !os(iOS)
             if let pendingID = pendingUITestSelectNodeID {
                 pendingUITestSelectNodeID = nil
                 if incomingSnapshot.tree.findNode(id: pendingID) != nil {
@@ -549,6 +598,10 @@ public final class RefinelDevClient {
                 selectedNodeID = nil
                 selectedProperty = nil
             }
+            #else
+            selectedNodeID = nil
+            selectedProperty = nil
+            #endif
 
         case .diff(let diff, let canUndo, let canRedo):
             self.canUndo = canUndo
@@ -566,8 +619,14 @@ public final class RefinelDevClient {
             }
 
         case .variants(let active, let variants, let canUndo, let canRedo):
+            #if os(iOS)
+            _ = (active, variants)
+            self.variantsActive = false
+            self.variants = []
+            #else
             self.variantsActive = active && !variants.isEmpty
             self.variants = active ? variants : []
+            #endif
             self.canUndo = canUndo
             self.canRedo = canRedo
 
@@ -578,16 +637,22 @@ public final class RefinelDevClient {
             clearAllLiveOverrides()
             if ok {
                 lastErrorMessage = nil
+                #if !os(iOS)
                 showToast("保存しました")
+                #endif
             } else {
                 let msg = error ?? "更新に失敗しました"
                 lastErrorMessage = msg
+                #if !os(iOS)
                 showToast(msg)
+                #endif
             }
 
         case .error(let message):
             lastErrorMessage = message
+            #if !os(iOS)
             showToast(message)
+            #endif
 
         case .previewPatch(let overlay):
             self.remotePreviewOverrides = overlay
@@ -596,6 +661,12 @@ public final class RefinelDevClient {
             self.remotePreviewOverrides = RefinelPreviewOverlay()
 
         case .selectionSync(let selection):
+            #if os(iOS)
+            _ = selection
+            self.selectedNodeID = nil
+            self.selectedProperty = nil
+            self.aiRequestNote = ""
+            #else
             if let selection {
                 if snapshot == nil || snapshot?.tree.findNode(id: selection.nodeId) != nil {
                     self.selectedNodeID = selection.nodeId
@@ -609,6 +680,7 @@ public final class RefinelDevClient {
                 self.selectedProperty = nil
                 self.aiRequestNote = ""
             }
+            #endif
 
         case .dragLockState(let active):
             self.isRemoteDragLocked = active
@@ -620,9 +692,11 @@ public final class RefinelDevClient {
             let executor: any RefinelCapabilityExecutor = mockCapabilitiesEnabled ? mockClipboard : realCapabilityExecutor
             let value = try await executor.execute(capability: capability, args: args)
             sendClientMessage(.capabilityResult(requestId: requestId, ok: true, value: value, error: nil))
+            #if !os(iOS)
             if capability == "clipboard/copy", let copied = args.first?.stringValue {
                 showToast("コピー: \(copied)")
             }
+            #endif
         } catch {
             sendClientMessage(.capabilityResult(
                 requestId: requestId,
@@ -731,11 +805,18 @@ public final class RefinelDevClient {
 
     /// Resolves a node property taking 60fps local and remote preview overrides into account without mutating runtime state.
     public func effectiveValue(for nodeID: String, prop: ResolvedProp) -> ResolvedPropValue {
+        let editableID = resolveEditableNodeId(nodeID)
         if let nodeOverride = liveNodeOverrides[nodeID]?[prop.name] {
             return nodeOverride
         }
+        if editableID != nodeID, let templateOverride = liveNodeOverrides[editableID]?[prop.name] {
+            return templateOverride
+        }
         if let remoteOverride = remotePreviewOverrides.nodeOverrides[nodeID]?[prop.name] {
             return remoteOverride
+        }
+        if editableID != nodeID, let remoteTemplateOverride = remotePreviewOverrides.nodeOverrides[editableID]?[prop.name] {
+            return remoteTemplateOverride
         }
         if case .token(_, let category, let tokenName) = prop.provenance {
             if category == "color", let colorOverride = liveColorTokenOverrides[tokenName] ?? remoteColorTokenOverride(named: tokenName) {
@@ -756,6 +837,19 @@ public final class RefinelDevClient {
         var result: [String: ResolvedPropValue] = [:]
         for prop in node.props {
             result[prop.name] = effectiveValue(for: node.id, prop: prop)
+        }
+        if let sourceId = node.sourceId, sourceId != node.id {
+            if let remoteOverrides = remotePreviewOverrides.nodeOverrides[sourceId] {
+                for (name, value) in remoteOverrides
+                where liveNodeOverrides[sourceId]?[name] == nil && liveNodeOverrides[node.id]?[name] == nil {
+                    result[name] = value
+                }
+            }
+            if let overrides = liveNodeOverrides[sourceId] {
+                for (name, value) in overrides where liveNodeOverrides[node.id]?[name] == nil {
+                    result[name] = value
+                }
+            }
         }
         if let remoteOverrides = remotePreviewOverrides.nodeOverrides[node.id] {
             for (name, value) in remoteOverrides where liveNodeOverrides[node.id]?[name] == nil {

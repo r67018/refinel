@@ -30,12 +30,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -70,6 +72,220 @@ class RefinelProtocolTest {
         ).jsonObject
         assertEquals("unit", unitObj["type"]?.jsonPrimitive?.content)
         assertNull(unitObj["value"])
+    }
+
+    @Test
+    fun compoundRuntimeValueWireFormatAndRoundtrip() {
+        val taskRecord = RuntimeValue.RecordVal(
+            typeName = "Task",
+            fields = mapOf(
+                "id" to RuntimeValue.IntVal(1),
+                "title" to RuntimeValue.StringVal("Ship pure functions"),
+                "priority" to RuntimeValue.IntVal(2),
+                "done" to RuntimeValue.BoolVal(false),
+            ),
+        )
+        val filterAll = RuntimeValue.EnumVal(enumName = "Filter", variant = "All", payload = null)
+        val tooLongErr = RuntimeValue.EnumVal(
+            enumName = "ValidationError",
+            variant = "TooLong",
+            payload = RuntimeValue.IntVal(100),
+        )
+        val enumWithOptionNonePayload = RuntimeValue.EnumVal(
+            enumName = "Wrapper",
+            variant = "Boxed",
+            payload = RuntimeValue.OptionVal(null),
+        )
+        val optNone = RuntimeValue.OptionVal(null)
+        val optSome = RuntimeValue.OptionVal(RuntimeValue.StringVal("hello"))
+        val optNestedNone = RuntimeValue.OptionVal(RuntimeValue.OptionVal(null))
+        val resOk = RuntimeValue.ResultVal(ok = true, value = RuntimeValue.StringVal("valid"))
+        val resErr = RuntimeValue.ResultVal(ok = false, value = tooLongErr)
+        val emptyList = RuntimeValue.ListVal(emptyList())
+        val taskList = RuntimeValue.ListVal(listOf(taskRecord, filterAll, optNone, resErr))
+
+        val values: List<RuntimeValue> = listOf(
+            emptyList,
+            taskList,
+            taskRecord,
+            filterAll,
+            tooLongErr,
+            enumWithOptionNonePayload,
+            optNone,
+            optSome,
+            optNestedNone,
+            resOk,
+            resErr,
+        )
+
+        // 1. Roundtrip all compound variants through RefinelJson
+        for (value in values) {
+            val encoded = RefinelJson.encodeToString<RuntimeValue>(value)
+            val decoded = RefinelJson.decodeFromString<RuntimeValue>(encoded)
+            assertEquals(value, decoded)
+        }
+
+        // 2. Exact Rust serde JSON wire format checks
+        val emptyListObj = RefinelJson.parseToJsonElement(
+            RefinelJson.encodeToString<RuntimeValue>(emptyList)
+        ).jsonObject
+        assertEquals("list", emptyListObj["type"]?.jsonPrimitive?.content)
+        assertTrue(emptyListObj["value"]?.jsonArray?.isEmpty() == true)
+
+        val recordObj = RefinelJson.parseToJsonElement(
+            RefinelJson.encodeToString<RuntimeValue>(taskRecord)
+        ).jsonObject
+        assertEquals("record", recordObj["type"]?.jsonPrimitive?.content)
+        val recordVal = recordObj["value"]!!.jsonObject
+        assertEquals("Task", recordVal["type_name"]?.jsonPrimitive?.content)
+        val fieldsObj = recordVal["fields"]!!.jsonObject
+        assertEquals("int", fieldsObj["id"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        assertEquals(1L, fieldsObj["id"]?.jsonObject?.get("value")?.jsonPrimitive?.long)
+        assertEquals("string", fieldsObj["title"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        assertEquals("Ship pure functions", fieldsObj["title"]?.jsonObject?.get("value")?.jsonPrimitive?.content)
+
+        // Enum without payload MUST omit "payload" key (matching Rust skip_serializing_if)
+        val enumUnitObj = RefinelJson.parseToJsonElement(
+            RefinelJson.encodeToString<RuntimeValue>(filterAll)
+        ).jsonObject
+        assertEquals("enum", enumUnitObj["type"]?.jsonPrimitive?.content)
+        val enumUnitVal = enumUnitObj["value"]!!.jsonObject
+        assertEquals("Filter", enumUnitVal["enum_name"]?.jsonPrimitive?.content)
+        assertEquals("All", enumUnitVal["variant"]?.jsonPrimitive?.content)
+        assertFalse("payload" in enumUnitVal)
+
+        // Enum with payload includes "payload"
+        val enumPayloadObj = RefinelJson.parseToJsonElement(
+            RefinelJson.encodeToString<RuntimeValue>(tooLongErr)
+        ).jsonObject
+        assertEquals("enum", enumPayloadObj["type"]?.jsonPrimitive?.content)
+        val enumPayloadVal = enumPayloadObj["value"]!!.jsonObject
+        assertEquals("ValidationError", enumPayloadVal["enum_name"]?.jsonPrimitive?.content)
+        assertEquals("TooLong", enumPayloadVal["variant"]?.jsonPrimitive?.content)
+        val innerPayload = enumPayloadVal["payload"]!!.jsonObject
+        assertEquals("int", innerPayload["type"]?.jsonPrimitive?.content)
+        assertEquals(100L, innerPayload["value"]?.jsonPrimitive?.long)
+
+        // Enum whose payload is Option(None) keeps "payload" key with {"type":"option","value":null}
+        val enumOptObj = RefinelJson.parseToJsonElement(
+            RefinelJson.encodeToString<RuntimeValue>(enumWithOptionNonePayload)
+        ).jsonObject
+        val enumOptInner = enumOptObj["value"]!!.jsonObject["payload"]!!.jsonObject
+        assertEquals("option", enumOptInner["type"]?.jsonPrimitive?.content)
+        assertEquals(JsonNull, enumOptInner["value"])
+
+        // Option(null) MUST explicitly encode "value": null
+        val optNoneObj = RefinelJson.parseToJsonElement(
+            RefinelJson.encodeToString<RuntimeValue>(optNone)
+        ).jsonObject
+        assertEquals("option", optNoneObj["type"]?.jsonPrimitive?.content)
+        assertTrue("value" in optNoneObj)
+        assertEquals(JsonNull, optNoneObj["value"])
+
+        // Option(Some) encodes inner RuntimeValue under "value"
+        val optSomeObj = RefinelJson.parseToJsonElement(
+            RefinelJson.encodeToString<RuntimeValue>(optSome)
+        ).jsonObject
+        assertEquals("option", optSomeObj["type"]?.jsonPrimitive?.content)
+        val optSomeVal = optSomeObj["value"]!!.jsonObject
+        assertEquals("string", optSomeVal["type"]?.jsonPrimitive?.content)
+        assertEquals("hello", optSomeVal["value"]?.jsonPrimitive?.content)
+
+        // Nested Option(Some(Option(None)))
+        val optNestedObj = RefinelJson.parseToJsonElement(
+            RefinelJson.encodeToString<RuntimeValue>(optNestedNone)
+        ).jsonObject
+        assertEquals("option", optNestedObj["type"]?.jsonPrimitive?.content)
+        val optNestedInner = optNestedObj["value"]!!.jsonObject
+        assertEquals("option", optNestedInner["type"]?.jsonPrimitive?.content)
+        assertEquals(JsonNull, optNestedInner["value"])
+
+        // Result ok / err
+        val resOkObj = RefinelJson.parseToJsonElement(
+            RefinelJson.encodeToString<RuntimeValue>(resOk)
+        ).jsonObject
+        assertEquals("result", resOkObj["type"]?.jsonPrimitive?.content)
+        val resOkVal = resOkObj["value"]!!.jsonObject
+        assertEquals(true, resOkVal["ok"]?.jsonPrimitive?.boolean)
+        assertEquals("string", resOkVal["value"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        assertEquals("valid", resOkVal["value"]?.jsonObject?.get("value")?.jsonPrimitive?.content)
+
+        val resErrObj = RefinelJson.parseToJsonElement(
+            RefinelJson.encodeToString<RuntimeValue>(resErr)
+        ).jsonObject
+        assertEquals("result", resErrObj["type"]?.jsonPrimitive?.content)
+        val resErrVal = resErrObj["value"]!!.jsonObject
+        assertEquals(false, resErrVal["ok"]?.jsonPrimitive?.boolean)
+        assertEquals("enum", resErrVal["value"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+
+        // 3. Verbatim Rust serde JSON decoding (including optional null payload on enum)
+        val rustFixtures: List<Pair<String, RuntimeValue>> = listOf(
+            """{"type":"list","value":[{"type":"int","value":1},{"type":"string","value":"a"}]}""" to
+                RuntimeValue.ListVal(listOf(RuntimeValue.IntVal(1), RuntimeValue.StringVal("a"))),
+            """{"type":"record","value":{"type_name":"Task","fields":{"done":{"type":"bool","value":false},"id":{"type":"int","value":1},"priority":{"type":"int","value":2},"title":{"type":"string","value":"Ship pure functions"}}}}""" to
+                taskRecord,
+            """{"type":"enum","value":{"enum_name":"Filter","variant":"All"}}""" to
+                filterAll,
+            """{"type":"enum","value":{"enum_name":"Filter","variant":"All","payload":null}}""" to
+                filterAll,
+            """{"type":"enum","value":{"enum_name":"ValidationError","variant":"TooLong","payload":{"type":"int","value":100}}}""" to
+                tooLongErr,
+            """{"type":"option","value":null}""" to
+                optNone,
+            """{"type":"option","value":{"type":"string","value":"hello"}}""" to
+                optSome,
+            """{"type":"result","value":{"ok":true,"value":{"type":"string","value":"valid"}}}""" to
+                resOk,
+            """{"type":"result","value":{"ok":false,"value":{"type":"enum","value":{"enum_name":"ValidationError","variant":"TooLong","payload":{"type":"int","value":100}}}}}""" to
+                resErr,
+        )
+        for ((rawJson, expected) in rustFixtures) {
+            assertEquals(expected, RefinelJson.decodeFromString<RuntimeValue>(rawJson))
+        }
+
+        // 4. Compound values embedded in ClientMessage / RenderDiff roundtrip cleanly
+        val setStateMsg: ClientMessage = ClientMessage.SetState("tasks", taskList)
+        assertEquals(
+            setStateMsg,
+            RefinelJson.decodeFromString<ClientMessage>(RefinelJson.encodeToString(setStateMsg)),
+        )
+        val diff = RenderDiff(
+            revision = 4,
+            stateChanges = mapOf(
+                "tasks" to taskList,
+                "filter" to filterAll,
+                "selected" to optNone,
+                "last_result" to resErr,
+            ),
+        )
+        assertEquals(
+            diff,
+            RefinelJson.decodeFromString<RenderDiff>(RefinelJson.encodeToString(diff)),
+        )
+
+        // 5. displayString and stringValue helpers
+        assertEquals(
+            """[1, "a"]""",
+            RuntimeValue.ListVal(listOf(RuntimeValue.IntVal(1), RuntimeValue.StringVal("a"))).displayString,
+        )
+        assertEquals("Filter/All", filterAll.displayString)
+        assertEquals("ValidationError/TooLong(100)", tooLongErr.displayString)
+        assertEquals("none", optNone.displayString)
+        assertEquals("""some("hello")""", optSome.displayString)
+        assertEquals("""ok("valid")""", resOk.displayString)
+        assertEquals("err(ValidationError/TooLong(100))", resErr.displayString)
+        assertEquals(
+            "Point(x: 1, y: 2)",
+            RuntimeValue.RecordVal(
+                typeName = "Point",
+                fields = mapOf("y" to RuntimeValue.IntVal(2), "x" to RuntimeValue.IntVal(1)),
+            ).displayString,
+        )
+        assertNull(taskList.stringValue)
+        assertNull(taskRecord.stringValue)
+        assertNull(filterAll.stringValue)
+        assertNull(optNone.stringValue)
+        assertNull(resOk.stringValue)
     }
 
     @Test
@@ -249,18 +465,18 @@ class RefinelProtocolTest {
     }
 
     @Test
-    fun client60fpsPreviewPatchMergingSelectionSyncDragLockAndMockClipboard() = runTest {
+    fun client60fpsRemotePreviewPatchIgnoresNonRuntimeMessagesAndExecutesCapabilities() = runTest {
         val mockClipboard = MockClipboardCapability()
         val sent = mutableListOf<ClientMessage>()
         val client = RefinelDevClient(
-            realCapabilityExecutor = mockClipboard,
-            mockClipboard = mockClipboard,
+            capabilityExecutor = mockClipboard,
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
             outgoingMessageHandler = { sent.add(it) },
         )
 
         val snap = sampleSnapshot(count = 7)
         client.handleServerMessage(ServerMessage.Snapshot(snap, "(app ...)", canUndo = true, canRedo = false))
+        assertTrue(client.state.value.connectionState.isConnected)
         assertEquals(RuntimeValue.IntVal(7), client.state.value.snapshot?.state?.get("count"))
 
         // 1. Incoming PreviewPatch applies at 60fps WITHOUT losing runtime state
@@ -280,9 +496,30 @@ class RefinelProtocolTest {
         assertEquals(ResolvedPropValue.Number(30.0), uiAfterRemote.effectiveProps(home)["gap"])
         assertEquals(RuntimeValue.IntVal(7), uiAfterRemote.snapshot?.state?.get("count"))
 
-        // Local override wins over remote override
-        client.setLiveNodePropOverride("title", "size", ResolvedPropValue.Number(52.0))
-        assertEquals(ResolvedPropValue.Number(52.0), client.state.value.effectiveProps(title)["size"])
+        // 2. Non-runtime v7 ServerMessages are safely ignored without emitting messages or dropping state
+        client.handleServerMessage(
+            ServerMessage.SelectionSync(
+                RefinelSelectionState(nodeId = "copy_btn", nodeKind = "button", screen = "Home", property = "bg")
+            )
+        )
+        client.handleServerMessage(ServerMessage.DragLockState(active = true))
+        client.handleServerMessage(
+            ServerMessage.Variants(
+                active = true,
+                variants = listOf(
+                    VariantSnapshot("v1", "案A", sampleSnapshot(2), listOf("count"), emptyList())
+                ),
+            )
+        )
+        client.handleServerMessage(ServerMessage.EditAck(ok = true, revision = 2, error = null))
+        assertTrue(sent.isEmpty())
+        assertEquals(ResolvedPropValue.Number(44.0), client.state.value.effectiveProps(title)["size"])
+        assertEquals(RuntimeValue.IntVal(7), client.state.value.snapshot?.state?.get("count"))
+
+        // Error records lastError without losing snapshot
+        client.handleServerMessage(ServerMessage.Error("server warning"))
+        assertEquals("server warning", client.state.value.lastError)
+        assertEquals(RuntimeValue.IntVal(7), client.state.value.snapshot?.state?.get("count"))
 
         // ClearPreview clears remote overrides while preserving live count
         client.handleServerMessage(ServerMessage.ClearPreview)
@@ -290,38 +527,13 @@ class RefinelProtocolTest {
         assertEquals(ResolvedPropValue.Color("#2563EB", "#60A5FA"), client.state.value.effectiveProps(copyBtn)["bg"])
         assertEquals(RuntimeValue.IntVal(7), client.state.value.snapshot?.state?.get("count"))
 
-        // 2. SelectionSync updates selection without echoing SelectNode back
-        client.handleServerMessage(
-            ServerMessage.SelectionSync(
-                RefinelSelectionState(nodeId = "copy_btn", nodeKind = "button", screen = "Home", property = "bg")
-            )
-        )
-        assertEquals("copy_btn", client.state.value.selectedNodeId)
-        assertEquals("bg", client.state.value.selectedProperty)
-        assertTrue(sent.isEmpty())
-
-        // 3. DragLock + live preview broadcast + ToggleStackAxis / MoveNode
-        client.handleServerMessage(ServerMessage.DragLockState(active = true))
-        assertTrue(client.state.value.isRemoteDragLocked)
-        assertTrue(client.state.value.isDragLocked)
-        client.handleServerMessage(ServerMessage.DragLockState(active = false))
-        assertFalse(client.state.value.isRemoteDragLocked)
-
-        client.setDragLock(true)
-        client.setDragLock(true) // deduped
-        client.setLiveNodePropOverride("title", "size", ResolvedPropValue.Number(40.0), broadcast = true)
-        client.setDragLock(false)
-        client.toggleStackAxis("home")
-        client.moveNode("copy_btn", "home", 0)
-
-        assertEquals(1, sent.count { it == ClientMessage.SetDragLock(true) })
-        assertEquals(1, sent.count { it == ClientMessage.SetDragLock(false) })
-        assertTrue(sent.any { it is ClientMessage.PreviewPatch && it.nodeOverrides["title"]?.get("size") == ResolvedPropValue.Number(40.0) })
-        assertTrue(sent.contains(ClientMessage.CommitEdit(listOf(RewriteOp.ToggleStackAxis("home")))))
-        assertTrue(sent.contains(ClientMessage.CommitEdit(listOf(RewriteOp.MoveNode("copy_btn", "home", 0)))))
+        // 3. Runtime actions and state updates
+        client.invokeAction("increment")
+        client.setState("memo", RuntimeValue.StringVal("hello"))
+        assertTrue(sent.contains(ClientMessage.InvokeAction("increment")))
+        assertTrue(sent.contains(ClientMessage.SetState("memo", RuntimeValue.StringVal("hello"))))
 
         // 4. MockClipboardCapability roundtrip
-        client.setMockCapabilitiesEnabled(true)
         client.handleServerMessage(
             ServerMessage.CapabilityRequest("cap-1", "clipboard/copy", listOf(RuntimeValue.StringVal("7")))
         )
@@ -337,11 +549,23 @@ class RefinelProtocolTest {
             )
         )
 
-        // 5. Diff clears preview overrides while preserving live state
+        // 5. State-only Diff preserves remote PreviewPatch; node-patch Diff clears remote PreviewPatch
+        client.handleServerMessage(ServerMessage.PreviewPatch.fromOverlay(remoteOverlay))
         client.handleServerMessage(
             ServerMessage.Diff(
                 RenderDiff(
                     revision = 2,
+                    stateChanges = mapOf("count" to RuntimeValue.IntVal(8)),
+                )
+            )
+        )
+        assertFalse(client.state.value.remotePreviewOverrides.isEmpty)
+        assertEquals(RuntimeValue.IntVal(8), client.state.value.snapshot?.state?.get("count"))
+
+        client.handleServerMessage(
+            ServerMessage.Diff(
+                RenderDiff(
+                    revision = 3,
                     nodePatches = listOf(
                         NodePatch(
                             id = "title",
@@ -350,13 +574,13 @@ class RefinelProtocolTest {
                             ),
                         )
                     ),
-                ),
-                canUndo = true,
-                canRedo = false,
+                )
             )
         )
-        assertTrue(client.state.value.liveNodeOverrides.isEmpty())
-        assertEquals(RuntimeValue.IntVal(7), client.state.value.snapshot?.state?.get("count"))
+        assertTrue(client.state.value.remotePreviewOverrides.isEmpty)
+        assertEquals(RuntimeValue.IntVal(8), client.state.value.snapshot?.state?.get("count"))
+        val updatedTitle = client.state.value.snapshot!!.tree.findNode("title")!!
+        assertEquals(ResolvedPropValue.Number(40.0), client.state.value.effectiveProps(updatedTitle)["size"])
     }
 
     @Test
@@ -372,6 +596,195 @@ class RefinelProtocolTest {
         val hsv = parsed.toHsv()
         val rebuilt = RefinelRgba.fromHsv(hsv[0], hsv[1], hsv[2], parsed.alpha)
         assertEquals("#2563EB", rebuilt.toHexString())
+    }
+
+    @Test
+    fun forRenderTreeSourceIdEditableNodeIdAndActionArgs() = runTest {
+        // 1. ResolvedPropValue.Action with 0 args omits "args" key and defaults to emptyList()
+        val zeroArgAction: ResolvedPropValue = ResolvedPropValue.Action(name = "increment")
+        val zeroArgEncoded = RefinelJson.encodeToString(zeroArgAction)
+        val zeroArgObj = RefinelJson.parseToJsonElement(zeroArgEncoded).jsonObject
+        assertEquals("action", zeroArgObj["type"]?.jsonPrimitive?.content)
+        assertEquals("increment", zeroArgObj["name"]?.jsonPrimitive?.content)
+        assertFalse("args" in zeroArgObj)
+        assertEquals(
+            ResolvedPropValue.Action(name = "increment", args = emptyList()),
+            RefinelJson.decodeFromString<ResolvedPropValue>("""{"type":"action","name":"increment"}"""),
+        )
+
+        // 2. ResolvedPropValue.Action with args matches Rust wire format and roundtrips cleanly
+        val toggleAction: ResolvedPropValue = ResolvedPropValue.Action(
+            name = "toggle-task",
+            args = listOf(
+                RuntimeValue.IntVal(42),
+                RuntimeValue.EnumVal(enumName = "Filter", variant = "Active", payload = null),
+            ),
+        )
+        val toggleEncoded = RefinelJson.encodeToString(toggleAction)
+        val toggleObj = RefinelJson.parseToJsonElement(toggleEncoded).jsonObject
+        assertEquals("action", toggleObj["type"]?.jsonPrimitive?.content)
+        assertEquals("toggle-task", toggleObj["name"]?.jsonPrimitive?.content)
+        val encodedArgs = toggleObj["args"]!!.jsonArray
+        assertEquals(2, encodedArgs.size)
+        assertEquals("int", encodedArgs[0].jsonObject["type"]?.jsonPrimitive?.content)
+        assertEquals(42L, encodedArgs[0].jsonObject["value"]?.jsonPrimitive?.long)
+        assertEquals("enum", encodedArgs[1].jsonObject["type"]?.jsonPrimitive?.content)
+        assertEquals(toggleAction, RefinelJson.decodeFromString<ResolvedPropValue>(toggleEncoded))
+
+        // 3. RenderNode.source_id omitted when null, encoded when present, preserved across patches
+        val plainNode = RenderNode(id = "header", kind = "text")
+        assertNull(plainNode.sourceId)
+        assertEquals("header", plainNode.editableNodeId)
+        val plainObj = RefinelJson.parseToJsonElement(RefinelJson.encodeToString(plainNode)).jsonObject
+        assertFalse("source_id" in plainObj)
+
+        // 4. Full "for" render tree decoded verbatim from Rust wire format
+        val forTreeJson = """
+            {
+                "id": "home",
+                "kind": "vstack",
+                "props": [],
+                "children": [
+                    {
+                        "id": "task_list",
+                        "kind": "for",
+                        "props": [],
+                        "children": [
+                            {
+                                "id": "task_row#1",
+                                "source_id": "task_row",
+                                "kind": "hstack",
+                                "props": [
+                                    {
+                                        "name": "gap",
+                                        "value": { "type": "number", "value": 12 },
+                                        "provenance": { "kind": "literal", "source": "12" }
+                                    }
+                                ],
+                                "children": [
+                                    {
+                                        "id": "toggle_btn#1",
+                                        "source_id": "toggle_btn",
+                                        "kind": "button",
+                                        "props": [
+                                            {
+                                                "name": "label",
+                                                "value": { "type": "string", "value": "Toggle" },
+                                                "provenance": { "kind": "literal", "source": "\"Toggle\"" }
+                                            },
+                                            {
+                                                "name": "on-tap",
+                                                "value": {
+                                                    "type": "action",
+                                                    "name": "toggle-task",
+                                                    "args": [{ "type": "int", "value": 1 }]
+                                                },
+                                                "provenance": { "kind": "literal", "source": "(call toggle-task (. task id))" }
+                                            }
+                                        ],
+                                        "children": []
+                                    }
+                                ]
+                            },
+                            {
+                                "id": "task_row#2",
+                                "source_id": "task_row",
+                                "kind": "hstack",
+                                "props": [
+                                    {
+                                        "name": "gap",
+                                        "value": { "type": "number", "value": 12 },
+                                        "provenance": { "kind": "literal", "source": "12" }
+                                    }
+                                ],
+                                "children": []
+                            }
+                        ]
+                    }
+                ]
+            }
+        """.trimIndent()
+
+        val tree = RefinelJson.decodeFromString<RenderNode>(forTreeJson)
+        val roundtripped = RefinelJson.decodeFromString<RenderNode>(RefinelJson.encodeToString(tree))
+        assertEquals(tree, roundtripped)
+
+        val forNode = tree.findNode("task_list")
+        assertNotNull(forNode)
+        assertEquals("for", forNode!!.kind)
+        assertNull(forNode.sourceId)
+        assertEquals(2, forNode.children.size)
+
+        val row1 = tree.findNode("task_row#1")!!
+        val row2 = tree.findNode("task_row#2")!!
+        assertEquals("task_row", row1.sourceId)
+        assertEquals("task_row", row1.editableNodeId)
+        assertEquals("task_row", row2.sourceId)
+        assertEquals("task_row", row2.editableNodeId)
+
+        val row1Obj = RefinelJson.parseToJsonElement(RefinelJson.encodeToString(row1)).jsonObject
+        assertEquals("task_row", row1Obj["source_id"]?.jsonPrimitive?.content)
+
+        val toggleBtn = tree.findNode("toggle_btn#1")!!
+        assertEquals("toggle_btn", toggleBtn.sourceId)
+        assertEquals("toggle_btn", toggleBtn.editableNodeId)
+        assertEquals(
+            ResolvedPropValue.Action(name = "toggle-task", args = listOf(RuntimeValue.IntVal(1))),
+            toggleBtn.prop("on-tap")?.value,
+        )
+
+        // Patching preserves sourceId
+        val patchedTree = tree.applyingPatches(
+            mapOf(
+                "task_row#1" to NodePatch(
+                    id = "task_row#1",
+                    props = listOf(
+                        ResolvedProp("gap", ResolvedPropValue.Number(20.0), PropProvenance.Literal("20")),
+                    ),
+                )
+            )
+        )
+        assertEquals("task_row", patchedTree.findNode("task_row#1")?.sourceId)
+        assertEquals(ResolvedPropValue.Number(20.0), patchedTree.findNode("task_row#1")?.prop("gap")?.value)
+
+        // Remote PreviewPatch targeting template sourceId applies to all rendered loop instances
+        val mockClipboard = MockClipboardCapability()
+        val sent = mutableListOf<ClientMessage>()
+        val client = RefinelDevClient(
+            capabilityExecutor = mockClipboard,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            outgoingMessageHandler = { sent.add(it) },
+        )
+        val snapshot = RuntimeSnapshot(
+            appName = "TasksApp",
+            screen = "Home",
+            tokens = TokensSnapshot(),
+            capabilities = emptyList(),
+            state = emptyMap(),
+            tree = tree,
+            revision = 1,
+        )
+        client.handleServerMessage(ServerMessage.Snapshot(snapshot, "(app TasksApp ...)"))
+
+        val templatePreview = RefinelPreviewOverlay(
+            nodeOverrides = mapOf(
+                row1.editableNodeId to mapOf("gap" to ResolvedPropValue.Number(24.0))
+            )
+        )
+        client.handleServerMessage(ServerMessage.PreviewPatch.fromOverlay(templatePreview))
+        assertEquals(ResolvedPropValue.Number(24.0), client.state.value.effectiveProps(row1)["gap"])
+        assertEquals(ResolvedPropValue.Number(24.0), client.state.value.effectiveProps(row2)["gap"])
+
+        val btnAction = toggleBtn.prop("on-tap")?.value as ResolvedPropValue.Action
+        client.invokeAction(btnAction.name, btnAction.args)
+        assertTrue(
+            sent.contains(
+                ClientMessage.InvokeAction(
+                    action = "toggle-task",
+                    args = listOf(RuntimeValue.IntVal(1)),
+                )
+            )
+        )
     }
 
     private fun sampleSnapshot(count: Long): RuntimeSnapshot {

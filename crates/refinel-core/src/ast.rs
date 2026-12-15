@@ -39,14 +39,223 @@ impl ParseError {
     }
 }
 
+pub const BUILTIN_PURE_FUNCTIONS: &[&str] = &[
+    // Numeric
+    "abs",
+    "min",
+    "max",
+    "clamp",
+    "to-float",
+    "to-int",
+    // String
+    "trim",
+    "lower",
+    "upper",
+    "contains?",
+    "starts-with?",
+    "ends-with?",
+    "replace",
+    "split",
+    "join",
+    "parse-int",
+    "parse-float",
+    // Shared string / list
+    "len",
+    "empty?",
+    // List
+    "map",
+    "filter",
+    "fold",
+    "sort-by",
+    "sort-by-desc",
+    "find",
+    "any?",
+    "all?",
+    "first",
+    "last",
+    "nth",
+    "append",
+    "concat",
+    "reverse",
+    "take",
+    "drop",
+    // Option / Result
+    "is-ok",
+    "is-err",
+    "is-some",
+    "is-none",
+    "unwrap-or",
+    "map-ok",
+    "map-err",
+    "map-some",
+    "and-then",
+];
+
+pub fn is_builtin_pure_fn(name: &str) -> bool {
+    BUILTIN_PURE_FUNCTIONS.contains(&name)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionScope {
+    App,
+    Screen,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct App {
     pub name: String,
     pub name_span: Span,
     pub capabilities: Vec<CapabilityDecl>,
     pub tokens: Tokens,
+    pub records: Vec<RecordDecl>,
+    pub enums: Vec<EnumDecl>,
+    pub functions: Vec<FnDecl>,
     pub screens: Vec<Screen>,
     pub span: Span,
+}
+
+impl App {
+    pub fn find_record(&self, name: &str) -> Option<&RecordDecl> {
+        self.records.iter().find(|r| r.name == name)
+    }
+
+    pub fn find_enum(&self, name: &str) -> Option<&EnumDecl> {
+        self.enums.iter().find(|e| e.name == name)
+    }
+
+    pub fn find_function(&self, name: &str) -> Option<&FnDecl> {
+        self.functions.iter().find(|f| f.name == name)
+    }
+
+    pub fn resolve_function<'a>(
+        &'a self,
+        screen: Option<&'a Screen>,
+        name: &str,
+    ) -> Option<(FunctionScope, &'a FnDecl)> {
+        if let Some(scr) = screen
+            && let Some(f) = scr.find_function(name)
+        {
+            return Some((FunctionScope::Screen, f));
+        }
+        self.find_function(name).map(|f| (FunctionScope::App, f))
+    }
+
+    /// Returns true if the app defines any records, enums, pure functions, or uses
+    /// compound types / pure expressions beyond the basic PoC primitives.
+    pub fn needs_logic_support(&self) -> bool {
+        if !self.records.is_empty() || !self.enums.is_empty() || !self.functions.is_empty() {
+            return true;
+        }
+        for screen in &self.screens {
+            if !screen.functions.is_empty() {
+                return true;
+            }
+            for st in &screen.states {
+                if !st.ty.is_primitive() || expr_needs_logic_support(&st.init) {
+                    return true;
+                }
+            }
+            for action in &screen.actions {
+                if action
+                    .params
+                    .iter()
+                    .any(|p| p.ty.as_ref().is_some_and(|t| !t.is_primitive()))
+                    || stmt_needs_logic_support(&action.body)
+                {
+                    return true;
+                }
+            }
+            if view_needs_logic_support(&screen.view) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn stmt_needs_logic_support(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Do { stmts, .. } => stmts.iter().any(stmt_needs_logic_support),
+        Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
+            expr_needs_logic_support(value)
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_needs_logic_support(cond)
+                || stmt_needs_logic_support(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(stmt_needs_logic_support)
+        }
+        Stmt::Let { .. } | Stmt::Match { .. } => true,
+    }
+}
+
+fn expr_needs_logic_support(expr: &Expr) -> bool {
+    match expr {
+        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) | Expr::Var(_, _) => {
+            false
+        }
+        Expr::Unary { expr, .. } => expr_needs_logic_support(expr),
+        Expr::Binary {
+            op, left, right, ..
+        } => {
+            *op == BinaryOp::Mod
+                || expr_needs_logic_support(left)
+                || expr_needs_logic_support(right)
+        }
+        Expr::StrConcat { args, .. } | Expr::CallCapability { args, .. } => {
+            args.iter().any(expr_needs_logic_support)
+        }
+        Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            expr_needs_logic_support(cond)
+                || expr_needs_logic_support(then_expr)
+                || expr_needs_logic_support(else_expr)
+        }
+        Expr::ListLiteral { .. }
+        | Expr::RecordConstruct { .. }
+        | Expr::FieldAccess { .. }
+        | Expr::RecordUpdate { .. }
+        | Expr::EnumConstruct { .. }
+        | Expr::Some(_, _)
+        | Expr::None { .. }
+        | Expr::Ok(_, _)
+        | Expr::Err(_, _)
+        | Expr::Let { .. }
+        | Expr::Match { .. }
+        | Expr::Lambda { .. }
+        | Expr::Call { .. } => true,
+    }
+}
+
+fn view_needs_logic_support(node: &ViewNode) -> bool {
+    if node.kind == ViewKind::For {
+        return true;
+    }
+    if let Some(cond) = &node.condition
+        && expr_needs_logic_support(cond)
+    {
+        return true;
+    }
+    for prop in &node.props {
+        match &prop.value {
+            PropValue::Expr { expr, .. } if expr_needs_logic_support(expr) => return true,
+            PropValue::ActionCall { args, .. } if args.iter().any(expr_needs_logic_support) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    node.children.iter().any(view_needs_logic_support)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -96,16 +305,89 @@ pub struct NumberToken {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct RecordDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub fields: Vec<RecordField>,
+    pub span: Span,
+}
+
+impl RecordDecl {
+    pub fn find_field(&self, name: &str) -> Option<&RecordField> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordField {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: ValueType,
+    pub ty_span: Span,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+impl EnumDecl {
+    pub fn find_variant(&self, name: &str) -> Option<&EnumVariant> {
+        self.variants.iter().find(|v| v.name == name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVariant {
+    pub name: String,
+    pub name_span: Span,
+    pub payload: Option<ValueType>,
+    pub payload_span: Option<Span>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnParam {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: ValueType,
+    pub ty_span: Span,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub params: Vec<FnParam>,
+    pub ret_ty: ValueType,
+    pub ret_ty_span: Span,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
     pub name: String,
     pub name_span: Span,
     pub states: Vec<StateDecl>,
+    pub functions: Vec<FnDecl>,
     pub actions: Vec<ActionDecl>,
     pub view: ViewNode,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+impl Screen {
+    pub fn find_function(&self, name: &str) -> Option<&FnDecl> {
+        self.functions.iter().find(|f| f.name == name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValueType {
     Int,
@@ -113,6 +395,13 @@ pub enum ValueType {
     Bool,
     String,
     Unit,
+    List(Box<ValueType>),
+    Option(Box<ValueType>),
+    Result {
+        ok: Box<ValueType>,
+        err: Box<ValueType>,
+    },
+    Named(String),
 }
 
 impl ValueType {
@@ -123,7 +412,52 @@ impl ValueType {
             ValueType::Bool => "bool",
             ValueType::String => "string",
             ValueType::Unit => "unit",
+            ValueType::List(_) => "list",
+            ValueType::Option(_) => "option",
+            ValueType::Result { .. } => "result",
+            ValueType::Named(_) => "named",
         }
+    }
+
+    pub fn display_name(&self) -> String {
+        match self {
+            ValueType::Int => ":int".to_string(),
+            ValueType::Float => ":float".to_string(),
+            ValueType::Bool => ":bool".to_string(),
+            ValueType::String => ":string".to_string(),
+            ValueType::Unit => ":unit".to_string(),
+            ValueType::List(inner) => format!("(list {})", inner.display_name()),
+            ValueType::Option(inner) => format!("(option {})", inner.display_name()),
+            ValueType::Result { ok, err } => {
+                format!("(result {} {})", ok.display_name(), err.display_name())
+            }
+            ValueType::Named(name) => name.clone(),
+        }
+    }
+
+    pub fn is_primitive(&self) -> bool {
+        matches!(
+            self,
+            ValueType::Int
+                | ValueType::Float
+                | ValueType::Bool
+                | ValueType::String
+                | ValueType::Unit
+        )
+    }
+
+    pub fn is_comparable(&self) -> bool {
+        matches!(
+            self,
+            ValueType::Int | ValueType::Float | ValueType::Bool | ValueType::String
+        )
+    }
+
+    pub fn is_displayable(&self) -> bool {
+        matches!(
+            self,
+            ValueType::Int | ValueType::Float | ValueType::Bool | ValueType::String
+        )
     }
 }
 
@@ -159,6 +493,106 @@ pub struct ParamDecl {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct LetBinding {
+    pub name: String,
+    pub name_span: Span,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldInit {
+    pub name: String,
+    pub name_span: Span,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PayloadPattern {
+    Wildcard(Span),
+    Binding(String, Span),
+}
+
+impl PayloadPattern {
+    pub fn span(&self) -> Span {
+        match self {
+            PayloadPattern::Wildcard(s) | PayloadPattern::Binding(_, s) => *s,
+        }
+    }
+
+    pub fn binding_name(&self) -> Option<&str> {
+        match self {
+            PayloadPattern::Wildcard(_) => None,
+            PayloadPattern::Binding(name, _) => Some(name.as_str()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pattern {
+    Wildcard(Span),
+    Binding(String, Span),
+    Int(i64, Span),
+    Bool(bool, Span),
+    Str(String, Span),
+    None(Span),
+    Some {
+        inner: PayloadPattern,
+        span: Span,
+    },
+    Ok {
+        inner: PayloadPattern,
+        span: Span,
+    },
+    Err {
+        inner: PayloadPattern,
+        span: Span,
+    },
+    EnumVariant {
+        enum_name: String,
+        variant: String,
+        payload: Option<PayloadPattern>,
+        span: Span,
+    },
+}
+
+impl Pattern {
+    pub fn span(&self) -> Span {
+        match self {
+            Pattern::Wildcard(s)
+            | Pattern::Binding(_, s)
+            | Pattern::Int(_, s)
+            | Pattern::Bool(_, s)
+            | Pattern::Str(_, s)
+            | Pattern::None(s)
+            | Pattern::Some { span: s, .. }
+            | Pattern::Ok { span: s, .. }
+            | Pattern::Err { span: s, .. }
+            | Pattern::EnumVariant { span: s, .. } => *s,
+        }
+    }
+
+    pub fn is_catch_all(&self) -> bool {
+        matches!(self, Pattern::Wildcard(_) | Pattern::Binding(_, _))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExprMatchArm {
+    pub pattern: Pattern,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StmtMatchArm {
+    pub pattern: Pattern,
+    pub body: Stmt,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Do {
         stmts: Vec<Stmt>,
@@ -180,6 +614,16 @@ pub enum Stmt {
         else_branch: Option<Box<Stmt>>,
         span: Span,
     },
+    Let {
+        bindings: Vec<LetBinding>,
+        body: Box<Stmt>,
+        span: Span,
+    },
+    Match {
+        scrutinee: Expr,
+        arms: Vec<StmtMatchArm>,
+        span: Span,
+    },
     Expr(Expr),
 }
 
@@ -189,7 +633,9 @@ impl Stmt {
             Stmt::Do { span, .. }
             | Stmt::Set { span, .. }
             | Stmt::Await { span, .. }
-            | Stmt::If { span, .. } => *span,
+            | Stmt::If { span, .. }
+            | Stmt::Let { span, .. }
+            | Stmt::Match { span, .. } => *span,
             Stmt::Expr(e) => e.span(),
         }
     }
@@ -206,6 +652,8 @@ impl Stmt {
                 then_branch.contains_await()
                     || else_branch.as_deref().is_some_and(Stmt::contains_await)
             }
+            Stmt::Let { body, .. } => body.contains_await(),
+            Stmt::Match { arms, .. } => arms.iter().any(|arm| arm.body.contains_await()),
             Stmt::Set { .. } | Stmt::Expr(_) => false,
         }
     }
@@ -217,6 +665,7 @@ pub enum BinaryOp {
     Sub,
     Mul,
     Div,
+    Mod,
     Eq,
     Neq,
     Lt,
@@ -240,6 +689,55 @@ pub enum Expr {
     Bool(bool, Span),
     Str(String, Span),
     Var(String, Span),
+    ListLiteral {
+        items: Vec<Expr>,
+        elem_ty: Option<ValueType>,
+        span: Span,
+    },
+    RecordConstruct {
+        type_name: String,
+        fields: Vec<FieldInit>,
+        span: Span,
+    },
+    FieldAccess {
+        target: Box<Expr>,
+        field: String,
+        field_span: Span,
+        span: Span,
+    },
+    RecordUpdate {
+        base: Box<Expr>,
+        updates: Vec<FieldInit>,
+        span: Span,
+    },
+    EnumConstruct {
+        enum_name: String,
+        variant: String,
+        payload: Option<Box<Expr>>,
+        span: Span,
+    },
+    Some(Box<Expr>, Span),
+    None {
+        ty: Option<ValueType>,
+        span: Span,
+    },
+    Ok(Box<Expr>, Span),
+    Err(Box<Expr>, Span),
+    Let {
+        bindings: Vec<LetBinding>,
+        body: Box<Expr>,
+        span: Span,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<ExprMatchArm>,
+        span: Span,
+    },
+    Lambda {
+        params: Vec<ParamDecl>,
+        body: Box<Expr>,
+        span: Span,
+    },
     Binary {
         op: BinaryOp,
         left: Box<Expr>,
@@ -260,7 +758,7 @@ pub enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
-    CallUnknown {
+    Call {
         name: String,
         args: Vec<Expr>,
         span: Span,
@@ -281,11 +779,23 @@ impl Expr {
             | Expr::Bool(_, s)
             | Expr::Str(_, s)
             | Expr::Var(_, s)
+            | Expr::ListLiteral { span: s, .. }
+            | Expr::RecordConstruct { span: s, .. }
+            | Expr::FieldAccess { span: s, .. }
+            | Expr::RecordUpdate { span: s, .. }
+            | Expr::EnumConstruct { span: s, .. }
+            | Expr::Some(_, s)
+            | Expr::None { span: s, .. }
+            | Expr::Ok(_, s)
+            | Expr::Err(_, s)
+            | Expr::Let { span: s, .. }
+            | Expr::Match { span: s, .. }
+            | Expr::Lambda { span: s, .. }
             | Expr::Binary { span: s, .. }
             | Expr::Unary { span: s, .. }
             | Expr::StrConcat { span: s, .. }
             | Expr::CallCapability { span: s, .. }
-            | Expr::CallUnknown { span: s, .. }
+            | Expr::Call { span: s, .. }
             | Expr::If { span: s, .. } => *s,
         }
     }
@@ -301,6 +811,7 @@ pub enum ViewKind {
     Button,
     TextField,
     If,
+    For,
 }
 
 impl ViewKind {
@@ -313,6 +824,7 @@ impl ViewKind {
             ViewKind::Button => "button",
             ViewKind::TextField => "text-field",
             ViewKind::If => "if",
+            ViewKind::For => "for",
         }
     }
 
@@ -325,6 +837,7 @@ impl ViewKind {
             "button" => Some(ViewKind::Button),
             "text-field" => Some(ViewKind::TextField),
             "if" => Some(ViewKind::If),
+            "for" => Some(ViewKind::For),
             _ => None,
         }
     }
@@ -411,6 +924,15 @@ pub struct PropEntry {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ForLoop {
+    pub item_name: String,
+    pub item_span: Span,
+    pub items: Expr,
+    pub key: Option<Expr>,
+    pub key_span: Option<Span>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ViewNode {
     pub id: Option<String>,
     pub id_span: Option<Span>,
@@ -418,6 +940,7 @@ pub struct ViewNode {
     pub tag_span: Span,
     pub props: Vec<PropEntry>,
     pub condition: Option<Expr>,
+    pub for_loop: Option<ForLoop>,
     pub children: Vec<ViewNode>,
     pub span: Span,
     pub props_insert_offset: usize,
@@ -470,6 +993,9 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
 
     let mut capabilities = Vec::new();
     let mut tokens = Tokens::default();
+    let mut records = Vec::new();
+    let mut enums = Vec::new();
+    let mut functions = Vec::new();
     let mut screens = Vec::new();
 
     for section in &items[2..] {
@@ -488,6 +1014,15 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
             }
             "tokens" => {
                 tokens = parse_tokens(source, section)?;
+            }
+            "record" => {
+                records.push(parse_record_decl(source, section)?);
+            }
+            "enum" => {
+                enums.push(parse_enum_decl(source, section)?);
+            }
+            "fn" => {
+                functions.push(parse_fn_decl(source, section)?);
             }
             "screen" => {
                 screens.push(parse_screen(source, section)?);
@@ -515,6 +1050,9 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
         name_span,
         capabilities,
         tokens,
+        records,
+        enums,
+        functions,
         screens,
         span: expr.span,
     })
@@ -567,13 +1105,21 @@ fn parse_tokens(source: &str, expr: &SExpr) -> Result<Tokens, ParseError> {
                 }
                 let name = e_items[1]
                     .as_keyword()
-                    .ok_or_else(|| ParseError::ast(source, "color token name must be a keyword like :primary", e_items[1].span))?
+                    .ok_or_else(|| {
+                        ParseError::ast(
+                            source,
+                            "color token name must be a keyword like :primary",
+                            e_items[1].span,
+                        )
+                    })?
                     .to_string();
 
                 if e_items.len() == 3 {
                     let hex = e_items[2]
                         .as_str()
-                        .ok_or_else(|| ParseError::ast(source, "color value must be a hex string", e_items[2].span))?
+                        .ok_or_else(|| {
+                            ParseError::ast(source, "color value must be a hex string", e_items[2].span)
+                        })?
                         .to_string();
                     tokens.colors.push(ColorToken {
                         name,
@@ -638,11 +1184,15 @@ fn parse_tokens(source: &str, expr: &SExpr) -> Result<Tokens, ParseError> {
                 }
                 let name = e_items[1]
                     .as_keyword()
-                    .ok_or_else(|| ParseError::ast(source, "token name must be a keyword", e_items[1].span))?
+                    .ok_or_else(|| {
+                        ParseError::ast(source, "token name must be a keyword", e_items[1].span)
+                    })?
                     .to_string();
                 let val = e_items[2]
                     .as_f64()
-                    .ok_or_else(|| ParseError::ast(source, "token value must be a number", e_items[2].span))?;
+                    .ok_or_else(|| {
+                        ParseError::ast(source, "token value must be a number", e_items[2].span)
+                    })?;
                 let tok = NumberToken {
                     name,
                     value: val,
@@ -668,6 +1218,205 @@ fn parse_tokens(source: &str, expr: &SExpr) -> Result<Tokens, ParseError> {
     Ok(tokens)
 }
 
+fn parse_record_decl(source: &str, expr: &SExpr) -> Result<RecordDecl, ParseError> {
+    let items = expr.as_list().unwrap();
+    if items.len() < 3 {
+        return Err(ParseError::ast(
+            source,
+            "record declaration must be (record <Name> (<field> <Type>) ...)",
+            expr.span,
+        ));
+    }
+    let name = items[1]
+        .as_symbol()
+        .ok_or_else(|| ParseError::ast(source, "record name must be a symbol", items[1].span))?
+        .to_string();
+    let name_span = items[1].span;
+
+    let mut fields = Vec::new();
+    for field_expr in &items[2..] {
+        let f_items = field_expr.as_list().ok_or_else(|| {
+            ParseError::ast(
+                source,
+                "record field must be (<name> <Type>)",
+                field_expr.span,
+            )
+        })?;
+        if f_items.len() != 2 {
+            return Err(ParseError::ast(
+                source,
+                "record field must be (<name> <Type>)",
+                field_expr.span,
+            ));
+        }
+        let field_name = f_items[0]
+            .as_symbol()
+            .or_else(|| f_items[0].as_keyword())
+            .ok_or_else(|| {
+                ParseError::ast(source, "record field name must be a symbol", f_items[0].span)
+            })?
+            .to_string();
+        let ty = parse_type(source, &f_items[1])?;
+        fields.push(RecordField {
+            name: field_name,
+            name_span: f_items[0].span,
+            ty,
+            ty_span: f_items[1].span,
+            span: field_expr.span,
+        });
+    }
+
+    Ok(RecordDecl {
+        name,
+        name_span,
+        fields,
+        span: expr.span,
+    })
+}
+
+fn parse_enum_decl(source: &str, expr: &SExpr) -> Result<EnumDecl, ParseError> {
+    let items = expr.as_list().unwrap();
+    if items.len() < 3 {
+        return Err(ParseError::ast(
+            source,
+            "enum declaration must be (enum <Name> <Variant> ...)",
+            expr.span,
+        ));
+    }
+    let name = items[1]
+        .as_symbol()
+        .ok_or_else(|| ParseError::ast(source, "enum name must be a symbol", items[1].span))?
+        .to_string();
+    let name_span = items[1].span;
+
+    let mut variants = Vec::new();
+    for var_expr in &items[2..] {
+        match &var_expr.kind {
+            SExprKind::Symbol(vname) => {
+                variants.push(EnumVariant {
+                    name: vname.clone(),
+                    name_span: var_expr.span,
+                    payload: None,
+                    payload_span: None,
+                    span: var_expr.span,
+                });
+            }
+            SExprKind::List(v_items) => {
+                if v_items.len() != 1 && v_items.len() != 2 {
+                    return Err(ParseError::ast(
+                        source,
+                        "enum variant must be <Variant> or (<Variant> <PayloadType>)",
+                        var_expr.span,
+                    ));
+                }
+                let vname = v_items[0]
+                    .as_symbol()
+                    .ok_or_else(|| {
+                        ParseError::ast(
+                            source,
+                            "enum variant name must be a symbol",
+                            v_items[0].span,
+                        )
+                    })?
+                    .to_string();
+                let (payload, payload_span) = if v_items.len() == 2 {
+                    (Some(parse_type(source, &v_items[1])?), Some(v_items[1].span))
+                } else {
+                    (None, None)
+                };
+                variants.push(EnumVariant {
+                    name: vname,
+                    name_span: v_items[0].span,
+                    payload,
+                    payload_span,
+                    span: var_expr.span,
+                });
+            }
+            _ => {
+                return Err(ParseError::ast(
+                    source,
+                    "enum variant must be <Variant> or (<Variant> <PayloadType>)",
+                    var_expr.span,
+                ));
+            }
+        }
+    }
+
+    Ok(EnumDecl {
+        name,
+        name_span,
+        variants,
+        span: expr.span,
+    })
+}
+
+fn parse_fn_decl(source: &str, expr: &SExpr) -> Result<FnDecl, ParseError> {
+    let items = expr.as_list().unwrap();
+    if items.len() != 5 {
+        return Err(ParseError::ast(
+            source,
+            "pure function declaration must be (fn <name> [<param> <Type> ...] <ReturnType> <expr>)",
+            expr.span,
+        ));
+    }
+    let name = items[1]
+        .as_symbol()
+        .ok_or_else(|| {
+            ParseError::ast(source, "function name must be a symbol", items[1].span)
+        })?
+        .to_string();
+    let name_span = items[1].span;
+
+    let param_vec = items[2].as_vector().ok_or_else(|| {
+        ParseError::ast(
+            source,
+            "pure function parameters must be a vector [<name> <Type> ...]",
+            items[2].span,
+        )
+    })?;
+    if !param_vec.len().is_multiple_of(2) {
+        return Err(ParseError::ast(
+            source,
+            "every pure function parameter must have an explicit type annotation: [<name> <Type> ...]",
+            items[2].span,
+        ));
+    }
+
+    let mut params = Vec::with_capacity(param_vec.len() / 2);
+    let mut i = 0;
+    while i < param_vec.len() {
+        let p_name = param_vec[i]
+            .as_symbol()
+            .ok_or_else(|| {
+                ParseError::ast(source, "parameter name must be a symbol", param_vec[i].span)
+            })?
+            .to_string();
+        let p_ty = parse_type(source, &param_vec[i + 1])?;
+        params.push(FnParam {
+            name: p_name,
+            name_span: param_vec[i].span,
+            ty: p_ty,
+            ty_span: param_vec[i + 1].span,
+            span: Span::new(param_vec[i].span.start, param_vec[i + 1].span.end),
+        });
+        i += 2;
+    }
+
+    let ret_ty = parse_type(source, &items[3])?;
+    let ret_ty_span = items[3].span;
+    let body = parse_expr(source, &items[4])?;
+
+    Ok(FnDecl {
+        name,
+        name_span,
+        params,
+        ret_ty,
+        ret_ty_span,
+        body,
+        span: expr.span,
+    })
+}
+
 fn parse_screen(source: &str, expr: &SExpr) -> Result<Screen, ParseError> {
     let items = expr
         .as_list()
@@ -686,6 +1435,7 @@ fn parse_screen(source: &str, expr: &SExpr) -> Result<Screen, ParseError> {
     let name_span = items[1].span;
 
     let mut states = Vec::new();
+    let mut functions = Vec::new();
     let mut actions = Vec::new();
     let mut view: Option<ViewNode> = None;
 
@@ -696,9 +1446,10 @@ fn parse_screen(source: &str, expr: &SExpr) -> Result<Screen, ParseError> {
         let head = sub
             .first()
             .and_then(SExpr::as_symbol)
-            .ok_or_else(|| ParseError::ast(source, "expected state/action/view", item.span))?;
+            .ok_or_else(|| ParseError::ast(source, "expected state/fn/action/view", item.span))?;
         match head {
             "state" => states.push(parse_state(source, item)?),
+            "fn" => functions.push(parse_fn_decl(source, item)?),
             "action" => actions.push(parse_action(source, item)?),
             "view" => {
                 if sub.len() != 2 {
@@ -735,6 +1486,7 @@ fn parse_screen(source: &str, expr: &SExpr) -> Result<Screen, ParseError> {
         name,
         name_span,
         states,
+        functions,
         actions,
         view,
         span: expr.span,
@@ -742,21 +1494,131 @@ fn parse_screen(source: &str, expr: &SExpr) -> Result<Screen, ParseError> {
 }
 
 fn parse_type(source: &str, expr: &SExpr) -> Result<ValueType, ParseError> {
-    let kw = expr
-        .as_keyword()
-        .ok_or_else(|| ParseError::ast(source, "type annotation must be a keyword (:int/:float/:bool/:string)", expr.span))?;
-    match kw {
-        "int" => Ok(ValueType::Int),
-        "float" => Ok(ValueType::Float),
-        "bool" => Ok(ValueType::Bool),
-        "string" => Ok(ValueType::String),
-        "unit" => Ok(ValueType::Unit),
-        other => Err(ParseError::ast(
+    match &expr.kind {
+        SExprKind::Keyword(kw) => match kw.as_str() {
+            "int" => Ok(ValueType::Int),
+            "float" => Ok(ValueType::Float),
+            "bool" => Ok(ValueType::Bool),
+            "string" => Ok(ValueType::String),
+            "unit" => Ok(ValueType::Unit),
+            other => Err(ParseError::ast(
+                source,
+                format!("unknown type ':{other}'"),
+                expr.span,
+            )),
+        },
+        SExprKind::Symbol(sym) => {
+            if sym.contains('/') || matches!(sym.as_str(), "list" | "option" | "result") {
+                return Err(ParseError::ast(
+                    source,
+                    format!("invalid type name '{sym}'"),
+                    expr.span,
+                ));
+            }
+            Ok(ValueType::Named(sym.clone()))
+        }
+        SExprKind::List(items) => {
+            let head = items
+                .first()
+                .and_then(SExpr::as_symbol)
+                .ok_or_else(|| {
+                    ParseError::ast(
+                        source,
+                        "compound type must be (list T), (option T), or (result T E)",
+                        expr.span,
+                    )
+                })?;
+            match head {
+                "list" => {
+                    if items.len() != 2 {
+                        return Err(ParseError::ast(
+                            source,
+                            "list type must have form (list <Type>)",
+                            expr.span,
+                        ));
+                    }
+                    Ok(ValueType::List(Box::new(parse_type(source, &items[1])?)))
+                }
+                "option" => {
+                    if items.len() != 2 {
+                        return Err(ParseError::ast(
+                            source,
+                            "option type must have form (option <Type>)",
+                            expr.span,
+                        ));
+                    }
+                    Ok(ValueType::Option(Box::new(parse_type(source, &items[1])?)))
+                }
+                "result" => {
+                    if items.len() != 3 {
+                        return Err(ParseError::ast(
+                            source,
+                            "result type must have form (result <OkType> <ErrType>)",
+                            expr.span,
+                        ));
+                    }
+                    let ok = parse_type(source, &items[1])?;
+                    let err = parse_type(source, &items[2])?;
+                    Ok(ValueType::Result {
+                        ok: Box::new(ok),
+                        err: Box::new(err),
+                    })
+                }
+                other => Err(ParseError::ast(
+                    source,
+                    format!(
+                        "unknown compound type '{other}' (expected list, option, or result)"
+                    ),
+                    items[0].span,
+                )),
+            }
+        }
+        _ => Err(ParseError::ast(
             source,
-            format!("unknown type ':{other}'"),
+            "type annotation must be a keyword (:int/:float/:bool/:string), named type, or (list/option/result ...)",
             expr.span,
         )),
     }
+}
+
+fn looks_like_type_expr(expr: &SExpr) -> bool {
+    match &expr.kind {
+        SExprKind::Keyword(_) | SExprKind::List(_) => true,
+        SExprKind::Symbol(s) => s.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
+        _ => false,
+    }
+}
+
+fn parse_optional_typed_params(
+    source: &str,
+    param_vec: &[SExpr],
+) -> Result<Vec<ParamDecl>, ParseError> {
+    let mut params = Vec::new();
+    let mut i = 0;
+    while i < param_vec.len() {
+        let p_name = param_vec[i]
+            .as_symbol()
+            .ok_or_else(|| {
+                ParseError::ast(source, "parameter name must be a symbol", param_vec[i].span)
+            })?
+            .to_string();
+        let start = param_vec[i].span.start;
+        let mut end = param_vec[i].span.end;
+        let mut ty = None;
+        if i + 1 < param_vec.len() && looks_like_type_expr(&param_vec[i + 1]) {
+            ty = Some(parse_type(source, &param_vec[i + 1])?);
+            end = param_vec[i + 1].span.end;
+            i += 2;
+        } else {
+            i += 1;
+        }
+        params.push(ParamDecl {
+            name: p_name,
+            ty,
+            span: Span::new(start, end),
+        });
+    }
+    Ok(params)
 }
 
 fn parse_state(source: &str, expr: &SExpr) -> Result<StateDecl, ParseError> {
@@ -764,7 +1626,7 @@ fn parse_state(source: &str, expr: &SExpr) -> Result<StateDecl, ParseError> {
     if items.len() != 4 {
         return Err(ParseError::ast(
             source,
-            "state declaration must be (state <name> :<type> <init>)",
+            "state declaration must be (state <name> <Type> <init>)",
             expr.span,
         ));
     }
@@ -796,43 +1658,16 @@ fn parse_action(source: &str, expr: &SExpr) -> Result<ActionDecl, ParseError> {
         .as_symbol()
         .ok_or_else(|| ParseError::ast(source, "action name must be a symbol", items[1].span))?
         .to_string();
-    let param_vec = items[2]
-        .as_vector()
-        .ok_or_else(|| ParseError::ast(source, "action parameters must be a vector [...]", items[2].span))?;
-    let mut params = Vec::new();
-    let mut i = 0;
-    while i < param_vec.len() {
-        let p_name = param_vec[i]
-            .as_symbol()
-            .ok_or_else(|| ParseError::ast(source, "parameter name must be a symbol", param_vec[i].span))?
-            .to_string();
-        let start = param_vec[i].span.start;
-        let mut end = param_vec[i].span.end;
-        let mut ty = None;
-        if i + 1 < param_vec.len() && param_vec[i + 1].as_keyword().is_some() {
-            ty = Some(parse_type(source, &param_vec[i + 1])?);
-            end = param_vec[i + 1].span.end;
-            i += 2;
-        } else {
-            i += 1;
-        }
-        params.push(ParamDecl {
-            name: p_name,
-            ty,
-            span: Span::new(start, end),
-        });
-    }
+    let param_vec = items[2].as_vector().ok_or_else(|| {
+        ParseError::ast(
+            source,
+            "action parameters must be a vector [...]",
+            items[2].span,
+        )
+    })?;
+    let params = parse_optional_typed_params(source, param_vec)?;
 
-    let body = if items.len() == 4 {
-        parse_stmt(source, &items[3])?
-    } else {
-        let mut stmts = Vec::new();
-        for s in &items[3..] {
-            stmts.push(parse_stmt(source, s)?);
-        }
-        let span = Span::new(items[3].span.start, items.last().unwrap().span.end);
-        Stmt::Do { stmts, span }
-    };
+    let body = parse_stmt_sequence(source, &items[3..])?;
 
     Ok(ActionDecl {
         name,
@@ -841,6 +1676,260 @@ fn parse_action(source: &str, expr: &SExpr) -> Result<ActionDecl, ParseError> {
         body,
         span: expr.span,
     })
+}
+
+fn parse_stmt_sequence(source: &str, items: &[SExpr]) -> Result<Stmt, ParseError> {
+    if items.len() == 1 {
+        parse_stmt(source, &items[0])
+    } else {
+        let mut stmts = Vec::with_capacity(items.len());
+        for s in items {
+            stmts.push(parse_stmt(source, s)?);
+        }
+        let span = Span::new(items[0].span.start, items.last().unwrap().span.end);
+        Ok(Stmt::Do { stmts, span })
+    }
+}
+
+fn parse_let_bindings(source: &str, expr: &SExpr) -> Result<Vec<LetBinding>, ParseError> {
+    let vec = expr.as_vector().ok_or_else(|| {
+        ParseError::ast(
+            source,
+            "let bindings must be a vector [<name> <expr> ...]",
+            expr.span,
+        )
+    })?;
+    if vec.is_empty() || !vec.len().is_multiple_of(2) {
+        return Err(ParseError::ast(
+            source,
+            "let bindings must contain one or more <name> <expr> pairs",
+            expr.span,
+        ));
+    }
+    let mut bindings = Vec::with_capacity(vec.len() / 2);
+    let mut i = 0;
+    while i < vec.len() {
+        let name = vec[i]
+            .as_symbol()
+            .ok_or_else(|| ParseError::ast(source, "let binding name must be a symbol", vec[i].span))?
+            .to_string();
+        if name.contains('/') || matches!(name.as_str(), "none" | "true" | "false") {
+            return Err(ParseError::ast(
+                source,
+                format!("invalid let binding name '{name}'"),
+                vec[i].span,
+            ));
+        }
+        let value = parse_expr(source, &vec[i + 1])?;
+        bindings.push(LetBinding {
+            name,
+            name_span: vec[i].span,
+            value,
+            span: Span::new(vec[i].span.start, vec[i + 1].span.end),
+        });
+        i += 2;
+    }
+    Ok(bindings)
+}
+
+fn parse_payload_pattern(source: &str, expr: &SExpr) -> Result<PayloadPattern, ParseError> {
+    let sym = expr.as_symbol().ok_or_else(|| {
+        ParseError::ast(
+            source,
+            "pattern payload must be a variable symbol or '_'",
+            expr.span,
+        )
+    })?;
+    if sym == "_" {
+        Ok(PayloadPattern::Wildcard(expr.span))
+    } else if sym.contains('/') || matches!(sym, "none" | "true" | "false") {
+        Err(ParseError::ast(
+            source,
+            format!("invalid pattern binding name '{sym}'"),
+            expr.span,
+        ))
+    } else {
+        Ok(PayloadPattern::Binding(sym.to_string(), expr.span))
+    }
+}
+
+fn split_enum_variant(raw: &str) -> Option<(&str, &str)> {
+    let (enum_name, variant) = raw.split_once('/')?;
+    if enum_name.is_empty()
+        || variant.is_empty()
+        || variant.contains('/')
+        || !enum_name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+    {
+        return None;
+    }
+    Some((enum_name, variant))
+}
+
+fn parse_pattern(source: &str, expr: &SExpr) -> Result<Pattern, ParseError> {
+    match &expr.kind {
+        SExprKind::Int(i) => Ok(Pattern::Int(*i, expr.span)),
+        SExprKind::Bool(b) => Ok(Pattern::Bool(*b, expr.span)),
+        SExprKind::Str(s) => Ok(Pattern::Str(s.clone(), expr.span)),
+        SExprKind::Symbol(sym) => {
+            if sym == "_" {
+                Ok(Pattern::Wildcard(expr.span))
+            } else if sym == "none" {
+                Ok(Pattern::None(expr.span))
+            } else if let Some((enum_name, variant)) = split_enum_variant(sym) {
+                Ok(Pattern::EnumVariant {
+                    enum_name: enum_name.to_string(),
+                    variant: variant.to_string(),
+                    payload: None,
+                    span: expr.span,
+                })
+            } else if sym.contains('/') {
+                Err(ParseError::ast(
+                    source,
+                    format!("invalid enum pattern '{sym}' (expected EnumName/Variant)"),
+                    expr.span,
+                ))
+            } else {
+                Ok(Pattern::Binding(sym.clone(), expr.span))
+            }
+        }
+        SExprKind::List(items) => {
+            let head = items
+                .first()
+                .and_then(SExpr::as_symbol)
+                .ok_or_else(|| {
+                    ParseError::ast(source, "compound pattern must start with a tag symbol", expr.span)
+                })?;
+            match head {
+                "none" => {
+                    if items.len() != 1 {
+                        return Err(ParseError::ast(
+                            source,
+                            "none pattern takes no arguments",
+                            expr.span,
+                        ));
+                    }
+                    Ok(Pattern::None(expr.span))
+                }
+                "some" => {
+                    if items.len() != 2 {
+                        return Err(ParseError::ast(
+                            source,
+                            "some pattern must be (some <var-or-_>)",
+                            expr.span,
+                        ));
+                    }
+                    Ok(Pattern::Some {
+                        inner: parse_payload_pattern(source, &items[1])?,
+                        span: expr.span,
+                    })
+                }
+                "ok" => {
+                    if items.len() != 2 {
+                        return Err(ParseError::ast(
+                            source,
+                            "ok pattern must be (ok <var-or-_>)",
+                            expr.span,
+                        ));
+                    }
+                    Ok(Pattern::Ok {
+                        inner: parse_payload_pattern(source, &items[1])?,
+                        span: expr.span,
+                    })
+                }
+                "err" => {
+                    if items.len() != 2 {
+                        return Err(ParseError::ast(
+                            source,
+                            "err pattern must be (err <var-or-_>)",
+                            expr.span,
+                        ));
+                    }
+                    Ok(Pattern::Err {
+                        inner: parse_payload_pattern(source, &items[1])?,
+                        span: expr.span,
+                    })
+                }
+                other => {
+                    let Some((enum_name, variant)) = split_enum_variant(other) else {
+                        return Err(ParseError::ast(
+                            source,
+                            format!(
+                                "unknown pattern '{other}' (expected ok, err, some, none, or EnumName/Variant)"
+                            ),
+                            items[0].span,
+                        ));
+                    };
+                    if items.len() == 1 {
+                        Ok(Pattern::EnumVariant {
+                            enum_name: enum_name.to_string(),
+                            variant: variant.to_string(),
+                            payload: None,
+                            span: expr.span,
+                        })
+                    } else if items.len() == 2 {
+                        Ok(Pattern::EnumVariant {
+                            enum_name: enum_name.to_string(),
+                            variant: variant.to_string(),
+                            payload: Some(parse_payload_pattern(source, &items[1])?),
+                            span: expr.span,
+                        })
+                    } else {
+                        Err(ParseError::ast(
+                            source,
+                            format!(
+                                "enum variant pattern '({other} ...)' accepts at most 1 payload binding"
+                            ),
+                            expr.span,
+                        ))
+                    }
+                }
+            }
+        }
+        _ => Err(ParseError::ast(
+            source,
+            "invalid match pattern",
+            expr.span,
+        )),
+    }
+}
+
+fn parse_field_inits(source: &str, items: &[SExpr], context: &str) -> Result<Vec<FieldInit>, ParseError> {
+    if items.is_empty() || !items.len().is_multiple_of(2) {
+        return Err(ParseError::ast(
+            source,
+            format!("{context} requires one or more :<field> <expr> pairs"),
+            items
+                .first()
+                .map(|e| e.span)
+                .unwrap_or_else(|| Span::new(0, 0)),
+        ));
+    }
+    let mut fields = Vec::with_capacity(items.len() / 2);
+    let mut i = 0;
+    while i < items.len() {
+        let field_name = items[i]
+            .as_keyword()
+            .ok_or_else(|| {
+                ParseError::ast(
+                    source,
+                    format!("expected :<field> keyword in {context}"),
+                    items[i].span,
+                )
+            })?
+            .to_string();
+        let value = parse_expr(source, &items[i + 1])?;
+        fields.push(FieldInit {
+            name: field_name,
+            name_span: items[i].span,
+            value,
+            span: Span::new(items[i].span.start, items[i + 1].span.end),
+        });
+        i += 2;
+    }
+    Ok(fields)
 }
 
 fn parse_stmt(source: &str, expr: &SExpr) -> Result<Stmt, ParseError> {
@@ -916,6 +2005,61 @@ fn parse_stmt(source: &str, expr: &SExpr) -> Result<Stmt, ParseError> {
                     span: expr.span,
                 });
             }
+            "let" => {
+                if items.len() < 3 {
+                    return Err(ParseError::ast(
+                        source,
+                        "let statement must have form (let [<name> <expr> ...] <body>)",
+                        expr.span,
+                    ));
+                }
+                let bindings = parse_let_bindings(source, &items[1])?;
+                let body = Box::new(parse_stmt_sequence(source, &items[2..])?);
+                return Ok(Stmt::Let {
+                    bindings,
+                    body,
+                    span: expr.span,
+                });
+            }
+            "match" => {
+                if items.len() < 3 {
+                    return Err(ParseError::ast(
+                        source,
+                        "match statement must have form (match <expr> (case <pattern> <stmt>) ...)",
+                        expr.span,
+                    ));
+                }
+                let scrutinee = parse_expr(source, &items[1])?;
+                let mut arms = Vec::with_capacity(items.len() - 2);
+                for arm_expr in &items[2..] {
+                    let arm_items = arm_expr.as_list().ok_or_else(|| {
+                        ParseError::ast(
+                            source,
+                            "match arm must have form (case <pattern> <stmt>)",
+                            arm_expr.span,
+                        )
+                    })?;
+                    if arm_items.len() < 3 || arm_items[0].as_symbol() != Some("case") {
+                        return Err(ParseError::ast(
+                            source,
+                            "match arm must have form (case <pattern> <stmt>)",
+                            arm_expr.span,
+                        ));
+                    }
+                    let pattern = parse_pattern(source, &arm_items[1])?;
+                    let body = parse_stmt_sequence(source, &arm_items[2..])?;
+                    arms.push(StmtMatchArm {
+                        pattern,
+                        body,
+                        span: arm_expr.span,
+                    });
+                }
+                return Ok(Stmt::Match {
+                    scrutinee,
+                    arms,
+                    span: expr.span,
+                });
+            }
             _ => {}
         }
     }
@@ -928,17 +2072,39 @@ fn parse_expr(source: &str, expr: &SExpr) -> Result<Expr, ParseError> {
         SExprKind::Float(f) => Ok(Expr::Float(*f, expr.span)),
         SExprKind::Bool(b) => Ok(Expr::Bool(*b, expr.span)),
         SExprKind::Str(s) => Ok(Expr::Str(s.clone(), expr.span)),
-        SExprKind::Symbol(s) => Ok(Expr::Var(s.clone(), expr.span)),
+        SExprKind::Symbol(s) => {
+            if s == "none" {
+                Ok(Expr::None {
+                    ty: None,
+                    span: expr.span,
+                })
+            } else if let Some((enum_name, variant)) = split_enum_variant(s) {
+                Ok(Expr::EnumConstruct {
+                    enum_name: enum_name.to_string(),
+                    variant: variant.to_string(),
+                    payload: None,
+                    span: expr.span,
+                })
+            } else {
+                Ok(Expr::Var(s.clone(), expr.span))
+            }
+        }
         SExprKind::Keyword(k) => Err(ParseError::ast(
             source,
             format!("unexpected keyword ':{k}' in expression position"),
             expr.span,
         )),
-        SExprKind::Vector(_) => Err(ParseError::ast(
-            source,
-            "unexpected vector in expression position",
-            expr.span,
-        )),
+        SExprKind::Vector(items) => {
+            let mut parsed = Vec::with_capacity(items.len());
+            for item in items {
+                parsed.push(parse_expr(source, item)?);
+            }
+            Ok(Expr::ListLiteral {
+                items: parsed,
+                elem_ty: None,
+                span: expr.span,
+            })
+        }
         SExprKind::List(items) => {
             if items.is_empty() {
                 return Err(ParseError::ast(source, "empty expression ()", expr.span));
@@ -947,7 +2113,8 @@ fn parse_expr(source: &str, expr: &SExpr) -> Result<Expr, ParseError> {
                 .as_symbol()
                 .ok_or_else(|| ParseError::ast(source, "call target must be a symbol", items[0].span))?;
             match head {
-                "+" | "-" | "*" | "/" | "=" | "!=" | "<" | "<=" | ">" | ">=" | "and" | "or" => {
+                "+" | "-" | "*" | "/" | "mod" | "=" | "!=" | "<" | "<=" | ">" | ">=" | "and"
+                | "or" => {
                     if head == "-" && items.len() == 2 {
                         let inner = parse_expr(source, &items[1])?;
                         return Ok(Expr::Unary {
@@ -963,11 +2130,19 @@ fn parse_expr(source: &str, expr: &SExpr) -> Result<Expr, ParseError> {
                             expr.span,
                         ));
                     }
+                    if head == "mod" && items.len() != 3 {
+                        return Err(ParseError::ast(
+                            source,
+                            "operator 'mod' requires exactly 2 arguments",
+                            expr.span,
+                        ));
+                    }
                     let op = match head {
                         "+" => BinaryOp::Add,
                         "-" => BinaryOp::Sub,
                         "*" => BinaryOp::Mul,
                         "/" => BinaryOp::Div,
+                        "mod" => BinaryOp::Mod,
                         "=" => BinaryOp::Eq,
                         "!=" => BinaryOp::Neq,
                         "<" => BinaryOp::Lt,
@@ -1029,23 +2204,252 @@ fn parse_expr(source: &str, expr: &SExpr) -> Result<Expr, ParseError> {
                         span: expr.span,
                     })
                 }
-                cap if cap.contains('/') => {
+                "empty-list" => {
+                    if items.len() != 2 {
+                        return Err(ParseError::ast(
+                            source,
+                            "empty-list requires (empty-list <ElemType>)",
+                            expr.span,
+                        ));
+                    }
+                    let elem_ty = parse_type(source, &items[1])?;
+                    Ok(Expr::ListLiteral {
+                        items: Vec::new(),
+                        elem_ty: Some(elem_ty),
+                        span: expr.span,
+                    })
+                }
+                "some" => {
+                    if items.len() != 2 {
+                        return Err(ParseError::ast(
+                            source,
+                            "some requires 1 argument: (some <expr>)",
+                            expr.span,
+                        ));
+                    }
+                    Ok(Expr::Some(
+                        Box::new(parse_expr(source, &items[1])?),
+                        expr.span,
+                    ))
+                }
+                "none" => {
+                    if items.len() == 1 {
+                        Ok(Expr::None {
+                            ty: None,
+                            span: expr.span,
+                        })
+                    } else if items.len() == 2 {
+                        let ty = parse_type(source, &items[1])?;
+                        Ok(Expr::None {
+                            ty: Some(ty),
+                            span: expr.span,
+                        })
+                    } else {
+                        Err(ParseError::ast(
+                            source,
+                            "none must be none, (none), or (none <Type>)",
+                            expr.span,
+                        ))
+                    }
+                }
+                "ok" => {
+                    if items.len() != 2 {
+                        return Err(ParseError::ast(
+                            source,
+                            "ok requires 1 argument: (ok <expr>)",
+                            expr.span,
+                        ));
+                    }
+                    Ok(Expr::Ok(
+                        Box::new(parse_expr(source, &items[1])?),
+                        expr.span,
+                    ))
+                }
+                "err" => {
+                    if items.len() != 2 {
+                        return Err(ParseError::ast(
+                            source,
+                            "err requires 1 argument: (err <expr>)",
+                            expr.span,
+                        ));
+                    }
+                    Ok(Expr::Err(
+                        Box::new(parse_expr(source, &items[1])?),
+                        expr.span,
+                    ))
+                }
+                "." => {
+                    if items.len() != 3 {
+                        return Err(ParseError::ast(
+                            source,
+                            "field access must have form (. <record-expr> <field>)",
+                            expr.span,
+                        ));
+                    }
+                    let target = Box::new(parse_expr(source, &items[1])?);
+                    let field = items[2]
+                        .as_symbol()
+                        .or_else(|| items[2].as_keyword())
+                        .ok_or_else(|| {
+                            ParseError::ast(
+                                source,
+                                "field name must be a symbol or keyword",
+                                items[2].span,
+                            )
+                        })?
+                        .to_string();
+                    Ok(Expr::FieldAccess {
+                        target,
+                        field,
+                        field_span: items[2].span,
+                        span: expr.span,
+                    })
+                }
+                "with" => {
+                    if items.len() < 4 {
+                        return Err(ParseError::ast(
+                            source,
+                            "record update must have form (with <record-expr> :<field> <expr> ...)",
+                            expr.span,
+                        ));
+                    }
+                    let base = Box::new(parse_expr(source, &items[1])?);
+                    let updates = parse_field_inits(source, &items[2..], "with")?;
+                    Ok(Expr::RecordUpdate {
+                        base,
+                        updates,
+                        span: expr.span,
+                    })
+                }
+                "let" => {
+                    if items.len() != 3 {
+                        return Err(ParseError::ast(
+                            source,
+                            "let expression must have form (let [<name> <expr> ...] <body-expr>)",
+                            expr.span,
+                        ));
+                    }
+                    let bindings = parse_let_bindings(source, &items[1])?;
+                    let body = Box::new(parse_expr(source, &items[2])?);
+                    Ok(Expr::Let {
+                        bindings,
+                        body,
+                        span: expr.span,
+                    })
+                }
+                "match" => {
+                    if items.len() < 3 {
+                        return Err(ParseError::ast(
+                            source,
+                            "match expression must have form (match <expr> (case <pattern> <expr>) ...)",
+                            expr.span,
+                        ));
+                    }
+                    let scrutinee = Box::new(parse_expr(source, &items[1])?);
+                    let mut arms = Vec::with_capacity(items.len() - 2);
+                    for arm_expr in &items[2..] {
+                        let arm_items = arm_expr.as_list().ok_or_else(|| {
+                            ParseError::ast(
+                                source,
+                                "match arm must have form (case <pattern> <expr>)",
+                                arm_expr.span,
+                            )
+                        })?;
+                        if arm_items.len() != 3 || arm_items[0].as_symbol() != Some("case") {
+                            return Err(ParseError::ast(
+                                source,
+                                "match arm must have form (case <pattern> <expr>)",
+                                arm_expr.span,
+                            ));
+                        }
+                        let pattern = parse_pattern(source, &arm_items[1])?;
+                        let body = parse_expr(source, &arm_items[2])?;
+                        arms.push(ExprMatchArm {
+                            pattern,
+                            body,
+                            span: arm_expr.span,
+                        });
+                    }
+                    Ok(Expr::Match {
+                        scrutinee,
+                        arms,
+                        span: expr.span,
+                    })
+                }
+                "fn" => {
+                    if items.len() != 3 {
+                        return Err(ParseError::ast(
+                            source,
+                            "inline pure lambda must have form (fn [<param> ...] <expr>)",
+                            expr.span,
+                        ));
+                    }
+                    let param_vec = items[1].as_vector().ok_or_else(|| {
+                        ParseError::ast(
+                            source,
+                            "inline lambda parameters must be a vector [...]",
+                            items[1].span,
+                        )
+                    })?;
+                    let params = parse_optional_typed_params(source, param_vec)?;
+                    let body = Box::new(parse_expr(source, &items[2])?);
+                    Ok(Expr::Lambda {
+                        params,
+                        body,
+                        span: expr.span,
+                    })
+                }
+                head_with_slash if head_with_slash.contains('/') => {
+                    if let Some((enum_name, variant)) = split_enum_variant(head_with_slash) {
+                        if items.len() == 1 {
+                            return Ok(Expr::EnumConstruct {
+                                enum_name: enum_name.to_string(),
+                                variant: variant.to_string(),
+                                payload: None,
+                                span: expr.span,
+                            });
+                        } else if items.len() == 2 {
+                            return Ok(Expr::EnumConstruct {
+                                enum_name: enum_name.to_string(),
+                                variant: variant.to_string(),
+                                payload: Some(Box::new(parse_expr(source, &items[1])?)),
+                                span: expr.span,
+                            });
+                        } else {
+                            return Err(ParseError::ast(
+                                source,
+                                format!(
+                                    "enum variant '{head_with_slash}' accepts at most 1 payload argument"
+                                ),
+                                expr.span,
+                            ));
+                        }
+                    }
                     let mut args = Vec::new();
                     for item in &items[1..] {
                         args.push(parse_expr(source, item)?);
                     }
                     Ok(Expr::CallCapability {
-                        capability: cap.to_string(),
+                        capability: head_with_slash.to_string(),
                         args,
                         span: expr.span,
                     })
                 }
                 other => {
+                    if items.len() >= 3 && items[1].as_keyword().is_some() {
+                        let fields =
+                            parse_field_inits(source, &items[1..], &format!("record '{other}'"))?;
+                        return Ok(Expr::RecordConstruct {
+                            type_name: other.to_string(),
+                            fields,
+                            span: expr.span,
+                        });
+                    }
                     let mut args = Vec::new();
                     for item in &items[1..] {
                         args.push(parse_expr(source, item)?);
                     }
-                    Ok(Expr::CallUnknown {
+                    Ok(Expr::Call {
                         name: other.to_string(),
                         args,
                         span: expr.span,
@@ -1063,17 +2467,20 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
     let tag = items
         .first()
         .and_then(SExpr::as_symbol)
-        .ok_or_else(|| ParseError::ast(source, "view node must start with a component symbol", expr.span))?;
+        .ok_or_else(|| {
+            ParseError::ast(source, "view node must start with a component symbol", expr.span)
+        })?;
     let kind = ViewKind::from_tag(tag).ok_or_else(|| {
         ParseError::ast(
             source,
-            format!("unknown UI component '{tag}' (allowed: vstack, hstack, box, text, button, text-field, if)"),
+            format!("unknown UI component '{tag}' (allowed: vstack, hstack, box, text, button, text-field, if, for)"),
             items[0].span,
         )
     })?;
 
     let mut id: Option<String> = None;
     let mut id_span: Option<Span> = None;
+    let mut for_key: Option<(Expr, Span)> = None;
     let mut props = Vec::new();
     let mut props_insert_offset = items[0].span.end;
     let mut idx = 1;
@@ -1096,11 +2503,21 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
         props_insert_offset = val_span.end;
 
         if prop_name == "id" {
-            let id_str = val_sexpr
-                .as_str()
-                .ok_or_else(|| ParseError::ast(source, ":id value must be a string literal", val_span))?;
+            let id_str = val_sexpr.as_str().ok_or_else(|| {
+                ParseError::ast(source, ":id value must be a string literal", val_span)
+            })?;
             id = Some(id_str.to_string());
             id_span = Some(val_span);
+        } else if kind == ViewKind::For && prop_name == "key" {
+            if for_key.is_some() {
+                return Err(ParseError::ast(
+                    source,
+                    "duplicate :key in (for ...) view node",
+                    key_span,
+                ));
+            }
+            let key_expr = parse_expr(source, val_sexpr)?;
+            for_key = Some((key_expr, val_span));
         } else {
             let value = parse_prop_value(source, prop_name, val_sexpr)?;
             props.push(PropEntry {
@@ -1133,7 +2550,136 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
             tag_span: items[0].span,
             props,
             condition: Some(cond),
+            for_loop: None,
             children: vec![then_node, else_node],
+            span: expr.span,
+            props_insert_offset,
+        });
+    }
+
+    if kind == ViewKind::For {
+        let remaining = &items[idx..];
+        if remaining.is_empty() {
+            return Err(ParseError::ast(
+                source,
+                "view (for ...) must have form (for :id \"...\" [<item> <items-expr>] [:key <expr>] <body>)",
+                expr.span,
+            ));
+        }
+        let binding_vec = remaining[0].as_vector().ok_or_else(|| {
+            ParseError::ast(
+                source,
+                "view (for ...) binding must be a vector [<item> <items-expr>]",
+                remaining[0].span,
+            )
+        })?;
+        if binding_vec.len() != 2 {
+            return Err(ParseError::ast(
+                source,
+                "view (for ...) binding vector must have exactly 2 elements: [<item> <items-expr>]",
+                remaining[0].span,
+            ));
+        }
+        let item_name = binding_vec[0]
+            .as_symbol()
+            .ok_or_else(|| {
+                ParseError::ast(
+                    source,
+                    "for loop item binding name must be a symbol",
+                    binding_vec[0].span,
+                )
+            })?
+            .to_string();
+        let item_span = binding_vec[0].span;
+        if item_name.contains('/') || matches!(item_name.as_str(), "none" | "true" | "false") {
+            return Err(ParseError::ast(
+                source,
+                format!("invalid for loop binding name '{item_name}'"),
+                item_span,
+            ));
+        }
+        let items_expr = parse_expr(source, &binding_vec[1])?;
+
+        let mut rem_idx = 1;
+        while rem_idx < remaining.len() {
+            let Some(kw) = remaining[rem_idx].as_keyword() else {
+                break;
+            };
+            if rem_idx + 1 >= remaining.len() {
+                return Err(ParseError::ast(
+                    source,
+                    format!("property ':{kw}' is missing a value"),
+                    remaining[rem_idx].span,
+                ));
+            }
+            let kw_span = remaining[rem_idx].span;
+            let val_sexpr = &remaining[rem_idx + 1];
+            let val_span = val_sexpr.span;
+            if kw == "key" {
+                if for_key.is_some() {
+                    return Err(ParseError::ast(
+                        source,
+                        "duplicate :key in (for ...) view node",
+                        kw_span,
+                    ));
+                }
+                let key_expr = parse_expr(source, val_sexpr)?;
+                for_key = Some((key_expr, val_span));
+            } else if kw == "id" {
+                if id.is_some() {
+                    return Err(ParseError::ast(
+                        source,
+                        "duplicate :id in (for ...) view node",
+                        kw_span,
+                    ));
+                }
+                let id_str = val_sexpr.as_str().ok_or_else(|| {
+                    ParseError::ast(source, ":id value must be a string literal", val_span)
+                })?;
+                id = Some(id_str.to_string());
+                id_span = Some(val_span);
+            } else {
+                let full_span = Span::new(kw_span.start, val_span.end);
+                let value = parse_prop_value(source, kw, val_sexpr)?;
+                props.push(PropEntry {
+                    name: kw.to_string(),
+                    key_span: kw_span,
+                    value_span: val_span,
+                    full_span,
+                    value,
+                });
+            }
+            rem_idx += 2;
+        }
+
+        let body_nodes = &remaining[rem_idx..];
+        if body_nodes.len() != 1 {
+            return Err(ParseError::ast(
+                source,
+                "view (for ...) must contain exactly 1 body view node",
+                expr.span,
+            ));
+        }
+        let body = parse_view_node(source, &body_nodes[0])?;
+        let (key, key_span) = match for_key {
+            Some((k, s)) => (Some(k), Some(s)),
+            None => (None, None),
+        };
+        return Ok(ViewNode {
+            id,
+            id_span,
+            kind,
+            tag_span: items[0].span,
+            props,
+            condition: None,
+            for_loop: Some(ForLoop {
+                item_name,
+                item_span,
+                items: items_expr,
+                key,
+                key_span,
+            }),
+            children: vec![body],
             span: expr.span,
             props_insert_offset,
         });
@@ -1151,6 +2697,7 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
         tag_span: items[0].span,
         props,
         condition: None,
+        for_loop: None,
         children,
         span: expr.span,
         props_insert_offset,
@@ -1167,9 +2714,9 @@ fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Result<PropVa
     }
 
     if prop_name == "on-tap" {
-        let items = val
-            .as_list()
-            .ok_or_else(|| ParseError::ast(source, ":on-tap must be (call <action> ...)", val.span))?;
+        let items = val.as_list().ok_or_else(|| {
+            ParseError::ast(source, ":on-tap must be (call <action> ...)", val.span)
+        })?;
         if items.len() < 2 || items[0].as_symbol() != Some("call") {
             return Err(ParseError::ast(
                 source,
@@ -1179,7 +2726,9 @@ fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Result<PropVa
         }
         let action_name = items[1]
             .as_symbol()
-            .ok_or_else(|| ParseError::ast(source, "action name must be a symbol", items[1].span))?
+            .ok_or_else(|| {
+                ParseError::ast(source, "action name must be a symbol", items[1].span)
+            })?
             .to_string();
         let mut args = Vec::new();
         for arg in &items[2..] {

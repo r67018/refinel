@@ -2,11 +2,31 @@
 
 package dev.refinel.devkit.protocol
 
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.descriptors.buildClassSerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonClassDiscriminator
+import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonEncoder
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -20,28 +40,28 @@ val RefinelJson: Json = Json {
 
 // MARK: - Runtime Values
 
-@Serializable
-@JsonClassDiscriminator("type")
+@Serializable(with = RuntimeValueSerializer::class)
 sealed interface RuntimeValue {
-    @Serializable
-    @SerialName("int")
     data class IntVal(val value: Long) : RuntimeValue
-
-    @Serializable
-    @SerialName("float")
     data class FloatVal(val value: Double) : RuntimeValue
-
-    @Serializable
-    @SerialName("bool")
     data class BoolVal(val value: Boolean) : RuntimeValue
-
-    @Serializable
-    @SerialName("string")
     data class StringVal(val value: String) : RuntimeValue
-
-    @Serializable
-    @SerialName("unit")
     data object UnitVal : RuntimeValue
+    data class ListVal(val value: List<RuntimeValue>) : RuntimeValue
+    data class RecordVal(
+        val typeName: String,
+        val fields: Map<String, RuntimeValue>,
+    ) : RuntimeValue
+    data class EnumVal(
+        val enumName: String,
+        val variant: String,
+        val payload: RuntimeValue? = null,
+    ) : RuntimeValue
+    data class OptionVal(val value: RuntimeValue? = null) : RuntimeValue
+    data class ResultVal(
+        val ok: Boolean,
+        val value: RuntimeValue,
+    ) : RuntimeValue
 
     val stringValue: String?
         get() = when (this) {
@@ -49,7 +69,12 @@ sealed interface RuntimeValue {
             is IntVal -> value.toString()
             is FloatVal -> value.toString()
             is BoolVal -> value.toString()
-            UnitVal -> null
+            UnitVal,
+            is ListVal,
+            is RecordVal,
+            is EnumVal,
+            is OptionVal,
+            is ResultVal -> null
         }
 
     val displayString: String
@@ -59,7 +84,237 @@ sealed interface RuntimeValue {
             is BoolVal -> if (value) "true" else "false"
             is StringVal -> "\"$value\""
             UnitVal -> "()"
+            is ListVal -> value.joinToString(prefix = "[", postfix = "]", separator = ", ") { it.displayString }
+            is RecordVal -> {
+                val parts = fields.entries
+                    .sortedBy { it.key }
+                    .joinToString(separator = ", ") { (k, v) -> "$k: ${v.displayString}" }
+                "$typeName($parts)"
+            }
+            is EnumVal -> if (payload != null) {
+                "$enumName/$variant(${payload.displayString})"
+            } else {
+                "$enumName/$variant"
+            }
+            is OptionVal -> if (value != null) "some(${value.displayString})" else "none"
+            is ResultVal -> if (ok) "ok(${value.displayString})" else "err(${value.displayString})"
         }
+}
+
+object RuntimeValueSerializer : KSerializer<RuntimeValue> {
+    override val descriptor: SerialDescriptor =
+        buildClassSerialDescriptor("dev.refinel.devkit.protocol.RuntimeValue")
+
+    override fun serialize(encoder: Encoder, value: RuntimeValue) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("RuntimeValueSerializer can only be used with JSON")
+        jsonEncoder.encodeJsonElement(toJsonElement(value))
+    }
+
+    override fun deserialize(decoder: Decoder): RuntimeValue {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("RuntimeValueSerializer can only be used with JSON")
+        return fromJsonElement(jsonDecoder.decodeJsonElement())
+    }
+
+    private fun toJsonElement(value: RuntimeValue): JsonObject = when (value) {
+        is RuntimeValue.IntVal -> buildJsonObject {
+            put("type", "int")
+            put("value", value.value)
+        }
+        is RuntimeValue.FloatVal -> buildJsonObject {
+            put("type", "float")
+            put("value", value.value)
+        }
+        is RuntimeValue.BoolVal -> buildJsonObject {
+            put("type", "bool")
+            put("value", value.value)
+        }
+        is RuntimeValue.StringVal -> buildJsonObject {
+            put("type", "string")
+            put("value", value.value)
+        }
+        RuntimeValue.UnitVal -> buildJsonObject {
+            put("type", "unit")
+        }
+        is RuntimeValue.ListVal -> buildJsonObject {
+            put("type", "list")
+            put(
+                "value",
+                buildJsonArray {
+                    for (item in value.value) {
+                        add(toJsonElement(item))
+                    }
+                },
+            )
+        }
+        is RuntimeValue.RecordVal -> buildJsonObject {
+            put("type", "record")
+            put(
+                "value",
+                buildJsonObject {
+                    put("type_name", value.typeName)
+                    put(
+                        "fields",
+                        buildJsonObject {
+                            for ((fieldName, fieldVal) in value.fields) {
+                                put(fieldName, toJsonElement(fieldVal))
+                            }
+                        },
+                    )
+                },
+            )
+        }
+        is RuntimeValue.EnumVal -> buildJsonObject {
+            put("type", "enum")
+            put(
+                "value",
+                buildJsonObject {
+                    put("enum_name", value.enumName)
+                    put("variant", value.variant)
+                    value.payload?.let { payload ->
+                        put("payload", toJsonElement(payload))
+                    }
+                },
+            )
+        }
+        is RuntimeValue.OptionVal -> buildJsonObject {
+            put("type", "option")
+            put("value", value.value?.let { toJsonElement(it) } ?: JsonNull)
+        }
+        is RuntimeValue.ResultVal -> buildJsonObject {
+            put("type", "result")
+            put(
+                "value",
+                buildJsonObject {
+                    put("ok", value.ok)
+                    put("value", toJsonElement(value.value))
+                },
+            )
+        }
+    }
+
+    private fun fromJsonElement(element: JsonElement): RuntimeValue {
+        val obj = element as? JsonObject
+            ?: throw SerializationException("Expected JSON object for RuntimeValue, got: $element")
+        val typePrim = requirePrimitive(obj, "type", "RuntimeValue")
+        if (!typePrim.isString) {
+            throw SerializationException("Expected string 'type' in RuntimeValue: $obj")
+        }
+        return when (val type = typePrim.content) {
+            "int" -> {
+                val prim = requirePrimitive(obj, "value", "int")
+                if (prim.isString) {
+                    throw SerializationException("Expected integer 'value' for int RuntimeValue, got string: $prim")
+                }
+                val v = prim.longOrNull
+                    ?: throw SerializationException("Invalid integer 'value' for int RuntimeValue: $prim")
+                RuntimeValue.IntVal(v)
+            }
+            "float" -> {
+                val prim = requirePrimitive(obj, "value", "float")
+                if (prim.isString) {
+                    throw SerializationException("Expected numeric 'value' for float RuntimeValue, got string: $prim")
+                }
+                val v = prim.doubleOrNull
+                    ?: throw SerializationException("Invalid float 'value' for float RuntimeValue: $prim")
+                RuntimeValue.FloatVal(v)
+            }
+            "bool" -> {
+                val prim = requirePrimitive(obj, "value", "bool")
+                if (prim.isString) {
+                    throw SerializationException("Expected boolean 'value' for bool RuntimeValue, got string: $prim")
+                }
+                val v = prim.booleanOrNull
+                    ?: throw SerializationException("Invalid boolean 'value' for bool RuntimeValue: $prim")
+                RuntimeValue.BoolVal(v)
+            }
+            "string" -> {
+                val prim = requirePrimitive(obj, "value", "string")
+                if (!prim.isString) {
+                    throw SerializationException("Expected string 'value' for string RuntimeValue, got: $prim")
+                }
+                RuntimeValue.StringVal(prim.content)
+            }
+            "unit" -> RuntimeValue.UnitVal
+            "list" -> {
+                val arr = obj["value"] as? JsonArray
+                    ?: throw SerializationException("Expected JSON array 'value' for list RuntimeValue: $obj")
+                RuntimeValue.ListVal(arr.map { fromJsonElement(it) })
+            }
+            "record" -> {
+                val payloadObj = obj["value"] as? JsonObject
+                    ?: throw SerializationException("Expected JSON object 'value' for record RuntimeValue: $obj")
+                val typeNamePrim = requirePrimitive(payloadObj, "type_name", "record")
+                if (!typeNamePrim.isString) {
+                    throw SerializationException("Expected string 'type_name' in record RuntimeValue: $payloadObj")
+                }
+                val fieldsObj = payloadObj["fields"] as? JsonObject
+                    ?: throw SerializationException("Expected JSON object 'fields' in record RuntimeValue: $payloadObj")
+                val fields = LinkedHashMap<String, RuntimeValue>(fieldsObj.size)
+                for ((fieldName, fieldElem) in fieldsObj) {
+                    fields[fieldName] = fromJsonElement(fieldElem)
+                }
+                RuntimeValue.RecordVal(typeName = typeNamePrim.content, fields = fields)
+            }
+            "enum" -> {
+                val payloadObj = obj["value"] as? JsonObject
+                    ?: throw SerializationException("Expected JSON object 'value' for enum RuntimeValue: $obj")
+                val enumNamePrim = requirePrimitive(payloadObj, "enum_name", "enum")
+                if (!enumNamePrim.isString) {
+                    throw SerializationException("Expected string 'enum_name' in enum RuntimeValue: $payloadObj")
+                }
+                val variantPrim = requirePrimitive(payloadObj, "variant", "enum")
+                if (!variantPrim.isString) {
+                    throw SerializationException("Expected string 'variant' in enum RuntimeValue: $payloadObj")
+                }
+                val payloadElem = payloadObj["payload"]
+                val payload = if (payloadElem == null || payloadElem is JsonNull) {
+                    null
+                } else {
+                    fromJsonElement(payloadElem)
+                }
+                RuntimeValue.EnumVal(
+                    enumName = enumNamePrim.content,
+                    variant = variantPrim.content,
+                    payload = payload,
+                )
+            }
+            "option" -> {
+                val innerElem = obj["value"]
+                val inner = if (innerElem == null || innerElem is JsonNull) {
+                    null
+                } else {
+                    fromJsonElement(innerElem)
+                }
+                RuntimeValue.OptionVal(inner)
+            }
+            "result" -> {
+                val payloadObj = obj["value"] as? JsonObject
+                    ?: throw SerializationException("Expected JSON object 'value' for result RuntimeValue: $obj")
+                val okPrim = requirePrimitive(payloadObj, "ok", "result")
+                if (okPrim.isString) {
+                    throw SerializationException("Expected boolean 'ok' in result RuntimeValue, got string: $okPrim")
+                }
+                val ok = okPrim.booleanOrNull
+                    ?: throw SerializationException("Invalid boolean 'ok' in result RuntimeValue: $okPrim")
+                val valElem = payloadObj["value"]
+                    ?: throw SerializationException("Missing 'value' in result RuntimeValue: $payloadObj")
+                RuntimeValue.ResultVal(ok = ok, value = fromJsonElement(valElem))
+            }
+            else -> throw SerializationException("Unknown RuntimeValue type: $type")
+        }
+    }
+
+    private fun requirePrimitive(obj: JsonObject, key: String, variant: String): JsonPrimitive {
+        val elem = obj[key]
+            ?: throw SerializationException("Missing '$key' for $variant RuntimeValue: $obj")
+        if (elem is JsonNull) {
+            throw SerializationException("Expected non-null '$key' for $variant RuntimeValue: $obj")
+        }
+        return elem as? JsonPrimitive
+            ?: throw SerializationException("Expected primitive '$key' for $variant RuntimeValue: $obj")
+    }
 }
 
 // MARK: - Tokens
@@ -152,7 +407,11 @@ sealed interface ResolvedPropValue {
 
     @Serializable
     @SerialName("action")
-    data class Action(val name: String) : ResolvedPropValue
+    data class Action(
+        val name: String,
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        val args: List<RuntimeValue> = emptyList(),
+    ) : ResolvedPropValue
 
     @Serializable
     @SerialName("state_bind")
@@ -207,7 +466,13 @@ data class RenderNode(
     @SerialName("active_branch")
     val activeBranch: Boolean? = null,
     val children: List<RenderNode> = emptyList(),
+    @SerialName("source_id")
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val sourceId: String? = null,
 ) {
+    val editableNodeId: String
+        get() = sourceId ?: id
+
     fun prop(named: String): ResolvedProp? = props.firstOrNull { it.name == named }
 
     fun findNode(targetId: String): RenderNode? {

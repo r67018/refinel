@@ -1,6 +1,7 @@
 use crate::ast::{
-    ActionDecl, App, BinaryOp, Expr, LiteralValue, PropEntry, PropValue, Screen, Stmt,
-    TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode, parse_app,
+    ActionDecl, App, BinaryOp, EnumDecl, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue,
+    RecordDecl, Screen, Stmt, TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode,
+    is_builtin_pure_fn, parse_app,
 };
 use crate::span::{Span, span_to_line_col};
 use crate::target::TargetId;
@@ -110,6 +111,42 @@ const KNOWN_ICONS: &[&str] = &[
     "info",
 ];
 
+const RESERVED_FORMS: &[&str] = &[
+    "app",
+    "capabilities",
+    "use",
+    "tokens",
+    "record",
+    "enum",
+    "fn",
+    "screen",
+    "state",
+    "action",
+    "view",
+    "do",
+    "set!",
+    "await",
+    "if",
+    "let",
+    "match",
+    "case",
+    "with",
+    ".",
+    "some",
+    "none",
+    "ok",
+    "err",
+    "empty-list",
+    "str",
+    "not",
+    "and",
+    "or",
+    "mod",
+    "call",
+];
+
+const IMPURE_FORMS: &[&str] = &["set!", "await", "do"];
+
 pub fn lookup_capability(name: &str) -> Option<&'static CapabilitySignature> {
     CAPABILITY_REGISTRY.iter().find(|sig| sig.name == name)
 }
@@ -175,6 +212,9 @@ pub fn verify_app_for_target(source: &str, app: &App, target: Option<TargetId>) 
         target,
         diagnostics: Vec::new(),
         declared_capabilities: HashSet::new(),
+        records_by_name: HashMap::new(),
+        enums_by_name: HashMap::new(),
+        app_fns: HashMap::new(),
     };
     verifier.verify();
     let valid = !verifier
@@ -187,11 +227,294 @@ pub fn verify_app_for_target(source: &str, app: &App, target: Option<TargetId>) 
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Shared static expression type inference for all AOT target compilers.
+/// Returns `Some(ValueType)` whenever a concrete type can be inferred (using optional `expected`
+/// type context to disambiguate `[]`, `none`, `(ok ...)`, and `(err ...)`).
+pub fn infer_expr_type(
+    app: &App,
+    screen: Option<&Screen>,
+    expr: &Expr,
+    env: &HashMap<&str, ValueType>,
+    expected: Option<&ValueType>,
+) -> Option<ValueType> {
+    let mut verifier = Verifier {
+        source: "",
+        app,
+        target: None,
+        diagnostics: Vec::new(),
+        declared_capabilities: app.capabilities.iter().map(|c| c.name.as_str()).collect(),
+        records_by_name: app.records.iter().map(|r| (r.name.as_str(), r)).collect(),
+        enums_by_name: app.enums.iter().map(|e| (e.name.as_str(), e)).collect(),
+        app_fns: app.functions.iter().map(|f| (f.name.as_str(), f)).collect(),
+    };
+    let screen_fns: HashMap<&str, &FnDecl> = screen
+        .map(|s| s.functions.iter().map(|f| (f.name.as_str(), f)).collect())
+        .unwrap_or_default();
+    let inf_env: HashMap<&str, InferredType> = env
+        .iter()
+        .map(|(k, v)| (*k, InferredType::Known(v.clone())))
+        .collect();
+    let ctx = CheckCtx {
+        screen_fns: &screen_fns,
+        allow_capabilities: true,
+        enclosing_fn: None,
+        forbidden_states: None,
+    };
+    let inferred = verifier.check_expr(expr, &inf_env, &ctx, expected);
+    inferred.into_known(expected)
+}
+
+/// Returns true if an expression calls any async capability.
+pub fn expr_contains_async_capability(expr: &Expr) -> bool {
+    match expr {
+        Expr::CallCapability {
+            capability, args, ..
+        } => {
+            lookup_capability(capability).is_some_and(|sig| sig.is_async)
+                || args.iter().any(expr_contains_async_capability)
+        }
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { target: expr, .. }
+        | Expr::Some(expr, _)
+        | Expr::Ok(expr, _)
+        | Expr::Err(expr, _)
+        | Expr::Lambda { body: expr, .. } => expr_contains_async_capability(expr),
+        Expr::Binary { left, right, .. } => {
+            expr_contains_async_capability(left) || expr_contains_async_capability(right)
+        }
+        Expr::StrConcat { args, .. } | Expr::Call { args, .. } => {
+            args.iter().any(expr_contains_async_capability)
+        }
+        Expr::ListLiteral { items, .. } => items.iter().any(expr_contains_async_capability),
+        Expr::RecordConstruct { fields, .. } => fields
+            .iter()
+            .any(|f| expr_contains_async_capability(&f.value)),
+        Expr::RecordUpdate { base, updates, .. } => {
+            expr_contains_async_capability(base)
+                || updates
+                    .iter()
+                    .any(|f| expr_contains_async_capability(&f.value))
+        }
+        Expr::EnumConstruct { payload, .. } => payload
+            .as_deref()
+            .is_some_and(expr_contains_async_capability),
+        Expr::Let { bindings, body, .. } => {
+            bindings
+                .iter()
+                .any(|b| expr_contains_async_capability(&b.value))
+                || expr_contains_async_capability(body)
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_contains_async_capability(scrutinee)
+                || arms.iter().any(|a| expr_contains_async_capability(&a.body))
+        }
+        Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            expr_contains_async_capability(cond)
+                || expr_contains_async_capability(then_expr)
+                || expr_contains_async_capability(else_expr)
+        }
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::None { .. } => false,
+    }
+}
+
+pub fn stmt_contains_async_capability(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Do { stmts, .. } => stmts.iter().any(stmt_contains_async_capability),
+        Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
+            expr_contains_async_capability(value)
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_contains_async_capability(cond)
+                || stmt_contains_async_capability(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(stmt_contains_async_capability)
+        }
+        Stmt::Let { bindings, body, .. } => {
+            bindings
+                .iter()
+                .any(|b| expr_contains_async_capability(&b.value))
+                || stmt_contains_async_capability(body)
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_contains_async_capability(scrutinee)
+                || arms
+                    .iter()
+                    .any(|a| stmt_contains_async_capability(&a.body))
+        }
+    }
+}
+
+pub fn expr_contains_any_capability(expr: &Expr) -> bool {
+    match expr {
+        Expr::CallCapability { .. } => true,
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { target: expr, .. }
+        | Expr::Some(expr, _)
+        | Expr::Ok(expr, _)
+        | Expr::Err(expr, _)
+        | Expr::Lambda { body: expr, .. } => expr_contains_any_capability(expr),
+        Expr::Binary { left, right, .. } => {
+            expr_contains_any_capability(left) || expr_contains_any_capability(right)
+        }
+        Expr::StrConcat { args, .. } | Expr::Call { args, .. } => {
+            args.iter().any(expr_contains_any_capability)
+        }
+        Expr::ListLiteral { items, .. } => items.iter().any(expr_contains_any_capability),
+        Expr::RecordConstruct { fields, .. } => fields
+            .iter()
+            .any(|f| expr_contains_any_capability(&f.value)),
+        Expr::RecordUpdate { base, updates, .. } => {
+            expr_contains_any_capability(base)
+                || updates
+                    .iter()
+                    .any(|f| expr_contains_any_capability(&f.value))
+        }
+        Expr::EnumConstruct { payload, .. } => payload
+            .as_deref()
+            .is_some_and(expr_contains_any_capability),
+        Expr::Let { bindings, body, .. } => {
+            bindings
+                .iter()
+                .any(|b| expr_contains_any_capability(&b.value))
+                || expr_contains_any_capability(body)
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_contains_any_capability(scrutinee)
+                || arms.iter().any(|a| expr_contains_any_capability(&a.body))
+        }
+        Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            expr_contains_any_capability(cond)
+                || expr_contains_any_capability(then_expr)
+                || expr_contains_any_capability(else_expr)
+        }
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::None { .. } => false,
+    }
+}
+
+pub fn stmt_contains_any_capability(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Do { stmts, .. } => stmts.iter().any(stmt_contains_any_capability),
+        Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
+            expr_contains_any_capability(value)
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_contains_any_capability(cond)
+                || stmt_contains_any_capability(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(stmt_contains_any_capability)
+        }
+        Stmt::Let { bindings, body, .. } => {
+            bindings
+                .iter()
+                .any(|b| expr_contains_any_capability(&b.value))
+                || stmt_contains_any_capability(body)
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_contains_any_capability(scrutinee)
+                || arms.iter().any(|a| stmt_contains_any_capability(&a.body))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum InferredType {
     Known(ValueType),
+    UnknownList,
+    UnknownOption,
+    PartialResultOk(Box<InferredType>),
+    PartialResultErr(Box<InferredType>),
     Any,
     Error,
+}
+
+impl InferredType {
+    fn into_known(self, expected: Option<&ValueType>) -> Option<ValueType> {
+        match (self, expected) {
+            (InferredType::Known(t), _) => Some(t),
+            (InferredType::UnknownList, Some(ValueType::List(inner))) => {
+                Some(ValueType::List(inner.clone()))
+            }
+            (InferredType::UnknownOption, Some(ValueType::Option(inner))) => {
+                Some(ValueType::Option(inner.clone()))
+            }
+            (InferredType::PartialResultOk(ok_inf), Some(ValueType::Result { ok, err })) => {
+                let resolved_ok = ok_inf.into_known(Some(ok)).unwrap_or_else(|| (**ok).clone());
+                Some(ValueType::Result {
+                    ok: Box::new(resolved_ok),
+                    err: err.clone(),
+                })
+            }
+            (InferredType::PartialResultErr(err_inf), Some(ValueType::Result { ok, err })) => {
+                let resolved_err = err_inf
+                    .into_known(Some(err))
+                    .unwrap_or_else(|| (**err).clone());
+                Some(ValueType::Result {
+                    ok: ok.clone(),
+                    err: Box::new(resolved_err),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn display(&self) -> String {
+        match self {
+            InferredType::Known(v) => v.display_name(),
+            InferredType::UnknownList => "(list ?)".to_string(),
+            InferredType::UnknownOption => "(option ?)".to_string(),
+            InferredType::PartialResultOk(ok) => format!("(result {} ?)", ok.display()),
+            InferredType::PartialResultErr(err) => format!("(result ? {})", err.display()),
+            InferredType::Any => "any".to_string(),
+            InferredType::Error => "error".to_string(),
+        }
+    }
+}
+
+struct CheckCtx<'b, 'a> {
+    screen_fns: &'b HashMap<&'a str, &'a FnDecl>,
+    allow_capabilities: bool,
+    enclosing_fn: Option<&'a str>,
+    forbidden_states: Option<&'b HashSet<&'a str>>,
 }
 
 struct Verifier<'a> {
@@ -200,6 +523,9 @@ struct Verifier<'a> {
     target: Option<TargetId>,
     diagnostics: Vec<Diagnostic>,
     declared_capabilities: HashSet<&'a str>,
+    records_by_name: HashMap<&'a str, &'a RecordDecl>,
+    enums_by_name: HashMap<&'a str, &'a EnumDecl>,
+    app_fns: HashMap<&'a str, &'a FnDecl>,
 }
 
 impl<'a> Verifier<'a> {
@@ -234,6 +560,8 @@ impl<'a> Verifier<'a> {
 
         self.verify_capabilities();
         self.verify_tokens();
+        self.verify_types();
+        self.verify_app_functions();
         self.verify_screens();
     }
 
@@ -354,6 +682,357 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    fn verify_types(&mut self) {
+        let mut all_type_names: HashSet<&'a str> = HashSet::new();
+
+        for rec in &self.app.records {
+            if !is_valid_type_name(&rec.name) {
+                self.error(
+                    "invalid_type_name",
+                    format!(
+                        "record name '{}' must start with an uppercase ASCII letter and contain no '/'",
+                        rec.name
+                    ),
+                    rec.name_span,
+                );
+            }
+            if !all_type_names.insert(rec.name.as_str()) {
+                self.error(
+                    "duplicate_type",
+                    format!("duplicate type declaration '{}'", rec.name),
+                    rec.name_span,
+                );
+            } else {
+                self.records_by_name.insert(rec.name.as_str(), rec);
+            }
+        }
+
+        for en in &self.app.enums {
+            if !is_valid_type_name(&en.name) {
+                self.error(
+                    "invalid_type_name",
+                    format!(
+                        "enum name '{}' must start with an uppercase ASCII letter and contain no '/'",
+                        en.name
+                    ),
+                    en.name_span,
+                );
+            }
+            if !all_type_names.insert(en.name.as_str()) {
+                self.error(
+                    "duplicate_type",
+                    format!("duplicate type declaration '{}'", en.name),
+                    en.name_span,
+                );
+            } else {
+                self.enums_by_name.insert(en.name.as_str(), en);
+            }
+        }
+
+        for rec in &self.app.records {
+            let mut seen_fields = HashSet::new();
+            for field in &rec.fields {
+                if field.name.trim().is_empty() || field.name.contains('/') {
+                    self.error(
+                        "invalid_field_name",
+                        format!("invalid field name '{}' on record '{}'", field.name, rec.name),
+                        field.name_span,
+                    );
+                } else if !seen_fields.insert(field.name.as_str()) {
+                    self.error(
+                        "duplicate_record_field",
+                        format!("duplicate field '{}' on record '{}'", field.name, rec.name),
+                        field.name_span,
+                    );
+                }
+                self.verify_value_type(
+                    &field.ty,
+                    field.ty_span,
+                    false,
+                    &format!("field '{}' on record '{}'", field.name, rec.name),
+                );
+            }
+        }
+
+        for en in &self.app.enums {
+            let mut seen_variants = HashSet::new();
+            for var in &en.variants {
+                if var.name.trim().is_empty() || var.name.contains('/') {
+                    self.error(
+                        "invalid_variant_name",
+                        format!("invalid variant name '{}' on enum '{}'", var.name, en.name),
+                        var.name_span,
+                    );
+                } else if !seen_variants.insert(var.name.as_str()) {
+                    self.error(
+                        "duplicate_enum_variant",
+                        format!("duplicate variant '{}' on enum '{}'", var.name, en.name),
+                        var.name_span,
+                    );
+                }
+                if let Some(payload) = &var.payload {
+                    self.verify_value_type(
+                        payload,
+                        var.payload_span.unwrap_or(var.span),
+                        false,
+                        &format!("variant '{}/{}' payload", en.name, var.name),
+                    );
+                }
+            }
+        }
+
+        // Check for direct value-type recursion cycles (not broken by List indirection).
+        let mut deps: HashMap<&'a str, Vec<(&'a str, Span)>> = HashMap::new();
+        for rec in &self.app.records {
+            let mut edges = Vec::new();
+            for f in &rec.fields {
+                collect_direct_type_deps(&f.ty, f.ty_span, &mut edges);
+            }
+            deps.insert(rec.name.as_str(), edges);
+        }
+        for en in &self.app.enums {
+            let mut edges = Vec::new();
+            for v in &en.variants {
+                if let Some(p) = &v.payload {
+                    collect_direct_type_deps(p, v.payload_span.unwrap_or(v.span), &mut edges);
+                }
+            }
+            deps.insert(en.name.as_str(), edges);
+        }
+
+        let mut color: HashMap<&'a str, u8> = HashMap::new();
+        let mut cycle_reported: HashSet<&'a str> = HashSet::new();
+        for &ty_name in deps.keys() {
+            if color.get(ty_name).copied().unwrap_or(0) == 0 {
+                self.dfs_type_cycle(ty_name, &deps, &mut color, &mut cycle_reported);
+            }
+        }
+    }
+
+    fn dfs_type_cycle(
+        &mut self,
+        node: &'a str,
+        deps: &HashMap<&'a str, Vec<(&'a str, Span)>>,
+        color: &mut HashMap<&'a str, u8>,
+        reported: &mut HashSet<&'a str>,
+    ) {
+        color.insert(node, 1);
+        if let Some(edges) = deps.get(node) {
+            for &(next, span) in edges {
+                if !deps.contains_key(next) {
+                    continue;
+                }
+                match color.get(next).copied().unwrap_or(0) {
+                    0 => self.dfs_type_cycle(next, deps, color, reported),
+                    1 if reported.insert(next) => {
+                        self.error(
+                            "recursive_type",
+                            format!(
+                                "type '{node}' recursively contains '{next}' without a (list ...) indirection"
+                            ),
+                            span,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        color.insert(node, 2);
+    }
+
+    fn verify_value_type(
+        &mut self,
+        ty: &ValueType,
+        span: Span,
+        allow_unit: bool,
+        context: &str,
+    ) {
+        match ty {
+            ValueType::Unit => {
+                if !allow_unit {
+                    self.error(
+                        "invalid_unit_type",
+                        format!("{context} cannot have type :unit"),
+                        span,
+                    );
+                }
+            }
+            ValueType::Int | ValueType::Float | ValueType::Bool | ValueType::String => {}
+            ValueType::List(inner) => {
+                self.verify_value_type(inner, span, false, &format!("{context} list element"));
+            }
+            ValueType::Option(inner) => {
+                self.verify_value_type(inner, span, false, &format!("{context} option payload"));
+            }
+            ValueType::Result { ok, err } => {
+                self.verify_value_type(ok, span, false, &format!("{context} result ok type"));
+                self.verify_value_type(err, span, false, &format!("{context} result err type"));
+            }
+            ValueType::Named(name) => {
+                if !self.records_by_name.contains_key(name.as_str())
+                    && !self.enums_by_name.contains_key(name.as_str())
+                {
+                    self.error(
+                        "unknown_type",
+                        format!("unknown type '{name}' referenced in {context}"),
+                        span,
+                    );
+                }
+            }
+        }
+    }
+
+    fn verify_app_functions(&mut self) {
+        for f in &self.app.functions {
+            self.validate_fn_signature(f, None);
+            if self.app_fns.insert(f.name.as_str(), f).is_some() {
+                self.error(
+                    "duplicate_function",
+                    format!("duplicate pure function '{}'", f.name),
+                    f.name_span,
+                );
+            }
+        }
+
+        let empty_screen_fns: HashMap<&'a str, &'a FnDecl> = HashMap::new();
+        self.check_fn_call_graph(&self.app.functions, &empty_screen_fns);
+
+        for f in &self.app.functions {
+            self.verify_fn_body(f, &empty_screen_fns, None);
+        }
+    }
+
+    fn validate_fn_signature(&mut self, f: &'a FnDecl, scope_label: Option<&str>) {
+        if f.name.trim().is_empty() || f.name.contains('/') {
+            self.error(
+                "invalid_function_name",
+                format!("invalid pure function name '{}'", f.name),
+                f.name_span,
+            );
+        } else if is_builtin_pure_fn(&f.name) || RESERVED_FORMS.contains(&f.name.as_str()) {
+            self.error(
+                "reserved_function_name",
+                format!(
+                    "pure function name '{}' conflicts with a built-in operator or pure function",
+                    f.name
+                ),
+                f.name_span,
+            );
+        } else if self.records_by_name.contains_key(f.name.as_str())
+            || self.enums_by_name.contains_key(f.name.as_str())
+        {
+            self.error(
+                "reserved_function_name",
+                format!(
+                    "pure function name '{}' conflicts with declared type '{}'",
+                    f.name, f.name
+                ),
+                f.name_span,
+            );
+        }
+
+        let mut seen_params = HashSet::new();
+        for p in &f.params {
+            if !seen_params.insert(p.name.as_str()) {
+                self.error(
+                    "duplicate_param",
+                    format!("duplicate parameter '{}' in pure function '{}'", p.name, f.name),
+                    p.name_span,
+                );
+            }
+            self.verify_value_type(
+                &p.ty,
+                p.ty_span,
+                false,
+                &format!("parameter '{}' of pure function '{}'", p.name, f.name),
+            );
+        }
+
+        let ctx_label = match scope_label {
+            Some(scr) => format!("return type of pure function '{}' in screen '{scr}'", f.name),
+            None => format!("return type of pure function '{}'", f.name),
+        };
+        self.verify_value_type(&f.ret_ty, f.ret_ty_span, false, &ctx_label);
+    }
+
+    fn check_fn_call_graph(
+        &mut self,
+        fns: &'a [FnDecl],
+        screen_fns: &HashMap<&'a str, &'a FnDecl>,
+    ) {
+        let mut graph: HashMap<&'a str, Vec<(&'a str, Span)>> = HashMap::new();
+        for f in fns {
+            let mut callees = Vec::new();
+            collect_pure_fn_callees(&f.body, &self.app_fns, screen_fns, &mut callees);
+            graph.insert(f.name.as_str(), callees);
+        }
+
+        let mut color: HashMap<&'a str, u8> = HashMap::new();
+        let mut reported: HashSet<&'a str> = HashSet::new();
+        for f in fns {
+            let name = f.name.as_str();
+            if color.get(name).copied().unwrap_or(0) == 0 {
+                self.dfs_fn_cycle(name, &graph, &mut color, &mut reported);
+            }
+        }
+    }
+
+    fn dfs_fn_cycle(
+        &mut self,
+        node: &'a str,
+        graph: &HashMap<&'a str, Vec<(&'a str, Span)>>,
+        color: &mut HashMap<&'a str, u8>,
+        reported: &mut HashSet<&'a str>,
+    ) {
+        color.insert(node, 1);
+        if let Some(edges) = graph.get(node) {
+            for &(callee, span) in edges {
+                if !graph.contains_key(callee) {
+                    continue;
+                }
+                match color.get(callee).copied().unwrap_or(0) {
+                    0 => self.dfs_fn_cycle(callee, graph, color, reported),
+                    1 if reported.insert(callee) => {
+                        self.error(
+                            "recursive_pure_function",
+                            format!(
+                                "pure function '{node}' forms a recursive call cycle with '{callee}'; pure functions must be acyclic"
+                            ),
+                            span,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        color.insert(node, 2);
+    }
+
+    fn verify_fn_body(
+        &mut self,
+        f: &'a FnDecl,
+        screen_fns: &HashMap<&'a str, &'a FnDecl>,
+        forbidden_states: Option<&HashSet<&'a str>>,
+    ) {
+        let mut env: HashMap<&'a str, InferredType> = HashMap::new();
+        for p in &f.params {
+            env.insert(p.name.as_str(), InferredType::Known(p.ty.clone()));
+        }
+        let ctx = CheckCtx {
+            screen_fns,
+            allow_capabilities: false,
+            enclosing_fn: Some(f.name.as_str()),
+            forbidden_states,
+        };
+        let body_ty = self.check_expr(&f.body, &env, &ctx, Some(&f.ret_ty));
+        self.expect_assignable(
+            &body_ty,
+            &f.ret_ty,
+            f.body.span(),
+            &format!("pure function '{}' return value", f.name),
+        );
+    }
+
     fn verify_screens(&mut self) {
         if self.app.screens.is_empty() {
             self.error("missing_screen", "app must define at least one screen", self.app.span);
@@ -373,9 +1052,52 @@ impl<'a> Verifier<'a> {
     }
 
     fn verify_screen(&mut self, screen: &'a Screen) {
-        // 1. Validate states
+        // 1. Collect and validate screen-level pure functions
+        let mut screen_fns: HashMap<&'a str, &'a FnDecl> = HashMap::new();
+        for f in &screen.functions {
+            self.validate_fn_signature(f, Some(&screen.name));
+            if self.app_fns.contains_key(f.name.as_str()) {
+                self.error(
+                    "duplicate_function",
+                    format!(
+                        "screen pure function '{}' in screen '{}' duplicates an app-level pure function",
+                        f.name, screen.name
+                    ),
+                    f.name_span,
+                );
+            } else if screen_fns.insert(f.name.as_str(), f).is_some() {
+                self.error(
+                    "duplicate_function",
+                    format!(
+                        "duplicate pure function '{}' in screen '{}'",
+                        f.name, screen.name
+                    ),
+                    f.name_span,
+                );
+            }
+        }
+        self.check_fn_call_graph(&screen.functions, &screen_fns);
+
+        // 2. Collect screen state names (so pure functions give helpful error if referencing state)
+        let mut state_names_set: HashSet<&'a str> = HashSet::new();
+        for st in &screen.states {
+            state_names_set.insert(st.name.as_str());
+        }
+
+        // Verify screen-level pure function bodies (pure, no direct screen state access!)
+        for f in &screen.functions {
+            self.verify_fn_body(f, &screen_fns, Some(&state_names_set));
+        }
+
+        // 3. Validate states
         let mut state_types: HashMap<&'a str, ValueType> = HashMap::new();
         let empty_env: HashMap<&'a str, InferredType> = HashMap::new();
+        let pure_ctx = CheckCtx {
+            screen_fns: &screen_fns,
+            allow_capabilities: false,
+            enclosing_fn: None,
+            forbidden_states: None,
+        };
         for st in &screen.states {
             if st.ty == ValueType::Unit {
                 self.error(
@@ -383,24 +1105,31 @@ impl<'a> Verifier<'a> {
                     format!("state '{}' cannot have type :unit", st.name),
                     st.span,
                 );
+            } else {
+                self.verify_value_type(
+                    &st.ty,
+                    st.span,
+                    false,
+                    &format!("state '{}' in screen '{}'", st.name, screen.name),
+                );
             }
-            if state_types.insert(st.name.as_str(), st.ty).is_some() {
+            if state_types.insert(st.name.as_str(), st.ty.clone()).is_some() {
                 self.error(
                     "duplicate_state",
                     format!("duplicate state '{}' in screen '{}'", st.name, screen.name),
                     st.name_span,
                 );
             }
-            let init_ty = self.check_expr(&st.init, &empty_env, false);
+            let init_ty = self.check_expr(&st.init, &empty_env, &pure_ctx, Some(&st.ty));
             self.expect_assignable(
-                init_ty,
-                st.ty,
+                &init_ty,
+                &st.ty,
                 st.init.span(),
                 &format!("state '{}' initializer", st.name),
             );
         }
 
-        // 2. Collect action declarations & check uniqueness
+        // 4. Collect action declarations & check uniqueness
         let mut actions_by_name: HashMap<&'a str, &'a ActionDecl> = HashMap::new();
         for action in &screen.actions {
             if actions_by_name.insert(action.name.as_str(), action).is_some() {
@@ -412,11 +1141,17 @@ impl<'a> Verifier<'a> {
             }
         }
 
-        // 3. Validate action bodies
+        // 5. Validate action bodies
         let base_env: HashMap<&'a str, InferredType> = state_types
             .iter()
-            .map(|(k, v)| (*k, InferredType::Known(*v)))
+            .map(|(k, v)| (*k, InferredType::Known(v.clone())))
             .collect();
+        let action_ctx = CheckCtx {
+            screen_fns: &screen_fns,
+            allow_capabilities: true,
+            enclosing_fn: None,
+            forbidden_states: None,
+        };
 
         for action in &screen.actions {
             let mut action_env = base_env.clone();
@@ -432,24 +1167,40 @@ impl<'a> Verifier<'a> {
                         param.span,
                     );
                 }
-                let param_ty = match param.ty {
-                    Some(t) => InferredType::Known(t),
+                let param_ty = match &param.ty {
+                    Some(t) => {
+                        self.verify_value_type(
+                            t,
+                            param.span,
+                            false,
+                            &format!("parameter '{}' of action '{}'", param.name, action.name),
+                        );
+                        InferredType::Known(t.clone())
+                    }
                     None => InferredType::Any,
                 };
                 action_env.insert(param.name.as_str(), param_ty);
             }
-            self.check_stmt(&action.body, &state_types, &action_env);
+            self.check_stmt(&action.body, &state_types, &action_env, &action_ctx);
         }
 
-        // 4. Validate view tree
+        // 6. Validate view tree
         let mut seen_ids: HashSet<String> = HashSet::new();
         self.verify_view_node(
             &screen.view,
             &state_types,
             &base_env,
             &actions_by_name,
+            &pure_ctx,
             &mut seen_ids,
         );
+    }
+
+    fn resolve_fn(&self, name: &str, ctx: &CheckCtx<'_, 'a>) -> Option<&'a FnDecl> {
+        ctx.screen_fns
+            .get(name)
+            .copied()
+            .or_else(|| self.app_fns.get(name).copied())
     }
 
     fn check_stmt(
@@ -457,11 +1208,12 @@ impl<'a> Verifier<'a> {
         stmt: &'a Stmt,
         state_types: &HashMap<&'a str, ValueType>,
         env: &HashMap<&'a str, InferredType>,
+        ctx: &CheckCtx<'_, 'a>,
     ) {
         match stmt {
             Stmt::Do { stmts, .. } => {
                 for s in stmts {
-                    self.check_stmt(s, state_types, env);
+                    self.check_stmt(s, state_types, env, ctx);
                 }
             }
             Stmt::Set {
@@ -469,26 +1221,25 @@ impl<'a> Verifier<'a> {
                 target_span,
                 value,
                 ..
-            } => {
-                let val_ty = self.check_expr(value, env, true);
-                match state_types.get(target.as_str()) {
-                    Some(&expected_ty) => {
-                        self.expect_assignable(
-                            val_ty,
-                            expected_ty,
-                            value.span(),
-                            &format!("set! target '{target}'"),
-                        );
-                    }
-                    None => {
-                        self.error(
-                            "unknown_state",
-                            format!("set! references undeclared state '{target}'"),
-                            *target_span,
-                        );
-                    }
+            } => match state_types.get(target.as_str()) {
+                Some(expected_ty) => {
+                    let val_ty = self.check_expr(value, env, ctx, Some(expected_ty));
+                    self.expect_assignable(
+                        &val_ty,
+                        expected_ty,
+                        value.span(),
+                        &format!("set! target '{target}'"),
+                    );
                 }
-            }
+                None => {
+                    let _ = self.check_expr(value, env, ctx, None);
+                    self.error(
+                        "unknown_state",
+                        format!("set! references undeclared state '{target}'"),
+                        *target_span,
+                    );
+                }
+            },
             Stmt::Await { expr, span } => {
                 if !matches!(expr, Expr::CallCapability { .. }) {
                     self.warning(
@@ -497,7 +1248,7 @@ impl<'a> Verifier<'a> {
                         *span,
                     );
                 }
-                self.check_expr(expr, env, true);
+                self.check_expr(expr, env, ctx, None);
             }
             Stmt::If {
                 cond,
@@ -505,15 +1256,42 @@ impl<'a> Verifier<'a> {
                 else_branch,
                 ..
             } => {
-                let cond_ty = self.check_expr(cond, env, true);
-                self.expect_assignable(cond_ty, ValueType::Bool, cond.span(), "if condition");
-                self.check_stmt(then_branch, state_types, env);
+                let cond_ty = self.check_expr(cond, env, ctx, Some(&ValueType::Bool));
+                self.expect_assignable(&cond_ty, &ValueType::Bool, cond.span(), "if condition");
+                self.check_stmt(then_branch, state_types, env, ctx);
                 if let Some(eb) = else_branch {
-                    self.check_stmt(eb, state_types, env);
+                    self.check_stmt(eb, state_types, env, ctx);
                 }
             }
+            Stmt::Let { bindings, body, .. } => {
+                let mut local_env = env.clone();
+                for binding in bindings {
+                    let val_ty = self.check_expr(&binding.value, &local_env, ctx, None);
+                    local_env.insert(binding.name.as_str(), val_ty);
+                }
+                self.check_stmt(body, state_types, &local_env, ctx);
+            }
+            Stmt::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                let scrut_ty = self.check_expr(scrutinee, env, ctx, None);
+                let mut tracker = ExhaustivenessTracker::default();
+                for arm in arms {
+                    let mut arm_env = env.clone();
+                    self.check_pattern(
+                        &arm.pattern,
+                        &scrut_ty,
+                        &mut arm_env,
+                        &mut tracker,
+                    );
+                    self.check_stmt(&arm.body, state_types, &arm_env, ctx);
+                }
+                self.finish_exhaustiveness(&scrut_ty, &tracker, *span);
+            }
             Stmt::Expr(expr) => {
-                self.check_expr(expr, env, true);
+                self.check_expr(expr, env, ctx, None);
             }
         }
     }
@@ -522,7 +1300,8 @@ impl<'a> Verifier<'a> {
         &mut self,
         expr: &'a Expr,
         env: &HashMap<&'a str, InferredType>,
-        allow_capabilities: bool,
+        ctx: &CheckCtx<'_, 'a>,
+        expected: Option<&ValueType>,
     ) -> InferredType {
         match expr {
             Expr::Int(_, _) => InferredType::Known(ValueType::Int),
@@ -530,8 +1309,22 @@ impl<'a> Verifier<'a> {
             Expr::Bool(_, _) => InferredType::Known(ValueType::Bool),
             Expr::Str(_, _) => InferredType::Known(ValueType::String),
             Expr::Var(name, span) => match env.get(name.as_str()) {
-                Some(&ty) => ty,
+                Some(ty) => ty.clone(),
                 None => {
+                    if let Some(fn_name) = ctx.enclosing_fn
+                        && ctx
+                            .forbidden_states
+                            .is_some_and(|states| states.contains(name.as_str()))
+                    {
+                        self.error(
+                            "impure_state_access",
+                            format!(
+                                "pure function '{fn_name}' cannot read screen state '{name}' directly; pass it as an explicit parameter"
+                            ),
+                            *span,
+                        );
+                        return InferredType::Error;
+                    }
                     self.error(
                         "unknown_variable",
                         format!("unknown variable '{name}'"),
@@ -540,11 +1333,420 @@ impl<'a> Verifier<'a> {
                     InferredType::Error
                 }
             },
+            Expr::ListLiteral {
+                items,
+                elem_ty,
+                span,
+            } => {
+                let expected_elem = elem_ty.as_ref().or_else(|| match expected {
+                    Some(ValueType::List(inner)) => Some(inner.as_ref()),
+                    _ => None,
+                });
+                if let Some(et) = elem_ty {
+                    self.verify_value_type(et, *span, false, "empty-list element");
+                }
+                if items.is_empty() {
+                    return match expected_elem {
+                        Some(t) => InferredType::Known(ValueType::List(Box::new(t.clone()))),
+                        None => InferredType::UnknownList,
+                    };
+                }
+                let mut acc_elem: Option<InferredType> =
+                    expected_elem.map(|t| InferredType::Known(t.clone()));
+                for item in items {
+                    let cur_expected = acc_elem.as_ref().and_then(|t| match t {
+                        InferredType::Known(v) => Some(v),
+                        _ => None,
+                    });
+                    let item_ty = self.check_expr(item, env, ctx, cur_expected);
+                    if let Some(prev) = acc_elem {
+                        match unify_inferred(&prev, &item_ty) {
+                            Some(unified) => acc_elem = Some(unified),
+                            None => {
+                                self.error(
+                                    "type_mismatch",
+                                    format!(
+                                        "list elements must have compatible types; expected {}, got {}",
+                                        prev.display(),
+                                        item_ty.display()
+                                    ),
+                                    item.span(),
+                                );
+                                acc_elem = Some(InferredType::Error);
+                            }
+                        }
+                    } else {
+                        acc_elem = Some(item_ty);
+                    }
+                }
+                match acc_elem {
+                    Some(InferredType::Known(t)) => {
+                        InferredType::Known(ValueType::List(Box::new(t)))
+                    }
+                    Some(InferredType::Error) => InferredType::Error,
+                    _ => InferredType::UnknownList,
+                }
+            }
+            Expr::RecordConstruct {
+                type_name,
+                fields,
+                span,
+            } => {
+                let Some(rec) = self.records_by_name.get(type_name.as_str()).copied() else {
+                    self.error(
+                        "unknown_record",
+                        format!("unknown record type '{type_name}'"),
+                        *span,
+                    );
+                    for f in fields {
+                        self.check_expr(&f.value, env, ctx, None);
+                    }
+                    return InferredType::Error;
+                };
+                let mut seen: HashSet<&str> = HashSet::new();
+                for f in fields {
+                    if !seen.insert(f.name.as_str()) {
+                        self.error(
+                            "duplicate_record_field",
+                            format!(
+                                "duplicate field ':{}' in record '{}' construction",
+                                f.name, type_name
+                            ),
+                            f.name_span,
+                        );
+                    }
+                    match rec.find_field(&f.name) {
+                        Some(decl) => {
+                            let val_ty = self.check_expr(&f.value, env, ctx, Some(&decl.ty));
+                            self.expect_assignable(
+                                &val_ty,
+                                &decl.ty,
+                                f.value.span(),
+                                &format!("field '{}' of record '{}'", f.name, type_name),
+                            );
+                        }
+                        None => {
+                            self.error(
+                                "unknown_record_field",
+                                format!("record '{}' has no field '{}'", type_name, f.name),
+                                f.name_span,
+                            );
+                            self.check_expr(&f.value, env, ctx, None);
+                        }
+                    }
+                }
+                for decl in &rec.fields {
+                    if !seen.contains(decl.name.as_str()) {
+                        self.error(
+                            "missing_record_field",
+                            format!(
+                                "missing required field ':{}' when constructing record '{}'",
+                                decl.name, type_name
+                            ),
+                            *span,
+                        );
+                    }
+                }
+                InferredType::Known(ValueType::Named(rec.name.clone()))
+            }
+            Expr::FieldAccess {
+                target,
+                field,
+                field_span,
+                span,
+            } => {
+                let target_ty = self.check_expr(target, env, ctx, None);
+                match target_ty {
+                    InferredType::Error => InferredType::Error,
+                    InferredType::Any => InferredType::Any,
+                    InferredType::Known(ValueType::Named(ref rec_name)) => {
+                        let Some(rec) = self.records_by_name.get(rec_name.as_str()).copied() else {
+                            self.error(
+                                "type_mismatch",
+                                format!("cannot access field '{field}' on non-record type '{rec_name}'"),
+                                *span,
+                            );
+                            return InferredType::Error;
+                        };
+                        match rec.find_field(field) {
+                            Some(f_decl) => InferredType::Known(f_decl.ty.clone()),
+                            None => {
+                                self.error(
+                                    "unknown_record_field",
+                                    format!("record '{rec_name}' has no field '{field}'"),
+                                    *field_span,
+                                );
+                                InferredType::Error
+                            }
+                        }
+                    }
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "cannot access field '{field}' on non-record value of type {}",
+                                other.display()
+                            ),
+                            *span,
+                        );
+                        InferredType::Error
+                    }
+                }
+            }
+            Expr::RecordUpdate {
+                base,
+                updates,
+                span,
+            } => {
+                let base_ty = self.check_expr(base, env, ctx, expected);
+                let rec_name = match &base_ty {
+                    InferredType::Known(ValueType::Named(n)) => n.clone(),
+                    InferredType::Error => {
+                        for u in updates {
+                            self.check_expr(&u.value, env, ctx, None);
+                        }
+                        return InferredType::Error;
+                    }
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "with expects a record value, got {}",
+                                other.display()
+                            ),
+                            *span,
+                        );
+                        for u in updates {
+                            self.check_expr(&u.value, env, ctx, None);
+                        }
+                        return InferredType::Error;
+                    }
+                };
+                let Some(rec) = self.records_by_name.get(rec_name.as_str()).copied() else {
+                    self.error(
+                        "type_mismatch",
+                        format!("with expects a record value, got non-record type '{rec_name}'"),
+                        *span,
+                    );
+                    for u in updates {
+                        self.check_expr(&u.value, env, ctx, None);
+                    }
+                    return InferredType::Error;
+                };
+                let mut seen = HashSet::new();
+                for u in updates {
+                    if !seen.insert(u.name.as_str()) {
+                        self.error(
+                            "duplicate_record_field",
+                            format!("duplicate field ':{}' in with update", u.name),
+                            u.name_span,
+                        );
+                    }
+                    match rec.find_field(&u.name) {
+                        Some(decl) => {
+                            let val_ty = self.check_expr(&u.value, env, ctx, Some(&decl.ty));
+                            self.expect_assignable(
+                                &val_ty,
+                                &decl.ty,
+                                u.value.span(),
+                                &format!("updated field '{}' of record '{}'", u.name, rec_name),
+                            );
+                        }
+                        None => {
+                            self.error(
+                                "unknown_record_field",
+                                format!("record '{rec_name}' has no field '{}'", u.name),
+                                u.name_span,
+                            );
+                            self.check_expr(&u.value, env, ctx, None);
+                        }
+                    }
+                }
+                InferredType::Known(ValueType::Named(rec.name.clone()))
+            }
+            Expr::EnumConstruct {
+                enum_name,
+                variant,
+                payload,
+                span,
+            } => {
+                let Some(en) = self.enums_by_name.get(enum_name.as_str()).copied() else {
+                    self.error(
+                        "unknown_enum",
+                        format!("unknown enum type '{enum_name}'"),
+                        *span,
+                    );
+                    if let Some(p) = payload {
+                        self.check_expr(p, env, ctx, None);
+                    }
+                    return InferredType::Error;
+                };
+                let Some(v_decl) = en.find_variant(variant) else {
+                    self.error(
+                        "unknown_enum_variant",
+                        format!("enum '{enum_name}' has no variant '{variant}'"),
+                        *span,
+                    );
+                    if let Some(p) = payload {
+                        self.check_expr(p, env, ctx, None);
+                    }
+                    return InferredType::Error;
+                };
+                match (&v_decl.payload, payload) {
+                    (None, None) => {}
+                    (None, Some(arg)) => {
+                        self.error(
+                            "unexpected_variant_payload",
+                            format!(
+                                "enum variant '{enum_name}/{variant}' takes no payload"
+                            ),
+                            *span,
+                        );
+                        self.check_expr(arg, env, ctx, None);
+                    }
+                    (Some(expected_ty), None) => {
+                        self.error(
+                            "missing_variant_payload",
+                            format!(
+                                "enum variant '{enum_name}/{variant}' requires a payload of type {}",
+                                expected_ty.display_name()
+                            ),
+                            *span,
+                        );
+                    }
+                    (Some(expected_ty), Some(arg)) => {
+                        let actual = self.check_expr(arg, env, ctx, Some(expected_ty));
+                        self.expect_assignable(
+                            &actual,
+                            expected_ty,
+                            arg.span(),
+                            &format!("payload of '{enum_name}/{variant}'"),
+                        );
+                    }
+                }
+                InferredType::Known(ValueType::Named(en.name.clone()))
+            }
+            Expr::Some(inner, _) => {
+                let expected_inner = match expected {
+                    Some(ValueType::Option(t)) => Some(t.as_ref()),
+                    _ => None,
+                };
+                let inner_ty = self.check_expr(inner, env, ctx, expected_inner);
+                match inner_ty.into_known(expected_inner) {
+                    Some(t) => InferredType::Known(ValueType::Option(Box::new(t))),
+                    None => InferredType::UnknownOption,
+                }
+            }
+            Expr::None { ty, span } => {
+                if let Some(t) = ty {
+                    self.verify_value_type(t, *span, false, "none type annotation");
+                    return InferredType::Known(ValueType::Option(Box::new(t.clone())));
+                }
+                match expected {
+                    Some(ValueType::Option(inner)) => {
+                        InferredType::Known(ValueType::Option(inner.clone()))
+                    }
+                    _ => InferredType::UnknownOption,
+                }
+            }
+            Expr::Ok(inner, _) => {
+                let (exp_ok, exp_err) = match expected {
+                    Some(ValueType::Result { ok, err }) => (Some(ok.as_ref()), Some(err.as_ref())),
+                    _ => (None, None),
+                };
+                let ok_ty = self.check_expr(inner, env, ctx, exp_ok);
+                if let (Some(ok_known), Some(err_known)) = (ok_ty.clone().into_known(exp_ok), exp_err) {
+                    InferredType::Known(ValueType::Result {
+                        ok: Box::new(ok_known),
+                        err: Box::new(err_known.clone()),
+                    })
+                } else {
+                    InferredType::PartialResultOk(Box::new(ok_ty))
+                }
+            }
+            Expr::Err(inner, _) => {
+                let (exp_ok, exp_err) = match expected {
+                    Some(ValueType::Result { ok, err }) => (Some(ok.as_ref()), Some(err.as_ref())),
+                    _ => (None, None),
+                };
+                let err_ty = self.check_expr(inner, env, ctx, exp_err);
+                if let (Some(ok_known), Some(err_known)) =
+                    (exp_ok, err_ty.clone().into_known(exp_err))
+                {
+                    InferredType::Known(ValueType::Result {
+                        ok: Box::new(ok_known.clone()),
+                        err: Box::new(err_known),
+                    })
+                } else {
+                    InferredType::PartialResultErr(Box::new(err_ty))
+                }
+            }
+            Expr::Let { bindings, body, .. } => {
+                let mut local_env = env.clone();
+                for binding in bindings {
+                    let val_ty = self.check_expr(&binding.value, &local_env, ctx, None);
+                    local_env.insert(binding.name.as_str(), val_ty);
+                }
+                self.check_expr(body, &local_env, ctx, expected)
+            }
+            Expr::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                let scrut_ty = self.check_expr(scrutinee, env, ctx, None);
+                let mut tracker = ExhaustivenessTracker::default();
+                let mut result_ty: Option<InferredType> = None;
+
+                for arm in arms {
+                    let mut arm_env = env.clone();
+                    self.check_pattern(&arm.pattern, &scrut_ty, &mut arm_env, &mut tracker);
+                    let cur_exp = expected.or(match &result_ty {
+                        Some(InferredType::Known(v)) => Some(v),
+                        _ => None,
+                    });
+                    let arm_ty = self.check_expr(&arm.body, &arm_env, ctx, cur_exp);
+                    if let Some(prev) = result_ty {
+                        match unify_inferred(&prev, &arm_ty) {
+                            Some(u) => result_ty = Some(u),
+                            None => {
+                                self.error(
+                                    "type_mismatch",
+                                    format!(
+                                        "match arms have incompatible types {} and {}",
+                                        prev.display(),
+                                        arm_ty.display()
+                                    ),
+                                    arm.body.span(),
+                                );
+                                result_ty = Some(InferredType::Error);
+                            }
+                        }
+                    } else {
+                        result_ty = Some(arm_ty);
+                    }
+                }
+
+                self.finish_exhaustiveness(&scrut_ty, &tracker, *span);
+                result_ty.unwrap_or(InferredType::Error)
+            }
+            Expr::Lambda { span, .. } => {
+                self.error(
+                    "lambda_outside_hof",
+                    "inline pure lambda (fn [...] ...) can only be passed directly to higher-order pure functions (map, filter, fold, sort-by, sort-by-desc, find, any?, all?, map-ok, map-err, map-some, and-then)",
+                    *span,
+                );
+                InferredType::Error
+            }
             Expr::Unary { op, expr, span } => {
-                let inner = self.check_expr(expr, env, allow_capabilities);
+                let expected_inner = match op {
+                    UnaryOp::Not => Some(&ValueType::Bool),
+                    UnaryOp::Neg => expected,
+                };
+                let inner = self.check_expr(expr, env, ctx, expected_inner);
                 match op {
                     UnaryOp::Not => {
-                        self.expect_assignable(inner, ValueType::Bool, expr.span(), "not operand");
+                        self.expect_assignable(&inner, &ValueType::Bool, expr.span(), "not operand");
                         InferredType::Known(ValueType::Bool)
                     }
                     UnaryOp::Neg => match inner {
@@ -554,13 +1756,10 @@ impl<'a> Verifier<'a> {
                         }
                         InferredType::Any => InferredType::Any,
                         InferredType::Error => InferredType::Error,
-                        InferredType::Known(other) => {
+                        other => {
                             self.error(
                                 "type_mismatch",
-                                format!(
-                                    "unary '-' expects :int or :float, got :{}",
-                                    other.as_keyword()
-                                ),
+                                format!("unary '-' expects :int or :float, got {}", other.display()),
                                 *span,
                             );
                             InferredType::Error
@@ -574,47 +1773,58 @@ impl<'a> Verifier<'a> {
                 right,
                 span,
             } => {
-                let lt = self.check_expr(left, env, allow_capabilities);
-                let rt = self.check_expr(right, env, allow_capabilities);
+                let lt = self.check_expr(left, env, ctx, None);
+                let rt_exp = match &lt {
+                    InferredType::Known(v) if matches!(op, BinaryOp::Eq | BinaryOp::Neq) => Some(v),
+                    _ => None,
+                };
+                let rt = self.check_expr(right, env, ctx, rt_exp);
                 match op {
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
-                        self.unify_numeric(lt, rt, *span, "arithmetic operator")
+                        self.unify_numeric(&lt, &rt, *span, "arithmetic operator")
+                    }
+                    BinaryOp::Mod => {
+                        self.expect_assignable(&lt, &ValueType::Int, left.span(), "mod operand");
+                        self.expect_assignable(&rt, &ValueType::Int, right.span(), "mod operand");
+                        InferredType::Known(ValueType::Int)
                     }
                     BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
-                        let _ = self.unify_numeric(lt, rt, *span, "comparison operator");
-                        InferredType::Known(ValueType::Bool)
+                        if matches!(
+                            (&lt, &rt),
+                            (
+                                InferredType::Known(ValueType::String),
+                                InferredType::Known(ValueType::String)
+                            )
+                        ) {
+                            InferredType::Known(ValueType::Bool)
+                        } else {
+                            let _ = self.unify_numeric(&lt, &rt, *span, "comparison operator");
+                            InferredType::Known(ValueType::Bool)
+                        }
                     }
                     BinaryOp::Eq | BinaryOp::Neq => {
-                        match (lt, rt) {
-                            (InferredType::Error, _) | (_, InferredType::Error) => {}
-                            (InferredType::Any, _) | (_, InferredType::Any) => {}
-                            (InferredType::Known(a), InferredType::Known(b)) => {
-                                let compatible = a == b
-                                    || matches!(
-                                        (a, b),
-                                        (ValueType::Int, ValueType::Float)
-                                            | (ValueType::Float, ValueType::Int)
-                                    );
-                                if !compatible || a == ValueType::Unit || b == ValueType::Unit {
-                                    self.error(
-                                        "type_mismatch",
-                                        format!(
-                                            "cannot compare :{} and :{}",
-                                            a.as_keyword(),
-                                            b.as_keyword()
-                                        ),
-                                        *span,
-                                    );
-                                }
-                            }
+                        if matches!(lt, InferredType::Known(ValueType::Unit))
+                            || matches!(rt, InferredType::Known(ValueType::Unit))
+                        {
+                            self.error(
+                                "type_mismatch",
+                                "cannot compare :unit values",
+                                *span,
+                            );
+                        } else if unify_inferred(&lt, &rt).is_none() {
+                            self.error(
+                                "type_mismatch",
+                                format!("cannot compare {} and {}", lt.display(), rt.display()),
+                                *span,
+                            );
                         }
                         InferredType::Known(ValueType::Bool)
                     }
                     BinaryOp::And | BinaryOp::Or => {
-                        self.expect_assignable(lt, ValueType::Bool, left.span(), "logical operand");
+                        self.expect_assignable(&lt, &ValueType::Bool, left.span(), "logical operand");
                         self.expect_assignable(
-                            rt,
-                            ValueType::Bool,
+                            &rt,
+                            &ValueType::Bool,
                             right.span(),
                             "logical operand",
                         );
@@ -624,13 +1834,32 @@ impl<'a> Verifier<'a> {
             }
             Expr::StrConcat { args, .. } => {
                 for arg in args {
-                    let ty = self.check_expr(arg, env, allow_capabilities);
-                    if ty == InferredType::Known(ValueType::Unit) {
-                        self.error(
-                            "type_mismatch",
-                            "cannot pass :unit value to (str ...)",
-                            arg.span(),
-                        );
+                    let ty = self.check_expr(arg, env, ctx, None);
+                    match &ty {
+                        InferredType::Known(v) if !v.is_displayable() => {
+                            self.error(
+                                "type_mismatch",
+                                format!(
+                                    "cannot pass {} value to (str ...); format compound values explicitly",
+                                    v.display_name()
+                                ),
+                                arg.span(),
+                            );
+                        }
+                        InferredType::UnknownList
+                        | InferredType::UnknownOption
+                        | InferredType::PartialResultOk(_)
+                        | InferredType::PartialResultErr(_) => {
+                            self.error(
+                                "type_mismatch",
+                                format!(
+                                    "cannot pass {} value to (str ...); format compound values explicitly",
+                                    ty.display()
+                                ),
+                                arg.span(),
+                            );
+                        }
+                        _ => {}
                     }
                 }
                 InferredType::Known(ValueType::String)
@@ -641,31 +1870,23 @@ impl<'a> Verifier<'a> {
                 else_expr,
                 span,
             } => {
-                let cond_ty = self.check_expr(cond, env, allow_capabilities);
-                self.expect_assignable(cond_ty, ValueType::Bool, cond.span(), "if condition");
-                let tt = self.check_expr(then_expr, env, allow_capabilities);
-                let et = self.check_expr(else_expr, env, allow_capabilities);
-                match (tt, et) {
-                    (InferredType::Error, _) | (_, InferredType::Error) => InferredType::Error,
-                    (InferredType::Any, other) | (other, InferredType::Any) => other,
-                    (InferredType::Known(a), InferredType::Known(b)) if a == b => {
-                        InferredType::Known(a)
-                    }
-                    (
-                        InferredType::Known(ValueType::Int),
-                        InferredType::Known(ValueType::Float),
-                    )
-                    | (
-                        InferredType::Known(ValueType::Float),
-                        InferredType::Known(ValueType::Int),
-                    ) => InferredType::Known(ValueType::Float),
-                    (InferredType::Known(a), InferredType::Known(b)) => {
+                let cond_ty = self.check_expr(cond, env, ctx, Some(&ValueType::Bool));
+                self.expect_assignable(&cond_ty, &ValueType::Bool, cond.span(), "if condition");
+                let tt = self.check_expr(then_expr, env, ctx, expected);
+                let else_exp = expected.or(match &tt {
+                    InferredType::Known(v) => Some(v),
+                    _ => None,
+                });
+                let et = self.check_expr(else_expr, env, ctx, else_exp);
+                match unify_inferred(&tt, &et) {
+                    Some(unified) => unified,
+                    None => {
                         self.error(
                             "type_mismatch",
                             format!(
-                                "if expression branches have incompatible types :{} and :{}",
-                                a.as_keyword(),
-                                b.as_keyword()
+                                "if expression branches have incompatible types {} and {}",
+                                tt.display(),
+                                et.display()
                             ),
                             *span,
                         );
@@ -678,18 +1899,21 @@ impl<'a> Verifier<'a> {
                 args,
                 span,
             } => {
-                if !allow_capabilities {
-                    self.error(
-                        "capability_in_pure_expr",
+                if !ctx.allow_capabilities {
+                    let msg = if let Some(fn_name) = ctx.enclosing_fn {
+                        format!(
+                            "capability '{capability}' cannot be called inside pure function '{fn_name}'; move side effects into an action"
+                        )
+                    } else {
                         format!(
                             "capability '{capability}' cannot be called inside pure expressions or views"
-                        ),
-                        *span,
-                    );
+                        )
+                    };
+                    self.error("capability_in_pure_expr", msg, *span);
                 }
                 let mut arg_types = Vec::with_capacity(args.len());
                 for arg in args {
-                    arg_types.push(self.check_expr(arg, env, allow_capabilities));
+                    arg_types.push(self.check_expr(arg, env, ctx, None));
                 }
                 let Some(sig) = lookup_capability(capability) else {
                     self.error(
@@ -733,39 +1957,1619 @@ impl<'a> Verifier<'a> {
                         *span,
                     );
                 } else {
-                    for (idx, (&actual, &expected)) in
+                    for (idx, (actual, expected_p)) in
                         arg_types.iter().zip(sig.params.iter()).enumerate()
                     {
                         self.expect_assignable(
                             actual,
-                            expected,
+                            expected_p,
                             args[idx].span(),
                             &format!("argument {} of capability '{capability}'", idx + 1),
                         );
                     }
                 }
-                InferredType::Known(sig.ret)
+                InferredType::Known(sig.ret.clone())
             }
-            Expr::CallUnknown { name, args, span } => {
+            Expr::Call { name, args, span } => {
+                self.check_call(name, args, *span, env, ctx, expected)
+            }
+        }
+    }
+
+    fn check_call(
+        &mut self,
+        name: &str,
+        args: &'a [Expr],
+        span: Span,
+        env: &HashMap<&'a str, InferredType>,
+        ctx: &CheckCtx<'_, 'a>,
+        expected: Option<&ValueType>,
+    ) -> InferredType {
+        if IMPURE_FORMS.contains(&name) {
+            self.error(
+                "impure_in_pure_expr",
+                format!(
+                    "impure form '{name}' is not allowed inside pure functions or expressions; only actions may mutate state or invoke capabilities"
+                ),
+                span,
+            );
+            for arg in args {
+                self.check_expr(arg, env, ctx, None);
+            }
+            return InferredType::Error;
+        }
+
+        if let Some(rec) = self.records_by_name.get(name) {
+            self.error(
+                "invalid_record_construction",
+                format!(
+                    "record '{}' must be constructed with named fields: ({} :field value ...)",
+                    rec.name, rec.name
+                ),
+                span,
+            );
+            for arg in args {
+                self.check_expr(arg, env, ctx, None);
+            }
+            return InferredType::Error;
+        }
+
+        if is_builtin_pure_fn(name) {
+            return self.check_builtin_pure_call(name, args, span, env, ctx, expected);
+        }
+
+        if let Some(fn_decl) = self.resolve_fn(name, ctx) {
+            if args.len() != fn_decl.params.len() {
                 self.error(
-                    "unknown_function",
+                    "function_arity_mismatch",
                     format!(
-                        "function '{name}' is not allowed; only built-in operators and declared capabilities may be called"
+                        "pure function '{name}' expects {} argument(s), got {}",
+                        fn_decl.params.len(),
+                        args.len()
                     ),
-                    *span,
+                    span,
                 );
                 for arg in args {
-                    self.check_expr(arg, env, allow_capabilities);
+                    self.check_expr(arg, env, ctx, None);
                 }
+            } else {
+                for (idx, (arg, param)) in args.iter().zip(fn_decl.params.iter()).enumerate() {
+                    let actual = self.check_expr(arg, env, ctx, Some(&param.ty));
+                    self.expect_assignable(
+                        &actual,
+                        &param.ty,
+                        arg.span(),
+                        &format!("argument {} of pure function '{name}'", idx + 1),
+                    );
+                }
+            }
+            return InferredType::Known(fn_decl.ret_ty.clone());
+        }
+
+        self.error(
+            "unknown_function",
+            format!(
+                "function '{name}' is not allowed; only built-in pure functions, declared (fn ...) pure functions, and declared capabilities may be called"
+            ),
+            span,
+        );
+        for arg in args {
+            self.check_expr(arg, env, ctx, None);
+        }
+        InferredType::Error
+    }
+
+    fn check_builtin_pure_call(
+        &mut self,
+        name: &str,
+        args: &'a [Expr],
+        span: Span,
+        env: &HashMap<&'a str, InferredType>,
+        ctx: &CheckCtx<'_, 'a>,
+        expected: Option<&ValueType>,
+    ) -> InferredType {
+        match name {
+            // --- Numeric ---
+            "abs" => {
+                if !self.check_arity(name, args, 1, span) {
+                    return InferredType::Error;
+                }
+                let t = self.check_expr(&args[0], env, ctx, expected);
+                match t {
+                    InferredType::Known(ValueType::Int) => InferredType::Known(ValueType::Int),
+                    InferredType::Known(ValueType::Float) => InferredType::Known(ValueType::Float),
+                    InferredType::Any | InferredType::Error => t,
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!("abs expects :int or :float, got {}", other.display()),
+                            args[0].span(),
+                        );
+                        InferredType::Error
+                    }
+                }
+            }
+            "min" | "max" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let a = self.check_expr(&args[0], env, ctx, expected);
+                let b = self.check_expr(&args[1], env, ctx, expected);
+                self.unify_numeric(&a, &b, span, name)
+            }
+            "clamp" => {
+                if !self.check_arity(name, args, 3, span) {
+                    return InferredType::Error;
+                }
+                let x = self.check_expr(&args[0], env, ctx, expected);
+                let lo = self.check_expr(&args[1], env, ctx, expected);
+                let hi = self.check_expr(&args[2], env, ctx, expected);
+                let ab = self.unify_numeric(&x, &lo, span, "clamp");
+                self.unify_numeric(&ab, &hi, span, "clamp")
+            }
+            "to-float" => {
+                if !self.check_arity(name, args, 1, span) {
+                    return InferredType::Error;
+                }
+                let t = self.check_expr(&args[0], env, ctx, None);
+                if !matches!(
+                    t,
+                    InferredType::Known(ValueType::Int | ValueType::Float)
+                        | InferredType::Any
+                        | InferredType::Error
+                ) {
+                    self.error(
+                        "type_mismatch",
+                        format!("to-float expects :int or :float, got {}", t.display()),
+                        args[0].span(),
+                    );
+                }
+                InferredType::Known(ValueType::Float)
+            }
+            "to-int" => {
+                if !self.check_arity(name, args, 1, span) {
+                    return InferredType::Error;
+                }
+                let t = self.check_expr(&args[0], env, ctx, None);
+                if !matches!(
+                    t,
+                    InferredType::Known(ValueType::Int | ValueType::Float)
+                        | InferredType::Any
+                        | InferredType::Error
+                ) {
+                    self.error(
+                        "type_mismatch",
+                        format!("to-int expects :int or :float, got {}", t.display()),
+                        args[0].span(),
+                    );
+                }
+                InferredType::Known(ValueType::Int)
+            }
+
+            // --- String ---
+            "trim" | "lower" | "upper" => {
+                if !self.check_arity(name, args, 1, span) {
+                    return InferredType::Error;
+                }
+                let t = self.check_expr(&args[0], env, ctx, Some(&ValueType::String));
+                self.expect_assignable(&t, &ValueType::String, args[0].span(), name);
+                InferredType::Known(ValueType::String)
+            }
+            "starts-with?" | "ends-with?" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let s = self.check_expr(&args[0], env, ctx, Some(&ValueType::String));
+                let p = self.check_expr(&args[1], env, ctx, Some(&ValueType::String));
+                self.expect_assignable(&s, &ValueType::String, args[0].span(), name);
+                self.expect_assignable(&p, &ValueType::String, args[1].span(), name);
+                InferredType::Known(ValueType::Bool)
+            }
+            "contains?" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let coll = self.check_expr(&args[0], env, ctx, None);
+                match coll {
+                    InferredType::Known(ValueType::String) => {
+                        let sub = self.check_expr(&args[1], env, ctx, Some(&ValueType::String));
+                        self.expect_assignable(&sub, &ValueType::String, args[1].span(), "contains?");
+                    }
+                    InferredType::Known(ValueType::List(elem)) => {
+                        let needle = self.check_expr(&args[1], env, ctx, Some(&elem));
+                        self.expect_assignable(&needle, &elem, args[1].span(), "contains?");
+                    }
+                    InferredType::UnknownList => {
+                        let _ = self.check_expr(&args[1], env, ctx, None);
+                    }
+                    InferredType::Any | InferredType::Error => {
+                        let _ = self.check_expr(&args[1], env, ctx, None);
+                    }
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "contains? expects :string or (list T) as first argument, got {}",
+                                other.display()
+                            ),
+                            args[0].span(),
+                        );
+                        let _ = self.check_expr(&args[1], env, ctx, None);
+                    }
+                }
+                InferredType::Known(ValueType::Bool)
+            }
+            "replace" => {
+                if !self.check_arity(name, args, 3, span) {
+                    return InferredType::Error;
+                }
+                for (i, a) in args.iter().enumerate() {
+                    let t = self.check_expr(a, env, ctx, Some(&ValueType::String));
+                    self.expect_assignable(
+                        &t,
+                        &ValueType::String,
+                        a.span(),
+                        &format!("argument {} of replace", i + 1),
+                    );
+                }
+                InferredType::Known(ValueType::String)
+            }
+            "split" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let s = self.check_expr(&args[0], env, ctx, Some(&ValueType::String));
+                let sep = self.check_expr(&args[1], env, ctx, Some(&ValueType::String));
+                self.expect_assignable(&s, &ValueType::String, args[0].span(), "split");
+                self.expect_assignable(&sep, &ValueType::String, args[1].span(), "split");
+                InferredType::Known(ValueType::List(Box::new(ValueType::String)))
+            }
+            "join" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let list_ty = ValueType::List(Box::new(ValueType::String));
+                let xs = self.check_expr(&args[0], env, ctx, Some(&list_ty));
+                let sep = self.check_expr(&args[1], env, ctx, Some(&ValueType::String));
+                self.expect_assignable(&xs, &list_ty, args[0].span(), "join");
+                self.expect_assignable(&sep, &ValueType::String, args[1].span(), "join");
+                InferredType::Known(ValueType::String)
+            }
+            "parse-int" => {
+                if !self.check_arity(name, args, 1, span) {
+                    return InferredType::Error;
+                }
+                let s = self.check_expr(&args[0], env, ctx, Some(&ValueType::String));
+                self.expect_assignable(&s, &ValueType::String, args[0].span(), "parse-int");
+                InferredType::Known(ValueType::Result {
+                    ok: Box::new(ValueType::Int),
+                    err: Box::new(ValueType::String),
+                })
+            }
+            "parse-float" => {
+                if !self.check_arity(name, args, 1, span) {
+                    return InferredType::Error;
+                }
+                let s = self.check_expr(&args[0], env, ctx, Some(&ValueType::String));
+                self.expect_assignable(&s, &ValueType::String, args[0].span(), "parse-float");
+                InferredType::Known(ValueType::Result {
+                    ok: Box::new(ValueType::Float),
+                    err: Box::new(ValueType::String),
+                })
+            }
+
+            // --- Polymorphic string / list ---
+            "len" | "empty?" => {
+                if !self.check_arity(name, args, 1, span) {
+                    return InferredType::Error;
+                }
+                let t = self.check_expr(&args[0], env, ctx, None);
+                if !matches!(
+                    t,
+                    InferredType::Known(ValueType::String | ValueType::List(_))
+                        | InferredType::UnknownList
+                        | InferredType::Any
+                        | InferredType::Error
+                ) {
+                    self.error(
+                        "type_mismatch",
+                        format!("{name} expects :string or (list T), got {}", t.display()),
+                        args[0].span(),
+                    );
+                }
+                if name == "len" {
+                    InferredType::Known(ValueType::Int)
+                } else {
+                    InferredType::Known(ValueType::Bool)
+                }
+            }
+
+            // --- List structural operations ---
+            "first" | "last" => {
+                if !self.check_arity(name, args, 1, span) {
+                    return InferredType::Error;
+                }
+                let exp_list = match expected {
+                    Some(ValueType::Option(inner)) => Some(ValueType::List(inner.clone())),
+                    _ => None,
+                };
+                let xs = self.check_expr(&args[0], env, ctx, exp_list.as_ref());
+                match xs {
+                    InferredType::Known(ValueType::List(elem)) => {
+                        InferredType::Known(ValueType::Option(elem))
+                    }
+                    InferredType::UnknownList => InferredType::UnknownOption,
+                    InferredType::Any => InferredType::Any,
+                    InferredType::Error => InferredType::Error,
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!("{name} expects (list T), got {}", other.display()),
+                            args[0].span(),
+                        );
+                        InferredType::Error
+                    }
+                }
+            }
+            "nth" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let exp_list = match expected {
+                    Some(ValueType::Option(inner)) => Some(ValueType::List(inner.clone())),
+                    _ => None,
+                };
+                let xs = self.check_expr(&args[0], env, ctx, exp_list.as_ref());
+                let idx = self.check_expr(&args[1], env, ctx, Some(&ValueType::Int));
+                self.expect_assignable(&idx, &ValueType::Int, args[1].span(), "nth index");
+                match xs {
+                    InferredType::Known(ValueType::List(elem)) => {
+                        InferredType::Known(ValueType::Option(elem))
+                    }
+                    InferredType::UnknownList => InferredType::UnknownOption,
+                    InferredType::Any => InferredType::Any,
+                    InferredType::Error => InferredType::Error,
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!("nth expects (list T), got {}", other.display()),
+                            args[0].span(),
+                        );
+                        InferredType::Error
+                    }
+                }
+            }
+            "append" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let xs = self.check_expr(&args[0], env, ctx, expected);
+                match xs {
+                    InferredType::Known(ValueType::List(elem)) => {
+                        let item = self.check_expr(&args[1], env, ctx, Some(&elem));
+                        self.expect_assignable(&item, &elem, args[1].span(), "append item");
+                        InferredType::Known(ValueType::List(elem))
+                    }
+                    InferredType::UnknownList => {
+                        let exp_elem = match expected {
+                            Some(ValueType::List(e)) => Some(e.as_ref()),
+                            _ => None,
+                        };
+                        let item = self.check_expr(&args[1], env, ctx, exp_elem);
+                        match item.into_known(exp_elem) {
+                            Some(t) => InferredType::Known(ValueType::List(Box::new(t))),
+                            None => InferredType::UnknownList,
+                        }
+                    }
+                    InferredType::Any => {
+                        let _ = self.check_expr(&args[1], env, ctx, None);
+                        InferredType::Any
+                    }
+                    InferredType::Error => {
+                        let _ = self.check_expr(&args[1], env, ctx, None);
+                        InferredType::Error
+                    }
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!("append expects (list T) as first argument, got {}", other.display()),
+                            args[0].span(),
+                        );
+                        let _ = self.check_expr(&args[1], env, ctx, None);
+                        InferredType::Error
+                    }
+                }
+            }
+            "concat" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let a = self.check_expr(&args[0], env, ctx, expected);
+                let b_exp = expected.or(match &a {
+                    InferredType::Known(v) => Some(v),
+                    _ => None,
+                });
+                let b = self.check_expr(&args[1], env, ctx, b_exp);
+                if !matches!(
+                    a,
+                    InferredType::Known(ValueType::List(_))
+                        | InferredType::UnknownList
+                        | InferredType::Any
+                        | InferredType::Error
+                ) {
+                    self.error(
+                        "type_mismatch",
+                        format!("concat expects (list T), got {}", a.display()),
+                        args[0].span(),
+                    );
+                    return InferredType::Error;
+                }
+                if !matches!(
+                    b,
+                    InferredType::Known(ValueType::List(_))
+                        | InferredType::UnknownList
+                        | InferredType::Any
+                        | InferredType::Error
+                ) {
+                    self.error(
+                        "type_mismatch",
+                        format!("concat expects (list T), got {}", b.display()),
+                        args[1].span(),
+                    );
+                    return InferredType::Error;
+                }
+                match unify_inferred(&a, &b) {
+                    Some(u) => u,
+                    None => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "concat requires two lists of the same element type, got {} and {}",
+                                a.display(),
+                                b.display()
+                            ),
+                            span,
+                        );
+                        InferredType::Error
+                    }
+                }
+            }
+            "reverse" => {
+                if !self.check_arity(name, args, 1, span) {
+                    return InferredType::Error;
+                }
+                let xs = self.check_expr(&args[0], env, ctx, expected);
+                if !matches!(
+                    xs,
+                    InferredType::Known(ValueType::List(_))
+                        | InferredType::UnknownList
+                        | InferredType::Any
+                        | InferredType::Error
+                ) {
+                    self.error(
+                        "type_mismatch",
+                        format!("reverse expects (list T), got {}", xs.display()),
+                        args[0].span(),
+                    );
+                    return InferredType::Error;
+                }
+                xs
+            }
+            "take" | "drop" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let xs = self.check_expr(&args[0], env, ctx, expected);
+                let n = self.check_expr(&args[1], env, ctx, Some(&ValueType::Int));
+                self.expect_assignable(&n, &ValueType::Int, args[1].span(), &format!("{name} count"));
+                if !matches!(
+                    xs,
+                    InferredType::Known(ValueType::List(_))
+                        | InferredType::UnknownList
+                        | InferredType::Any
+                        | InferredType::Error
+                ) {
+                    self.error(
+                        "type_mismatch",
+                        format!("{name} expects (list T), got {}", xs.display()),
+                        args[0].span(),
+                    );
+                    return InferredType::Error;
+                }
+                xs
+            }
+
+            // --- Higher-order pure list operations ---
+            "map" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let xs = self.check_expr(&args[0], env, ctx, None);
+                let Some(elem_ty) = self.extract_list_elem(&xs, args[0].span(), "map") else {
+                    return InferredType::Error;
+                };
+                let exp_out_elem = match expected {
+                    Some(ValueType::List(inner)) => Some(inner.as_ref()),
+                    _ => None,
+                };
+                let out_elem = self.check_unary_callback(
+                    &args[1],
+                    &elem_ty,
+                    exp_out_elem,
+                    env,
+                    ctx,
+                    "map",
+                );
+                match out_elem.into_known(exp_out_elem) {
+                    Some(t) => InferredType::Known(ValueType::List(Box::new(t))),
+                    None => InferredType::UnknownList,
+                }
+            }
+            "filter" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let xs = self.check_expr(&args[0], env, ctx, expected);
+                let Some(elem_ty) = self.extract_list_elem(&xs, args[0].span(), "filter") else {
+                    return InferredType::Error;
+                };
+                let pred_ret = self.check_unary_callback(
+                    &args[1],
+                    &elem_ty,
+                    Some(&ValueType::Bool),
+                    env,
+                    ctx,
+                    "filter",
+                );
+                self.expect_assignable(
+                    &pred_ret,
+                    &ValueType::Bool,
+                    args[1].span(),
+                    "filter predicate return type",
+                );
+                match elem_ty {
+                    InferredType::Known(t) => InferredType::Known(ValueType::List(Box::new(t))),
+                    _ => InferredType::UnknownList,
+                }
+            }
+            "find" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let exp_list = match expected {
+                    Some(ValueType::Option(inner)) => Some(ValueType::List(inner.clone())),
+                    _ => None,
+                };
+                let xs = self.check_expr(&args[0], env, ctx, exp_list.as_ref());
+                let Some(elem_ty) = self.extract_list_elem(&xs, args[0].span(), "find") else {
+                    return InferredType::Error;
+                };
+                let pred_ret = self.check_unary_callback(
+                    &args[1],
+                    &elem_ty,
+                    Some(&ValueType::Bool),
+                    env,
+                    ctx,
+                    "find",
+                );
+                self.expect_assignable(
+                    &pred_ret,
+                    &ValueType::Bool,
+                    args[1].span(),
+                    "find predicate return type",
+                );
+                match elem_ty {
+                    InferredType::Known(t) => InferredType::Known(ValueType::Option(Box::new(t))),
+                    _ => InferredType::UnknownOption,
+                }
+            }
+            "any?" | "all?" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let xs = self.check_expr(&args[0], env, ctx, None);
+                let Some(elem_ty) = self.extract_list_elem(&xs, args[0].span(), name) else {
+                    return InferredType::Error;
+                };
+                let pred_ret = self.check_unary_callback(
+                    &args[1],
+                    &elem_ty,
+                    Some(&ValueType::Bool),
+                    env,
+                    ctx,
+                    name,
+                );
+                self.expect_assignable(
+                    &pred_ret,
+                    &ValueType::Bool,
+                    args[1].span(),
+                    &format!("{name} predicate return type"),
+                );
+                InferredType::Known(ValueType::Bool)
+            }
+            "sort-by" | "sort-by-desc" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let xs = self.check_expr(&args[0], env, ctx, expected);
+                let Some(elem_ty) = self.extract_list_elem(&xs, args[0].span(), name) else {
+                    return InferredType::Error;
+                };
+                let key_ty = self.check_unary_callback(&args[1], &elem_ty, None, env, ctx, name);
+                if let InferredType::Known(ref kt) = key_ty
+                    && !kt.is_comparable()
+                {
+                    self.error(
+                        "type_mismatch",
+                        format!(
+                            "{name} key function must return a comparable type (:int, :float, :bool, or :string), got {}",
+                            kt.display_name()
+                        ),
+                        args[1].span(),
+                    );
+                }
+                match elem_ty {
+                    InferredType::Known(t) => InferredType::Known(ValueType::List(Box::new(t))),
+                    _ => InferredType::UnknownList,
+                }
+            }
+            "fold" => {
+                if !self.check_arity(name, args, 3, span) {
+                    return InferredType::Error;
+                }
+                let xs = self.check_expr(&args[0], env, ctx, None);
+                let Some(elem_ty) = self.extract_list_elem(&xs, args[0].span(), "fold") else {
+                    let _ = self.check_expr(&args[1], env, ctx, expected);
+                    return InferredType::Error;
+                };
+                let init_ty = self.check_expr(&args[1], env, ctx, expected);
+                let step_exp = expected.or(match &init_ty {
+                    InferredType::Known(v) => Some(v),
+                    _ => None,
+                });
+                let ret_ty = self.check_binary_callback(
+                    &args[2],
+                    &init_ty,
+                    &elem_ty,
+                    step_exp,
+                    env,
+                    ctx,
+                    "fold",
+                );
+                match unify_inferred(&init_ty, &ret_ty) {
+                    Some(u) => u,
+                    None => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "fold callback must return the accumulator type {}, got {}",
+                                init_ty.display(),
+                                ret_ty.display()
+                            ),
+                            args[2].span(),
+                        );
+                        InferredType::Error
+                    }
+                }
+            }
+
+            // --- Option & Result helpers ---
+            "is-ok" | "is-err" => {
+                if !self.check_arity(name, args, 1, span) {
+                    return InferredType::Error;
+                }
+                let r = self.check_expr(&args[0], env, ctx, None);
+                if !matches!(
+                    r,
+                    InferredType::Known(ValueType::Result { .. })
+                        | InferredType::PartialResultOk(_)
+                        | InferredType::PartialResultErr(_)
+                        | InferredType::Any
+                        | InferredType::Error
+                ) {
+                    self.error(
+                        "type_mismatch",
+                        format!("{name} expects (result T E), got {}", r.display()),
+                        args[0].span(),
+                    );
+                }
+                InferredType::Known(ValueType::Bool)
+            }
+            "is-some" | "is-none" => {
+                if !self.check_arity(name, args, 1, span) {
+                    return InferredType::Error;
+                }
+                let o = self.check_expr(&args[0], env, ctx, None);
+                if !matches!(
+                    o,
+                    InferredType::Known(ValueType::Option(_))
+                        | InferredType::UnknownOption
+                        | InferredType::Any
+                        | InferredType::Error
+                ) {
+                    self.error(
+                        "type_mismatch",
+                        format!("{name} expects (option T), got {}", o.display()),
+                        args[0].span(),
+                    );
+                }
+                InferredType::Known(ValueType::Bool)
+            }
+            "unwrap-or" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let container = self.check_expr(&args[0], env, ctx, None);
+                match container {
+                    InferredType::Known(ValueType::Option(inner)) => {
+                        let def = self.check_expr(&args[1], env, ctx, Some(&inner));
+                        self.expect_assignable(&def, &inner, args[1].span(), "unwrap-or default");
+                        InferredType::Known(*inner)
+                    }
+                    InferredType::Known(ValueType::Result { ok, .. }) => {
+                        let def = self.check_expr(&args[1], env, ctx, Some(&ok));
+                        self.expect_assignable(&def, &ok, args[1].span(), "unwrap-or default");
+                        InferredType::Known(*ok)
+                    }
+                    InferredType::UnknownOption | InferredType::PartialResultErr(_) => {
+                        self.check_expr(&args[1], env, ctx, expected)
+                    }
+                    InferredType::PartialResultOk(ok_inf) => {
+                        let exp_def = expected.or_else(|| match ok_inf.as_ref() {
+                            InferredType::Known(v) => Some(v),
+                            _ => None,
+                        });
+                        let def = self.check_expr(&args[1], env, ctx, exp_def);
+                        match unify_inferred(&ok_inf, &def) {
+                            Some(u) => u,
+                            None => {
+                                self.error(
+                                    "type_mismatch",
+                                    format!(
+                                        "unwrap-or default type {} does not match {}",
+                                        def.display(),
+                                        ok_inf.display()
+                                    ),
+                                    args[1].span(),
+                                );
+                                InferredType::Error
+                            }
+                        }
+                    }
+                    InferredType::Any => self.check_expr(&args[1], env, ctx, expected),
+                    InferredType::Error => {
+                        let _ = self.check_expr(&args[1], env, ctx, expected);
+                        InferredType::Error
+                    }
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "unwrap-or expects (option T) or (result T E), got {}",
+                                other.display()
+                            ),
+                            args[0].span(),
+                        );
+                        let _ = self.check_expr(&args[1], env, ctx, expected);
+                        InferredType::Error
+                    }
+                }
+            }
+            "map-ok" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let r = self.check_expr(&args[0], env, ctx, None);
+                let (exp_ok, exp_err) = match expected {
+                    Some(ValueType::Result { ok, err }) => (Some(ok.as_ref()), Some(err.as_ref())),
+                    _ => (None, None),
+                };
+                match r {
+                    InferredType::Known(ValueType::Result { ok, err }) => {
+                        let new_ok = self.check_unary_callback(
+                            &args[1],
+                            &InferredType::Known(*ok),
+                            exp_ok,
+                            env,
+                            ctx,
+                            "map-ok",
+                        );
+                        match new_ok.into_known(exp_ok) {
+                            Some(ok_t) => InferredType::Known(ValueType::Result {
+                                ok: Box::new(ok_t),
+                                err,
+                            }),
+                            None => InferredType::PartialResultErr(Box::new(InferredType::Known(*err))),
+                        }
+                    }
+                    InferredType::PartialResultOk(ok_inf) => {
+                        let new_ok = self.check_unary_callback(
+                            &args[1],
+                            &ok_inf,
+                            exp_ok,
+                            env,
+                            ctx,
+                            "map-ok",
+                        );
+                        if let (Some(ok_t), Some(err_t)) = (new_ok.clone().into_known(exp_ok), exp_err) {
+                            InferredType::Known(ValueType::Result {
+                                ok: Box::new(ok_t),
+                                err: Box::new(err_t.clone()),
+                            })
+                        } else {
+                            InferredType::PartialResultOk(Box::new(new_ok))
+                        }
+                    }
+                    InferredType::PartialResultErr(err_inf) => {
+                        let _ = self.check_unary_callback(
+                            &args[1],
+                            &InferredType::Any,
+                            exp_ok,
+                            env,
+                            ctx,
+                            "map-ok",
+                        );
+                        InferredType::PartialResultErr(err_inf)
+                    }
+                    InferredType::Error => InferredType::Error,
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!("map-ok expects (result T E), got {}", other.display()),
+                            args[0].span(),
+                        );
+                        InferredType::Error
+                    }
+                }
+            }
+            "map-err" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let r = self.check_expr(&args[0], env, ctx, None);
+                let (exp_ok, exp_err) = match expected {
+                    Some(ValueType::Result { ok, err }) => (Some(ok.as_ref()), Some(err.as_ref())),
+                    _ => (None, None),
+                };
+                match r {
+                    InferredType::Known(ValueType::Result { ok, err }) => {
+                        let new_err = self.check_unary_callback(
+                            &args[1],
+                            &InferredType::Known(*err),
+                            exp_err,
+                            env,
+                            ctx,
+                            "map-err",
+                        );
+                        match new_err.into_known(exp_err) {
+                            Some(err_t) => InferredType::Known(ValueType::Result {
+                                ok,
+                                err: Box::new(err_t),
+                            }),
+                            None => InferredType::PartialResultOk(Box::new(InferredType::Known(*ok))),
+                        }
+                    }
+                    InferredType::PartialResultErr(err_inf) => {
+                        let new_err = self.check_unary_callback(
+                            &args[1],
+                            &err_inf,
+                            exp_err,
+                            env,
+                            ctx,
+                            "map-err",
+                        );
+                        if let (Some(ok_t), Some(err_t)) = (exp_ok, new_err.clone().into_known(exp_err)) {
+                            InferredType::Known(ValueType::Result {
+                                ok: Box::new(ok_t.clone()),
+                                err: Box::new(err_t),
+                            })
+                        } else {
+                            InferredType::PartialResultErr(Box::new(new_err))
+                        }
+                    }
+                    InferredType::PartialResultOk(ok_inf) => {
+                        let _ = self.check_unary_callback(
+                            &args[1],
+                            &InferredType::Any,
+                            exp_err,
+                            env,
+                            ctx,
+                            "map-err",
+                        );
+                        InferredType::PartialResultOk(ok_inf)
+                    }
+                    InferredType::Error => InferredType::Error,
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!("map-err expects (result T E), got {}", other.display()),
+                            args[0].span(),
+                        );
+                        InferredType::Error
+                    }
+                }
+            }
+            "map-some" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let o = self.check_expr(&args[0], env, ctx, None);
+                let exp_inner = match expected {
+                    Some(ValueType::Option(inner)) => Some(inner.as_ref()),
+                    _ => None,
+                };
+                match o {
+                    InferredType::Known(ValueType::Option(inner)) => {
+                        let out = self.check_unary_callback(
+                            &args[1],
+                            &InferredType::Known(*inner),
+                            exp_inner,
+                            env,
+                            ctx,
+                            "map-some",
+                        );
+                        match out.into_known(exp_inner) {
+                            Some(t) => InferredType::Known(ValueType::Option(Box::new(t))),
+                            None => InferredType::UnknownOption,
+                        }
+                    }
+                    InferredType::UnknownOption => {
+                        let out = self.check_unary_callback(
+                            &args[1],
+                            &InferredType::Any,
+                            exp_inner,
+                            env,
+                            ctx,
+                            "map-some",
+                        );
+                        match out.into_known(exp_inner) {
+                            Some(t) => InferredType::Known(ValueType::Option(Box::new(t))),
+                            None => InferredType::UnknownOption,
+                        }
+                    }
+                    InferredType::Error => InferredType::Error,
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!("map-some expects (option T), got {}", other.display()),
+                            args[0].span(),
+                        );
+                        InferredType::Error
+                    }
+                }
+            }
+            "and-then" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let src = self.check_expr(&args[0], env, ctx, None);
+                match src {
+                    InferredType::Known(ValueType::Result { ok, err }) => {
+                        let cb_ret = self.check_unary_callback(
+                            &args[1],
+                            &InferredType::Known(*ok),
+                            expected,
+                            env,
+                            ctx,
+                            "and-then",
+                        );
+                        match cb_ret {
+                            InferredType::Known(ValueType::Result {
+                                ok: next_ok,
+                                err: next_err,
+                            }) => {
+                                if *next_err != *err {
+                                    self.error(
+                                        "type_mismatch",
+                                        format!(
+                                            "and-then callback error type {} must match input error type {}",
+                                            next_err.display_name(),
+                                            err.display_name()
+                                        ),
+                                        args[1].span(),
+                                    );
+                                }
+                                InferredType::Known(ValueType::Result {
+                                    ok: next_ok,
+                                    err,
+                                })
+                            }
+                            InferredType::PartialResultOk(next_ok) => {
+                                let exp_ok = match expected {
+                                    Some(ValueType::Result { ok, .. }) => Some(ok.as_ref()),
+                                    _ => None,
+                                };
+                                match next_ok.into_known(exp_ok) {
+                                    Some(ok_t) => InferredType::Known(ValueType::Result {
+                                        ok: Box::new(ok_t),
+                                        err,
+                                    }),
+                                    None => InferredType::PartialResultErr(Box::new(
+                                        InferredType::Known(*err),
+                                    )),
+                                }
+                            }
+                            InferredType::PartialResultErr(next_err) => {
+                                self.expect_assignable(
+                                    &next_err,
+                                    &err,
+                                    args[1].span(),
+                                    "and-then callback error type",
+                                );
+                                InferredType::PartialResultErr(Box::new(InferredType::Known(*err)))
+                            }
+                            InferredType::Error => InferredType::Error,
+                            other => {
+                                self.error(
+                                    "type_mismatch",
+                                    format!(
+                                        "and-then on (result T E) requires callback returning (result U E), got {}",
+                                        other.display()
+                                    ),
+                                    args[1].span(),
+                                );
+                                InferredType::Error
+                            }
+                        }
+                    }
+                    InferredType::Known(ValueType::Option(inner)) => {
+                        let cb_ret = self.check_unary_callback(
+                            &args[1],
+                            &InferredType::Known(*inner),
+                            expected,
+                            env,
+                            ctx,
+                            "and-then",
+                        );
+                        match cb_ret {
+                            InferredType::Known(ValueType::Option(_))
+                            | InferredType::UnknownOption
+                            | InferredType::Error => cb_ret,
+                            other => {
+                                self.error(
+                                    "type_mismatch",
+                                    format!(
+                                        "and-then on (option T) requires callback returning (option U), got {}",
+                                        other.display()
+                                    ),
+                                    args[1].span(),
+                                );
+                                InferredType::Error
+                            }
+                        }
+                    }
+                    InferredType::UnknownOption => {
+                        self.check_unary_callback(&args[1], &InferredType::Any, expected, env, ctx, "and-then")
+                    }
+                    InferredType::PartialResultOk(ok_inf) => {
+                        self.check_unary_callback(&args[1], &ok_inf, expected, env, ctx, "and-then")
+                    }
+                    InferredType::PartialResultErr(err_inf) => {
+                        let _ = self.check_unary_callback(&args[1], &InferredType::Any, expected, env, ctx, "and-then");
+                        InferredType::PartialResultErr(err_inf)
+                    }
+                    InferredType::Error => InferredType::Error,
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "and-then expects (result T E) or (option T), got {}",
+                                other.display()
+                            ),
+                            args[0].span(),
+                        );
+                        InferredType::Error
+                    }
+                }
+            }
+            _ => unreachable!("handled all builtin pure functions"),
+        }
+    }
+
+    fn check_arity(&mut self, name: &str, args: &'a [Expr], expected: usize, span: Span) -> bool {
+        if args.len() != expected {
+            self.error(
+                "function_arity_mismatch",
+                format!(
+                    "pure function '{name}' expects {expected} argument(s), got {}",
+                    args.len()
+                ),
+                span,
+            );
+            false
+        } else {
+            true
+        }
+    }
+
+    fn extract_list_elem(
+        &mut self,
+        ty: &InferredType,
+        span: Span,
+        fn_name: &str,
+    ) -> Option<InferredType> {
+        match ty {
+            InferredType::Known(ValueType::List(elem)) => Some(InferredType::Known((**elem).clone())),
+            InferredType::UnknownList => Some(InferredType::Any),
+            InferredType::Any => Some(InferredType::Any),
+            InferredType::Error => None,
+            other => {
+                self.error(
+                    "type_mismatch",
+                    format!("{fn_name} expects (list T) as first argument, got {}", other.display()),
+                    span,
+                );
+                None
+            }
+        }
+    }
+
+    fn check_unary_callback(
+        &mut self,
+        cb: &'a Expr,
+        param_ty: &InferredType,
+        expected_ret: Option<&ValueType>,
+        env: &HashMap<&'a str, InferredType>,
+        ctx: &CheckCtx<'_, 'a>,
+        hof_name: &str,
+    ) -> InferredType {
+        let pure_ctx = CheckCtx {
+            screen_fns: ctx.screen_fns,
+            allow_capabilities: false,
+            enclosing_fn: ctx.enclosing_fn,
+            forbidden_states: ctx.forbidden_states,
+        };
+        match cb {
+            Expr::Lambda { params, body, span } => {
+                if params.len() != 1 {
+                    self.error(
+                        "function_arity_mismatch",
+                        format!(
+                            "callback passed to '{hof_name}' must accept 1 parameter, got {}",
+                            params.len()
+                        ),
+                        *span,
+                    );
+                    return InferredType::Error;
+                }
+                let p = &params[0];
+                let effective_ty = match &p.ty {
+                    Some(ann) => {
+                        self.verify_value_type(ann, p.span, false, "lambda parameter");
+                        self.expect_assignable(
+                            param_ty,
+                            ann,
+                            p.span,
+                            &format!("lambda parameter '{}' in '{hof_name}'", p.name),
+                        );
+                        InferredType::Known(ann.clone())
+                    }
+                    None => param_ty.clone(),
+                };
+                let mut body_env = env.clone();
+                body_env.insert(p.name.as_str(), effective_ty);
+                self.check_expr(body, &body_env, &pure_ctx, expected_ret)
+            }
+            Expr::Var(fn_name, span) => {
+                let Some(f_decl) = self.resolve_fn(fn_name, ctx) else {
+                    self.error(
+                        "invalid_hof_callback",
+                        format!(
+                            "'{hof_name}' callback must be an inline pure lambda (fn [x] ...) or a declared pure function name, got '{fn_name}'"
+                        ),
+                        *span,
+                    );
+                    return InferredType::Error;
+                };
+                if f_decl.params.len() != 1 {
+                    self.error(
+                        "function_arity_mismatch",
+                        format!(
+                            "pure function '{fn_name}' passed to '{hof_name}' must take 1 parameter, takes {}",
+                            f_decl.params.len()
+                        ),
+                        *span,
+                    );
+                    return InferredType::Error;
+                }
+                self.expect_assignable(
+                    param_ty,
+                    &f_decl.params[0].ty,
+                    *span,
+                    &format!("callback '{fn_name}' parameter in '{hof_name}'"),
+                );
+                InferredType::Known(f_decl.ret_ty.clone())
+            }
+            other => {
+                self.error(
+                    "invalid_hof_callback",
+                    format!(
+                        "'{hof_name}' callback must be an inline pure lambda (fn [x] ...) or a declared pure function name"
+                    ),
+                    other.span(),
+                );
                 InferredType::Error
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_binary_callback(
+        &mut self,
+        cb: &'a Expr,
+        param1_ty: &InferredType,
+        param2_ty: &InferredType,
+        expected_ret: Option<&ValueType>,
+        env: &HashMap<&'a str, InferredType>,
+        ctx: &CheckCtx<'_, 'a>,
+        hof_name: &str,
+    ) -> InferredType {
+        let pure_ctx = CheckCtx {
+            screen_fns: ctx.screen_fns,
+            allow_capabilities: false,
+            enclosing_fn: ctx.enclosing_fn,
+            forbidden_states: ctx.forbidden_states,
+        };
+        match cb {
+            Expr::Lambda { params, body, span } => {
+                if params.len() != 2 {
+                    self.error(
+                        "function_arity_mismatch",
+                        format!(
+                            "callback passed to '{hof_name}' must accept 2 parameters [acc item], got {}",
+                            params.len()
+                        ),
+                        *span,
+                    );
+                    return InferredType::Error;
+                }
+                let mut body_env = env.clone();
+                for (p, expected_p) in params.iter().zip([param1_ty, param2_ty]) {
+                    let effective = match &p.ty {
+                        Some(ann) => {
+                            self.verify_value_type(ann, p.span, false, "lambda parameter");
+                            self.expect_assignable(
+                                expected_p,
+                                ann,
+                                p.span,
+                                &format!("lambda parameter '{}' in '{hof_name}'", p.name),
+                            );
+                            InferredType::Known(ann.clone())
+                        }
+                        None => expected_p.clone(),
+                    };
+                    body_env.insert(p.name.as_str(), effective);
+                }
+                self.check_expr(body, &body_env, &pure_ctx, expected_ret)
+            }
+            Expr::Var(fn_name, span) => {
+                let Some(f_decl) = self.resolve_fn(fn_name, ctx) else {
+                    self.error(
+                        "invalid_hof_callback",
+                        format!(
+                            "'{hof_name}' callback must be an inline pure lambda (fn [acc item] ...) or a declared pure function name, got '{fn_name}'"
+                        ),
+                        *span,
+                    );
+                    return InferredType::Error;
+                };
+                if f_decl.params.len() != 2 {
+                    self.error(
+                        "function_arity_mismatch",
+                        format!(
+                            "pure function '{fn_name}' passed to '{hof_name}' must take 2 parameters, takes {}",
+                            f_decl.params.len()
+                        ),
+                        *span,
+                    );
+                    return InferredType::Error;
+                }
+                self.expect_assignable(
+                    param1_ty,
+                    &f_decl.params[0].ty,
+                    *span,
+                    &format!("first parameter of callback '{fn_name}' in '{hof_name}'"),
+                );
+                self.expect_assignable(
+                    param2_ty,
+                    &f_decl.params[1].ty,
+                    *span,
+                    &format!("second parameter of callback '{fn_name}' in '{hof_name}'"),
+                );
+                InferredType::Known(f_decl.ret_ty.clone())
+            }
+            other => {
+                self.error(
+                    "invalid_hof_callback",
+                    format!(
+                        "'{hof_name}' callback must be an inline pure lambda (fn [acc item] ...) or a declared pure function name"
+                    ),
+                    other.span(),
+                );
+                InferredType::Error
+            }
+        }
+    }
+
+    fn check_pattern(
+        &mut self,
+        pattern: &'a Pattern,
+        scrut_ty: &InferredType,
+        arm_env: &mut HashMap<&'a str, InferredType>,
+        tracker: &mut ExhaustivenessTracker<'a>,
+    ) {
+        if tracker.has_catch_all {
+            self.warning(
+                "unreachable_match_arm",
+                "unreachable match arm after wildcard or catch-all binding",
+                pattern.span(),
+            );
+        }
+
+        match pattern {
+            Pattern::Wildcard(_) => {
+                tracker.has_catch_all = true;
+            }
+            Pattern::Binding(name, _) => {
+                tracker.has_catch_all = true;
+                arm_env.insert(name.as_str(), scrut_ty.clone());
+            }
+            Pattern::Int(_, span) => {
+                self.expect_assignable(scrut_ty, &ValueType::Int, *span, "integer match pattern");
+            }
+            Pattern::Bool(b, span) => {
+                self.expect_assignable(scrut_ty, &ValueType::Bool, *span, "boolean match pattern");
+                if *b {
+                    tracker.covered_true = true;
+                } else {
+                    tracker.covered_false = true;
+                }
+            }
+            Pattern::Str(_, span) => {
+                self.expect_assignable(scrut_ty, &ValueType::String, *span, "string match pattern");
+            }
+            Pattern::None(span) => {
+                if !matches!(
+                    scrut_ty,
+                    InferredType::Known(ValueType::Option(_))
+                        | InferredType::UnknownOption
+                        | InferredType::Any
+                        | InferredType::Error
+                ) {
+                    self.error(
+                        "type_mismatch",
+                        format!(
+                            "none pattern requires (option T) scrutinee, got {}",
+                            scrut_ty.display()
+                        ),
+                        *span,
+                    );
+                }
+                tracker.covered_none = true;
+            }
+            Pattern::Some { inner, span } => {
+                let payload_ty = match scrut_ty {
+                    InferredType::Known(ValueType::Option(t)) => InferredType::Known((**t).clone()),
+                    InferredType::UnknownOption | InferredType::Any => InferredType::Any,
+                    InferredType::Error => InferredType::Error,
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "(some ...) pattern requires (option T) scrutinee, got {}",
+                                other.display()
+                            ),
+                            *span,
+                        );
+                        InferredType::Error
+                    }
+                };
+                tracker.covered_some = true;
+                if let Some(name) = inner.binding_name() {
+                    arm_env.insert(name, payload_ty);
+                }
+            }
+            Pattern::Ok { inner, span } => {
+                let payload_ty = match scrut_ty {
+                    InferredType::Known(ValueType::Result { ok, .. }) => {
+                        InferredType::Known((**ok).clone())
+                    }
+                    InferredType::PartialResultOk(ok) => (**ok).clone(),
+                    InferredType::PartialResultErr(_) | InferredType::Any => InferredType::Any,
+                    InferredType::Error => InferredType::Error,
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "(ok ...) pattern requires (result T E) scrutinee, got {}",
+                                other.display()
+                            ),
+                            *span,
+                        );
+                        InferredType::Error
+                    }
+                };
+                tracker.covered_ok = true;
+                if let Some(name) = inner.binding_name() {
+                    arm_env.insert(name, payload_ty);
+                }
+            }
+            Pattern::Err { inner, span } => {
+                let payload_ty = match scrut_ty {
+                    InferredType::Known(ValueType::Result { err, .. }) => {
+                        InferredType::Known((**err).clone())
+                    }
+                    InferredType::PartialResultErr(err) => (**err).clone(),
+                    InferredType::PartialResultOk(_) | InferredType::Any => InferredType::Any,
+                    InferredType::Error => InferredType::Error,
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "(err ...) pattern requires (result T E) scrutinee, got {}",
+                                other.display()
+                            ),
+                            *span,
+                        );
+                        InferredType::Error
+                    }
+                };
+                tracker.covered_err = true;
+                if let Some(name) = inner.binding_name() {
+                    arm_env.insert(name, payload_ty);
+                }
+            }
+            Pattern::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+                span,
+            } => {
+                let Some(en) = self.enums_by_name.get(enum_name.as_str()).copied() else {
+                    self.error(
+                        "unknown_enum",
+                        format!("unknown enum '{enum_name}' in match pattern"),
+                        *span,
+                    );
+                    return;
+                };
+                match scrut_ty {
+                    InferredType::Known(ValueType::Named(n)) if n == enum_name => {}
+                    InferredType::Any | InferredType::Error => {}
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "pattern '{enum_name}/{variant}' does not match scrutinee of type {}",
+                                other.display()
+                            ),
+                            *span,
+                        );
+                    }
+                }
+                let Some(v_decl) = en.find_variant(variant) else {
+                    self.error(
+                        "unknown_enum_variant",
+                        format!("enum '{enum_name}' has no variant '{variant}'"),
+                        *span,
+                    );
+                    return;
+                };
+                tracker.covered_variants.insert(v_decl.name.as_str());
+                match (&v_decl.payload, payload) {
+                    (None, None) => {}
+                    (None, Some(_)) => {
+                        self.error(
+                            "unexpected_variant_payload",
+                            format!(
+                                "enum variant '{enum_name}/{variant}' has no payload to bind"
+                            ),
+                            *span,
+                        );
+                    }
+                    (Some(_), None) => {
+                        self.error(
+                            "missing_variant_payload",
+                            format!(
+                                "enum variant '{enum_name}/{variant}' has a payload; match it as ({enum_name}/{variant} val) or ({enum_name}/{variant} _)"
+                            ),
+                            *span,
+                        );
+                    }
+                    (Some(p_ty), Some(pat)) => {
+                        if let Some(name) = pat.binding_name() {
+                            arm_env.insert(name, InferredType::Known(p_ty.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_exhaustiveness(
+        &mut self,
+        scrut_ty: &InferredType,
+        tracker: &ExhaustivenessTracker<'a>,
+        span: Span,
+    ) {
+        if tracker.has_catch_all {
+            return;
+        }
+        match scrut_ty {
+            InferredType::Error | InferredType::Any => {}
+            InferredType::Known(ValueType::Bool) => {
+                if !tracker.covered_true || !tracker.covered_false {
+                    self.error(
+                        "non_exhaustive_match",
+                        "match on :bool must cover both true and false (or include a '_' wildcard arm)",
+                        span,
+                    );
+                }
+            }
+            InferredType::Known(ValueType::Option(_)) | InferredType::UnknownOption => {
+                if !tracker.covered_some || !tracker.covered_none {
+                    self.error(
+                        "non_exhaustive_match",
+                        "match on (option T) must cover both (some ...) and none (or include a '_' wildcard arm)",
+                        span,
+                    );
+                }
+            }
+            InferredType::Known(ValueType::Result { .. })
+            | InferredType::PartialResultOk(_)
+            | InferredType::PartialResultErr(_) => {
+                if !tracker.covered_ok || !tracker.covered_err {
+                    self.error(
+                        "non_exhaustive_match",
+                        "match on (result T E) must cover both (ok ...) and (err ...) (or include a '_' wildcard arm)",
+                        span,
+                    );
+                }
+            }
+            InferredType::Known(ValueType::Named(name)) => {
+                if let Some(en) = self.enums_by_name.get(name.as_str()).copied() {
+                    let missing: Vec<&str> = en
+                        .variants
+                        .iter()
+                        .filter(|v| !tracker.covered_variants.contains(v.name.as_str()))
+                        .map(|v| v.name.as_str())
+                        .collect();
+                    if !missing.is_empty() {
+                        self.error(
+                            "non_exhaustive_match",
+                            format!(
+                                "non-exhaustive match on enum '{}'; missing variant(s): {}",
+                                en.name,
+                                missing.join(", ")
+                            ),
+                            span,
+                        );
+                    }
+                } else {
+                    self.error(
+                        "non_exhaustive_match",
+                        format!("match on '{name}' must include a '_' wildcard arm"),
+                        span,
+                    );
+                }
+            }
+            other => {
+                self.error(
+                    "non_exhaustive_match",
+                    format!(
+                        "match on {} must include a '_' wildcard arm",
+                        other.display()
+                    ),
+                    span,
+                );
             }
         }
     }
 
     fn unify_numeric(
         &mut self,
-        lt: InferredType,
-        rt: InferredType,
+        lt: &InferredType,
+        rt: &InferredType,
         span: Span,
         context: &str,
     ) -> InferredType {
@@ -793,8 +3597,8 @@ impl<'a> Verifier<'a> {
                     "type_mismatch",
                     format!(
                         "{context} requires numeric operands (:int or :float), got {} and {}",
-                        format_inferred(a),
-                        format_inferred(b)
+                        a.display(),
+                        b.display()
                     ),
                     span,
                 );
@@ -805,27 +3609,23 @@ impl<'a> Verifier<'a> {
 
     fn expect_assignable(
         &mut self,
-        actual: InferredType,
-        expected: ValueType,
+        actual: &InferredType,
+        expected: &ValueType,
         span: Span,
         context: &str,
     ) {
-        match actual {
-            InferredType::Any | InferredType::Error => {}
-            InferredType::Known(t) if t == expected => {}
-            InferredType::Known(ValueType::Int) if expected == ValueType::Float => {}
-            InferredType::Known(t) => {
-                self.error(
-                    "type_mismatch",
-                    format!(
-                        "{context} expects :{}, got :{}",
-                        expected.as_keyword(),
-                        t.as_keyword()
-                    ),
-                    span,
-                );
-            }
+        if is_assignable(actual, expected) {
+            return;
         }
+        self.error(
+            "type_mismatch",
+            format!(
+                "{context} expects {}, got {}",
+                expected.display_name(),
+                actual.display()
+            ),
+            span,
+        );
     }
 
     fn verify_view_node(
@@ -834,6 +3634,7 @@ impl<'a> Verifier<'a> {
         state_types: &HashMap<&'a str, ValueType>,
         env: &HashMap<&'a str, InferredType>,
         actions: &HashMap<&'a str, &'a ActionDecl>,
+        pure_ctx: &CheckCtx<'_, 'a>,
         seen_ids: &mut HashSet<String>,
     ) {
         // 1. Mandatory unique :id on EVERY view node
@@ -880,7 +3681,7 @@ impl<'a> Verifier<'a> {
                     prop.key_span,
                 );
             }
-            self.verify_prop(node.kind, prop, state_types, env, actions);
+            self.verify_prop(node.kind, prop, state_types, env, actions, pure_ctx);
         }
 
         // 3. Required props
@@ -922,8 +3723,13 @@ impl<'a> Verifier<'a> {
             }
             ViewKind::If => {
                 if let Some(cond) = &node.condition {
-                    let cond_ty = self.check_expr(cond, env, false);
-                    self.expect_assignable(cond_ty, ValueType::Bool, cond.span(), "view if condition");
+                    let cond_ty = self.check_expr(cond, env, pure_ctx, Some(&ValueType::Bool));
+                    self.expect_assignable(
+                        &cond_ty,
+                        &ValueType::Bool,
+                        cond.span(),
+                        "view if condition",
+                    );
                 } else {
                     self.error("missing_condition", "view if node requires a condition", node.span);
                 }
@@ -935,11 +3741,81 @@ impl<'a> Verifier<'a> {
                     );
                 }
             }
+            ViewKind::For => {
+                let mut loop_env = env.clone();
+                if let Some(for_loop) = &node.for_loop {
+                    let items_ty = self.check_expr(&for_loop.items, env, pure_ctx, None);
+                    let elem_ty = match items_ty {
+                        InferredType::Known(ValueType::List(elem)) => InferredType::Known(*elem),
+                        InferredType::UnknownList | InferredType::Any => InferredType::Any,
+                        InferredType::Error => InferredType::Error,
+                        other => {
+                            self.error(
+                                "for_items_not_list",
+                                format!(
+                                    "for loop items expression must have type (list T), got {}",
+                                    other.display()
+                                ),
+                                for_loop.items.span(),
+                            );
+                            InferredType::Error
+                        }
+                    };
+                    loop_env.insert(for_loop.item_name.as_str(), elem_ty);
+
+                    if let Some(key_expr) = &for_loop.key {
+                        let key_ty = self.check_expr(key_expr, &loop_env, pure_ctx, None);
+                        match &key_ty {
+                            InferredType::Known(
+                                ValueType::Int | ValueType::String | ValueType::Bool,
+                            )
+                            | InferredType::Any
+                            | InferredType::Error => {}
+                            other => {
+                                self.error(
+                                    "invalid_for_key_type",
+                                    format!(
+                                        "for loop :key expression must have type :int, :string, or :bool, got {}",
+                                        other.display()
+                                    ),
+                                    for_loop.key_span.unwrap_or_else(|| key_expr.span()),
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    self.error(
+                        "missing_for_loop",
+                        "view for node requires a loop binding [<item> <items-expr>]",
+                        node.span,
+                    );
+                }
+
+                if node.children.len() != 1 {
+                    self.error(
+                        "invalid_for_body",
+                        "view for node must have exactly 1 body child view node",
+                        node.span,
+                    );
+                }
+
+                for child in &node.children {
+                    self.verify_view_node(
+                        child,
+                        state_types,
+                        &loop_env,
+                        actions,
+                        pure_ctx,
+                        seen_ids,
+                    );
+                }
+                return;
+            }
             ViewKind::VStack | ViewKind::HStack | ViewKind::Box => {}
         }
 
         for child in &node.children {
-            self.verify_view_node(child, state_types, env, actions, seen_ids);
+            self.verify_view_node(child, state_types, env, actions, pure_ctx, seen_ids);
         }
     }
 
@@ -950,6 +3826,7 @@ impl<'a> Verifier<'a> {
         state_types: &HashMap<&'a str, ValueType>,
         env: &HashMap<&'a str, InferredType>,
         actions: &HashMap<&'a str, &'a ActionDecl>,
+        pure_ctx: &CheckCtx<'_, 'a>,
     ) {
         if !is_prop_allowed(kind, &prop.name) {
             self.error(
@@ -968,10 +3845,10 @@ impl<'a> Verifier<'a> {
             "value" | "label" | "placeholder" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(_)) => {}
                 PropValue::Expr { expr, .. } => {
-                    let ty = self.check_expr(expr, env, false);
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::String));
                     self.expect_assignable(
-                        ty,
-                        ValueType::String,
+                        &ty,
+                        &ValueType::String,
                         prop.value_span,
                         &format!("property ':{}'", prop.name),
                     );
@@ -979,20 +3856,23 @@ impl<'a> Verifier<'a> {
                 _ => {
                     self.error(
                         "invalid_prop_value",
-                        format!("property ':{}' must be a string literal or string expression", prop.name),
+                        format!(
+                            "property ':{}' must be a string literal or string expression",
+                            prop.name
+                        ),
                         prop.value_span,
                     );
                 }
             },
             "bind" => match &prop.value {
                 PropValue::StateBind { name } => match state_types.get(name.as_str()) {
-                    Some(&ValueType::String) => {}
-                    Some(&other) => {
+                    Some(ValueType::String) => {}
+                    Some(other) => {
                         self.error(
                             "type_mismatch",
                             format!(
-                                "property ':bind' requires a :string state, but state '{name}' has type :{}",
-                                other.as_keyword()
+                                "property ':bind' requires a :string state, but state '{name}' has type {}",
+                                other.display_name()
                             ),
                             prop.value_span,
                         );
@@ -1060,13 +3940,13 @@ impl<'a> Verifier<'a> {
                 }
             },
             "gap" | "padding" | "width" | "height" => {
-                self.verify_dimension_prop(prop, TokenCategory::Space, false, env);
+                self.verify_dimension_prop(prop, TokenCategory::Space, false, env, pure_ctx);
             }
             "radius" => {
-                self.verify_dimension_prop(prop, TokenCategory::Radius, false, env);
+                self.verify_dimension_prop(prop, TokenCategory::Radius, false, env, pure_ctx);
             }
             "size" => {
-                self.verify_dimension_prop(prop, TokenCategory::Space, true, env);
+                self.verify_dimension_prop(prop, TokenCategory::Space, true, env, pure_ctx);
             }
             "weight" => match &prop.value {
                 PropValue::Literal(LiteralValue::Keyword(kw)) if is_valid_weight(kw) => {}
@@ -1094,10 +3974,7 @@ impl<'a> Verifier<'a> {
                 _ => {
                     self.error(
                         "invalid_prop_value",
-                        format!(
-                            "invalid ':align' value for '{}' node",
-                            kind.as_str()
-                        ),
+                        format!("invalid ':align' value for '{}' node", kind.as_str()),
                         prop.value_span,
                     );
                 }
@@ -1144,13 +4021,12 @@ impl<'a> Verifier<'a> {
                         );
                     }
                     for (idx, arg) in args.iter().enumerate() {
-                        let actual = self.check_expr(arg, env, false);
-                        if let Some(param) = action.params.get(idx)
-                            && let Some(expected_ty) = param.ty
-                        {
+                        let expected_ty = action.params.get(idx).and_then(|p| p.ty.as_ref());
+                        let actual = self.check_expr(arg, env, pure_ctx, expected_ty);
+                        if let Some(exp) = expected_ty {
                             self.expect_assignable(
-                                actual,
-                                expected_ty,
+                                &actual,
+                                exp,
                                 arg.span(),
                                 &format!("argument {} of action '{name}'", idx + 1),
                             );
@@ -1175,6 +4051,7 @@ impl<'a> Verifier<'a> {
         expected_cat: TokenCategory,
         strictly_positive: bool,
         env: &HashMap<&'a str, InferredType>,
+        pure_ctx: &CheckCtx<'_, 'a>,
     ) {
         match &prop.value {
             PropValue::Literal(LiteralValue::Int(i)) => {
@@ -1185,21 +4062,30 @@ impl<'a> Verifier<'a> {
                         format!(
                             "property ':{}' must be {}, got {i}",
                             prop.name,
-                            if strictly_positive { "positive" } else { "non-negative" }
+                            if strictly_positive {
+                                "positive"
+                            } else {
+                                "non-negative"
+                            }
                         ),
                         prop.value_span,
                     );
                 }
             }
             PropValue::Literal(LiteralValue::Float(f)) => {
-                let valid = f.is_finite() && if strictly_positive { *f > 0.0 } else { *f >= 0.0 };
+                let valid =
+                    f.is_finite() && if strictly_positive { *f > 0.0 } else { *f >= 0.0 };
                 if !valid {
                     self.error(
                         "invalid_prop_value",
                         format!(
                             "property ':{}' must be a {} finite number, got {f}",
                             prop.name,
-                            if strictly_positive { "positive" } else { "non-negative" }
+                            if strictly_positive {
+                                "positive"
+                            } else {
+                                "non-negative"
+                            }
                         ),
                         prop.value_span,
                     );
@@ -1236,19 +4122,18 @@ impl<'a> Verifier<'a> {
                 }
             }
             PropValue::Expr { expr, .. } => {
-                let ty = self.check_expr(expr, env, false);
+                let ty = self.check_expr(expr, env, pure_ctx, None);
                 match ty {
-                    InferredType::Known(ValueType::Int)
-                    | InferredType::Known(ValueType::Float)
+                    InferredType::Known(ValueType::Int | ValueType::Float)
                     | InferredType::Any
                     | InferredType::Error => {}
-                    InferredType::Known(other) => {
+                    other => {
                         self.error(
                             "type_mismatch",
                             format!(
-                                "property ':{}' expects a numeric value, got :{}",
+                                "property ':{}' expects a numeric value, got {}",
                                 prop.name,
-                                other.as_keyword()
+                                other.display()
                             ),
                             prop.value_span,
                         );
@@ -1270,11 +4155,307 @@ impl<'a> Verifier<'a> {
     }
 }
 
-fn format_inferred(t: InferredType) -> &'static str {
-    match t {
-        InferredType::Known(v) => v.as_keyword(),
-        InferredType::Any => "any",
-        InferredType::Error => "error",
+#[derive(Default)]
+struct ExhaustivenessTracker<'a> {
+    has_catch_all: bool,
+    covered_true: bool,
+    covered_false: bool,
+    covered_some: bool,
+    covered_none: bool,
+    covered_ok: bool,
+    covered_err: bool,
+    covered_variants: HashSet<&'a str>,
+}
+
+fn is_valid_type_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && !name.contains('/')
+        && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+}
+
+fn collect_direct_type_deps<'a>(ty: &'a ValueType, span: Span, out: &mut Vec<(&'a str, Span)>) {
+    match ty {
+        ValueType::Named(name) => out.push((name.as_str(), span)),
+        ValueType::Option(inner) => collect_direct_type_deps(inner, span, out),
+        ValueType::Result { ok, err } => {
+            collect_direct_type_deps(ok, span, out);
+            collect_direct_type_deps(err, span, out);
+        }
+        // List provides heap indirection so recursive structures via (list T) are finite-sized.
+        ValueType::List(_)
+        | ValueType::Int
+        | ValueType::Float
+        | ValueType::Bool
+        | ValueType::String
+        | ValueType::Unit => {}
+    }
+}
+
+fn collect_pure_fn_callees<'a>(
+    expr: &'a Expr,
+    app_fns: &HashMap<&'a str, &'a FnDecl>,
+    screen_fns: &HashMap<&'a str, &'a FnDecl>,
+    out: &mut Vec<(&'a str, Span)>,
+) {
+    match expr {
+        Expr::Call { name, args, span } => {
+            if let Some(f) = screen_fns
+                .get(name.as_str())
+                .or_else(|| app_fns.get(name.as_str()))
+            {
+                out.push((f.name.as_str(), *span));
+            }
+            for arg in args {
+                // Higher-order built-ins can reference a named pure function as a Var callback!
+                if let Expr::Var(vname, vspan) = arg
+                    && let Some(f) = screen_fns
+                        .get(vname.as_str())
+                        .or_else(|| app_fns.get(vname.as_str()))
+                {
+                    out.push((f.name.as_str(), *vspan));
+                }
+                collect_pure_fn_callees(arg, app_fns, screen_fns, out);
+            }
+        }
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { target: expr, .. }
+        | Expr::Some(expr, _)
+        | Expr::Ok(expr, _)
+        | Expr::Err(expr, _)
+        | Expr::Lambda { body: expr, .. } => {
+            collect_pure_fn_callees(expr, app_fns, screen_fns, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_pure_fn_callees(left, app_fns, screen_fns, out);
+            collect_pure_fn_callees(right, app_fns, screen_fns, out);
+        }
+        Expr::StrConcat { args, .. } | Expr::CallCapability { args, .. } => {
+            for a in args {
+                collect_pure_fn_callees(a, app_fns, screen_fns, out);
+            }
+        }
+        Expr::ListLiteral { items, .. } => {
+            for item in items {
+                collect_pure_fn_callees(item, app_fns, screen_fns, out);
+            }
+        }
+        Expr::RecordConstruct { fields, .. } => {
+            for f in fields {
+                collect_pure_fn_callees(&f.value, app_fns, screen_fns, out);
+            }
+        }
+        Expr::RecordUpdate { base, updates, .. } => {
+            collect_pure_fn_callees(base, app_fns, screen_fns, out);
+            for u in updates {
+                collect_pure_fn_callees(&u.value, app_fns, screen_fns, out);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(p) = payload {
+                collect_pure_fn_callees(p, app_fns, screen_fns, out);
+            }
+        }
+        Expr::Let { bindings, body, .. } => {
+            for b in bindings {
+                collect_pure_fn_callees(&b.value, app_fns, screen_fns, out);
+            }
+            collect_pure_fn_callees(body, app_fns, screen_fns, out);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_pure_fn_callees(scrutinee, app_fns, screen_fns, out);
+            for arm in arms {
+                collect_pure_fn_callees(&arm.body, app_fns, screen_fns, out);
+            }
+        }
+        Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_pure_fn_callees(cond, app_fns, screen_fns, out);
+            collect_pure_fn_callees(then_expr, app_fns, screen_fns, out);
+            collect_pure_fn_callees(else_expr, app_fns, screen_fns, out);
+        }
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::None { .. } => {}
+    }
+}
+
+fn is_assignable(actual: &InferredType, expected: &ValueType) -> bool {
+    match (actual, expected) {
+        (InferredType::Any | InferredType::Error, _) => true,
+        (InferredType::Known(t), e) if t == e => true,
+        (InferredType::Known(ValueType::Int), ValueType::Float) => true,
+        (InferredType::UnknownList, ValueType::List(_)) => true,
+        (InferredType::Known(ValueType::List(a)), ValueType::List(e)) => {
+            is_assignable(&InferredType::Known((**a).clone()), e)
+        }
+        (InferredType::UnknownOption, ValueType::Option(_)) => true,
+        (InferredType::Known(ValueType::Option(a)), ValueType::Option(e)) => {
+            is_assignable(&InferredType::Known((**a).clone()), e)
+        }
+        (InferredType::PartialResultOk(ok_inf), ValueType::Result { ok, .. }) => {
+            is_assignable(ok_inf, ok)
+        }
+        (InferredType::PartialResultErr(err_inf), ValueType::Result { err, .. }) => {
+            is_assignable(err_inf, err)
+        }
+        (
+            InferredType::Known(ValueType::Result { ok: a_ok, err: a_err }),
+            ValueType::Result { ok: e_ok, err: e_err },
+        ) => {
+            is_assignable(&InferredType::Known((**a_ok).clone()), e_ok)
+                && is_assignable(&InferredType::Known((**a_err).clone()), e_err)
+        }
+        _ => false,
+    }
+}
+
+fn unify_inferred(a: &InferredType, b: &InferredType) -> Option<InferredType> {
+    match (a, b) {
+        (InferredType::Error, _) | (_, InferredType::Error) => Some(InferredType::Error),
+        (InferredType::Any, other) | (other, InferredType::Any) => Some(other.clone()),
+        (InferredType::Known(x), InferredType::Known(y)) if x == y => {
+            Some(InferredType::Known(x.clone()))
+        }
+        (InferredType::Known(ValueType::Int), InferredType::Known(ValueType::Float))
+        | (InferredType::Known(ValueType::Float), InferredType::Known(ValueType::Int)) => {
+            Some(InferredType::Known(ValueType::Float))
+        }
+        (InferredType::UnknownList, InferredType::UnknownList) => Some(InferredType::UnknownList),
+        (InferredType::UnknownList, l @ InferredType::Known(ValueType::List(_)))
+        | (l @ InferredType::Known(ValueType::List(_)), InferredType::UnknownList) => {
+            Some(l.clone())
+        }
+        (
+            InferredType::Known(ValueType::List(x)),
+            InferredType::Known(ValueType::List(y)),
+        ) => {
+            let inner = unify_inferred(
+                &InferredType::Known((**x).clone()),
+                &InferredType::Known((**y).clone()),
+            )?;
+            match inner {
+                InferredType::Known(t) => Some(InferredType::Known(ValueType::List(Box::new(t)))),
+                InferredType::Error => Some(InferredType::Error),
+                _ => Some(InferredType::UnknownList),
+            }
+        }
+        (InferredType::UnknownOption, InferredType::UnknownOption) => {
+            Some(InferredType::UnknownOption)
+        }
+        (InferredType::UnknownOption, o @ InferredType::Known(ValueType::Option(_)))
+        | (o @ InferredType::Known(ValueType::Option(_)), InferredType::UnknownOption) => {
+            Some(o.clone())
+        }
+        (
+            InferredType::Known(ValueType::Option(x)),
+            InferredType::Known(ValueType::Option(y)),
+        ) => {
+            let inner = unify_inferred(
+                &InferredType::Known((**x).clone()),
+                &InferredType::Known((**y).clone()),
+            )?;
+            match inner {
+                InferredType::Known(t) => Some(InferredType::Known(ValueType::Option(Box::new(t)))),
+                InferredType::Error => Some(InferredType::Error),
+                _ => Some(InferredType::UnknownOption),
+            }
+        }
+        (InferredType::PartialResultOk(ok_a), InferredType::PartialResultOk(ok_b)) => {
+            let u = unify_inferred(ok_a, ok_b)?;
+            Some(InferredType::PartialResultOk(Box::new(u)))
+        }
+        (InferredType::PartialResultErr(err_a), InferredType::PartialResultErr(err_b)) => {
+            let u = unify_inferred(err_a, err_b)?;
+            Some(InferredType::PartialResultErr(Box::new(u)))
+        }
+        (InferredType::PartialResultOk(ok_inf), InferredType::PartialResultErr(err_inf))
+        | (InferredType::PartialResultErr(err_inf), InferredType::PartialResultOk(ok_inf)) => {
+            match (ok_inf.as_ref(), err_inf.as_ref()) {
+                (InferredType::Known(ok_t), InferredType::Known(err_t)) => {
+                    Some(InferredType::Known(ValueType::Result {
+                        ok: Box::new(ok_t.clone()),
+                        err: Box::new(err_t.clone()),
+                    }))
+                }
+                (InferredType::Error, _) | (_, InferredType::Error) => Some(InferredType::Error),
+                _ => Some(InferredType::Any),
+            }
+        }
+        (
+            InferredType::Known(ValueType::Result { ok, err }),
+            InferredType::PartialResultOk(ok_inf),
+        )
+        | (
+            InferredType::PartialResultOk(ok_inf),
+            InferredType::Known(ValueType::Result { ok, err }),
+        ) => {
+            let u_ok = unify_inferred(&InferredType::Known((**ok).clone()), ok_inf)?;
+            match u_ok {
+                InferredType::Known(ok_t) => Some(InferredType::Known(ValueType::Result {
+                    ok: Box::new(ok_t),
+                    err: err.clone(),
+                })),
+                InferredType::Error => Some(InferredType::Error),
+                _ => Some(InferredType::Known(ValueType::Result {
+                    ok: ok.clone(),
+                    err: err.clone(),
+                })),
+            }
+        }
+        (
+            InferredType::Known(ValueType::Result { ok, err }),
+            InferredType::PartialResultErr(err_inf),
+        )
+        | (
+            InferredType::PartialResultErr(err_inf),
+            InferredType::Known(ValueType::Result { ok, err }),
+        ) => {
+            let u_err = unify_inferred(&InferredType::Known((**err).clone()), err_inf)?;
+            match u_err {
+                InferredType::Known(err_t) => Some(InferredType::Known(ValueType::Result {
+                    ok: ok.clone(),
+                    err: Box::new(err_t),
+                })),
+                InferredType::Error => Some(InferredType::Error),
+                _ => Some(InferredType::Known(ValueType::Result {
+                    ok: ok.clone(),
+                    err: err.clone(),
+                })),
+            }
+        }
+        (
+            InferredType::Known(ValueType::Result { ok: ok1, err: err1 }),
+            InferredType::Known(ValueType::Result { ok: ok2, err: err2 }),
+        ) => {
+            let u_ok = unify_inferred(
+                &InferredType::Known((**ok1).clone()),
+                &InferredType::Known((**ok2).clone()),
+            )?;
+            let u_err = unify_inferred(
+                &InferredType::Known((**err1).clone()),
+                &InferredType::Known((**err2).clone()),
+            )?;
+            match (u_ok, u_err) {
+                (InferredType::Known(ok_t), InferredType::Known(err_t)) => {
+                    Some(InferredType::Known(ValueType::Result {
+                        ok: Box::new(ok_t),
+                        err: Box::new(err_t),
+                    }))
+                }
+                (InferredType::Error, _) | (_, InferredType::Error) => Some(InferredType::Error),
+                _ => Some(InferredType::Any),
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1343,7 +4524,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "align"
             )
         }
-        ViewKind::If => false,
+        ViewKind::If | ViewKind::For => false,
     }
 }
 

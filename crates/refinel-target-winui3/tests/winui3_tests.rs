@@ -1,6 +1,8 @@
 use refinel_core::{CompileError, TargetCompiler, TargetId, parse_app};
 use refinel_target_winui3::{WinUi3Compiler, compile_winui3};
 
+const TASKS_EXAMPLE_RFL: &str = include_str!("../../../examples/tasks.rfl");
+
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
     (use clipboard/copy))
@@ -122,6 +124,9 @@ fn compiles_counter_example_to_unstyled_winui3() {
     assert!(cs.contains("private void OnMemoInputTextChanged(object sender, TextChangedEventArgs e)"));
     assert!(cs.contains("title.Text = $\"Count: {_count}\";"));
     assert!(cs.contains("badge.Visibility = condCopiedNotice ? Visibility.Visible : Visibility.Collapsed;"));
+    assert!(!cs.contains("using Microsoft.UI.Text;"));
+    assert!(!cs.contains("using Microsoft.UI.Xaml.Media;"));
+    assert!(!cs.contains("Rebuild"));
 }
 
 #[test]
@@ -235,4 +240,316 @@ fn maps_abstract_icons_to_fluent_font_icons() {
     assert!(xaml.contains("FontIcon FontFamily=\"Segoe Fluent Icons\" Glyph=\"&#xE946;\""));
     assert!(xaml.contains("x:Name=\"copy_btn_label\""));
     assert!(cs.contains("copy_btn_label.Text = $\"Copy {_count}\";"));
+}
+
+#[test]
+fn compiles_tasks_example_with_logic_records_enums_and_screen_pure_fns() {
+    let app = parse_app(TASKS_EXAMPLE_RFL).expect("examples/tasks.rfl should parse");
+    let bundle = compile_winui3(&app).expect("winui3 compile should succeed for tasks.rfl");
+
+    assert_eq!(bundle.target, "winui3");
+    assert_eq!(bundle.permissions, vec!["clipboard/copy"]);
+    assert!(bundle.files.contains_key("RefinelTokens.cs"));
+    assert!(bundle.files.contains_key("RefinelCapabilities.cs"));
+    assert!(bundle.files.contains_key("RefinelLogic.cs"));
+    assert!(bundle.files.contains_key("HomePage.xaml"));
+    assert!(bundle.files.contains_key("HomePage.xaml.cs"));
+
+    let logic = &bundle.files["RefinelLogic.cs"];
+    assert!(logic.contains("public abstract record RefinelOption<T>"));
+    assert!(logic.contains("public abstract record RefinelResult<T, E>"));
+    assert!(logic.contains("public sealed record Task("));
+    assert!(logic.contains("public abstract record Filter"));
+    assert!(logic.contains("public sealed record All : Filter;"));
+    assert!(logic.contains("public sealed record Active : Filter;"));
+    assert!(logic.contains("public sealed record Completed : Filter;"));
+    assert!(logic.contains("public abstract record ValidationError"));
+    assert!(logic.contains("public sealed record TooLong(int Value) : ValidationError;"));
+    assert!(logic.contains("public static class RefinelLogic"));
+    assert!(logic.contains("public static RefinelResult<string, ValidationError> ValidateTitle("));
+    assert!(logic.contains("public static List<Task> AddTask("));
+    assert!(logic.contains("public static List<Task> ToggleTask("));
+    assert!(logic.contains("public static List<Task> FilterTasks("));
+    assert!(logic.contains("public static List<Task> SortTasks("));
+    assert!(logic.contains("with {"));
+    assert!(logic.contains("switch"));
+    assert!(logic.contains("SortBy"));
+    assert!(logic.contains("RefinelRuntime.SortByDesc("));
+
+    let xaml = &bundle.files["HomePage.xaml"];
+    assert!(xaml.contains("<StackPanel x:Name=\"task_list\" Orientation=\"Vertical\" Spacing=\"8\" />"));
+
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    assert!(cs.contains("using Microsoft.UI.Text;"));
+    assert!(cs.contains("using Microsoft.UI.Xaml.Media;"));
+    assert!(cs.contains("private static string FormatSummary("));
+    assert!(cs.contains("private static string FormatError("));
+    assert!(cs.contains("private static string FormatTaskLines("));
+    assert!(cs.contains("private void ToggleItem(int targetId)"));
+    assert!(cs.contains("RefinelLogic.ValidateTitle("));
+    assert!(cs.contains("private async System.Threading.Tasks.Task CopyVisibleAsync()"));
+    assert!(cs.contains("await RefinelClipboard.CopyAsync("));
+    assert!(cs.contains("switch ("));
+    assert!(cs.contains("RebuildTaskList();"));
+    assert!(cs.contains("private void RebuildTaskList()"));
+    assert!(cs.contains("task_list.Children.Clear();"));
+    assert!(cs.contains(
+        "foreach (var task in RefinelLogic.SortTasks(RefinelLogic.FilterTasks(_tasks, _activeFilter)))"
+    ));
+    assert!(cs.contains("Style = (Style)this.Resources[\"RefinelPlainButtonStyle\"],"));
+    assert!(cs.contains("Glyph = \"\\uE73E\","));
+    assert!(cs.contains("RefinelTokens.DynamicBrush(\"#FFFFFF\", \"#1E293B\")"));
+    assert!(cs.contains("= task.Id;"));
+    assert!(cs.contains(".Click += (s, e) => { ToggleItem("));
+    assert!(cs.contains("Text = task.Title,"));
+
+    let caps = &bundle.files["RefinelCapabilities.cs"];
+    assert!(caps.contains("public static System.Threading.Tasks.Task CopyAsync(string text)"));
+    assert!(caps.contains("return System.Threading.Tasks.Task.CompletedTask;"));
+}
+
+#[test]
+fn compiles_for_loop_with_key_shadowing_buttons_textbox_and_hex_brush() {
+    let source = r##"
+(app ListWinApp
+  (capabilities
+    (use clipboard/copy))
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#F1F5F9" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8)
+    (space :md 12)
+    (radius :md 10))
+  (record Entry
+    (id :int)
+    (title :string))
+  (screen Home
+    (state entry :string "outer-state")
+    (state draft :string "")
+    (state selected :int 0)
+    (state entries (list Entry)
+      [(Entry :id 1 :title "Alpha")
+       (Entry :id 2 :title "Beta")])
+    (action pick [id :int]
+      (set! selected id))
+    (action copy-entry [title :string]
+      (await (clipboard/copy title)))
+    (view
+      (vstack :id "root" :gap :space/md :bg :color/bg
+        (text :id "outer_label" :value entry :color :color/text)
+        (for :id "entry_list" [entry entries] :key (. entry id)
+          (hstack :id "entry_row" :gap :space/sm :bg "#EEEEEE" :radius :radius/md
+            (text :id "entry_pill" :value (. entry title) :icon :icon/star
+                  :bg :color/surface :radius :radius/md :padding :space/sm :color :color/text)
+            (text-field :id "entry_input" :bind draft :placeholder (. entry title))
+            (button :id "pick_btn" :label "Pick" :on-tap (call pick (. entry id)))
+            (button :id "copy_btn" :label "Copy" :icon :icon/copy
+                    :on-tap (call copy-entry (. entry title)))))))))
+"##;
+    let app = parse_app(source).expect("parse should succeed");
+    let bundle = compile_winui3(&app).expect("winui3 compile should succeed");
+    let xaml = &bundle.files["HomePage.xaml"];
+    let cs = &bundle.files["HomePage.xaml.cs"];
+
+    // Inherits parent VStack orientation & spacing
+    assert!(xaml.contains("<StackPanel x:Name=\"entry_list\" Orientation=\"Vertical\" Spacing=\"12\" />"));
+
+    // Usings & dynamic text-field update guard
+    assert!(cs.contains("using Microsoft.UI.Text;"));
+    assert!(cs.contains("using Microsoft.UI.Xaml.Media;"));
+    assert!(cs.contains("private bool _isUpdatingUi;"));
+    assert!(cs.contains("_isUpdatingUi = true;"));
+
+    // Outside loop uses state field `_entry`, inside loop shadows with `entry`
+    assert!(cs.contains("outer_label.Text = _entry;"));
+    assert!(cs.contains("RebuildEntryList();"));
+    assert!(cs.contains("private void RebuildEntryList()"));
+    assert!(cs.contains("entry_list.Children.Clear();"));
+    assert!(cs.contains("foreach (var entry in _entries)"));
+    assert!(cs.contains("Background = RefinelTokens.HexBrush(\"#EEEEEE\"),"));
+    assert!(cs.contains("new Border"));
+    assert!(cs.contains("Glyph = \"\\uE734\","));
+    assert!(cs.contains("Text = entry.Title,"));
+    assert!(cs.contains("Style = (Style)this.Resources[\"RefinelPlainTextBoxStyle\"],"));
+    assert!(cs.contains("PlaceholderText = entry.Title,"));
+    assert!(cs.contains("_draft = "));
+    assert!(cs.contains("Style = (Style)this.Resources[\"RefinelPlainButtonStyle\"],"));
+    assert!(cs.contains("Glyph = \"\\uE8C8\","));
+
+    // Local per-iteration capture before Click lambdas (sync & async)
+    let pick_arg_pos = cs.find("= entry.Id;").expect("should capture entry.Id into local var");
+    let pick_click_pos = cs
+        .find(".Click += (s, e) => { Pick(")
+        .expect("should wire sync click lambda");
+    assert!(pick_arg_pos < pick_click_pos);
+
+    let copy_arg_pos = cs
+        .find("= entry.Title;")
+        .expect("should capture entry.Title into local var");
+    let copy_click_pos = cs
+        .find(".Click += async (s, e) => { await CopyEntryAsync(")
+        .expect("should wire async click lambda");
+    assert!(copy_arg_pos < copy_click_pos);
+}
+
+#[test]
+fn compiles_for_loop_without_key_inside_hstack() {
+    let source = r##"
+(app HorizontalTagsApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8))
+  (screen Home
+    (state tags (list :string) ["one" "two"])
+    (view
+      (hstack :id "tag_bar" :gap :space/sm :bg :color/bg
+        (for :id "tag_list" [tag tags]
+          (text :id "tag_label" :value tag :color :color/text))))))
+"##;
+    let app = parse_app(source).expect("parse should succeed");
+    let bundle = compile_winui3(&app).expect("winui3 compile should succeed");
+    let xaml = &bundle.files["HomePage.xaml"];
+    let cs = &bundle.files["HomePage.xaml.cs"];
+
+    assert!(xaml.contains("<StackPanel x:Name=\"tag_list\" Orientation=\"Horizontal\" Spacing=\"8\" />"));
+    assert!(cs.contains("RebuildTagList();"));
+    assert!(cs.contains("private void RebuildTagList()"));
+    assert!(cs.contains("tag_list.Children.Clear();"));
+    assert!(cs.contains("foreach (var tag in _tags)"));
+    assert!(cs.contains("Text = tag,"));
+}
+
+#[test]
+fn compiles_nested_for_and_if_inside_for_in_winui3() {
+    let source = r##"
+(app NestedWinApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#F1F5F9" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8))
+  (record Cell
+    (id :int)
+    (label :string)
+    (active :bool))
+  (record Group
+    (id :string)
+    (cells (list Cell)))
+  (screen Home
+    (state show :bool true)
+    (state groups (list Group)
+      [(Group :id "g1" :cells [(Cell :id 1 :label "A" :active true)])])
+    (view
+      (vstack :id "root" :gap :space/sm :bg :color/bg
+        (if :id "groups_toggle" show
+          (for :id "group_list" [group groups] :key (. group id)
+            (box :id "group_box" :padding :space/sm :bg :color/surface
+              (for :id "cell_list" [cell (. group cells)] :key (. cell id)
+                (if :id "cell_switch" (. cell active)
+                  (text :id "cell_on" :value (. cell label) :color :color/text)
+                  (text :id "cell_off" :value "Off" :color :color/text)))))
+          (text :id "hidden_label" :value "Hidden" :color :color/text))))))
+"##;
+    let app = parse_app(source).expect("parse should succeed");
+    let bundle = compile_winui3(&app).expect("winui3 compile should succeed");
+    let xaml = &bundle.files["HomePage.xaml"];
+    let cs = &bundle.files["HomePage.xaml.cs"];
+
+    // `for` inside `if` branch inherits parent VStack orientation & spacing and gets toggled visibility
+    assert!(xaml.contains("<Grid x:Name=\"groups_toggle\">"));
+    assert!(xaml.contains("<StackPanel x:Name=\"group_list\" Orientation=\"Vertical\" Spacing=\"8\" />"));
+    assert!(cs.contains("group_list.Visibility = condGroupsToggle ? Visibility.Visible : Visibility.Collapsed;"));
+    assert!(cs.contains("RebuildGroupList();"));
+    assert!(cs.contains("foreach (var group in _groups)"));
+    assert!(cs.contains("new Grid"));
+    // Nested `for` inside `box` creates an inner StackPanel so cells don't overlap in Grid
+    assert!(cs.contains("new StackPanel"));
+    assert!(cs.contains("foreach (var cell in group.Cells)"));
+    assert!(cs.contains("if (cell.Active)"));
+    assert!(cs.contains("Text = cell.Label,"));
+    assert!(cs.contains("Text = \"Off\","));
+}
+
+#[test]
+fn icon_only_buttons_and_texts_omit_empty_label_and_spacing() {
+    let source = r##"
+(app IconCenterApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :fg :light "#FFFFFF" :dark "#0F172A"))
+  (record Row
+    (id :int)
+    (lbl :string))
+  (screen Home
+    (state dyn_label :string "")
+    (state rows (list Row) [(Row :id 1 :lbl "")])
+    (action noop [] (set! dyn_label ""))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (button :id "check_btn" :label "" :icon :icon/check :width 32 :height 32 :bg :color/accent :color :color/fg :on-tap (call noop))
+        (button :id "dyn_btn" :label dyn_label :icon :icon/star :bg :color/accent :color :color/fg :on-tap (call noop))
+        (button :id "add_btn" :label "Add" :icon :icon/plus :bg :color/accent :color :color/fg :on-tap (call noop))
+        (text :id "icon_only_txt" :value "" :icon :icon/trash :bg :color/accent :color :color/fg)
+        (for :id "row_list" [row rows] :key (. row id)
+          (hstack :id "row_item"
+            (button :id "row_check" :label "" :icon :icon/check :width 32 :height 32 :on-tap (call noop))
+            (button :id "row_dyn" :label (. row lbl) :icon :icon/star :on-tap (call noop))
+            (text :id "row_icon_txt" :value "" :icon :icon/trash :bg :color/accent :color :color/fg)))))))
+"##;
+
+    let app = parse_app(source).expect("icon center app parses");
+    let bundle = compile_winui3(&app).expect("compile_winui3 succeeds");
+    let xaml = &bundle.files["HomePage.xaml"];
+    let cs = &bundle.files["HomePage.xaml.cs"];
+
+    assert!(!xaml.contains("Text=\"\""), "empty static labels/values must not emit TextBlock in XAML");
+    assert!(xaml.contains("HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\" />"));
+    assert!(xaml.contains("x:Name=\"check_btn\"") && xaml.contains("Padding=\"0\""));
+    assert!(xaml.contains("Text=\"Add\""));
+    assert!(cs.contains("dyn_btn_label.Visibility = string.IsNullOrEmpty(dyn_btn_label.Text) ? Visibility.Collapsed : Visibility.Visible;"));
+    assert!(cs.contains("Padding = new Thickness(0),"));
+    assert!(!cs.contains("Text = \"\","), "empty static labels/values inside for-loops must not emit TextBlock");
+    assert!(cs.contains("HorizontalAlignment = HorizontalAlignment.Center,"));
+}
+
+#[test]
+fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
+    let source = r##"
+(app RootFullViewportApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#000000")
+    (color :surface :light "#F1F5F9" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#FFFFFF"))
+  (screen Home
+    (state dyn_w :int 420)
+    (view
+      (vstack :id "home" :bg :color/bg :width 420 :height dyn_w
+        (box :id "card" :bg :color/surface :width 388 :height 120
+          (text :id "title" :value "Hello" :color :color/text))))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_winui3(&app).expect("compile_winui3 succeeds");
+    let xaml = &bundle.files["HomePage.xaml"];
+    let cs = &bundle.files["HomePage.xaml.cs"];
+
+    let home_line = xaml
+        .lines()
+        .find(|l| l.contains("x:Name=\"home\""))
+        .expect("home element");
+    assert!(home_line.contains("HorizontalAlignment=\"Stretch\""));
+    assert!(home_line.contains("VerticalAlignment=\"Stretch\""));
+    assert!(!home_line.contains("Width=\"420\""));
+    assert!(!home_line.contains("Height="));
+    assert!(!cs.contains("home.Height ="));
+
+    let card_line = xaml
+        .lines()
+        .find(|l| l.contains("x:Name=\"card\""))
+        .expect("card element");
+    assert!(card_line.contains("Width=\"388\""));
+    assert!(card_line.contains("Height=\"120\""));
 }

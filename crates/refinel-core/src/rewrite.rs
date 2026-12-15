@@ -367,10 +367,27 @@ struct NodeLocation<'a> {
     node: &'a ViewNode,
 }
 
+fn template_node_id(node_id: &str) -> Option<&str> {
+    let (prefix, _) = node_id.split_once('#')?;
+    if prefix.is_empty() {
+        None
+    } else {
+        Some(prefix)
+    }
+}
+
 fn find_node_location<'a>(app: &'a App, node_id: &str) -> Option<NodeLocation<'a>> {
     for (screen_idx, screen) in app.screens.iter().enumerate() {
         if let Some(loc) = find_node_location_in_tree(screen_idx, None, 0, &screen.view, node_id) {
             return Some(loc);
+        }
+    }
+    if let Some(prefix) = template_node_id(node_id) {
+        for (screen_idx, screen) in app.screens.iter().enumerate() {
+            if let Some(loc) = find_node_location_in_tree(screen_idx, None, 0, &screen.view, prefix)
+            {
+                return Some(loc);
+            }
         }
     }
     None
@@ -412,17 +429,8 @@ fn check_for_loop_boundary(
     target_parent_id: &str,
 ) -> Result<(), RewriteError> {
     let root = parse_sexpr(source).map_err(ParseError::from)?;
-    let mut stack = Vec::new();
-    let mut src_info = None;
-    let mut dst_info = None;
-    scan_sexpr_for_ancestors(
-        &root,
-        &mut stack,
-        node_id,
-        target_parent_id,
-        &mut src_info,
-        &mut dst_info,
-    );
+    let src_info = find_sexpr_for_info(&root, node_id);
+    let dst_info = find_sexpr_for_info(&root, target_parent_id);
 
     if let Some(ref dst) = dst_info
         && dst.is_for
@@ -443,13 +451,25 @@ fn check_for_loop_boundary(
     Ok(())
 }
 
+fn find_sexpr_for_info(root: &SExpr, node_id: &str) -> Option<SExprForInfo> {
+    let mut stack = Vec::new();
+    let mut info = None;
+    scan_sexpr_for_ancestors(root, &mut stack, node_id, &mut info);
+    if info.is_some() {
+        return info;
+    }
+    if let Some(prefix) = template_node_id(node_id) {
+        let mut stack = Vec::new();
+        scan_sexpr_for_ancestors(root, &mut stack, prefix, &mut info);
+    }
+    info
+}
+
 fn scan_sexpr_for_ancestors(
     expr: &SExpr,
     for_stack: &mut Vec<Span>,
-    node_id: &str,
-    target_parent_id: &str,
-    src_info: &mut Option<SExprForInfo>,
-    dst_info: &mut Option<SExprForInfo>,
+    target_id: &str,
+    found: &mut Option<SExprForInfo>,
 ) {
     let SExprKind::List(items) = &expr.kind else {
         return;
@@ -469,15 +489,22 @@ fn scan_sexpr_for_ancestors(
             break;
         }
     }
-
-    if form_id == Some(node_id) {
-        *src_info = Some(SExprForInfo {
-            is_for,
-            for_ancestors: for_stack.clone(),
-        });
+    if is_for && form_id.is_none() && idx < items.len() && items[idx].as_vector().is_some() {
+        idx += 1;
+        while idx + 1 < items.len() {
+            if let Some(kw) = items[idx].as_keyword() {
+                if kw == "id" {
+                    form_id = items[idx + 1].as_str();
+                }
+                idx += 2;
+            } else {
+                break;
+            }
+        }
     }
-    if form_id == Some(target_parent_id) {
-        *dst_info = Some(SExprForInfo {
+
+    if form_id == Some(target_id) {
+        *found = Some(SExprForInfo {
             is_for,
             for_ancestors: for_stack.clone(),
         });
@@ -487,7 +514,7 @@ fn scan_sexpr_for_ancestors(
         for_stack.push(expr.span);
     }
     for item in items.iter().skip(1) {
-        scan_sexpr_for_ancestors(item, for_stack, node_id, target_parent_id, src_info, dst_info);
+        scan_sexpr_for_ancestors(item, for_stack, target_id, found);
     }
     if is_for {
         for_stack.pop();
@@ -513,7 +540,9 @@ fn apply_move_node(
     }
 
     // Cycle guard: reject moving node into itself or any of its descendants.
-    if node_id == target_parent_id || src_loc.node.find_by_id(target_parent_id).is_some() {
+    let resolved_src_id = src_loc.node.id.as_deref().unwrap_or(node_id);
+    let resolved_dst_id = dst_loc.node.id.as_deref().unwrap_or(target_parent_id);
+    if resolved_src_id == resolved_dst_id || src_loc.node.find_by_id(resolved_dst_id).is_some() {
         return Err(RewriteError::InvalidMove(format!(
             "cannot move node '{node_id}' into itself or its descendant '{target_parent_id}'"
         )));
@@ -541,8 +570,13 @@ fn apply_move_node(
             "cannot move branch child out of an 'if' node".to_string(),
         ));
     }
+    if old_parent.kind == ViewKind::For {
+        return Err(RewriteError::InvalidMove(
+            "cannot move body child out of a 'for' node".to_string(),
+        ));
+    }
 
-    let same_parent = old_parent.id.as_deref() == Some(target_parent_id);
+    let same_parent = old_parent.id.as_deref() == Some(resolved_dst_id);
     let remaining_children: Vec<&ViewNode> = if same_parent {
         target_parent
             .children
@@ -706,9 +740,20 @@ fn reindent_node_source(raw: &str, old_col: usize, new_indent: &str) -> String {
 }
 
 fn find_node<'a>(app: &'a App, node_id: &str) -> Option<&'a ViewNode> {
-    app.screens
+    if let Some(found) = app
+        .screens
         .iter()
         .find_map(|screen| screen.view.find_by_id(node_id))
+    {
+        return Some(found);
+    }
+    if let Some(prefix) = template_node_id(node_id) {
+        return app
+            .screens
+            .iter()
+            .find_map(|screen| screen.view.find_by_id(prefix));
+    }
+    None
 }
 
 fn normalize_prop_name(raw: &str) -> Result<&str, RewriteError> {

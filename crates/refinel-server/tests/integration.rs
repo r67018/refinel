@@ -1,9 +1,11 @@
 use refinel_core::ast::LiteralValue;
 use refinel_core::{ColorPair, PropProvenance, ResolvedPropValue, RewriteOp, RuntimeValue};
 use refinel_server::{
-    AiBackendKind, AiChatEngine, AiConfig, AvailableModel, ChatRole, CliPreset, ClientMessage,
-    DevSession, McpBackend, McpServer, PreviewOverlay, ServerMessage, ToolRunStatus, build_router,
-    build_router_with_ai, check_server_health, fetch_available_models,
+    AiBackendKind, AiChatEngine, AiConfig, ApiKeySource, AvailableModel, ChatRole, CliPreset,
+    ClientMessage, DevSession, McpBackend, McpServer, MemorySecretStore, PreviewOverlay,
+    SecretStore, SecretUpdate, ServerMessage, StoragePaths, ToolRunStatus, build_router_with_ai,
+    check_server_health, fetch_available_models_with_secrets, secret_ref_for_api_profile,
+    serve_listener_with_ai,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -103,7 +105,8 @@ async fn spawn_test_server(session: Arc<DevSession>) -> (String, tokio::task::Jo
         .await
         .expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
-    let router = build_router(session);
+    let ai_chat = Arc::new(AiChatEngine::new(Arc::clone(&session)));
+    let router = build_router_with_ai(session, ai_chat);
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -2462,16 +2465,18 @@ async fn direct_openai_sse_streaming_executes_multi_turn_tool_loop() {
     let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
     session.invoke_action("increment", vec![]).await.expect("increment");
 
-    let cfg = AiConfig {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
         backend: AiBackendKind::OpenAiCompatibleApi,
-        api_key: "sk-mock-openai".to_string(),
         api_model: "mock-model-v1".to_string(),
         api_effort: "high".to_string(),
         api_base_url: format!("http://{addr}/v1"),
         ..Default::default()
     };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-mock-openai".to_string()))
+        .expect("store mock openai key");
 
-    let chat = AiChatEngine::with_config(Arc::clone(&session), cfg);
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
     let reply = chat.send_user_message("タイトルサイズを36にして").await;
     assert!(reply.content.contains("36"), "reply was: {}", reply.content);
     assert_eq!(reply.tool_calls.len(), 1);
@@ -2603,14 +2608,17 @@ async fn fetch_models_discovers_openai_compatible_and_cli_models_and_ws_protocol
         }
     });
 
-    let api_cfg = AiConfig {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut api_cfg = AiConfig {
         backend: AiBackendKind::OpenAiCompatibleApi,
         api_base_url: format!("http://{addr}/v1"),
-        api_key: "sk-test-models".to_string(),
         ..Default::default()
     };
+    api_cfg
+        .apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test-models".to_string()))
+        .expect("store test models key");
 
-    let models = fetch_available_models(&api_cfg)
+    let models = fetch_available_models_with_secrets(&api_cfg, secrets.as_ref())
         .await
         .expect("fetch OpenAI-compatible models");
     let expected_api = vec![
@@ -2620,9 +2628,14 @@ async fn fetch_models_discovers_openai_compatible_and_cli_models_and_ws_protocol
     ];
     assert_eq!(models, expected_api);
 
-    // Verify WS ClientMessage::FetchAiModels -> ServerMessage::AiModelsResult roundtrip.
+    // Verify WS ClientMessage::FetchAiModels -> ServerMessage::AiModelsResult roundtrip
+    // resolving the API key from the engine's SecretStore (no raw key on WS wire).
     let session = DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source");
-    let ai_chat = Arc::new(AiChatEngine::new(Arc::clone(&session)));
+    let ai_chat = Arc::new(AiChatEngine::with_config_and_secrets(
+        Arc::clone(&session),
+        api_cfg.clone(),
+        Arc::clone(&secrets) as Arc<dyn SecretStore>,
+    ));
     let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
     let ws_addr = ws_listener.local_addr().expect("ws addr");
     let router = build_router_with_ai(Arc::clone(&session), ai_chat);
@@ -2635,13 +2648,15 @@ async fn fetch_models_discovers_openai_compatible_and_cli_models_and_ws_protocol
         .expect("connect ws");
     assert!(matches!(recv_server_msg(&mut ws).await, ServerMessage::Snapshot { .. }));
 
-    send_client_msg(
-        &mut ws,
-        &ClientMessage::FetchAiModels {
-            config: api_cfg.clone(),
-        },
-    )
-    .await;
+    let ws_fetch_msg = ClientMessage::FetchAiModels {
+        config: api_cfg.clone(),
+    };
+    let wire_json = serde_json::to_string(&ws_fetch_msg).expect("serialize FetchAiModels");
+    assert!(
+        !wire_json.contains("sk-test-models"),
+        "FetchAiModels must never carry raw API key on wire: {wire_json}"
+    );
+    send_client_msg(&mut ws, &ws_fetch_msg).await;
 
     match recv_server_msg(&mut ws).await {
         ServerMessage::AiModelsResult { models, error } => {
@@ -2674,7 +2689,7 @@ async fn fetch_models_discovers_openai_compatible_and_cli_models_and_ws_protocol
             cli_models_command: script.display().to_string(),
             ..Default::default()
         };
-        let cli_models = fetch_available_models(&cli_cfg)
+        let cli_models = fetch_available_models_with_secrets(&cli_cfg, secrets.as_ref())
             .await
             .expect("fetch CLI models");
         assert_eq!(
@@ -2716,7 +2731,7 @@ done
             cli_models_command: format!("{} app-server", codex_script.display()),
             ..Default::default()
         };
-        let codex_models = fetch_available_models(&codex_cfg)
+        let codex_models = fetch_available_models_with_secrets(&codex_cfg, secrets.as_ref())
             .await
             .expect("fetch Codex app-server models");
         assert_eq!(
@@ -2732,4 +2747,842 @@ done
         assert!(rpc_log.contains(r#""method":"initialized""#));
         assert!(rpc_log.contains(r#""method":"model/list""#));
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn node_scoped_ai_edits_only_selected_component_and_blocks_screen_rewrites() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("node-scoped-ai");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let counter_file = tmp.file("turn_count.txt");
+    let prompt_log = tmp.file("prompt_log.txt");
+    let script_path = tmp.file("mock_node_cli.sh");
+
+    let script = format!(
+        r##"#!/bin/sh
+COUNT_FILE="{counter}"
+PROMPT_LOG="{prompt_log}"
+INPUT=$(cat)
+printf '=== TURN ===\n%s\n' "$INPUT" >> "$PROMPT_LOG"
+N=0
+if [ -f "$COUNT_FILE" ]; then
+  N=$(cat "$COUNT_FILE")
+fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+
+if [ "$N" -eq 1 ]; then
+  echo '<refinel_tool>{{"name":"propose_variants","arguments":{{"variants":[{{"title":"全体案","sexpr":"(screen Home (view (vstack :id \"home\" (text :id \"title\" :value \"x\"))))"}}]}}}}</refinel_tool>'
+  exit 0
+fi
+
+if [ "$N" -eq 2 ]; then
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"inc_btn","prop":"radius","value":24}}}}</refinel_tool>'
+  exit 0
+fi
+
+if [ "$N" -eq 3 ]; then
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"token_ref":":color/text","light":"#FF0000","dark":"#FF0000"}}}}</refinel_tool>'
+  exit 0
+fi
+
+if [ "$N" -eq 4 ]; then
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"title","prop":"color","value":"#38BDF8"}}}}</refinel_tool>'
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"title","prop":"size","value":84}}}}</refinel_tool>'
+  exit 0
+fi
+
+echo 'タイトルの文字色とサイズだけを調整しました。'
+"##,
+        counter = counter_file.display(),
+        prompt_log = prompt_log.display(),
+    );
+    std::fs::write(&script_path, script).expect("write mock_node_cli.sh");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod mock_node_cli.sh");
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let cfg = AiConfig {
+        backend: AiBackendKind::CustomCli,
+        cli_preset: CliPreset::Custom,
+        cli_command: script_path.display().to_string(),
+        ..Default::default()
+    };
+
+    let chat = AiChatEngine::with_config(Arc::clone(&session), cfg);
+    let result = chat.send_node_message("title", "かっこいいデザインにして").await;
+
+    assert!(!result.busy);
+    assert_eq!(result.node_id.as_deref(), Some("title"));
+    assert!(result.last_error.is_none(), "unexpected error: {:?}", result.last_error);
+    assert!(
+        result.last_reply.as_deref().unwrap_or("").contains("タイトル"),
+        "unexpected reply: {:?}",
+        result.last_reply
+    );
+
+    // Whole-screen chat history must stay untouched!
+    assert!(
+        chat.messages().is_empty(),
+        "node-scoped AI must not pollute global chat history"
+    );
+
+    // Variants must NOT have been activated!
+    match session.variants_message().await {
+        ServerMessage::Variants { active, .. } => assert!(!active),
+        other => panic!("expected Variants message, got {other:?}"),
+    }
+
+    // ONLY `title` changed; `inc_btn` and shared `:color/text` token remain untouched!
+    let (_, src) = session.snapshot().await;
+    assert!(src.contains(":color \"#38BDF8\""), "src:\n{src}");
+    assert!(src.contains(":size 84"), "src:\n{src}");
+    assert!(!src.contains(":radius 24"), "inc_btn must not be modified:\n{src}");
+    assert!(!src.contains("#FF0000"), "shared token must not be modified:\n{src}");
+
+    // Prompt must strictly advertise node-only scope and omit screen-level tools.
+    let logged = std::fs::read_to_string(&prompt_log).expect("read prompt_log");
+    assert!(logged.contains("対象スコープ: 選択中コンポーネント title のみ"));
+    assert!(!logged.contains("- replace_screen:"));
+    assert!(!logged.contains("- propose_variants:"));
+
+    // Unified undo reverts ALL tool edits from this single AI request in ONE step,
+    // and a single redo restores all of them cleanly.
+    session.undo().await.expect("single undo").expect("snapshot");
+    assert_eq!(std::fs::read_to_string(&rfl_path).unwrap(), COUNTER_RFL);
+
+    session.redo().await.expect("single redo").expect("snapshot");
+    let redone = std::fs::read_to_string(&rfl_path).unwrap();
+    assert!(redone.contains(":color \"#38BDF8\""), "redone:\n{redone}");
+    assert!(redone.contains(":size 84"), "redone:\n{redone}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn multi_turn_ai_edits_coalesce_into_one_undo_step_per_request() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("ai-undo-group");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let counter_file = tmp.file("turn_count.txt");
+    let script_path = tmp.file("mock_multi_edit_cli.sh");
+
+    let script = format!(
+        r##"#!/bin/sh
+COUNT_FILE="{counter}"
+cat > /dev/null
+N=0
+if [ -f "$COUNT_FILE" ]; then
+  N=$(cat "$COUNT_FILE")
+fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+
+if [ "$N" -eq 1 ]; then
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"title","prop":"size","value":52}}}}</refinel_tool>'
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"title","prop":"color","value":"#10B981"}}}}</refinel_tool>'
+  exit 0
+fi
+
+if [ "$N" -eq 2 ]; then
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"inc_btn","prop":"radius","value":18}}}}</refinel_tool>'
+  exit 0
+fi
+
+if [ "$N" -eq 3 ]; then
+  echo '1回目の変更を適用しました。'
+  exit 0
+fi
+
+if [ "$N" -eq 4 ]; then
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"title","prop":"size","value":64}}}}</refinel_tool>'
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"copy_btn","prop":"radius","value":20}}}}</refinel_tool>'
+  exit 0
+fi
+
+echo '2回目の変更を適用しました。'
+"##,
+        counter = counter_file.display(),
+    );
+    std::fs::write(&script_path, script).expect("write mock_multi_edit_cli.sh");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod mock_multi_edit_cli.sh");
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let cfg = AiConfig {
+        backend: AiBackendKind::CustomCli,
+        cli_preset: CliPreset::Custom,
+        cli_command: script_path.display().to_string(),
+        ..Default::default()
+    };
+    let chat = AiChatEngine::with_config(Arc::clone(&session), cfg);
+
+    // Request 1 executes 3 separate update_node calls across 2 turns -> must coalesce into 1 undo step.
+    let _ = chat.send_user_message("1回目の調整").await;
+    let after_req1 = std::fs::read_to_string(&rfl_path).unwrap();
+    assert!(after_req1.contains(":size 52"));
+    assert!(after_req1.contains(":color \"#10B981\""));
+    assert!(after_req1.contains(":radius 18"));
+
+    // Request 2 executes 2 separate update_node calls -> must create a 2nd independent undo step.
+    let _ = chat.send_user_message("2回目の調整").await;
+    let after_req2 = std::fs::read_to_string(&rfl_path).unwrap();
+    assert!(after_req2.contains(":size 64"));
+    assert!(after_req2.contains(":radius 20"));
+
+    // First undo reverts all of Request 2 back to exact post-Request-1 state.
+    session.undo().await.expect("undo req2").expect("snapshot");
+    assert_eq!(std::fs::read_to_string(&rfl_path).unwrap(), after_req1);
+
+    // Second undo reverts all of Request 1 back to original source.
+    session.undo().await.expect("undo req1").expect("snapshot");
+    assert_eq!(std::fs::read_to_string(&rfl_path).unwrap(), COUNTER_RFL);
+    assert!(!session.get_state().await.can_undo);
+}
+
+#[tokio::test]
+async fn node_scoped_ai_offline_and_openai_enforce_component_only_scope() {
+    let session = DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source");
+    let chat = AiChatEngine::new(Arc::clone(&session));
+
+    // Offline component-scoped aesthetic request updates ONLY `title` without triggering variants.
+    let res = chat.send_node_message("title", "かっこいいデザインにして").await;
+    assert!(!res.busy);
+    assert!(res.last_error.is_none(), "err: {:?}", res.last_error);
+    assert!(res.last_reply.is_some());
+    assert!(chat.messages().is_empty());
+    match session.variants_message().await {
+        ServerMessage::Variants { active, .. } => assert!(!active),
+        other => panic!("expected Variants, got {other:?}"),
+    }
+    let (_, src) = session.snapshot().await;
+    assert!(src.contains(":color \"#38BDF8\""), "expected title color update:\n{src}");
+
+    // OpenAI-compatible API turn for node scope omits `replace_screen` & `propose_variants` tools.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let captured_req = Arc::new(std::sync::Mutex::new(String::new()));
+    let captured_req_srv = Arc::clone(&captured_req);
+    let server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 65536];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            *captured_req_srv.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"調整しました。\"}}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let live_chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+    let _ = live_chat.send_node_message("title", "確認だけして").await;
+    let _ = server.await;
+
+    let req_text = captured_req.lock().unwrap().clone();
+    assert!(req_text.contains("\"name\":\"update_node\""));
+    assert!(!req_text.contains("\"name\":\"replace_screen\""));
+    assert!(!req_text.contains("\"name\":\"propose_variants\""));
+}
+
+#[tokio::test]
+async fn websocket_node_ai_roundtrip_updates_only_target_node() {
+    let session = DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source");
+    let ai_chat = Arc::new(AiChatEngine::new(Arc::clone(&session)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = build_router_with_ai(Arc::clone(&session), ai_chat);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let (mut ws, _) = connect_async(format!("ws://{addr}/ws"))
+        .await
+        .expect("connect ws");
+    assert!(matches!(recv_server_msg(&mut ws).await, ServerMessage::Snapshot { .. }));
+
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::SendNodeAi {
+            node_id: "title".to_string(),
+            prompt: "かっこいいデザインにして".to_string(),
+        },
+    )
+    .await;
+
+    let mut finished = None;
+    for _ in 0..10 {
+        if let ServerMessage::NodeAiState { state } = recv_server_msg(&mut ws).await
+            && !state.busy
+            && state.last_reply.is_some()
+        {
+            finished = Some(state);
+            break;
+        }
+    }
+    let final_state = finished.expect("finished NodeAiState over WS");
+    assert_eq!(final_state.node_id.as_deref(), Some("title"));
+    assert!(final_state.last_error.is_none());
+    let (_, src) = session.snapshot().await;
+    assert!(src.contains(":color \"#38BDF8\""), "src:\n{src}");
+
+    let _ = ws.close(None).await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn for_list_rendering_action_args_and_instance_id_edit_roundtrip() {
+    let tasks_src = include_str!("../../../examples/tasks.rfl");
+    let tmp = TempDirGuard::new("tasks-for");
+    let rfl_path = tmp.file("tasks.rfl");
+    std::fs::write(&rfl_path, tasks_src).expect("write temp tasks.rfl");
+
+    let session = DevSession::load_file(&rfl_path).expect("load tasks.rfl");
+    let (host_port, server_handle) = spawn_test_server(Arc::clone(&session)).await;
+    let (mut ws, _) = connect_async(format!("ws://{host_port}/ws"))
+        .await
+        .expect("connect ws");
+
+    // 1. Initial Snapshot contains expanded `for` rows with source_id & resolved Action.args
+    let (action_name, action_args) = match recv_server_msg(&mut ws).await {
+        ServerMessage::Snapshot { snapshot, .. } => {
+            assert_eq!(snapshot.app_name, "TasksApp");
+            let task_list = snapshot
+                .tree
+                .find_by_id("task_list")
+                .expect("task_list for node");
+            assert_eq!(task_list.kind, "for");
+            assert_eq!(task_list.source_id, None);
+            assert_eq!(task_list.children.len(), 2);
+
+            // Priority 3 ("Ship release", id=2) renders ahead of Priority 2 ("Review layout", id=1)
+            let row0 = &task_list.children[0];
+            let row1 = &task_list.children[1];
+            assert_eq!(row0.id, "task_row#2");
+            assert_eq!(row0.source_id.as_deref(), Some("task_row"));
+            assert_eq!(row1.id, "task_row#1");
+            assert_eq!(row1.source_id.as_deref(), Some("task_row"));
+
+            let toggle_btn = snapshot
+                .tree
+                .find_by_id("task_toggle_btn#2")
+                .expect("task_toggle_btn#2");
+            assert_eq!(toggle_btn.source_id.as_deref(), Some("task_toggle_btn"));
+            assert_eq!(
+                toggle_btn
+                    .props
+                    .iter()
+                    .find(|p| p.name == "label")
+                    .unwrap()
+                    .value,
+                ResolvedPropValue::String {
+                    value: "Open".to_string(),
+                }
+            );
+            match &toggle_btn
+                .props
+                .iter()
+                .find(|p| p.name == "on-tap")
+                .unwrap()
+                .value
+            {
+                ResolvedPropValue::Action { name, args } => {
+                    assert_eq!(name, "toggle-item");
+                    assert_eq!(args, &vec![RuntimeValue::Int(2)]);
+                    (name.clone(), args.clone())
+                }
+                other => panic!("expected resolved Action prop, got {other:?}"),
+            }
+        }
+        other => panic!("expected Snapshot, got {other:?}"),
+    };
+
+    // 2. Invoke toggle-item using the resolved args from row 0's button
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::InvokeAction {
+            action: action_name,
+            args: action_args,
+        },
+    )
+    .await;
+
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Diff { diff, .. } => {
+            assert!(diff.state_changes.contains_key("tasks"));
+            let toggled_label = diff
+                .node_patches
+                .iter()
+                .find(|p| p.id == "task_toggle_btn#2")
+                .and_then(|p| p.props.iter().find(|prop| prop.name == "label"))
+                .or_else(|| {
+                    diff.full_tree
+                        .as_ref()
+                        .and_then(|t| t.find_by_id("task_toggle_btn#2"))
+                        .and_then(|n| n.props.iter().find(|prop| prop.name == "label"))
+                })
+                .expect("updated label for task_toggle_btn#2");
+            assert_eq!(
+                toggled_label.value,
+                ResolvedPropValue::String {
+                    value: "Done".to_string(),
+                }
+            );
+        }
+        other => panic!("expected Diff after toggle-item, got {other:?}"),
+    }
+
+    // 3. CommitEdit using rendered instance ID "task_row#2" -> rewrites template "task_row" & live-reloads
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::CommitEdit {
+            ops: vec![RewriteOp::SetNodePropLiteral {
+                node_id: "task_row#2".to_string(),
+                prop: "width".to_string(),
+                value: LiteralValue::Int(400),
+            }],
+        },
+    )
+    .await;
+
+    let mut got_diff = false;
+    let mut got_ack = false;
+    for _ in 0..2 {
+        match recv_server_msg(&mut ws).await {
+            ServerMessage::Diff { diff, .. } => {
+                got_diff = true;
+                for row_id in ["task_row#2", "task_row#1"] {
+                    let width_prop = diff
+                        .node_patches
+                        .iter()
+                        .find(|p| p.id == row_id)
+                        .and_then(|p| p.props.iter().find(|prop| prop.name == "width"))
+                        .or_else(|| {
+                            diff.full_tree
+                                .as_ref()
+                                .and_then(|t| t.find_by_id(row_id))
+                                .and_then(|n| n.props.iter().find(|prop| prop.name == "width"))
+                        })
+                        .unwrap_or_else(|| panic!("expected updated width prop on {row_id}"));
+                    assert_eq!(width_prop.value, ResolvedPropValue::Number { value: 400.0 });
+                }
+            }
+            ServerMessage::EditAck { ok, error, .. } => {
+                assert!(ok, "CommitEdit on task_row#2 failed: {error:?}");
+                got_ack = true;
+            }
+            other => panic!("expected Diff or EditAck, got {other:?}"),
+        }
+    }
+    assert!(got_diff && got_ack);
+
+    let disk_after = std::fs::read_to_string(&rfl_path).expect("read written tasks.rfl");
+    assert!(disk_after.contains(":width 400"));
+
+    // Confirm live state (task 2 marked done) survived the live reload
+    let (snap, _) = session.snapshot().await;
+    let summary = snap
+        .tree
+        .find_by_id("summary_title")
+        .unwrap()
+        .props
+        .iter()
+        .find(|p| p.name == "value")
+        .unwrap();
+    assert_eq!(
+        summary.value,
+        ResolvedPropValue::String {
+            value: "All · 2 shown · 1 open".to_string(),
+        }
+    );
+
+    let _ = ws.close(None).await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn chat_history_persists_restores_advances_next_id_clears_and_skips_in_memory() {
+    let tmp = TempDirGuard::new("chat-persist");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+    let storage_paths = StoragePaths::with_base_dir(tmp.file("storage"));
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    // Persist an unconfigured CLI preset so tests run the deterministic offline assistant
+    // instead of spawning any real CLI binary installed on the host PATH.
+    AiConfig {
+        backend: AiBackendKind::CustomCli,
+        cli_preset: CliPreset::Custom,
+        cli_command: String::new(),
+        ..Default::default()
+    }
+    .save_to_storage(&storage_paths)
+    .expect("save offline test ai settings");
+
+    // 1. File-backed session exposes source_path() and persists chat history on disk.
+    let session1 = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    assert_eq!(session1.source_path(), Some(rfl_path.as_path()));
+    let engine1 = AiChatEngine::with_storage(
+        Arc::clone(&session1),
+        storage_paths.clone(),
+        Arc::clone(&secrets),
+    );
+    let reply1 = engine1.send_user_message("サイズを32にして").await;
+    assert_eq!(reply1.role, ChatRole::Assistant);
+    assert_eq!(engine1.messages().len(), 2);
+    let max_id_before = engine1.messages().iter().map(|m| m.id).max().unwrap();
+
+    let chat_file = storage_paths.chat_history_path(&rfl_path);
+    assert!(chat_file.exists(), "chat history file should be created");
+    let chat_json = std::fs::read_to_string(&chat_file).expect("read chat json");
+    assert!(chat_json.contains("\"schema_version\": 1"));
+
+    // 2. Restarting a new engine for the same .rfl restores history and sets next_id > max_id.
+    let session2 = DevSession::load_file(&rfl_path).expect("reload counter.rfl");
+    let engine2 = AiChatEngine::with_storage(
+        Arc::clone(&session2),
+        storage_paths.clone(),
+        Arc::clone(&secrets),
+    );
+    assert_eq!(engine2.messages().len(), 2);
+    assert_eq!(engine2.messages()[0].content, "サイズを32にして");
+
+    let reply2 = engine2.send_user_message("サイズを36にして").await;
+    assert!(reply2.id > max_id_before);
+    let msgs = engine2.messages();
+    assert_eq!(msgs.len(), 4);
+    assert!(msgs[2].id > max_id_before);
+    assert!(msgs[3].id > msgs[2].id);
+
+    // 3. Clearing history deletes the persisted project chat file.
+    engine2.clear_history();
+    assert!(engine2.messages().is_empty());
+    assert!(!chat_file.exists(), "clear_history must delete disk file");
+
+    // 4. In-memory session (source_path == None) skips disk persistence completely.
+    let mem_session = DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source");
+    assert_eq!(mem_session.source_path(), None);
+    let mem_engine = AiChatEngine::with_storage(
+        Arc::clone(&mem_session),
+        storage_paths.clone(),
+        Arc::clone(&secrets),
+    );
+    let _ = mem_engine.send_user_message("サイズを30にして").await;
+    assert_eq!(mem_engine.messages().len(), 2);
+    let chat_entries: Vec<_> = std::fs::read_dir(storage_paths.chats_dir())
+        .map(|rd| rd.flatten().collect())
+        .unwrap_or_default();
+    assert!(
+        chat_entries.is_empty(),
+        "in-memory session must not persist chat files: {chat_entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn serve_listener_with_ai_broadcasts_secret_free_config_sync_and_preserves_keys() {
+    let tmp = TempDirGuard::new("ws-ai-sync");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+    let storage_paths = StoragePaths::with_base_dir(tmp.file("storage"));
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let shared_ai = Arc::new(AiChatEngine::with_storage(
+        Arc::clone(&session),
+        storage_paths.clone(),
+        Arc::clone(&secrets),
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server_session = Arc::clone(&session);
+    let server_ai = Arc::clone(&shared_ai);
+    let server_handle = tokio::spawn(async move {
+        let _ = serve_listener_with_ai(listener, server_session, server_ai).await;
+    });
+
+    // Connect two WS clients and subscribe both to AI state.
+    let (mut ws_a, _) = connect_async(format!("ws://{addr}/ws"))
+        .await
+        .expect("connect A");
+    let (mut ws_b, _) = connect_async(format!("ws://{addr}/ws"))
+        .await
+        .expect("connect B");
+    assert!(matches!(recv_server_msg(&mut ws_a).await, ServerMessage::Snapshot { .. }));
+    assert!(matches!(recv_server_msg(&mut ws_b).await, ServerMessage::Snapshot { .. }));
+
+    send_client_msg(&mut ws_a, &ClientMessage::RequestAiState).await;
+    send_client_msg(&mut ws_b, &ClientMessage::RequestAiState).await;
+    assert!(matches!(recv_server_msg(&mut ws_a).await, ServerMessage::AiConfigSync { .. }));
+    assert!(matches!(recv_server_msg(&mut ws_a).await, ServerMessage::AiChatState { .. }));
+    assert!(matches!(recv_server_msg(&mut ws_b).await, ServerMessage::AiConfigSync { .. }));
+    assert!(matches!(recv_server_msg(&mut ws_b).await, ServerMessage::AiChatState { .. }));
+
+    // Client A saves an API config + secret via SecretUpdate::Set.
+    let mut next_cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_base_url: "https://api.example.com/v1".to_string(),
+        api_model: "model-x".to_string(),
+        ..Default::default()
+    };
+    send_client_msg(
+        &mut ws_a,
+        &ClientMessage::UpdateAiConfig {
+            config: next_cfg.clone(),
+            secret_update: SecretUpdate::Set("sk-ws-super-secret".to_string()),
+            persist: true,
+        },
+    )
+    .await;
+
+    // BOTH Client A and Client B receive AiConfigSync with api_key_saved=true and ZERO raw secret!
+    for ws in [&mut ws_a, &mut ws_b] {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("timeout waiting for AiConfigSync")
+            .expect("ws stream")
+            .expect("ws ok");
+        let text = match frame {
+            WsMessage::Text(t) => t.to_string(),
+            other => panic!("expected text frame, got {other:?}"),
+        };
+        assert!(
+            !text.contains("sk-ws-super-secret"),
+            "ServerMessage::AiConfigSync must NEVER leak raw API keys: {text}"
+        );
+        match serde_json::from_str::<ServerMessage>(&text).expect("decode AiConfigSync") {
+            ServerMessage::AiConfigSync { config } => {
+                assert!(config.api_key_saved);
+                assert_eq!(config.api_key_source, ApiKeySource::Keychain);
+                assert_eq!(config.api_model, "model-x");
+            }
+            other => panic!("expected AiConfigSync, got {other:?}"),
+        }
+    }
+
+    // Verify disk ai_settings.json contains zero plaintext secret and SecretStore has the key.
+    let disk_raw =
+        std::fs::read_to_string(storage_paths.ai_settings_path()).expect("read ai_settings.json");
+    assert!(!disk_raw.contains("sk-ws-super-secret"));
+    assert_eq!(
+        secrets
+            .get(&secret_ref_for_api_profile("default"))
+            .expect("secret lookup"),
+        Some("sk-ws-super-secret".to_string())
+    );
+
+    // Client B makes an unrelated model edit with SecretUpdate::Unchanged -> saved key preserved!
+    next_cfg.api_model = "model-y".to_string();
+    send_client_msg(
+        &mut ws_b,
+        &ClientMessage::UpdateAiConfig {
+            config: next_cfg.clone(),
+            secret_update: SecretUpdate::Unchanged,
+            persist: true,
+        },
+    )
+    .await;
+
+    for ws in [&mut ws_a, &mut ws_b] {
+        match recv_server_msg(ws).await {
+            ServerMessage::AiConfigSync { config } => {
+                assert_eq!(config.api_model, "model-y");
+                assert!(config.api_key_saved);
+                assert_eq!(config.api_key_source, ApiKeySource::Keychain);
+            }
+            other => panic!("expected AiConfigSync after model edit, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        shared_ai
+            .config()
+            .resolve_api_key(secrets.as_ref())
+            .expect("resolve"),
+        Some("sk-ws-super-secret".to_string())
+    );
+
+    // Client A explicitly clears the saved key -> removed from SecretStore & synced to both!
+    send_client_msg(
+        &mut ws_a,
+        &ClientMessage::UpdateAiConfig {
+            config: next_cfg,
+            secret_update: SecretUpdate::Clear,
+            persist: true,
+        },
+    )
+    .await;
+
+    for ws in [&mut ws_a, &mut ws_b] {
+        match recv_server_msg(ws).await {
+            ServerMessage::AiConfigSync { config } => {
+                assert!(!config.api_key_saved);
+                assert_ne!(config.api_key_source, ApiKeySource::Keychain);
+            }
+            other => panic!("expected AiConfigSync after clear, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        secrets
+            .get(&secret_ref_for_api_profile("default"))
+            .expect("secret lookup after clear"),
+        None
+    );
+
+    let _ = ws_a.close(None).await;
+    let _ = ws_b.close(None).await;
+    server_handle.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn persisted_cli_chat_history_restores_session_id_and_conversation_across_restart() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("cli-chat-restore");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+    let storage_paths = StoragePaths::with_base_dir(tmp.file("storage"));
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+
+    let args_log = tmp.file("args_log.txt");
+    let script_path = tmp.file("mock_persist_cli.sh");
+    let script = format!(
+        r##"#!/bin/sh
+echo "ARGS: $*" >> "{args_log}"
+cat > /dev/null
+echo '{{"type":"system","subtype":"init","session_id":"sess-persist-77"}}'
+echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"了解しました。"}}}}}}'
+"##,
+        args_log = args_log.display(),
+    );
+    std::fs::write(&script_path, script).expect("write mock script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod script");
+
+    let cfg = AiConfig {
+        backend: AiBackendKind::CustomCli,
+        cli_preset: CliPreset::Custom,
+        cli_command: format!("{} --first", script_path.display()),
+        cli_resume_command: format!("{} --resume {{session_id}}", script_path.display()),
+        ..Default::default()
+    };
+    cfg.save_to_storage(&storage_paths).expect("save ai settings");
+
+    let session1 = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let engine1 = AiChatEngine::with_storage(
+        Arc::clone(&session1),
+        storage_paths.clone(),
+        Arc::clone(&secrets),
+    );
+    let _ = engine1.send_user_message("最初の質問").await;
+    assert!(engine1.current_snapshot().session_active);
+
+    // Restart with a fresh DevSession and AiChatEngine pointing at the same storage & .rfl.
+    let session2 = DevSession::load_file(&rfl_path).expect("reload counter.rfl");
+    let engine2 = AiChatEngine::with_storage(
+        Arc::clone(&session2),
+        storage_paths.clone(),
+        Arc::clone(&secrets),
+    );
+    assert!(engine2.current_snapshot().session_active);
+    assert_eq!(engine2.messages().len(), 2);
+
+    let _ = engine2.send_user_message("続きの質問").await;
+    let logged = std::fs::read_to_string(&args_log).expect("read args_log");
+    assert!(
+        logged.contains("--resume sess-persist-77"),
+        "restarted engine should resume persisted cli_session_id:\n{logged}"
+    );
+}
+
+#[tokio::test]
+async fn request_ai_state_surfaces_legacy_migration_startup_warning_over_ws() {
+    #[derive(Debug)]
+    struct FailingKeychain;
+
+    impl SecretStore for FailingKeychain {
+        fn get(&self, _key: &str) -> Result<Option<String>, String> {
+            Err("keychain locked".to_string())
+        }
+
+        fn set(&self, _key: &str, _secret: &str) -> Result<(), String> {
+            Err("keychain denied".to_string())
+        }
+
+        fn delete(&self, _key: &str) -> Result<(), String> {
+            Err("keychain denied".to_string())
+        }
+    }
+
+    let tmp = TempDirGuard::new("ws-startup-warn");
+    let storage_paths = StoragePaths::with_base_dir(tmp.file("storage"));
+    let legacy_path = storage_paths
+        .legacy_ai_config_path()
+        .expect("legacy ai_config.json path");
+    std::fs::create_dir_all(legacy_path.parent().unwrap()).expect("mkdir config");
+    std::fs::write(
+        &legacy_path,
+        r#"{"backend":"open_ai_compatible_api","api_base_url":"https://api.openai.com/v1","api_key":"sk-keep-me","api_model":"gpt-5"}"#,
+    )
+    .expect("write legacy ai_config.json");
+
+    let session = DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source");
+    let ai_chat = Arc::new(AiChatEngine::with_storage(
+        Arc::clone(&session),
+        storage_paths,
+        Arc::new(FailingKeychain),
+    ));
+    assert!(ai_chat.startup_warning().is_some());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server_handle = tokio::spawn(async move {
+        let _ = serve_listener_with_ai(listener, session, ai_chat).await;
+    });
+
+    let (mut ws, _) = connect_async(format!("ws://{addr}/ws"))
+        .await
+        .expect("connect ws");
+    assert!(matches!(recv_server_msg(&mut ws).await, ServerMessage::Snapshot { .. }));
+
+    send_client_msg(&mut ws, &ClientMessage::RequestAiState).await;
+    assert!(matches!(recv_server_msg(&mut ws).await, ServerMessage::AiConfigSync { .. }));
+    assert!(matches!(recv_server_msg(&mut ws).await, ServerMessage::AiChatState { .. }));
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Error { message } => {
+            assert!(
+                message.contains("キーチェーン移行に失敗"),
+                "expected migration warning, got: {message}"
+            );
+            assert!(
+                !message.contains("sk-keep-me"),
+                "warning must never leak raw secret: {message}"
+            );
+        }
+        other => panic!("expected ServerMessage::Error with startup warning, got {other:?}"),
+    }
+
+    let untouched = std::fs::read_to_string(&legacy_path).expect("read legacy file");
+    assert!(untouched.contains("sk-keep-me"));
+
+    let _ = ws.close(None).await;
+    server_handle.abort();
 }

@@ -4,11 +4,14 @@ use refinel_core::{
     ColorPair, PropProvenance, RenderDiff, RenderNode, ResolvedProp, ResolvedPropValue, RewriteOp,
     RuntimeSnapshot, RuntimeValue,
 };
+use refinel_server::storage::{CachedModelList, ModelCacheStore, current_unix_ms};
 use refinel_server::{
-    AiBackendKind, AiChatEngine, AiConfig, AvailableModel, ChatMessage, ChatSnapshot,
-    ClientMessage, DevSession, PreviewOverlay, ServerMessage, ToolExecutionRecord, VariantSnapshot,
+    AiChatEngine, AiConfig, AvailableModel, ChatMessage, ChatSnapshot, ClientMessage, DevSession,
+    NodeAiSnapshot, PreviewOverlay, SecretUpdate, ServerMessage, ToolExecutionRecord,
+    VariantSnapshot,
 };
 use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
@@ -16,11 +19,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-/// Launch mode for Refinel Studio: direct in-process `Arc<DevSession>` or remote WebSocket attach.
+/// Launch mode for Refinel Studio: direct in-process `Arc<DevSession>` + shared `Arc<AiChatEngine>`
+/// or remote WebSocket attach.
 #[derive(Clone)]
 pub enum StudioLaunchMode {
     InProcess {
         session: Arc<DevSession>,
+        ai_chat: Arc<AiChatEngine>,
         ws_url: String,
     },
     RemoteWs {
@@ -54,7 +59,8 @@ impl ConnectionState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum InspectorPresentation {
     #[default]
     Popover,
@@ -127,10 +133,12 @@ pub struct StudioClientState {
     pub chat_streaming_text: String,
     pub chat_active_tools: Vec<ToolExecutionRecord>,
     pub chat_session_active: bool,
+    pub node_ai: NodeAiSnapshot,
     pub ai_config: AiConfig,
     pub ai_settings_open: bool,
     pub available_models: Vec<AvailableModel>,
-    pub models_cache: HashMap<String, Vec<AvailableModel>>,
+    pub models_cache: HashMap<String, CachedModelList>,
+    model_cache_store: Option<ModelCacheStore>,
     pub models_in_flight_key: Option<String>,
     pub models_loading: bool,
     pub models_error: Option<String>,
@@ -182,10 +190,12 @@ impl StudioClientState {
             chat_streaming_text: String::new(),
             chat_active_tools: Vec::new(),
             chat_session_active: false,
+            node_ai: NodeAiSnapshot::default(),
             ai_config: AiConfig::default_for_studio(),
             ai_settings_open: false,
             available_models: Vec::new(),
             models_cache: HashMap::new(),
+            model_cache_store: None,
             models_in_flight_key: None,
             models_loading: false,
             models_error: None,
@@ -243,6 +253,98 @@ impl StudioClientState {
         self.snapshot.as_ref()?.tree.find_by_id(id)
     }
 
+    /// Returns `true` when `node_id` is the screen's effective root node (including active
+    /// branch children of a root `if` node), which always fills the viewport on every target.
+    pub fn is_root_node(&self, node_id: &str) -> bool {
+        let Some(snap) = self.snapshot.as_ref() else {
+            return false;
+        };
+        is_effective_root_node(&snap.tree, node_id)
+    }
+
+    /// Resolves any rendered node ID (e.g. `"task_row#1"`) to its editable source template ID
+    /// (`"task_row"`), preferring `RenderNode.source_id` when present in the active tree.
+    pub fn resolve_editable_node_id(&self, node_id: &str) -> String {
+        if let Some(node) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.tree.find_by_id(node_id))
+        {
+            return editable_node_id(node).to_string();
+        }
+        node_id
+            .split_once('#')
+            .map(|(prefix, _)| prefix)
+            .unwrap_or(node_id)
+            .to_string()
+    }
+
+    /// Returns a clean user-facing node label without runtime `#...` loop instance suffixes.
+    pub fn display_label_for_node_id(&self, node_id: &str) -> String {
+        let source_id = self
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.tree.find_by_id(node_id))
+            .and_then(|n| n.source_id.as_deref());
+        display_node_label(node_id, source_id)
+    }
+
+    /// Normalizes any rendered loop instance IDs in a `RewriteOp` to their source template IDs.
+    pub fn normalize_rewrite_op(&self, op: RewriteOp) -> RewriteOp {
+        match op {
+            RewriteOp::SetNodePropLiteral {
+                node_id,
+                prop,
+                value,
+            } => RewriteOp::SetNodePropLiteral {
+                node_id: self.resolve_editable_node_id(&node_id),
+                prop,
+                value,
+            },
+            RewriteOp::SetNodePropToken {
+                node_id,
+                prop,
+                token_ref,
+            } => RewriteOp::SetNodePropToken {
+                node_id: self.resolve_editable_node_id(&node_id),
+                prop,
+                token_ref,
+            },
+            RewriteOp::SetNodePropIcon {
+                node_id,
+                prop,
+                icon_ref,
+            } => RewriteOp::SetNodePropIcon {
+                node_id: self.resolve_editable_node_id(&node_id),
+                prop,
+                icon_ref,
+            },
+            RewriteOp::RemoveNodeProp { node_id, prop } => RewriteOp::RemoveNodeProp {
+                node_id: self.resolve_editable_node_id(&node_id),
+                prop,
+            },
+            RewriteOp::ToggleStackAxis { node_id } => RewriteOp::ToggleStackAxis {
+                node_id: self.resolve_editable_node_id(&node_id),
+            },
+            RewriteOp::MoveNode {
+                node_id,
+                target_parent_id,
+                index,
+            } => RewriteOp::MoveNode {
+                node_id: self.resolve_editable_node_id(&node_id),
+                target_parent_id: self.resolve_editable_node_id(&target_parent_id),
+                index,
+            },
+            other @ (RewriteOp::UpdateColorToken { .. }
+            | RewriteOp::UpdateNumberToken { .. }
+            | RewriteOp::ReplaceScreen { .. }) => other,
+        }
+    }
+
+    pub fn normalize_rewrite_ops(&self, ops: Vec<RewriteOp>) -> Vec<RewriteOp> {
+        ops.into_iter().map(|op| self.normalize_rewrite_op(op)).collect()
+    }
+
     pub fn show_toast(&mut self, message: impl Into<String>) {
         self.toast = Some(ToastState::new(message));
     }
@@ -261,9 +363,39 @@ impl StudioClientState {
         self.chat_session_active = snap.session_active;
     }
 
-    /// Prepares a model list lookup for `draft` using the in-memory app-lifetime cache.
-    /// Returns `Some(cache_key)` only when a fresh backend fetch needs to be dispatched.
+    pub fn apply_node_ai_snapshot(&mut self, snap: NodeAiSnapshot) {
+        self.node_ai = snap;
+    }
+
+    /// Attaches a persisted `ModelCacheStore` and immediately loads any cached model lists into memory.
+    pub fn attach_model_cache_store(&mut self, store: ModelCacheStore) {
+        let loaded = store.load();
+        for (key, entry) in loaded.entries {
+            if !entry.models.is_empty() {
+                self.models_cache.insert(key, entry);
+            }
+        }
+        self.model_cache_store = Some(store);
+    }
+
+    /// Returns `true` if the cache currently holds an entry for `draft`.
+    pub fn has_cached_models_for(&self, draft: &AiConfig) -> bool {
+        draft.can_fetch_models() && self.models_cache.contains_key(&models_fetch_key(draft))
+    }
+
+    /// Prepares a model list lookup for `draft` using the persisted + in-memory cache.
+    /// Fresh entries (< 24h) return `None` immediately; stale entries (>= 24h) restore
+    /// cached models immediately while returning `Some(cache_key)` for a background refresh.
     pub fn begin_models_fetch(&mut self, draft: &AiConfig, force: bool) -> Option<String> {
+        self.begin_models_fetch_at(draft, force, current_unix_ms())
+    }
+
+    pub fn begin_models_fetch_at(
+        &mut self,
+        draft: &AiConfig,
+        force: bool,
+        now_unix_ms: u64,
+    ) -> Option<String> {
         if !draft.can_fetch_models() {
             self.models_loading = false;
             self.available_models.clear();
@@ -273,12 +405,21 @@ impl StudioClientState {
         }
         let key = models_fetch_key(draft);
         if !force {
-            if let Some(cached) = self.models_cache.get(&key).cloned() {
-                self.models_loading = false;
+            if let Some(entry) = self.models_cache.get(&key).cloned() {
+                self.available_models = entry.models.clone();
                 self.models_error = None;
-                self.available_models = cached;
-                self.models_in_flight_key = None;
-                return None;
+                if !entry.is_stale_default(now_unix_ms) {
+                    self.models_loading = false;
+                    self.models_in_flight_key = None;
+                    return None;
+                }
+                if self.models_loading && self.models_in_flight_key.as_deref() == Some(key.as_str())
+                {
+                    return None;
+                }
+                self.models_in_flight_key = Some(key.clone());
+                self.models_loading = true;
+                return Some(key);
             }
             if self.models_loading && self.models_in_flight_key.as_deref() == Some(key.as_str()) {
                 return None;
@@ -294,8 +435,8 @@ impl StudioClientState {
         Some(key)
     }
 
-    /// Records the result of a completed model fetch into the app-lifetime cache and updates
-    /// the visible model list only if `active_draft` still matches `cache_key`.
+    /// Records the result of a completed model fetch into the in-memory and persisted caches
+    /// and updates the visible model list only if `active_draft` still matches `cache_key`.
     /// Returns `true` if the visible model list for `active_draft` was updated cleanly.
     pub fn finish_models_fetch(
         &mut self,
@@ -304,14 +445,40 @@ impl StudioClientState {
         models: Vec<AvailableModel>,
         error: Option<String>,
     ) -> bool {
+        self.finish_models_fetch_at(cache_key, active_draft, models, error, current_unix_ms())
+    }
+
+    pub fn finish_models_fetch_at(
+        &mut self,
+        cache_key: &str,
+        active_draft: &AiConfig,
+        models: Vec<AvailableModel>,
+        error: Option<String>,
+        now_unix_ms: u64,
+    ) -> bool {
         if error.is_none() && !models.is_empty() && !cache_key.is_empty() {
-            self.models_cache
-                .insert(cache_key.to_string(), models.clone());
+            let entry = CachedModelList {
+                fetched_at_unix_ms: now_unix_ms,
+                models: models.clone(),
+            };
+            self.models_cache.insert(cache_key.to_string(), entry);
+            if let Some(ref store) = self.model_cache_store
+                && let Err(err) = store.upsert(cache_key.to_string(), models.clone(), now_unix_ms)
+            {
+                tracing::warn!("failed to persist model cache: {err}");
+            }
         }
         let matches_active = cache_key.is_empty() || models_fetch_key(active_draft) == cache_key;
         if matches_active {
             self.models_loading = false;
-            self.available_models = models;
+            if error.is_some()
+                && models.is_empty()
+                && let Some(cached) = self.models_cache.get(cache_key)
+            {
+                self.available_models = cached.models.clone();
+            } else {
+                self.available_models = models;
+            }
             self.models_error = error;
             if self.models_in_flight_key.as_deref() == Some(cache_key) || cache_key.is_empty() {
                 self.models_in_flight_key = None;
@@ -327,8 +494,9 @@ impl StudioClientState {
         prop: &str,
         value: ResolvedPropValue,
     ) {
+        let target_id = self.resolve_editable_node_id(node_id);
         self.live_node_overrides
-            .entry(node_id.to_string())
+            .entry(target_id)
             .or_default()
             .insert(prop.to_string(), value);
     }
@@ -387,6 +555,7 @@ impl StudioClientState {
         if ops.is_empty() {
             return;
         }
+        let ops = self.normalize_rewrite_ops(ops);
         self.pending_debounced_commits.insert(
             key.into(),
             PendingDebouncedCommit {
@@ -400,8 +569,39 @@ impl StudioClientState {
         self.pending_debounced_commits.remove(key).map(|p| p.ops)
     }
 
+    pub fn cancel_debounced_commit(&mut self, key: &str) {
+        self.pending_debounced_commits.remove(key);
+    }
+
     pub fn cancel_pending_debounced_commits(&mut self) {
         self.pending_debounced_commits.clear();
+    }
+
+    pub fn committed_node_prop(&self, node_id: &str, prop_name: &str) -> Option<&ResolvedProp> {
+        let tree = &self.snapshot.as_ref()?.tree;
+        let node = tree
+            .find_by_id(node_id)
+            .or_else(|| {
+                self.selected_node_id
+                    .as_deref()
+                    .and_then(|sel| tree.find_by_id(sel))
+                    .filter(|n| editable_node_id(n) == node_id)
+            })
+            .or_else(|| find_node_by_source_id(tree, node_id))?;
+        node.props.iter().find(|p| p.name == prop_name)
+    }
+
+    pub fn committed_color_token(&self, name: &str) -> Option<ColorPair> {
+        self.snapshot
+            .as_ref()?
+            .tokens
+            .colors
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| ColorPair {
+                light: c.light.clone(),
+                dark: c.dark.clone(),
+            })
     }
 
     pub fn poll_ready_debounced_commits(&mut self, now: Instant) -> Vec<Vec<RewriteOp>> {
@@ -463,23 +663,61 @@ impl StudioClientState {
         snapshot.tokens.usage_counts.get(&key).copied().unwrap_or(0)
     }
 
-    /// Resolves a node property incorporating local 60fps overrides + remote mobile `PreviewPatch` overrides.
-    pub fn effective_value(&self, node_id: &str, prop: &ResolvedProp) -> ResolvedPropValue {
+    /// Looks up a transient local or remote override for `(node_id, prop_name)`, falling back
+    /// to the node's template `source_id` so edits on one loop row live-preview across all siblings.
+    pub fn live_node_prop_override(
+        &self,
+        node_id: &str,
+        source_id: Option<&str>,
+        prop_name: &str,
+    ) -> Option<&ResolvedPropValue> {
+        let fallback_id = source_id
+            .or_else(|| {
+                self.snapshot
+                    .as_ref()
+                    .and_then(|snap| snap.tree.find_by_id(node_id))
+                    .and_then(|n| n.source_id.as_deref())
+            })
+            .or_else(|| node_id.split_once('#').map(|(prefix, _)| prefix));
+
         if let Some(local) = self
             .live_node_overrides
             .get(node_id)
-            .and_then(|props| props.get(&prop.name))
+            .and_then(|props| props.get(prop_name))
         {
-            return local.clone();
+            return Some(local);
+        }
+        if let Some(src) = fallback_id
+            && src != node_id
+            && let Some(local) = self
+                .live_node_overrides
+                .get(src)
+                .and_then(|props| props.get(prop_name))
+        {
+            return Some(local);
         }
         if let Some(remote) = self
             .remote_preview
             .node_overrides
             .get(node_id)
-            .and_then(|props| props.get(&prop.name))
+            .and_then(|props| props.get(prop_name))
         {
-            return remote.clone();
+            return Some(remote);
         }
+        if let Some(src) = fallback_id
+            && src != node_id
+            && let Some(remote) = self
+                .remote_preview
+                .node_overrides
+                .get(src)
+                .and_then(|props| props.get(prop_name))
+        {
+            return Some(remote);
+        }
+        None
+    }
+
+    fn resolve_token_or_prop_value(&self, prop: &ResolvedProp) -> ResolvedPropValue {
         if let PropProvenance::Token {
             category,
             token_name,
@@ -521,17 +759,54 @@ impl StudioClientState {
         prop.value.clone()
     }
 
+    /// Resolves a node property incorporating local 60fps overrides + remote mobile `PreviewPatch` overrides.
+    pub fn effective_value(&self, node_id: &str, prop: &ResolvedProp) -> ResolvedPropValue {
+        if let Some(override_val) = self.live_node_prop_override(node_id, None, &prop.name) {
+            return override_val.clone();
+        }
+        self.resolve_token_or_prop_value(prop)
+    }
+
+    /// Resolves a `RenderNode` property directly using `node.source_id` without a tree lookup.
+    pub fn effective_value_for_node(
+        &self,
+        node: &RenderNode,
+        prop: &ResolvedProp,
+    ) -> ResolvedPropValue {
+        if let Some(override_val) =
+            self.live_node_prop_override(&node.id, node.source_id.as_deref(), &prop.name)
+        {
+            return override_val.clone();
+        }
+        self.resolve_token_or_prop_value(prop)
+    }
+
     pub fn effective_props(&self, node: &RenderNode) -> HashMap<String, ResolvedPropValue> {
         let mut out = HashMap::with_capacity(node.props.len());
         for prop in &node.props {
-            out.insert(prop.name.clone(), self.effective_value(&node.id, prop));
+            out.insert(prop.name.clone(), self.effective_value_for_node(node, prop));
         }
-        if let Some(overrides) = self.remote_preview.node_overrides.get(&node.id) {
+        let template_id = editable_node_id(node);
+        if let Some(overrides) = self.remote_preview.node_overrides.get(template_id) {
             for (k, v) in overrides {
                 out.insert(k.clone(), v.clone());
             }
         }
-        if let Some(overrides) = self.live_node_overrides.get(&node.id) {
+        if template_id != node.id
+            && let Some(overrides) = self.remote_preview.node_overrides.get(&node.id)
+        {
+            for (k, v) in overrides {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(overrides) = self.live_node_overrides.get(template_id) {
+            for (k, v) in overrides {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        if template_id != node.id
+            && let Some(overrides) = self.live_node_overrides.get(&node.id)
+        {
             for (k, v) in overrides {
                 out.insert(k.clone(), v.clone());
             }
@@ -646,6 +921,10 @@ impl StudioClientState {
                 self.apply_chat_snapshot(state);
                 None
             }
+            ServerMessage::NodeAiState { state } => {
+                self.apply_node_ai_snapshot(state);
+                None
+            }
             ServerMessage::AiConfigSync { config } => {
                 self.ai_config = config;
                 None
@@ -704,15 +983,40 @@ impl StudioClientState {
     }
 }
 
-pub fn models_fetch_key(cfg: &AiConfig) -> String {
-    match cfg.backend {
-        AiBackendKind::CustomCli => format!("cli:{}", cfg.effective_cli_models_command()),
-        AiBackendKind::OpenAiCompatibleApi => format!(
-            "api:{}:{}",
-            cfg.api_base_url.trim().trim_end_matches('/'),
-            cfg.effective_api_key().unwrap_or_default()
-        ),
+/// Returns the editable source template node ID for a rendered node (`source_id` on loop
+/// instances such as `"task_row#1"`, falling back to `node.id` for non-loop nodes).
+pub fn editable_node_id(node: &RenderNode) -> &str {
+    node.source_id.as_deref().unwrap_or(node.id.as_str())
+}
+
+/// Returns a clean user-facing label without `#...` runtime loop instance suffixes.
+pub fn display_node_label(node_id: &str, source_id: Option<&str>) -> String {
+    if let Some(src) = source_id
+        && !src.is_empty()
+    {
+        return src.to_string();
     }
+    node_id
+        .split_once('#')
+        .map(|(prefix, _)| prefix)
+        .unwrap_or(node_id)
+        .to_string()
+}
+
+fn find_node_by_source_id<'a>(node: &'a RenderNode, source_id: &str) -> Option<&'a RenderNode> {
+    if node.source_id.as_deref() == Some(source_id) {
+        return Some(node);
+    }
+    for child in &node.children {
+        if let Some(found) = find_node_by_source_id(child, source_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub fn models_fetch_key(cfg: &AiConfig) -> String {
+    cfg.models_cache_key()
 }
 
 pub fn number_token_key(category: TokenCategory, name: &str) -> String {
@@ -815,13 +1119,36 @@ fn copy_text_to_os_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
+fn is_effective_root_node(node: &RenderNode, target_id: &str) -> bool {
+    if node.id == target_id {
+        return true;
+    }
+    if node.kind == "if" {
+        return node
+            .children
+            .first()
+            .is_some_and(|active| is_effective_root_node(active, target_id));
+    }
+    false
+}
+
 /// Commands dispatched from the GPUI UI thread to the backend worker.
 enum BackendCommand {
     ClientMsg(ClientMessage),
     SendChat(String),
     CancelChat,
     ClearChat,
-    SaveAiConfig(AiConfig),
+    SendNodeAi {
+        node_id: String,
+        prompt: String,
+    },
+    CancelNodeAi,
+    ClearNodeAi,
+    SaveAiConfig {
+        config: AiConfig,
+        secret_update: SecretUpdate,
+        ack: Option<std_mpsc::SyncSender<()>>,
+    },
     FetchAiModels {
         cache_key: String,
         config: AiConfig,
@@ -834,6 +1161,7 @@ pub enum BackendEvent {
     ConnectionChanged(ConnectionState),
     ServerMessage(Box<ServerMessage>),
     ChatStateUpdated(ChatSnapshot),
+    NodeAiUpdated(NodeAiSnapshot),
     AiConfigUpdated(AiConfig),
     AiModelsLoaded {
         cache_key: String,
@@ -849,21 +1177,25 @@ pub struct StudioBackend {
     cmd_tx: tokio_mpsc::UnboundedSender<BackendCommand>,
     event_rx: std_mpsc::Receiver<BackendEvent>,
     mock_mode_flag: Arc<AtomicBool>,
+    connected_flag: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
 }
 
 impl StudioBackend {
     pub fn start(mode: StudioLaunchMode) -> Self {
         match mode {
-            StudioLaunchMode::InProcess { session, .. } => Self::start_in_process(session),
+            StudioLaunchMode::InProcess {
+                session, ai_chat, ..
+            } => Self::start_in_process(session, ai_chat),
             StudioLaunchMode::RemoteWs { ws_url } => Self::start_remote_ws(ws_url),
         }
     }
 
-    fn start_in_process(session: Arc<DevSession>) -> Self {
+    fn start_in_process(session: Arc<DevSession>, chat_engine: Arc<AiChatEngine>) -> Self {
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<BackendCommand>();
         let (event_tx, event_rx) = std_mpsc::channel::<BackendEvent>();
         let mock_mode_flag = Arc::new(AtomicBool::new(false));
+        let connected_flag = Arc::new(AtomicBool::new(true));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown_flag);
 
@@ -880,12 +1212,33 @@ impl StudioBackend {
 
                 rt.block_on(async move {
                     let _guard = session.register_client();
-                    let chat_engine = AiChatEngine::with_persisted_config(Arc::clone(&session));
                     let _ = event_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Connected));
                     let _ = event_tx.send(BackendEvent::AiConfigUpdated(chat_engine.config()));
                     let _ = event_tx.send(BackendEvent::ChatStateUpdated(
                         chat_engine.current_snapshot(),
                     ));
+                    let _ = event_tx.send(BackendEvent::NodeAiUpdated(
+                        chat_engine.current_node_ai_snapshot(),
+                    ));
+                    if let Some(warning) = chat_engine.startup_warning() {
+                        let _ = event_tx.send(BackendEvent::Toast(warning.to_string()));
+                    }
+
+                    // Stream live AI config updates (including updates from external WS clients).
+                    let mut cfg_rx = chat_engine.subscribe_config();
+                    let cfg_event_tx = event_tx.clone();
+                    let cfg_shutdown = Arc::clone(&thread_shutdown);
+                    tokio::spawn(async move {
+                        while !cfg_shutdown.load(Ordering::Relaxed) {
+                            if cfg_rx.changed().await.is_err() {
+                                break;
+                            }
+                            let cfg = cfg_rx.borrow().clone();
+                            if cfg_event_tx.send(BackendEvent::AiConfigUpdated(cfg)).is_err() {
+                                break;
+                            }
+                        }
+                    });
 
                     // Stream live AI chat snapshots (tokens, active tools, completion) to GPUI.
                     let mut chat_rx = chat_engine.subscribe_state();
@@ -898,6 +1251,21 @@ impl StudioBackend {
                             }
                             let snap = chat_rx.borrow().clone();
                             if chat_event_tx.send(BackendEvent::ChatStateUpdated(snap)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    let mut node_ai_rx = chat_engine.subscribe_node_ai();
+                    let node_ai_event_tx = event_tx.clone();
+                    let node_ai_shutdown = Arc::clone(&thread_shutdown);
+                    tokio::spawn(async move {
+                        while !node_ai_shutdown.load(Ordering::Relaxed) {
+                            if node_ai_rx.changed().await.is_err() {
+                                break;
+                            }
+                            let snap = node_ai_rx.borrow().clone();
+                            if node_ai_event_tx.send(BackendEvent::NodeAiUpdated(snap)).is_err() {
                                 break;
                             }
                         }
@@ -988,18 +1356,38 @@ impl StudioBackend {
                             BackendCommand::ClearChat => {
                                 chat_engine.clear_history();
                             }
-                            BackendCommand::SaveAiConfig(config) => {
-                                match chat_engine.save_and_set_config(config) {
-                                    Ok(()) => {
+                            BackendCommand::SendNodeAi { node_id, prompt } => {
+                                let engine = chat_engine.clone();
+                                tokio::spawn(async move {
+                                    let _ = engine.send_node_message(&node_id, &prompt).await;
+                                });
+                            }
+                            BackendCommand::CancelNodeAi => {
+                                chat_engine.cancel_node_request();
+                            }
+                            BackendCommand::ClearNodeAi => {
+                                chat_engine.clear_node_ai_status();
+                            }
+                            BackendCommand::SaveAiConfig {
+                                config,
+                                secret_update,
+                                ack,
+                            } => {
+                                match chat_engine
+                                    .save_and_set_config_with_secret(config, secret_update)
+                                {
+                                    Ok(updated) => {
                                         let _ = event_tx
-                                            .send(BackendEvent::AiConfigUpdated(chat_engine.config()));
-                                        let _ = event_tx.send(BackendEvent::Toast(
-                                            "AI設定を保存しました".to_string(),
-                                        ));
+                                            .send(BackendEvent::AiConfigUpdated(updated));
                                     }
                                     Err(err) => {
                                         let _ = event_tx.send(BackendEvent::Toast(err));
+                                        let _ = event_tx
+                                            .send(BackendEvent::AiConfigUpdated(chat_engine.config()));
                                     }
+                                }
+                                if let Some(tx) = ack {
+                                    let _ = tx.send(());
                                 }
                             }
                             BackendCommand::FetchAiModels { cache_key, config } => {
@@ -1012,10 +1400,10 @@ impl StudioBackend {
                                     map.insert(cache_key.clone(), req_id);
                                 }
                                 let latest = Arc::clone(&latest_models_req_by_key);
+                                let engine = Arc::clone(&chat_engine);
                                 let tx = event_tx.clone();
                                 tokio::spawn(async move {
-                                    let result =
-                                        refinel_server::fetch_available_models(&config).await;
+                                    let result = engine.fetch_available_models_for(&config).await;
                                     let is_latest = latest
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -1052,6 +1440,7 @@ impl StudioBackend {
             cmd_tx,
             event_rx,
             mock_mode_flag,
+            connected_flag,
             shutdown_flag,
         }
     }
@@ -1060,8 +1449,10 @@ impl StudioBackend {
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<BackendCommand>();
         let (event_tx, event_rx) = std_mpsc::channel::<BackendEvent>();
         let mock_mode_flag = Arc::new(AtomicBool::new(false));
+        let connected_flag = Arc::new(AtomicBool::new(false));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let thread_mock = Arc::clone(&mock_mode_flag);
+        let thread_connected = Arc::clone(&connected_flag);
         let thread_shutdown = Arc::clone(&shutdown_flag);
 
         let _ = std::thread::Builder::new()
@@ -1086,6 +1477,7 @@ impl StudioBackend {
                         match tokio_tungstenite::connect_async(&ws_url).await {
                             Ok((ws_stream, _)) => {
                                 attempt = 0;
+                                thread_connected.store(true, Ordering::Relaxed);
                                 let _ = event_tx.send(BackendEvent::ConnectionChanged(
                                     ConnectionState::Connected,
                                 ));
@@ -1139,19 +1531,52 @@ impl StudioBackend {
                                                         break;
                                                     }
                                                 }
-                                                Some(BackendCommand::SaveAiConfig(config)) => {
-                                                    let msg = ClientMessage::UpdateAiConfig {
-                                                        config,
-                                                        persist: true,
-                                                    };
+                                                Some(BackendCommand::SendNodeAi { node_id, prompt }) => {
+                                                    let msg = ClientMessage::SendNodeAi { node_id, prompt };
                                                     if let Ok(text) = serde_json::to_string(&msg)
                                                         && write.send(WsMessage::Text(text.into())).await.is_err()
                                                     {
                                                         break;
                                                     }
-                                                    let _ = event_tx.send(BackendEvent::Toast(
-                                                        "AI設定を保存しました".to_string(),
-                                                    ));
+                                                }
+                                                Some(BackendCommand::CancelNodeAi) => {
+                                                    if let Ok(text) = serde_json::to_string(&ClientMessage::CancelNodeAi)
+                                                        && write.send(WsMessage::Text(text.into())).await.is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                                Some(BackendCommand::ClearNodeAi) => {
+                                                    if let Ok(text) = serde_json::to_string(&ClientMessage::ClearNodeAi)
+                                                        && write.send(WsMessage::Text(text.into())).await.is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                                Some(BackendCommand::SaveAiConfig {
+                                                    config,
+                                                    secret_update,
+                                                    ack,
+                                                }) => {
+                                                    let msg = ClientMessage::UpdateAiConfig {
+                                                        config,
+                                                        secret_update,
+                                                        persist: true,
+                                                    };
+                                                    let mut send_failed = false;
+                                                    if let Ok(text) = serde_json::to_string(&msg) {
+                                                        if write.send(WsMessage::Text(text.into())).await.is_err() {
+                                                            send_failed = true;
+                                                        } else if ack.is_some() {
+                                                            let _ = write.flush().await;
+                                                        }
+                                                    }
+                                                    if let Some(tx) = ack {
+                                                        let _ = tx.send(());
+                                                    }
+                                                    if send_failed {
+                                                        break;
+                                                    }
                                                 }
                                                 Some(BackendCommand::FetchAiModels { cache_key, config }) => {
                                                     pending_ws_model_keys.push_back(cache_key);
@@ -1193,8 +1618,10 @@ impl StudioBackend {
                                         }
                                     }
                                 }
+                                thread_connected.store(false, Ordering::Relaxed);
                             }
                             Err(err) => {
+                                thread_connected.store(false, Ordering::Relaxed);
                                 attempt += 1;
                                 let _ = event_tx.send(BackendEvent::ConnectionChanged(
                                     ConnectionState::Reconnecting {
@@ -1217,6 +1644,7 @@ impl StudioBackend {
             cmd_tx,
             event_rx,
             mock_mode_flag,
+            connected_flag,
             shutdown_flag,
         }
     }
@@ -1240,8 +1668,52 @@ impl StudioBackend {
         let _ = self.cmd_tx.send(BackendCommand::ClearChat);
     }
 
-    pub fn save_ai_config(&self, config: AiConfig) {
-        let _ = self.cmd_tx.send(BackendCommand::SaveAiConfig(config));
+    pub fn send_node_ai(&self, node_id: String, prompt: String) {
+        let _ = self
+            .cmd_tx
+            .send(BackendCommand::SendNodeAi { node_id, prompt });
+    }
+
+    pub fn cancel_node_ai(&self) {
+        let _ = self.cmd_tx.send(BackendCommand::CancelNodeAi);
+    }
+
+    pub fn clear_node_ai(&self) {
+        let _ = self.cmd_tx.send(BackendCommand::ClearNodeAi);
+    }
+
+    pub fn save_ai_config(&self, config: AiConfig, secret_update: SecretUpdate) {
+        let _ = self.cmd_tx.send(BackendCommand::SaveAiConfig {
+            config,
+            secret_update,
+            ack: None,
+        });
+    }
+
+    /// Sends an AI config update and waits (up to `timeout`) for the backend worker to finish
+    /// persisting or flushing the WebSocket frame, used on quit and window close.
+    pub fn save_ai_config_blocking(
+        &self,
+        config: AiConfig,
+        secret_update: SecretUpdate,
+        timeout: Duration,
+    ) {
+        if !self.connected_flag.load(Ordering::Relaxed) {
+            self.save_ai_config(config, secret_update);
+            return;
+        }
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        if self
+            .cmd_tx
+            .send(BackendCommand::SaveAiConfig {
+                config,
+                secret_update,
+                ack: Some(tx),
+            })
+            .is_ok()
+        {
+            let _ = rx.recv_timeout(timeout);
+        }
     }
 
     pub fn fetch_ai_models(&self, cache_key: String, config: AiConfig) {
@@ -1396,6 +1868,9 @@ async fn dispatch_in_process_message(
         ClientMessage::SendAiChat { .. }
         | ClientMessage::CancelAiChat
         | ClientMessage::ClearAiChat
+        | ClientMessage::SendNodeAi { .. }
+        | ClientMessage::CancelNodeAi
+        | ClientMessage::ClearNodeAi
         | ClientMessage::UpdateAiConfig { .. }
         | ClientMessage::RequestAiState
         | ClientMessage::FetchAiModels { .. } => {}
@@ -1514,6 +1989,8 @@ mod tests {
 
     #[test]
     fn caches_fetched_models_across_tab_and_preset_switches_until_manual_refresh() {
+        use refinel_server::{AiBackendKind, ApiKeySource};
+
         let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
 
         let mut gemini = AiConfig {
@@ -1531,7 +2008,8 @@ mod tests {
         let api_openai = AiConfig {
             backend: AiBackendKind::OpenAiCompatibleApi,
             api_base_url: "https://api.openai.com/v1".to_string(),
-            api_key: "sk-test".to_string(),
+            api_key_saved: true,
+            api_key_source: ApiKeySource::Keychain,
             ..Default::default()
         };
 
@@ -1582,5 +2060,397 @@ mod tests {
         assert_eq!(refreshed_key, gemini_key);
         assert!(client.models_loading);
         assert!(client.available_models.is_empty());
+    }
+
+    #[test]
+    fn models_fetch_key_never_embeds_raw_secrets_and_persisted_cache_refreshes_after_24h() {
+        use refinel_server::storage::{DEFAULT_MODEL_CACHE_TTL_MS, StoragePaths};
+        use refinel_server::{AiBackendKind, ApiKeySource};
+
+        let root = std::env::temp_dir().join(format!(
+            "refinel-studio-model-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        let paths = StoragePaths::with_base_dir(&root);
+
+        let api_cfg = AiConfig {
+            backend: AiBackendKind::OpenAiCompatibleApi,
+            api_base_url: "https://api.openai.com/v1/".to_string(),
+            active_api_profile_id: "default".to_string(),
+            api_key_saved: true,
+            api_key_source: ApiKeySource::Keychain,
+            ..Default::default()
+        };
+        let key = models_fetch_key(&api_cfg);
+        assert_eq!(key, "api:https://api.openai.com/v1:default");
+        assert!(!key.contains("sk-"));
+
+        // Persist fetched models via StudioClientState #1 at t0.
+        let t0 = 1_700_000_000_000_u64;
+        let initial_models = vec![AvailableModel::new("gpt-5", vec!["low".into(), "high".into()])];
+        let mut client1 = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client1.attach_model_cache_store(ModelCacheStore::from_paths(&paths));
+        let fetch_key = client1
+            .begin_models_fetch_at(&api_cfg, false, t0)
+            .expect("cold fetch");
+        assert_eq!(fetch_key, key);
+        assert!(client1.finish_models_fetch_at(
+            &fetch_key,
+            &api_cfg,
+            initial_models.clone(),
+            None,
+            t0
+        ));
+
+        // Verify persisted JSON file contains the safe key and zero secrets.
+        let raw_cache =
+            std::fs::read_to_string(paths.models_cache_path()).expect("read models_cache.json");
+        assert!(raw_cache.contains("api:https://api.openai.com/v1:default"));
+        assert!(!raw_cache.contains("sk-"));
+
+        // Fresh StudioClientState #2 restores immediately without fetching while within 24h TTL.
+        let mut client2 = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client2.attach_model_cache_store(ModelCacheStore::from_paths(&paths));
+        assert!(client2.has_cached_models_for(&api_cfg));
+        assert!(
+            client2
+                .begin_models_fetch_at(&api_cfg, false, t0 + DEFAULT_MODEL_CACHE_TTL_MS - 1)
+                .is_none()
+        );
+        assert!(!client2.models_loading);
+        assert_eq!(client2.available_models, initial_models);
+
+        // Once 24h TTL has elapsed, cached models stay visible immediately AND a refresh starts.
+        let stale_now = t0 + DEFAULT_MODEL_CACHE_TTL_MS + 1;
+        let stale_key = client2
+            .begin_models_fetch_at(&api_cfg, false, stale_now)
+            .expect("stale background refresh");
+        assert_eq!(stale_key, key);
+        assert!(client2.models_loading);
+        assert_eq!(client2.available_models, initial_models);
+
+        // Duplicate call while stale refresh is in-flight does not double-fetch.
+        assert!(
+            client2
+                .begin_models_fetch_at(&api_cfg, false, stale_now + 10)
+                .is_none()
+        );
+
+        // If background refresh fails offline, cached models remain usable.
+        assert!(!client2.finish_models_fetch_at(
+            &stale_key,
+            &api_cfg,
+            Vec::new(),
+            Some("offline".to_string()),
+            stale_now + 50
+        ));
+        assert!(!client2.models_loading);
+        assert_eq!(client2.available_models, initial_models);
+
+        // When background refresh succeeds, updated list is overwritten to disk.
+        let refreshed_models = vec![AvailableModel::new("gpt-5.4", vec!["high".into()])];
+        let retry_key = client2
+            .begin_models_fetch_at(&api_cfg, false, stale_now + 100)
+            .expect("retry stale refresh");
+        assert!(client2.finish_models_fetch_at(
+            &retry_key,
+            &api_cfg,
+            refreshed_models.clone(),
+            None,
+            stale_now + 200
+        ));
+        assert_eq!(client2.available_models, refreshed_models);
+
+        // Fresh StudioClientState #3 restores the newly persisted list immediately.
+        let mut client3 = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client3.attach_model_cache_store(ModelCacheStore::from_paths(&paths));
+        assert!(
+            client3
+                .begin_models_fetch_at(&api_cfg, false, stale_now + 500)
+                .is_none()
+        );
+        assert_eq!(client3.available_models, refreshed_models);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn in_process_backend_forwards_startup_migration_warning_as_toast() {
+        use refinel_server::storage::{SecretStore, StoragePaths};
+
+        #[derive(Debug)]
+        struct FailingSecretStore;
+        impl SecretStore for FailingSecretStore {
+            fn get(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn set(&self, _account: &str, _secret: &str) -> Result<(), String> {
+                Err("simulated keychain denial".to_string())
+            }
+            fn delete(&self, _account: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "refinel-studio-startup-warning-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = StoragePaths::with_base_dir(&root);
+        std::fs::create_dir_all(&paths.config_dir).expect("create config dir");
+        let legacy_path = paths.config_dir.join("ai_config.json");
+        std::fs::write(
+            &legacy_path,
+            r#"{"backend":"openai_compatible_api","api_base_url":"https://api.openai.com/v1","api_key":"sk-legacy","api_model":"gpt-5"}"#,
+        )
+        .expect("write legacy config");
+
+        let session = DevSession::from_source(TEST_RFL.to_string(), None).expect("session");
+        let ai_chat = Arc::new(AiChatEngine::with_storage(
+            Arc::clone(&session),
+            paths,
+            Arc::new(FailingSecretStore),
+        ));
+        assert!(ai_chat.startup_warning().is_some());
+
+        let backend = StudioBackend::start(StudioLaunchMode::InProcess {
+            session,
+            ai_chat,
+            ws_url: "ws://127.0.0.1:0/ws".to_string(),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut toast_msg = None;
+        while Instant::now() < deadline {
+            for ev in backend.drain_events() {
+                if let BackendEvent::Toast(msg) = ev {
+                    toast_msg = Some(msg);
+                    break;
+                }
+            }
+            if toast_msg.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let msg = toast_msg.expect("startup migration warning should surface as Toast");
+        assert!(msg.contains("simulated keychain denial"), "got: {msg}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn debounced_commits_can_be_canceled_per_key_and_committed_props_exclude_live_overrides() {
+        let app = refinel_core::parse_app(TEST_RFL).expect("parse");
+        let runtime = Runtime::new(app).expect("runtime");
+        let snap = runtime.snapshot();
+
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client.apply_server_message(ServerMessage::Snapshot {
+            snapshot: snap,
+            source: TEST_RFL.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+
+        client.set_live_node_override(
+            "inc_btn",
+            "label",
+            ResolvedPropValue::String {
+                value: "Live Draft".to_string(),
+            },
+        );
+        let committed = client
+            .committed_node_prop("inc_btn", "label")
+            .expect("committed label");
+        assert_eq!(
+            committed.value,
+            ResolvedPropValue::String {
+                value: "+1".to_string()
+            }
+        );
+        assert!(client.committed_node_prop("inc_btn", "bg").is_none());
+
+        client.schedule_debounced_commit(
+            "str:inc_btn:label",
+            0,
+            vec![RewriteOp::SetNodePropLiteral {
+                node_id: "inc_btn".to_string(),
+                prop: "label".to_string(),
+                value: refinel_core::ast::LiteralValue::Str("A".to_string()),
+            }],
+        );
+        client.schedule_debounced_commit(
+            "num:title:size",
+            0,
+            vec![RewriteOp::SetNodePropLiteral {
+                node_id: "title".to_string(),
+                prop: "size".to_string(),
+                value: refinel_core::ast::LiteralValue::Int(28),
+            }],
+        );
+
+        client.cancel_debounced_commit("str:inc_btn:label");
+        let ready = client.poll_ready_debounced_commits(Instant::now() + Duration::from_secs(1));
+        assert_eq!(ready.len(), 1);
+        assert!(matches!(
+            &ready[0][0],
+            RewriteOp::SetNodePropLiteral { node_id, prop, .. }
+                if node_id == "title" && prop == "size"
+        ));
+    }
+
+    const TEST_FOR_RFL: &str = r##"(app ListApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8)
+    (space :md 16)
+    (radius :md 10))
+  (record Item
+    (id :int)
+    (title :string))
+  (screen Home
+    (state items (list Item)
+      [(Item :id 10 :title "Alpha")
+       (Item :id 20 :title "Beta")])
+    (action pick [item-id :int] (do (set! items items)))
+    (view
+      (vstack :id "home" :gap :space/md :padding :space/md :bg :color/bg
+        (vstack :id "rows" :gap :space/sm
+          (for :id "item_loop" [item items] :key (. item id)
+            (hstack :id "item_row" :padding :space/sm :bg :color/surface :radius :radius/md
+              (text :id "item_title" :value (. item title) :color :color/text)
+              (button :id "item_btn" :label "Pick" :on-tap (call pick (. item id))))))))))"##;
+
+    #[test]
+    fn source_id_live_overrides_and_rewrite_normalization_apply_across_siblings() {
+        let app = refinel_core::parse_app(TEST_FOR_RFL).expect("parse");
+        let runtime = Runtime::new(app).expect("runtime");
+        let snap = runtime.snapshot();
+
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client.apply_server_message(ServerMessage::Snapshot {
+            snapshot: snap,
+            source: TEST_FOR_RFL.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+
+        // Selection preserves rendered instance ID while display label strips `#...`.
+        let _ = client.select_node(Some("item_row#20".to_string()), None, None);
+        assert_eq!(client.selected_node_id.as_deref(), Some("item_row#20"));
+        assert_eq!(client.display_label_for_node_id("item_row#20"), "item_row");
+        assert_eq!(client.resolve_editable_node_id("item_row#20"), "item_row");
+        assert_eq!(display_node_label("nested#1#2", None), "nested");
+
+        let row10 = client
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .tree
+            .find_by_id("item_row#10")
+            .expect("row10")
+            .clone();
+        let row20 = client
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .tree
+            .find_by_id("item_row#20")
+            .expect("row20")
+            .clone();
+        assert_eq!(row10.source_id.as_deref(), Some("item_row"));
+        assert_eq!(row20.source_id.as_deref(), Some("item_row"));
+
+        // Setting a live override on row #20 stores under template "item_row" and updates BOTH rows!
+        client.set_live_node_override(
+            "item_row#20",
+            "padding",
+            ResolvedPropValue::Number { value: 24.0 },
+        );
+        client.set_live_node_override(
+            "item_row#20",
+            "width",
+            ResolvedPropValue::Number { value: 320.0 },
+        );
+        assert!(client.live_node_overrides.contains_key("item_row"));
+        assert!(!client.live_node_overrides.contains_key("item_row#20"));
+
+        let eff10 = client.effective_props(&row10);
+        let eff20 = client.effective_props(&row20);
+        assert_eq!(
+            eff10.get("padding"),
+            Some(&ResolvedPropValue::Number { value: 24.0 })
+        );
+        assert_eq!(
+            eff20.get("padding"),
+            Some(&ResolvedPropValue::Number { value: 24.0 })
+        );
+        assert_eq!(
+            eff10.get("width"),
+            Some(&ResolvedPropValue::Number { value: 320.0 })
+        );
+        assert_eq!(
+            eff20.get("width"),
+            Some(&ResolvedPropValue::Number { value: 320.0 })
+        );
+
+        // Committed prop lookup resolves both instance and template IDs.
+        assert!(client.committed_node_prop("item_row#20", "padding").is_some());
+        assert!(client.committed_node_prop("item_row", "padding").is_some());
+
+        // RewriteOp normalization maps rendered instance IDs to template IDs.
+        let normalized = client.normalize_rewrite_ops(vec![
+            RewriteOp::SetNodePropLiteral {
+                node_id: "item_row#20".to_string(),
+                prop: "radius".to_string(),
+                value: refinel_core::ast::LiteralValue::Int(14),
+            },
+            RewriteOp::MoveNode {
+                node_id: "item_btn#20".to_string(),
+                target_parent_id: "item_row#20".to_string(),
+                index: 0,
+            },
+            RewriteOp::ToggleStackAxis {
+                node_id: "item_row#10".to_string(),
+            },
+        ]);
+        assert!(matches!(
+            &normalized[0],
+            RewriteOp::SetNodePropLiteral { node_id, .. } if node_id == "item_row"
+        ));
+        assert!(matches!(
+            &normalized[1],
+            RewriteOp::MoveNode { node_id, target_parent_id, index: 0 }
+                if node_id == "item_btn" && target_parent_id == "item_row"
+        ));
+        assert!(matches!(
+            &normalized[2],
+            RewriteOp::ToggleStackAxis { node_id } if node_id == "item_row"
+        ));
+
+        // Debounced commit also normalizes instance IDs automatically.
+        client.schedule_debounced_commit(
+            "num:item_row#20:padding",
+            0,
+            vec![RewriteOp::SetNodePropLiteral {
+                node_id: "item_row#20".to_string(),
+                prop: "padding".to_string(),
+                value: refinel_core::ast::LiteralValue::Int(24),
+            }],
+        );
+        let ready = client.poll_ready_debounced_commits(Instant::now() + Duration::from_secs(1));
+        assert_eq!(ready.len(), 1);
+        assert!(matches!(
+            &ready[0][0],
+            RewriteOp::SetNodePropLiteral { node_id, prop, .. }
+                if node_id == "item_row" && prop == "padding"
+        ));
     }
 }

@@ -56,6 +56,14 @@ pub async fn serve_listener(
     axum::serve(listener, build_router(session)).await
 }
 
+pub async fn serve_listener_with_ai(
+    listener: TcpListener,
+    session: Arc<DevSession>,
+    ai_chat: Arc<AiChatEngine>,
+) -> std::io::Result<()> {
+    axum::serve(listener, build_router_with_ai(session, ai_chat)).await
+}
+
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
@@ -160,6 +168,8 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
     let mut broadcast_rx = init.rx;
     let ai_subscribed = Arc::new(AtomicBool::new(false));
     let mut ai_state_rx = ai_chat.subscribe_state();
+    let mut ai_config_rx = ai_chat.subscribe_config();
+    let mut node_ai_rx = ai_chat.subscribe_node_ai();
 
     let (mut ws_sink, mut ws_stream) = socket.split();
 
@@ -391,9 +401,37 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                     if ai_changed.is_err() {
                         break;
                     }
-                    if writer_ai_subscribed.load(Ordering::Relaxed) {
+                    if writer_ai_subscribed.load(Ordering::Acquire) {
                         let snap = ai_state_rx.borrow().clone();
                         let msg = ServerMessage::AiChatState { state: snap };
+                        if let Ok(encoded) = serde_json::to_string(&msg)
+                            && ws_sink.send(Message::Text(encoded.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                ai_cfg_changed = ai_config_rx.changed() => {
+                    if ai_cfg_changed.is_err() {
+                        break;
+                    }
+                    if writer_ai_subscribed.load(Ordering::Acquire) {
+                        let cfg = ai_config_rx.borrow().clone();
+                        let msg = ServerMessage::AiConfigSync { config: cfg };
+                        if let Ok(encoded) = serde_json::to_string(&msg)
+                            && ws_sink.send(Message::Text(encoded.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                node_ai_changed = node_ai_rx.changed() => {
+                    if node_ai_changed.is_err() {
+                        break;
+                    }
+                    if writer_ai_subscribed.load(Ordering::Acquire) {
+                        let snap = node_ai_rx.borrow().clone();
+                        let msg = ServerMessage::NodeAiState { state: snap };
                         if let Ok(encoded) = serde_json::to_string(&msg)
                             && ws_sink.send(Message::Text(encoded.into())).await.is_err()
                         {
@@ -546,7 +584,7 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                     session.set_mock_mode(enabled);
                 }
                 Ok(ClientMessage::RequestAiState) => {
-                    ai_subscribed.store(true, Ordering::Relaxed);
+                    ai_subscribed.store(true, Ordering::Release);
                     send_direct(
                         &direct_tx,
                         &ServerMessage::AiConfigSync {
@@ -559,49 +597,76 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                             state: ai_chat.current_snapshot(),
                         },
                     );
+                    let node_snap = ai_chat.current_node_ai_snapshot();
+                    if node_snap.busy
+                        || node_snap.node_id.is_some()
+                        || node_snap.last_reply.is_some()
+                        || node_snap.last_error.is_some()
+                    {
+                        send_direct(
+                            &direct_tx,
+                            &ServerMessage::NodeAiState { state: node_snap },
+                        );
+                    }
+                    if let Some(warning) = ai_chat.startup_warning() {
+                        send_direct(
+                            &direct_tx,
+                            &ServerMessage::Error {
+                                message: warning.to_string(),
+                            },
+                        );
+                    }
                 }
                 Ok(ClientMessage::SendAiChat { prompt }) => {
-                    ai_subscribed.store(true, Ordering::Relaxed);
+                    ai_subscribed.store(true, Ordering::Release);
                     let engine = Arc::clone(&ai_chat);
                     tokio::spawn(async move {
                         let _ = engine.send_user_message(&prompt).await;
                     });
                 }
                 Ok(ClientMessage::CancelAiChat) => {
-                    ai_subscribed.store(true, Ordering::Relaxed);
+                    ai_subscribed.store(true, Ordering::Release);
                     ai_chat.cancel_active_request();
                 }
                 Ok(ClientMessage::ClearAiChat) => {
-                    ai_subscribed.store(true, Ordering::Relaxed);
+                    ai_subscribed.store(true, Ordering::Release);
                     ai_chat.clear_history();
                 }
-                Ok(ClientMessage::UpdateAiConfig { config, persist }) => {
-                    ai_subscribed.store(true, Ordering::Relaxed);
-                    if persist {
-                        if let Err(err) = ai_chat.save_and_set_config(config) {
-                            send_direct(&direct_tx, &ServerMessage::Error { message: err });
-                        } else {
-                            send_direct(
-                                &direct_tx,
-                                &ServerMessage::AiConfigSync {
-                                    config: ai_chat.config(),
-                                },
-                            );
-                        }
+                Ok(ClientMessage::SendNodeAi { node_id, prompt }) => {
+                    ai_subscribed.store(true, Ordering::Release);
+                    let engine = Arc::clone(&ai_chat);
+                    tokio::spawn(async move {
+                        let _ = engine.send_node_message(&node_id, &prompt).await;
+                    });
+                }
+                Ok(ClientMessage::CancelNodeAi) => {
+                    ai_subscribed.store(true, Ordering::Release);
+                    ai_chat.cancel_node_request();
+                }
+                Ok(ClientMessage::ClearNodeAi) => {
+                    ai_subscribed.store(true, Ordering::Release);
+                    ai_chat.clear_node_ai_status();
+                }
+                Ok(ClientMessage::UpdateAiConfig {
+                    config,
+                    secret_update,
+                    persist,
+                }) => {
+                    ai_subscribed.store(true, Ordering::Release);
+                    let outcome = if persist {
+                        ai_chat.save_and_set_config_with_secret(config, secret_update)
                     } else {
-                        ai_chat.set_config(config);
-                        send_direct(
-                            &direct_tx,
-                            &ServerMessage::AiConfigSync {
-                                config: ai_chat.config(),
-                            },
-                        );
+                        ai_chat.set_config_with_secret(config, secret_update)
+                    };
+                    if let Err(err) = outcome {
+                        send_direct(&direct_tx, &ServerMessage::Error { message: err });
                     }
                 }
                 Ok(ClientMessage::FetchAiModels { config }) => {
                     let tx = direct_tx.clone();
+                    let engine = Arc::clone(&ai_chat);
                     tokio::spawn(async move {
-                        let msg = match crate::ai_providers::fetch_available_models(&config).await {
+                        let msg = match engine.fetch_available_models_for(&config).await {
                             Ok(models) => ServerMessage::AiModelsResult {
                                 models,
                                 error: None,

@@ -1,11 +1,12 @@
 use refinel_core::ast::{
-    ActionDecl, App, BinaryOp, Expr, LiteralValue, PropValue, Screen, Stmt, TokenCategory, UnaryOp,
-    ValueType, ViewKind, ViewNode,
+    ActionDecl, App, BinaryOp, EnumDecl, Expr, FnDecl, FunctionScope, LiteralValue, Pattern,
+    PropValue, RecordDecl, Screen, Stmt, TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode,
+    is_builtin_pure_fn,
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
     CompileError, CompiledBundle, TargetCompiler, TargetId, capability_supported_on,
-    verify_app_for_target,
+    infer_expr_type, stmt_contains_async_capability, verify_app_for_target,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -47,14 +48,19 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
         permissions = cap_perms;
     }
 
-    // 3. <ScreenName>View.swift for every screen
+    // 3. RefinelLogic.swift (only when app defines records, enums, pure functions, or uses pure logic)
+    if app.needs_logic_support() {
+        files.insert("RefinelLogic.swift".to_string(), emit_logic_file(app)?);
+    }
+
+    // 4. <ScreenName>View.swift for every screen
     for screen in &app.screens {
         let view_name = screen_view_name(&screen.name)?;
         let source = emit_screen_file(app, screen, &view_name)?;
         files.insert(format!("{view_name}.swift"), source);
     }
 
-    // 4. <AppName>.swift entry point
+    // 5. <AppName>.swift entry point
     let app_type_name = pascal_case(&app.name);
     if app_type_name.is_empty() {
         return Err(CompileError::Internal(format!(
@@ -73,6 +79,227 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
         files,
         permissions,
     })
+}
+
+fn emit_logic_file(app: &App) -> Result<String, CompileError> {
+    let mut out = String::new();
+    out.push_str("import Foundation\n\n");
+
+    // Result type without Swift Error conformance requirement on E
+    out.push_str("public enum RefinelResult<T: Equatable, E: Equatable>: Equatable {\n");
+    out.push_str("    case ok(T)\n");
+    out.push_str("    case err(E)\n\n");
+    out.push_str("    public var isOk: Bool {\n");
+    out.push_str("        if case .ok = self { return true }\n");
+    out.push_str("        return false\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public var isErr: Bool { !isOk }\n\n");
+    out.push_str("    public func unwrapOr(_ defaultValue: T) -> T {\n");
+    out.push_str("        switch self {\n");
+    out.push_str("        case .ok(let v): return v\n");
+    out.push_str("        case .err: return defaultValue\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public func mapOk<U: Equatable>(_ transform: (T) -> U) -> RefinelResult<U, E> {\n");
+    out.push_str("        switch self {\n");
+    out.push_str("        case .ok(let v): return .ok(transform(v))\n");
+    out.push_str("        case .err(let e): return .err(e)\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public func mapErr<F: Equatable>(_ transform: (E) -> F) -> RefinelResult<T, F> {\n");
+    out.push_str("        switch self {\n");
+    out.push_str("        case .ok(let v): return .ok(v)\n");
+    out.push_str("        case .err(let e): return .err(transform(e))\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public func andThen<U: Equatable>(_ transform: (T) -> RefinelResult<U, E>) -> RefinelResult<U, E> {\n");
+    out.push_str("        switch self {\n");
+    out.push_str("        case .ok(let v): return transform(v)\n");
+    out.push_str("        case .err(let e): return .err(e)\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    // Comparable key protocol supporting Int, Double, String, Bool
+    out.push_str("public protocol RefinelSortKey {\n");
+    out.push_str("    static func refinelLessThan(_ lhs: Self, _ rhs: Self) -> Bool\n");
+    out.push_str("}\n");
+    out.push_str("extension Int: RefinelSortKey { public static func refinelLessThan(_ lhs: Int, _ rhs: Int) -> Bool { lhs < rhs } }\n");
+    out.push_str("extension Double: RefinelSortKey { public static func refinelLessThan(_ lhs: Double, _ rhs: Double) -> Bool { lhs < rhs } }\n");
+    out.push_str("extension String: RefinelSortKey { public static func refinelLessThan(_ lhs: String, _ rhs: String) -> Bool { lhs < rhs } }\n");
+    out.push_str("extension Bool: RefinelSortKey { public static func refinelLessThan(_ lhs: Bool, _ rhs: Bool) -> Bool { !lhs && rhs } }\n\n");
+
+    // Pure runtime helpers
+    out.push_str("public enum RefinelRuntime {\n");
+    out.push_str("    public static func parseInt(_ raw: String) -> RefinelResult<Int, String> {\n");
+    out.push_str("        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)\n");
+    out.push_str("        if let v = Int(trimmed) { return .ok(v) }\n");
+    out.push_str("        return .err(\"invalid integer: \\(trimmed)\")\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func parseFloat(_ raw: String) -> RefinelResult<Double, String> {\n");
+    out.push_str("        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)\n");
+    out.push_str("        if let v = Double(trimmed), v.isFinite { return .ok(v) }\n");
+    out.push_str("        return .err(\"invalid float: \\(trimmed)\")\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func strContains(_ s: String, _ sub: String) -> Bool {\n");
+    out.push_str("        sub.isEmpty || s.contains(sub)\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func split(_ s: String, _ sep: String) -> [String] {\n");
+    out.push_str("        if sep.isEmpty {\n");
+    out.push_str("            return [\"\"] + s.map { String($0) } + [\"\"]\n");
+    out.push_str("        }\n");
+    out.push_str("        return s.components(separatedBy: sep)\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func sortBy<T, K: RefinelSortKey>(_ items: [T], _ keyFn: (T) -> K) -> [T] {\n");
+    out.push_str("        let keyed = items.enumerated().map { (idx: $0.offset, item: $0.element, key: keyFn($0.element)) }\n");
+    out.push_str("        return keyed.sorted { a, b in\n");
+    out.push_str("            if K.refinelLessThan(a.key, b.key) { return true }\n");
+    out.push_str("            if K.refinelLessThan(b.key, a.key) { return false }\n");
+    out.push_str("            return a.idx < b.idx\n");
+    out.push_str("        }.map { $0.item }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func sortByDesc<T, K: RefinelSortKey>(_ items: [T], _ keyFn: (T) -> K) -> [T] {\n");
+    out.push_str("        let keyed = items.enumerated().map { (idx: $0.offset, item: $0.element, key: keyFn($0.element)) }\n");
+    out.push_str("        return keyed.sorted { a, b in\n");
+    out.push_str("            if K.refinelLessThan(b.key, a.key) { return true }\n");
+    out.push_str("            if K.refinelLessThan(a.key, b.key) { return false }\n");
+    out.push_str("            return a.idx < b.idx\n");
+    out.push_str("        }.map { $0.item }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func nth<T>(_ items: [T], _ index: Int) -> T? {\n");
+    out.push_str("        guard index >= 0 && index < items.count else { return nil }\n");
+    out.push_str("        return items[index]\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func append<T>(_ items: [T], _ item: T) -> [T] {\n");
+    out.push_str("        var copy = items\n");
+    out.push_str("        copy.append(item)\n");
+    out.push_str("        return copy\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func take<T>(_ items: [T], _ count: Int) -> [T] {\n");
+    out.push_str("        Array(items.prefix(Swift.max(0, count)))\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func drop<T>(_ items: [T], _ count: Int) -> [T] {\n");
+    out.push_str("        Array(items.dropFirst(Swift.max(0, count)))\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func clamp<T: Comparable>(_ value: T, _ low: T, _ high: T) -> T {\n");
+    out.push_str("        Swift.min(Swift.max(value, low), high)\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func optionUnwrapOr<T>(_ opt: T?, _ defaultValue: T) -> T {\n");
+    out.push_str("        opt ?? defaultValue\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func optionMap<T, U>(_ opt: T?, _ transform: (T) -> U) -> U? {\n");
+    out.push_str("        opt.map(transform)\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func optionAndThen<T, U>(_ opt: T?, _ transform: (T) -> U?) -> U? {\n");
+    out.push_str("        opt.flatMap(transform)\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func keyedItems<T, K: Hashable>(_ xs: [T], _ keyFn: (T) -> K) -> [RefinelKeyedItem<K, T>] {\n");
+    out.push_str("        xs.map { RefinelKeyedItem(id: keyFn($0), value: $0) }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func indexedItems<T>(_ xs: [T]) -> [RefinelKeyedItem<Int, T>] {\n");
+    out.push_str("        xs.enumerated().map { RefinelKeyedItem(id: $0.offset, value: $0.element) }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+    out.push_str("public struct RefinelKeyedItem<K: Hashable, V>: Identifiable {\n");
+    out.push_str("    public let id: K\n");
+    out.push_str("    public let value: V\n");
+    out.push_str("    public init(id: K, value: V) {\n");
+    out.push_str("        self.id = id\n");
+    out.push_str("        self.value = value\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
+
+    for rec in &app.records {
+        out.push('\n');
+        emit_record_struct(&mut out, rec);
+    }
+
+    for en in &app.enums {
+        out.push('\n');
+        emit_enum_decl(&mut out, en);
+    }
+
+    if !app.functions.is_empty() {
+        out.push_str("\npublic enum RefinelLogic {\n");
+        let ctx = EmitCtx {
+            app,
+            screen: None,
+            auto_await: false,
+        };
+        for f in &app.functions {
+            emit_pure_fn(&mut out, f, &ctx, "public static ", 1)?;
+            out.push('\n');
+        }
+        out.push_str("}\n");
+    }
+
+    Ok(out)
+}
+
+fn emit_record_struct(out: &mut String, rec: &RecordDecl) {
+    let type_name = swift_type_ident(&rec.name);
+    let _ = writeln!(out, "public struct {type_name}: Equatable {{");
+    for f in &rec.fields {
+        let fname = swift_ident(&f.name);
+        let fty = swift_type(&f.ty);
+        let _ = writeln!(out, "    public var {fname}: {fty}");
+    }
+    let init_params: Vec<String> = rec
+        .fields
+        .iter()
+        .map(|f| format!("{}: {}", swift_ident(&f.name), swift_type(&f.ty)))
+        .collect();
+    let _ = writeln!(out, "    public init({}) {{", init_params.join(", "));
+    for f in &rec.fields {
+        let fname = swift_ident(&f.name);
+        let _ = writeln!(out, "        self.{fname} = {fname}");
+    }
+    out.push_str("    }\n");
+    out.push_str("}\n");
+}
+
+fn emit_enum_decl(out: &mut String, en: &EnumDecl) {
+    let type_name = swift_type_ident(&en.name);
+    let _ = writeln!(out, "public enum {type_name}: Equatable {{");
+    for v in &en.variants {
+        let vname = swift_ident(&v.name);
+        match &v.payload {
+            Some(ty) => {
+                let _ = writeln!(out, "    case {vname}({})", swift_type(ty));
+            }
+            None => {
+                let _ = writeln!(out, "    case {vname}");
+            }
+        }
+    }
+    out.push_str("}\n");
+}
+
+fn emit_pure_fn(
+    out: &mut String,
+    f: &FnDecl,
+    ctx: &EmitCtx<'_>,
+    modifiers: &str,
+    indent: usize,
+) -> Result<(), CompileError> {
+    let pad = "    ".repeat(indent);
+    let fn_name = swift_ident(&f.name);
+    let mut env: HashMap<&str, ValueType> = HashMap::new();
+    let mut params_swift = Vec::with_capacity(f.params.len());
+    for p in &f.params {
+        env.insert(p.name.as_str(), p.ty.clone());
+        params_swift.push(format!("_ {}: {}", swift_ident(&p.name), swift_type(&p.ty)));
+    }
+    let ret = swift_type(&f.ret_ty);
+    let _ = writeln!(
+        out,
+        "{pad}{modifiers}func {fn_name}({}) -> {ret} {{",
+        params_swift.join(", ")
+    );
+    let body_code = emit_expr_coerced(&f.body, &env, Some(&f.ret_ty), ctx)?;
+    let _ = writeln!(out, "{pad}    return {body_code}");
+    let _ = writeln!(out, "{pad}}}");
+    Ok(())
 }
 
 fn emit_tokens_file(app: &App) -> String {
@@ -288,16 +515,28 @@ fn emit_app_entry_file(app_type_name: &str, first_screen_view: &str) -> String {
     )
 }
 
+#[derive(Clone, Copy)]
+struct EmitCtx<'a> {
+    app: &'a App,
+    screen: Option<&'a Screen>,
+    auto_await: bool,
+}
+
 fn emit_screen_file(app: &App, screen: &Screen, view_name: &str) -> Result<String, CompileError> {
     let mut state_types: HashMap<&str, ValueType> = HashMap::new();
     for st in &screen.states {
-        state_types.insert(st.name.as_str(), st.ty);
+        state_types.insert(st.name.as_str(), st.ty.clone());
     }
     let actions_map: HashMap<&str, &ActionDecl> = screen
         .actions
         .iter()
         .map(|a| (a.name.as_str(), a))
         .collect();
+    let pure_ctx = EmitCtx {
+        app,
+        screen: Some(screen),
+        auto_await: false,
+    };
 
     let mut out = String::new();
     out.push_str("import SwiftUI\n\n");
@@ -305,8 +544,8 @@ fn emit_screen_file(app: &App, screen: &Screen, view_name: &str) -> Result<Strin
 
     for st in &screen.states {
         let ident = swift_ident(&st.name);
-        let ty = swift_type(st.ty);
-        let init_code = emit_expr_coerced(&st.init, &HashMap::new(), Some(st.ty), false)?;
+        let ty = swift_type(&st.ty);
+        let init_code = emit_expr_coerced(&st.init, &HashMap::new(), Some(&st.ty), &pure_ctx)?;
         let _ = writeln!(out, "    @State private var {ident}: {ty} = {init_code}");
     }
 
@@ -316,12 +555,33 @@ fn emit_screen_file(app: &App, screen: &Screen, view_name: &str) -> Result<Strin
 
     out.push_str("    public init() {}\n\n");
     out.push_str("    public var body: some View {\n");
-    emit_view_node(&mut out, app, &screen.view, &state_types, &actions_map, 2, true)?;
+    let mut loop_counter = 0usize;
+    emit_view_node(
+        &mut out,
+        &pure_ctx,
+        &screen.view,
+        &state_types,
+        &actions_map,
+        2,
+        true,
+        &mut loop_counter,
+        &[],
+    )?;
     out.push_str("    }\n");
 
+    for f in &screen.functions {
+        out.push('\n');
+        emit_pure_fn(&mut out, f, &pure_ctx, "private static ", 1)?;
+    }
+
+    let action_ctx = EmitCtx {
+        app,
+        screen: Some(screen),
+        auto_await: true,
+    };
     for action in &screen.actions {
         out.push('\n');
-        emit_action_method(&mut out, action, &state_types)?;
+        emit_action_method(&mut out, action, &state_types, &action_ctx)?;
     }
 
     out.push_str("}\n");
@@ -332,6 +592,7 @@ fn emit_action_method(
     out: &mut String,
     action: &ActionDecl,
     state_types: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
 ) -> Result<(), CompileError> {
     let is_async = action.is_async() || stmt_contains_async_capability(&action.body);
     let method_name = swift_ident(&action.name);
@@ -340,9 +601,9 @@ fn emit_action_method(
     let mut params_swift = Vec::with_capacity(action.params.len());
     for param in &action.params {
         let p_ident = swift_ident(&param.name);
-        let p_ty = param.ty.unwrap_or(ValueType::String);
-        env.insert(param.name.as_str(), p_ty);
-        params_swift.push(format!("_ {p_ident}: {}", swift_type(p_ty)));
+        let p_ty = param.ty.clone().unwrap_or(ValueType::String);
+        env.insert(param.name.as_str(), p_ty.clone());
+        params_swift.push(format!("_ {p_ident}: {}", swift_type(&p_ty)));
     }
 
     if is_async {
@@ -360,7 +621,7 @@ fn emit_action_method(
         );
     }
 
-    emit_stmt(out, &action.body, state_types, &env, 2)?;
+    emit_stmt(out, &action.body, state_types, &env, ctx, 2)?;
     out.push_str("    }\n");
     Ok(())
 }
@@ -370,25 +631,30 @@ fn emit_stmt(
     stmt: &Stmt,
     state_types: &HashMap<&str, ValueType>,
     env: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
     indent: usize,
 ) -> Result<(), CompileError> {
     let pad = "    ".repeat(indent);
     match stmt {
         Stmt::Do { stmts, .. } => {
             for s in stmts {
-                emit_stmt(out, s, state_types, env, indent)?;
+                emit_stmt(out, s, state_types, env, ctx, indent)?;
             }
             Ok(())
         }
         Stmt::Set { target, value, .. } => {
             let target_ident = swift_ident(target);
-            let expected = state_types.get(target.as_str()).copied();
-            let val_code = emit_expr_coerced(value, env, expected, true)?;
+            let expected = state_types.get(target.as_str());
+            let val_code = emit_expr_coerced(value, env, expected, ctx)?;
             let _ = writeln!(out, "{pad}{target_ident} = {val_code}");
             Ok(())
         }
         Stmt::Await { expr, .. } => {
-            let code = emit_expr(expr, env, true, false)?;
+            let no_auto = EmitCtx {
+                auto_await: false,
+                ..*ctx
+            };
+            let code = emit_expr(expr, env, None, true, &no_auto)?;
             let is_sync_cap = matches!(
                 expr,
                 Expr::CallCapability { capability, .. } if !capability_is_async(capability)
@@ -406,19 +672,54 @@ fn emit_stmt(
             else_branch,
             ..
         } => {
-            let cond_code = emit_expr(cond, env, true, true)?;
+            let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), true, ctx)?;
             let _ = writeln!(out, "{pad}if {cond_code} {{");
-            emit_stmt(out, then_branch, state_types, env, indent + 1)?;
+            emit_stmt(out, then_branch, state_types, env, ctx, indent + 1)?;
             if let Some(eb) = else_branch {
                 let _ = writeln!(out, "{pad}}} else {{");
-                emit_stmt(out, eb, state_types, env, indent + 1)?;
+                emit_stmt(out, eb, state_types, env, ctx, indent + 1)?;
+            }
+            let _ = writeln!(out, "{pad}}}");
+            Ok(())
+        }
+        Stmt::Let { bindings, body, .. } => {
+            let mut local_env = env.clone();
+            let _ = writeln!(out, "{pad}do {{");
+            for b in bindings {
+                let b_ident = swift_ident(&b.name);
+                let inferred = infer_expr_type(ctx.app, ctx.screen, &b.value, &local_env, None);
+                let val_code = emit_expr(&b.value, &local_env, inferred.as_ref(), true, ctx)?;
+                let _ = writeln!(out, "{pad}    let {b_ident} = {val_code}");
+                if let Some(ty) = inferred {
+                    local_env.insert(b.name.as_str(), ty);
+                }
+            }
+            emit_stmt(out, body, state_types, &local_env, ctx, indent + 1)?;
+            let _ = writeln!(out, "{pad}}}");
+            Ok(())
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            let scrut_ty = infer_expr_type(ctx.app, ctx.screen, scrutinee, env, None);
+            let scrut_code = emit_expr(scrutinee, env, scrut_ty.as_ref(), true, ctx)?;
+            let _ = writeln!(out, "{pad}switch {scrut_code} {{");
+            for arm in arms {
+                let mut arm_env = env.clone();
+                let case_pat = emit_swift_pattern(&arm.pattern, scrut_ty.as_ref(), &mut arm_env, ctx.app);
+                let _ = writeln!(out, "{pad}{case_pat}");
+                emit_stmt(out, &arm.body, state_types, &arm_env, ctx, indent + 1)?;
             }
             let _ = writeln!(out, "{pad}}}");
             Ok(())
         }
         Stmt::Expr(expr) => match expr {
             Expr::CallCapability { capability, .. } => {
-                let code = emit_expr(expr, env, true, false)?;
+                let no_auto = EmitCtx {
+                    auto_await: false,
+                    ..*ctx
+                };
+                let code = emit_expr(expr, env, None, true, &no_auto)?;
                 if capability_is_async(capability) {
                     let _ = writeln!(out, "{pad}await {code}");
                 } else {
@@ -427,7 +728,7 @@ fn emit_stmt(
                 Ok(())
             }
             _ => {
-                let code = emit_expr(expr, env, true, true)?;
+                let code = emit_expr(expr, env, None, true, ctx)?;
                 let _ = writeln!(out, "{pad}_ = {code}");
                 Ok(())
             }
@@ -435,17 +736,22 @@ fn emit_stmt(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_view_node(
     out: &mut String,
-    app: &App,
+    ctx: &EmitCtx<'_>,
     node: &ViewNode,
     env: &HashMap<&str, ValueType>,
     actions: &HashMap<&str, &ActionDecl>,
     indent: usize,
     is_root: bool,
+    loop_counter: &mut usize,
+    loop_entries: &[String],
 ) -> Result<(), CompileError> {
+    let app = ctx.app;
     let pad = "    ".repeat(indent);
     let node_id = node.id.as_deref().unwrap_or("");
+    let view_id_expr = emit_swift_view_id(node_id, loop_entries);
 
     match node.kind {
         ViewKind::VStack => {
@@ -455,7 +761,7 @@ fn emit_view_node(
                 _ => ".center",
             };
             let spacing = match node.prop("gap") {
-                Some(p) => emit_dimension_prop(app, &p.value, env)?,
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "0".to_string(),
             };
             let _ = writeln!(out, "{pad}VStack(alignment: {align}, spacing: {spacing}) {{");
@@ -463,12 +769,22 @@ fn emit_view_node(
                 let _ = writeln!(out, "{pad}    EmptyView()");
             } else {
                 for child in &node.children {
-                    emit_view_node(out, app, child, env, actions, indent + 1, false)?;
+                    emit_view_node(
+                        out,
+                        ctx,
+                        child,
+                        env,
+                        actions,
+                        indent + 1,
+                        false,
+                        loop_counter,
+                        loop_entries,
+                    )?;
                 }
             }
             let _ = writeln!(out, "{pad}}}");
-            emit_container_modifiers(out, app, node, env, &pad, is_root)?;
-            let _ = writeln!(out, "{pad}.id({})", swift_string_literal(node_id));
+            emit_container_modifiers(out, ctx, node, env, &pad, is_root)?;
+            let _ = writeln!(out, "{pad}.id({view_id_expr})");
         }
         ViewKind::HStack => {
             let align = match prop_keyword(node, "align") {
@@ -477,7 +793,7 @@ fn emit_view_node(
                 _ => ".center",
             };
             let spacing = match node.prop("gap") {
-                Some(p) => emit_dimension_prop(app, &p.value, env)?,
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "0".to_string(),
             };
             let _ = writeln!(out, "{pad}HStack(alignment: {align}, spacing: {spacing}) {{");
@@ -485,12 +801,22 @@ fn emit_view_node(
                 let _ = writeln!(out, "{pad}    EmptyView()");
             } else {
                 for child in &node.children {
-                    emit_view_node(out, app, child, env, actions, indent + 1, false)?;
+                    emit_view_node(
+                        out,
+                        ctx,
+                        child,
+                        env,
+                        actions,
+                        indent + 1,
+                        false,
+                        loop_counter,
+                        loop_entries,
+                    )?;
                 }
             }
             let _ = writeln!(out, "{pad}}}");
-            emit_container_modifiers(out, app, node, env, &pad, is_root)?;
-            let _ = writeln!(out, "{pad}.id({})", swift_string_literal(node_id));
+            emit_container_modifiers(out, ctx, node, env, &pad, is_root)?;
+            let _ = writeln!(out, "{pad}.id({view_id_expr})");
         }
         ViewKind::Box => {
             let align = match prop_keyword(node, "align") {
@@ -509,20 +835,30 @@ fn emit_view_node(
                 let _ = writeln!(out, "{pad}    EmptyView()");
             } else {
                 for child in &node.children {
-                    emit_view_node(out, app, child, env, actions, indent + 1, false)?;
+                    emit_view_node(
+                        out,
+                        ctx,
+                        child,
+                        env,
+                        actions,
+                        indent + 1,
+                        false,
+                        loop_counter,
+                        loop_entries,
+                    )?;
                 }
             }
             let _ = writeln!(out, "{pad}}}");
-            emit_container_modifiers(out, app, node, env, &pad, is_root)?;
-            let _ = writeln!(out, "{pad}.id({})", swift_string_literal(node_id));
+            emit_container_modifiers(out, ctx, node, env, &pad, is_root)?;
+            let _ = writeln!(out, "{pad}.id({view_id_expr})");
         }
         ViewKind::Text => {
             let val_prop = node.prop("value").ok_or_else(|| {
                 CompileError::Internal("text node missing :value".to_string())
             })?;
-            let text_expr = emit_string_prop(&val_prop.value, env)?;
+            let text_expr = emit_string_prop(ctx, &val_prop.value, env)?;
             let size = match node.prop("size") {
-                Some(p) => emit_dimension_prop(app, &p.value, env)?,
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "16".to_string(),
             };
             let font_expr = emit_font_expr(node, &size, "regular");
@@ -533,14 +869,38 @@ fn emit_view_node(
 
             if let Some(icon_name) = prop_icon(node) {
                 let sf = swift_sf_symbol(icon_name);
-                let _ = writeln!(out, "{pad}HStack(spacing: 6) {{");
-                let _ = writeln!(
-                    out,
-                    "{pad}    Image(systemName: {})",
-                    swift_string_literal(sf)
-                );
-                let _ = writeln!(out, "{pad}    Text({text_expr})");
-                let _ = writeln!(out, "{pad}}}");
+                match &val_prop.value {
+                    PropValue::Literal(LiteralValue::Str(s)) if s.is_empty() => {
+                        let _ = writeln!(
+                            out,
+                            "{pad}Image(systemName: {})",
+                            swift_string_literal(sf)
+                        );
+                    }
+                    PropValue::Literal(_) => {
+                        let _ = writeln!(out, "{pad}HStack(spacing: 6) {{");
+                        let _ = writeln!(
+                            out,
+                            "{pad}    Image(systemName: {})",
+                            swift_string_literal(sf)
+                        );
+                        let _ = writeln!(out, "{pad}    Text({text_expr})");
+                        let _ = writeln!(out, "{pad}}}");
+                    }
+                    _ => {
+                        let _ = writeln!(out, "{pad}HStack(spacing: 6) {{");
+                        let _ = writeln!(out, "{pad}    let __refinelText = {text_expr}");
+                        let _ = writeln!(
+                            out,
+                            "{pad}    Image(systemName: {})",
+                            swift_string_literal(sf)
+                        );
+                        let _ = writeln!(out, "{pad}    if !__refinelText.isEmpty {{");
+                        let _ = writeln!(out, "{pad}        Text(__refinelText)");
+                        let _ = writeln!(out, "{pad}    }}");
+                        let _ = writeln!(out, "{pad}}}");
+                    }
+                }
             } else {
                 let _ = writeln!(out, "{pad}Text({text_expr})");
             }
@@ -556,30 +916,30 @@ fn emit_view_node(
                 let _ = writeln!(out, "{pad}    .multilineTextAlignment({text_align})");
             }
             if let Some(p) = node.prop("padding") {
-                let p_val = emit_dimension_prop(app, &p.value, env)?;
+                let p_val = emit_dimension_prop(ctx, &p.value, env)?;
                 let _ = writeln!(out, "{pad}    .padding({p_val})");
             }
-            emit_frame_modifier(out, app, node, env, &format!("{pad}    "), is_root)?;
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
             if let Some(bg) = node.prop("bg") {
                 let bg_val = emit_color_prop(app, &bg.value)?;
                 let _ = writeln!(out, "{pad}    .background({bg_val})");
             }
             if let Some(rad) = node.prop("radius") {
-                let rad_val = emit_dimension_prop(app, &rad.value, env)?;
+                let rad_val = emit_dimension_prop(ctx, &rad.value, env)?;
                 let _ = writeln!(
                     out,
                     "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
                 );
             }
-            let _ = writeln!(out, "{pad}    .id({})", swift_string_literal(node_id));
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
         }
         ViewKind::Button => {
             let label_prop = node.prop("label").ok_or_else(|| {
                 CompileError::Internal("button node missing :label".to_string())
             })?;
-            let label_expr = emit_string_prop(&label_prop.value, env)?;
+            let label_expr = emit_string_prop(ctx, &label_prop.value, env)?;
             let size = match node.prop("size") {
-                Some(p) => emit_dimension_prop(app, &p.value, env)?,
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "16".to_string(),
             };
             let font_expr = emit_font_expr(node, &size, "medium");
@@ -597,14 +957,21 @@ fn emit_view_node(
                 let method = swift_ident(name);
                 let mut call_args = Vec::with_capacity(args.len());
                 for (idx, arg) in args.iter().enumerate() {
-                    let expected = action_decl.and_then(|a| a.params.get(idx)).and_then(|p| p.ty);
-                    call_args.push(emit_expr_coerced(arg, env, expected, false)?);
+                    let expected = action_decl
+                        .and_then(|a| a.params.get(idx))
+                        .and_then(|p| p.ty.as_ref());
+                    call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
                 }
                 let call = format!("{method}({})", call_args.join(", "));
 
                 let _ = writeln!(out, "{pad}Button(action: {{");
                 if is_async {
-                    let _ = writeln!(out, "{pad}    Task {{");
+                    let task_ctor = if swift_shadows_concurrency_task(app) {
+                        "_Concurrency.Task"
+                    } else {
+                        "Task"
+                    };
+                    let _ = writeln!(out, "{pad}    {task_ctor} {{");
                     let _ = writeln!(out, "{pad}        await {call}");
                     let _ = writeln!(out, "{pad}    }}");
                 } else {
@@ -619,35 +986,67 @@ fn emit_view_node(
             let mod_pad = format!("{pad}        ");
             if let Some(icon_name) = prop_icon(node) {
                 let sf = swift_sf_symbol(icon_name);
-                let _ = writeln!(out, "{inner_pad}HStack(spacing: 6) {{");
-                let _ = writeln!(
-                    out,
-                    "{mod_pad}Image(systemName: {})",
-                    swift_string_literal(sf)
-                );
-                let _ = writeln!(out, "{mod_pad}Text({label_expr})");
-                let _ = writeln!(out, "{inner_pad}}}");
+                match &label_prop.value {
+                    PropValue::Literal(LiteralValue::Str(s)) if s.is_empty() => {
+                        let _ = writeln!(
+                            out,
+                            "{inner_pad}Image(systemName: {})",
+                            swift_string_literal(sf)
+                        );
+                    }
+                    PropValue::Literal(_) => {
+                        let _ = writeln!(out, "{inner_pad}HStack(spacing: 6) {{");
+                        let _ = writeln!(
+                            out,
+                            "{mod_pad}Image(systemName: {})",
+                            swift_string_literal(sf)
+                        );
+                        let _ = writeln!(out, "{mod_pad}Text({label_expr})");
+                        let _ = writeln!(out, "{inner_pad}}}");
+                    }
+                    _ => {
+                        let _ = writeln!(out, "{inner_pad}HStack(spacing: 6) {{");
+                        let _ = writeln!(out, "{mod_pad}let __refinelLabel = {label_expr}");
+                        let _ = writeln!(
+                            out,
+                            "{mod_pad}Image(systemName: {})",
+                            swift_string_literal(sf)
+                        );
+                        let _ = writeln!(out, "{mod_pad}if !__refinelLabel.isEmpty {{");
+                        let _ = writeln!(out, "{mod_pad}    Text(__refinelLabel)");
+                        let _ = writeln!(out, "{mod_pad}}}");
+                        let _ = writeln!(out, "{inner_pad}}}");
+                    }
+                }
             } else {
                 let _ = writeln!(out, "{inner_pad}Text({label_expr})");
             }
             let _ = writeln!(out, "{mod_pad}.font({font_expr})");
             let _ = writeln!(out, "{mod_pad}.foregroundStyle({fg})");
+            let is_icon_only = prop_icon(node).is_some()
+                && matches!(&label_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty());
+            let has_explicit_size =
+                !is_root && (node.prop("width").is_some() || node.prop("height").is_some());
             if let Some(p) = node.prop("padding") {
-                let p_val = emit_dimension_prop(app, &p.value, env)?;
+                let p_val = emit_dimension_prop(ctx, &p.value, env)?;
                 let _ = writeln!(out, "{mod_pad}.padding({p_val})");
+            } else if is_icon_only && has_explicit_size {
+                // Sized icon-only buttons center the icon inside their frame without default text-button insets.
+            } else if is_icon_only {
+                let _ = writeln!(out, "{mod_pad}.padding(10)");
             } else {
                 let _ = writeln!(
                     out,
                     "{mod_pad}.padding(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))"
                 );
             }
-            emit_frame_modifier(out, app, node, env, &mod_pad, is_root)?;
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
             if let Some(bg) = node.prop("bg") {
                 let bg_val = emit_color_prop(app, &bg.value)?;
                 let _ = writeln!(out, "{mod_pad}.background({bg_val})");
             }
             let rad_val = match node.prop("radius") {
-                Some(r) => emit_dimension_prop(app, &r.value, env)?,
+                Some(r) => emit_dimension_prop(ctx, &r.value, env)?,
                 None => "0".to_string(),
             };
             let _ = writeln!(
@@ -656,11 +1055,11 @@ fn emit_view_node(
             );
             let _ = writeln!(out, "{pad}}}");
             let _ = writeln!(out, "{pad}.buttonStyle(.plain)");
-            let _ = writeln!(out, "{pad}.id({})", swift_string_literal(node_id));
+            let _ = writeln!(out, "{pad}.id({view_id_expr})");
         }
         ViewKind::TextField => {
             let placeholder_expr = match node.prop("placeholder") {
-                Some(p) => emit_string_prop(&p.value, env)?,
+                Some(p) => emit_string_prop(ctx, &p.value, env)?,
                 None => "\"\"".to_string(),
             };
             let bind_prop = node.prop("bind").ok_or_else(|| {
@@ -675,7 +1074,7 @@ fn emit_view_node(
                 }
             };
             let size = match node.prop("size") {
-                Some(p) => emit_dimension_prop(app, &p.value, env)?,
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "16".to_string(),
             };
             let font_expr = emit_font_expr(node, &size, "regular");
@@ -698,7 +1097,7 @@ fn emit_view_node(
                 let _ = writeln!(out, "{pad}    .multilineTextAlignment({text_align})");
             }
             if let Some(p) = node.prop("padding") {
-                let p_val = emit_dimension_prop(app, &p.value, env)?;
+                let p_val = emit_dimension_prop(ctx, &p.value, env)?;
                 let _ = writeln!(out, "{pad}    .padding({p_val})");
             } else {
                 let _ = writeln!(
@@ -706,63 +1105,159 @@ fn emit_view_node(
                     "{pad}    .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))"
                 );
             }
-            emit_frame_modifier(out, app, node, env, &format!("{pad}    "), is_root)?;
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
             if let Some(bg) = node.prop("bg") {
                 let bg_val = emit_color_prop(app, &bg.value)?;
                 let _ = writeln!(out, "{pad}    .background({bg_val})");
             }
             let rad_val = match node.prop("radius") {
-                Some(r) => emit_dimension_prop(app, &r.value, env)?,
+                Some(r) => emit_dimension_prop(ctx, &r.value, env)?,
                 None => "0".to_string(),
             };
             let _ = writeln!(
                 out,
                 "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
             );
-            let _ = writeln!(out, "{pad}    .id({})", swift_string_literal(node_id));
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
         }
         ViewKind::If => {
             let cond = node.condition.as_ref().ok_or_else(|| {
                 CompileError::Internal("if view node missing condition".to_string())
             })?;
-            let cond_code = emit_expr(cond, env, true, false)?;
-            let _ = writeln!(out, "{pad}Group {{");
+            let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), true, ctx)?;
+            let group_ctor = if swift_shadows_type(app, "Group") {
+                "SwiftUI.Group"
+            } else {
+                "Group"
+            };
+            let _ = writeln!(out, "{pad}{group_ctor} {{");
             let _ = writeln!(out, "{pad}    if {cond_code} {{");
-            emit_view_node(out, app, &node.children[0], env, actions, indent + 2, is_root)?;
+            emit_view_node(
+                out,
+                ctx,
+                &node.children[0],
+                env,
+                actions,
+                indent + 2,
+                is_root,
+                loop_counter,
+                loop_entries,
+            )?;
             let _ = writeln!(out, "{pad}    }} else {{");
-            emit_view_node(out, app, &node.children[1], env, actions, indent + 2, is_root)?;
+            emit_view_node(
+                out,
+                ctx,
+                &node.children[1],
+                env,
+                actions,
+                indent + 2,
+                is_root,
+                loop_counter,
+                loop_entries,
+            )?;
             let _ = writeln!(out, "{pad}    }}");
             let _ = writeln!(out, "{pad}}}");
-            let _ = writeln!(out, "{pad}.id({})", swift_string_literal(node_id));
+            let _ = writeln!(out, "{pad}.id({view_id_expr})");
+        }
+        ViewKind::For => {
+            let for_loop = node.for_loop.as_ref().ok_or_else(|| {
+                CompileError::Internal("for view node missing for_loop".to_string())
+            })?;
+            let body = node.children.first().ok_or_else(|| {
+                CompileError::Internal("for view node missing body child".to_string())
+            })?;
+            let items_ty = infer_expr_type(ctx.app, ctx.screen, &for_loop.items, env, None);
+            let elem_ty = match &items_ty {
+                Some(ValueType::List(inner)) => Some((**inner).clone()),
+                _ => None,
+            };
+            let items_code = emit_expr(&for_loop.items, env, items_ty.as_ref(), true, ctx)?;
+            let item_ident = swift_ident(&for_loop.item_name);
+
+            let mut loop_env = env.clone();
+            if let Some(ty) = &elem_ty {
+                loop_env.insert(for_loop.item_name.as_str(), ty.clone());
+            }
+
+            let entry_idx = *loop_counter;
+            *loop_counter += 1;
+            let entry_var = format!("__entry{entry_idx}");
+
+            let data_expr = if let Some(key_expr) = &for_loop.key {
+                let key_code = emit_expr(key_expr, &loop_env, None, true, ctx)?;
+                let param_sig = match &elem_ty {
+                    Some(t) => format!("({item_ident}: {})", swift_type(t)),
+                    None => item_ident.clone(),
+                };
+                format!("RefinelRuntime.keyedItems({items_code}, {{ {param_sig} in {key_code} }})")
+            } else {
+                format!("RefinelRuntime.indexedItems({items_code})")
+            };
+
+            let mut next_entries = loop_entries.to_vec();
+            next_entries.push(entry_var.clone());
+
+            let foreach_ctor = if swift_shadows_type(app, "ForEach") {
+                "SwiftUI.ForEach"
+            } else {
+                "ForEach"
+            };
+            let _ = writeln!(out, "{pad}{foreach_ctor}({data_expr}) {{ {entry_var} in");
+            let _ = writeln!(out, "{pad}    let {item_ident} = {entry_var}.value");
+            emit_view_node(
+                out,
+                ctx,
+                body,
+                &loop_env,
+                actions,
+                indent + 1,
+                false,
+                loop_counter,
+                &next_entries,
+            )?;
+            let _ = writeln!(out, "{pad}}}");
         }
     }
 
     Ok(())
 }
 
+fn emit_swift_view_id(node_id: &str, loop_entries: &[String]) -> String {
+    if loop_entries.is_empty() {
+        return swift_string_literal(node_id);
+    }
+    let mut out = String::from("\"");
+    push_swift_escaped(&mut out, node_id);
+    for entry in loop_entries {
+        let _ = write!(out, "#\\({entry}.id)");
+    }
+    out.push('"');
+    out
+}
+
 fn emit_container_modifiers(
     out: &mut String,
-    app: &App,
+    ctx: &EmitCtx<'_>,
     node: &ViewNode,
     env: &HashMap<&str, ValueType>,
     pad: &str,
     is_root: bool,
 ) -> Result<(), CompileError> {
     let padding = match node.prop("padding") {
-        Some(p) => emit_dimension_prop(app, &p.value, env)?,
+        Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
         None => "0".to_string(),
     };
     let _ = writeln!(out, "{pad}.padding({padding})");
 
-    emit_frame_modifier(out, app, node, env, pad, is_root)?;
+    emit_frame_modifier(out, ctx, node, env, pad, is_root)?;
 
     if let Some(bg) = node.prop("bg") {
-        let bg_val = emit_color_prop(app, &bg.value)?;
+        let bg_val = emit_color_prop(ctx.app, &bg.value)?;
         let _ = writeln!(out, "{pad}.background({bg_val})");
     }
 
     if let Some(rad) = node.prop("radius") {
-        let rad_val = emit_dimension_prop(app, &rad.value, env)?;
+        let rad_val = emit_dimension_prop(ctx, &rad.value, env)?;
         let _ = writeln!(
             out,
             "{pad}.clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
@@ -774,19 +1269,24 @@ fn emit_container_modifiers(
 
 fn emit_frame_modifier(
     out: &mut String,
-    app: &App,
+    ctx: &EmitCtx<'_>,
     node: &ViewNode,
     env: &HashMap<&str, ValueType>,
     pad: &str,
     is_root: bool,
 ) -> Result<(), CompileError> {
+    if is_root {
+        let _ = writeln!(out, "{pad}.frame(maxWidth: .infinity, maxHeight: .infinity)");
+        return Ok(());
+    }
+
     let width = node
         .prop("width")
-        .map(|p| emit_dimension_prop(app, &p.value, env))
+        .map(|p| emit_dimension_prop(ctx, &p.value, env))
         .transpose()?;
     let height = node
         .prop("height")
-        .map(|p| emit_dimension_prop(app, &p.value, env))
+        .map(|p| emit_dimension_prop(ctx, &p.value, env))
         .transpose()?;
 
     match (width, height) {
@@ -794,24 +1294,12 @@ fn emit_frame_modifier(
             let _ = writeln!(out, "{pad}.frame(width: {w}, height: {h})");
         }
         (Some(w), None) => {
-            if is_root {
-                let _ = writeln!(out, "{pad}.frame(width: {w}, maxHeight: .infinity)");
-            } else {
-                let _ = writeln!(out, "{pad}.frame(width: {w})");
-            }
+            let _ = writeln!(out, "{pad}.frame(width: {w})");
         }
         (None, Some(h)) => {
-            if is_root {
-                let _ = writeln!(out, "{pad}.frame(maxWidth: .infinity, height: {h})");
-            } else {
-                let _ = writeln!(out, "{pad}.frame(height: {h})");
-            }
+            let _ = writeln!(out, "{pad}.frame(height: {h})");
         }
-        (None, None) => {
-            if is_root {
-                let _ = writeln!(out, "{pad}.frame(maxWidth: .infinity, maxHeight: .infinity)");
-            }
-        }
+        (None, None) => {}
     }
     Ok(())
 }
@@ -838,7 +1326,7 @@ fn emit_color_prop(app: &App, val: &PropValue) -> Result<String, CompileError> {
 }
 
 fn emit_dimension_prop(
-    app: &App,
+    ctx: &EmitCtx<'_>,
     val: &PropValue,
     env: &HashMap<&str, ValueType>,
 ) -> Result<String, CompileError> {
@@ -851,8 +1339,8 @@ fn emit_dimension_prop(
             raw,
         } => {
             let exists = match category {
-                TokenCategory::Space => app.tokens.find_space(name).is_some(),
-                TokenCategory::Radius => app.tokens.find_radius(name).is_some(),
+                TokenCategory::Space => ctx.app.tokens.find_space(name).is_some(),
+                TokenCategory::Radius => ctx.app.tokens.find_radius(name).is_some(),
                 TokenCategory::Color => false,
             };
             if !exists {
@@ -861,7 +1349,7 @@ fn emit_dimension_prop(
             Ok(format!("RefinelTokens.{}", token_ident(*category, name)))
         }
         PropValue::Expr { expr, .. } => {
-            let code = emit_expr(expr, env, true, false)?;
+            let code = emit_expr(expr, env, None, true, ctx)?;
             Ok(format!("CGFloat({code})"))
         }
         _ => Err(CompileError::Internal(
@@ -871,26 +1359,105 @@ fn emit_dimension_prop(
 }
 
 fn emit_string_prop(
+    ctx: &EmitCtx<'_>,
     val: &PropValue,
     env: &HashMap<&str, ValueType>,
 ) -> Result<String, CompileError> {
     match val {
         PropValue::Literal(LiteralValue::Str(s)) => Ok(swift_string_literal(s)),
-        PropValue::Expr { expr, .. } => emit_expr(expr, env, true, false),
+        PropValue::Expr { expr, .. } => emit_expr(expr, env, Some(&ValueType::String), true, ctx),
         _ => Err(CompileError::Internal(
             "invalid string property value".to_string(),
         )),
     }
 }
 
+fn emit_swift_pattern<'a>(
+    pattern: &'a Pattern,
+    scrut_ty: Option<&ValueType>,
+    arm_env: &mut HashMap<&'a str, ValueType>,
+    app: &App,
+) -> String {
+    match pattern {
+        Pattern::Wildcard(_) => "default:".to_string(),
+        Pattern::Binding(name, _) => {
+            if let Some(ty) = scrut_ty {
+                arm_env.insert(name.as_str(), ty.clone());
+            }
+            format!("case let {}:", swift_ident(name))
+        }
+        Pattern::Int(i, _) => format!("case {i}:"),
+        Pattern::Bool(b, _) => format!("case {b}:"),
+        Pattern::Str(s, _) => format!("case {}:", swift_string_literal(s)),
+        Pattern::None(_) => "case .none:".to_string(),
+        Pattern::Some { inner, .. } => {
+            if let Some(ValueType::Option(t)) = scrut_ty
+                && let Some(name) = inner.binding_name()
+            {
+                arm_env.insert(name, (**t).clone());
+            }
+            match inner.binding_name() {
+                Some(name) => format!("case .some(let {}):", swift_ident(name)),
+                None => "case .some(_):".to_string(),
+            }
+        }
+        Pattern::Ok { inner, .. } => {
+            if let Some(ValueType::Result { ok, .. }) = scrut_ty
+                && let Some(name) = inner.binding_name()
+            {
+                arm_env.insert(name, (**ok).clone());
+            }
+            match inner.binding_name() {
+                Some(name) => format!("case .ok(let {}):", swift_ident(name)),
+                None => "case .ok(_):".to_string(),
+            }
+        }
+        Pattern::Err { inner, .. } => {
+            if let Some(ValueType::Result { err, .. }) = scrut_ty
+                && let Some(name) = inner.binding_name()
+            {
+                arm_env.insert(name, (**err).clone());
+            }
+            match inner.binding_name() {
+                Some(name) => format!("case .err(let {}):", swift_ident(name)),
+                None => "case .err(_):".to_string(),
+            }
+        }
+        Pattern::EnumVariant {
+            enum_name,
+            variant,
+            payload,
+            ..
+        } => {
+            let vname = swift_ident(variant);
+            if let Some(en) = app.find_enum(enum_name)
+                && let Some(v_decl) = en.find_variant(variant)
+                && let (Some(p_ty), Some(pp)) = (&v_decl.payload, payload)
+                && let Some(name) = pp.binding_name()
+            {
+                arm_env.insert(name, p_ty.clone());
+            }
+            match payload {
+                None => format!("case .{vname}:"),
+                Some(pp) => match pp.binding_name() {
+                    Some(name) => format!("case .{vname}(let {}):", swift_ident(name)),
+                    None => format!("case .{vname}(_):"),
+                },
+            }
+        }
+    }
+}
+
 fn emit_expr_coerced(
     expr: &Expr,
     env: &HashMap<&str, ValueType>,
-    expected: Option<ValueType>,
-    auto_await: bool,
+    expected: Option<&ValueType>,
+    ctx: &EmitCtx<'_>,
 ) -> Result<String, CompileError> {
-    let code = emit_expr(expr, env, true, auto_await)?;
-    if expected == Some(ValueType::Float) && infer_expr_type(expr, env) == Some(ValueType::Int) {
+    let code = emit_expr(expr, env, expected, true, ctx)?;
+    if expected == Some(&ValueType::Float)
+        && infer_expr_type(ctx.app, ctx.screen, expr, env, None) == Some(ValueType::Int)
+    {
         if matches!(expr, Expr::Int(_, _)) {
             return Ok(format!("{code}.0"));
         }
@@ -902,8 +1469,9 @@ fn emit_expr_coerced(
 fn emit_expr(
     expr: &Expr,
     env: &HashMap<&str, ValueType>,
+    expected: Option<&ValueType>,
     top_level: bool,
-    auto_await: bool,
+    ctx: &EmitCtx<'_>,
 ) -> Result<String, CompileError> {
     match expr {
         Expr::Int(i, _) => Ok(i.to_string()),
@@ -911,8 +1479,204 @@ fn emit_expr(
         Expr::Bool(b, _) => Ok(b.to_string()),
         Expr::Str(s, _) => Ok(swift_string_literal(s)),
         Expr::Var(name, _) => Ok(swift_ident(name)),
+        Expr::ListLiteral { items, elem_ty, .. } => {
+            let resolved_elem = elem_ty.as_ref().or_else(|| match expected {
+                Some(ValueType::List(inner)) => Some(inner.as_ref()),
+                _ => None,
+            });
+            if items.is_empty() {
+                if let Some(et) = resolved_elem {
+                    return Ok(format!("[{}]()", swift_type(et)));
+                }
+                return Ok("[]".to_string());
+            }
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(emit_expr_coerced(item, env, resolved_elem, ctx)?);
+            }
+            Ok(format!("[{}]", parts.join(", ")))
+        }
+        Expr::RecordConstruct {
+            type_name, fields, ..
+        } => {
+            let rec = ctx.app.find_record(type_name).ok_or_else(|| {
+                CompileError::Internal(format!("unknown record '{type_name}'"))
+            })?;
+            let field_map: HashMap<&str, &Expr> = fields
+                .iter()
+                .map(|f| (f.name.as_str(), &f.value))
+                .collect();
+            let mut args = Vec::with_capacity(rec.fields.len());
+            for f_decl in &rec.fields {
+                let val_expr = field_map.get(f_decl.name.as_str()).ok_or_else(|| {
+                    CompileError::Internal(format!(
+                        "missing field '{}' on record '{type_name}'",
+                        f_decl.name
+                    ))
+                })?;
+                let val_code = emit_expr_coerced(val_expr, env, Some(&f_decl.ty), ctx)?;
+                args.push(format!("{}: {val_code}", swift_ident(&f_decl.name)));
+            }
+            Ok(format!("{}({})", swift_type_ident(&rec.name), args.join(", ")))
+        }
+        Expr::FieldAccess { target, field, .. } => {
+            let t_code = emit_expr(target, env, None, false, ctx)?;
+            Ok(format!("{t_code}.{}", swift_ident(field)))
+        }
+        Expr::RecordUpdate { base, updates, .. } => {
+            let base_ty = infer_expr_type(ctx.app, ctx.screen, base, env, expected);
+            let rec = match &base_ty {
+                Some(ValueType::Named(n)) => ctx.app.find_record(n),
+                _ => None,
+            };
+            let base_code = emit_expr(base, env, base_ty.as_ref(), true, ctx)?;
+            let ret_ann = base_ty
+                .as_ref()
+                .map(|t| format!(" () -> {} in", swift_type(t)))
+                .unwrap_or_default();
+            let mut stmts = vec![format!("var __r = {base_code}")];
+            for u in updates {
+                let f_ty = rec.and_then(|r| r.find_field(&u.name)).map(|f| &f.ty);
+                let val_code = emit_expr_coerced(&u.value, env, f_ty, ctx)?;
+                stmts.push(format!("__r.{} = {val_code}", swift_ident(&u.name)));
+            }
+            stmts.push("return __r".to_string());
+            Ok(format!("{{{ret_ann} {} }}()", stmts.join("; ")))
+        }
+        Expr::EnumConstruct {
+            enum_name,
+            variant,
+            payload,
+            ..
+        } => {
+            let en = ctx.app.find_enum(enum_name).ok_or_else(|| {
+                CompileError::Internal(format!("unknown enum '{enum_name}'"))
+            })?;
+            let v_decl = en.find_variant(variant).ok_or_else(|| {
+                CompileError::Internal(format!("unknown variant '{enum_name}/{variant}'"))
+            })?;
+            let ty_ident = swift_type_ident(&en.name);
+            let var_ident = swift_ident(&v_decl.name);
+            match (&v_decl.payload, payload) {
+                (None, None) => Ok(format!("{ty_ident}.{var_ident}")),
+                (Some(p_ty), Some(p_expr)) => {
+                    let p_code = emit_expr_coerced(p_expr, env, Some(p_ty), ctx)?;
+                    Ok(format!("{ty_ident}.{var_ident}({p_code})"))
+                }
+                _ => Err(CompileError::Internal(format!(
+                    "enum payload mismatch for '{enum_name}/{variant}'"
+                ))),
+            }
+        }
+        Expr::Some(inner, _) => {
+            let exp_inner = match expected {
+                Some(ValueType::Option(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let inner_ty = infer_expr_type(ctx.app, ctx.screen, inner, env, exp_inner);
+            let inner_code = emit_expr_coerced(inner, env, exp_inner, ctx)?;
+            match inner_ty.as_ref().or(exp_inner) {
+                Some(t) => Ok(format!("Optional<{}>.some({inner_code})", swift_type(t))),
+                None => Ok(format!("Optional.some({inner_code})")),
+            }
+        }
+        Expr::None { ty, .. } => {
+            let inner = ty.as_ref().or_else(|| match expected {
+                Some(ValueType::Option(t)) => Some(t.as_ref()),
+                _ => None,
+            });
+            match inner {
+                Some(t) => Ok(format!("Optional<{}>.none", swift_type(t))),
+                None => Ok("nil".to_string()),
+            }
+        }
+        Expr::Ok(inner, _) => {
+            let (exp_ok, exp_err) = match expected {
+                Some(ValueType::Result { ok, err }) => (Some(ok.as_ref()), Some(err.as_ref())),
+                _ => (None, None),
+            };
+            let inner_code = emit_expr_coerced(inner, env, exp_ok, ctx)?;
+            let ok_ty = exp_ok
+                .cloned()
+                .or_else(|| infer_expr_type(ctx.app, ctx.screen, inner, env, None));
+            match (ok_ty, exp_err) {
+                (Some(ot), Some(et)) => Ok(format!(
+                    "RefinelResult<{}, {}>.ok({inner_code})",
+                    swift_type(&ot),
+                    swift_type(et)
+                )),
+                _ => Ok(format!(".ok({inner_code})")),
+            }
+        }
+        Expr::Err(inner, _) => {
+            let (exp_ok, exp_err) = match expected {
+                Some(ValueType::Result { ok, err }) => (Some(ok.as_ref()), Some(err.as_ref())),
+                _ => (None, None),
+            };
+            let inner_code = emit_expr_coerced(inner, env, exp_err, ctx)?;
+            let err_ty = exp_err
+                .cloned()
+                .or_else(|| infer_expr_type(ctx.app, ctx.screen, inner, env, None));
+            match (exp_ok, err_ty) {
+                (Some(ot), Some(et)) => Ok(format!(
+                    "RefinelResult<{}, {}>.err({inner_code})",
+                    swift_type(ot),
+                    swift_type(&et)
+                )),
+                _ => Ok(format!(".err({inner_code})")),
+            }
+        }
+        Expr::Let { bindings, body, .. } => {
+            let mut local_env = env.clone();
+            let mut stmts = Vec::with_capacity(bindings.len() + 1);
+            for b in bindings {
+                let b_ty = infer_expr_type(ctx.app, ctx.screen, &b.value, &local_env, None);
+                let b_code = emit_expr(&b.value, &local_env, b_ty.as_ref(), true, ctx)?;
+                stmts.push(format!("let {} = {b_code}", swift_ident(&b.name)));
+                if let Some(ty) = b_ty {
+                    local_env.insert(b.name.as_str(), ty);
+                }
+            }
+            let ret_ty = expected
+                .cloned()
+                .or_else(|| infer_expr_type(ctx.app, ctx.screen, body, &local_env, None));
+            let body_code = emit_expr_coerced(body, &local_env, ret_ty.as_ref(), ctx)?;
+            stmts.push(format!("return {body_code}"));
+            let ret_ann = ret_ty
+                .as_ref()
+                .map(|t| format!(" () -> {} in", swift_type(t)))
+                .unwrap_or_default();
+            Ok(format!("{{{ret_ann} {} }}()", stmts.join("; ")))
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            let scrut_ty = infer_expr_type(ctx.app, ctx.screen, scrutinee, env, None);
+            let scrut_code = emit_expr(scrutinee, env, scrut_ty.as_ref(), true, ctx)?;
+            let ret_ty = expected
+                .cloned()
+                .or_else(|| infer_expr_type(ctx.app, ctx.screen, expr, env, expected));
+            let ret_ann = ret_ty
+                .as_ref()
+                .map(|t| format!(" () -> {} in", swift_type(t)))
+                .unwrap_or_default();
+            let mut cases = Vec::with_capacity(arms.len());
+            for arm in arms {
+                let mut arm_env = env.clone();
+                let pat = emit_swift_pattern(&arm.pattern, scrut_ty.as_ref(), &mut arm_env, ctx.app);
+                let body_code = emit_expr_coerced(&arm.body, &arm_env, ret_ty.as_ref(), ctx)?;
+                cases.push(format!("{pat} return {body_code}"));
+            }
+            Ok(format!(
+                "{{{ret_ann} switch {scrut_code} {{ {} }} }}()",
+                cases.join(" ")
+            ))
+        }
+        Expr::Lambda { .. } => Err(CompileError::Internal(
+            "inline lambda cannot appear outside higher-order pure call".to_string(),
+        )),
         Expr::Unary { op, expr, .. } => {
-            let inner = emit_expr(expr, env, false, auto_await)?;
+            let inner = emit_expr(expr, env, None, false, ctx)?;
             let s = match op {
                 UnaryOp::Not => format!("!{inner}"),
                 UnaryOp::Neg => format!("-{inner}"),
@@ -922,16 +1686,16 @@ fn emit_expr(
         Expr::Binary {
             op, left, right, ..
         } => {
-            let lt = infer_expr_type(left, env);
-            let rt = infer_expr_type(right, env);
+            let lt = infer_expr_type(ctx.app, ctx.screen, left, env, None);
+            let rt = infer_expr_type(ctx.app, ctx.screen, right, env, lt.as_ref());
             let promote_float = matches!(
-                (lt, rt),
+                (&lt, &rt),
                 (Some(ValueType::Int), Some(ValueType::Float))
                     | (Some(ValueType::Float), Some(ValueType::Int))
             );
 
-            let mut l_code = emit_expr(left, env, false, auto_await)?;
-            let mut r_code = emit_expr(right, env, false, auto_await)?;
+            let mut l_code = emit_expr(left, env, lt.as_ref(), false, ctx)?;
+            let mut r_code = emit_expr(right, env, rt.as_ref().or(lt.as_ref()), false, ctx)?;
             if promote_float {
                 if lt == Some(ValueType::Int) {
                     l_code = format!("Double({l_code})");
@@ -946,6 +1710,7 @@ fn emit_expr(
                 BinaryOp::Sub => "-",
                 BinaryOp::Mul => "*",
                 BinaryOp::Div => "/",
+                BinaryOp::Mod => "%",
                 BinaryOp::Eq => "==",
                 BinaryOp::Neq => "!=",
                 BinaryOp::Lt => "<",
@@ -969,7 +1734,7 @@ fn emit_expr(
                         push_swift_escaped(&mut out, s);
                     }
                     other => {
-                        let inner = emit_expr(other, env, true, auto_await)?;
+                        let inner = emit_expr(other, env, None, true, ctx)?;
                         let _ = write!(out, "\\({inner})");
                     }
                 }
@@ -983,9 +1748,12 @@ fn emit_expr(
             else_expr,
             ..
         } => {
-            let c = emit_expr(cond, env, false, auto_await)?;
-            let t = emit_expr(then_expr, env, false, auto_await)?;
-            let e = emit_expr(else_expr, env, false, auto_await)?;
+            let branch_ty = expected
+                .cloned()
+                .or_else(|| infer_expr_type(ctx.app, ctx.screen, expr, env, expected));
+            let c = emit_expr(cond, env, Some(&ValueType::Bool), false, ctx)?;
+            let t = emit_expr_coerced(then_expr, env, branch_ty.as_ref(), ctx)?;
+            let e = emit_expr_coerced(else_expr, env, branch_ty.as_ref(), ctx)?;
             let s = format!("{c} ? {t} : {e}");
             Ok(if top_level { s } else { format!("({s})") })
         }
@@ -996,9 +1764,9 @@ fn emit_expr(
                 let arg0 = args.first().ok_or_else(|| {
                     CompileError::Internal("clipboard/copy requires 1 argument".to_string())
                 })?;
-                let arg_code = emit_expr(arg0, env, true, auto_await)?;
+                let arg_code = emit_expr(arg0, env, Some(&ValueType::String), true, ctx)?;
                 let call = format!("RefinelClipboard.copy({arg_code})");
-                Ok(if auto_await {
+                Ok(if ctx.auto_await {
                     format!("await {call}")
                 } else {
                     call
@@ -1008,16 +1776,16 @@ fn emit_expr(
                 let arg0 = args.first().ok_or_else(|| {
                     CompileError::Internal("haptics/impact requires 1 argument".to_string())
                 })?;
-                let arg_code = emit_expr(arg0, env, true, auto_await)?;
+                let arg_code = emit_expr(arg0, env, Some(&ValueType::String), true, ctx)?;
                 Ok(format!("RefinelHaptics.impact({arg_code})"))
             }
             "biometrics/authenticate" => {
                 let arg0 = args.first().ok_or_else(|| {
                     CompileError::Internal("biometrics/authenticate requires 1 argument".to_string())
                 })?;
-                let arg_code = emit_expr(arg0, env, true, auto_await)?;
+                let arg_code = emit_expr(arg0, env, Some(&ValueType::String), true, ctx)?;
                 let call = format!("RefinelBiometrics.authenticate({arg_code})");
-                Ok(if auto_await {
+                Ok(if ctx.auto_await {
                     format!("await {call}")
                 } else {
                     call
@@ -1027,103 +1795,498 @@ fn emit_expr(
                 "unsupported capability '{other}' on target 'swiftui'"
             ))),
         },
-        Expr::CallUnknown { name, .. } => Err(CompileError::Internal(format!(
-            "unknown function '{name}' cannot be compiled"
-        ))),
+        Expr::Call { name, args, .. } => {
+            if is_builtin_pure_fn(name) {
+                emit_builtin_swift(name, args, env, expected, ctx)
+            } else if let Some((scope, f_decl)) = ctx.app.resolve_function(ctx.screen, name) {
+                let mut call_args = Vec::with_capacity(args.len());
+                for (arg, param) in args.iter().zip(f_decl.params.iter()) {
+                    call_args.push(emit_expr_coerced(arg, env, Some(&param.ty), ctx)?);
+                }
+                let callee = swift_fn_ref(scope, &f_decl.name, ctx.screen.is_some());
+                Ok(format!("{callee}({})", call_args.join(", ")))
+            } else {
+                Err(CompileError::Internal(format!(
+                    "unknown function '{name}' cannot be compiled"
+                )))
+            }
+        }
     }
 }
 
-fn infer_expr_type(expr: &Expr, env: &HashMap<&str, ValueType>) -> Option<ValueType> {
-    match expr {
-        Expr::Int(_, _) => Some(ValueType::Int),
-        Expr::Float(_, _) => Some(ValueType::Float),
-        Expr::Bool(_, _) => Some(ValueType::Bool),
-        Expr::Str(_, _) | Expr::StrConcat { .. } => Some(ValueType::String),
-        Expr::Var(name, _) => env.get(name.as_str()).copied(),
-        Expr::Unary { op, expr, .. } => match op {
-            UnaryOp::Not => Some(ValueType::Bool),
-            UnaryOp::Neg => infer_expr_type(expr, env),
-        },
-        Expr::Binary {
-            op, left, right, ..
-        } => match op {
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
-                match (infer_expr_type(left, env), infer_expr_type(right, env)) {
-                    (Some(ValueType::Float), _) | (_, Some(ValueType::Float)) => {
-                        Some(ValueType::Float)
-                    }
-                    (Some(ValueType::Int), Some(ValueType::Int)) => Some(ValueType::Int),
+fn swift_fn_ref(scope: FunctionScope, name: &str, in_screen: bool) -> String {
+    let ident = swift_ident(name);
+    match scope {
+        FunctionScope::App => {
+            if in_screen {
+                format!("RefinelLogic.{ident}")
+            } else {
+                ident
+            }
+        }
+        FunctionScope::Screen => format!("Self.{ident}"),
+    }
+}
+
+fn emit_swift_unary_cb(
+    cb: &Expr,
+    param_ty: Option<&ValueType>,
+    expected_ret: Option<&ValueType>,
+    env: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
+) -> Result<String, CompileError> {
+    let pure_ctx = EmitCtx {
+        auto_await: false,
+        ..*ctx
+    };
+    match cb {
+        Expr::Lambda { params, body, .. } => {
+            let p = &params[0];
+            let eff_ty = p.ty.as_ref().or(param_ty).cloned();
+            let mut body_env = env.clone();
+            if let Some(t) = &eff_ty {
+                body_env.insert(p.name.as_str(), t.clone());
+            }
+            let body_code = emit_expr_coerced(body, &body_env, expected_ret, &pure_ctx)?;
+            let p_ident = swift_ident(&p.name);
+            let p_sig = match eff_ty {
+                Some(t) => format!("({p_ident}: {})", swift_type(&t)),
+                None => p_ident,
+            };
+            Ok(format!("{{ {p_sig} in {body_code} }}"))
+        }
+        Expr::Var(fn_name, _) => {
+            let Some((scope, f_decl)) = ctx.app.resolve_function(ctx.screen, fn_name) else {
+                return Err(CompileError::Internal(format!(
+                    "unknown pure function callback '{fn_name}'"
+                )));
+            };
+            let callee = swift_fn_ref(scope, &f_decl.name, ctx.screen.is_some());
+            Ok(format!("{{ {callee}($0) }}"))
+        }
+        _ => Err(CompileError::Internal(
+            "expected lambda or pure function callback".to_string(),
+        )),
+    }
+}
+
+fn emit_swift_binary_cb(
+    cb: &Expr,
+    p1_ty: Option<&ValueType>,
+    p2_ty: Option<&ValueType>,
+    expected_ret: Option<&ValueType>,
+    env: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
+) -> Result<String, CompileError> {
+    let pure_ctx = EmitCtx {
+        auto_await: false,
+        ..*ctx
+    };
+    match cb {
+        Expr::Lambda { params, body, .. } => {
+            let p1 = &params[0];
+            let p2 = &params[1];
+            let t1 = p1.ty.as_ref().or(p1_ty).cloned();
+            let t2 = p2.ty.as_ref().or(p2_ty).cloned();
+            let mut body_env = env.clone();
+            if let Some(t) = &t1 {
+                body_env.insert(p1.name.as_str(), t.clone());
+            }
+            if let Some(t) = &t2 {
+                body_env.insert(p2.name.as_str(), t.clone());
+            }
+            let body_code = emit_expr_coerced(body, &body_env, expected_ret, &pure_ctx)?;
+            Ok(format!(
+                "{{ {}, {} in {body_code} }}",
+                swift_ident(&p1.name),
+                swift_ident(&p2.name)
+            ))
+        }
+        Expr::Var(fn_name, _) => {
+            let Some((scope, f_decl)) = ctx.app.resolve_function(ctx.screen, fn_name) else {
+                return Err(CompileError::Internal(format!(
+                    "unknown pure function callback '{fn_name}'"
+                )));
+            };
+            let callee = swift_fn_ref(scope, &f_decl.name, ctx.screen.is_some());
+            Ok(format!("{{ {callee}($0, $1) }}"))
+        }
+        _ => Err(CompileError::Internal(
+            "expected binary lambda or pure function callback".to_string(),
+        )),
+    }
+}
+
+fn emit_builtin_swift(
+    name: &str,
+    args: &[Expr],
+    env: &HashMap<&str, ValueType>,
+    expected: Option<&ValueType>,
+    ctx: &EmitCtx<'_>,
+) -> Result<String, CompileError> {
+    match name {
+        "abs" => {
+            let a = emit_expr(&args[0], env, expected, true, ctx)?;
+            Ok(format!("Swift.abs({a})"))
+        }
+        "min" | "max" => {
+            let lt = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let rt = infer_expr_type(ctx.app, ctx.screen, &args[1], env, None);
+            let target = if lt == Some(ValueType::Float) || rt == Some(ValueType::Float) {
+                Some(ValueType::Float)
+            } else {
+                None
+            };
+            let a = emit_expr_coerced(&args[0], env, target.as_ref(), ctx)?;
+            let b = emit_expr_coerced(&args[1], env, target.as_ref(), ctx)?;
+            Ok(format!("Swift.{name}({a}, {b})"))
+        }
+        "clamp" => {
+            let t0 = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let t1 = infer_expr_type(ctx.app, ctx.screen, &args[1], env, None);
+            let t2 = infer_expr_type(ctx.app, ctx.screen, &args[2], env, None);
+            let target = if t0 == Some(ValueType::Float)
+                || t1 == Some(ValueType::Float)
+                || t2 == Some(ValueType::Float)
+            {
+                Some(ValueType::Float)
+            } else {
+                None
+            };
+            let x = emit_expr_coerced(&args[0], env, target.as_ref(), ctx)?;
+            let lo = emit_expr_coerced(&args[1], env, target.as_ref(), ctx)?;
+            let hi = emit_expr_coerced(&args[2], env, target.as_ref(), ctx)?;
+            Ok(format!("RefinelRuntime.clamp({x}, {lo}, {hi})"))
+        }
+        "to-float" => {
+            let a = emit_expr(&args[0], env, None, true, ctx)?;
+            Ok(format!("Double({a})"))
+        }
+        "to-int" => {
+            let a = emit_expr(&args[0], env, None, true, ctx)?;
+            Ok(format!("Int({a})"))
+        }
+        "trim" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), false, ctx)?;
+            Ok(format!("{s}.trimmingCharacters(in: .whitespacesAndNewlines)"))
+        }
+        "lower" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), false, ctx)?;
+            Ok(format!("{s}.lowercased()"))
+        }
+        "upper" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), false, ctx)?;
+            Ok(format!("{s}.uppercased()"))
+        }
+        "starts-with?" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), false, ctx)?;
+            let p = emit_expr(&args[1], env, Some(&ValueType::String), true, ctx)?;
+            Ok(format!("{s}.hasPrefix({p})"))
+        }
+        "ends-with?" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), false, ctx)?;
+            let p = emit_expr(&args[1], env, Some(&ValueType::String), true, ctx)?;
+            Ok(format!("{s}.hasSuffix({p})"))
+        }
+        "contains?" => {
+            let coll_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            if coll_ty == Some(ValueType::String) {
+                let s = emit_expr(&args[0], env, Some(&ValueType::String), true, ctx)?;
+                let sub = emit_expr(&args[1], env, Some(&ValueType::String), true, ctx)?;
+                Ok(format!("RefinelRuntime.strContains({s}, {sub})"))
+            } else {
+                let elem_ty = match &coll_ty {
+                    Some(ValueType::List(t)) => Some(t.as_ref()),
                     _ => None,
+                };
+                let xs = emit_expr(&args[0], env, coll_ty.as_ref(), false, ctx)?;
+                let item = emit_expr_coerced(&args[1], env, elem_ty, ctx)?;
+                Ok(format!("{xs}.contains({item})"))
+            }
+        }
+        "replace" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), false, ctx)?;
+            let from = emit_expr(&args[1], env, Some(&ValueType::String), true, ctx)?;
+            let to = emit_expr(&args[2], env, Some(&ValueType::String), true, ctx)?;
+            Ok(format!("{s}.replacingOccurrences(of: {from}, with: {to})"))
+        }
+        "split" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), true, ctx)?;
+            let sep = emit_expr(&args[1], env, Some(&ValueType::String), true, ctx)?;
+            Ok(format!("RefinelRuntime.split({s}, {sep})"))
+        }
+        "join" => {
+            let list_ty = ValueType::List(Box::new(ValueType::String));
+            let xs = emit_expr(&args[0], env, Some(&list_ty), false, ctx)?;
+            let sep = emit_expr(&args[1], env, Some(&ValueType::String), true, ctx)?;
+            Ok(format!("{xs}.joined(separator: {sep})"))
+        }
+        "parse-int" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), true, ctx)?;
+            Ok(format!("RefinelRuntime.parseInt({s})"))
+        }
+        "parse-float" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), true, ctx)?;
+            Ok(format!("RefinelRuntime.parseFloat({s})"))
+        }
+        "len" => {
+            let a = emit_expr(&args[0], env, None, false, ctx)?;
+            Ok(format!("{a}.count"))
+        }
+        "empty?" => {
+            let a = emit_expr(&args[0], env, None, false, ctx)?;
+            Ok(format!("{a}.isEmpty"))
+        }
+        "first" => {
+            let exp_list = match expected {
+                Some(ValueType::Option(t)) => Some(ValueType::List(t.clone())),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, exp_list.as_ref(), false, ctx)?;
+            Ok(format!("{xs}.first"))
+        }
+        "last" => {
+            let exp_list = match expected {
+                Some(ValueType::Option(t)) => Some(ValueType::List(t.clone())),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, exp_list.as_ref(), false, ctx)?;
+            Ok(format!("{xs}.last"))
+        }
+        "nth" => {
+            let exp_list = match expected {
+                Some(ValueType::Option(t)) => Some(ValueType::List(t.clone())),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, exp_list.as_ref(), true, ctx)?;
+            let idx = emit_expr(&args[1], env, Some(&ValueType::Int), true, ctx)?;
+            Ok(format!("RefinelRuntime.nth({xs}, {idx})"))
+        }
+        "append" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, expected);
+            let elem_ty = match list_ty.as_ref().or(expected) {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, list_ty.as_ref().or(expected), true, ctx)?;
+            let item = emit_expr_coerced(&args[1], env, elem_ty, ctx)?;
+            Ok(format!("RefinelRuntime.append({xs}, {item})"))
+        }
+        "concat" => {
+            let a = emit_expr(&args[0], env, expected, false, ctx)?;
+            let b = emit_expr(&args[1], env, expected, false, ctx)?;
+            Ok(format!("({a} + {b})"))
+        }
+        "reverse" => {
+            let xs = emit_expr(&args[0], env, expected, false, ctx)?;
+            Ok(format!("Array({xs}.reversed())"))
+        }
+        "take" => {
+            let xs = emit_expr(&args[0], env, expected, true, ctx)?;
+            let n = emit_expr(&args[1], env, Some(&ValueType::Int), true, ctx)?;
+            Ok(format!("RefinelRuntime.take({xs}, {n})"))
+        }
+        "drop" => {
+            let xs = emit_expr(&args[0], env, expected, true, ctx)?;
+            let n = emit_expr(&args[1], env, Some(&ValueType::Int), true, ctx)?;
+            Ok(format!("RefinelRuntime.drop({xs}, {n})"))
+        }
+        "map" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let elem_ty = match &list_ty {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let out_elem = match expected {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, list_ty.as_ref(), false, ctx)?;
+            let cb = emit_swift_unary_cb(&args[1], elem_ty, out_elem, env, ctx)?;
+            Ok(format!("{xs}.map({cb})"))
+        }
+        "filter" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, expected);
+            let elem_ty = match list_ty.as_ref().or(expected) {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, list_ty.as_ref().or(expected), false, ctx)?;
+            let cb = emit_swift_unary_cb(&args[1], elem_ty, Some(&ValueType::Bool), env, ctx)?;
+            Ok(format!("{xs}.filter({cb})"))
+        }
+        "find" => {
+            let exp_list = match expected {
+                Some(ValueType::Option(t)) => Some(ValueType::List(t.clone())),
+                _ => None,
+            };
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, exp_list.as_ref());
+            let elem_ty = match list_ty.as_ref().or(exp_list.as_ref()) {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let xs = emit_expr(
+                &args[0],
+                env,
+                list_ty.as_ref().or(exp_list.as_ref()),
+                false,
+                ctx,
+            )?;
+            let cb = emit_swift_unary_cb(&args[1], elem_ty, Some(&ValueType::Bool), env, ctx)?;
+            Ok(format!("{xs}.first(where: {cb})"))
+        }
+        "any?" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let elem_ty = match &list_ty {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, list_ty.as_ref(), false, ctx)?;
+            let cb = emit_swift_unary_cb(&args[1], elem_ty, Some(&ValueType::Bool), env, ctx)?;
+            Ok(format!("{xs}.contains(where: {cb})"))
+        }
+        "all?" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let elem_ty = match &list_ty {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, list_ty.as_ref(), false, ctx)?;
+            let cb = emit_swift_unary_cb(&args[1], elem_ty, Some(&ValueType::Bool), env, ctx)?;
+            Ok(format!("{xs}.allSatisfy({cb})"))
+        }
+        "sort-by" | "sort-by-desc" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, expected);
+            let elem_ty = match list_ty.as_ref().or(expected) {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let xs = emit_expr(&args[0], env, list_ty.as_ref().or(expected), true, ctx)?;
+            let cb = emit_swift_unary_cb(&args[1], elem_ty, None, env, ctx)?;
+            let helper = if name == "sort-by" {
+                "sortBy"
+            } else {
+                "sortByDesc"
+            };
+            Ok(format!("RefinelRuntime.{helper}({xs}, {cb})"))
+        }
+        "fold" => {
+            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let elem_ty = match &list_ty {
+                Some(ValueType::List(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let init_ty = infer_expr_type(ctx.app, ctx.screen, &args[1], env, expected);
+            let acc_ty = init_ty.as_ref().or(expected);
+            let xs = emit_expr(&args[0], env, list_ty.as_ref(), false, ctx)?;
+            let init = emit_expr_coerced(&args[1], env, acc_ty, ctx)?;
+            let cb = emit_swift_binary_cb(&args[2], acc_ty, elem_ty, acc_ty, env, ctx)?;
+            Ok(format!("{xs}.reduce({init}, {cb})"))
+        }
+        "is-ok" => {
+            let r = emit_expr(&args[0], env, None, false, ctx)?;
+            Ok(format!("{r}.isOk"))
+        }
+        "is-err" => {
+            let r = emit_expr(&args[0], env, None, false, ctx)?;
+            Ok(format!("{r}.isErr"))
+        }
+        "is-some" => {
+            let o = emit_expr(&args[0], env, None, false, ctx)?;
+            Ok(format!("({o} != nil)"))
+        }
+        "is-none" => {
+            let o = emit_expr(&args[0], env, None, false, ctx)?;
+            Ok(format!("({o} == nil)"))
+        }
+        "unwrap-or" => {
+            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            match &src_ty {
+                Some(ValueType::Result { ok, .. }) => {
+                    let r = emit_expr(&args[0], env, src_ty.as_ref(), false, ctx)?;
+                    let def = emit_expr_coerced(&args[1], env, Some(ok.as_ref()), ctx)?;
+                    Ok(format!("{r}.unwrapOr({def})"))
+                }
+                _ => {
+                    let inner_ty = match &src_ty {
+                        Some(ValueType::Option(t)) => Some(t.as_ref()),
+                        _ => expected,
+                    };
+                    let o = emit_expr(&args[0], env, src_ty.as_ref(), true, ctx)?;
+                    let def = emit_expr_coerced(&args[1], env, inner_ty, ctx)?;
+                    Ok(format!("RefinelRuntime.optionUnwrapOr({o}, {def})"))
                 }
             }
-            _ => Some(ValueType::Bool),
-        },
-        Expr::If {
-            then_expr,
-            else_expr,
-            ..
-        } => infer_expr_type(then_expr, env).or_else(|| infer_expr_type(else_expr, env)),
-        Expr::CallCapability { capability, .. } => match capability.as_str() {
-            "biometrics/authenticate" => Some(ValueType::Bool),
-            _ => Some(ValueType::Unit),
-        },
-        Expr::CallUnknown { .. } => None,
+        }
+        "map-ok" => {
+            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let ok_ty = match &src_ty {
+                Some(ValueType::Result { ok, .. }) => Some(ok.as_ref()),
+                _ => None,
+            };
+            let exp_ok = match expected {
+                Some(ValueType::Result { ok, .. }) => Some(ok.as_ref()),
+                _ => None,
+            };
+            let r = emit_expr(&args[0], env, src_ty.as_ref(), false, ctx)?;
+            let cb = emit_swift_unary_cb(&args[1], ok_ty, exp_ok, env, ctx)?;
+            Ok(format!("{r}.mapOk({cb})"))
+        }
+        "map-err" => {
+            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let err_ty = match &src_ty {
+                Some(ValueType::Result { err, .. }) => Some(err.as_ref()),
+                _ => None,
+            };
+            let exp_err = match expected {
+                Some(ValueType::Result { err, .. }) => Some(err.as_ref()),
+                _ => None,
+            };
+            let r = emit_expr(&args[0], env, src_ty.as_ref(), false, ctx)?;
+            let cb = emit_swift_unary_cb(&args[1], err_ty, exp_err, env, ctx)?;
+            Ok(format!("{r}.mapErr({cb})"))
+        }
+        "map-some" => {
+            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let inner_ty = match &src_ty {
+                Some(ValueType::Option(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let exp_inner = match expected {
+                Some(ValueType::Option(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let o = emit_expr(&args[0], env, src_ty.as_ref(), true, ctx)?;
+            let cb = emit_swift_unary_cb(&args[1], inner_ty, exp_inner, env, ctx)?;
+            Ok(format!("RefinelRuntime.optionMap({o}, {cb})"))
+        }
+        "and-then" => {
+            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            match &src_ty {
+                Some(ValueType::Result { ok, .. }) => {
+                    let r = emit_expr(&args[0], env, src_ty.as_ref(), false, ctx)?;
+                    let cb = emit_swift_unary_cb(&args[1], Some(ok.as_ref()), expected, env, ctx)?;
+                    Ok(format!("{r}.andThen({cb})"))
+                }
+                _ => {
+                    let inner_ty = match &src_ty {
+                        Some(ValueType::Option(t)) => Some(t.as_ref()),
+                        _ => None,
+                    };
+                    let o = emit_expr(&args[0], env, src_ty.as_ref(), true, ctx)?;
+                    let cb = emit_swift_unary_cb(&args[1], inner_ty, expected, env, ctx)?;
+                    Ok(format!("RefinelRuntime.optionAndThen({o}, {cb})"))
+                }
+            }
+        }
+        other => Err(CompileError::Internal(format!(
+            "unsupported pure built-in '{other}' in swiftui target"
+        ))),
     }
 }
 
 fn capability_is_async(capability: &str) -> bool {
     matches!(capability, "clipboard/copy" | "biometrics/authenticate")
-}
-
-fn stmt_contains_async_capability(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Do { stmts, .. } => stmts.iter().any(stmt_contains_async_capability),
-        Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
-            expr_contains_async_capability(value)
-        }
-        Stmt::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            expr_contains_async_capability(cond)
-                || stmt_contains_async_capability(then_branch)
-                || else_branch
-                    .as_deref()
-                    .is_some_and(stmt_contains_async_capability)
-        }
-    }
-}
-
-fn expr_contains_async_capability(expr: &Expr) -> bool {
-    match expr {
-        Expr::CallCapability {
-            capability, args, ..
-        } => capability_is_async(capability) || args.iter().any(expr_contains_async_capability),
-        Expr::Unary { expr, .. } => expr_contains_async_capability(expr),
-        Expr::Binary { left, right, .. } => {
-            expr_contains_async_capability(left) || expr_contains_async_capability(right)
-        }
-        Expr::StrConcat { args, .. } | Expr::CallUnknown { args, .. } => {
-            args.iter().any(expr_contains_async_capability)
-        }
-        Expr::If {
-            cond,
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            expr_contains_async_capability(cond)
-                || expr_contains_async_capability(then_expr)
-                || expr_contains_async_capability(else_expr)
-        }
-        Expr::Int(_, _)
-        | Expr::Float(_, _)
-        | Expr::Bool(_, _)
-        | Expr::Str(_, _)
-        | Expr::Var(_, _) => false,
-    }
 }
 
 fn prop_keyword<'a>(node: &'a ViewNode, prop_name: &str) -> Option<&'a str> {
@@ -1161,14 +2324,45 @@ fn swift_sf_symbol(icon_name: &str) -> &'static str {
     }
 }
 
-fn swift_type(ty: ValueType) -> &'static str {
+fn swift_type(ty: &ValueType) -> String {
     match ty {
-        ValueType::Int => "Int",
-        ValueType::Float => "Double",
-        ValueType::Bool => "Bool",
-        ValueType::String => "String",
-        ValueType::Unit => "Void",
+        ValueType::Int => "Int".to_string(),
+        ValueType::Float => "Double".to_string(),
+        ValueType::Bool => "Bool".to_string(),
+        ValueType::String => "String".to_string(),
+        ValueType::Unit => "Void".to_string(),
+        ValueType::List(inner) => format!("[{}]", swift_type(inner)),
+        ValueType::Option(inner) => format!("Optional<{}>", swift_type(inner)),
+        ValueType::Result { ok, err } => {
+            format!("RefinelResult<{}, {}>", swift_type(ok), swift_type(err))
+        }
+        ValueType::Named(name) => swift_type_ident(name),
     }
+}
+
+fn swift_type_ident(raw: &str) -> String {
+    let p = pascal_case(raw);
+    if p.is_empty() {
+        "RefinelType".to_string()
+    } else {
+        p
+    }
+}
+
+fn swift_shadows_type(app: &App, name: &str) -> bool {
+    pascal_case(&app.name) == name
+        || app
+            .records
+            .iter()
+            .any(|r| swift_type_ident(&r.name) == name)
+        || app
+            .enums
+            .iter()
+            .any(|e| swift_type_ident(&e.name) == name)
+}
+
+fn swift_shadows_concurrency_task(app: &App) -> bool {
+    swift_shadows_type(app, "Task")
 }
 
 fn swift_font_weight(kw: &str) -> &'static str {

@@ -147,11 +147,17 @@ struct ComparisonState {
     shared_state: BTreeMap<String, RuntimeValue>,
 }
 
+#[derive(Debug, Clone)]
+struct UndoEntry {
+    source: String,
+    group_id: Option<u64>,
+}
+
 struct SessionDoc {
     source_path: Option<PathBuf>,
     source: String,
     runtime: Runtime,
-    undo_stack: Vec<String>,
+    undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<String>,
     comparison: Option<ComparisonState>,
 }
@@ -163,6 +169,26 @@ impl SessionDoc {
 
     fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
+    }
+
+    fn record_undo(&mut self, prev_source: String, group_id: Option<u64>) {
+        if prev_source == self.source {
+            return;
+        }
+        self.redo_stack.clear();
+        if let Some(gid) = group_id
+            && let Some(top) = self.undo_stack.last()
+            && top.group_id == Some(gid)
+        {
+            if top.source == self.source {
+                self.undo_stack.pop();
+            }
+            return;
+        }
+        self.undo_stack.push(UndoEntry {
+            source: prev_source,
+            group_id,
+        });
     }
 
     fn variant_snapshots(&self) -> Option<Vec<VariantSnapshot>> {
@@ -202,6 +228,7 @@ struct CachedView {
 }
 
 pub struct DevSession {
+    source_path: Option<PathBuf>,
     doc: AsyncMutex<SessionDoc>,
     registry: CompilerRegistry,
     selection: Mutex<Option<SelectionContext>>,
@@ -216,6 +243,7 @@ pub struct DevSession {
     tx: broadcast::Sender<ServerMessage>,
     pending_capabilities: Mutex<HashMap<String, PendingCapability>>,
     next_request_id: AtomicU64,
+    next_undo_group_id: AtomicU64,
 }
 
 static TMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -241,6 +269,7 @@ impl DevSession {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
 
         Ok(Arc::new(Self {
+            source_path: source_path.clone(),
             doc: AsyncMutex::new(SessionDoc {
                 source_path,
                 source,
@@ -262,7 +291,12 @@ impl DevSession {
             tx,
             pending_capabilities: Mutex::new(HashMap::new()),
             next_request_id: AtomicU64::new(0),
+            next_undo_group_id: AtomicU64::new(1),
         }))
+    }
+
+    pub fn source_path(&self) -> Option<&Path> {
+        self.source_path.as_deref()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ServerMessage> {
@@ -407,12 +441,25 @@ impl DevSession {
         }
     }
 
+    pub fn next_undo_group_id(&self) -> u64 {
+        self.next_undo_group_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub async fn call_tool_direct(
         self: &Arc<Self>,
         name: &str,
         arguments: Value,
     ) -> Result<Value, String> {
-        crate::mcp::execute_local_tool(self, name, arguments).await
+        crate::mcp::execute_local_tool_with_undo_group(self, name, arguments, None).await
+    }
+
+    pub async fn call_tool_direct_in_undo_group(
+        self: &Arc<Self>,
+        name: &str,
+        arguments: Value,
+        undo_group_id: Option<u64>,
+    ) -> Result<Value, String> {
+        crate::mcp::execute_local_tool_with_undo_group(self, name, arguments, undo_group_id).await
     }
 
     pub async fn resync_state(
@@ -569,6 +616,16 @@ impl DevSession {
         ops: Vec<RewriteOp>,
         expected_revision: Option<u64>,
     ) -> Result<CommitResult, SessionError> {
+        self.commit_ops_checked_with_group(ops, expected_revision, None)
+            .await
+    }
+
+    pub async fn commit_ops_checked_with_group(
+        &self,
+        ops: Vec<RewriteOp>,
+        expected_revision: Option<u64>,
+        undo_group_id: Option<u64>,
+    ) -> Result<CommitResult, SessionError> {
         let mut doc = self.doc.lock().await;
         if let Some(expected) = expected_revision {
             let current = doc.runtime.revision();
@@ -583,10 +640,7 @@ impl DevSession {
             atomic_write_file(path, new_source.as_bytes())?;
         }
         let prev_source = std::mem::replace(&mut doc.source, new_source);
-        if prev_source != doc.source {
-            doc.undo_stack.push(prev_source);
-            doc.redo_stack.clear();
-        }
+        doc.record_undo(prev_source, undo_group_id);
         self.refresh_cached_view(&doc.runtime);
 
         let revision = diff.revision;
@@ -645,8 +699,7 @@ impl DevSession {
         doc.runtime.reload(new_app)?;
 
         let prev_source = std::mem::replace(&mut doc.source, disk_source);
-        doc.undo_stack.push(prev_source);
-        doc.redo_stack.clear();
+        doc.record_undo(prev_source, None);
         self.refresh_cached_view(&doc.runtime);
 
         let snapshot = doc.runtime.snapshot();
@@ -708,7 +761,7 @@ impl DevSession {
 
     pub async fn undo(&self) -> Result<Option<RuntimeSnapshot>, SessionError> {
         let mut doc = self.doc.lock().await;
-        let Some(target_source) = doc.undo_stack.last().cloned() else {
+        let Some(target_source) = doc.undo_stack.last().map(|e| e.source.clone()) else {
             return Ok(None);
         };
 
@@ -762,7 +815,10 @@ impl DevSession {
 
         doc.redo_stack.pop();
         let prev_source = std::mem::replace(&mut doc.source, target_source);
-        doc.undo_stack.push(prev_source);
+        doc.undo_stack.push(UndoEntry {
+            source: prev_source,
+            group_id: None,
+        });
         self.refresh_cached_view(&doc.runtime);
 
         let snapshot = doc.runtime.snapshot();
@@ -908,7 +964,7 @@ impl DevSession {
         let mut main_state_types: BTreeMap<String, ValueType> = BTreeMap::new();
         if let Some(screen) = active_screen_decl(&doc.runtime) {
             for decl in &screen.states {
-                main_state_types.insert(decl.name.clone(), decl.ty);
+                main_state_types.insert(decl.name.clone(), decl.ty.clone());
             }
         }
 
@@ -921,7 +977,7 @@ impl DevSession {
                     if let Some(existing) = entries.iter_mut().find(|(ty, _)| *ty == decl.ty) {
                         existing.1 += 1;
                     } else {
-                        entries.push((decl.ty, 1));
+                        entries.push((decl.ty.clone(), 1));
                     }
                 }
             }
@@ -930,10 +986,10 @@ impl DevSession {
         // Shared keys: matching ValueType in current app OR across >= 2 variants.
         let mut shared_types: BTreeMap<String, ValueType> = BTreeMap::new();
         for (name, counts) in &variant_type_counts {
-            if let Some(&main_ty) = main_state_types.get(name)
-                && counts.iter().any(|(ty, _)| *ty == main_ty)
+            if let Some(main_ty) = main_state_types.get(name)
+                && counts.iter().any(|(ty, _)| ty == main_ty)
             {
-                shared_types.insert(name.clone(), main_ty);
+                shared_types.insert(name.clone(), main_ty.clone());
                 continue;
             }
             if let Some((ty, _)) = counts
@@ -941,23 +997,23 @@ impl DevSession {
                 .filter(|(_, count)| *count >= 2)
                 .max_by_key(|(_, count)| *count)
             {
-                shared_types.insert(name.clone(), *ty);
+                shared_types.insert(name.clone(), ty.clone());
             }
         }
 
         // Initialize shared state store from current live runtime state where available,
         // else from the first variant's initial value.
         let mut shared_state: BTreeMap<String, RuntimeValue> = BTreeMap::new();
-        for (name, &ty) in &shared_types {
+        for (name, ty) in &shared_types {
             if let Some(val) = doc.runtime.state().get(name)
-                && val.value_type() == ty
+                && val.matches_type(ty, doc.runtime.app())
             {
                 shared_state.insert(name.clone(), val.clone());
                 continue;
             }
             for variant in &built_variants {
                 if let Some(val) = variant.runtime.state().get(name)
-                    && val.value_type() == ty
+                    && val.matches_type(ty, variant.runtime.app())
                 {
                     shared_state.insert(name.clone(), val.clone());
                     break;
@@ -1174,10 +1230,7 @@ impl DevSession {
         }
 
         let prev_source = std::mem::replace(&mut doc.source, adopted_source);
-        if prev_source != doc.source {
-            doc.undo_stack.push(prev_source);
-            doc.redo_stack.clear();
-        }
+        doc.record_undo(prev_source, None);
         doc.comparison = None;
         self.refresh_cached_view(&doc.runtime);
 
