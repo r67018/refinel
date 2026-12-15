@@ -67,6 +67,10 @@ pub fn compile_compose(app: &App) -> Result<CompiledBundle, CompileError> {
         files.insert("RefinelLogic.kt".to_string(), emit_logic_file(app)?);
     }
 
+    // 3b. RefinelIcon.kt (vector fallback for arbitrary Lucide icons)
+    files.insert("RefinelIcon.kt".to_string(), emit_icons_file());
+    files.insert("RefinelAnimation.kt".to_string(), emit_animation_file());
+
     // 4. <Screen>Screen.kt for every screen
     for screen in &app.screens {
         let screen_fn_name = screen_composable_name(&screen.name)?;
@@ -155,6 +159,87 @@ fn emit_tokens_file(app: &App) -> String {
         }
     }
 
+    out.push_str("}\n");
+    out
+}
+
+fn emit_animation_file() -> String {
+    let mut out = String::new();
+    out.push_str("import androidx.compose.animation.core.*\n");
+    out.push_str("import androidx.compose.runtime.Composable\n");
+    out.push_str("import androidx.compose.ui.Modifier\n");
+    out.push_str("import androidx.compose.ui.graphics.graphicsLayer\n\n");
+    out.push_str("@Composable\n");
+    out.push_str("fun refinelAnimated(preset: String, durationMs: Int, delayMs: Int, loop: String, easing: String): Modifier {\n");
+    out.push_str("    val target = if (preset == \"pulse\" || preset == \"bounce\") 0.85f else 1f\n");
+    out.push_str("    val spec = when {\n");
+    out.push_str("        loop == \"infinite\" || loop == \"alternate\" -> infiniteRepeatable(tween(durationMs, delayMillis = delayMs), RepeatMode.Reverse)\n");
+    out.push_str("        else -> tween(durationMs, delayMillis = delayMs, easing = when (easing) { \"linear\" -> LinearEasing; \"ease-in\" -> FastOutSlowInEasing; else -> FastOutLinearInEasing })\n");
+    out.push_str("    }\n");
+    out.push_str("    val progress by animateFloatAsState(targetValue = target, animationSpec = spec, label = \"refinel_animation\")\n");
+    out.push_str("    val alpha = if (preset == \"fade-in\") progress else 1f\n");
+    out.push_str("    val offsetY = when (preset) { \"slide-up\" -> (1f - progress) * 18f; \"slide-down\" -> -(1f - progress) * 18f; else -> 0f }\n");
+    out.push_str("    val offsetX = when (preset) { \"slide-left\" -> (1f - progress) * 18f; \"slide-right\" -> -(1f - progress) * 18f; else -> 0f }\n");
+    out.push_str("    return Modifier.graphicsLayer { this.alpha = alpha; translationY = offsetY; translationX = offsetX; scaleX = if (preset == \"pulse\" || preset == \"bounce\") progress else 1f; scaleY = if (preset == \"pulse\" || preset == \"bounce\") progress else 1f }\n");
+    out.push_str("}\n");
+    out
+}
+
+fn emit_icons_file() -> String {
+    let mut out = String::new();
+    out.push_str("import androidx.compose.foundation.Canvas\n");
+    out.push_str("import androidx.compose.runtime.Composable\n");
+    out.push_str("import androidx.compose.ui.Modifier\n");
+    out.push_str("import androidx.compose.foundation.layout.size\n");
+    out.push_str("import androidx.compose.ui.geometry.Offset\n");
+    out.push_str("import androidx.compose.ui.graphics.Color\n");
+    out.push_str("import androidx.compose.ui.graphics.Path\n");
+    out.push_str("import androidx.compose.ui.graphics.StrokeCap\n");
+    out.push_str("import androidx.compose.ui.graphics.StrokeJoin\n");
+    out.push_str("import androidx.compose.ui.graphics.drawscope.Stroke\n");
+    out.push_str("import androidx.compose.ui.graphics.drawscope.scale\n\n");
+    out.push_str("private class RefinelPathCursor(val data: String) {\n");
+    out.push_str("    var pos = 0\n");
+    out.push_str("    fun skipWs() { while (pos < data.length && (data[pos] == ' ' || data[pos] == ',' || data[pos] == '\\n' || data[pos] == '\\t')) pos++ }\n");
+    out.push_str("    fun nextCommand(): Char? { skipWs(); if (pos >= data.length) return null; val c = data[pos]; pos++; return c }\n");
+    out.push_str("    fun readNumber(): Float {\n");
+    out.push_str("        skipWs()\n");
+    out.push_str("        val start = pos\n");
+    out.push_str("        if (pos < data.length && (data[pos] == '-' || data[pos] == '+')) pos++\n");
+    out.push_str("        var dot = false\n");
+    out.push_str("        while (pos < data.length) {\n");
+    out.push_str("            val ch = data[pos]\n");
+    out.push_str("            if (ch.isDigit()) pos++ else if (ch == '.' && !dot) { dot = true; pos++ } else break\n");
+    out.push_str("        }\n");
+    out.push_str("        return data.substring(start, pos).toFloatOrNull() ?: 0f\n");
+    out.push_str("    }\n");
+    out.push_str("    fun hasNumber(): Boolean { skipWs(); return pos < data.length && (data[pos].isDigit() || data[pos] == '-' || data[pos] == '+' || data[pos] == '.') }\n");
+    out.push_str("}\n\n");
+    out.push_str("fun refinelLucidePath(data: String): Path {\n");
+    out.push_str("    val path = Path()\n");
+    out.push_str("    val cur = RefinelPathCursor(data)\n");
+    out.push_str("    var cmd = cur.nextCommand()\n");
+    out.push_str("    while (cmd != null) {\n");
+    out.push_str("        when (cmd.uppercaseChar()) {\n");
+    out.push_str("            'M' -> { path.moveTo(cur.readNumber(), cur.readNumber()); while (cur.hasNumber()) path.lineTo(cur.readNumber(), cur.readNumber()) }\n");
+    out.push_str("            'L' -> { while (cur.hasNumber()) path.lineTo(cur.readNumber(), cur.readNumber()) }\n");
+    out.push_str("            'C' -> { while (cur.hasNumber()) { val x1 = cur.readNumber(); val y1 = cur.readNumber(); val x2 = cur.readNumber(); val y2 = cur.readNumber(); val x = cur.readNumber(); val y = cur.readNumber(); path.cubicTo(x1, y1, x2, y2, x, y) } }\n");
+    out.push_str("            'Z' -> path.close()\n");
+    out.push_str("            else -> {}\n");
+    out.push_str("        }\n");
+    out.push_str("        cmd = cur.nextCommand()\n");
+    out.push_str("    }\n");
+    out.push_str("    return path\n");
+    out.push_str("}\n\n");
+    out.push_str("@Composable\n");
+    out.push_str("fun RefinelVectorIcon(pathData: String, size: androidx.compose.ui.unit.Dp, color: Color, modifier: Modifier = Modifier) {\n");
+    out.push_str("    val path = refinelLucidePath(pathData)\n");
+    out.push_str("    Canvas(modifier.then(Modifier.size(size))) {\n");
+    out.push_str("        val factor = this.size.minDimension / 24f\n");
+    out.push_str("        scale(factor, pivot = Offset.Zero) {\n");
+    out.push_str("            drawPath(path, color, style = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
     out.push_str("}\n");
     out
 }
@@ -463,6 +548,7 @@ struct ScreenUsage {
     has_async_action: bool,
     has_capabilities: bool,
     used_icons: BTreeSet<&'static str>,
+    used_vector_icons: BTreeSet<String>,
 }
 
 fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
@@ -476,7 +562,12 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
                 usage.has_text_align = true;
             }
             if let Some(icon_name) = prop_icon(node) {
-                usage.used_icons.insert(compose_material_icon(icon_name));
+                if let Some(mat) = compose_material_icon(icon_name) {
+                    usage.used_icons.insert(mat);
+                } else {
+                    let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+                    usage.used_vector_icons.insert(canonical.to_string());
+                }
                 usage.has_row = true;
             }
         }
@@ -485,7 +576,12 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
             usage.has_basic_text = true;
             usage.has_clickable = true;
             if let Some(icon_name) = prop_icon(node) {
-                usage.used_icons.insert(compose_material_icon(icon_name));
+                if let Some(mat) = compose_material_icon(icon_name) {
+                    usage.used_icons.insert(mat);
+                } else {
+                    let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+                    usage.used_vector_icons.insert(canonical.to_string());
+                }
                 usage.has_row = true;
             }
         }
@@ -920,10 +1016,17 @@ fn emit_view_node(
                 build_leaf_modifier(&ctx.emit, node, env, is_root, &test_tag, None, false)?;
 
             if let Some(icon_name) = prop_icon(node) {
-                let mat_icon = compose_material_icon(icon_name);
                 let icon_dp = match node.prop("size") {
                     Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
                     None => "16.dp".to_string(),
+                };
+                let icon_call = match compose_material_icon(icon_name) {
+                    Some(mat_icon) => format!("Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"),
+                    None => {
+                        let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+                        let path_data = compose_vector_icon_path(canonical);
+                        format!("RefinelVectorIcon(pathData = {}, size = {icon_dp}, color = {fg})", kotlin_string_literal(&path_data))
+                    }
                 };
                 if matches!(&val_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty()) {
                     let _ = writeln!(out, "{pad}Box(");
@@ -932,7 +1035,7 @@ fn emit_view_node(
                     let _ = writeln!(out, "{pad}) {{");
                     let _ = writeln!(
                         out,
-                        "{pad}    Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"
+                        "{pad}    {icon_call}"
                     );
                     let _ = writeln!(out, "{pad}}}");
                 } else {
@@ -950,7 +1053,7 @@ fn emit_view_node(
                     let _ = writeln!(out, "{pad}) {{");
                     let _ = writeln!(
                         out,
-                        "{pad}    Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"
+                        "{pad}    {icon_call}"
                     );
                     if is_dynamic {
                         let _ = writeln!(out, "{pad}    val refinelText = {text_expr}");
@@ -1079,15 +1182,22 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    contentAlignment = Alignment.Center,");
             let _ = writeln!(out, "{pad}) {{");
             if let Some(icon_name) = prop_icon(node) {
-                let mat_icon = compose_material_icon(icon_name);
                 let icon_dp = match node.prop("size") {
                     Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
                     None => "16.dp".to_string(),
                 };
+                let icon_call = match compose_material_icon(icon_name) {
+                    Some(mat_icon) => format!("Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"),
+                    None => {
+                        let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+                        let path_data = compose_vector_icon_path(canonical);
+                        format!("RefinelVectorIcon(pathData = {}, size = {icon_dp}, color = {fg})", kotlin_string_literal(&path_data))
+                    }
+                };
                 if matches!(&label_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty()) {
                     let _ = writeln!(
                         out,
-                        "{pad}    Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"
+                        "{pad}    {icon_call}"
                     );
                 } else {
                     let is_dynamic = !matches!(&label_prop.value, PropValue::Literal(_));
@@ -1103,7 +1213,7 @@ fn emit_view_node(
                     let _ = writeln!(out, "{pad}    ) {{");
                     let _ = writeln!(
                         out,
-                        "{pad}        Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"
+                        "{pad}        {icon_call}"
                     );
                     if is_dynamic {
                         let _ = writeln!(out, "{pad}        val refinelLabel = {label_expr}");
@@ -1328,6 +1438,18 @@ fn emit_view_node(
     }
 
     Ok(())
+}
+
+fn compose_animation_modifier(node: &ViewNode) -> Option<String> {
+    let spec = refinel_core::AnimationSpec::from_view_node(node)?;
+    Some(format!(
+        ".then(refinelAnimated(\"{}\", {}, {}, \"{}\", \"{}\"))",
+        spec.preset.keyword(),
+        spec.duration_ms.round() as i64,
+        spec.delay_ms.round() as i64,
+        spec.loop_mode.keyword(),
+        spec.easing.keyword()
+    ))
 }
 
 fn build_container_modifier(
@@ -2399,25 +2521,45 @@ fn prop_icon(node: &ViewNode) -> Option<&str> {
     })
 }
 
-fn compose_material_icon(icon_name: &str) -> &'static str {
+fn compose_material_icon(icon_name: &str) -> Option<&'static str> {
     match icon_name {
-        "copy" => "ContentCopy",
-        "plus" => "Add",
-        "check" => "Check",
-        "trash" => "Delete",
-        "edit" => "Edit",
-        "search" => "Search",
-        "settings" => "Settings",
-        "close" => "Close",
-        "arrow-right" => "ArrowForward",
-        "sparkles" => "AutoAwesome",
-        "refresh" => "Refresh",
-        "share" => "Share",
-        "heart" => "Favorite",
-        "star" => "Star",
-        "info" => "Info",
-        _ => "Info",
+        "copy" => Some("ContentCopy"),
+        "plus" => Some("Add"),
+        "check" => Some("Check"),
+        "trash" => Some("Delete"),
+        "edit" => Some("Edit"),
+        "search" => Some("Search"),
+        "settings" => Some("Settings"),
+        "close" => Some("Close"),
+        "arrow-right" => Some("ArrowForward"),
+        "sparkles" => Some("AutoAwesome"),
+        "refresh" => Some("Refresh"),
+        "share" => Some("Share"),
+        "heart" => Some("Favorite"),
+        "star" => Some("Star"),
+        "info" => Some("Info"),
+        _ => None,
     }
+}
+
+fn compose_vector_icon_path(icon_name: &str) -> String {
+    let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+    let Some(entry) = refinel_core::lookup_icon(canonical) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for shape in &entry.paths {
+        for cmd in refinel_core::expand_icon_path(&shape.d) {
+            let op = cmd[0] as u8 as char;
+            out.push(op);
+            for v in &cmd[1..] {
+                out.push(' ');
+                out.push_str(&format_number(*v as f64));
+            }
+            out.push(' ');
+        }
+    }
+    out.trim().to_string()
 }
 
 fn kotlin_type(ty: &ValueType) -> String {

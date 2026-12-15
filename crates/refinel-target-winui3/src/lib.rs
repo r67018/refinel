@@ -991,7 +991,7 @@ fn emit_xaml_node(
                 )?;
                 let _ = writeln!(xaml, "{pad}<Border {}>", border_attrs.join(" "));
                 if let Some(icon_name) = icon_opt {
-                    let glyph = winui_fluent_glyph(icon_name);
+                    let glyph = winui_fluent_glyph(icon_name).unwrap_or("&#xE946;");
                     let mut icon_attrs = vec![
                         "FontFamily=\"Segoe Fluent Icons\"".to_string(),
                         format!("Glyph=\"{glyph}\""),
@@ -1019,9 +1019,9 @@ fn emit_xaml_node(
                 }
                 let _ = writeln!(xaml, "{pad}</Border>");
             } else if let Some(icon_name) = icon_opt {
+                let glyph = winui_fluent_glyph(icon_name).unwrap_or("&#xE946;");
                 let container_name = format!("{x_name}_container");
-                let glyph = winui_fluent_glyph(icon_name);
-                let mut row_attrs = vec![
+                                let mut row_attrs = vec![
                     format!("x:Name=\"{container_name}\""),
                     "Orientation=\"Horizontal\"".to_string(),
                     format!("Spacing=\"{}\"", if is_empty_static_text { "0" } else { "6" }),
@@ -1169,12 +1169,12 @@ fn emit_xaml_node(
             }
 
             if let Some(icon_name) = icon_opt {
-                let glyph = winui_fluent_glyph(icon_name);
-                let _ = writeln!(xaml, "{pad}<Button {}>", attrs.join(" "));
+                                let _ = writeln!(xaml, "{pad}<Button {}>", attrs.join(" "));
                 if is_empty_static_label {
                     let _ = writeln!(
                         xaml,
-                        "{pad}    <FontIcon FontFamily=\"Segoe Fluent Icons\" Glyph=\"{glyph}\" FontSize=\"{size_str}\" HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\" />"
+                        "{pad}    {}",
+                        winui_icon_markup(icon_name, &size_str, "")
                     );
                 } else {
                     let mut lbl_attrs = vec![format!("x:Name=\"{x_name}_label\"")];
@@ -1188,7 +1188,8 @@ fn emit_xaml_node(
                     );
                     let _ = writeln!(
                         xaml,
-                        "{pad}        <FontIcon FontFamily=\"Segoe Fluent Icons\" Glyph=\"{glyph}\" FontSize=\"{size_str}\" />"
+                        "{pad}        {}",
+                        winui_icon_markup(icon_name, &size_str, "")
                     );
                     let _ = writeln!(xaml, "{pad}        <TextBlock {} />", lbl_attrs.join(" "));
                     let _ = writeln!(xaml, "{pad}    </StackPanel>");
@@ -2138,7 +2139,7 @@ fn emit_dynamic_node_into(
             if needs_border {
                 let child_var = if let Some(icon_name) = icon_opt {
                     let icon_var = dctx.next_var("icon");
-                    let glyph = winui_fluent_glyph_csharp(icon_name);
+                    let glyph = winui_fluent_glyph_csharp(icon_name).unwrap_or("\\uE946");
                     let _ = writeln!(out, "{pad}var {icon_var} = new FontIcon");
                     let _ = writeln!(out, "{pad}{{");
                     let _ = writeln!(
@@ -2192,7 +2193,7 @@ fn emit_dynamic_node_into(
             } else if let Some(icon_name) = icon_opt {
                 let row_var = dctx.next_var("textRow");
                 let icon_var = dctx.next_var("icon");
-                let glyph = winui_fluent_glyph_csharp(icon_name);
+                let glyph = winui_fluent_glyph_csharp(icon_name).unwrap_or("\\uE946");
                 let _ = writeln!(out, "{pad}var {icon_var} = new FontIcon");
                 let _ = writeln!(out, "{pad}{{");
                 let _ = writeln!(
@@ -2283,7 +2284,7 @@ fn emit_dynamic_node_into(
             let btn_var = dctx.next_var("btn");
             let content_var = if let Some(icon_name) = icon_opt {
                 let icon_var = dctx.next_var("icon");
-                let glyph = winui_fluent_glyph_csharp(icon_name);
+                let glyph = winui_fluent_glyph_csharp(icon_name).unwrap_or("\\uE946");
                 let _ = writeln!(out, "{pad}var {icon_var} = new FontIcon");
                 let _ = writeln!(out, "{pad}{{");
                 let _ = writeln!(
@@ -3921,45 +3922,71 @@ fn prop_icon(node: &ViewNode) -> Option<&str> {
     })
 }
 
-fn winui_fluent_glyph(icon_name: &str) -> &'static str {
+fn winui_fluent_glyph(icon_name: &str) -> Option<&'static str> {
     match icon_name {
-        "copy" => "&#xE8C8;",
-        "plus" => "&#xE710;",
-        "check" => "&#xE73E;",
-        "trash" => "&#xE74D;",
-        "edit" => "&#xE70F;",
-        "search" => "&#xE721;",
-        "settings" => "&#xE713;",
-        "close" => "&#xE711;",
-        "arrow-right" => "&#xE72A;",
-        "sparkles" => "&#xE945;",
-        "refresh" => "&#xE72C;",
-        "share" => "&#xE72D;",
-        "heart" => "&#xEB51;",
-        "star" => "&#xE734;",
-        "info" => "&#xE946;",
-        _ => "&#xE946;",
+        "copy" => Some("&#xE8C8;"),
+        "plus" => Some("&#xE710;"),
+        "check" => Some("&#xE73E;"),
+        "trash" => Some("&#xE74D;"),
+        "edit" => Some("&#xE70F;"),
+        "search" => Some("&#xE721;"),
+        "settings" => Some("&#xE713;"),
+        "close" => Some("&#xE711;"),
+        "arrow-right" => Some("&#xE72A;"),
+        "sparkles" => Some("&#xE945;"),
+        "refresh" => Some("&#xE72C;"),
+        "share" => Some("&#xE72D;"),
+        "heart" => Some("&#xEB51;"),
+        "star" => Some("&#xE734;"),
+        "info" => Some("&#xE946;"),
+        _ => None,
     }
 }
 
-fn winui_fluent_glyph_csharp(icon_name: &str) -> &'static str {
+fn winui_lucide_data(icon_name: &str) -> String {
+    let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+    let Some(entry) = refinel_core::lookup_icon(canonical) else {
+        return String::new();
+    };
+    entry
+        .paths
+        .iter()
+        .map(|p| p.d.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn winui_icon_markup(icon_name: &str, size_str: &str, padding: &str) -> String {
+    if let Some(glyph) = winui_fluent_glyph(icon_name) {
+        return format!(
+            "{padding}<FontIcon FontFamily=\"Segoe Fluent Icons\" Glyph=\"{glyph}\" FontSize=\"{size_str}\" />"
+        );
+    }
+    let data = winui_lucide_data(icon_name);
+    format!(
+        "{padding}<Viewbox Width=\"{size_str}\" Height=\"{size_str}\"><Path Data=\"{}\" Stroke=\"{{ThemeResource TextFillColorPrimaryBrush}}\" StrokeThickness=\"2\" StrokeLineJoin=\"Round\" StrokeStartLineCap=\"Round\" StrokeEndLineCap=\"Round\" /></Viewbox>",
+        xml_escape_attr(&data)
+    )
+}
+
+fn winui_fluent_glyph_csharp(icon_name: &str) -> Option<&'static str> {
     match icon_name {
-        "copy" => "\\uE8C8",
-        "plus" => "\\uE710",
-        "check" => "\\uE73E",
-        "trash" => "\\uE74D",
-        "edit" => "\\uE70F",
-        "search" => "\\uE721",
-        "settings" => "\\uE713",
-        "close" => "\\uE711",
-        "arrow-right" => "\\uE72A",
-        "sparkles" => "\\uE945",
-        "refresh" => "\\uE72C",
-        "share" => "\\uE72D",
-        "heart" => "\\uEB51",
-        "star" => "\\uE734",
-        "info" => "\\uE946",
-        _ => "\\uE946",
+        "copy" => Some("\\uE8C8"),
+        "plus" => Some("\\uE710"),
+        "check" => Some("\\uE73E"),
+        "trash" => Some("\\uE74D"),
+        "edit" => Some("\\uE70F"),
+        "search" => Some("\\uE721"),
+        "settings" => Some("\\uE713"),
+        "close" => Some("\\uE711"),
+        "arrow-right" => Some("\\uE72A"),
+        "sparkles" => Some("\\uE945"),
+        "refresh" => Some("\\uE72C"),
+        "share" => Some("\\uE72D"),
+        "heart" => Some("\\uEB51"),
+        "star" => Some("\\uE734"),
+        "info" => Some("\\uE946"),
+        _ => None,
     }
 }
 

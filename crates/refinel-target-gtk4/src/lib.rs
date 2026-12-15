@@ -55,6 +55,12 @@ pub fn compile_gtk4(app: &App) -> Result<CompiledBundle, CompileError> {
     // 1. style.css
     files.insert("style.css".to_string(), emit_stylesheet(app)?);
 
+    // 1b. icons.rs (Lucide vector icon support for arbitrary catalog icons)
+    files.insert("icons.rs".to_string(), "pub fn build_lucide_icon(name: &str, size_px: i32) -> gtk4::Image {\n    crate::icons_data::build_lucide_icon(name, size_px)\n}\n".to_string());
+
+    // 1c. icon catalog helper
+    files.insert("icons_data.rs".to_string(), emit_gtk_icon_catalog());
+
     // 2. capabilities.rs (ONLY emitted when app declares capabilities)
     if !app.capabilities.is_empty() {
         let (cap_source, cap_perms) = emit_capabilities_file(app)?;
@@ -114,6 +120,16 @@ fn emit_stylesheet(app: &App) -> Result<String, CompileError> {
         }
         out.push_str("}\n");
     }
+
+    out.push_str("\n@keyframes refinel-fade-in { from { opacity: 0; } to { opacity: 1; } }\n");
+    out.push_str("@keyframes refinel-slide-up { from { opacity: 0; margin-top: 18px; } to { opacity: 1; margin-top: 0; } }\n");
+    out.push_str("@keyframes refinel-slide-down { from { opacity: 0; margin-bottom: 18px; } to { opacity: 1; margin-bottom: 0; } }\n");
+    out.push_str("@keyframes refinel-slide-left { from { opacity: 0; margin-left: 18px; } to { opacity: 1; margin-left: 0; } }\n");
+    out.push_str("@keyframes refinel-slide-right { from { opacity: 0; margin-right: 18px; } to { opacity: 1; margin-right: 0; } }\n");
+    out.push_str("@keyframes refinel-pulse { 50% { opacity: 0.55; } }\n");
+    out.push_str("@keyframes refinel-float { 50% { margin-top: -6px; } }\n");
+    out.push_str("@keyframes refinel-bounce { 50% { margin-top: -10px; opacity: 0.88; } }\n");
+    out.push_str("@keyframes refinel-shake { 25% { margin-left: -6px; } 75% { margin-left: 6px; } }\n");
 
     let multi_screen = app.screens.len() > 1;
     for screen in &app.screens {
@@ -263,6 +279,33 @@ fn emit_node_css(
             }
         }
         ViewKind::If | ViewKind::For => {}
+    }
+
+    if let Some(spec) = refinel_core::AnimationSpec::from_view_node(node) {
+        decls.push(format!(
+            "animation-name: refinel-{};",
+            spec.preset.keyword()
+        ));
+        decls.push(format!(
+            "animation-duration: {}ms;",
+            format_number(spec.duration_ms as f64)
+        ));
+        decls.push(format!(
+            "animation-delay: {}ms;",
+            format_number(spec.delay_ms as f64)
+        ));
+        decls.push(match spec.loop_mode {
+            refinel_core::AnimationLoop::Once => "animation-iteration-count: 1;".to_string(),
+            refinel_core::AnimationLoop::Infinite => "animation-iteration-count: infinite;".to_string(),
+            refinel_core::AnimationLoop::Alternate => "animation-iteration-count: infinite; animation-direction: alternate;".to_string(),
+        });
+        decls.push(match spec.easing {
+            refinel_core::AnimationEasing::Linear => "animation-timing-function: linear;".to_string(),
+            refinel_core::AnimationEasing::EaseIn => "animation-timing-function: ease-in;".to_string(),
+            refinel_core::AnimationEasing::EaseOut => "animation-timing-function: ease-out;".to_string(),
+            refinel_core::AnimationEasing::EaseInOut => "animation-timing-function: ease-in-out;".to_string(),
+            refinel_core::AnimationEasing::Spring => "animation-timing-function: cubic-bezier(0.34, 1.56, 0.64, 1);".to_string(),
+        });
     }
 
     if !decls.is_empty() {
@@ -611,6 +654,7 @@ struct GtkScreenCtx<'a> {
     entry_bindings: Vec<EntryBinding>,
     entry_activate_bindings: Vec<ButtonBinding>,
     uses_icons: bool,
+    used_icon_names: Vec<String>,
     has_for: bool,
     uses_sync_ui_slot: bool,
     next_id: usize,
@@ -660,6 +704,7 @@ fn emit_screen_file(
         entry_bindings: Vec::new(),
         entry_activate_bindings: Vec::new(),
         uses_icons: false,
+        used_icon_names: Vec::new(),
         has_for: false,
         uses_sync_ui_slot: false,
         next_id: 0,
@@ -669,6 +714,7 @@ fn emit_screen_file(
         app,
         screen: Some(screen),
     };
+    collect_gtk_icons(&screen.view, &mut ctx.used_icon_names);
 
     let mut widget_code = String::new();
     let root_var = emit_gtk_widget(
@@ -705,7 +751,7 @@ fn emit_screen_file(
     out.push_str("}\n\n");
 
     if ctx.uses_icons {
-        emit_gtk_lucide_icon_helper(&mut out);
+        out.push_str("use crate::icons_data::build_lucide_icon;\n");
     }
 
     // Screen-scoped pure functions
@@ -4694,35 +4740,65 @@ fn prop_icon(node: &ViewNode) -> Option<&str> {
     })
 }
 
-fn emit_gtk_lucide_icon_helper(out: &mut String) {
-    out.push_str("fn lucide_icon_meta(name: &str) -> (&'static str, &'static str) {\n");
-    out.push_str("    match name {\n");
-    out.push_str("        \"copy\" => (\"lucide-copy\", \"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><rect x='9' y='9' width='12' height='12' rx='2'/><rect x='3' y='3' width='12' height='12' rx='2'/></svg>\"),\n");
-    out.push_str("        \"plus\" => (\"lucide-plus\", \"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><line x1='12' y1='5' x2='12' y2='19'/><line x1='5' y1='12' x2='19' y2='12'/></svg>\"),\n");
-    out.push_str("        \"check\" => (\"lucide-check\", \"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><polyline points='5 12 10 17 19 7'/></svg>\"),\n");
-    out.push_str("        \"trash\" => (\"lucide-trash-2\", \"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><line x1='4' y1='6' x2='20' y2='6'/><rect x='6' y='6' width='12' height='14' rx='1'/><line x1='9' y1='3' x2='15' y2='3'/></svg>\"),\n");
-    out.push_str("        \"edit\" => (\"lucide-pencil\", \"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><polygon points='16 3 21 8 8 21 3 21 3 16 16 3'/></svg>\"),\n");
-    out.push_str("        \"search\" => (\"lucide-search\", \"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><circle cx='11' cy='11' r='7'/><line x1='16' y1='16' x2='21' y2='21'/></svg>\"),\n");
-    out.push_str("        \"settings\" => (\"lucide-settings\", \"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><circle cx='12' cy='12' r='3'/><circle cx='12' cy='12' r='8'/></svg>\"),\n");
-    out.push_str("        \"close\" => (\"lucide-x\", \"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><line x1='6' y1='6' x2='18' y2='18'/><line x1='18' y1='6' x2='6' y2='18'/></svg>\"),\n");
-    out.push_str("        \"arrow-right\" => (\"lucide-arrow-right\", \"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><line x1='5' y1='12' x2='19' y2='12'/><polyline points='13 6 19 12 13 18'/></svg>\"),\n");
-    out.push_str("        \"sparkles\" => (\"lucide-sparkles\", \"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><polygon points='12 3 14 10 21 12 14 14 12 21 10 14 3 12 10 10 12 3'/></svg>\"),\n");
-    out.push_str("        \"refresh\" => (\"lucide-refresh-cw\", \"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><circle cx='12' cy='12' r='7'/><polyline points='17 5 19 9 15 9'/></svg>\"),\n");
-    out.push_str("        \"share\" => (\"lucide-share-2\", \"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><circle cx='18' cy='5' r='2'/><circle cx='6' cy='12' r='2'/><circle cx='18' cy='19' r='2'/><line x1='8' y1='11' x2='16' y2='6'/><line x1='8' y1='13' x2='16' y2='18'/></svg>\"),\n");
-    out.push_str("        \"heart\" => (\"lucide-heart\", \"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><path d='M12 20 L4 12 A4 4 0 0 1 12 7 A4 4 0 0 1 20 12 Z'/></svg>\"),\n");
-    out.push_str("        \"star\" => (\"lucide-star\", \"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><polygon points='12 3 15 9 21 10 16 14 18 20 12 17 6 20 8 14 3 10 9 9 12 3'/></svg>\"),\n");
-    out.push_str("        _ => (\"lucide-info\", \"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><circle cx='12' cy='12' r='9'/><line x1='12' y1='11' x2='12' y2='16'/><circle cx='12' cy='8' r='1'/></svg>\"),\n");
-    out.push_str("    }\n");
-    out.push_str("}\n\n");
-    out.push_str("fn build_lucide_icon(name: &str, size_px: i32) -> gtk4::Image {\n");
-    out.push_str("    let (icon_name, svg) = lucide_icon_meta(name);\n");
+fn collect_gtk_icons(node: &ViewNode, out: &mut Vec<String>) {
+    if let Some(icon_name) = prop_icon(node) {
+        let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name).to_string();
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    for child in &node.children {
+        collect_gtk_icons(child, out);
+    }
+}
+
+fn gtk_icon_svg(icon_name: &str) -> String {
+    let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+    let Some(entry) = refinel_core::lookup_icon(canonical) else {
+        return String::new();
+    };
+    let mut body = String::new();
+    for shape in &entry.paths {
+        if shape.filled {
+            body.push_str(&format!("<path d='{}' fill='currentColor' stroke='none'/>", shape.d));
+        } else {
+            body.push_str(&format!("<path d='{}'/>", shape.d));
+        }
+    }
+    format!("<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>{body}</svg>")
+}
+
+fn emit_gtk_icon_catalog() -> String {
+    let mut out = String::new();
+    out.push_str("pub fn build_lucide_icon(name: &str, size_px: i32) -> gtk4::Image {\n");
+    out.push_str("    let canonical = refinel_icon_canonical(name);\n");
+    out.push_str("    let svg: &'static str = refinel_icon_svg(canonical);\n");
     out.push_str("    let image = match gtk4::gdk::Texture::from_bytes(&gtk4::glib::Bytes::from_static(svg.as_bytes())) {\n");
     out.push_str("        Ok(tex) => gtk4::Image::from_paintable(Some(&tex)),\n");
-    out.push_str("        Err(_) => gtk4::Image::from_icon_name(icon_name),\n");
+    out.push_str("        Err(_) => gtk4::Image::from_icon_name(&format!(\"lucide-{}\", canonical)),\n");
     out.push_str("    };\n");
     out.push_str("    image.set_pixel_size(size_px);\n");
     out.push_str("    image\n");
     out.push_str("}\n\n");
+    out.push_str("fn refinel_icon_canonical(name: &str) -> &str {\n    match name {\n");
+    for name in refinel_core::known_icons() {
+        let _ = writeln!(out, "        {:?} => {:?},", name, name);
+    }
+    // aliases mapping
+    for icon in refinel_core::icons::ICONS {
+        for alias in icon.aliases {
+            let _ = writeln!(out, "        {:?} => {:?},", alias, icon.name);
+        }
+    }
+    out.push_str("        other => other,\n    }\n}\n\n");
+    out.push_str("fn refinel_icon_svg(name: &str) -> &'static str {\n    match name {\n");
+    for name in refinel_core::known_icons() {
+        let svg = gtk_icon_svg(name);
+        if svg.is_empty() { continue; }
+        let _ = writeln!(out, "        {:?} => {:?},", name, svg);
+    }
+    out.push_str("        _ => \"\",\n    }\n}\n");
+    out
 }
 
 fn is_rust_copy(ty: &ValueType) -> bool {

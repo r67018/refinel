@@ -20,6 +20,42 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.DateRange
+import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.AccessTime
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.WbSunny
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.BatteryFull
+import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.ShoppingCart
+import androidx.compose.material.icons.rounded.CreditCard
+import androidx.compose.material.icons.rounded.CardGiftcard
+import androidx.compose.material.icons.rounded.EmojiEvents
+import androidx.compose.material.icons.rounded.Flag
+import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.Phone
+import androidx.compose.material.icons.rounded.Face
+import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -112,6 +148,45 @@ object RefinelIcons {
         "heart" -> Icons.Rounded.Favorite
         "star" -> Icons.Rounded.Star
         "info" -> Icons.Rounded.Info
+        "house", "home" -> Icons.Rounded.Home
+        "user" -> Icons.Rounded.Person
+        "bell" -> Icons.Rounded.Notifications
+        "mail" -> Icons.Rounded.Email
+        "calendar" -> Icons.Rounded.DateRange
+        "camera" -> Icons.Rounded.PhotoCamera
+        "image" -> Icons.Rounded.Image
+        "download" -> Icons.Rounded.Download
+        "upload" -> Icons.Rounded.Upload
+        "link" -> Icons.Rounded.Link
+        "lock" -> Icons.Rounded.Lock
+        "eye" -> Icons.Rounded.Visibility
+        "clock" -> Icons.Rounded.AccessTime
+        "play" -> Icons.Rounded.PlayArrow
+        "pause" -> Icons.Rounded.Pause
+        "bookmark" -> Icons.Rounded.Bookmark
+        "folder" -> Icons.Rounded.Folder
+        "file" -> Icons.Rounded.InsertDriveFile
+        "menu" -> Icons.Rounded.Menu
+        "sun" -> Icons.Rounded.WbSunny
+        "moon" -> Icons.Rounded.DarkMode
+        "cloud" -> Icons.Rounded.Cloud
+        "wifi" -> Icons.Rounded.Wifi
+        "battery" -> Icons.Rounded.BatteryFull
+        "send" -> Icons.Rounded.Send
+        "shopping-cart" -> Icons.Rounded.ShoppingCart
+        "credit-card" -> Icons.Rounded.CreditCard
+        "gift" -> Icons.Rounded.CardGiftcard
+        "trophy" -> Icons.Rounded.EmojiEvents
+        "flag" -> Icons.Rounded.Flag
+        "map-pin" -> Icons.Rounded.LocationOn
+        "phone" -> Icons.Rounded.Phone
+        "smile" -> Icons.Rounded.Face
+        "arrow-left" -> Icons.Rounded.ArrowBack
+        "arrow-up" -> Icons.Rounded.ArrowUpward
+        "arrow-down" -> Icons.Rounded.ArrowDownward
+        "square-pen" -> Icons.Rounded.Edit
+        "x" -> Icons.Rounded.Close
+        "refresh-cw" -> Icons.Rounded.Refresh
         else -> Icons.Rounded.Info
     }
 }

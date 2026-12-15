@@ -1234,7 +1234,7 @@ fn rewrite_text_field_font_and_color_roundtrip() {
 
 #[test]
 fn abstract_icons_verify_render_and_reject_unknown() {
-    assert_eq!(known_icons().len(), 15);
+    assert!(known_icons().len() > 1500);
     for icon in [
         "copy",
         "plus",
@@ -3343,4 +3343,32 @@ fn text_field_on_submit_parses_verifies_and_resolves() {
 
 
 
+
+
+
+#[test]
+fn animation_props_verify_and_reject_invalid_values() {
+    let ok = r##"
+(app AnimApp
+  (tokens (color :bg :light "#FFFFFF" :dark "#0F172A"))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg
+        (text :id "heading" :value "Hello" :animate :fade-in :duration 350 :delay 50 :easing :ease-out :loop :once)
+        (button :id "cta" :label "Go" :animate :pulse :duration 1200 :loop :infinite)))))
+"##;
+    let report = verify_source(ok);
+    assert!(report.valid, "valid animation app: {:?}", report.diagnostics);
+
+    let bad = r##"
+(app BadAnimApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "heading" :value "Hello" :animate :nope)))))
+"##;
+    let report = verify_source(bad);
+    assert!(!report.valid);
+    assert!(report.diagnostics.iter().any(|d| d.code == "invalid_prop_value"));
+}
 

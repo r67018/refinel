@@ -119,6 +119,24 @@ fn rendered_prop_string(rendered: Option<&RenderNode>, prop_name: &str) -> Optio
     }
 }
 
+fn num_or_zero(v: f32) -> String {
+    format_number(v as f64)
+}
+
+fn animation_attributes_inline(node: &ViewNode) -> String {
+    let Some(spec) = refinel_core::AnimationSpec::from_view_node(node) else {
+        return String::new();
+    };
+    format!(
+        " data-refinel-animate=\"{}\" data-refinel-duration=\"{}\" data-refinel-delay=\"{}\" data-refinel-loop=\"{}\" data-refinel-easing=\"{}\"",
+        html_escape(spec.preset.keyword()),
+        num_or_zero(spec.duration_ms),
+        num_or_zero(spec.delay_ms),
+        html_escape(spec.loop_mode.keyword()),
+        html_escape(spec.easing.keyword())
+    )
+}
+
 fn emit_html_node(
     out: &mut String,
     node: &ViewNode,
@@ -141,12 +159,18 @@ fn emit_html_node(
         .map(|sid| format!(" data-refinel-source-id=\"{}\"", html_escape(sid)))
         .unwrap_or_default();
     let root_cls = if is_root { " refinel-root" } else { "" };
+    let anim_cls = if refinel_core::AnimationSpec::from_view_node(node).is_some() {
+        " refinel-animated"
+    } else {
+        ""
+    };
+    let anim_attrs = animation_attributes_inline(node);
 
     match node.kind {
         ViewKind::VStack => {
             let _ = writeln!(
                 out,
-                "{pad}<div class=\"refinel-vstack{root_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}>"
+                "{pad}<div class=\"refinel-vstack{root_cls}{anim_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs}>"
             );
             for (idx, child) in node.children.iter().enumerate() {
                 let child_ren = rendered.and_then(|r| r.children.get(idx));
@@ -157,7 +181,7 @@ fn emit_html_node(
         ViewKind::HStack => {
             let _ = writeln!(
                 out,
-                "{pad}<div class=\"refinel-hstack{root_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}>"
+                "{pad}<div class=\"refinel-hstack{root_cls}{anim_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs}>"
             );
             for (idx, child) in node.children.iter().enumerate() {
                 let child_ren = rendered.and_then(|r| r.children.get(idx));
@@ -169,12 +193,12 @@ fn emit_html_node(
             if node.children.is_empty() {
                 let _ = writeln!(
                     out,
-                    "{pad}<div class=\"refinel-box{root_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}></div>"
+                    "{pad}<div class=\"refinel-box{root_cls}{anim_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs}></div>"
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "{pad}<div class=\"refinel-box{root_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}>"
+                    "{pad}<div class=\"refinel-box{root_cls}{anim_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs}>"
                 );
                 for (idx, child) in node.children.iter().enumerate() {
                     let child_ren = rendered.and_then(|r| r.children.get(idx));
@@ -194,13 +218,13 @@ fn emit_html_node(
                 let svg = lucide_inline_svg(icon_name);
                 let _ = writeln!(
                     out,
-                    "{pad}<span class=\"refinel-text refinel-has-icon{root_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}>{svg}<span class=\"refinel-label\">{}</span></span>",
+                    "{pad}<span class=\"refinel-text refinel-has-icon{root_cls}{anim_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs}>{svg}<span class=\"refinel-label\">{}</span></span>",
                     html_escape(&initial_text)
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "{pad}<span class=\"refinel-text{root_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}>{}</span>",
+                    "{pad}<span class=\"refinel-text{root_cls}{anim_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs}>{}</span>",
                     html_escape(&initial_text)
                 );
             }
@@ -216,13 +240,13 @@ fn emit_html_node(
                 let svg = lucide_inline_svg(icon_name);
                 let _ = writeln!(
                     out,
-                    "{pad}<button class=\"refinel-button refinel-has-icon{root_cls}{node_cls}\" type=\"button\" data-refinel-id=\"{node_id}\"{source_attr}>{svg}<span class=\"refinel-label\">{}</span></button>",
+                    "{pad}<button class=\"refinel-button refinel-has-icon{root_cls}{anim_cls}{node_cls}\" type=\"button\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs}>{svg}<span class=\"refinel-label\">{}</span></button>",
                     html_escape(&initial_label)
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "{pad}<button class=\"refinel-button{root_cls}{node_cls}\" type=\"button\" data-refinel-id=\"{node_id}\"{source_attr}>{}</button>",
+                    "{pad}<button class=\"refinel-button{root_cls}{anim_cls}{node_cls}\" type=\"button\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs}>{}</button>",
                     html_escape(&initial_label)
                 );
             }
@@ -237,7 +261,7 @@ fn emit_html_node(
             let initial_value = rendered_prop_string(rendered, "bind").unwrap_or_default();
             let _ = writeln!(
                 out,
-                "{pad}<input class=\"refinel-text-field{root_cls}{node_cls}\" type=\"text\" data-refinel-id=\"{node_id}\"{source_attr} placeholder=\"{}\" value=\"{}\">",
+                "{pad}<input class=\"refinel-text-field{root_cls}{anim_cls}{node_cls}\" type=\"text\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs} placeholder=\"{}\" value=\"{}\">",
                 html_escape(&placeholder),
                 html_escape(&initial_value)
             );
@@ -259,7 +283,7 @@ fn emit_html_node(
 
             let _ = writeln!(
                 out,
-                "{pad}<div class=\"refinel-if\" data-refinel-id=\"{node_id}\"{source_attr}>"
+                "{pad}<div class=\"refinel-if\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs}>"
             );
             let _ = writeln!(
                 out,
@@ -425,6 +449,26 @@ fn emit_css(app: &App) -> Result<String, CompileError> {
     out.push_str("}\n\n");
 
     out.push_str(".refinel-icon {\n");
+    out.push_str("@keyframes refinel-fade-in { from { opacity: 0; } to { opacity: 1; } }\n");
+    out.push_str("@keyframes refinel-slide-up { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: translateY(0); } }\n");
+    out.push_str("@keyframes refinel-slide-down { from { opacity: 0; transform: translateY(-18px); } to { opacity: 1; transform: translateY(0); } }\n");
+    out.push_str("@keyframes refinel-slide-left { from { opacity: 0; transform: translateX(18px); } to { opacity: 1; transform: translateX(0); } }\n");
+    out.push_str("@keyframes refinel-slide-right { from { opacity: 0; transform: translateX(-18px); } to { opacity: 1; transform: translateX(0); } }\n");
+    out.push_str("@keyframes refinel-pulse { 50% { opacity: 0.55; } }\n");
+    out.push_str("@keyframes refinel-float { 50% { transform: translateY(-6px); } }\n");
+    out.push_str("@keyframes refinel-bounce { 50% { transform: translateY(-10px); opacity: 0.88; } }\n");
+    out.push_str("@keyframes refinel-shake { 25% { transform: translateX(-6px); } 75% { transform: translateX(6px); } }\n");
+    out.push_str(".refinel-animated { animation-duration: 340ms; animation-delay: 0ms; animation-timing-function: cubic-bezier(0.33, 1, 0.68, 1); animation-fill-mode: both; }\n");
+    for (preset, _) in [("fade-in", ""), ("slide-up", ""), ("slide-down", ""), ("slide-left", ""), ("slide-right", ""), ("pulse", ""), ("float", ""), ("bounce", ""), ("shake", "")] {
+        let _ = writeln!(out, ".refinel-animated[data-refinel-animate=\"{preset}\"] {{ animation-name: refinel-{preset}; }}");
+    }
+    out.push_str(".refinel-animated[data-refinel-loop=\"infinite\"] { animation-iteration-count: infinite; }\n");
+    out.push_str(".refinel-animated[data-refinel-loop=\"alternate\"] { animation-iteration-count: infinite; animation-direction: alternate; }\n");
+    out.push_str(".refinel-animated[data-refinel-easing=\"linear\"] { animation-timing-function: linear; }\n");
+    out.push_str(".refinel-animated[data-refinel-easing=\"ease-in\"] { animation-timing-function: cubic-bezier(0.64, 0, 0.78, 0); }\n");
+    out.push_str(".refinel-animated[data-refinel-easing=\"ease-in-out\"] { animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }\n");
+    out.push_str(".refinel-animated[data-refinel-easing=\"spring\"] { animation-timing-function: cubic-bezier(0.34, 1.56, 0.64, 1); }\n");
+
     out.push_str("  flex-shrink: 0;\n");
     out.push_str("  display: inline-block;\n");
     out.push_str("  vertical-align: middle;\n");
@@ -1888,6 +1932,34 @@ fn emit_js_dynamic_string_prop(
     }
 }
 
+fn emit_js_animation(out: &mut String, el_var: &str, node: &ViewNode, pad: &str) {
+    if let Some(spec) = refinel_core::AnimationSpec::from_view_node(node) {
+        let _ = writeln!(
+            out,
+            "{pad}{el_var}.style.animationName = \"refinel-{}\";",
+            spec.preset.keyword()
+        );
+        let _ = writeln!(
+            out,
+            "{pad}{el_var}.style.animationDuration = \"{}ms\";",
+            num_or_zero(spec.duration_ms)
+        );
+        let _ = writeln!(
+            out,
+            "{pad}{el_var}.style.animationDelay = \"{}ms\";",
+            num_or_zero(spec.delay_ms)
+        );
+        let _ = writeln!(
+            out,
+            "{pad}{el_var}.style.animationIterationCount = \"{}\";",
+            if spec.loop_mode == refinel_core::AnimationLoop::Once { "1" } else { "infinite" }
+        );
+        if spec.loop_mode == refinel_core::AnimationLoop::Alternate {
+            let _ = writeln!(out, "{pad}{el_var}.style.animationDirection = \"alternate\";");
+        }
+    }
+}
+
 fn emit_js_dynamic_style_props(
     out: &mut String,
     el_var: &str,
@@ -1962,6 +2034,8 @@ fn emit_js_dynamic_node(
                 "{pad}{el_var}.setAttribute(\"data-refinel-source-id\", {src_lit});"
             );
             emit_js_dynamic_style_props(out, &el_var, node, ctx, env, locals, &pad)?;
+            emit_js_animation(out, &el_var, node, &pad);
+            emit_js_animation(out, &el_var, node, &pad);
             for child in &node.children {
                 emit_js_dynamic_node(
                     out,
@@ -1990,6 +2064,7 @@ fn emit_js_dynamic_node(
                 "{pad}{el_var}.setAttribute(\"data-refinel-source-id\", {src_lit});"
             );
             emit_js_dynamic_style_props(out, &el_var, node, ctx, env, locals, &pad)?;
+            emit_js_animation(out, &el_var, node, &pad);
             if let Some(icon_name) = prop_icon(node) {
                 let svg_lit = js_string_literal(&lucide_inline_svg(icon_name));
                 let _ = writeln!(
@@ -2031,6 +2106,7 @@ fn emit_js_dynamic_node(
                 "{pad}{el_var}.setAttribute(\"data-refinel-source-id\", {src_lit});"
             );
             emit_js_dynamic_style_props(out, &el_var, node, ctx, env, locals, &pad)?;
+            emit_js_animation(out, &el_var, node, &pad);
             if let Some(icon_name) = prop_icon(node) {
                 let svg_lit = js_string_literal(&lucide_inline_svg(icon_name));
                 let _ = writeln!(
@@ -2101,6 +2177,7 @@ fn emit_js_dynamic_node(
                 "{pad}{el_var}.setAttribute(\"data-refinel-source-id\", {src_lit});"
             );
             emit_js_dynamic_style_props(out, &el_var, node, ctx, env, locals, &pad)?;
+            emit_js_animation(out, &el_var, node, &pad);
             let _ = writeln!(out, "{pad}{el_var}.placeholder = {ph_js};");
             if let Some(p) = node.prop("bind")
                 && let PropValue::StateBind { name } = &p.value
@@ -3059,67 +3136,28 @@ fn prop_icon(node: &ViewNode) -> Option<&str> {
 }
 
 fn lucide_inline_svg(icon_name: &str) -> String {
-    let (lucide_name, body) = match icon_name {
-        "copy" => (
-            "lucide-copy",
-            "<rect x=\"9\" y=\"9\" width=\"12\" height=\"12\" rx=\"2\"/><rect x=\"3\" y=\"3\" width=\"12\" height=\"12\" rx=\"2\"/>",
-        ),
-        "plus" => (
-            "lucide-plus",
-            "<line x1=\"12\" y1=\"5\" x2=\"12\" y2=\"19\"/><line x1=\"5\" y1=\"12\" x2=\"19\" y2=\"12\"/>",
-        ),
-        "check" => ("lucide-check", "<polyline points=\"5 12 10 17 19 7\"/>"),
-        "trash" => (
-            "lucide-trash-2",
-            "<line x1=\"4\" y1=\"6\" x2=\"20\" y2=\"6\"/><rect x=\"6\" y=\"6\" width=\"12\" height=\"14\" rx=\"1\"/><line x1=\"9\" y1=\"3\" x2=\"15\" y2=\"3\"/>",
-        ),
-        "edit" => (
-            "lucide-pencil",
-            "<polygon points=\"16 3 21 8 8 21 3 21 3 16 16 3\"/>",
-        ),
-        "search" => (
-            "lucide-search",
-            "<circle cx=\"11\" cy=\"11\" r=\"7\"/><line x1=\"16\" y1=\"16\" x2=\"21\" y2=\"21\"/>",
-        ),
-        "settings" => (
-            "lucide-settings",
-            "<circle cx=\"12\" cy=\"12\" r=\"3\"/><circle cx=\"12\" cy=\"12\" r=\"8\"/>",
-        ),
-        "close" => (
-            "lucide-x",
-            "<line x1=\"6\" y1=\"6\" x2=\"18\" y2=\"18\"/><line x1=\"18\" y1=\"6\" x2=\"6\" y2=\"18\"/>",
-        ),
-        "arrow-right" => (
-            "lucide-arrow-right",
-            "<line x1=\"5\" y1=\"12\" x2=\"19\" y2=\"12\"/><polyline points=\"13 6 19 12 13 18\"/>",
-        ),
-        "sparkles" => (
-            "lucide-sparkles",
-            "<polygon points=\"12 3 14 10 21 12 14 14 12 21 10 14 3 12 10 10 12 3\"/>",
-        ),
-        "refresh" => (
-            "lucide-refresh-cw",
-            "<circle cx=\"12\" cy=\"12\" r=\"7\"/><polyline points=\"17 5 19 9 15 9\"/>",
-        ),
-        "share" => (
-            "lucide-share-2",
-            "<circle cx=\"18\" cy=\"5\" r=\"2\"/><circle cx=\"6\" cy=\"12\" r=\"2\"/><circle cx=\"18\" cy=\"19\" r=\"2\"/><line x1=\"8\" y1=\"11\" x2=\"16\" y2=\"6\"/><line x1=\"8\" y1=\"13\" x2=\"16\" y2=\"18\"/>",
-        ),
-        "heart" => (
-            "lucide-heart",
-            "<path d=\"M12 20 L4 12 A4 4 0 0 1 12 7 A4 4 0 0 1 20 12 Z\"/>",
-        ),
-        "star" => (
-            "lucide-star",
-            "<polygon points=\"12 3 15 9 21 10 16 14 18 20 12 17 6 20 8 14 3 10 9 9 12 3\"/>",
-        ),
-        _ => (
-            "lucide-info",
-            "<circle cx=\"12\" cy=\"12\" r=\"9\"/><line x1=\"12\" y1=\"11\" x2=\"12\" y2=\"16\"/><circle cx=\"12\" cy=\"8\" r=\"1\"/>",
-        ),
+    let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+    let Some(entry) = refinel_core::lookup_icon(canonical) else {
+        return String::new();
     };
+    let mut body = String::new();
+    for shape in &entry.paths {
+        if shape.filled {
+            let _ = write!(
+                body,
+                "<path d=\"{}\" fill=\"currentColor\" stroke=\"none\"/>",
+                html_escape(&shape.d)
+            );
+        } else {
+            let _ = write!(
+                body,
+                "<path d=\"{}\"/>",
+                html_escape(&shape.d)
+            );
+        }
+    }
     format!(
-        "<svg class=\"refinel-icon {lucide_name}\" data-refinel-icon=\"{icon_name}\" xmlns=\"http://www.w3.org/2000/svg\" width=\"1em\" height=\"1em\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">{body}</svg>"
+        "<svg class=\"refinel-icon lucide-{canonical}\" data-refinel-icon=\"{canonical}\" xmlns=\"http://www.w3.org/2000/svg\" width=\"1em\" height=\"1em\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">{body}</svg>"
     )
 }
 

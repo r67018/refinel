@@ -1,3 +1,4 @@
+use crate::animation::{AnimationEasing, AnimationLoop, AnimationPreset};
 use crate::ast::{
     ActionDecl, App, BinaryOp, EnumDecl, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue,
     RecordDecl, Screen, Stmt, TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode,
@@ -3893,6 +3894,33 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
+            "animate" | "easing" | "loop" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw)) => {
+                    let valid = match prop.name.as_str() {
+                        "animate" => AnimationPreset::from_keyword(kw).is_some(),
+                        "easing" => AnimationEasing::from_keyword(kw).is_some(),
+                        "loop" => AnimationLoop::from_keyword(kw).is_some(),
+                        _ => true,
+                    };
+                    if !valid {
+                        self.error(
+                            "invalid_prop_value",
+                            format!("invalid ':{}' value '{kw}'", prop.name),
+                            prop.value_span,
+                        );
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        format!("property ':{}' must be a keyword", prop.name),
+                        prop.value_span,
+                    );
+                }
+            },
+            "duration" | "delay" => {
+                self.verify_animation_number_prop(prop, env, pure_ctx);
+            }
             "color" | "bg" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
@@ -4042,6 +4070,62 @@ impl<'a> Verifier<'a> {
                 }
             },
             _ => {}
+        }
+    }
+
+    fn verify_animation_number_prop(
+        &mut self,
+        prop: &'a PropEntry,
+        env: &HashMap<&'a str, InferredType>,
+        pure_ctx: &CheckCtx<'_, 'a>,
+    ) {
+        match &prop.value {
+            PropValue::Literal(LiteralValue::Int(i)) => {
+                let valid = if prop.name == "duration" { *i > 0 } else { *i >= 0 };
+                if !valid {
+                    self.error(
+                        "invalid_prop_value",
+                        format!("property ':{}' has invalid numeric value {i}", prop.name),
+                        prop.value_span,
+                    );
+                }
+            }
+            PropValue::Literal(LiteralValue::Float(f)) => {
+                let valid = f.is_finite() && if prop.name == "duration" { *f > 0.0 } else { *f >= 0.0 };
+                if !valid {
+                    self.error(
+                        "invalid_prop_value",
+                        format!("property ':{}' has invalid numeric value {f}", prop.name),
+                        prop.value_span,
+                    );
+                }
+            }
+            PropValue::Expr { expr, .. } => {
+                let ty = self.check_expr(expr, env, pure_ctx, None);
+                match ty {
+                    InferredType::Known(ValueType::Int | ValueType::Float)
+                    | InferredType::Any
+                    | InferredType::Error => {}
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "property ':{}' expects a numeric value, got {}",
+                                prop.name,
+                                other.display()
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+            }
+            _ => {
+                self.error(
+                    "invalid_prop_value",
+                    format!("property ':{}' must be a number", prop.name),
+                    prop.value_span,
+                );
+            }
         }
     }
 
@@ -4464,13 +4548,15 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
         ViewKind::VStack | ViewKind::HStack => {
             matches!(
                 prop,
-                "gap" | "padding" | "bg" | "radius" | "align" | "width" | "height"
+                "gap" | "padding" | "margin" | "bg" | "radius" | "align" | "width" | "height"
+                    | "animate" | "duration" | "delay" | "loop" | "easing"
             )
         }
         ViewKind::Box => {
             matches!(
                 prop,
-                "padding" | "bg" | "radius" | "align" | "width" | "height"
+                "padding" | "margin" | "bg" | "radius" | "align" | "width" | "height"
+                    | "animate" | "duration" | "delay" | "loop" | "easing"
             )
         }
         ViewKind::Text => {
@@ -4484,10 +4570,12 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "color"
                     | "bg"
                     | "padding"
+                    | "margin"
                     | "radius"
                     | "width"
                     | "height"
                     | "align"
+                    | "animate" | "duration" | "delay" | "loop" | "easing"
             )
         }
         ViewKind::Button => {
@@ -4502,9 +4590,11 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "color"
                     | "bg"
                     | "padding"
+                    | "margin"
                     | "radius"
                     | "width"
                     | "height"
+                    | "animate" | "duration" | "delay" | "loop" | "easing"
             )
         }
         ViewKind::TextField => {
@@ -4519,10 +4609,12 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "color"
                     | "bg"
                     | "padding"
+                    | "margin"
                     | "radius"
                     | "width"
                     | "height"
                     | "align"
+                    | "animate" | "duration" | "delay" | "loop" | "easing"
             )
         }
         ViewKind::If | ViewKind::For => false,

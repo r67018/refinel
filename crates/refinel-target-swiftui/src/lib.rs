@@ -41,6 +41,9 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
     // 1. RefinelTokens.swift
     files.insert("RefinelTokens.swift".to_string(), emit_tokens_file(app));
 
+    // 1b. RefinelIcons.swift vector fallback for arbitrary Lucide icons
+    files.insert("RefinelIcons.swift".to_string(), emit_icons_file());
+
     // 2. RefinelCapabilities.swift (only when app declares capabilities)
     if !app.capabilities.is_empty() {
         let (cap_source, cap_perms) = emit_capabilities_file(app)?;
@@ -79,6 +82,66 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
         files,
         permissions,
     })
+}
+
+fn emit_icons_file() -> String {
+    let mut out = String::new();
+    out.push_str("import SwiftUI\n\n");
+    out.push_str("struct RefinelVectorIcon: View {\n");
+    out.push_str("    let name: String\n");
+    out.push_str("    let size: CGFloat\n");
+    out.push_str("    let draw: (inout Path) -> Void\n");
+    out.push_str("    var body: some View {\n");
+    out.push_str("        Canvas { context, canvasSize in\n");
+    out.push_str("            let scale = min(canvasSize.width, canvasSize.height) / 24.0\n");
+    out.push_str("            var path = Path()\n");
+    out.push_str("            draw(&path)\n");
+    out.push_str("            let transform = CGAffineTransform(scaleX: scale, y: scale)\n");
+    out.push_str("            let scaled = path.applying(transform)\n");
+    out.push_str("            context.stroke(scaled, with: .color(.primary), lineWidth: max(1.0, 2.0 * scale))\n");
+    out.push_str("        }\n");
+    out.push_str("        .frame(width: size, height: size)\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    out.push_str("public struct RefinelAnimationModifier: ViewModifier {\n");
+    out.push_str("    let preset: String\n");
+    out.push_str("    let duration: Double\n");
+    out.push_str("    let delay: Double\n");
+    out.push_str("    let easingName: String\n");
+    out.push_str("    let repeating: Bool\n");
+    out.push_str("    let alternate: Bool\n");
+    out.push_str("    @State private var appeared = false\n");
+    out.push_str("    public func body(content: Content) -> some View {\n");
+    out.push_str("        content\n");
+    out.push_str("            .opacity(preset == \"fade-in\" ? (appeared ? 1 : 0) : 1)\n");
+    out.push_str("            .offset(y: preset == \"slide-up\" ? (appeared ? 0 : 18) : (preset == \"slide-down\" ? (appeared ? 0 : -18) : 0))\n");
+    out.push_str("            .offset(x: preset == \"slide-left\" ? (appeared ? 0 : 18) : (preset == \"slide-right\" ? (appeared ? 0 : -18) : 0))\n");
+    out.push_str("            .scaleEffect(scaleValue)\n");
+    out.push_str("            .animation(animationSpec, value: appeared)\n");
+    out.push_str("            .onAppear { appeared = true }\n");
+    out.push_str("    }\n");
+    out.push_str("    private var scaleValue: CGFloat {\n");
+    out.push_str("        guard appeared else { return 1 }\n");
+    out.push_str("        switch preset {\n");
+    out.push_str("        case \"pulse\": return repeating ? 0.96 : 1\n");
+    out.push_str("        case \"bounce\": return repeating ? 0.97 : 1\n");
+    out.push_str("        default: return 1\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("    private var animationSpec: Animation {\n");
+    out.push_str("        let base: Animation\n");
+    out.push_str("        switch easingName {\n");
+    out.push_str("        case \"linear\": base = .linear(duration: duration).delay(delay)\n");
+    out.push_str("        case \"ease-in\": base = .easeIn(duration: duration).delay(delay)\n");
+    out.push_str("        case \"ease-in-out\": base = .easeInOut(duration: duration).delay(delay)\n");
+    out.push_str("        case \"spring\": base = .spring(response: duration, dampingFraction: 0.7).delay(delay)\n");
+    out.push_str("        default: base = .easeOut(duration: duration).delay(delay)\n");
+    out.push_str("        }\n");
+    out.push_str("        return repeating ? base.repeatForever(autoreverses: alternate) : base\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
+    out
 }
 
 fn emit_logic_file(app: &App) -> Result<String, CompileError> {
@@ -736,6 +799,22 @@ fn emit_stmt(
     }
 }
 
+fn swift_animation_modifier(node: &ViewNode) -> String {
+    let Some(spec) = refinel_core::AnimationSpec::from_view_node(node) else {
+        return String::new();
+    };
+    let preset = spec.preset.keyword();
+    let duration = format_number(spec.duration_ms as f64 / 1000.0);
+    let delay = format_number(spec.delay_ms as f64 / 1000.0);
+    let easing = spec.easing.keyword();
+    let repeat = match spec.loop_mode {
+        refinel_core::AnimationLoop::Once => "false".to_string(),
+        refinel_core::AnimationLoop::Infinite => "true".to_string(),
+        refinel_core::AnimationLoop::Alternate => "true".to_string(),
+    };
+    format!(".modifier(RefinelAnimationModifier(preset: \"{preset}\", duration: {duration}, delay: {delay}, easingName: \"{easing}\", repeating: {repeat}, alternate: {}))", spec.loop_mode == refinel_core::AnimationLoop::Alternate)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_view_node(
     out: &mut String,
@@ -752,6 +831,12 @@ fn emit_view_node(
     let pad = "    ".repeat(indent);
     let node_id = node.id.as_deref().unwrap_or("");
     let view_id_expr = emit_swift_view_id(node_id, loop_entries);
+    let anim_suffix = swift_animation_modifier(node);
+    let emit_anim = |out: &mut String, pad: &str| {
+        if !anim_suffix.is_empty() {
+            let _ = writeln!(out, "{pad}{anim_suffix}");
+        }
+    };
 
     match node.kind {
         ViewKind::VStack => {
@@ -785,6 +870,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}}}");
             emit_container_modifiers(out, ctx, node, env, &pad, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
+            emit_anim(out, &pad);
         }
         ViewKind::HStack => {
             let align = match prop_keyword(node, "align") {
@@ -817,6 +903,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}}}");
             emit_container_modifiers(out, ctx, node, env, &pad, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
+            emit_anim(out, &pad);
         }
         ViewKind::Box => {
             let align = match prop_keyword(node, "align") {
@@ -851,6 +938,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}}}");
             emit_container_modifiers(out, ctx, node, env, &pad, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
+            emit_anim(out, &pad);
         }
         ViewKind::Text => {
             let val_prop = node.prop("value").ok_or_else(|| {
@@ -868,33 +956,21 @@ fn emit_view_node(
             };
 
             if let Some(icon_name) = prop_icon(node) {
-                let sf = swift_sf_symbol(icon_name);
+                let icon_expr = swift_icon_expr(icon_name, &size);
                 match &val_prop.value {
                     PropValue::Literal(LiteralValue::Str(s)) if s.is_empty() => {
-                        let _ = writeln!(
-                            out,
-                            "{pad}Image(systemName: {})",
-                            swift_string_literal(sf)
-                        );
+                        let _ = writeln!(out, "{pad}{icon_expr}");
                     }
                     PropValue::Literal(_) => {
                         let _ = writeln!(out, "{pad}HStack(spacing: 6) {{");
-                        let _ = writeln!(
-                            out,
-                            "{pad}    Image(systemName: {})",
-                            swift_string_literal(sf)
-                        );
+                        let _ = writeln!(out, "{pad}    {icon_expr}");
                         let _ = writeln!(out, "{pad}    Text({text_expr})");
                         let _ = writeln!(out, "{pad}}}");
                     }
                     _ => {
                         let _ = writeln!(out, "{pad}HStack(spacing: 6) {{");
                         let _ = writeln!(out, "{pad}    let __refinelText = {text_expr}");
-                        let _ = writeln!(
-                            out,
-                            "{pad}    Image(systemName: {})",
-                            swift_string_literal(sf)
-                        );
+                        let _ = writeln!(out, "{pad}    {icon_expr}");
                         let _ = writeln!(out, "{pad}    if !__refinelText.isEmpty {{");
                         let _ = writeln!(out, "{pad}        Text(__refinelText)");
                         let _ = writeln!(out, "{pad}    }}");
@@ -985,33 +1061,21 @@ fn emit_view_node(
             let inner_pad = format!("{pad}    ");
             let mod_pad = format!("{pad}        ");
             if let Some(icon_name) = prop_icon(node) {
-                let sf = swift_sf_symbol(icon_name);
+                let icon_expr = swift_icon_expr(icon_name, &size);
                 match &label_prop.value {
                     PropValue::Literal(LiteralValue::Str(s)) if s.is_empty() => {
-                        let _ = writeln!(
-                            out,
-                            "{inner_pad}Image(systemName: {})",
-                            swift_string_literal(sf)
-                        );
+                        let _ = writeln!(out, "{inner_pad}{icon_expr}");
                     }
                     PropValue::Literal(_) => {
                         let _ = writeln!(out, "{inner_pad}HStack(spacing: 6) {{");
-                        let _ = writeln!(
-                            out,
-                            "{mod_pad}Image(systemName: {})",
-                            swift_string_literal(sf)
-                        );
+                        let _ = writeln!(out, "{mod_pad}{icon_expr}");
                         let _ = writeln!(out, "{mod_pad}Text({label_expr})");
                         let _ = writeln!(out, "{inner_pad}}}");
                     }
                     _ => {
                         let _ = writeln!(out, "{inner_pad}HStack(spacing: 6) {{");
                         let _ = writeln!(out, "{mod_pad}let __refinelLabel = {label_expr}");
-                        let _ = writeln!(
-                            out,
-                            "{mod_pad}Image(systemName: {})",
-                            swift_string_literal(sf)
-                        );
+                        let _ = writeln!(out, "{mod_pad}{icon_expr}");
                         let _ = writeln!(out, "{mod_pad}if !__refinelLabel.isEmpty {{");
                         let _ = writeln!(out, "{mod_pad}    Text(__refinelLabel)");
                         let _ = writeln!(out, "{mod_pad}}}");
@@ -1149,6 +1213,7 @@ fn emit_view_node(
                 let _ = writeln!(out, "{pad}    }}");
             }
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
         }
         ViewKind::If => {
             let cond = node.condition.as_ref().ok_or_else(|| {
@@ -1188,6 +1253,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    }}");
             let _ = writeln!(out, "{pad}}}");
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
+            emit_anim(out, &pad);
         }
         ViewKind::For => {
             let for_loop = node.for_loop.as_ref().ok_or_else(|| {
@@ -2333,26 +2399,66 @@ fn prop_icon(node: &ViewNode) -> Option<&str> {
     })
 }
 
-fn swift_sf_symbol(icon_name: &str) -> &'static str {
+fn swift_known_sf_symbol(icon_name: &str) -> Option<&'static str> {
     match icon_name {
-        "copy" => "doc.on.doc",
-        "plus" => "plus",
-        "check" => "checkmark",
-        "trash" => "trash",
-        "edit" => "pencil",
-        "search" => "magnifyingglass",
-        "settings" => "gearshape",
-        "close" => "xmark",
-        "arrow-right" => "arrow.right",
-        "sparkles" => "sparkles",
-        "refresh" => "arrow.clockwise",
-        "share" => "square.and.arrow.up",
-        "heart" => "heart",
-        "star" => "star",
-        "info" => "info.circle",
-        _ => "questionmark.circle",
+        "copy" => Some("doc.on.doc"),
+        "plus" => Some("plus"),
+        "check" => Some("checkmark"),
+        "trash" => Some("trash"),
+        "edit" => Some("pencil"),
+        "search" => Some("magnifyingglass"),
+        "settings" => Some("gearshape"),
+        "close" => Some("xmark"),
+        "arrow-right" => Some("arrow.right"),
+        "sparkles" => Some("sparkles"),
+        "refresh" => Some("arrow.clockwise"),
+        "share" => Some("square.and.arrow.up"),
+        "heart" => Some("heart"),
+        "star" => Some("star"),
+        "info" => Some("info.circle"),
+        _ => None,
     }
 }
+
+fn swift_icon_expr(icon_name: &str, size_expr: &str) -> String {
+    if let Some(sf) = swift_known_sf_symbol(icon_name) {
+        return format!(
+            "Image(systemName: {}).font(.system(size: {size_expr}))",
+            swift_string_literal(sf)
+        );
+    }
+    let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+    if let Some(entry) = refinel_core::lookup_icon(canonical) {
+        let mut path_cmds = String::new();
+        for shape in &entry.paths {
+            let cmds = refinel_core::expand_icon_path(&shape.d);
+            for cmd in cmds {
+                match cmd[0] as u8 as char {
+                    'M' => {
+                        path_cmds.push_str(&format!("p.move(to: CGPoint(x: {}, y: {}))\n", cmd[1], cmd[2]));
+                    }
+                    'L' => {
+                        path_cmds.push_str(&format!("p.addLine(to: CGPoint(x: {}, y: {}))\n", cmd[1], cmd[2]));
+                    }
+                    'C' => {
+                        path_cmds.push_str(&format!(
+                            "p.addCurve(to: CGPoint(x: {}, y: {}), control1: CGPoint(x: {}, y: {}), control2: CGPoint(x: {}, y: {}))\n",
+                            cmd[5], cmd[6], cmd[1], cmd[2], cmd[3], cmd[4]
+                        ));
+                    }
+                    'Z' => path_cmds.push_str("p.closeSubpath()\n"),
+                    _ => {}
+                }
+            }
+        }
+        return format!(
+            "RefinelVectorIcon(name: {}, size: {size_expr}, draw: {{ p in\n{path_cmds}}})",
+            swift_string_literal(canonical)
+        );
+    }
+    "Image(systemName: \"questionmark.circle\").font(.system(size: 16))".to_string()
+}
+
 
 fn swift_type(ty: &ValueType) -> String {
     match ty {

@@ -1069,3 +1069,36 @@ fn compile_web_prevents_flex_shrink_on_fixed_main_axis_children_and_buttons() {
 
 
 
+
+
+#[test]
+fn compile_web_renders_arbitrary_lucide_catalog_icons_and_animations() {
+    let source = r##"
+(app MotionIconsApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :primary :light "#2563EB" :dark "#60A5FA"))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg
+        (text :id "home_icon" :value "Home" :icon :icon/house :animate :fade-in :duration 400 :easing :ease-out)
+        (text :id "heart_icon" :value "" :icon :icon/heart :animate :pulse :duration 920 :loop :infinite)
+        (button :id "settings_btn" :label "Settings" :icon :icon/settings :bg :color/primary)))))
+"##;
+    let app = parse_app(source).expect("parse source");
+    let bundle = compile_web(&app).expect("compile web");
+    let html = &bundle.files["index.html"];
+    assert!(html.contains("data-refinel-icon=\"house\""), "house icon svg missing: {html}");
+    assert!(html.contains("data-refinel-icon=\"heart\""), "heart icon svg missing");
+    assert!(html.contains("data-refinel-icon=\"settings\""), "settings icon svg missing");
+    assert!(html.contains("data-refinel-animate=\"fade-in\""));
+    assert!(html.contains("data-refinel-duration=\"400\""));
+    assert!(html.contains("data-refinel-easing=\"ease-out\""));
+    assert!(html.contains("data-refinel-loop=\"infinite\""));
+    let css = &bundle.files["styles.css"];
+    assert!(css.contains("@keyframes refinel-fade-in"));
+    assert!(css.contains("@keyframes refinel-pulse"));
+    assert!(css.contains("data-refinel-animate=\"pulse\""));
+    assert_valid_js_if_node_available(&bundle.files["app.js"]);
+}
+

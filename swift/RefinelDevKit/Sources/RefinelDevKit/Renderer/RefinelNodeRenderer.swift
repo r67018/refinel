@@ -147,19 +147,56 @@ public enum RefinelIcons {
         case "copy": return "doc.on.doc"
         case "plus": return "plus"
         case "check": return "checkmark"
-        case "trash": return "trash"
-        case "edit": return "pencil"
+        case "trash", "trash-2": return "trash"
+        case "edit", "square-pen": return "pencil"
         case "search": return "magnifyingglass"
         case "settings": return "gearshape"
-        case "close": return "xmark"
+        case "close", "x": return "xmark"
         case "arrow-right": return "arrow.right"
+        case "arrow-left": return "arrow.left"
+        case "arrow-up": return "arrow.up"
+        case "arrow-down": return "arrow.down"
         case "sparkles": return "sparkles"
-        case "refresh": return "arrow.clockwise"
+        case "refresh", "refresh-cw": return "arrow.clockwise"
         case "share": return "square.and.arrow.up"
         case "heart": return "heart"
         case "star": return "star"
         case "info": return "info.circle"
-        default: return "questionmark.square"
+        case "house", "home": return "house"
+        case "user": return "person"
+        case "users": return "person.2"
+        case "bell": return "bell"
+        case "mail": return "envelope"
+        case "calendar": return "calendar"
+        case "camera": return "camera"
+        case "image": return "photo"
+        case "download": return "arrow.down.circle"
+        case "upload": return "arrow.up.circle"
+        case "link": return "link"
+        case "lock": return "lock"
+        case "eye": return "eye"
+        case "clock": return "clock"
+        case "play": return "play.fill"
+        case "pause": return "pause.fill"
+        case "bookmark": return "bookmark"
+        case "folder": return "folder"
+        case "file": return "doc"
+        case "menu": return "line.3.horizontal"
+        case "sun": return "sun.max"
+        case "moon": return "moon"
+        case "cloud": return "cloud"
+        case "wifi": return "wifi"
+        case "battery": return "battery.100"
+        case "send": return "paperplane"
+        case "shopping-cart": return "cart"
+        case "credit-card": return "creditcard"
+        case "gift": return "gift"
+        case "trophy": return "trophy"
+        case "flag": return "flag"
+        case "map-pin": return "mappin.and.ellipse"
+        case "phone": return "phone"
+        case "smile": return "face.smiling"
+        default: return "circle"
         }
     }
 }
@@ -241,9 +278,9 @@ public struct RefinelNodeRenderer: View {
             }
         } else {
             #if os(iOS)
-            renderedBody(props: resolvedProps)
+            renderedBody(props: resolvedProps).modifier(RefinelNodeMotion(props: resolvedProps))
             #else
-            renderedBody(props: resolvedProps)
+            renderedBody(props: resolvedProps).modifier(RefinelNodeMotion(props: resolvedProps))
                 .background {
                     if allowEditing {
                         GeometryReader { proxy in
@@ -1085,3 +1122,58 @@ private struct EditSelectionModifier: ViewModifier {
     }
 }
 #endif
+
+
+/// Parses Refinel animation props into SwiftUI entrance/loop motion for the live preview.
+struct RefinelNodeMotion: ViewModifier {
+    let preset: String
+    let duration: Double
+    let delay: Double
+    let loop: String
+    let easing: String
+    @State private var appeared = false
+
+    init(props: [String: ResolvedPropValue]) {
+        self.preset = RefinelNodeMotion.keyword(props["animate"]) ?? ""
+        self.duration = (RefinelNodeMotion.number(props["duration"]) ?? 340) / 1000.0
+        self.delay = (RefinelNodeMotion.number(props["delay"]) ?? 0) / 1000.0
+        self.loop = RefinelNodeMotion.keyword(props["loop"]) ?? (Self.continuous(preset) ? "infinite" : "once")
+        self.easing = RefinelNodeMotion.keyword(props["easing"]) ?? "ease-out"
+    }
+
+    static func keyword(_ value: ResolvedPropValue?) -> String? {
+        switch value {
+        case .keyword(let raw): return raw.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+        case .string(let raw): return raw.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+        default: return nil
+        }
+    }
+
+    static func number(_ value: ResolvedPropValue?) -> Double? {
+        switch value {
+        case .number(let v): return v
+        default: return nil
+        }
+    }
+
+    static func continuous(_ preset: String) -> Bool {
+        ["pulse", "float", "bounce", "shake"].contains(preset)
+    }
+
+    func body(content: Content) -> some View {
+        if preset.isEmpty {
+            content
+        } else {
+            let repeated = loop == "infinite" || loop == "alternate"
+            let base = Animation.easeOut(duration: duration).delay(delay)
+            let anim = repeated ? base.repeatForever(autoreverses: loop == "alternate") : base
+            content
+                .opacity(preset == "fade-in" ? (appeared ? 1 : 0) : 1)
+                .offset(y: preset == "slide-up" ? (appeared ? 0 : 18) : (preset == "slide-down" ? (appeared ? 0 : -18) : 0))
+                .offset(x: preset == "slide-left" ? (appeared ? 0 : 18) : (preset == "slide-right" ? (appeared ? 0 : -18) : 0))
+                .scaleEffect(repeated && (preset == "pulse" || preset == "bounce") ? (appeared ? 1.04 : 0.96) : 1)
+                .animation(anim, value: appeared)
+                .onAppear { appeared = true }
+        }
+    }
+}

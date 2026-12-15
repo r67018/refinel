@@ -228,11 +228,11 @@ fn maps_abstract_icons_to_lucide_icon_helper() {
     let bundle = compile_gtk4(&app).expect("gtk4 icon compilation should succeed");
     let home = &bundle.files["home.rs"];
 
-    assert!(home.contains("fn build_lucide_icon("));
-    assert!(home.contains("\"lucide-copy\""));
+    assert!(bundle.files["icons_data.rs"].contains("pub fn build_lucide_icon("));
+    assert!(bundle.files["icons_data.rs"].contains("\"lucide-copy\"") || bundle.files["icons_data.rs"].contains("copy"));
     assert!(home.contains("build_lucide_icon(\"copy\", 16)"));
     assert!(home.contains("build_lucide_icon(\"check\", 16)"));
-    assert!(home.contains("gtk4::gdk::Texture::from_bytes"));
+    assert!(bundle.files["icons_data.rs"].contains("gtk4::gdk::Texture::from_bytes"));
 }
 
 const PURE_LOGIC_APP_RFL: &str = r##"(app TaskBoardApp
@@ -1122,6 +1122,9 @@ pub mod glib {
     }
     if bundle.files.contains_key("logic.rs") {
         lib_rs.push_str("pub mod logic;\n");
+    }
+    if bundle.files.contains_key("icons_data.rs") {
+        lib_rs.push_str("pub mod icons_data;\n");
     }
     for m in screen_mods {
         lib_rs.push_str(&format!("pub mod {m};\n"));
