@@ -1863,7 +1863,7 @@ pub static ICONS: &[LucideIcon] = &[
     LucideIcon { name: "zoom-out", aliases: &[], paths: &[IconPath { d: "M19 11 C19 15.418 15.418 19 11 19 C6.582 19 3 15.418 3 11 C3 6.582 6.582 3 11 3 C15.418 3 19 6.582 19 11 Z", filled: false }, IconPath { d: "M21 21 L16.65 16.65", filled: false }, IconPath { d: "M8 11 L14 11", filled: false }] },
 ];
 
-pub static KNOWN_ICON_NAMES: &[&'static str] = &[
+pub static KNOWN_ICON_NAMES: &[&str] = &[
     "a-arrow-down",
     "a-arrow-up",
     "a-large-small",

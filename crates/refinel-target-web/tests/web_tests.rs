@@ -120,7 +120,9 @@ fn compile_web_generates_zero_framework_pinpoint_bundle() {
     assert!(html.contains("<!DOCTYPE html>"));
     assert!(html.contains("<link rel=\"stylesheet\" href=\"./styles.css\">"));
     assert!(html.contains("<script type=\"module\" src=\"./app.js\"></script>"));
-    assert!(html.contains("<button class=\"refinel-button\" type=\"button\" data-refinel-id=\"inc_btn\">+1</button>"));
+    assert!(html.contains(
+        "<button class=\"refinel-button\" type=\"button\" data-refinel-id=\"inc_btn\">+1</button>"
+    ));
     assert!(html.contains("<button class=\"refinel-button\" type=\"button\" data-refinel-id=\"copy_btn\">Copy</button>"));
     assert!(html.contains("<input class=\"refinel-text-field\" type=\"text\" data-refinel-id=\"memo_input\" placeholder=\"Type here\" value=\"\">"));
     for node_id in [
@@ -183,7 +185,10 @@ fn compile_web_generates_zero_framework_pinpoint_bundle() {
 
     // Verify syncState_count ONLY mutates title and does NOT touch copied_notice or memo_input
     let count_start = js.find("function syncState_count()").unwrap();
-    let count_end = js[count_start..].find("function syncState_copied()").unwrap() + count_start;
+    let count_end = js[count_start..]
+        .find("function syncState_copied()")
+        .unwrap()
+        + count_start;
     let count_body = &js[count_start..count_end];
     assert!(count_body.contains("data-refinel-id=\"title\""));
     assert!(!count_body.contains("data-refinel-id=\"copied_notice\""));
@@ -384,7 +389,9 @@ fn compile_web_maps_abstract_icons_to_inline_lucide_svg() {
 
     let html = &bundle.files["index.html"];
     assert!(html.contains("<svg class=\"refinel-icon lucide-copy\" data-refinel-icon=\"copy\""));
-    assert!(html.contains("<svg class=\"refinel-icon lucide-sparkles\" data-refinel-icon=\"sparkles\""));
+    assert!(
+        html.contains("<svg class=\"refinel-icon lucide-sparkles\" data-refinel-icon=\"sparkles\"")
+    );
     assert!(html.contains("<span class=\"refinel-label\">Copy 0</span>"));
 
     let css = &bundle.files["styles.css"];
@@ -456,7 +463,9 @@ fn compile_web_tasks_example_checks_js_and_matches_rust_runtime_parity() {
     let html = &bundle.files["index.html"];
     assert!(html.contains("data-refinel-id=\"summary_title\""));
     assert!(html.contains("All · 2 shown · 2 open"));
-    assert!(html.contains("data-refinel-id=\"task_list\" data-refinel-kind=\"for\" style=\"display: contents\""));
+    assert!(html.contains(
+        "data-refinel-id=\"task_list\" data-refinel-kind=\"for\" style=\"display: contents\""
+    ));
     assert!(html.contains("class=\"refinel-hstack refinel-node-task_row\""));
     assert!(html.contains("data-refinel-id=\"task_row#2\""));
     assert!(html.contains("data-refinel-id=\"task_row#1\""));
@@ -494,7 +503,10 @@ fn compile_web_tasks_example_checks_js_and_matches_rust_runtime_parity() {
     ));
     std::fs::write(&tmp_path, js).expect("write temp app.js module");
 
-    let module_url = format!("file://{}", tmp_path.display().to_string().replace('\\', "/"));
+    let module_url = format!(
+        "file://{}",
+        tmp_path.display().to_string().replace('\\', "/")
+    );
     let driver = format!(
         r##"
 globalThis.window = {{
@@ -594,22 +606,37 @@ process.stdout.write(lines.join("\n"));
     let rust_active = rt
         .call_function(
             "filter-tasks",
-            &[rust_toggled.clone(), RuntimeValue::enum_unit("Filter", "Active")],
+            &[
+                rust_toggled.clone(),
+                RuntimeValue::enum_unit("Filter", "Active"),
+            ],
         )
         .unwrap();
     let rust_completed = rt
         .call_function(
             "filter-tasks",
-            &[rust_toggled.clone(), RuntimeValue::enum_unit("Filter", "Completed")],
+            &[
+                rust_toggled.clone(),
+                RuntimeValue::enum_unit("Filter", "Completed"),
+            ],
         )
         .unwrap();
     let rust_sorted = rt
         .call_function("sort-tasks", std::slice::from_ref(&rust_added))
         .unwrap();
 
-    assert_eq!(js_map["validOk"], format_validate_result_canonical(&rust_valid_ok));
-    assert_eq!(js_map["validEmpty"], format_validate_result_canonical(&rust_valid_empty));
-    assert_eq!(js_map["validTooLong"], format_validate_result_canonical(&rust_valid_long));
+    assert_eq!(
+        js_map["validOk"],
+        format_validate_result_canonical(&rust_valid_ok)
+    );
+    assert_eq!(
+        js_map["validEmpty"],
+        format_validate_result_canonical(&rust_valid_empty)
+    );
+    assert_eq!(
+        js_map["validTooLong"],
+        format_validate_result_canonical(&rust_valid_long)
+    );
     assert_eq!(js_map["added"], format_tasks_canonical(&rust_added));
     assert_eq!(js_map["toggled"], format_tasks_canonical(&rust_toggled));
     assert_eq!(js_map["active"], format_tasks_canonical(&rust_active));
@@ -634,12 +661,13 @@ fn compile_web_for_loops_render_handle_clicks_and_rerender_in_node() {
         return;
     }
 
-    let tmp_path: PathBuf = std::env::temp_dir().join(format!(
-        "refinel_web_for_dom_{}.mjs",
-        std::process::id()
-    ));
+    let tmp_path: PathBuf =
+        std::env::temp_dir().join(format!("refinel_web_for_dom_{}.mjs", std::process::id()));
     std::fs::write(&tmp_path, js).expect("write temp tasks app.js");
-    let module_url = format!("file://{}", tmp_path.display().to_string().replace('\\', "/"));
+    let module_url = format!(
+        "file://{}",
+        tmp_path.display().to_string().replace('\\', "/")
+    );
 
     let driver = format!(
         r##"
@@ -900,7 +928,9 @@ fn compile_web_nested_for_unkeyed_if_and_duplicate_key_dedup() {
     let bundle = compile_web(&app).expect("compile_web should succeed for nested for app");
 
     let html = &bundle.files["index.html"];
-    assert!(html.contains("data-refinel-id=\"outer_list\" data-refinel-kind=\"for\" style=\"display: contents\""));
+    assert!(html.contains(
+        "data-refinel-id=\"outer_list\" data-refinel-kind=\"for\" style=\"display: contents\""
+    ));
     assert!(html.contains("data-refinel-id=\"row_box#g\""));
     assert!(html.contains("data-refinel-id=\"row_box#g_1\""));
     assert!(html.contains("data-refinel-id=\"cell_lbl#g#0\""));
@@ -1067,10 +1097,6 @@ fn compile_web_prevents_flex_shrink_on_fixed_main_axis_children_and_buttons() {
     assert!(rule_for(".refinel-node-del_btn").contains("flex-shrink: 0;"));
 }
 
-
-
-
-
 #[test]
 fn compile_web_renders_arbitrary_lucide_catalog_icons_and_animations() {
     let source = r##"
@@ -1088,9 +1114,18 @@ fn compile_web_renders_arbitrary_lucide_catalog_icons_and_animations() {
     let app = parse_app(source).expect("parse source");
     let bundle = compile_web(&app).expect("compile web");
     let html = &bundle.files["index.html"];
-    assert!(html.contains("data-refinel-icon=\"house\""), "house icon svg missing: {html}");
-    assert!(html.contains("data-refinel-icon=\"heart\""), "heart icon svg missing");
-    assert!(html.contains("data-refinel-icon=\"settings\""), "settings icon svg missing");
+    assert!(
+        html.contains("data-refinel-icon=\"house\""),
+        "house icon svg missing: {html}"
+    );
+    assert!(
+        html.contains("data-refinel-icon=\"heart\""),
+        "heart icon svg missing"
+    );
+    assert!(
+        html.contains("data-refinel-icon=\"settings\""),
+        "settings icon svg missing"
+    );
     assert!(html.contains("data-refinel-animate=\"fade-in\""));
     assert!(html.contains("data-refinel-duration=\"400\""));
     assert!(html.contains("data-refinel-easing=\"ease-out\""));
@@ -1099,6 +1134,9 @@ fn compile_web_renders_arbitrary_lucide_catalog_icons_and_animations() {
     assert!(css.contains("@keyframes refinel-fade-in"));
     assert!(css.contains("@keyframes refinel-pulse"));
     assert!(css.contains("data-refinel-animate=\"pulse\""));
+    assert!(css.contains("animation-fill-mode: both;"));
+    assert!(html.contains("data-refinel-keyframes=\"refinel-fade-in\""));
+    assert!(html.contains("data-refinel-keyframes=\"refinel-pulse\""));
     assert_valid_js_if_node_available(&bundle.files["app.js"]);
 }
 
@@ -1169,7 +1207,9 @@ fn compile_web_emits_fetch_helpers_for_http_capabilities() {
     );
     let js = &bundle.files["app.js"];
     assert!(js.contains("async function refinelHttpRequest"));
-    assert!(js.contains("async function refinelHttpRequest(method, urlText, body, contentType, headers)"));
+    assert!(js.contains(
+        "async function refinelHttpRequest(method, urlText, body, contentType, headers)"
+    ));
     assert!(js.contains("async function httpGet(url, headers = [])"));
     assert!(js.contains("async function httpPost(url, body, headers = [])"));
     assert!(js.contains("async function httpPostJson(url, body, headers = [])"));
@@ -1187,5 +1227,275 @@ fn compile_web_emits_fetch_helpers_for_http_capabilities() {
     assert!(js.contains("async function action_load()"));
     assert!(js.contains("async function action_save()"));
     assert!(js.contains("async function action_saveJson()"));
+    assert_valid_js_if_node_available(js);
+}
+
+fn web_attr_after(html: &str, marker: &str, attr: &str) -> String {
+    let start = html
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing marker {marker}"));
+    let rest = &html[start..];
+    let needle = format!("{attr}=\"");
+    let attr_start = rest
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing attribute {attr} after {marker}"))
+        + needle.len();
+    let attr_end = rest[attr_start..]
+        .find('"')
+        .expect("closing attribute quote")
+        + attr_start;
+    rest[attr_start..attr_end].to_string()
+}
+
+fn web_css_rule<'a>(css: &'a str, selector: &str) -> &'a str {
+    let start = css
+        .find(selector)
+        .unwrap_or_else(|| panic!("missing CSS rule for {selector}"));
+    let end = css[start..].find('}').expect("rule closing brace") + start;
+    &css[start..=end]
+}
+
+fn web_css_value(rule: &str, property: &str) -> String {
+    let needle = format!("{property}: ");
+    let start = rule
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing declaration {property} in rule:\n{rule}"))
+        + needle.len();
+    let end = rule[start..].find(';').expect("declaration semicolon") + start;
+    rule[start..end].to_string()
+}
+
+#[test]
+fn compile_web_supports_custom_keyframes_and_custom_cubic_bezier_easing() {
+    let source = r##"(app CustomMotionApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8))
+  (record Row
+    (id :int)
+    (label :string))
+  (screen Home
+    (state show :bool true)
+    (state rows (list Row)
+      [(Row :id 1 :label "Alpha") (Row :id 2 :label "Beta")])
+    (action toggle []
+      (set! show (not show)))
+    (view
+      (vstack :id "root" :bg :color/bg :gap :space/sm
+        (text :id "heading" :value "Hello" :color :color/text
+              :animate :fade-in :duration 350 :delay 50 :easing :ease-out :loop :once)
+        (button :id "cta" :label "Go" :on-tap (call toggle)
+                :animate :pulse :duration 1200 :loop :infinite)
+        (box :id "custom_card"
+             :animate :custom :duration 600 :delay 80 :easing "0.33 1 0.68 1" :loop :alternate
+             :keyframes "0% opacity=0 y=18; 60% opacity=100 y=-4; 100% opacity=100 y=0"
+          (text :id "card_title" :value "Card" :color :color/text))
+        (text :id "shared_motion" :value "Echo" :color :color/text
+              :animate :custom :duration 420 :easing "0.33 1 0.68 1"
+              :keyframes "0% opacity=0 y=18; 60% opacity=100 y=-4; 100% opacity=100 y=0")
+        (if :id "notice_if" show
+          (text :id "notice" :value "Shown" :color :color/text
+                :animate :slide-up :delay 40 :easing :spring)
+          (text :id "hidden_notice" :value "Hidden" :color :color/text
+                :animate :fade-in))
+        (for :id "row_list" [row rows] :key (. row id)
+          (if :id "row_state" (> (. row id) 0)
+            (button :id "row_btn" :label (. row label) :on-tap (call toggle)
+                    :animate :custom :duration 240 :easing "0.2 0.8 0.2 1" :loop :infinite
+                    :keyframes "0% x=-12 opacity=40; 100% x=0 opacity=100")
+            (text :id "row_empty" :value "None" :color :color/text
+                  :animate :fade-in)))))))
+"##;
+    let app = parse_app(source).expect("custom motion app parses");
+    let bundle = compile_web(&app).expect("compile_web succeeds for custom animations");
+    let html = &bundle.files["index.html"];
+    let css = &bundle.files["styles.css"];
+    let js = &bundle.files["app.js"];
+
+    // HTML metadata preserves preset/custom parameters and the effective timing curve.
+    assert_eq!(
+        web_attr_after(html, "data-refinel-id=\"heading\"", "data-refinel-animate"),
+        "fade-in"
+    );
+    assert_eq!(
+        web_attr_after(html, "data-refinel-id=\"heading\"", "data-refinel-duration"),
+        "350"
+    );
+    assert_eq!(
+        web_attr_after(html, "data-refinel-id=\"heading\"", "data-refinel-delay"),
+        "50"
+    );
+    assert_eq!(
+        web_attr_after(html, "data-refinel-id=\"heading\"", "data-refinel-loop"),
+        "once"
+    );
+    assert_eq!(
+        web_attr_after(html, "data-refinel-id=\"heading\"", "data-refinel-easing"),
+        "ease-out"
+    );
+    assert_eq!(
+        web_attr_after(
+            html,
+            "data-refinel-id=\"custom_card\"",
+            "data-refinel-animate"
+        ),
+        "custom"
+    );
+    assert_eq!(
+        web_attr_after(
+            html,
+            "data-refinel-id=\"custom_card\"",
+            "data-refinel-duration"
+        ),
+        "600"
+    );
+    assert_eq!(
+        web_attr_after(
+            html,
+            "data-refinel-id=\"custom_card\"",
+            "data-refinel-delay"
+        ),
+        "80"
+    );
+    assert_eq!(
+        web_attr_after(html, "data-refinel-id=\"custom_card\"", "data-refinel-loop"),
+        "alternate"
+    );
+    assert_eq!(
+        web_attr_after(
+            html,
+            "data-refinel-id=\"custom_card\"",
+            "data-refinel-easing"
+        ),
+        "cubic-bezier(0.33, 1, 0.68, 1)"
+    );
+
+    // Preset keyframes come from the shared core timeline definitions.
+    assert!(css.contains(
+        "@keyframes refinel-fade-in { 0% { opacity: 0; transform: translate(0px, 0px); } 100% { opacity: 1; transform: translate(0px, 0px); } }"
+    ));
+    assert!(css.contains(
+        "@keyframes refinel-slide-up { 0% { opacity: 0; transform: translate(0px, 18px); } 100% { opacity: 1; transform: translate(0px, 0px); } }"
+    ));
+    assert!(css.contains(
+        "@keyframes refinel-pulse { 0% { opacity: 1; transform: translate(0px, 0px); } 50% { opacity: 0.55; transform: translate(0px, 0px); } 100% { opacity: 1; transform: translate(0px, 0px); } }"
+    ));
+
+    let card_rule = web_css_rule(css, "[data-refinel-id=\"custom_card\"]");
+    let custom_name = web_css_value(card_rule, "animation-name");
+    assert!(
+        custom_name.starts_with("refinel-kf-"),
+        "unexpected custom keyframes name: {custom_name}"
+    );
+    assert_eq!(
+        web_attr_after(
+            html,
+            "data-refinel-id=\"custom_card\"",
+            "data-refinel-keyframes"
+        ),
+        custom_name
+    );
+    // Identical timelines share one @keyframes definition.
+    let shared_rule = web_css_rule(css, "[data-refinel-id=\"shared_motion\"]");
+    assert_eq!(web_css_value(shared_rule, "animation-name"), custom_name);
+    assert_eq!(
+        web_attr_after(
+            html,
+            "data-refinel-id=\"shared_motion\"",
+            "data-refinel-keyframes"
+        ),
+        custom_name
+    );
+    assert!(css.contains(&format!(
+        "@keyframes {custom_name} {{ 0% {{ opacity: 0; transform: translate(0px, 18px); }} 60% {{ opacity: 1; transform: translate(0px, -4px); }} 100% {{ opacity: 1; transform: translate(0px, 0px); }} }}"
+    )));
+
+    // Static custom animation: duration, delay, alternate loop, easing and fill match core.
+    assert_eq!(web_css_value(card_rule, "animation-duration"), "600ms");
+    assert_eq!(web_css_value(card_rule, "animation-delay"), "80ms");
+    assert_eq!(
+        web_css_value(card_rule, "animation-timing-function"),
+        "cubic-bezier(0.33, 1, 0.68, 1)"
+    );
+    assert_eq!(
+        web_css_value(card_rule, "animation-iteration-count"),
+        "infinite"
+    );
+    assert_eq!(web_css_value(card_rule, "animation-fill-mode"), "both");
+    assert_eq!(web_css_value(card_rule, "animation-direction"), "alternate");
+    assert_eq!(web_css_value(shared_rule, "animation-duration"), "420ms");
+    assert_eq!(web_css_value(shared_rule, "animation-iteration-count"), "1");
+    assert_eq!(web_css_value(shared_rule, "animation-fill-mode"), "both");
+    assert!(!shared_rule.contains("animation-direction"));
+
+    let heading_rule = web_css_rule(css, "[data-refinel-id=\"heading\"]");
+    assert_eq!(
+        web_css_value(heading_rule, "animation-name"),
+        "refinel-fade-in"
+    );
+    assert_eq!(web_css_value(heading_rule, "animation-duration"), "350ms");
+    assert_eq!(web_css_value(heading_rule, "animation-delay"), "50ms");
+    assert_eq!(
+        web_css_value(heading_rule, "animation-timing-function"),
+        "cubic-bezier(0.33, 1, 0.68, 1)"
+    );
+    assert_eq!(
+        web_css_value(heading_rule, "animation-iteration-count"),
+        "1"
+    );
+    assert_eq!(web_css_value(heading_rule, "animation-fill-mode"), "both");
+
+    let notice_rule = web_css_rule(css, "[data-refinel-id=\"notice\"]");
+    assert_eq!(
+        web_css_value(notice_rule, "animation-name"),
+        "refinel-slide-up"
+    );
+    assert_eq!(web_css_value(notice_rule, "animation-delay"), "40ms");
+    assert_eq!(
+        web_css_value(notice_rule, "animation-timing-function"),
+        "cubic-bezier(0.34, 1.56, 0.64, 1)"
+    );
+    assert_eq!(web_css_value(notice_rule, "animation-fill-mode"), "both");
+
+    // Dynamically rendered for/if nodes get per-node CSS and explicit JS animation styles.
+    let row_rule = web_css_rule(css, ".refinel-node-row_btn");
+    let row_name = web_css_value(row_rule, "animation-name");
+    assert!(row_name.starts_with("refinel-kf-"));
+    assert_ne!(row_name, custom_name);
+    assert_eq!(web_css_value(row_rule, "animation-duration"), "240ms");
+    assert_eq!(
+        web_css_value(row_rule, "animation-timing-function"),
+        "cubic-bezier(0.2, 0.8, 0.2, 1)"
+    );
+    assert_eq!(
+        web_css_value(row_rule, "animation-iteration-count"),
+        "infinite"
+    );
+    assert_eq!(web_css_value(row_rule, "animation-fill-mode"), "both");
+    assert!(css.contains(&format!(
+        "@keyframes {row_name} {{ 0% {{ opacity: 0.4; transform: translate(-12px, 0px); }} 100% {{ opacity: 1; transform: translate(0px, 0px); }} }}"
+    )));
+    assert_eq!(css.matches("@keyframes refinel-kf-").count(), 2);
+
+    let row_empty_rule = web_css_rule(css, ".refinel-node-row_empty");
+    assert_eq!(
+        web_css_value(row_empty_rule, "animation-name"),
+        "refinel-fade-in"
+    );
+    assert_eq!(
+        web_css_value(row_empty_rule, "animation-timing-function"),
+        "cubic-bezier(0.33, 1, 0.68, 1)"
+    );
+
+    assert!(js.contains("function renderFor_0_rowList()"));
+    assert!(js.contains(&format!(".style.animationName = \"{row_name}\";")));
+    assert!(js.contains(".style.animationName = \"refinel-fade-in\";"));
+    assert!(js.contains(".style.animationDuration = \"240ms\";"));
+    assert!(js.contains(".style.animationDelay = \"0ms\";"));
+    assert!(js.contains(".style.animationTimingFunction = \"cubic-bezier(0.2, 0.8, 0.2, 1)\";"));
+    assert!(js.contains(".style.animationTimingFunction = \"cubic-bezier(0.33, 1, 0.68, 1)\";"));
+    assert!(js.contains(".style.animationIterationCount = \"infinite\";"));
+    assert!(js.contains(".style.animationFillMode = \"both\";"));
     assert_valid_js_if_node_available(js);
 }

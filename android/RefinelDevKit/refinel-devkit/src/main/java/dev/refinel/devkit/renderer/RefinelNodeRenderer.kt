@@ -441,6 +441,7 @@ fun RefinelNodeRenderer(
             val action = actionValue(props["on-tap"])
 
             var modifier = Modifier
+                .refinelMotion(props)
                 .applySizeModifiers(props, isRoot)
                 .clip(RoundedCornerShape(radius))
             if (bg != null) {
@@ -676,6 +677,7 @@ private fun Modifier.applySizeModifiers(
     }
 }
 
+@Composable
 private fun buildContainerModifier(
     props: Map<String, ResolvedPropValue>,
     isRoot: Boolean,
@@ -683,7 +685,7 @@ private fun buildContainerModifier(
     nodeId: String,
 ): Modifier {
     val radius = numberValue(props["radius"])
-    var modifier = Modifier.applySizeModifiers(props, isRoot)
+    var modifier = Modifier.refinelMotion(props).applySizeModifiers(props, isRoot)
     if (radius != null) {
         modifier = modifier.clip(RoundedCornerShape(radius.dp))
     }
@@ -703,6 +705,7 @@ private fun buildContainerModifier(
     return modifier.testTag(nodeId)
 }
 
+@Composable
 private fun buildLeafModifier(
     props: Map<String, ResolvedPropValue>,
     isRoot: Boolean,
@@ -713,7 +716,7 @@ private fun buildLeafModifier(
     alwaysClip: Boolean,
 ): Modifier {
     val radius = numberValue(props["radius"])
-    var modifier = Modifier.applySizeModifiers(props, isRoot)
+    var modifier = Modifier.refinelMotion(props).applySizeModifiers(props, isRoot)
     when {
         radius != null -> modifier = modifier.clip(RoundedCornerShape(radius.dp))
         alwaysClip -> modifier = modifier.clip(RoundedCornerShape(0.dp))

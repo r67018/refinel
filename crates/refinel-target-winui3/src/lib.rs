@@ -6,8 +6,9 @@ use refinel_core::ast::{
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
-    CompileError, CompiledBundle, TargetCompiler, TargetId, capability_supported_on,
-    infer_expr_type, is_builtin_pure_fn, stmt_contains_async_capability, verify_app_for_target,
+    AnimationLoop, AnimationSpec, CompileError, CompiledBundle, TargetCompiler, TargetId,
+    capability_supported_on, infer_expr_type, is_builtin_pure_fn, stmt_contains_async_capability,
+    verify_app_for_target,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -80,7 +81,15 @@ pub fn compile_winui3(app: &App) -> Result<CompiledBundle, CompileError> {
         );
     }
 
-    // 4. <Screen>Page.xaml and <Screen>Page.xaml.cs for every screen
+    // 4. RefinelAnimation.cs (ONLY emitted when a screen uses animation props)
+    if app_uses_animation(app) {
+        files.insert(
+            "RefinelAnimation.cs".to_string(),
+            emit_animation_file(&app_namespace),
+        );
+    }
+
+    // 5. <Screen>Page.xaml and <Screen>Page.xaml.cs for every screen
     for screen in &app.screens {
         let page_name = screen_page_name(&screen.name)?;
         let (xaml, cs) = emit_screen_files(app, screen, &app_namespace, &page_name)?;
@@ -93,6 +102,25 @@ pub fn compile_winui3(app: &App) -> Result<CompiledBundle, CompileError> {
         files,
         permissions,
     })
+}
+
+/// The runtime animation helper is only emitted when some view node animates.
+fn app_uses_animation(app: &App) -> bool {
+    app.screens
+        .iter()
+        .any(|screen| view_uses_animation(&screen.view))
+}
+
+fn view_uses_animation(node: &ViewNode) -> bool {
+    AnimationSpec::from_view_node(node).is_some() || node.children.iter().any(view_uses_animation)
+}
+
+fn reserve_view_names(node: &ViewNode, names: &mut HashSet<String>) {
+    names.insert(xaml_name(node.id.as_deref().unwrap_or("node")));
+    names.insert(visibility_target_name(node));
+    for child in &node.children {
+        reserve_view_names(child, names);
+    }
 }
 
 fn emit_tokens_file(app: &App, namespace: &str) -> String {
@@ -116,10 +144,14 @@ fn emit_tokens_file(app: &App, namespace: &str) -> String {
     out.push_str("        }\n\n");
     out.push_str("        public static Color DynamicColor(string lightHex, string darkHex)\n");
     out.push_str("        {\n");
-    out.push_str("            bool isDark = Application.Current?.RequestedTheme == ApplicationTheme.Dark;\n");
+    out.push_str(
+        "            bool isDark = Application.Current?.RequestedTheme == ApplicationTheme.Dark;\n",
+    );
     out.push_str("            return HexColor(isDark ? darkHex : lightHex);\n");
     out.push_str("        }\n\n");
-    out.push_str("        public static SolidColorBrush DynamicBrush(string lightHex, string darkHex) =>\n");
+    out.push_str(
+        "        public static SolidColorBrush DynamicBrush(string lightHex, string darkHex) =>\n",
+    );
     out.push_str("            new SolidColorBrush(DynamicColor(lightHex, darkHex));\n\n");
     out.push_str("        public static SolidColorBrush HexBrush(string hex) =>\n");
     out.push_str("            new SolidColorBrush(HexColor(hex));\n");
@@ -218,11 +250,7 @@ fn emit_capabilities_file(
 
     let task_ty = csharp_task_type(app);
     let mut out = String::new();
-    if (has_clipboard
-        || has_biometrics
-        || has_http_get
-        || has_http_post
-        || has_http_post_json)
+    if (has_clipboard || has_biometrics || has_http_get || has_http_post || has_http_post_json)
         && !csharp_shadows_task(app)
     {
         out.push_str("using System.Threading.Tasks;\n");
@@ -240,7 +268,10 @@ fn emit_capabilities_file(
     if has_clipboard {
         out.push_str("    public static class RefinelClipboard\n");
         out.push_str("    {\n");
-        let _ = writeln!(out, "        public static {task_ty} CopyAsync(string text)");
+        let _ = writeln!(
+            out,
+            "        public static {task_ty} CopyAsync(string text)"
+        );
         out.push_str("        {\n");
         out.push_str("            var dataPackage = new DataPackage();\n");
         out.push_str("            dataPackage.SetText(text);\n");
@@ -307,7 +338,9 @@ fn emit_capabilities_file(
         out.push_str("        private static RefinelResult<HttpResponse, HttpError> ToResponse(\n");
         out.push_str("            System.Net.Http.HttpResponseMessage response, string body)\n");
         out.push_str("        {\n");
-        out.push_str("            var headers = new System.Collections.Generic.List<HttpHeader>();\n");
+        out.push_str(
+            "            var headers = new System.Collections.Generic.List<HttpHeader>();\n",
+        );
         out.push_str("            foreach (var header in response.Headers)\n");
         out.push_str("            {\n");
         out.push_str("                foreach (var value in header.Value)\n");
@@ -323,7 +356,9 @@ fn emit_capabilities_file(
         out.push_str("                }\n");
         out.push_str("            }\n");
         out.push_str("            return new RefinelResult<HttpResponse, HttpError>.Ok(\n");
-        out.push_str("                new HttpResponse((int)response.StatusCode, headers, body));\n");
+        out.push_str(
+            "                new HttpResponse((int)response.StatusCode, headers, body));\n",
+        );
         out.push_str("        }\n");
         out.push_str("        private static void ApplyHeaders(\n");
         out.push_str("            System.Net.Http.HttpRequestMessage request,\n");
@@ -363,7 +398,9 @@ fn emit_capabilities_file(
             out.push_str("                using var request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, uri);\n");
             out.push_str("                ApplyHeaders(request, headers);\n");
             out.push_str("                using var response = await Client.SendAsync(request);\n");
-            out.push_str("                var body = await response.Content.ReadAsStringAsync();\n");
+            out.push_str(
+                "                var body = await response.Content.ReadAsStringAsync();\n",
+            );
             out.push_str("                return ToResponse(response, body);\n");
             out.push_str("            }\n");
             out.push_str("            catch (System.Exception error)\n");
@@ -392,7 +429,9 @@ fn emit_capabilities_file(
             out.push_str("                request.Content = new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, \"text/plain\");\n");
             out.push_str("                ApplyHeaders(request, headers);\n");
             out.push_str("                using var response = await Client.SendAsync(request);\n");
-            out.push_str("                var responseBody = await response.Content.ReadAsStringAsync();\n");
+            out.push_str(
+                "                var responseBody = await response.Content.ReadAsStringAsync();\n",
+            );
             out.push_str("                return ToResponse(response, responseBody);\n");
             out.push_str("            }\n");
             out.push_str("            catch (System.Exception error)\n");
@@ -421,7 +460,9 @@ fn emit_capabilities_file(
             out.push_str("                request.Content = new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, \"application/json\");\n");
             out.push_str("                ApplyHeaders(request, headers);\n");
             out.push_str("                using var response = await Client.SendAsync(request);\n");
-            out.push_str("                var responseBody = await response.Content.ReadAsStringAsync();\n");
+            out.push_str(
+                "                var responseBody = await response.Content.ReadAsStringAsync();\n",
+            );
             out.push_str("                return ToResponse(response, responseBody);\n");
             out.push_str("            }\n");
             out.push_str("            catch (System.Exception error)\n");
@@ -435,6 +476,238 @@ fn emit_capabilities_file(
 
     out.push_str("}\n");
     Ok((out, permissions))
+}
+
+/// Emits the C# runtime that turns core keyframe specs into WinUI Storyboards.
+///
+/// Every animated node (static XAML or dynamically rebuilt) shares this helper so
+/// opacity and translate X/Y timelines, per-segment cubic-bezier easing, delay,
+/// and once/infinite/alternate loops behave identically.
+fn emit_animation_file(namespace: &str) -> String {
+    let mut out = String::new();
+    out.push_str("using System;\n");
+    out.push_str("using Microsoft.UI.Xaml;\n");
+    out.push_str("using Microsoft.UI.Xaml.Media;\n");
+    out.push_str("using Microsoft.UI.Xaml.Media.Animation;\n");
+    out.push_str("using Windows.Foundation;\n\n");
+    let _ = writeln!(out, "namespace {namespace}");
+    out.push_str("{\n");
+    out.push_str("    public enum RefinelAnimationLoop\n");
+    out.push_str("    {\n");
+    out.push_str("        Once,\n");
+    out.push_str("        Infinite,\n");
+    out.push_str("        Alternate,\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public readonly struct RefinelCubicBezier\n");
+    out.push_str("    {\n");
+    out.push_str("        public RefinelCubicBezier(double x1, double y1, double x2, double y2)\n");
+    out.push_str("        {\n");
+    out.push_str("            X1 = x1;\n");
+    out.push_str("            Y1 = y1;\n");
+    out.push_str("            X2 = x2;\n");
+    out.push_str("            Y2 = y2;\n");
+    out.push_str("        }\n\n");
+    out.push_str("        public double X1 { get; }\n");
+    out.push_str("        public double Y1 { get; }\n");
+    out.push_str("        public double X2 { get; }\n");
+    out.push_str("        public double Y2 { get; }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public readonly struct RefinelKeyframe\n");
+    out.push_str("    {\n");
+    out.push_str(
+        "        public RefinelKeyframe(double atPercent, double opacity, double x, double y)\n",
+    );
+    out.push_str("        {\n");
+    out.push_str("            AtPercent = atPercent;\n");
+    out.push_str("            Opacity = opacity;\n");
+    out.push_str("            X = x;\n");
+    out.push_str("            Y = y;\n");
+    out.push_str("        }\n\n");
+    out.push_str("        public double AtPercent { get; }\n");
+    out.push_str("        public double Opacity { get; }\n");
+    out.push_str("        public double X { get; }\n");
+    out.push_str("        public double Y { get; }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public sealed class RefinelAnimationSpec\n");
+    out.push_str("    {\n");
+    out.push_str("        public RefinelAnimationSpec(\n");
+    out.push_str("            double durationMs,\n");
+    out.push_str("            double delayMs,\n");
+    out.push_str("            RefinelAnimationLoop loop,\n");
+    out.push_str("            RefinelCubicBezier easing,\n");
+    out.push_str("            RefinelKeyframe[] keyframes)\n");
+    out.push_str("        {\n");
+    out.push_str("            DurationMs = durationMs;\n");
+    out.push_str("            DelayMs = delayMs;\n");
+    out.push_str("            Loop = loop;\n");
+    out.push_str("            Easing = easing;\n");
+    out.push_str("            Keyframes = keyframes;\n");
+    out.push_str("        }\n\n");
+    out.push_str("        public double DurationMs { get; }\n");
+    out.push_str("        public double DelayMs { get; }\n");
+    out.push_str("        public RefinelAnimationLoop Loop { get; }\n");
+    out.push_str("        public RefinelCubicBezier Easing { get; }\n");
+    out.push_str("        public RefinelKeyframe[] Keyframes { get; }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static class RefinelAnimation\n");
+    out.push_str("    {\n");
+    out.push_str(
+        "        public static void Play(FrameworkElement element, RefinelAnimationSpec spec)\n",
+    );
+    out.push_str("        {\n");
+    out.push_str("            if (spec.Keyframes.Length == 0)\n");
+    out.push_str("            {\n");
+    out.push_str("                return;\n");
+    out.push_str("            }\n\n");
+    out.push_str("            var first = spec.Keyframes[0];\n");
+    out.push_str("            bool animateOpacity = false;\n");
+    out.push_str("            bool animateX = false;\n");
+    out.push_str("            bool animateY = false;\n");
+    out.push_str("            foreach (var keyframe in spec.Keyframes)\n");
+    out.push_str("            {\n");
+    out.push_str(
+        "                animateOpacity |= Math.Abs(keyframe.Opacity - first.Opacity) > 1e-6;\n",
+    );
+    out.push_str("                animateX |= Math.Abs(keyframe.X - first.X) > 1e-6;\n");
+    out.push_str("                animateY |= Math.Abs(keyframe.Y - first.Y) > 1e-6;\n");
+    out.push_str("            }\n\n");
+    out.push_str(
+        "            bool hasOpacity = animateOpacity || Math.Abs(first.Opacity - 1.0) > 1e-6;\n",
+    );
+    out.push_str("            bool hasTranslate = animateX || animateY || Math.Abs(first.X) > 1e-6 || Math.Abs(first.Y) > 1e-6;\n");
+    out.push_str("            if (hasOpacity)\n");
+    out.push_str("            {\n");
+    out.push_str("                element.Opacity = first.Opacity;\n");
+    out.push_str("            }\n");
+    out.push_str("            if (hasTranslate)\n");
+    out.push_str("            {\n");
+    out.push_str("                if (element.RenderTransform is TranslateTransform existing)\n");
+    out.push_str("                {\n");
+    out.push_str("                    existing.X = first.X;\n");
+    out.push_str("                    existing.Y = first.Y;\n");
+    out.push_str("                }\n");
+    out.push_str("                else\n");
+    out.push_str("                {\n");
+    out.push_str("                    element.RenderTransform = new TranslateTransform { X = first.X, Y = first.Y };\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
+    out.push_str("            if (!animateOpacity && !animateX && !animateY)\n");
+    out.push_str("            {\n");
+    out.push_str("                return;\n");
+    out.push_str("            }\n\n");
+    out.push_str("            var storyboard = new Storyboard\n");
+    out.push_str("            {\n");
+    out.push_str("                FillBehavior = FillBehavior.HoldEnd,\n");
+    out.push_str("            };\n");
+    out.push_str("            if (spec.DelayMs > 0)\n");
+    out.push_str("            {\n");
+    out.push_str(
+        "                storyboard.BeginTime = TimeSpan.FromMilliseconds(spec.DelayMs);\n",
+    );
+    out.push_str("            }\n");
+    out.push_str("            if (spec.Loop == RefinelAnimationLoop.Infinite)\n");
+    out.push_str("            {\n");
+    out.push_str("                storyboard.RepeatBehavior = new RepeatBehavior { Type = RepeatBehaviorType.Forever };\n");
+    out.push_str("            }\n");
+    out.push_str("            else if (spec.Loop == RefinelAnimationLoop.Alternate)\n");
+    out.push_str("            {\n");
+    out.push_str("                storyboard.AutoReverse = true;\n");
+    out.push_str("                storyboard.RepeatBehavior = new RepeatBehavior { Type = RepeatBehaviorType.Forever };\n");
+    out.push_str("            }\n\n");
+    out.push_str("            if (animateOpacity)\n");
+    out.push_str("            {\n");
+    out.push_str(
+        "                var opacity = CreateKeyFrames(spec, keyframe => keyframe.Opacity);\n",
+    );
+    out.push_str("                Storyboard.SetTarget(opacity, element);\n");
+    out.push_str("                Storyboard.SetTargetProperty(opacity, \"Opacity\");\n");
+    out.push_str("                storyboard.Children.Add(opacity);\n");
+    out.push_str("            }\n");
+    out.push_str("            if (animateX || animateY)\n");
+    out.push_str("            {\n");
+    out.push_str("                if (element.RenderTransform is TranslateTransform transform)\n");
+    out.push_str("                {\n");
+    out.push_str("                    if (animateX)\n");
+    out.push_str("                    {\n");
+    out.push_str(
+        "                        var translateX = CreateKeyFrames(spec, keyframe => keyframe.X);\n",
+    );
+    out.push_str("                        Storyboard.SetTarget(translateX, transform);\n");
+    out.push_str("                        Storyboard.SetTargetProperty(translateX, \"X\");\n");
+    out.push_str("                        storyboard.Children.Add(translateX);\n");
+    out.push_str("                    }\n");
+    out.push_str("                    if (animateY)\n");
+    out.push_str("                    {\n");
+    out.push_str(
+        "                        var translateY = CreateKeyFrames(spec, keyframe => keyframe.Y);\n",
+    );
+    out.push_str("                        Storyboard.SetTarget(translateY, transform);\n");
+    out.push_str("                        Storyboard.SetTargetProperty(translateY, \"Y\");\n");
+    out.push_str("                        storyboard.Children.Add(translateY);\n");
+    out.push_str("                    }\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n\n");
+    out.push_str("            bool started = false;\n");
+    out.push_str("            void OnLoaded(object sender, RoutedEventArgs e)\n");
+    out.push_str("            {\n");
+    out.push_str("                if (!started)\n");
+    out.push_str("                {\n");
+    out.push_str("                    started = true;\n");
+    out.push_str("                    storyboard.Begin();\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
+    out.push_str("            void OnUnloaded(object sender, RoutedEventArgs e)\n");
+    out.push_str("            {\n");
+    out.push_str("                if (started)\n");
+    out.push_str("                {\n");
+    out.push_str("                    started = false;\n");
+    out.push_str("                    storyboard.Stop();\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
+    out.push_str("            element.Loaded += OnLoaded;\n");
+    out.push_str("            element.Unloaded += OnUnloaded;\n");
+    out.push_str("            if (element.IsLoaded)\n");
+    out.push_str("            {\n");
+    out.push_str("                started = true;\n");
+    out.push_str("                storyboard.Begin();\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n\n");
+    out.push_str("        private static DoubleAnimationUsingKeyFrames CreateKeyFrames(\n");
+    out.push_str("            RefinelAnimationSpec spec,\n");
+    out.push_str("            Func<RefinelKeyframe, double> select)\n");
+    out.push_str("        {\n");
+    out.push_str("            var animation = new DoubleAnimationUsingKeyFrames\n");
+    out.push_str("            {\n");
+    out.push_str(
+        "                Duration = new Duration(TimeSpan.FromMilliseconds(spec.DurationMs)),\n",
+    );
+    out.push_str("                EnableDependentAnimation = true,\n");
+    out.push_str("            };\n");
+    out.push_str("            foreach (var keyframe in spec.Keyframes)\n");
+    out.push_str("            {\n");
+    out.push_str(
+        "                double keyTimeMs = spec.DurationMs * keyframe.AtPercent / 100.0;\n",
+    );
+    out.push_str("                animation.KeyFrames.Add(new SplineDoubleKeyFrame\n");
+    out.push_str("                {\n");
+    out.push_str("                    KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(keyTimeMs)),\n");
+    out.push_str("                    Value = select(keyframe),\n");
+    out.push_str("                    KeySpline = new KeySpline\n");
+    out.push_str("                    {\n");
+    out.push_str(
+        "                        ControlPoint1 = new Point(spec.Easing.X1, spec.Easing.Y1),\n",
+    );
+    out.push_str(
+        "                        ControlPoint2 = new Point(spec.Easing.X2, spec.Easing.Y2),\n",
+    );
+    out.push_str("                    },\n");
+    out.push_str("                });\n");
+    out.push_str("            }\n");
+    out.push_str("            return animation;\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -498,7 +771,9 @@ fn emit_logic_file(app: &App, namespace: &str) -> Result<String, CompileError> {
     out.push_str("            if (string.IsNullOrEmpty(sep))\n");
     out.push_str("            {\n");
     out.push_str("                var parts = new List<string> { \"\" };\n");
-    out.push_str("                foreach (var rune in s.EnumerateRunes()) parts.Add(rune.ToString());\n");
+    out.push_str(
+        "                foreach (var rune in s.EnumerateRunes()) parts.Add(rune.ToString());\n",
+    );
     out.push_str("                parts.Add(\"\");\n");
     out.push_str("                return parts;\n");
     out.push_str("            }\n");
@@ -508,13 +783,17 @@ fn emit_logic_file(app: &App, namespace: &str) -> Result<String, CompileError> {
     out.push_str("        {\n");
     out.push_str("            if (int.TryParse(s.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v))\n");
     out.push_str("                return new RefinelResult<int, string>.Ok(v);\n");
-    out.push_str("            return new RefinelResult<int, string>.Err($\"invalid integer: {s}\");\n");
+    out.push_str(
+        "            return new RefinelResult<int, string>.Err($\"invalid integer: {s}\");\n",
+    );
     out.push_str("        }\n\n");
     out.push_str("        public static RefinelResult<double, string> ParseFloat(string s)\n");
     out.push_str("        {\n");
     out.push_str("            if (double.TryParse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && double.IsFinite(v))\n");
     out.push_str("                return new RefinelResult<double, string>.Ok(v);\n");
-    out.push_str("            return new RefinelResult<double, string>.Err($\"invalid float: {s}\");\n");
+    out.push_str(
+        "            return new RefinelResult<double, string>.Err($\"invalid float: {s}\");\n",
+    );
     out.push_str("        }\n\n");
     out.push_str("        public static RefinelOption<T> First<T>(List<T> xs) =>\n");
     out.push_str("            xs.Count == 0 ? new RefinelOption<T>.None() : new RefinelOption<T>.Some(xs[0]);\n\n");
@@ -523,7 +802,9 @@ fn emit_logic_file(app: &App, namespace: &str) -> Result<String, CompileError> {
     out.push_str("        public static RefinelOption<T> Nth<T>(List<T> xs, int idx) =>\n");
     out.push_str("            idx >= 0 && idx < xs.Count ? new RefinelOption<T>.Some(xs[idx]) : new RefinelOption<T>.None();\n\n");
     out.push_str("        public static bool Contains<T>(List<T> xs, T item) => xs.Any(x => DeepEquals(x, item));\n\n");
-    out.push_str("        public static RefinelOption<T> Find<T>(List<T> xs, Func<T, bool> pred)\n");
+    out.push_str(
+        "        public static RefinelOption<T> Find<T>(List<T> xs, Func<T, bool> pred)\n",
+    );
     out.push_str("        {\n");
     out.push_str("            foreach (var item in xs) { if (pred(item)) return new RefinelOption<T>.Some(item); }\n");
     out.push_str("            return new RefinelOption<T>.None();\n");
@@ -554,15 +835,21 @@ fn emit_logic_file(app: &App, namespace: &str) -> Result<String, CompileError> {
     out.push_str("            typeof(K) == typeof(string) ? (IComparer<K>)(object)StringComparer.Ordinal : Comparer<K>.Default;\n\n");
     out.push_str("        public static List<T> SortBy<T, K>(List<T> xs, Func<T, K> keyFn) =>\n");
     out.push_str("            xs.OrderBy(keyFn, SortComparer<K>()).ToList();\n\n");
-    out.push_str("        public static List<T> SortByDesc<T, K>(List<T> xs, Func<T, K> keyFn) =>\n");
+    out.push_str(
+        "        public static List<T> SortByDesc<T, K>(List<T> xs, Func<T, K> keyFn) =>\n",
+    );
     out.push_str("            xs.OrderByDescending(keyFn, SortComparer<K>()).ToList();\n\n");
-    out.push_str("        public static T OptionUnwrapOr<T>(RefinelOption<T> opt, T fallback) =>\n");
+    out.push_str(
+        "        public static T OptionUnwrapOr<T>(RefinelOption<T> opt, T fallback) =>\n",
+    );
     out.push_str("            opt is RefinelOption<T>.Some s ? s.Value : fallback;\n\n");
     out.push_str("        public static RefinelOption<U> OptionMap<T, U>(RefinelOption<T> opt, Func<T, U> f) =>\n");
     out.push_str("            opt is RefinelOption<T>.Some s ? new RefinelOption<U>.Some(f(s.Value)) : new RefinelOption<U>.None();\n\n");
     out.push_str("        public static RefinelOption<U> OptionAndThen<T, U>(RefinelOption<T> opt, Func<T, RefinelOption<U>> f) =>\n");
     out.push_str("            opt is RefinelOption<T>.Some s ? f(s.Value) : new RefinelOption<U>.None();\n\n");
-    out.push_str("        public static T ResultUnwrapOr<T, E>(RefinelResult<T, E> res, T fallback) =>\n");
+    out.push_str(
+        "        public static T ResultUnwrapOr<T, E>(RefinelResult<T, E> res, T fallback) =>\n",
+    );
     out.push_str("            res is RefinelResult<T, E>.Ok ok ? ok.Value : fallback;\n\n");
     out.push_str("        public static RefinelResult<U, E> ResultMapOk<T, E, U>(RefinelResult<T, E> res, Func<T, U> f) =>\n");
     out.push_str("            res is RefinelResult<T, E>.Ok ok ? new RefinelResult<U, E>.Ok(f(ok.Value)) : new RefinelResult<U, E>.Err(((RefinelResult<T, E>.Err)res).Value);\n\n");
@@ -620,7 +907,11 @@ fn emit_csharp_record(out: &mut String, rec: &RecordDecl) {
         .map(|f| format!("{} {}", csharp_type(&f.ty), pascal_case(&f.name)))
         .collect();
     if rec.fields.iter().any(|f| type_contains_list(&f.ty)) {
-        let _ = writeln!(out, "    public sealed record {name}({})", params.join(", "));
+        let _ = writeln!(
+            out,
+            "    public sealed record {name}({})",
+            params.join(", ")
+        );
         out.push_str("    {\n");
         let checks: Vec<String> = rec
             .fields
@@ -638,7 +929,11 @@ fn emit_csharp_record(out: &mut String, rec: &RecordDecl) {
         out.push_str("        public override int GetHashCode() => 0;\n");
         out.push_str("    }\n");
     } else {
-        let _ = writeln!(out, "    public sealed record {name}({});", params.join(", "));
+        let _ = writeln!(
+            out,
+            "    public sealed record {name}({});",
+            params.join(", ")
+        );
     }
 }
 
@@ -735,6 +1030,87 @@ struct ForRebuildHelper {
     code: String,
 }
 
+/// Page-level `RefinelAnimationSpec` fields registered for animated nodes.
+struct MotionSpecField {
+    name: String,
+    initializer: String,
+}
+
+#[derive(Default)]
+struct MotionRegistry {
+    specs: Vec<MotionSpecField>,
+    names: HashSet<String>,
+}
+
+impl MotionRegistry {
+    fn register(&mut self, node: &ViewNode, spec: &AnimationSpec) -> String {
+        let base = format!(
+            "_anim{}",
+            pascal_case(&xaml_name(node.id.as_deref().unwrap_or("node")))
+        );
+        let mut name = base.clone();
+        let mut suffix = 2usize;
+        while !self.names.insert(name.clone()) {
+            name = format!("{base}{suffix}");
+            suffix += 1;
+        }
+        self.specs.push(MotionSpecField {
+            name: name.clone(),
+            initializer: format_motion_spec_initializer(spec),
+        });
+        name
+    }
+}
+
+/// Resolves the core timing model (timeline, easing curve, duration, delay, loop)
+/// into a deterministic C# spec initializer.
+fn format_motion_spec_initializer(spec: &AnimationSpec) -> String {
+    let loop_name = match spec.loop_mode {
+        AnimationLoop::Once => "Once",
+        AnimationLoop::Infinite => "Infinite",
+        AnimationLoop::Alternate => "Alternate",
+    };
+    let curve = spec.easing_curve();
+    let mut out = String::from("new RefinelAnimationSpec(\n");
+    let _ = writeln!(
+        out,
+        "            durationMs: {},",
+        format_number(f64::from(spec.duration_ms))
+    );
+    let _ = writeln!(
+        out,
+        "            delayMs: {},",
+        format_number(f64::from(spec.delay_ms))
+    );
+    let _ = writeln!(out, "            loop: RefinelAnimationLoop.{loop_name},");
+    let _ = writeln!(
+        out,
+        "            easing: new RefinelCubicBezier({}, {}, {}, {}),",
+        format_number(f64::from(curve.x1)),
+        format_number(f64::from(curve.y1)),
+        format_number(f64::from(curve.x2)),
+        format_number(f64::from(curve.y2))
+    );
+    out.push_str("            keyframes: new[]\n            {\n");
+    for keyframe in spec.timeline() {
+        let _ = writeln!(
+            out,
+            "                new RefinelKeyframe({}, {}, {}, {}),",
+            format_number(f64::from(keyframe.at_percent)),
+            format_number(f64::from(keyframe.opacity)),
+            format_number(f64::from(keyframe.x)),
+            format_number(f64::from(keyframe.y))
+        );
+    }
+    out.push_str("            })");
+    out
+}
+
+struct MotionCall {
+    target: String,
+    spec: String,
+}
+
 struct ScreenCodegen<'a> {
     app: &'a App,
     screen: &'a Screen,
@@ -745,6 +1121,8 @@ struct ScreenCodegen<'a> {
     text_handlers: Vec<TextChangedHandler>,
     key_down_handlers: Vec<KeyDownHandler>,
     for_rebuilds: Vec<ForRebuildHelper>,
+    motions: MotionRegistry,
+    static_motion_calls: Vec<MotionCall>,
     uses_xaml_media: bool,
     uses_xaml_input: bool,
     uses_ui_text: bool,
@@ -755,6 +1133,7 @@ struct DynamicCodegen<'a> {
     app: &'a App,
     screen: &'a Screen,
     actions: &'a HashMap<&'a str, &'a ActionDecl>,
+    motions: &'a mut MotionRegistry,
     var_counter: usize,
     uses_xaml_media: bool,
     uses_xaml_input: bool,
@@ -786,6 +1165,12 @@ fn emit_screen_files(
         .map(|a| (a.name.as_str(), a))
         .collect();
 
+    let mut motions = MotionRegistry::default();
+    for st in &screen.states {
+        motions.names.insert(csharp_state_field(&st.name));
+    }
+    reserve_view_names(&screen.view, &mut motions.names);
+
     let mut ctx = ScreenCodegen {
         app,
         screen,
@@ -796,6 +1181,8 @@ fn emit_screen_files(
         text_handlers: Vec::new(),
         key_down_handlers: Vec::new(),
         for_rebuilds: Vec::new(),
+        motions,
+        static_motion_calls: Vec::new(),
         uses_xaml_media: false,
         uses_xaml_input: false,
         uses_ui_text: false,
@@ -864,14 +1251,26 @@ fn emit_page_resources(xaml: &mut String, app: &App) {
     xaml.push_str("                    <Setter.Value>\n");
     xaml.push_str("                        <ControlTemplate TargetType=\"Button\">\n");
     xaml.push_str("                            <Border x:Name=\"RootBorder\"\n");
-    xaml.push_str("                                    Background=\"{TemplateBinding Background}\"\n");
-    xaml.push_str("                                    BorderBrush=\"{TemplateBinding BorderBrush}\"\n");
+    xaml.push_str(
+        "                                    Background=\"{TemplateBinding Background}\"\n",
+    );
+    xaml.push_str(
+        "                                    BorderBrush=\"{TemplateBinding BorderBrush}\"\n",
+    );
     xaml.push_str("                                    BorderThickness=\"0\"\n");
-    xaml.push_str("                                    CornerRadius=\"{TemplateBinding CornerRadius}\"\n");
+    xaml.push_str(
+        "                                    CornerRadius=\"{TemplateBinding CornerRadius}\"\n",
+    );
     xaml.push_str("                                    Padding=\"{TemplateBinding Padding}\">\n");
-    xaml.push_str("                                <ContentPresenter HorizontalAlignment=\"Center\"\n");
-    xaml.push_str("                                                  VerticalAlignment=\"Center\"\n");
-    xaml.push_str("                                                  Content=\"{TemplateBinding Content}\"\n");
+    xaml.push_str(
+        "                                <ContentPresenter HorizontalAlignment=\"Center\"\n",
+    );
+    xaml.push_str(
+        "                                                  VerticalAlignment=\"Center\"\n",
+    );
+    xaml.push_str(
+        "                                                  Content=\"{TemplateBinding Content}\"\n",
+    );
     xaml.push_str("                                                  ContentTemplate=\"{TemplateBinding ContentTemplate}\" />\n");
     xaml.push_str("                            </Border>\n");
     xaml.push_str("                        </ControlTemplate>\n");
@@ -880,7 +1279,9 @@ fn emit_page_resources(xaml: &mut String, app: &App) {
     xaml.push_str("            </Style>\n");
 
     // Minimal unstyled TextBox template (zero default WinUI chrome)
-    xaml.push_str("            <Style x:Key=\"RefinelPlainTextBoxStyle\" TargetType=\"TextBox\">\n");
+    xaml.push_str(
+        "            <Style x:Key=\"RefinelPlainTextBoxStyle\" TargetType=\"TextBox\">\n",
+    );
     xaml.push_str("                <Setter Property=\"Background\" Value=\"Transparent\" />\n");
     xaml.push_str("                <Setter Property=\"BorderBrush\" Value=\"Transparent\" />\n");
     xaml.push_str("                <Setter Property=\"BorderThickness\" Value=\"0\" />\n");
@@ -890,15 +1291,25 @@ fn emit_page_resources(xaml: &mut String, app: &App) {
     xaml.push_str("                    <Setter.Value>\n");
     xaml.push_str("                        <ControlTemplate TargetType=\"TextBox\">\n");
     xaml.push_str("                            <Border x:Name=\"BorderElement\"\n");
-    xaml.push_str("                                    Background=\"{TemplateBinding Background}\"\n");
-    xaml.push_str("                                    BorderBrush=\"{TemplateBinding BorderBrush}\"\n");
+    xaml.push_str(
+        "                                    Background=\"{TemplateBinding Background}\"\n",
+    );
+    xaml.push_str(
+        "                                    BorderBrush=\"{TemplateBinding BorderBrush}\"\n",
+    );
     xaml.push_str("                                    BorderThickness=\"0\"\n");
-    xaml.push_str("                                    CornerRadius=\"{TemplateBinding CornerRadius}\"\n");
+    xaml.push_str(
+        "                                    CornerRadius=\"{TemplateBinding CornerRadius}\"\n",
+    );
     xaml.push_str("                                    Padding=\"{TemplateBinding Padding}\">\n");
     xaml.push_str("                                <Grid>\n");
     xaml.push_str("                                    <ScrollViewer x:Name=\"ContentElement\"\n");
-    xaml.push_str("                                                  HorizontalScrollMode=\"Auto\"\n");
-    xaml.push_str("                                                  VerticalScrollMode=\"Disabled\"\n");
+    xaml.push_str(
+        "                                                  HorizontalScrollMode=\"Auto\"\n",
+    );
+    xaml.push_str(
+        "                                                  VerticalScrollMode=\"Disabled\"\n",
+    );
     xaml.push_str("                                                  IsTabStop=\"False\" />\n");
     xaml.push_str("                                    <TextBlock x:Name=\"PlaceholderTextContentPresenter\"\n");
     xaml.push_str("                                               Text=\"{TemplateBinding PlaceholderText}\"\n");
@@ -971,7 +1382,10 @@ fn emit_xaml_node(
                 dynamic_gap = Some(code);
             }
             let padding = resolve_static_dimension(ctx.app, node.prop("padding"))?;
-            attrs.push(format!("Padding=\"{}\"", padding.unwrap_or_else(|| "0".to_string())));
+            attrs.push(format!(
+                "Padding=\"{}\"",
+                padding.unwrap_or_else(|| "0".to_string())
+            ));
             if let Some(margin) = resolve_static_dimension(ctx.app, node.prop("margin"))? {
                 attrs.push(format!("Margin=\"{margin}\""));
             }
@@ -1028,7 +1442,10 @@ fn emit_xaml_node(
                 dynamic_gap = Some(code);
             }
             let padding = resolve_static_dimension(ctx.app, node.prop("padding"))?;
-            attrs.push(format!("Padding=\"{}\"", padding.unwrap_or_else(|| "0".to_string())));
+            attrs.push(format!(
+                "Padding=\"{}\"",
+                padding.unwrap_or_else(|| "0".to_string())
+            ));
             if let Some(margin) = resolve_static_dimension(ctx.app, node.prop("margin"))? {
                 attrs.push(format!("Margin=\"{margin}\""));
             }
@@ -1063,7 +1480,10 @@ fn emit_xaml_node(
         ViewKind::Box => {
             let mut attrs = vec![format!("x:Name=\"{x_name}\"")];
             let padding = resolve_static_dimension(ctx.app, node.prop("padding"))?;
-            attrs.push(format!("Padding=\"{}\"", padding.unwrap_or_else(|| "0".to_string())));
+            attrs.push(format!(
+                "Padding=\"{}\"",
+                padding.unwrap_or_else(|| "0".to_string())
+            ));
             if let Some(margin) = resolve_static_dimension(ctx.app, node.prop("margin"))? {
                 attrs.push(format!("Margin=\"{margin}\""));
             }
@@ -1196,8 +1616,10 @@ fn emit_xaml_node(
                             xaml,
                             "{pad}    <StackPanel Orientation=\"Horizontal\" Spacing=\"6\" VerticalAlignment=\"Center\">"
                         );
-                        let _ = writeln!(xaml, "{pad}        <FontIcon {} />", icon_attrs.join(" "));
-                        let _ = writeln!(xaml, "{pad}        <TextBlock {} />", text_attrs.join(" "));
+                        let _ =
+                            writeln!(xaml, "{pad}        <FontIcon {} />", icon_attrs.join(" "));
+                        let _ =
+                            writeln!(xaml, "{pad}        <TextBlock {} />", text_attrs.join(" "));
                         let _ = writeln!(xaml, "{pad}    </StackPanel>");
                     }
                 } else {
@@ -1207,10 +1629,13 @@ fn emit_xaml_node(
             } else if let Some(icon_name) = icon_opt {
                 let glyph = winui_fluent_glyph(icon_name).unwrap_or("&#xE946;");
                 let container_name = format!("{x_name}_container");
-                                let mut row_attrs = vec![
+                let mut row_attrs = vec![
                     format!("x:Name=\"{container_name}\""),
                     "Orientation=\"Horizontal\"".to_string(),
-                    format!("Spacing=\"{}\"", if is_empty_static_text { "0" } else { "6" }),
+                    format!(
+                        "Spacing=\"{}\"",
+                        if is_empty_static_text { "0" } else { "6" }
+                    ),
                 ];
                 if !is_root {
                     row_attrs.push("VerticalAlignment=\"Center\"".to_string());
@@ -1364,7 +1789,7 @@ fn emit_xaml_node(
             }
 
             if let Some(icon_name) = icon_opt {
-                                let _ = writeln!(xaml, "{pad}<Button {}>", attrs.join(" "));
+                let _ = writeln!(xaml, "{pad}<Button {}>", attrs.join(" "));
                 if is_empty_static_label {
                     let _ = writeln!(
                         xaml,
@@ -1395,9 +1820,9 @@ fn emit_xaml_node(
             }
         }
         ViewKind::TextField => {
-            let bind_prop = node
-                .prop("bind")
-                .ok_or_else(|| CompileError::Internal("text-field node missing :bind".to_string()))?;
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("text-field node missing :bind".to_string())
+            })?;
             let state_field = match &bind_prop.value {
                 PropValue::StateBind { name } => csharp_state_field(name),
                 _ => {
@@ -1507,10 +1932,9 @@ fn emit_xaml_node(
             let _ = writeln!(xaml, "{pad}<TextBox {} />", attrs.join(" "));
         }
         ViewKind::If => {
-            let cond = node
-                .condition
-                .as_ref()
-                .ok_or_else(|| CompileError::Internal("if view node missing condition".to_string()))?;
+            let cond = node.condition.as_ref().ok_or_else(|| {
+                CompileError::Internal("if view node missing condition".to_string())
+            })?;
             let cond_code = emit_expr(
                 cond,
                 &ctx.state_types,
@@ -1523,7 +1947,8 @@ fn emit_xaml_node(
             let else_target = visibility_target_name(&node.children[1]);
             let cond_var = format!("cond{}", pascal_case(&x_name));
 
-            ctx.ui_updates.push(format!("bool {cond_var} = {cond_code};"));
+            ctx.ui_updates
+                .push(format!("bool {cond_var} = {cond_code};"));
             ctx.ui_updates.push(format!(
                 "{then_target}.Visibility = {cond_var} ? Visibility.Visible : Visibility.Collapsed;"
             ));
@@ -1532,8 +1957,22 @@ fn emit_xaml_node(
             ));
 
             let _ = writeln!(xaml, "{pad}<Grid x:Name=\"{x_name}\">");
-            emit_xaml_node(xaml, ctx, &node.children[0], parent_layout, indent + 1, is_root)?;
-            emit_xaml_node(xaml, ctx, &node.children[1], parent_layout, indent + 1, is_root)?;
+            emit_xaml_node(
+                xaml,
+                ctx,
+                &node.children[0],
+                parent_layout,
+                indent + 1,
+                is_root,
+            )?;
+            emit_xaml_node(
+                xaml,
+                ctx,
+                &node.children[1],
+                parent_layout,
+                indent + 1,
+                is_root,
+            )?;
             let _ = writeln!(xaml, "{pad}</Grid>");
         }
         ViewKind::For => {
@@ -1549,13 +1988,18 @@ fn emit_xaml_node(
             let _ = writeln!(xaml, "{pad}<StackPanel {} />", attrs.join(" "));
 
             if let Some(ref dyn_gap) = parent_layout.dynamic_spacing_expr {
-                ctx.ui_updates.push(format!("{x_name}.Spacing = {dyn_gap};"));
+                ctx.ui_updates
+                    .push(format!("{x_name}.Spacing = {dyn_gap};"));
             }
 
             let base_method = format!("Rebuild{}", pascal_case(&x_name));
             let mut method_name = base_method.clone();
             let mut suffix_idx = 2usize;
-            while ctx.for_rebuilds.iter().any(|h| h.method_name == method_name) {
+            while ctx
+                .for_rebuilds
+                .iter()
+                .any(|h| h.method_name == method_name)
+            {
                 method_name = format!("{base_method}{suffix_idx}");
                 suffix_idx += 1;
             }
@@ -1565,6 +2009,7 @@ fn emit_xaml_node(
                 app: ctx.app,
                 screen: ctx.screen,
                 actions: &ctx.actions,
+                motions: &mut ctx.motions,
                 var_counter: 0,
                 uses_xaml_media: false,
                 uses_xaml_input: false,
@@ -1588,8 +2033,19 @@ fn emit_xaml_node(
             ctx.uses_xaml_input |= dctx.uses_xaml_input;
             ctx.uses_ui_text |= dctx.uses_ui_text;
             ctx.has_dynamic_text_field |= dctx.has_text_field;
-            ctx.for_rebuilds.push(ForRebuildHelper { method_name, code });
+            ctx.for_rebuilds
+                .push(ForRebuildHelper { method_name, code });
         }
+    }
+
+    // Static XAML nodes are started from the page constructor using their XAML names.
+    if let Some(spec) = AnimationSpec::from_view_node(node) {
+        let target = visibility_target_name(node);
+        let spec_name = ctx.motions.register(node, &spec);
+        ctx.static_motion_calls.push(MotionCall {
+            target,
+            spec: spec_name,
+        });
     }
 
     Ok(())
@@ -1725,11 +2181,29 @@ fn emit_page_codebehind(
         }
     }
 
+    if !ctx.motions.specs.is_empty() {
+        out.push('\n');
+        for field in &ctx.motions.specs {
+            let _ = writeln!(
+                out,
+                "        private static readonly RefinelAnimationSpec {} = {};",
+                field.name, field.initializer
+            );
+        }
+    }
+
     out.push('\n');
     let _ = writeln!(out, "        public {page_name}()");
     out.push_str("        {\n");
     out.push_str("            this.InitializeComponent();\n");
     out.push_str("            UpdateUi();\n");
+    for call in &ctx.static_motion_calls {
+        let _ = writeln!(
+            out,
+            "            RefinelAnimation.Play({}, {});",
+            call.target, call.spec
+        );
+    }
     out.push_str("        }\n\n");
 
     out.push_str("        private void UpdateUi()\n");
@@ -1939,7 +2413,15 @@ fn emit_stmt(
             let cond_code = emit_expr(cond, env, state_set, Some(&ValueType::Bool), true, ctx)?;
             let _ = writeln!(out, "{pad}if ({cond_code})");
             let _ = writeln!(out, "{pad}{{");
-            emit_stmt(out, then_branch, state_types, env, state_set, ctx, indent + 1)?;
+            emit_stmt(
+                out,
+                then_branch,
+                state_types,
+                env,
+                state_set,
+                ctx,
+                indent + 1,
+            )?;
             let _ = writeln!(out, "{pad}}}");
             if let Some(eb) = else_branch {
                 let _ = writeln!(out, "{pad}else");
@@ -1955,14 +2437,27 @@ fn emit_stmt(
             let _ = writeln!(out, "{pad}{{");
             for b in bindings {
                 let b_ty = infer_expr_type(ctx.app, ctx.screen, &b.value, &local_env, None);
-                let b_code = emit_expr(&b.value, &local_env, &local_state, b_ty.as_ref(), true, ctx)?;
-                let _ = writeln!(out, "{pad}    var {} = {b_code};", csharp_param_ident(&b.name));
+                let b_code =
+                    emit_expr(&b.value, &local_env, &local_state, b_ty.as_ref(), true, ctx)?;
+                let _ = writeln!(
+                    out,
+                    "{pad}    var {} = {b_code};",
+                    csharp_param_ident(&b.name)
+                );
                 if let Some(ty) = b_ty {
                     local_env.insert(b.name.as_str(), ty);
                 }
                 local_state.remove(b.name.as_str());
             }
-            emit_stmt(out, body, state_types, &local_env, &local_state, ctx, indent + 1)?;
+            emit_stmt(
+                out,
+                body,
+                state_types,
+                &local_env,
+                &local_state,
+                ctx,
+                indent + 1,
+            )?;
             let _ = writeln!(out, "{pad}}}");
             Ok(())
         }
@@ -2048,7 +2543,13 @@ fn emit_for_rebuild_method(
         screen: Some(dctx.screen),
         auto_await: false,
     };
-    let items_ty = infer_expr_type(dctx.app, Some(dctx.screen), &for_loop.items, scope.env, None);
+    let items_ty = infer_expr_type(
+        dctx.app,
+        Some(dctx.screen),
+        &for_loop.items,
+        scope.env,
+        None,
+    );
     let elem_ty = match &items_ty {
         Some(ValueType::List(inner)) => (**inner).clone(),
         _ => {
@@ -2081,7 +2582,10 @@ fn emit_for_rebuild_method(
     let _ = writeln!(out, "        private void {method_name}()");
     out.push_str("        {\n");
     let _ = writeln!(out, "            {x_name}.Children.Clear();");
-    let _ = writeln!(out, "            foreach (var {item_ident} in {items_code})");
+    let _ = writeln!(
+        out,
+        "            foreach (var {item_ident} in {items_code})"
+    );
     out.push_str("            {\n");
     emit_dynamic_node_into(
         &mut out,
@@ -2153,7 +2657,10 @@ fn emit_dynamic_node_into(
             let _ = writeln!(out, "{pad}    Padding = new Thickness({padding_cs}),");
             let _ = writeln!(out, "{pad}    Margin = new Thickness({margin_cs}),");
             emit_dynamic_common_props(out, dctx, node, scope, &emit_ctx, indent + 1)?;
-            let _ = writeln!(out, "{pad}    HorizontalAlignment = HorizontalAlignment.{h_align},");
+            let _ = writeln!(
+                out,
+                "{pad}    HorizontalAlignment = HorizontalAlignment.{h_align},"
+            );
             let _ = writeln!(out, "{pad}}};");
 
             let child_layout = ParentLayout {
@@ -2173,6 +2680,7 @@ fn emit_dynamic_node_into(
                 emit_dynamic_node_into(out, dctx, child, &children_expr, &child_scope, indent)?;
             }
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({var});");
+            emit_dynamic_animation(out, dctx, node, &var, &pad)?;
         }
         ViewKind::HStack => {
             let var = dctx.next_var("stack");
@@ -2215,7 +2723,10 @@ fn emit_dynamic_node_into(
             let _ = writeln!(out, "{pad}    Padding = new Thickness({padding_cs}),");
             let _ = writeln!(out, "{pad}    Margin = new Thickness({margin_cs}),");
             emit_dynamic_common_props(out, dctx, node, scope, &emit_ctx, indent + 1)?;
-            let _ = writeln!(out, "{pad}    VerticalAlignment = VerticalAlignment.{v_align},");
+            let _ = writeln!(
+                out,
+                "{pad}    VerticalAlignment = VerticalAlignment.{v_align},"
+            );
             let _ = writeln!(out, "{pad}}};");
 
             let child_layout = ParentLayout {
@@ -2235,6 +2746,7 @@ fn emit_dynamic_node_into(
                 emit_dynamic_node_into(out, dctx, child, &children_expr, &child_scope, indent)?;
             }
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({var});");
+            emit_dynamic_animation(out, dctx, node, &var, &pad)?;
         }
         ViewKind::Box => {
             let var = dctx.next_var("grid");
@@ -2271,8 +2783,14 @@ fn emit_dynamic_node_into(
             let _ = writeln!(out, "{pad}    Padding = new Thickness({padding_cs}),");
             let _ = writeln!(out, "{pad}    Margin = new Thickness({margin_cs}),");
             emit_dynamic_common_props(out, dctx, node, scope, &emit_ctx, indent + 1)?;
-            let _ = writeln!(out, "{pad}    HorizontalAlignment = HorizontalAlignment.{h_align},");
-            let _ = writeln!(out, "{pad}    VerticalAlignment = VerticalAlignment.{v_align},");
+            let _ = writeln!(
+                out,
+                "{pad}    HorizontalAlignment = HorizontalAlignment.{h_align},"
+            );
+            let _ = writeln!(
+                out,
+                "{pad}    VerticalAlignment = VerticalAlignment.{v_align},"
+            );
             let _ = writeln!(out, "{pad}}};");
 
             let box_layout = ParentLayout::default();
@@ -2286,6 +2804,7 @@ fn emit_dynamic_node_into(
                 emit_dynamic_node_into(out, dctx, child, &children_expr, &child_scope, indent)?;
             }
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({var});");
+            emit_dynamic_animation(out, dctx, node, &var, &pad)?;
         }
         ViewKind::Text => {
             let val_prop = node
@@ -2386,8 +2905,14 @@ fn emit_dynamic_node_into(
                         let _ = writeln!(out, "{pad}    Foreground = {brush},");
                     }
                     if is_empty_static_text {
-                        let _ = writeln!(out, "{pad}    HorizontalAlignment = HorizontalAlignment.Center,");
-                        let _ = writeln!(out, "{pad}    VerticalAlignment = VerticalAlignment.Center,");
+                        let _ = writeln!(
+                            out,
+                            "{pad}    HorizontalAlignment = HorizontalAlignment.Center,"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "{pad}    VerticalAlignment = VerticalAlignment.Center,"
+                        );
                     }
                     let _ = writeln!(out, "{pad}}};");
                     if let Some(text_var) = text_var {
@@ -2396,7 +2921,10 @@ fn emit_dynamic_node_into(
                         let _ = writeln!(out, "{pad}{{");
                         let _ = writeln!(out, "{pad}    Orientation = Orientation.Horizontal,");
                         let _ = writeln!(out, "{pad}    Spacing = 6,");
-                        let _ = writeln!(out, "{pad}    VerticalAlignment = VerticalAlignment.Center,");
+                        let _ = writeln!(
+                            out,
+                            "{pad}    VerticalAlignment = VerticalAlignment.Center,"
+                        );
                         let _ = writeln!(out, "{pad}}};");
                         let _ = writeln!(out, "{pad}{row_var}.Children.Add({icon_var});");
                         let _ = writeln!(out, "{pad}{row_var}.Children.Add({text_var});");
@@ -2433,6 +2961,7 @@ fn emit_dynamic_node_into(
                 let _ = writeln!(out, "{pad}    Child = {child_var},");
                 let _ = writeln!(out, "{pad}}};");
                 let _ = writeln!(out, "{pad}{parent_children_expr}.Add({border_var});");
+                emit_dynamic_animation(out, dctx, node, &border_var, &pad)?;
             } else if let Some(icon_name) = icon_opt {
                 let row_var = dctx.next_var("textRow");
                 let icon_var = dctx.next_var("icon");
@@ -2457,7 +2986,10 @@ fn emit_dynamic_node_into(
                     "{pad}    Spacing = {},",
                     if is_empty_static_text { "0" } else { "6" }
                 );
-                let _ = writeln!(out, "{pad}    VerticalAlignment = VerticalAlignment.Center,");
+                let _ = writeln!(
+                    out,
+                    "{pad}    VerticalAlignment = VerticalAlignment.Center,"
+                );
                 if let Some(p) = emit_csharp_dimension(
                     dctx.app,
                     node.prop("padding"),
@@ -2483,9 +3015,11 @@ fn emit_dynamic_node_into(
                     let _ = writeln!(out, "{pad}{row_var}.Children.Add({text_var});");
                 }
                 let _ = writeln!(out, "{pad}{parent_children_expr}.Add({row_var});");
+                emit_dynamic_animation(out, dctx, node, &row_var, &pad)?;
             } else {
                 let text_var = text_var.expect("text_var emitted when icon is absent");
                 let _ = writeln!(out, "{pad}{parent_children_expr}.Add({text_var});");
+                emit_dynamic_animation(out, dctx, node, &text_var, &pad)?;
             }
         }
         ViewKind::Button => {
@@ -2508,8 +3042,7 @@ fn emit_dynamic_node_into(
             dctx.uses_ui_text = true;
             dctx.uses_xaml_media = true;
 
-            let is_empty_static_label =
-                matches!(&label_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty());
+            let is_empty_static_label = matches!(&label_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty());
             let is_icon_only = icon_opt.is_some() && is_empty_static_label;
             let has_explicit_size = node.prop("width").is_some() || node.prop("height").is_some();
             let padding_expr = match emit_csharp_dimension(
@@ -2546,8 +3079,14 @@ fn emit_dynamic_node_into(
                 let _ = writeln!(out, "{pad}    Glyph = \"{glyph}\",");
                 let _ = writeln!(out, "{pad}    FontSize = {size_expr},");
                 if is_empty_static_label {
-                    let _ = writeln!(out, "{pad}    HorizontalAlignment = HorizontalAlignment.Center,");
-                    let _ = writeln!(out, "{pad}    VerticalAlignment = VerticalAlignment.Center,");
+                    let _ = writeln!(
+                        out,
+                        "{pad}    HorizontalAlignment = HorizontalAlignment.Center,"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{pad}    VerticalAlignment = VerticalAlignment.Center,"
+                    );
                 }
                 let _ = writeln!(out, "{pad}}};");
                 if is_empty_static_label {
@@ -2558,7 +3097,10 @@ fn emit_dynamic_node_into(
                     let _ = writeln!(out, "{pad}var {lbl_var} = new TextBlock");
                     let _ = writeln!(out, "{pad}{{");
                     let _ = writeln!(out, "{pad}    Text = {label_expr},");
-                    let _ = writeln!(out, "{pad}    VerticalAlignment = VerticalAlignment.Center,");
+                    let _ = writeln!(
+                        out,
+                        "{pad}    VerticalAlignment = VerticalAlignment.Center,"
+                    );
                     let _ = writeln!(out, "{pad}}};");
                     if !matches!(&label_prop.value, PropValue::Literal(_)) {
                         let _ = writeln!(
@@ -2570,7 +3112,10 @@ fn emit_dynamic_node_into(
                     let _ = writeln!(out, "{pad}{{");
                     let _ = writeln!(out, "{pad}    Orientation = Orientation.Horizontal,");
                     let _ = writeln!(out, "{pad}    Spacing = 6,");
-                    let _ = writeln!(out, "{pad}    VerticalAlignment = VerticalAlignment.Center,");
+                    let _ = writeln!(
+                        out,
+                        "{pad}    VerticalAlignment = VerticalAlignment.Center,"
+                    );
                     let _ = writeln!(out, "{pad}}};");
                     let _ = writeln!(out, "{pad}{row_var}.Children.Add({icon_var});");
                     let _ = writeln!(out, "{pad}{row_var}.Children.Add({lbl_var});");
@@ -2616,7 +3161,10 @@ fn emit_dynamic_node_into(
                 let brush = emit_csharp_brush(dctx.app, &bg.value)?;
                 let _ = writeln!(out, "{pad}    Background = {brush},");
             }
-            let _ = writeln!(out, "{pad}    CornerRadius = new CornerRadius({radius_expr}),");
+            let _ = writeln!(
+                out,
+                "{pad}    CornerRadius = new CornerRadius({radius_expr}),"
+            );
             emit_dynamic_size_props(out, dctx.app, node, scope, &emit_ctx, indent + 1)?;
             let _ = writeln!(out, "{pad}}};");
 
@@ -2631,13 +3179,8 @@ fn emit_dynamic_node_into(
                     let expected = action_decl
                         .and_then(|a| a.params.get(idx))
                         .and_then(|p| p.ty.as_ref());
-                    let arg_code = emit_expr_coerced(
-                        arg,
-                        scope.env,
-                        scope.state_set,
-                        expected,
-                        &emit_ctx,
-                    )?;
+                    let arg_code =
+                        emit_expr_coerced(arg, scope.env, scope.state_set, expected, &emit_ctx)?;
                     let arg_var = dctx.next_var("arg");
                     let decl_ty = expected
                         .map(csharp_type)
@@ -2652,19 +3195,17 @@ fn emit_dynamic_node_into(
                         "{pad}{btn_var}.Click += async (s, e) => {{ await {call_expr}; }};"
                     );
                 } else {
-                    let _ = writeln!(
-                        out,
-                        "{pad}{btn_var}.Click += (s, e) => {{ {call_expr}; }};"
-                    );
+                    let _ = writeln!(out, "{pad}{btn_var}.Click += (s, e) => {{ {call_expr}; }};");
                 }
             }
 
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({btn_var});");
+            emit_dynamic_animation(out, dctx, node, &btn_var, &pad)?;
         }
         ViewKind::TextField => {
-            let bind_prop = node
-                .prop("bind")
-                .ok_or_else(|| CompileError::Internal("text-field node missing :bind".to_string()))?;
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("text-field node missing :bind".to_string())
+            })?;
             let state_field = match &bind_prop.value {
                 PropValue::StateBind { name } => csharp_state_field(name),
                 _ => {
@@ -2753,7 +3294,10 @@ fn emit_dynamic_node_into(
                 let brush = emit_csharp_brush(dctx.app, &bg.value)?;
                 let _ = writeln!(out, "{pad}    Background = {brush},");
             }
-            let _ = writeln!(out, "{pad}    CornerRadius = new CornerRadius({radius_expr}),");
+            let _ = writeln!(
+                out,
+                "{pad}    CornerRadius = new CornerRadius({radius_expr}),"
+            );
             emit_dynamic_size_props(out, dctx.app, node, scope, &emit_ctx, indent + 1)?;
             let _ = writeln!(out, "{pad}}};");
             let _ = writeln!(out, "{pad}{tb_var}.TextChanged += (s, e) =>");
@@ -2777,13 +3321,8 @@ fn emit_dynamic_node_into(
                     let expected = action_decl
                         .and_then(|a| a.params.get(idx))
                         .and_then(|p| p.ty.as_ref());
-                    let arg_code = emit_expr_coerced(
-                        arg,
-                        scope.env,
-                        scope.state_set,
-                        expected,
-                        &emit_ctx,
-                    )?;
+                    let arg_code =
+                        emit_expr_coerced(arg, scope.env, scope.state_set, expected, &emit_ctx)?;
                     let arg_var = dctx.next_var("arg");
                     let decl_ty = expected
                         .map(csharp_type)
@@ -2813,12 +3352,12 @@ fn emit_dynamic_node_into(
                 }
             }
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({tb_var});");
+            emit_dynamic_animation(out, dctx, node, &tb_var, &pad)?;
         }
         ViewKind::If => {
-            let cond = node
-                .condition
-                .as_ref()
-                .ok_or_else(|| CompileError::Internal("if view node missing condition".to_string()))?;
+            let cond = node.condition.as_ref().ok_or_else(|| {
+                CompileError::Internal("if view node missing condition".to_string())
+            })?;
             let cond_code = emit_expr(
                 cond,
                 scope.env,
@@ -2851,15 +3390,19 @@ fn emit_dynamic_node_into(
             let _ = writeln!(out, "{pad}}}");
         }
         ViewKind::For => {
-            let for_loop = node
-                .for_loop
-                .as_ref()
-                .ok_or_else(|| CompileError::Internal("for view node missing loop info".to_string()))?;
+            let for_loop = node.for_loop.as_ref().ok_or_else(|| {
+                CompileError::Internal("for view node missing loop info".to_string())
+            })?;
             let body = node.children.first().ok_or_else(|| {
                 CompileError::Internal("for view node missing body child".to_string())
             })?;
-            let items_ty =
-                infer_expr_type(dctx.app, Some(dctx.screen), &for_loop.items, scope.env, None);
+            let items_ty = infer_expr_type(
+                dctx.app,
+                Some(dctx.screen),
+                &for_loop.items,
+                scope.env,
+                None,
+            );
             let elem_ty = match &items_ty {
                 Some(ValueType::List(inner)) => (**inner).clone(),
                 _ => {
@@ -2931,20 +3474,32 @@ fn emit_dynamic_node_into(
                 let panel_children = format!("{panel_var}.Children");
                 let _ = writeln!(out, "{pad}foreach (var {item_ident} in {items_code})");
                 let _ = writeln!(out, "{pad}{{");
-                emit_dynamic_node_into(
-                    out,
-                    dctx,
-                    body,
-                    &panel_children,
-                    &loop_scope,
-                    indent + 1,
-                )?;
+                emit_dynamic_node_into(out, dctx, body, &panel_children, &loop_scope, indent + 1)?;
                 let _ = writeln!(out, "{pad}}}");
                 let _ = writeln!(out, "{pad}{parent_children_expr}.Add({panel_var});");
             }
         }
     }
 
+    Ok(())
+}
+
+/// Wires an animated dynamically created node right after it is added to its parent.
+fn emit_dynamic_animation(
+    out: &mut String,
+    dctx: &mut DynamicCodegen<'_>,
+    node: &ViewNode,
+    target_var: &str,
+    pad: &str,
+) -> Result<(), CompileError> {
+    let Some(spec) = AnimationSpec::from_view_node(node) else {
+        return Ok(());
+    };
+    let spec_name = dctx.motions.register(node, &spec);
+    let _ = writeln!(
+        out,
+        "{pad}RefinelAnimation.Play({target_var}, {spec_name});"
+    );
     Ok(())
 }
 
@@ -2983,10 +3538,22 @@ fn emit_dynamic_size_props(
     indent: usize,
 ) -> Result<(), CompileError> {
     let pad = "    ".repeat(indent);
-    if let Some(w) = emit_csharp_dimension(app, node.prop("width"), scope.env, scope.state_set, emit_ctx)? {
+    if let Some(w) = emit_csharp_dimension(
+        app,
+        node.prop("width"),
+        scope.env,
+        scope.state_set,
+        emit_ctx,
+    )? {
         let _ = writeln!(out, "{pad}Width = {w},");
     }
-    if let Some(h) = emit_csharp_dimension(app, node.prop("height"), scope.env, scope.state_set, emit_ctx)? {
+    if let Some(h) = emit_csharp_dimension(
+        app,
+        node.prop("height"),
+        scope.env,
+        scope.state_set,
+        emit_ctx,
+    )? {
         let _ = writeln!(out, "{pad}Height = {h},");
     }
     Ok(())
@@ -3009,9 +3576,10 @@ fn emit_csharp_brush(app: &App, val: &PropValue) -> Result<String, CompileError>
                 csharp_string_literal(&color.dark)
             ))
         }
-        PropValue::Literal(LiteralValue::Str(hex)) => {
-            Ok(format!("RefinelTokens.HexBrush({})", csharp_string_literal(hex)))
-        }
+        PropValue::Literal(LiteralValue::Str(hex)) => Ok(format!(
+            "RefinelTokens.HexBrush({})",
+            csharp_string_literal(hex)
+        )),
         _ => Err(CompileError::Internal(
             "invalid color property value".to_string(),
         )),
@@ -3067,9 +3635,14 @@ fn emit_csharp_string_prop(
 ) -> Result<String, CompileError> {
     match val {
         PropValue::Literal(LiteralValue::Str(s)) => Ok(csharp_string_literal(s)),
-        PropValue::Expr { expr, .. } => {
-            emit_expr(expr, env, state_set, Some(&ValueType::String), true, emit_ctx)
-        }
+        PropValue::Expr { expr, .. } => emit_expr(
+            expr,
+            env,
+            state_set,
+            Some(&ValueType::String),
+            true,
+            emit_ctx,
+        ),
         _ => Err(CompileError::Internal(
             "invalid string property value".to_string(),
         )),
@@ -3115,8 +3688,8 @@ fn resolve_static_dimension(
                 TokenCategory::Radius => app.tokens.find_radius(name).map(|t| t.value),
                 TokenCategory::Color => None,
             };
-            let val = value
-                .ok_or_else(|| CompileError::Internal(format!("unknown token '{raw}'")))?;
+            let val =
+                value.ok_or_else(|| CompileError::Internal(format!("unknown token '{raw}'")))?;
             Ok(Some(format_number(val)))
         }
         PropValue::Expr { .. } => Ok(None),
@@ -3164,7 +3737,10 @@ fn emit_csharp_pattern<'a>(
                 _ => "object".to_string(),
             };
             match inner.binding_name() {
-                Some(name) => format!("RefinelOption<{ty_str}>.Some(var {})", csharp_param_ident(name)),
+                Some(name) => format!(
+                    "RefinelOption<{ty_str}>.Some(var {})",
+                    csharp_param_ident(name)
+                ),
                 None => format!("RefinelOption<{ty_str}>.Some"),
             }
         }
@@ -3298,13 +3874,12 @@ fn emit_expr(
         Expr::RecordConstruct {
             type_name, fields, ..
         } => {
-            let rec = ctx.app.find_record(type_name).ok_or_else(|| {
-                CompileError::Internal(format!("unknown record '{type_name}'"))
-            })?;
-            let field_map: HashMap<&str, &Expr> = fields
-                .iter()
-                .map(|f| (f.name.as_str(), &f.value))
-                .collect();
+            let rec = ctx
+                .app
+                .find_record(type_name)
+                .ok_or_else(|| CompileError::Internal(format!("unknown record '{type_name}'")))?;
+            let field_map: HashMap<&str, &Expr> =
+                fields.iter().map(|f| (f.name.as_str(), &f.value)).collect();
             let mut args = Vec::with_capacity(rec.fields.len());
             for f_decl in &rec.fields {
                 let val_expr = field_map.get(f_decl.name.as_str()).ok_or_else(|| {
@@ -3316,7 +3891,11 @@ fn emit_expr(
                 let val_code = emit_expr_coerced(val_expr, env, state_set, Some(&f_decl.ty), ctx)?;
                 args.push(format!("{}: {val_code}", pascal_case(&f_decl.name)));
             }
-            Ok(format!("new {}({})", pascal_case(&rec.name), args.join(", ")))
+            Ok(format!(
+                "new {}({})",
+                pascal_case(&rec.name),
+                args.join(", ")
+            ))
         }
         Expr::FieldAccess { target, field, .. } => {
             let t_code = emit_expr(target, env, state_set, None, false, ctx)?;
@@ -3344,9 +3923,10 @@ fn emit_expr(
             payload,
             ..
         } => {
-            let en = ctx.app.find_enum(enum_name).ok_or_else(|| {
-                CompileError::Internal(format!("unknown enum '{enum_name}'"))
-            })?;
+            let en = ctx
+                .app
+                .find_enum(enum_name)
+                .ok_or_else(|| CompileError::Internal(format!("unknown enum '{enum_name}'")))?;
             let v_decl = en.find_variant(variant).ok_or_else(|| {
                 CompileError::Internal(format!("unknown variant '{enum_name}/{variant}'"))
             })?;
@@ -3404,7 +3984,9 @@ fn emit_expr(
             let err_s = exp_err
                 .map(csharp_type)
                 .unwrap_or_else(|| "object".to_string());
-            Ok(format!("new RefinelResult<{ok_s}, {err_s}>.Ok({inner_code})"))
+            Ok(format!(
+                "new RefinelResult<{ok_s}, {err_s}>.Ok({inner_code})"
+            ))
         }
         Expr::Err(inner, _) => {
             let (exp_ok, exp_err) = match expected {
@@ -3432,7 +4014,8 @@ fn emit_expr(
             let mut stmts = Vec::with_capacity(bindings.len() + 1);
             for b in bindings {
                 let b_ty = infer_expr_type(ctx.app, ctx.screen, &b.value, &local_env, None);
-                let b_code = emit_expr(&b.value, &local_env, &local_state, b_ty.as_ref(), true, ctx)?;
+                let b_code =
+                    emit_expr(&b.value, &local_env, &local_state, b_ty.as_ref(), true, ctx)?;
                 stmts.push(format!("var {} = {b_code};", csharp_param_ident(&b.name)));
                 if let Some(ty) = b_ty {
                     local_env.insert(b.name.as_str(), ty);
@@ -3442,13 +4025,17 @@ fn emit_expr(
             let ret_ty = expected
                 .cloned()
                 .or_else(|| infer_expr_type(ctx.app, ctx.screen, body, &local_env, None));
-            let body_code = emit_expr_coerced(body, &local_env, &local_state, ret_ty.as_ref(), ctx)?;
+            let body_code =
+                emit_expr_coerced(body, &local_env, &local_state, ret_ty.as_ref(), ctx)?;
             stmts.push(format!("return {body_code};"));
             let ret_s = ret_ty
                 .as_ref()
                 .map(csharp_type)
                 .unwrap_or_else(|| "object".to_string());
-            Ok(format!("((Func<{ret_s}>)(() => {{ {} }}))()", stmts.join(" ")))
+            Ok(format!(
+                "((Func<{ret_s}>)(() => {{ {} }}))()",
+                stmts.join(" ")
+            ))
         }
         Expr::Match {
             scrutinee, arms, ..
@@ -3473,7 +4060,8 @@ fn emit_expr(
                     &mut arm_state,
                     ctx.app,
                 );
-                let body_code = emit_expr_coerced(&arm.body, &arm_env, &arm_state, ret_ty.as_ref(), ctx)?;
+                let body_code =
+                    emit_expr_coerced(&arm.body, &arm_env, &arm_state, ret_ty.as_ref(), ctx)?;
                 cases.push(format!("{pat} => {body_code}"));
             }
             if !has_catchall {
@@ -3504,7 +4092,14 @@ fn emit_expr(
                     | (Some(ValueType::Float), Some(ValueType::Int))
             );
             let mut l_code = emit_expr(left, env, state_set, lt.as_ref(), false, ctx)?;
-            let mut r_code = emit_expr(right, env, state_set, rt.as_ref().or(lt.as_ref()), false, ctx)?;
+            let mut r_code = emit_expr(
+                right,
+                env,
+                state_set,
+                rt.as_ref().or(lt.as_ref()),
+                false,
+                ctx,
+            )?;
             if promote_float {
                 if lt == Some(ValueType::Int) {
                     l_code = format!("(double){l_code}");
@@ -3553,7 +4148,10 @@ fn emit_expr(
                     Expr::Str(s, _) => push_csharp_interpolated_escaped(&mut out, s),
                     other => {
                         let inner = emit_expr(other, env, state_set, None, true, ctx)?;
-                        if matches!(other, Expr::If { .. } | Expr::Match { .. } | Expr::RecordUpdate { .. }) {
+                        if matches!(
+                            other,
+                            Expr::If { .. } | Expr::Match { .. } | Expr::RecordUpdate { .. }
+                        ) {
                             let _ = write!(out, "{{({inner})}}");
                         } else {
                             let _ = write!(out, "{{{inner}}}");
@@ -3638,9 +4236,7 @@ fn emit_expr(
                         ));
                     }
                     let body = args.get(1).ok_or_else(|| {
-                        CompileError::Internal(
-                            "http/post requires 2 arguments".to_string(),
-                        )
+                        CompileError::Internal("http/post requires 2 arguments".to_string())
                     })?;
                     let body_code =
                         emit_expr(body, env, state_set, Some(&ValueType::String), true, ctx)?;
@@ -3655,9 +4251,7 @@ fn emit_expr(
                             true,
                             ctx,
                         )?;
-                        format!(
-                            "RefinelHttp.PostAsync({arg_code}, {body_code}, {headers_code})"
-                        )
+                        format!("RefinelHttp.PostAsync({arg_code}, {body_code}, {headers_code})")
                     } else {
                         format!("RefinelHttp.PostAsync({arg_code}, {body_code})")
                     };
@@ -3675,9 +4269,7 @@ fn emit_expr(
                         ));
                     }
                     let body = args.get(1).ok_or_else(|| {
-                        CompileError::Internal(
-                            "http/post-json requires 2 arguments".to_string(),
-                        )
+                        CompileError::Internal("http/post-json requires 2 arguments".to_string())
                     })?;
                     let body_code =
                         emit_expr(body, env, state_set, Some(&ValueType::String), true, ctx)?;
@@ -3715,7 +4307,13 @@ fn emit_expr(
             } else if let Some((scope, f_decl)) = ctx.app.resolve_function(ctx.screen, name) {
                 let mut call_args = Vec::with_capacity(args.len());
                 for (arg, param) in args.iter().zip(f_decl.params.iter()) {
-                    call_args.push(emit_expr_coerced(arg, env, state_set, Some(&param.ty), ctx)?);
+                    call_args.push(emit_expr_coerced(
+                        arg,
+                        env,
+                        state_set,
+                        Some(&param.ty),
+                        ctx,
+                    )?);
                 }
                 let callee = csharp_fn_ref(scope, &f_decl.name, ctx.screen.is_some());
                 Ok(format!("{callee}({})", call_args.join(", ")))
@@ -3764,7 +4362,8 @@ fn emit_csharp_unary_cb(
                 body_env.insert(p.name.as_str(), t.clone());
             }
             body_state.remove(p.name.as_str());
-            let body_code = emit_expr_coerced(body, &body_env, &body_state, expected_ret, &pure_ctx)?;
+            let body_code =
+                emit_expr_coerced(body, &body_env, &body_state, expected_ret, &pure_ctx)?;
             Ok(format!("{} => {body_code}", csharp_param_ident(&p.name)))
         }
         Expr::Var(fn_name, _) => {
@@ -3811,7 +4410,8 @@ fn emit_csharp_binary_cb(
             }
             body_state.remove(p1.name.as_str());
             body_state.remove(p2.name.as_str());
-            let body_code = emit_expr_coerced(body, &body_env, &body_state, expected_ret, &pure_ctx)?;
+            let body_code =
+                emit_expr_coerced(body, &body_env, &body_state, expected_ret, &pure_ctx)?;
             Ok(format!(
                 "({}, {}) => {body_code}",
                 csharp_param_ident(&p1.name),
@@ -3885,32 +4485,95 @@ fn emit_builtin_csharp(
             Ok(format!("((int){a})"))
         }
         "trim" => {
-            let s = emit_expr(&args[0], env, state_set, Some(&ValueType::String), false, ctx)?;
+            let s = emit_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                false,
+                ctx,
+            )?;
             Ok(format!("{s}.Trim()"))
         }
         "lower" => {
-            let s = emit_expr(&args[0], env, state_set, Some(&ValueType::String), false, ctx)?;
+            let s = emit_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                false,
+                ctx,
+            )?;
             Ok(format!("{s}.ToLowerInvariant()"))
         }
         "upper" => {
-            let s = emit_expr(&args[0], env, state_set, Some(&ValueType::String), false, ctx)?;
+            let s = emit_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                false,
+                ctx,
+            )?;
             Ok(format!("{s}.ToUpperInvariant()"))
         }
         "starts-with?" => {
-            let s = emit_expr(&args[0], env, state_set, Some(&ValueType::String), false, ctx)?;
-            let p = emit_expr(&args[1], env, state_set, Some(&ValueType::String), true, ctx)?;
+            let s = emit_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                false,
+                ctx,
+            )?;
+            let p = emit_expr(
+                &args[1],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
             Ok(format!("{s}.StartsWith({p}, StringComparison.Ordinal)"))
         }
         "ends-with?" => {
-            let s = emit_expr(&args[0], env, state_set, Some(&ValueType::String), false, ctx)?;
-            let p = emit_expr(&args[1], env, state_set, Some(&ValueType::String), true, ctx)?;
+            let s = emit_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                false,
+                ctx,
+            )?;
+            let p = emit_expr(
+                &args[1],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
             Ok(format!("{s}.EndsWith({p}, StringComparison.Ordinal)"))
         }
         "contains?" => {
             let coll_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
             if coll_ty == Some(ValueType::String) {
-                let s = emit_expr(&args[0], env, state_set, Some(&ValueType::String), false, ctx)?;
-                let sub = emit_expr(&args[1], env, state_set, Some(&ValueType::String), true, ctx)?;
+                let s = emit_expr(
+                    &args[0],
+                    env,
+                    state_set,
+                    Some(&ValueType::String),
+                    false,
+                    ctx,
+                )?;
+                let sub = emit_expr(
+                    &args[1],
+                    env,
+                    state_set,
+                    Some(&ValueType::String),
+                    true,
+                    ctx,
+                )?;
                 Ok(format!("{s}.Contains({sub}, StringComparison.Ordinal)"))
             } else {
                 let elem_ty = match &coll_ty {
@@ -3923,34 +4586,99 @@ fn emit_builtin_csharp(
             }
         }
         "replace" => {
-            let s = emit_expr(&args[0], env, state_set, Some(&ValueType::String), false, ctx)?;
-            let from = emit_expr(&args[1], env, state_set, Some(&ValueType::String), true, ctx)?;
-            let to = emit_expr(&args[2], env, state_set, Some(&ValueType::String), true, ctx)?;
-            Ok(format!("{s}.Replace({from}, {to}, StringComparison.Ordinal)"))
+            let s = emit_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                false,
+                ctx,
+            )?;
+            let from = emit_expr(
+                &args[1],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
+            let to = emit_expr(
+                &args[2],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
+            Ok(format!(
+                "{s}.Replace({from}, {to}, StringComparison.Ordinal)"
+            ))
         }
         "split" => {
-            let s = emit_expr(&args[0], env, state_set, Some(&ValueType::String), true, ctx)?;
-            let sep = emit_expr(&args[1], env, state_set, Some(&ValueType::String), true, ctx)?;
+            let s = emit_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
+            let sep = emit_expr(
+                &args[1],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
             Ok(format!("RefinelRuntime.Split({s}, {sep})"))
         }
         "join" => {
             let list_ty = ValueType::List(Box::new(ValueType::String));
             let xs = emit_expr(&args[0], env, state_set, Some(&list_ty), true, ctx)?;
-            let sep = emit_expr(&args[1], env, state_set, Some(&ValueType::String), true, ctx)?;
+            let sep = emit_expr(
+                &args[1],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
             Ok(format!("string.Join({sep}, {xs})"))
         }
         "parse-int" => {
-            let s = emit_expr(&args[0], env, state_set, Some(&ValueType::String), true, ctx)?;
+            let s = emit_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
             Ok(format!("RefinelRuntime.ParseInt({s})"))
         }
         "parse-float" => {
-            let s = emit_expr(&args[0], env, state_set, Some(&ValueType::String), true, ctx)?;
+            let s = emit_expr(
+                &args[0],
+                env,
+                state_set,
+                Some(&ValueType::String),
+                true,
+                ctx,
+            )?;
             Ok(format!("RefinelRuntime.ParseFloat({s})"))
         }
         "len" => {
             let t = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
             if t == Some(ValueType::String) {
-                let s = emit_expr(&args[0], env, state_set, Some(&ValueType::String), true, ctx)?;
+                let s = emit_expr(
+                    &args[0],
+                    env,
+                    state_set,
+                    Some(&ValueType::String),
+                    true,
+                    ctx,
+                )?;
                 Ok(format!("RefinelRuntime.StrLen({s})"))
             } else {
                 let xs = emit_expr(&args[0], env, state_set, t.as_ref(), false, ctx)?;
@@ -3960,7 +4688,14 @@ fn emit_builtin_csharp(
         "empty?" => {
             let t = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
             if t == Some(ValueType::String) {
-                let s = emit_expr(&args[0], env, state_set, Some(&ValueType::String), false, ctx)?;
+                let s = emit_expr(
+                    &args[0],
+                    env,
+                    state_set,
+                    Some(&ValueType::String),
+                    false,
+                    ctx,
+                )?;
                 Ok(format!("({s}.Length == 0)"))
             } else {
                 let xs = emit_expr(&args[0], env, state_set, t.as_ref(), false, ctx)?;
@@ -4245,8 +4980,14 @@ fn emit_builtin_csharp(
             match &src_ty {
                 Some(ValueType::Result { ok, .. }) => {
                     let r = emit_expr(&args[0], env, state_set, src_ty.as_ref(), true, ctx)?;
-                    let cb =
-                        emit_csharp_unary_cb(&args[1], Some(ok.as_ref()), expected, env, state_set, ctx)?;
+                    let cb = emit_csharp_unary_cb(
+                        &args[1],
+                        Some(ok.as_ref()),
+                        expected,
+                        env,
+                        state_set,
+                        ctx,
+                    )?;
                     Ok(format!("RefinelRuntime.ResultAndThen({r}, {cb})"))
                 }
                 _ => {
@@ -4255,7 +4996,8 @@ fn emit_builtin_csharp(
                         _ => None,
                     };
                     let o = emit_expr(&args[0], env, state_set, src_ty.as_ref(), true, ctx)?;
-                    let cb = emit_csharp_unary_cb(&args[1], inner_ty, expected, env, state_set, ctx)?;
+                    let cb =
+                        emit_csharp_unary_cb(&args[1], inner_ty, expected, env, state_set, ctx)?;
                     Ok(format!("RefinelRuntime.OptionAndThen({o}, {cb})"))
                 }
             }

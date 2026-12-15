@@ -1,4 +1,6 @@
-use refinel_core::{CompileError, TargetCompiler, TargetId, parse_app};
+use refinel_core::{
+    AnimationLoop, AnimationSpec, CompileError, TargetCompiler, TargetId, parse_app,
+};
 use refinel_target_winui3::{WinUi3Compiler, compile_winui3};
 
 const TASKS_EXAMPLE_RFL: &str = include_str!("../../../examples/tasks.rfl");
@@ -62,7 +64,9 @@ fn compiles_counter_example_to_unstyled_winui3() {
     let compiler = WinUi3Compiler;
     assert_eq!(compiler.target(), TargetId::WinUi3);
 
-    let bundle = compiler.compile(&app).expect("winui3 compile should succeed");
+    let bundle = compiler
+        .compile(&app)
+        .expect("winui3 compile should succeed");
     assert_eq!(bundle.target, "winui3");
     assert_eq!(bundle.permissions, vec!["clipboard/copy"]);
     assert!(bundle.files.contains_key("RefinelTokens.cs"));
@@ -100,17 +104,29 @@ fn compiles_counter_example_to_unstyled_winui3() {
     assert!(xaml.contains("x:Key=\"RefinelColorBgBrush\" Color=\"#0F172A\""));
 
     // Explicit layout, control styles, and node x:Names
-    assert!(xaml.contains("<StackPanel x:Name=\"home\" Orientation=\"Vertical\" Spacing=\"16\" Padding=\"24\""));
+    assert!(xaml.contains(
+        "<StackPanel x:Name=\"home\" Orientation=\"Vertical\" Spacing=\"16\" Padding=\"24\""
+    ));
     assert!(xaml.contains("<TextBlock x:Name=\"title\""));
-    assert!(xaml.contains("<TextBox x:Name=\"memo_input\" Style=\"{StaticResource RefinelPlainTextBoxStyle}\""));
+    assert!(xaml.contains(
+        "<TextBox x:Name=\"memo_input\" Style=\"{StaticResource RefinelPlainTextBoxStyle}\""
+    ));
     assert!(xaml.contains("Padding=\"12,10,12,10\""));
     assert!(xaml.contains("<Grid x:Name=\"copied_notice\">"));
     assert!(xaml.contains("<Grid x:Name=\"badge\""));
-    assert!(xaml.contains("<StackPanel x:Name=\"buttons\" Orientation=\"Horizontal\" Spacing=\"8\""));
-    assert!(xaml.contains("<Button x:Name=\"inc_btn\" Style=\"{StaticResource RefinelPlainButtonStyle}\""));
+    assert!(
+        xaml.contains("<StackPanel x:Name=\"buttons\" Orientation=\"Horizontal\" Spacing=\"8\"")
+    );
+    assert!(
+        xaml.contains(
+            "<Button x:Name=\"inc_btn\" Style=\"{StaticResource RefinelPlainButtonStyle}\""
+        )
+    );
     assert!(xaml.contains("Padding=\"16,10,16,10\""));
     assert!(xaml.contains("CornerRadius=\"12\""));
-    assert!(xaml.contains("<Button x:Name=\"copy_btn\" Style=\"{StaticResource RefinelPlainButtonStyle}\""));
+    assert!(xaml.contains(
+        "<Button x:Name=\"copy_btn\" Style=\"{StaticResource RefinelPlainButtonStyle}\""
+    ));
 
     let cs = &bundle.files["HomePage.xaml.cs"];
     assert!(cs.contains("private int _count = 0;"));
@@ -121,9 +137,13 @@ fn compiles_counter_example_to_unstyled_winui3() {
     assert!(cs.contains("await RefinelClipboard.CopyAsync($\"{_count}\");"));
     assert!(cs.contains("private void OnIncBtnClick(object sender, RoutedEventArgs e)"));
     assert!(cs.contains("private async void OnCopyBtnClick(object sender, RoutedEventArgs e)"));
-    assert!(cs.contains("private void OnMemoInputTextChanged(object sender, TextChangedEventArgs e)"));
+    assert!(
+        cs.contains("private void OnMemoInputTextChanged(object sender, TextChangedEventArgs e)")
+    );
     assert!(cs.contains("title.Text = $\"Count: {_count}\";"));
-    assert!(cs.contains("badge.Visibility = condCopiedNotice ? Visibility.Visible : Visibility.Collapsed;"));
+    assert!(cs.contains(
+        "badge.Visibility = condCopiedNotice ? Visibility.Visible : Visibility.Collapsed;"
+    ));
     assert!(!cs.contains("using Microsoft.UI.Text;"));
     assert!(!cs.contains("using Microsoft.UI.Xaml.Media;"));
     assert!(!cs.contains("Rebuild"));
@@ -277,7 +297,9 @@ fn compiles_tasks_example_with_logic_records_enums_and_screen_pure_fns() {
     assert!(logic.contains("RefinelRuntime.SortByDesc("));
 
     let xaml = &bundle.files["HomePage.xaml"];
-    assert!(xaml.contains("<StackPanel x:Name=\"task_list\" Orientation=\"Vertical\" Spacing=\"8\" />"));
+    assert!(
+        xaml.contains("<StackPanel x:Name=\"task_list\" Orientation=\"Vertical\" Spacing=\"8\" />")
+    );
 
     let cs = &bundle.files["HomePage.xaml.cs"];
     assert!(cs.contains("using Microsoft.UI.Text;"));
@@ -353,7 +375,11 @@ fn compiles_for_loop_with_key_shadowing_buttons_textbox_and_hex_brush() {
     let cs = &bundle.files["HomePage.xaml.cs"];
 
     // Inherits parent VStack orientation & spacing
-    assert!(xaml.contains("<StackPanel x:Name=\"entry_list\" Orientation=\"Vertical\" Spacing=\"12\" />"));
+    assert!(
+        xaml.contains(
+            "<StackPanel x:Name=\"entry_list\" Orientation=\"Vertical\" Spacing=\"12\" />"
+        )
+    );
 
     // Usings & dynamic text-field update guard
     assert!(cs.contains("using Microsoft.UI.Text;"));
@@ -378,7 +404,9 @@ fn compiles_for_loop_with_key_shadowing_buttons_textbox_and_hex_brush() {
     assert!(cs.contains("Glyph = \"\\uE8C8\","));
 
     // Local per-iteration capture before Click lambdas (sync & async)
-    let pick_arg_pos = cs.find("= entry.Id;").expect("should capture entry.Id into local var");
+    let pick_arg_pos = cs
+        .find("= entry.Id;")
+        .expect("should capture entry.Id into local var");
     let pick_click_pos = cs
         .find(".Click += (s, e) => { Pick(")
         .expect("should wire sync click lambda");
@@ -413,7 +441,11 @@ fn compiles_for_loop_without_key_inside_hstack() {
     let xaml = &bundle.files["HomePage.xaml"];
     let cs = &bundle.files["HomePage.xaml.cs"];
 
-    assert!(xaml.contains("<StackPanel x:Name=\"tag_list\" Orientation=\"Horizontal\" Spacing=\"8\" />"));
+    assert!(
+        xaml.contains(
+            "<StackPanel x:Name=\"tag_list\" Orientation=\"Horizontal\" Spacing=\"8\" />"
+        )
+    );
     assert!(cs.contains("RebuildTagList();"));
     assert!(cs.contains("private void RebuildTagList()"));
     assert!(cs.contains("tag_list.Children.Clear();"));
@@ -459,8 +491,14 @@ fn compiles_nested_for_and_if_inside_for_in_winui3() {
 
     // `for` inside `if` branch inherits parent VStack orientation & spacing and gets toggled visibility
     assert!(xaml.contains("<Grid x:Name=\"groups_toggle\">"));
-    assert!(xaml.contains("<StackPanel x:Name=\"group_list\" Orientation=\"Vertical\" Spacing=\"8\" />"));
-    assert!(cs.contains("group_list.Visibility = condGroupsToggle ? Visibility.Visible : Visibility.Collapsed;"));
+    assert!(
+        xaml.contains(
+            "<StackPanel x:Name=\"group_list\" Orientation=\"Vertical\" Spacing=\"8\" />"
+        )
+    );
+    assert!(cs.contains(
+        "group_list.Visibility = condGroupsToggle ? Visibility.Visible : Visibility.Collapsed;"
+    ));
     assert!(cs.contains("RebuildGroupList();"));
     assert!(cs.contains("foreach (var group in _groups)"));
     assert!(cs.contains("new Grid"));
@@ -505,13 +543,19 @@ fn icon_only_buttons_and_texts_omit_empty_label_and_spacing() {
     let xaml = &bundle.files["HomePage.xaml"];
     let cs = &bundle.files["HomePage.xaml.cs"];
 
-    assert!(!xaml.contains("Text=\"\""), "empty static labels/values must not emit TextBlock in XAML");
+    assert!(
+        !xaml.contains("Text=\"\""),
+        "empty static labels/values must not emit TextBlock in XAML"
+    );
     assert!(xaml.contains("HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\" />"));
     assert!(xaml.contains("x:Name=\"check_btn\"") && xaml.contains("Padding=\"0\""));
     assert!(xaml.contains("Text=\"Add\""));
     assert!(cs.contains("dyn_btn_label.Visibility = string.IsNullOrEmpty(dyn_btn_label.Text) ? Visibility.Collapsed : Visibility.Visible;"));
     assert!(cs.contains("Padding = new Thickness(0),"));
-    assert!(!cs.contains("Text = \"\","), "empty static labels/values inside for-loops must not emit TextBlock");
+    assert!(
+        !cs.contains("Text = \"\","),
+        "empty static labels/values inside for-loops must not emit TextBlock"
+    );
     assert!(cs.contains("HorizontalAlignment = HorizontalAlignment.Center,"));
 }
 
@@ -667,7 +711,11 @@ fn compile_winui3_supports_http_capabilities() {
     assert!(caps.contains("PostJsonAsync(string urlText, string body)"));
     assert!(caps.contains("System.Collections.Generic.List<HttpHeader> headers"));
     assert!(caps.contains("private static void ApplyHeaders("));
-    assert!(caps.contains("new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, uri)"));
+    assert!(
+        caps.contains(
+            "new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, uri)"
+        )
+    );
     assert!(caps.contains("System.Net.Http.HttpMethod.Post, uri"));
     assert!(caps.contains("MediaTypeHeaderValue.Parse(header.Value)"));
     assert!(caps.contains("new HttpError.InvalidUrl()"));
@@ -676,7 +724,9 @@ fn compile_winui3_supports_http_capabilities() {
 
     let logic = &bundle.files["RefinelLogic.cs"];
     assert!(logic.contains("public sealed record HttpHeader(string Name, string Value);"));
-    assert!(logic.contains("public sealed record HttpResponse(int Status, List<HttpHeader> Headers, string Body)"));
+    assert!(logic.contains(
+        "public sealed record HttpResponse(int Status, List<HttpHeader> Headers, string Body)"
+    ));
     assert!(logic.contains("public abstract record HttpError"));
     assert!(logic.contains("public sealed record InvalidUrl : HttpError;"));
     assert!(logic.contains("public sealed record RequestFailed(string Value) : HttpError;"));
@@ -689,5 +739,465 @@ fn compile_winui3_supports_http_capabilities() {
     assert!(cs.contains("await RefinelHttp.PostAsync(\"https://example.com/data\", _payload)"));
     assert!(cs.contains("await RefinelHttp.GetAsync(\"https://example.com/auth\","));
     assert!(cs.contains("await RefinelHttp.PostAsync(\"https://example.com/auth\", _payload,"));
-    assert!(cs.contains("await RefinelHttp.PostJsonAsync(\"https://example.com/data\", \"{\\\"done\\\":true}\","));
+    assert!(cs.contains(
+        "await RefinelHttp.PostJsonAsync(\"https://example.com/data\", \"{\\\"done\\\":true}\","
+    ));
+}
+
+fn assert_in_order(haystack: &str, needles: &[&str]) {
+    let mut rest = haystack;
+    for needle in needles {
+        let pos = rest
+            .find(needle)
+            .unwrap_or_else(|| panic!("expected to find {needle:?} in order"));
+        rest = &rest[pos + needle.len()..];
+    }
+}
+
+fn motion_spec<'a>(cs: &'a str, name: &str) -> &'a str {
+    let marker = format!("private static readonly RefinelAnimationSpec {name} = ");
+    let start = cs
+        .find(&marker)
+        .unwrap_or_else(|| panic!("missing animation spec {name}"));
+    let rest = &cs[start..];
+    let end = rest
+        .find("});")
+        .unwrap_or_else(|| panic!("animation spec {name} is not terminated"))
+        + 3;
+    &rest[..end]
+}
+
+#[test]
+fn compiles_preset_animations_with_duration_delay_loop_and_defaults() {
+    let source = r##"
+(app PresetAnimApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A"))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg
+        (text :id "heading" :value "Hello" :animate :fade-in :duration 350 :delay 50 :easing :ease-out :loop :once)
+        (button :id "cta" :label "Go" :animate :pulse :duration 1200 :loop :infinite)
+        (box :id "card" :animate :slide-up :easing :spring
+          (text :id "card_title" :value "Card"))))))
+"##;
+    let app = parse_app(source).expect("parse preset animation app");
+    let bundle = compile_winui3(&app).expect("compile preset animation app");
+
+    assert!(bundle.files.contains_key("RefinelAnimation.cs"));
+    let xaml = &bundle.files["HomePage.xaml"];
+    assert!(xaml.contains("x:Name=\"heading\""));
+    assert!(xaml.contains("x:Name=\"cta\""));
+    assert!(xaml.contains("x:Name=\"card\""));
+
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    assert!(!cs.contains("StartAnimations"));
+    assert_in_order(
+        cs,
+        &[
+            "this.InitializeComponent();",
+            "UpdateUi();",
+            "RefinelAnimation.Play(heading, _animHeading);",
+            "RefinelAnimation.Play(cta, _animCta);",
+            "RefinelAnimation.Play(card, _animCard);",
+        ],
+    );
+
+    let heading = motion_spec(cs, "_animHeading");
+    assert!(heading.contains("durationMs: 350,"));
+    assert!(heading.contains("delayMs: 50,"));
+    assert!(heading.contains("loop: RefinelAnimationLoop.Once,"));
+    assert!(heading.contains("easing: new RefinelCubicBezier(0.33, 1, 0.68, 1),"));
+    assert_in_order(
+        heading,
+        &[
+            "new RefinelKeyframe(0, 0, 0, 0),",
+            "new RefinelKeyframe(100, 1, 0, 0),",
+        ],
+    );
+
+    let cta = motion_spec(cs, "_animCta");
+    assert!(cta.contains("durationMs: 1200,"));
+    assert!(cta.contains("delayMs: 0,"));
+    assert!(cta.contains("loop: RefinelAnimationLoop.Infinite,"));
+    assert!(cta.contains("easing: new RefinelCubicBezier(0.33, 1, 0.68, 1),"));
+    assert_in_order(
+        cta,
+        &[
+            "new RefinelKeyframe(0, 1, 0, 0),",
+            "new RefinelKeyframe(50, 0.55, 0, 0),",
+            "new RefinelKeyframe(100, 1, 0, 0),",
+        ],
+    );
+
+    let card = motion_spec(cs, "_animCard");
+    // Defaults come from core: 340ms, once, ease-out; explicit :easing :spring overrides the curve.
+    assert!(card.contains("durationMs: 340,"));
+    assert!(card.contains("delayMs: 0,"));
+    assert!(card.contains("loop: RefinelAnimationLoop.Once,"));
+    assert!(card.contains("easing: new RefinelCubicBezier(0.34, 1.56, 0.64, 1),"));
+    assert_in_order(
+        card,
+        &[
+            "new RefinelKeyframe(0, 0, 0, 18),",
+            "new RefinelKeyframe(100, 1, 0, 0),",
+        ],
+    );
+}
+
+#[test]
+fn compiles_custom_keyframes_and_cubic_bezier_easing() {
+    let source = r##"
+(app CustomAnimApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "custom_card" :animate :custom :duration 600 :delay 80 :easing "0.33 1 0.68 1" :loop :alternate
+          :keyframes "0% opacity=0 x=0 y=18; 60% opacity=100 x=-4 y=-4; 100% opacity=100 x=0 y=0")
+        (text :id "glow" :value "Glow" :animate :custom :easing :linear
+          :keyframes "0% opacity=100 x=-6; 50% opacity=50 x=6; 100% opacity=100 x=0")))))
+"##;
+    let app = parse_app(source).expect("parse custom animation app");
+    let bundle = compile_winui3(&app).expect("compile custom animation app");
+    assert!(bundle.files.contains_key("RefinelAnimation.cs"));
+
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    assert_in_order(
+        cs,
+        &[
+            "this.InitializeComponent();",
+            "UpdateUi();",
+            "RefinelAnimation.Play(custom_card, _animCustomCard);",
+            "RefinelAnimation.Play(glow, _animGlow);",
+        ],
+    );
+
+    let card = motion_spec(cs, "_animCustomCard");
+    assert!(card.contains("durationMs: 600,"));
+    assert!(card.contains("delayMs: 80,"));
+    assert!(card.contains("loop: RefinelAnimationLoop.Alternate,"));
+    assert!(card.contains("easing: new RefinelCubicBezier(0.33, 1, 0.68, 1),"));
+    assert_in_order(
+        card,
+        &[
+            "new RefinelKeyframe(0, 0, 0, 18),",
+            "new RefinelKeyframe(60, 1, -4, -4),",
+            "new RefinelKeyframe(100, 1, 0, 0),",
+        ],
+    );
+
+    let glow = motion_spec(cs, "_animGlow");
+    assert!(glow.contains("durationMs: 340,"));
+    assert!(glow.contains("delayMs: 0,"));
+    assert!(glow.contains("loop: RefinelAnimationLoop.Once,"));
+    assert!(glow.contains("easing: new RefinelCubicBezier(0, 0, 1, 1),"));
+    assert_in_order(
+        glow,
+        &[
+            "new RefinelKeyframe(0, 1, -6, 0),",
+            "new RefinelKeyframe(50, 0.5, 6, 0),",
+            "new RefinelKeyframe(100, 1, 0, 0),",
+        ],
+    );
+}
+
+#[test]
+fn compiles_dynamic_for_and_if_animation_wiring() {
+    let source = r##"
+(app DynamicAnimApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#F1F5F9" :dark "#1E293B"))
+  (screen Home
+    (state labels (list :string) ["A" "B"])
+    (state show :bool true)
+    (state draft :string "")
+    (view
+      (vstack :id "root" :bg :color/bg
+        (for :id "label_list" [label labels]
+          (hstack :id "label_row" :animate :slide-up :duration 220
+            (text :id "label_pill" :value label :bg :color/surface :radius 8
+                  :animate :custom :duration 500 :delay 40 :easing "0.4 0 0.2 1"
+                  :keyframes "0% opacity=0 y=12; 100% opacity=100 y=0")
+            (button :id "label_btn" :label "Go" :animate :pulse)
+            (text-field :id "label_input" :bind draft :animate :fade-in)
+            (if :id "label_cond" show
+              (text :id "label_on" :value "On" :animate :slide-left)
+              (text :id "label_off" :value "Off" :animate :fade-in))))))))
+"##;
+    let app = parse_app(source).expect("parse dynamic animation app");
+    let bundle = compile_winui3(&app).expect("compile dynamic animation app");
+    assert!(bundle.files.contains_key("RefinelAnimation.cs"));
+    let xaml = &bundle.files["HomePage.xaml"];
+    assert!(
+        xaml.contains(
+            "<StackPanel x:Name=\"label_list\" Orientation=\"Vertical\" Spacing=\"0\" />"
+        )
+    );
+
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    // No static node is animated, so the page constructor stays animation-free.
+    let constructor_start = cs.find("public HomePage()").expect("constructor");
+    let update_start = cs.find("private void UpdateUi()").expect("UpdateUi");
+    let constructor = &cs[constructor_start..update_start];
+    assert!(constructor.contains("this.InitializeComponent();"));
+    assert!(constructor.contains("UpdateUi();"));
+    assert!(!constructor.contains("RefinelAnimation.Play"));
+
+    let rebuild = cs
+        .split("private void RebuildLabelList()")
+        .nth(1)
+        .expect("should emit RebuildLabelList");
+    assert_in_order(
+        rebuild,
+        &[
+            "label_list.Children.Clear();",
+            "__stack0.Children.Add(__border2);",
+            "RefinelAnimation.Play(__border2, _animLabelPill);",
+            "__stack0.Children.Add(__btn3);",
+            "RefinelAnimation.Play(__btn3, _animLabelBtn);",
+            "__stack0.Children.Add(__textBox4);",
+            "RefinelAnimation.Play(__textBox4, _animLabelInput);",
+            "if (_show)",
+            "__stack0.Children.Add(__text5);",
+            "RefinelAnimation.Play(__text5, _animLabelOn);",
+            "__stack0.Children.Add(__text6);",
+            "RefinelAnimation.Play(__text6, _animLabelOff);",
+            "label_list.Children.Add(__stack0);",
+            "RefinelAnimation.Play(__stack0, _animLabelRow);",
+        ],
+    );
+
+    // Text with a background/radius animates its outer Border container, matching the visibility target.
+    assert!(rebuild.contains("var __border2 = new Border"));
+    assert!(!rebuild.contains("RefinelAnimation.Play(__text1,"));
+
+    assert!(motion_spec(cs, "_animLabelRow").contains("durationMs: 220,"));
+    let pill = motion_spec(cs, "_animLabelPill");
+    assert!(pill.contains("delayMs: 40,"));
+    assert!(pill.contains("easing: new RefinelCubicBezier(0.4, 0, 0.2, 1),"));
+    assert!(motion_spec(cs, "_animLabelBtn").contains("loop: RefinelAnimationLoop.Infinite,"));
+    assert!(motion_spec(cs, "_animLabelInput").contains("loop: RefinelAnimationLoop.Once,"));
+    assert!(motion_spec(cs, "_animLabelOn").contains("new RefinelKeyframe(0, 0, 18, 0),"));
+    assert!(motion_spec(cs, "_animLabelOff").contains("new RefinelKeyframe(0, 0, 0, 0),"));
+}
+
+#[test]
+fn animates_text_containers_icon_rows_and_root_in_xaml_targets() {
+    let source = r##"
+(app ContainerAnimApp
+  (tokens
+    (color :surface :light "#F1F5F9" :dark "#1E293B"))
+  (screen Home
+    (state draft :string "")
+    (view
+      (vstack :id "home" :animate :fade-in :duration 200
+        (text :id "plain_text" :value "Plain" :animate :slide-up)
+        (text :id "pill_text" :value "Pill" :bg :color/surface :radius 10 :animate :slide-left)
+        (text :id "icon_text" :value "Icon" :icon :icon/star :animate :slide-right)
+        (text :id "icon_pill" :value "" :icon :icon/check :bg :color/surface :radius 10 :animate :pulse)
+        (button :id "action_btn" :label "Act" :animate :fade-in)
+        (text-field :id "name_field" :bind draft :animate :fade-in)))))
+"##;
+    let app = parse_app(source).expect("parse container animation app");
+    let bundle = compile_winui3(&app).expect("compile container animation app");
+    let xaml = &bundle.files["HomePage.xaml"];
+    assert!(xaml.contains("x:Name=\"home\""));
+    assert!(xaml.contains("x:Name=\"plain_text\""));
+    assert!(xaml.contains("x:Name=\"pill_text_container\""));
+    assert!(xaml.contains("x:Name=\"icon_text_container\""));
+    assert!(xaml.contains("x:Name=\"icon_pill_container\""));
+    assert!(xaml.contains("x:Name=\"action_btn\""));
+    assert!(xaml.contains("x:Name=\"name_field\""));
+
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    assert_in_order(
+        cs,
+        &[
+            "this.InitializeComponent();",
+            "UpdateUi();",
+            "RefinelAnimation.Play(plain_text, _animPlainText);",
+            "RefinelAnimation.Play(pill_text_container, _animPillText);",
+            "RefinelAnimation.Play(icon_text_container, _animIconText);",
+            "RefinelAnimation.Play(icon_pill_container, _animIconPill);",
+            "RefinelAnimation.Play(action_btn, _animActionBtn);",
+            "RefinelAnimation.Play(name_field, _animNameField);",
+            "RefinelAnimation.Play(home, _animHome);",
+        ],
+    );
+}
+
+#[test]
+fn omits_animation_helper_and_wiring_when_no_node_is_animated() {
+    let app = parse_app(COUNTER_RFL).expect("counter.rfl should parse");
+    let bundle = compile_winui3(&app).expect("winui3 compile should succeed");
+    assert!(!bundle.files.contains_key("RefinelAnimation.cs"));
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    assert!(!cs.contains("RefinelAnimation"));
+    assert!(!cs.contains("_anim"));
+}
+
+#[test]
+fn emits_storyboard_helper_covering_winui_animation_semantics() {
+    let source = r##"
+(app HelperAnimApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "title" :value "Hi" :animate :fade-in :duration 400 :delay 60 :loop :alternate)))))
+"##;
+    let app = parse_app(source).expect("parse helper animation app");
+    let bundle = compile_winui3(&app).expect("compile helper animation app");
+    let helper = &bundle.files["RefinelAnimation.cs"];
+    assert!(helper.starts_with(
+        "using System;\nusing Microsoft.UI.Xaml;\nusing Microsoft.UI.Xaml.Media;\nusing Microsoft.UI.Xaml.Media.Animation;\nusing Windows.Foundation;\n\nnamespace HelperAnimApp"
+    ));
+    assert!(helper.contains("public enum RefinelAnimationLoop"));
+    assert!(helper.contains("public readonly struct RefinelCubicBezier"));
+    assert!(helper.contains("public readonly struct RefinelKeyframe"));
+    assert!(helper.contains("public sealed class RefinelAnimationSpec"));
+    assert!(
+        helper.contains(
+            "public static void Play(FrameworkElement element, RefinelAnimationSpec spec)"
+        )
+    );
+    assert!(helper.contains("if (element.RenderTransform is TranslateTransform existing)"));
+    assert!(helper.contains(
+        "element.RenderTransform = new TranslateTransform { X = first.X, Y = first.Y };"
+    ));
+    assert!(helper.contains("element.Opacity = first.Opacity;"));
+    assert!(helper.contains("FillBehavior = FillBehavior.HoldEnd,"));
+    assert!(helper.contains("storyboard.BeginTime = TimeSpan.FromMilliseconds(spec.DelayMs);"));
+    assert!(helper.contains(
+        "storyboard.RepeatBehavior = new RepeatBehavior { Type = RepeatBehaviorType.Forever };"
+    ));
+    assert!(helper.contains("storyboard.AutoReverse = true;"));
+    assert!(helper.contains("Storyboard.SetTarget(opacity, element);"));
+    assert!(helper.contains("Storyboard.SetTargetProperty(opacity, \"Opacity\");"));
+    assert!(helper.contains("Storyboard.SetTargetProperty(translateX, \"X\");"));
+    assert!(helper.contains("Storyboard.SetTargetProperty(translateY, \"Y\");"));
+    assert!(
+        helper.contains("Duration = new Duration(TimeSpan.FromMilliseconds(spec.DurationMs)),")
+    );
+    assert!(helper.contains("EnableDependentAnimation = true,"));
+    assert!(helper.contains("new SplineDoubleKeyFrame"));
+    assert!(helper.contains("KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(keyTimeMs)),"));
+    assert!(helper.contains("ControlPoint1 = new Point(spec.Easing.X1, spec.Easing.Y1),"));
+    assert!(helper.contains("ControlPoint2 = new Point(spec.Easing.X2, spec.Easing.Y2),"));
+    assert!(helper.contains("element.Loaded += OnLoaded;"));
+    assert!(helper.contains("element.Unloaded += OnUnloaded;"));
+    assert!(helper.contains("if (element.IsLoaded)"));
+    assert!(helper.contains("storyboard.Stop();"));
+}
+
+fn pascal_ident(raw: &str) -> String {
+    raw.split('-')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn compiles_every_preset_with_core_default_keyframes() {
+    let presets = [
+        "fade-in",
+        "slide-up",
+        "slide-down",
+        "slide-left",
+        "slide-right",
+        "pulse",
+        "float",
+        "bounce",
+        "shake",
+    ];
+    let mut nodes = String::new();
+    for preset in presets {
+        nodes.push_str(&format!(
+            "        (text :id \"{preset}\" :value \"{preset}\" :animate :{preset})\n"
+        ));
+    }
+    let source = format!(
+        "(app AllPresetsApp\n  (screen Home\n    (view\n      (vstack :id \"root\"\n{nodes}      ))))\n"
+    );
+    let app = parse_app(&source).expect("parse all presets app");
+    let bundle = compile_winui3(&app).expect("compile all presets app");
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    for preset in presets {
+        let field = format!("_anim{}", pascal_ident(preset));
+        let block = motion_spec(cs, &field);
+        let spec = AnimationSpec::from_parts(Some(preset), None, None, None, None)
+            .expect("preset should be recognized by core");
+        assert!(block.contains(&format!(
+            "durationMs: {},",
+            refinel_core::format_decimal(spec.duration_ms, 4)
+        )));
+        assert!(block.contains(&format!(
+            "delayMs: {},",
+            refinel_core::format_decimal(spec.delay_ms, 4)
+        )));
+        let loop_name = match spec.loop_mode {
+            AnimationLoop::Once => "Once",
+            AnimationLoop::Infinite => "Infinite",
+            AnimationLoop::Alternate => "Alternate",
+        };
+        assert!(block.contains(&format!("loop: RefinelAnimationLoop.{loop_name},")));
+        let curve = spec.easing_curve();
+        assert!(block.contains(&format!(
+            "easing: new RefinelCubicBezier({}, {}, {}, {}),",
+            refinel_core::format_decimal(curve.x1, 4),
+            refinel_core::format_decimal(curve.y1, 4),
+            refinel_core::format_decimal(curve.x2, 4),
+            refinel_core::format_decimal(curve.y2, 4)
+        )));
+        for keyframe in spec.timeline() {
+            assert!(block.contains(&format!(
+                "new RefinelKeyframe({}, {}, {}, {}),",
+                refinel_core::format_decimal(keyframe.at_percent, 4),
+                refinel_core::format_decimal(keyframe.opacity, 4),
+                refinel_core::format_decimal(keyframe.x, 4),
+                refinel_core::format_decimal(keyframe.y, 4)
+            )));
+        }
+        let target = preset.replace('-', "_");
+        assert!(cs.contains(&format!("RefinelAnimation.Play({target}, {field});")));
+    }
+}
+
+#[test]
+fn compiles_static_if_branch_animations_from_xaml_names() {
+    let source = r##"
+(app StaticIfAnimApp
+  (screen Home
+    (state show :bool true)
+    (view
+      (vstack :id "root"
+        (if :id "toggle" show
+          (text :id "on_label" :value "On" :animate :fade-in :duration 250)
+          (text :id "off_label" :value "Off" :animate :slide-up :duration 450))))))
+"##;
+    let app = parse_app(source).expect("parse static if animation app");
+    let bundle = compile_winui3(&app).expect("compile static if animation app");
+    let xaml = &bundle.files["HomePage.xaml"];
+    assert!(xaml.contains("<Grid x:Name=\"toggle\">"));
+    assert!(xaml.contains("x:Name=\"on_label\""));
+    assert!(xaml.contains("x:Name=\"off_label\""));
+
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    assert_in_order(
+        cs,
+        &[
+            "this.InitializeComponent();",
+            "UpdateUi();",
+            "RefinelAnimation.Play(on_label, _animOnLabel);",
+            "RefinelAnimation.Play(off_label, _animOffLabel);",
+        ],
+    );
+    assert!(motion_spec(cs, "_animOnLabel").contains("durationMs: 250,"));
+    assert!(motion_spec(cs, "_animOffLabel").contains("durationMs: 450,"));
 }

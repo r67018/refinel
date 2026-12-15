@@ -7,7 +7,8 @@ use refinel_core::ast::{
 use refinel_core::sexpr::format_number;
 use refinel_core::{
     CompileError, CompiledBundle, TargetCompiler, TargetId, capability_supported_on,
-    infer_expr_type, is_builtin_pure_fn, stmt_contains_async_capability, verify_app_for_target,
+    format_decimal, infer_expr_type, is_builtin_pure_fn, stmt_contains_async_capability,
+    verify_app_for_target,
 };
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -112,7 +113,9 @@ fn emit_tokens_file(app: &App) -> String {
     out.push_str("        val r = cleaned.substring(0, 2).toInt(16)\n");
     out.push_str("        val g = cleaned.substring(2, 4).toInt(16)\n");
     out.push_str("        val b = cleaned.substring(4, 6).toInt(16)\n");
-    out.push_str("        val a = if (cleaned.length == 8) cleaned.substring(6, 8).toInt(16) else 255\n");
+    out.push_str(
+        "        val a = if (cleaned.length == 8) cleaned.substring(6, 8).toInt(16) else 255\n",
+    );
     out.push_str("        return Color(red = r, green = g, blue = b, alpha = a)\n");
     out.push_str("    }\n\n");
     out.push_str("    @Composable\n");
@@ -164,25 +167,164 @@ fn emit_tokens_file(app: &App) -> String {
 }
 
 fn emit_animation_file() -> String {
-    let mut out = String::new();
-    out.push_str("import androidx.compose.animation.core.*\n");
-    out.push_str("import androidx.compose.runtime.Composable\n");
-    out.push_str("import androidx.compose.ui.Modifier\n");
-    out.push_str("import androidx.compose.ui.graphics.graphicsLayer\n\n");
-    out.push_str("@Composable\n");
-    out.push_str("fun refinelAnimated(preset: String, durationMs: Int, delayMs: Int, loop: String, easing: String): Modifier {\n");
-    out.push_str("    val target = if (preset == \"pulse\" || preset == \"bounce\") 0.85f else 1f\n");
-    out.push_str("    val spec = when {\n");
-    out.push_str("        loop == \"infinite\" || loop == \"alternate\" -> infiniteRepeatable(tween(durationMs, delayMillis = delayMs), RepeatMode.Reverse)\n");
-    out.push_str("        else -> tween(durationMs, delayMillis = delayMs, easing = when (easing) { \"linear\" -> LinearEasing; \"ease-in\" -> FastOutSlowInEasing; else -> FastOutLinearInEasing })\n");
-    out.push_str("    }\n");
-    out.push_str("    val progress by animateFloatAsState(targetValue = target, animationSpec = spec, label = \"refinel_animation\")\n");
-    out.push_str("    val alpha = if (preset == \"fade-in\") progress else 1f\n");
-    out.push_str("    val offsetY = when (preset) { \"slide-up\" -> (1f - progress) * 18f; \"slide-down\" -> -(1f - progress) * 18f; else -> 0f }\n");
-    out.push_str("    val offsetX = when (preset) { \"slide-left\" -> (1f - progress) * 18f; \"slide-right\" -> -(1f - progress) * 18f; else -> 0f }\n");
-    out.push_str("    return Modifier.graphicsLayer { this.alpha = alpha; translationY = offsetY; translationX = offsetX; scaleX = if (preset == \"pulse\" || preset == \"bounce\") progress else 1f; scaleY = if (preset == \"pulse\" || preset == \"bounce\") progress else 1f }\n");
-    out.push_str("}\n");
-    out
+    r#"import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import kotlin.math.abs
+import kotlin.math.floor
+
+data class RefinelKeyframe(
+    val atPercent: Float,
+    val opacity: Float,
+    val x: Float,
+    val y: Float
+)
+
+data class RefinelCubicBezier(
+    val x1: Float,
+    val y1: Float,
+    val x2: Float,
+    val y2: Float
+) {
+    fun evaluate(t: Float): Float {
+        if (!t.isFinite() || t <= 0f) return 0f
+        if (t >= 1f) return 1f
+        val u = solveU(t)
+        val inv = 1f - u
+        return 3f * inv * inv * u * y1 + 3f * inv * u * u * y2 + u * u * u
+    }
+
+    private fun sampleX(u: Float): Float {
+        val inv = 1f - u
+        return 3f * inv * inv * u * x1 + 3f * inv * u * u * x2 + u * u * u
+    }
+
+    private fun sampleDx(u: Float): Float {
+        val inv = 1f - u
+        return 3f * inv * inv * x1 + 6f * inv * u * (x2 - x1) + 3f * u * u * (1f - x2)
+    }
+
+    private fun solveU(targetX: Float): Float {
+        var u = targetX
+        var iteration = 0
+        while (iteration < 8) {
+            val err = sampleX(u) - targetX
+            if (abs(err) < 1e-5f) return u.coerceIn(0f, 1f)
+            val dx = sampleDx(u)
+            if (abs(dx) < 1e-6f) break
+            u -= err / dx
+            if (!u.isFinite()) break
+            u = u.coerceIn(0f, 1f)
+            iteration += 1
+        }
+        var lo = 0f
+        var hi = 1f
+        var step = 0
+        while (step < 24) {
+            val mid = 0.5f * (lo + hi)
+            if (sampleX(mid) < targetX) lo = mid else hi = mid
+            step += 1
+        }
+        return 0.5f * (lo + hi)
+    }
+}
+
+private data class RefinelResolvedFrame(
+    val opacity: Float,
+    val x: Float,
+    val y: Float
+)
+
+private fun refinelFrameAtProgress(
+    keyframes: List<RefinelKeyframe>,
+    curve: RefinelCubicBezier,
+    progress: Float
+): RefinelResolvedFrame {
+    val first = keyframes.firstOrNull() ?: return RefinelResolvedFrame(1f, 0f, 0f)
+    val last = keyframes.last()
+    val percent = progress.coerceIn(0f, 1f) * 100f
+    if (percent <= first.atPercent) {
+        return RefinelResolvedFrame(first.opacity.coerceIn(0f, 1f), first.x, first.y)
+    }
+    if (percent >= last.atPercent) {
+        return RefinelResolvedFrame(last.opacity.coerceIn(0f, 1f), last.x, last.y)
+    }
+    var index = 0
+    while (index + 1 < keyframes.size && keyframes[index + 1].atPercent < percent) {
+        index += 1
+    }
+    val from = keyframes[index]
+    val to = keyframes[(index + 1).coerceAtMost(keyframes.size - 1)]
+    val span = (to.atPercent - from.atPercent).coerceAtLeast(1e-6f)
+    val local = ((percent - from.atPercent) / span).coerceIn(0f, 1f)
+    val eased = curve.evaluate(local)
+    return RefinelResolvedFrame(
+        opacity = (from.opacity + (to.opacity - from.opacity) * eased).coerceIn(0f, 1f),
+        x = from.x + (to.x - from.x) * eased,
+        y = from.y + (to.y - from.y) * eased
+    )
+}
+
+private fun refinelTimelineFrame(
+    keyframes: List<RefinelKeyframe>,
+    durationMs: Double,
+    delayMs: Double,
+    loop: String,
+    curve: RefinelCubicBezier,
+    elapsedMs: Double
+): RefinelResolvedFrame {
+    if (!elapsedMs.isFinite()) return refinelFrameAtProgress(keyframes, curve, 0f)
+    val delayed = elapsedMs - delayMs
+    if (delayed < 0.0) return refinelFrameAtProgress(keyframes, curve, 0f)
+    val raw = delayed / durationMs.coerceAtLeast(1.0)
+    val progress = when (loop) {
+        "infinite" -> raw - floor(raw)
+        "alternate" -> {
+            val m = raw % 2.0
+            if (m <= 1.0) m else 2.0 - m
+        }
+        else -> raw.coerceIn(0.0, 1.0)
+    }
+    return refinelFrameAtProgress(keyframes, curve, progress.toFloat())
+}
+
+@Composable
+fun refinelAnimated(
+    keyframes: List<RefinelKeyframe>,
+    durationMs: Int,
+    delayMs: Int,
+    loop: String,
+    curve: RefinelCubicBezier
+): Modifier {
+    val duration = durationMs.coerceAtLeast(1).toDouble()
+    val delay = delayMs.coerceAtLeast(0).toDouble()
+    val elapsedMs = remember(keyframes, durationMs, delayMs, loop, curve) { mutableStateOf(0.0) }
+    LaunchedEffect(keyframes, durationMs, delayMs, loop, curve) {
+        elapsedMs.value = 0.0
+        val startNanos = withFrameNanos { it }
+        while (true) {
+            val nowNanos = withFrameNanos { it }
+            val current = (nowNanos - startNanos) / 1_000_000.0
+            if (loop == "once" && current >= delay + duration) {
+                elapsedMs.value = delay + duration
+                break
+            }
+            elapsedMs.value = current
+        }
+    }
+    return Modifier.graphicsLayer {
+        val frame = refinelTimelineFrame(keyframes, duration, delay, loop, curve, elapsedMs.value)
+        alpha = frame.opacity
+        translationX = frame.x
+        translationY = frame.y
+    }
+}
+"#
+    .to_string()
 }
 
 fn emit_icons_file() -> String {
@@ -205,7 +347,9 @@ fn emit_icons_file() -> String {
     out.push_str("    fun readNumber(): Float {\n");
     out.push_str("        skipWs()\n");
     out.push_str("        val start = pos\n");
-    out.push_str("        if (pos < data.length && (data[pos] == '-' || data[pos] == '+')) pos++\n");
+    out.push_str(
+        "        if (pos < data.length && (data[pos] == '-' || data[pos] == '+')) pos++\n",
+    );
     out.push_str("        var dot = false\n");
     out.push_str("        while (pos < data.length) {\n");
     out.push_str("            val ch = data[pos]\n");
@@ -435,7 +579,9 @@ fn emit_logic_file(app: &App) -> Result<String, CompileError> {
     out.push_str("}\n\n");
 
     out.push_str("object RefinelRuntime {\n");
-    out.push_str("    fun clamp(x: Int, lo: Int, hi: Int): Int = if (lo > hi) lo else x.coerceIn(lo, hi)\n");
+    out.push_str(
+        "    fun clamp(x: Int, lo: Int, hi: Int): Int = if (lo > hi) lo else x.coerceIn(lo, hi)\n",
+    );
     out.push_str("    fun clamp(x: Double, lo: Double, hi: Double): Double = if (lo > hi) lo else x.coerceIn(lo, hi)\n\n");
     out.push_str("    fun strLen(s: String): Int = s.codePointCount(0, s.length)\n\n");
     out.push_str("    fun split(s: String, sep: String): List<String> =\n");
@@ -453,7 +599,9 @@ fn emit_logic_file(app: &App) -> Result<String, CompileError> {
     out.push_str("    fun <T> last(xs: List<T>): RefinelOption<T> =\n");
     out.push_str("        if (xs.isEmpty()) RefinelOption.None else RefinelOption.Some(xs[xs.lastIndex])\n\n");
     out.push_str("    fun <T> nth(xs: List<T>, idx: Int): RefinelOption<T> =\n");
-    out.push_str("        if (idx in xs.indices) RefinelOption.Some(xs[idx]) else RefinelOption.None\n\n");
+    out.push_str(
+        "        if (idx in xs.indices) RefinelOption.Some(xs[idx]) else RefinelOption.None\n\n",
+    );
     out.push_str("    fun <T> find(xs: List<T>, pred: (T) -> Boolean): RefinelOption<T> {\n");
     out.push_str("        for (item in xs) {\n");
     out.push_str("            if (pred(item)) return RefinelOption.Some(item)\n");
@@ -462,12 +610,20 @@ fn emit_logic_file(app: &App) -> Result<String, CompileError> {
     out.push_str("    }\n\n");
     out.push_str("    fun <T> append(xs: List<T>, item: T): List<T> = xs + item\n\n");
     out.push_str("    fun <T> take(xs: List<T>, n: Int): List<T> = if (n <= 0) emptyList() else xs.take(n)\n\n");
-    out.push_str("    fun <T> drop(xs: List<T>, n: Int): List<T> = if (n <= 0) xs else xs.drop(n)\n\n");
-    out.push_str("    fun <T, K : Comparable<K>> sortBy(xs: List<T>, keyFn: (T) -> K): List<T> =\n");
+    out.push_str(
+        "    fun <T> drop(xs: List<T>, n: Int): List<T> = if (n <= 0) xs else xs.drop(n)\n\n",
+    );
+    out.push_str(
+        "    fun <T, K : Comparable<K>> sortBy(xs: List<T>, keyFn: (T) -> K): List<T> =\n",
+    );
     out.push_str("        xs.sortedBy(keyFn)\n\n");
-    out.push_str("    fun <T, K : Comparable<K>> sortByDesc(xs: List<T>, keyFn: (T) -> K): List<T> =\n");
+    out.push_str(
+        "    fun <T, K : Comparable<K>> sortByDesc(xs: List<T>, keyFn: (T) -> K): List<T> =\n",
+    );
     out.push_str("        xs.sortedByDescending(keyFn)\n\n");
-    out.push_str("    fun <T> optionUnwrapOr(opt: RefinelOption<T>, fallback: T): T = when (opt) {\n");
+    out.push_str(
+        "    fun <T> optionUnwrapOr(opt: RefinelOption<T>, fallback: T): T = when (opt) {\n",
+    );
     out.push_str("        is RefinelOption.Some -> opt.value\n");
     out.push_str("        RefinelOption.None -> fallback\n");
     out.push_str("    }\n\n");
@@ -479,7 +635,9 @@ fn emit_logic_file(app: &App) -> Result<String, CompileError> {
     out.push_str("        is RefinelOption.Some -> f(opt.value)\n");
     out.push_str("        RefinelOption.None -> RefinelOption.None\n");
     out.push_str("    }\n\n");
-    out.push_str("    fun <T, E> resultUnwrapOr(res: RefinelResult<T, E>, fallback: T): T = when (res) {\n");
+    out.push_str(
+        "    fun <T, E> resultUnwrapOr(res: RefinelResult<T, E>, fallback: T): T = when (res) {\n",
+    );
     out.push_str("        is RefinelResult.Ok -> res.value\n");
     out.push_str("        is RefinelResult.Err -> fallback\n");
     out.push_str("    }\n\n");
@@ -649,7 +807,8 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
                 if let Some(mat) = compose_material_icon(icon_name) {
                     usage.used_icons.insert(mat);
                 } else {
-                    let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+                    let canonical =
+                        refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
                     usage.used_vector_icons.insert(canonical.to_string());
                 }
                 usage.has_row = true;
@@ -663,7 +822,8 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
                 if let Some(mat) = compose_material_icon(icon_name) {
                     usage.used_icons.insert(mat);
                 } else {
-                    let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+                    let canonical =
+                        refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
                     usage.used_vector_icons.insert(canonical.to_string());
                 }
                 usage.has_row = true;
@@ -768,7 +928,15 @@ fn emit_screen_file(
         out.push('\n');
     }
 
-    emit_view_node(&mut out, &ctx, &screen.view, &ctx.state_types, None, 1, true)?;
+    emit_view_node(
+        &mut out,
+        &ctx,
+        &screen.view,
+        &ctx.state_types,
+        None,
+        1,
+        true,
+    )?;
     out.push_str("}\n");
 
     Ok(out)
@@ -1105,22 +1273,26 @@ fn emit_view_node(
                     None => "16.dp".to_string(),
                 };
                 let icon_call = match compose_material_icon(icon_name) {
-                    Some(mat_icon) => format!("Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"),
+                    Some(mat_icon) => format!(
+                        "Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"
+                    ),
                     None => {
-                        let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+                        let canonical =
+                            refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
                         let path_data = compose_vector_icon_path(canonical);
-                        format!("RefinelVectorIcon(pathData = {}, size = {icon_dp}, color = {fg})", kotlin_string_literal(&path_data))
+                        format!(
+                            "RefinelVectorIcon(pathData = {}, size = {icon_dp}, color = {fg})",
+                            kotlin_string_literal(&path_data)
+                        )
                     }
                 };
-                if matches!(&val_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty()) {
+                if matches!(&val_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty())
+                {
                     let _ = writeln!(out, "{pad}Box(");
                     let _ = writeln!(out, "{pad}    modifier = {modifier},");
                     let _ = writeln!(out, "{pad}    contentAlignment = Alignment.Center,");
                     let _ = writeln!(out, "{pad}) {{");
-                    let _ = writeln!(
-                        out,
-                        "{pad}    {icon_call}"
-                    );
+                    let _ = writeln!(out, "{pad}    {icon_call}");
                     let _ = writeln!(out, "{pad}}}");
                 } else {
                     let is_dynamic = !matches!(&val_prop.value, PropValue::Literal(_));
@@ -1135,10 +1307,7 @@ fn emit_view_node(
                         "{pad}    verticalAlignment = Alignment.CenterVertically,"
                     );
                     let _ = writeln!(out, "{pad}) {{");
-                    let _ = writeln!(
-                        out,
-                        "{pad}    {icon_call}"
-                    );
+                    let _ = writeln!(out, "{pad}    {icon_call}");
                     if is_dynamic {
                         let _ = writeln!(out, "{pad}    val refinelText = {text_expr}");
                         let _ = writeln!(out, "{pad}    if (refinelText.isNotEmpty()) {{");
@@ -1263,6 +1432,9 @@ fn emit_view_node(
                 let m_val = emit_dp_prop(&ctx.emit, &margin.value, env)?;
                 let _ = write!(modifier, ".padding({m_val})");
             }
+            if let Some(anim) = compose_animation_modifier(node) {
+                modifier.push_str(&anim);
+            }
             let _ = write!(modifier, ".testTag({test_tag})");
 
             let _ = writeln!(out, "{pad}Box(");
@@ -1275,18 +1447,22 @@ fn emit_view_node(
                     None => "16.dp".to_string(),
                 };
                 let icon_call = match compose_material_icon(icon_name) {
-                    Some(mat_icon) => format!("Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"),
+                    Some(mat_icon) => format!(
+                        "Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"
+                    ),
                     None => {
-                        let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+                        let canonical =
+                            refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
                         let path_data = compose_vector_icon_path(canonical);
-                        format!("RefinelVectorIcon(pathData = {}, size = {icon_dp}, color = {fg})", kotlin_string_literal(&path_data))
+                        format!(
+                            "RefinelVectorIcon(pathData = {}, size = {icon_dp}, color = {fg})",
+                            kotlin_string_literal(&path_data)
+                        )
                     }
                 };
-                if matches!(&label_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty()) {
-                    let _ = writeln!(
-                        out,
-                        "{pad}    {icon_call}"
-                    );
+                if matches!(&label_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty())
+                {
+                    let _ = writeln!(out, "{pad}    {icon_call}");
                 } else {
                     let is_dynamic = !matches!(&label_prop.value, PropValue::Literal(_));
                     let _ = writeln!(out, "{pad}    Row(");
@@ -1299,10 +1475,7 @@ fn emit_view_node(
                         "{pad}        verticalAlignment = Alignment.CenterVertically,"
                     );
                     let _ = writeln!(out, "{pad}    ) {{");
-                    let _ = writeln!(
-                        out,
-                        "{pad}        {icon_call}"
-                    );
+                    let _ = writeln!(out, "{pad}        {icon_call}");
                     if is_dynamic {
                         let _ = writeln!(out, "{pad}        val refinelLabel = {label_expr}");
                         let _ = writeln!(out, "{pad}        if (refinelLabel.isNotEmpty()) {{");
@@ -1347,9 +1520,9 @@ fn emit_view_node(
                 Some(p) => emit_string_prop(&ctx.emit, &p.value, env)?,
                 None => "\"\"".to_string(),
             };
-            let bind_prop = node
-                .prop("bind")
-                .ok_or_else(|| CompileError::Internal("text-field node missing :bind".to_string()))?;
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("text-field node missing :bind".to_string())
+            })?;
             let state_ident = match &bind_prop.value {
                 PropValue::StateBind { name } => kotlin_ident(name),
                 _ => {
@@ -1427,7 +1600,10 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    ),");
             let _ = writeln!(out, "{pad}    modifier = {modifier},");
             let _ = writeln!(out, "{pad}    decorationBox = {{ innerTextField ->");
-            let _ = writeln!(out, "{pad}        Box(contentAlignment = Alignment.CenterStart) {{");
+            let _ = writeln!(
+                out,
+                "{pad}        Box(contentAlignment = Alignment.CenterStart) {{"
+            );
             let _ = writeln!(out, "{pad}            if ({state_ident}.isEmpty()) {{");
             let _ = writeln!(out, "{pad}                BasicText(");
             let _ = writeln!(out, "{pad}                    text = {placeholder_expr},");
@@ -1435,7 +1611,10 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}                        fontSize = {size},");
             let _ = writeln!(out, "{pad}                        fontWeight = {weight},");
             let _ = writeln!(out, "{pad}                        fontFamily = {family},");
-            let _ = writeln!(out, "{pad}                        color = {fg}.copy(alpha = 0.5f),");
+            let _ = writeln!(
+                out,
+                "{pad}                        color = {fg}.copy(alpha = 0.5f),"
+            );
             let _ = writeln!(out, "{pad}                    ),");
             let _ = writeln!(out, "{pad}                )");
             let _ = writeln!(out, "{pad}            }}");
@@ -1445,24 +1624,38 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad})");
         }
         ViewKind::If => {
-            let cond = node
-                .condition
-                .as_ref()
-                .ok_or_else(|| CompileError::Internal("if view node missing condition".to_string()))?;
+            let cond = node.condition.as_ref().ok_or_else(|| {
+                CompileError::Internal("if view node missing condition".to_string())
+            })?;
             let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), true, &ctx.emit)?;
             let _ = writeln!(out, "{pad}key({test_tag}) {{");
             let _ = writeln!(out, "{pad}    if ({cond_code}) {{");
-            emit_view_node(out, ctx, &node.children[0], env, key_suffix, indent + 2, is_root)?;
+            emit_view_node(
+                out,
+                ctx,
+                &node.children[0],
+                env,
+                key_suffix,
+                indent + 2,
+                is_root,
+            )?;
             let _ = writeln!(out, "{pad}    }} else {{");
-            emit_view_node(out, ctx, &node.children[1], env, key_suffix, indent + 2, is_root)?;
+            emit_view_node(
+                out,
+                ctx,
+                &node.children[1],
+                env,
+                key_suffix,
+                indent + 2,
+                is_root,
+            )?;
             let _ = writeln!(out, "{pad}    }}");
             let _ = writeln!(out, "{pad}}}");
         }
         ViewKind::For => {
-            let for_loop = node
-                .for_loop
-                .as_ref()
-                .ok_or_else(|| CompileError::Internal("for view node missing loop info".to_string()))?;
+            let for_loop = node.for_loop.as_ref().ok_or_else(|| {
+                CompileError::Internal("for view node missing loop info".to_string())
+            })?;
             let body = node.children.first().ok_or_else(|| {
                 CompileError::Internal("for view node missing body child".to_string())
             })?;
@@ -1475,8 +1668,7 @@ fn emit_view_node(
                     )));
                 }
             };
-            let items_code =
-                emit_expr(&for_loop.items, env, items_ty.as_ref(), true, &ctx.emit)?;
+            let items_code = emit_expr(&for_loop.items, env, items_ty.as_ref(), true, &ctx.emit)?;
             let item_ident = kotlin_ident(&for_loop.item_name);
             let key_var = ctx.emit.next_for_key_var();
 
@@ -1530,13 +1722,30 @@ fn emit_view_node(
 
 fn compose_animation_modifier(node: &ViewNode) -> Option<String> {
     let spec = refinel_core::AnimationSpec::from_view_node(node)?;
+    let keyframes = spec
+        .timeline()
+        .iter()
+        .map(|kf| {
+            format!(
+                "RefinelKeyframe({}f, {}f, {}f, {}f)",
+                format_decimal(kf.at_percent, 3),
+                format_decimal(kf.opacity, 4),
+                format_decimal(kf.x, 3),
+                format_decimal(kf.y, 3),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let curve = spec.easing_curve();
     Some(format!(
-        ".then(refinelAnimated(\"{}\", {}, {}, \"{}\", \"{}\"))",
-        spec.preset.keyword(),
+        ".then(refinelAnimated(keyframes = listOf({keyframes}), durationMs = {}, delayMs = {}, loop = \"{}\", curve = RefinelCubicBezier({}f, {}f, {}f, {}f)))",
         spec.duration_ms.round() as i64,
         spec.delay_ms.round() as i64,
         spec.loop_mode.keyword(),
-        spec.easing.keyword()
+        format_decimal(curve.x1, 4),
+        format_decimal(curve.y1, 4),
+        format_decimal(curve.x2, 4),
+        format_decimal(curve.y2, 4),
     ))
 }
 
@@ -1883,13 +2092,12 @@ fn emit_expr(
         Expr::RecordConstruct {
             type_name, fields, ..
         } => {
-            let rec = ctx.app.find_record(type_name).ok_or_else(|| {
-                CompileError::Internal(format!("unknown record '{type_name}'"))
-            })?;
-            let field_map: HashMap<&str, &Expr> = fields
-                .iter()
-                .map(|f| (f.name.as_str(), &f.value))
-                .collect();
+            let rec = ctx
+                .app
+                .find_record(type_name)
+                .ok_or_else(|| CompileError::Internal(format!("unknown record '{type_name}'")))?;
+            let field_map: HashMap<&str, &Expr> =
+                fields.iter().map(|f| (f.name.as_str(), &f.value)).collect();
             let mut args = Vec::with_capacity(rec.fields.len());
             for f_decl in &rec.fields {
                 let val_expr = field_map.get(f_decl.name.as_str()).ok_or_else(|| {
@@ -1928,9 +2136,10 @@ fn emit_expr(
             payload,
             ..
         } => {
-            let en = ctx.app.find_enum(enum_name).ok_or_else(|| {
-                CompileError::Internal(format!("unknown enum '{enum_name}'"))
-            })?;
+            let en = ctx
+                .app
+                .find_enum(enum_name)
+                .ok_or_else(|| CompileError::Internal(format!("unknown enum '{enum_name}'")))?;
             let v_decl = en.find_variant(variant).ok_or_else(|| {
                 CompileError::Internal(format!("unknown variant '{enum_name}/{variant}'"))
             })?;
@@ -2013,7 +2222,10 @@ fn emit_expr(
                     branches.push(format!("{cond_pat} -> {body_code}"));
                 }
             }
-            let s = format!("when (val {mvar} = {scrut_code}) {{ {} }}", branches.join("; "));
+            let s = format!(
+                "when (val {mvar} = {scrut_code}) {{ {} }}",
+                branches.join("; ")
+            );
             Ok(if top_level { s } else { format!("({s})") })
         }
         Expr::Lambda { .. } => Err(CompileError::Internal(
@@ -2109,9 +2321,9 @@ fn emit_expr(
             match capability.as_str() {
                 "clipboard/copy" => Ok(format!("RefinelClipboard.copy(context, {arg_code})")),
                 "haptics/impact" => Ok(format!("RefinelHaptics.impact(context, {arg_code})")),
-                "biometrics/authenticate" => {
-                    Ok(format!("RefinelBiometrics.authenticate(context, {arg_code})"))
-                }
+                "biometrics/authenticate" => Ok(format!(
+                    "RefinelBiometrics.authenticate(context, {arg_code})"
+                )),
                 "http/get" => {
                     if args.is_empty() || args.len() > 2 {
                         return Err(CompileError::Internal(
@@ -2140,9 +2352,7 @@ fn emit_expr(
                         ));
                     }
                     let body = args.get(1).ok_or_else(|| {
-                        CompileError::Internal(
-                            "http/post requires 2 arguments".to_string(),
-                        )
+                        CompileError::Internal("http/post requires 2 arguments".to_string())
                     })?;
                     let body_code = emit_expr(body, env, Some(&ValueType::String), true, ctx)?;
                     if let Some(headers) = args.get(2) {
@@ -2170,9 +2380,7 @@ fn emit_expr(
                         ));
                     }
                     let body = args.get(1).ok_or_else(|| {
-                        CompileError::Internal(
-                            "http/post-json requires 2 arguments".to_string(),
-                        )
+                        CompileError::Internal("http/post-json requires 2 arguments".to_string())
                     })?;
                     let body_code = emit_expr(body, env, Some(&ValueType::String), true, ctx)?;
                     if let Some(headers) = args.get(2) {

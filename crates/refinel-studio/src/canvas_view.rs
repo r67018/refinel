@@ -3,7 +3,6 @@ use crate::fonts::{FontCatalog, RefinelWeight, ui_font_family};
 use crate::icons::{Icon, catalog_icon};
 use crate::text_input::{StudioTextInput, TextHorizontalAlign, TextInputStyle};
 use crate::theme::{self, ResolvedTheme};
-use refinel_core::{RenderNode, ResolvedPropValue, RuntimeValue};
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Corners, CursorStyle, DispatchPhase,
     Element, ElementId, Entity, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
@@ -11,6 +10,7 @@ use gpui::{
     PathBuilder, Pixels, Point, ShapedLine, SharedString, Style, TextRun, Window, canvas, div,
     fill, font, point, prelude::*, px, relative, size,
 };
+use refinel_core::{RenderNode, ResolvedPropValue, RuntimeValue};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -83,10 +83,7 @@ impl NodeBoundsRegistry {
             if cur == ancestor_id {
                 return true;
             }
-            cursor = self
-                .nodes
-                .get(cur)
-                .and_then(|g| g.parent_id.as_deref());
+            cursor = self.nodes.get(cur).and_then(|g| g.parent_id.as_deref());
         }
         false
     }
@@ -122,7 +119,8 @@ impl NodeBoundsRegistry {
         if container.is_hstack {
             let mut insert_idx = visible_children.len();
             for (idx, child) in visible_children.iter().enumerate() {
-                let mid_x = f32::from(child.bounds.origin.x) + f32::from(child.bounds.size.width) * 0.5;
+                let mid_x =
+                    f32::from(child.bounds.origin.x) + f32::from(child.bounds.size.width) * 0.5;
                 if f32::from(pointer.x) < mid_x {
                     insert_idx = idx;
                     break;
@@ -151,7 +149,8 @@ impl NodeBoundsRegistry {
                 .first()
                 .map(|c| f32::from(c.bounds.origin.y) + f32::from(c.bounds.size.height) + 4.0)
                 .unwrap_or_else(|| {
-                    f32::from(container.bounds.origin.y) + f32::from(container.bounds.size.height) - 12.0
+                    f32::from(container.bounds.origin.y) + f32::from(container.bounds.size.height)
+                        - 12.0
                 });
             Some(DropTargetPreview {
                 target_parent_id: container.id.clone(),
@@ -165,7 +164,8 @@ impl NodeBoundsRegistry {
         } else {
             let mut insert_idx = visible_children.len();
             for (idx, child) in visible_children.iter().enumerate() {
-                let mid_y = f32::from(child.bounds.origin.y) + f32::from(child.bounds.size.height) * 0.5;
+                let mid_y =
+                    f32::from(child.bounds.origin.y) + f32::from(child.bounds.size.height) * 0.5;
                 if f32::from(pointer.y) < mid_y {
                     insert_idx = idx;
                     break;
@@ -199,7 +199,8 @@ impl NodeBoundsRegistry {
             } else {
                 (
                     f32::from(container.bounds.origin.x) + 24.0,
-                    f32::from(container.bounds.origin.x) + f32::from(container.bounds.size.width) - 24.0,
+                    f32::from(container.bounds.origin.x) + f32::from(container.bounds.size.width)
+                        - 24.0,
                 )
             };
             Some(DropTargetPreview {
@@ -295,36 +296,15 @@ impl<'a> CanvasRenderOptions<'a> {
 }
 
 /// Parses an optional node animation spec from resolved node properties.
-pub fn animation_spec_from_props(props: &HashMap<String, ResolvedPropValue>) -> Option<refinel_core::AnimationSpec> {
-    let preset = match props.get("animate")? {
-        ResolvedPropValue::Keyword { value } | ResolvedPropValue::String { value } => value.as_str(),
-        _ => return None,
-    };
-    let num = |name: &str| -> Option<f64> {
-        match props.get(name) {
-            Some(ResolvedPropValue::Number { value }) => Some(*value),
-            _ => None,
-        }
-    };
-    let kw = |name: &str| -> Option<&str> {
-        match props.get(name) {
-            Some(ResolvedPropValue::Keyword { value }) | Some(ResolvedPropValue::String { value }) => {
-                Some(value.as_str())
-            }
-            _ => None,
-        }
-    };
-    refinel_core::AnimationSpec::from_parts(
-        Some(preset),
-        num("duration"),
-        num("delay"),
-        kw("loop"),
-        kw("easing"),
-    )
+pub fn animation_spec_from_props(
+    props: &HashMap<String, ResolvedPropValue>,
+) -> Option<refinel_core::AnimationSpec> {
+    refinel_core::AnimationSpec::from_resolved_props(props)
 }
 
 fn wrap_animated_element(
     node: &RenderNode,
+    client: &StudioClientState,
     opts: &CanvasRenderOptions<'_>,
     theme: &ResolvedTheme,
     child: AnyElement,
@@ -332,11 +312,14 @@ fn wrap_animated_element(
     let Some(elapsed) = opts.animation_elapsed_ms(&node.id) else {
         return child;
     };
-    let props = node
-        .props
-        .iter()
-        .map(|p| (p.name.clone(), p.value.clone()))
-        .collect::<HashMap<_, _>>();
+    let props = if opts.apply_live_overrides {
+        client.effective_props(node)
+    } else {
+        node.props
+            .iter()
+            .map(|p| (p.name.clone(), p.value.clone()))
+            .collect::<HashMap<_, _>>()
+    };
     let Some(spec) = animation_spec_from_props(&props) else {
         return child;
     };
@@ -355,7 +338,9 @@ fn apply_animation_frame(
         .flex()
         .flex_col()
         .relative()
-        .when(frame.opacity < 0.999, |d| d.opacity(frame.opacity.clamp(0.0, 1.0)));
+        .when(frame.opacity < 0.999, |d| {
+            d.opacity(frame.opacity.clamp(0.0, 1.0))
+        });
     // GPUI transforms are supported on paint primitives (SVG/paths) but not arbitrary div trees;
     // translate/scale are approximated via wrapper insets and opacity so Studio preview stays faithful
     // for the visual vocabulary available here.
@@ -405,7 +390,10 @@ pub fn render_canvas_tree(
     );
 
     let scroll_wrap = div()
-        .id(SharedString::from(format!("canvas_scroll:{}", opts.scope_id)))
+        .id(SharedString::from(format!(
+            "canvas_scroll:{}",
+            opts.scope_id
+        )))
         .w_full()
         .h_full()
         .flex()
@@ -466,9 +454,8 @@ pub fn render_canvas_tree(
             });
             (sel_id.to_string(), pill_label, spacing)
         });
-        let selected_spacing_for_paint = selected_meta
-            .as_ref()
-            .and_then(|(_, _, spacing)| *spacing);
+        let selected_spacing_for_paint =
+            selected_meta.as_ref().and_then(|(_, _, spacing)| *spacing);
 
         container = container.child(
             canvas(
@@ -656,8 +643,8 @@ pub fn render_canvas_tree(
                         let mut visual = handle.layout.visual_bounds;
                         if emphasized {
                             if handle.layout.vertical {
-                                let cx = f32::from(visual.origin.x)
-                                    + f32::from(visual.size.width) * 0.5;
+                                let cx =
+                                    f32::from(visual.origin.x) + f32::from(visual.size.width) * 0.5;
                                 visual.origin.x = px(cx - SPACING_HANDLE_ACTIVE_THICKNESS * 0.5);
                                 visual.size.width = px(SPACING_HANDLE_ACTIVE_THICKNESS);
                             } else {
@@ -667,9 +654,8 @@ pub fn render_canvas_tree(
                                 visual.size.height = px(SPACING_HANDLE_ACTIVE_THICKNESS);
                             }
                         }
-                        let radius = f32::from(visual.size.width)
-                            .min(f32::from(visual.size.height))
-                            * 0.5;
+                        let radius =
+                            f32::from(visual.size.width).min(f32::from(visual.size.height)) * 0.5;
                         let corner_radii = Corners::all(px(radius));
                         let fill_color = if emphasized {
                             theme_copy.accent_hover
@@ -704,24 +690,22 @@ pub fn render_canvas_tree(
                             let sel_owned = sel_id.clone();
                             let kind = handle.layout.kind;
                             let cur_val = handle.current_value;
-                            window.on_mouse_event(
-                                move |ev: &MouseDownEvent, phase, window, cx| {
-                                    if phase == DispatchPhase::Bubble
-                                        && ev.button == MouseButton::Left
-                                        && hb_down.is_hovered(window)
-                                    {
-                                        cx.stop_propagation();
-                                        on_start(
-                                            sel_owned.clone(),
-                                            kind,
-                                            cur_val,
-                                            ev.position,
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                },
-                            );
+                            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Bubble
+                                    && ev.button == MouseButton::Left
+                                    && hb_down.is_hovered(window)
+                                {
+                                    cx.stop_propagation();
+                                    on_start(
+                                        sel_owned.clone(),
+                                        kind,
+                                        cur_val,
+                                        ev.position,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            });
                         }
                     }
 
@@ -1070,7 +1054,8 @@ fn layout_node_pill(
         (cx0 + 14.0, cy0 + 14.0)
     } else {
         let px_clamped = gx0.clamp(cx0 + 8.0, (cx1 - pill_w - 8.0).max(cx0 + 8.0));
-        let py_clamped = (gy0 - pill_h - 10.0).clamp(cy0 + 8.0, (cy1 - pill_h - 8.0).max(cy0 + 8.0));
+        let py_clamped =
+            (gy0 - pill_h - 10.0).clamp(cy0 + 8.0, (cy1 - pill_h - 8.0).max(cy0 + 8.0));
         (px_clamped, py_clamped)
     };
 
@@ -1251,7 +1236,10 @@ fn paint_spacing_guide_washes(
             // Left & right side bands between top and bottom (zero double-blended corners)
             if inner_h > 0.5 {
                 window.paint_quad(fill(
-                    Bounds::new(point(px(gx0), px(gy0 + eff_pad)), size(px(eff_pad), px(inner_h))),
+                    Bounds::new(
+                        point(px(gx0), px(gy0 + eff_pad)),
+                        size(px(eff_pad), px(inner_h)),
+                    ),
                     wash_color,
                 ));
                 window.paint_quad(fill(
@@ -1614,7 +1602,7 @@ fn render_node(
         callbacks,
         is_edit_mode,
     );
-    wrap_animated_element(node, opts, theme, inner)
+    wrap_animated_element(node, client, opts, theme, inner)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1737,24 +1725,28 @@ fn render_node_inner(
         if opts.allow_editing && !node.id.is_empty() {
             let on_rc = Rc::clone(&callbacks.on_right_click_node);
             let nid = node.id.clone();
-            el = el.on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                on_rc(nid.clone(), ev.position, window, cx);
-            });
+            el = el.on_mouse_down(
+                MouseButton::Right,
+                move |ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    on_rc(nid.clone(), ev.position, window, cx);
+                },
+            );
         }
         if is_edit_mode && !node.id.is_empty() {
             let on_sel = Rc::clone(&callbacks.on_select_node);
             let on_drag = Rc::clone(&callbacks.on_start_node_drag);
             let nid = node.id.clone();
-            el = el
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+            el = el.cursor_pointer().on_mouse_down(
+                MouseButton::Left,
+                move |ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     on_sel(nid.clone(), window, cx);
                     if !is_root {
                         on_drag(nid.clone(), ev.position, window, cx);
                     }
-                });
+                },
+            );
         }
         el
     };
@@ -1895,8 +1887,13 @@ fn render_node_inner(
         }
         "text" => {
             let text = string_val(props.get("value")).unwrap_or_default();
-            let size_pt = number_val(props.get("size")).unwrap_or(16.0).clamp(6.0, 240.0);
-            let weight = RefinelWeight::from_keyword(keyword_val(props.get("weight")), RefinelWeight::Regular);
+            let size_pt = number_val(props.get("size"))
+                .unwrap_or(16.0)
+                .clamp(6.0, 240.0);
+            let weight = RefinelWeight::from_keyword(
+                keyword_val(props.get("weight")),
+                RefinelWeight::Regular,
+            );
             let family = fonts.resolve(props.get("font"));
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
@@ -1935,8 +1932,13 @@ fn render_node_inner(
         }
         "button" => {
             let label = string_val(props.get("label")).unwrap_or_default();
-            let size_pt = number_val(props.get("size")).unwrap_or(16.0).clamp(6.0, 240.0);
-            let weight = RefinelWeight::from_keyword(keyword_val(props.get("weight")), RefinelWeight::Medium);
+            let size_pt = number_val(props.get("size"))
+                .unwrap_or(16.0)
+                .clamp(6.0, 240.0);
+            let weight = RefinelWeight::from_keyword(
+                keyword_val(props.get("weight")),
+                RefinelWeight::Medium,
+            );
             let family = fonts.resolve(props.get("font"));
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
             let bg = color_val(props.get("bg"), theme);
@@ -2006,9 +2008,7 @@ fn render_node_inner(
             }
 
             d = wrap_interactive(d);
-            if !is_edit_mode
-                && let Some((action, action_args)) = action_call
-            {
+            if !is_edit_mode && let Some((action, action_args)) = action_call {
                 let on_act = Rc::clone(&callbacks.on_invoke_action);
                 d = d.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
@@ -2028,8 +2028,13 @@ fn render_node_inner(
         "text-field" => {
             let placeholder = string_val(props.get("placeholder")).unwrap_or_default();
             let bound = state_bind_val(props.get("bind"));
-            let size_pt = number_val(props.get("size")).unwrap_or(16.0).clamp(6.0, 240.0);
-            let weight = RefinelWeight::from_keyword(keyword_val(props.get("weight")), RefinelWeight::Regular);
+            let size_pt = number_val(props.get("size"))
+                .unwrap_or(16.0)
+                .clamp(6.0, 240.0);
+            let weight = RefinelWeight::from_keyword(
+                keyword_val(props.get("weight")),
+                RefinelWeight::Regular,
+            );
             let family = fonts.resolve(props.get("font"));
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
             let bg = color_val(props.get("bg"), theme);
@@ -2211,8 +2216,11 @@ pub fn collect_text_field_specs(
         let bound = state_bind_val(props.get("bind"));
         let on_submit = action_val(props.get("on-submit"))
             .map(|(name, args)| (name.to_string(), args.to_vec()));
-        let size_pt = number_val(props.get("size")).unwrap_or(16.0).clamp(6.0, 240.0);
-        let weight = RefinelWeight::from_keyword(keyword_val(props.get("weight")), RefinelWeight::Regular);
+        let size_pt = number_val(props.get("size"))
+            .unwrap_or(16.0)
+            .clamp(6.0, 240.0);
+        let weight =
+            RefinelWeight::from_keyword(keyword_val(props.get("weight")), RefinelWeight::Regular);
         let family = fonts.resolve(props.get("font"));
         let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
         let (pad_x, pad_y) = match number_val(props.get("padding")) {
@@ -2287,11 +2295,7 @@ const MAX_DEFAULT_TEXT_FIELD_WIDTH: f32 = 260.0;
 /// Computes the preferred inner content width (excluding horizontal padding) for a canvas
 /// `text-field` that does not specify an explicit `:width`, so it never collapses to `0px`
 /// inside auto-sized `box` / `vstack` / `hstack` containers.
-pub(crate) fn default_text_field_content_width(
-    placeholder: &str,
-    size_pt: f32,
-    pad_x: f32,
-) -> f32 {
+pub(crate) fn default_text_field_content_width(placeholder: &str, size_pt: f32, pad_x: f32) -> f32 {
     let est_text_w: f32 = placeholder
         .chars()
         .map(|c| {
@@ -2502,7 +2506,9 @@ pub fn icon_val(val: Option<&ResolvedPropValue>) -> Option<Icon> {
 /// Returns the canonical catalog name for a node `:icon` property value.
 pub fn icon_name_val(val: Option<&ResolvedPropValue>) -> Option<String> {
     match val? {
-        ResolvedPropValue::Icon { name } => refinel_core::canonical_icon_name(name).map(str::to_string),
+        ResolvedPropValue::Icon { name } => {
+            refinel_core::canonical_icon_name(name).map(str::to_string)
+        }
         ResolvedPropValue::Keyword { value } => {
             refinel_core::canonical_icon_name(value).map(str::to_string)
         }
@@ -2628,7 +2634,15 @@ mod tests {
         let fonts = FontCatalog::from_names(Vec::new());
 
         let mut specs = Vec::new();
-        collect_text_field_specs(&snap.tree, "variant:v1", &client, &theme, &fonts, false, &mut specs);
+        collect_text_field_specs(
+            &snap.tree,
+            "variant:v1",
+            &client,
+            &theme,
+            &fonts,
+            false,
+            &mut specs,
+        );
         assert_eq!(specs.len(), 2);
 
         let auto_spec = specs
@@ -2637,7 +2651,10 @@ mod tests {
             .expect("auto_input spec");
         assert_eq!(
             auto_spec.on_submit,
-            Some(("save".to_string(), vec![RuntimeValue::Str("ok".to_string())]))
+            Some((
+                "save".to_string(),
+                vec![RuntimeValue::Str("ok".to_string())]
+            ))
         );
         let auto_w = auto_spec
             .style
@@ -2667,8 +2684,11 @@ mod tests {
         let jp = default_text_field_content_width("メモを入力", 16.0, 12.0);
         assert!((170.0..=240.0).contains(&jp), "jp={jp}");
 
-        let very_long =
-            default_text_field_content_width("これは非常に長いプレースホルダ文字列テストです", 16.0, 12.0);
+        let very_long = default_text_field_content_width(
+            "これは非常に長いプレースホルダ文字列テストです",
+            16.0,
+            12.0,
+        );
         assert!(
             very_long <= MAX_DEFAULT_TEXT_FIELD_WIDTH - 24.0 + 0.5,
             "very_long={very_long}"
@@ -2720,7 +2740,10 @@ mod tests {
             .iter()
             .find(|p| p.name == "on-tap")
             .expect("reset on-tap");
-        assert_eq!(action_val(Some(&reset_prop.value)), Some(("reset", &[][..])));
+        assert_eq!(
+            action_val(Some(&reset_prop.value)),
+            Some(("reset", &[][..]))
+        );
 
         // Action with resolved item field argument
         let tag_a_prop = visible[1]
@@ -2897,9 +2920,8 @@ mod tests {
         reg.nodes.insert("logo_a".into(), logo_a);
         reg.nodes.insert("logo_s2".into(), logo_s2);
 
-        let handles = compute_container_spacing_handles(
-            &logo_row, &reg, canvas_b, 8.0, true, None, None,
-        );
+        let handles =
+            compute_container_spacing_handles(&logo_row, &reg, canvas_b, 8.0, true, None, None);
         let pad = handles.padding.expect("padding handle");
         let pad_left = f32::from(pad.visual_bounds.origin.x);
         let pad_w = f32::from(pad.visual_bounds.size.width);
@@ -2907,7 +2929,10 @@ mod tests {
         // Container right edge is 228.0; right padding [220.0, 228.0] has center 224.0.
         assert!((pad_cx - 224.0).abs() < 1e-3, "pad_cx={pad_cx}");
         // Visual bar must stay strictly to the right of `logo_s2` (ends at 220.0).
-        assert!(pad_left > 220.0, "pad_left={pad_left} overlaps trailing child");
+        assert!(
+            pad_left > 220.0,
+            "pad_left={pad_left} overlaps trailing child"
+        );
         assert!((pad_w - SPACING_HANDLE_IDLE_THICKNESS).abs() < 1e-3);
 
         // Larger padding (24px) shifts center to gx1 - 12 = 216.0.
@@ -2922,8 +2947,8 @@ mod tests {
         )
         .padding
         .expect("large padding handle");
-        let large_cx =
-            f32::from(large_pad.visual_bounds.origin.x) + f32::from(large_pad.visual_bounds.size.width) * 0.5;
+        let large_cx = f32::from(large_pad.visual_bounds.origin.x)
+            + f32::from(large_pad.visual_bounds.size.width) * 0.5;
         assert!((large_cx - 216.0).abs() < 1e-3, "large_cx={large_cx}");
         assert!(
             (f32::from(large_pad.visual_bounds.size.width) - SPACING_HANDLE_ACTIVE_THICKNESS).abs()
@@ -2931,13 +2956,12 @@ mod tests {
         );
 
         // Zero padding places non-root handle on the outer right edge (228.0), never 14px inside.
-        let zero_pad = compute_container_spacing_handles(
-            &logo_row, &reg, canvas_b, 0.0, true, None, None,
-        )
-        .padding
-        .expect("zero padding handle");
-        let zero_cx =
-            f32::from(zero_pad.visual_bounds.origin.x) + f32::from(zero_pad.visual_bounds.size.width) * 0.5;
+        let zero_pad =
+            compute_container_spacing_handles(&logo_row, &reg, canvas_b, 0.0, true, None, None)
+                .padding
+                .expect("zero padding handle");
+        let zero_cx = f32::from(zero_pad.visual_bounds.origin.x)
+            + f32::from(zero_pad.visual_bounds.size.width) * 0.5;
         assert!((zero_cx - 228.0).abs() < 1e-3, "zero_cx={zero_cx}");
 
         // Gap handle sits centered at the seam between `logo_t` (right 133.0) and `logo_a` (left 133.0).
@@ -3017,8 +3041,8 @@ mod tests {
         // Root with 24px padding: centered at 800 - 12 = 788, inside root outline (x1 = 796).
         let h24 = compute_container_spacing_handles(&root, &reg, canvas_b, 24.0, true, None, None);
         let pad24 = h24.padding.expect("root pad");
-        let pad24_cx =
-            f32::from(pad24.visual_bounds.origin.x) + f32::from(pad24.visual_bounds.size.width) * 0.5;
+        let pad24_cx = f32::from(pad24.visual_bounds.origin.x)
+            + f32::from(pad24.visual_bounds.size.width) * 0.5;
         assert!((pad24_cx - 788.0).abs() < 1e-3, "pad24_cx={pad24_cx}");
 
         // Root with 0px padding: clamped cleanly inside root dashed outline (<= 790.5).
@@ -3026,7 +3050,10 @@ mod tests {
         let pad0 = h0.padding.expect("root zero pad");
         let pad0_right =
             f32::from(pad0.visual_bounds.origin.x) + f32::from(pad0.visual_bounds.size.width);
-        assert!(pad0_right < 796.0, "pad0_right={pad0_right} collided with root outline");
+        assert!(
+            pad0_right < 796.0,
+            "pad0_right={pad0_right} collided with root outline"
+        );
 
         // Gap handle skips 0px `spacer`, sits between `first` (bottom 90) and `second` (top 110) at y=100,
         // and centers horizontally over their overlap [24, 144] -> x=84 (not root center 400).
@@ -3120,7 +3147,8 @@ mod tests {
             },
         );
 
-        let scrolled = compute_container_spacing_handles(&list, &reg, canvas_b, 16.0, true, None, None);
+        let scrolled =
+            compute_container_spacing_handles(&list, &reg, canvas_b, 16.0, true, None, None);
         let pad = scrolled.padding.expect("visible scrolled pad");
         let pad_cy =
             f32::from(pad.visual_bounds.origin.y) + f32::from(pad.visual_bounds.size.height) * 0.5;
@@ -3149,7 +3177,12 @@ mod tests {
         assert!(should_prevent_flex_shrink("text-field", false, true, false));
 
         // Cross-axis-only or auto-sized flexible nodes remain shrinkable on the main axis.
-        assert!(!should_prevent_flex_shrink("text-field", false, false, true));
+        assert!(!should_prevent_flex_shrink(
+            "text-field",
+            false,
+            false,
+            true
+        ));
         assert!(!should_prevent_flex_shrink("text-field", false, true, true));
         assert!(!should_prevent_flex_shrink("text", false, false, true));
         assert!(!should_prevent_flex_shrink("text", false, true, true));

@@ -4,8 +4,10 @@ use refinel_core::ast::{
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
-    CompileError, CompiledBundle, RenderNode, ResolvedPropValue, Runtime, TargetCompiler, TargetId,
-    capability_supported_on, infer_expr_type, stmt_contains_any_capability, verify_app_for_target,
+    AnimationKeyframe, AnimationLoop, AnimationPreset, AnimationSpec, CompileError, CompiledBundle,
+    RenderNode, ResolvedPropValue, Runtime, TargetCompiler, TargetId, capability_supported_on,
+    format_decimal, format_keyframes, infer_expr_type, stmt_contains_any_capability,
+    verify_app_for_target,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -119,21 +121,107 @@ fn rendered_prop_string(rendered: Option<&RenderNode>, prop_name: &str) -> Optio
     }
 }
 
-fn num_or_zero(v: f32) -> String {
-    format_number(v as f64)
+fn css_animation_keyframes_name(spec: &AnimationSpec) -> String {
+    match spec.preset {
+        Some(preset) => format!("refinel-{}", preset.keyword()),
+        None => {
+            let canonical = format_keyframes(&spec.timeline());
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for byte in canonical.as_bytes() {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            format!("refinel-kf-{hash:016x}")
+        }
+    }
+}
+
+fn animation_keyframes_css(name: &str, keyframes: &[AnimationKeyframe]) -> String {
+    let mut out = format!("@keyframes {name} {{");
+    for keyframe in keyframes {
+        let _ = write!(
+            out,
+            " {}% {{ opacity: {}; transform: translate({}px, {}px); }}",
+            format_decimal(keyframe.at_percent, 2),
+            format_decimal(keyframe.opacity, 4),
+            format_decimal(keyframe.x, 3),
+            format_decimal(keyframe.y, 3),
+        );
+    }
+    out.push_str(" }\n");
+    out
+}
+
+fn animation_css_declarations(spec: &AnimationSpec) -> Vec<String> {
+    let mut declarations = vec![
+        format!("animation-name: {};", css_animation_keyframes_name(spec)),
+        format!(
+            "animation-duration: {}ms;",
+            format_decimal(spec.duration_ms, 3)
+        ),
+        format!("animation-delay: {}ms;", format_decimal(spec.delay_ms, 3)),
+        format!("animation-timing-function: {};", spec.timing_function()),
+        format!(
+            "animation-iteration-count: {};",
+            if spec.loop_mode == AnimationLoop::Once {
+                "1"
+            } else {
+                "infinite"
+            }
+        ),
+        "animation-fill-mode: both;".to_string(),
+    ];
+    if spec.loop_mode == AnimationLoop::Alternate {
+        declarations.push("animation-direction: alternate;".to_string());
+    }
+    declarations
+}
+
+fn emit_css_animation_declarations(out: &mut String, node: &ViewNode) {
+    let Some(spec) = AnimationSpec::from_view_node(node) else {
+        return;
+    };
+    for declaration in animation_css_declarations(&spec) {
+        let _ = writeln!(out, "  {declaration}");
+    }
+}
+
+fn collect_custom_animation_keyframes(
+    node: &ViewNode,
+    keyframes: &mut BTreeMap<String, Vec<AnimationKeyframe>>,
+) {
+    if let Some(spec) = AnimationSpec::from_view_node(node)
+        && spec.is_custom()
+    {
+        keyframes
+            .entry(css_animation_keyframes_name(&spec))
+            .or_insert_with(|| spec.timeline());
+    }
+    for child in &node.children {
+        collect_custom_animation_keyframes(child, keyframes);
+    }
 }
 
 fn animation_attributes_inline(node: &ViewNode) -> String {
-    let Some(spec) = refinel_core::AnimationSpec::from_view_node(node) else {
+    let Some(spec) = AnimationSpec::from_view_node(node) else {
         return String::new();
     };
+    let animate = match spec.preset {
+        Some(preset) => preset.keyword().to_string(),
+        None => "custom".to_string(),
+    };
+    let easing = match spec.curve {
+        Some(_) => spec.timing_function(),
+        None => spec.easing.keyword().to_string(),
+    };
     format!(
-        " data-refinel-animate=\"{}\" data-refinel-duration=\"{}\" data-refinel-delay=\"{}\" data-refinel-loop=\"{}\" data-refinel-easing=\"{}\"",
-        html_escape(spec.preset.keyword()),
-        num_or_zero(spec.duration_ms),
-        num_or_zero(spec.delay_ms),
+        " data-refinel-animate=\"{}\" data-refinel-duration=\"{}\" data-refinel-delay=\"{}\" data-refinel-loop=\"{}\" data-refinel-easing=\"{}\" data-refinel-keyframes=\"{}\"",
+        html_escape(&animate),
+        format_decimal(spec.duration_ms, 3),
+        format_decimal(spec.delay_ms, 3),
         html_escape(spec.loop_mode.keyword()),
-        html_escape(spec.easing.keyword())
+        html_escape(&easing),
+        html_escape(&css_animation_keyframes_name(&spec)),
     )
 }
 
@@ -149,9 +237,10 @@ fn emit_html_node(
     let raw_id = node.id.as_deref().unwrap_or("");
     let rendered_id = rendered.map(|r| r.id.as_str()).unwrap_or(raw_id);
     let node_id = html_escape(rendered_id);
-    let source_id = rendered
-        .and_then(|r| r.source_id.as_deref())
-        .or(if in_for { Some(raw_id) } else { None });
+    let source_id =
+        rendered
+            .and_then(|r| r.source_id.as_deref())
+            .or(if in_for { Some(raw_id) } else { None });
     let node_cls = source_id
         .map(|sid| format!(" {}", css_node_class(sid)))
         .unwrap_or_default();
@@ -289,13 +378,27 @@ fn emit_html_node(
                 out,
                 "{pad}  <div class=\"refinel-branch\" data-refinel-branch=\"then\"{then_hidden}>"
             );
-            emit_html_node(out, &node.children[0], then_ren, indent + 2, is_root, in_for)?;
+            emit_html_node(
+                out,
+                &node.children[0],
+                then_ren,
+                indent + 2,
+                is_root,
+                in_for,
+            )?;
             let _ = writeln!(out, "{pad}  </div>");
             let _ = writeln!(
                 out,
                 "{pad}  <div class=\"refinel-branch\" data-refinel-branch=\"else\"{else_hidden}>"
             );
-            emit_html_node(out, &node.children[1], else_ren, indent + 2, is_root, in_for)?;
+            emit_html_node(
+                out,
+                &node.children[1],
+                else_ren,
+                indent + 2,
+                is_root,
+                in_for,
+            )?;
             let _ = writeln!(out, "{pad}  </div>");
             let _ = writeln!(out, "{pad}</div>");
         }
@@ -449,30 +552,40 @@ fn emit_css(app: &App) -> Result<String, CompileError> {
     out.push_str("}\n\n");
 
     out.push_str(".refinel-icon {\n");
-    out.push_str("@keyframes refinel-fade-in { from { opacity: 0; } to { opacity: 1; } }\n");
-    out.push_str("@keyframes refinel-slide-up { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: translateY(0); } }\n");
-    out.push_str("@keyframes refinel-slide-down { from { opacity: 0; transform: translateY(-18px); } to { opacity: 1; transform: translateY(0); } }\n");
-    out.push_str("@keyframes refinel-slide-left { from { opacity: 0; transform: translateX(18px); } to { opacity: 1; transform: translateX(0); } }\n");
-    out.push_str("@keyframes refinel-slide-right { from { opacity: 0; transform: translateX(-18px); } to { opacity: 1; transform: translateX(0); } }\n");
-    out.push_str("@keyframes refinel-pulse { 50% { opacity: 0.55; } }\n");
-    out.push_str("@keyframes refinel-float { 50% { transform: translateY(-6px); } }\n");
-    out.push_str("@keyframes refinel-bounce { 50% { transform: translateY(-10px); opacity: 0.88; } }\n");
-    out.push_str("@keyframes refinel-shake { 25% { transform: translateX(-6px); } 75% { transform: translateX(6px); } }\n");
+    out.push_str("  flex-shrink: 0;\n");
+    out.push_str("  display: inline-block;\n");
+    out.push_str("  vertical-align: middle;\n");
+    out.push_str("}\n\n");
+
+    out.push_str("/* Refinel motion keyframes */\n");
+    for preset in AnimationPreset::ALL {
+        let keyframes = AnimationSpec::preset_keyframes(preset);
+        out.push_str(&animation_keyframes_css(
+            &format!("refinel-{}", preset.keyword()),
+            &keyframes,
+        ));
+    }
+    let mut custom_keyframes = BTreeMap::new();
+    for screen in &app.screens {
+        collect_custom_animation_keyframes(&screen.view, &mut custom_keyframes);
+    }
+    for (name, keyframes) in &custom_keyframes {
+        out.push_str(&animation_keyframes_css(name, keyframes));
+    }
     out.push_str(".refinel-animated { animation-duration: 340ms; animation-delay: 0ms; animation-timing-function: cubic-bezier(0.33, 1, 0.68, 1); animation-fill-mode: both; }\n");
-    for (preset, _) in [("fade-in", ""), ("slide-up", ""), ("slide-down", ""), ("slide-left", ""), ("slide-right", ""), ("pulse", ""), ("float", ""), ("bounce", ""), ("shake", "")] {
-        let _ = writeln!(out, ".refinel-animated[data-refinel-animate=\"{preset}\"] {{ animation-name: refinel-{preset}; }}");
+    for preset in AnimationPreset::ALL {
+        let keyword = preset.keyword();
+        let _ = writeln!(
+            out,
+            ".refinel-animated[data-refinel-animate=\"{keyword}\"] {{ animation-name: refinel-{keyword}; }}"
+        );
     }
     out.push_str(".refinel-animated[data-refinel-loop=\"infinite\"] { animation-iteration-count: infinite; }\n");
     out.push_str(".refinel-animated[data-refinel-loop=\"alternate\"] { animation-iteration-count: infinite; animation-direction: alternate; }\n");
     out.push_str(".refinel-animated[data-refinel-easing=\"linear\"] { animation-timing-function: linear; }\n");
     out.push_str(".refinel-animated[data-refinel-easing=\"ease-in\"] { animation-timing-function: cubic-bezier(0.64, 0, 0.78, 0); }\n");
     out.push_str(".refinel-animated[data-refinel-easing=\"ease-in-out\"] { animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }\n");
-    out.push_str(".refinel-animated[data-refinel-easing=\"spring\"] { animation-timing-function: cubic-bezier(0.34, 1.56, 0.64, 1); }\n");
-
-    out.push_str("  flex-shrink: 0;\n");
-    out.push_str("  display: inline-block;\n");
-    out.push_str("  vertical-align: middle;\n");
-    out.push_str("}\n");
+    out.push_str(".refinel-animated[data-refinel-easing=\"spring\"] { animation-timing-function: cubic-bezier(0.34, 1.56, 0.64, 1); }\n\n");
 
     let multi_screen = app.screens.len() > 1;
     for screen in &app.screens {
@@ -560,6 +673,7 @@ fn emit_css_node(
             let _ = writeln!(out, "  padding: {padding};");
             let _ = writeln!(out, "  margin: {margin};");
             emit_css_box_props(out, app, node, is_root, parent_stack)?;
+            emit_css_animation_declarations(out, node);
             out.push_str("}\n");
 
             for child in &node.children {
@@ -601,6 +715,7 @@ fn emit_css_node(
             let _ = writeln!(out, "  padding: {padding};");
             let _ = writeln!(out, "  margin: {margin};");
             emit_css_box_props(out, app, node, is_root, parent_stack)?;
+            emit_css_animation_declarations(out, node);
             out.push_str("}\n");
 
             for child in &node.children {
@@ -635,6 +750,7 @@ fn emit_css_node(
             if !is_root && is_zero_height(node) {
                 out.push_str("  overflow: hidden;\n");
             }
+            emit_css_animation_declarations(out, node);
             out.push_str("}\n");
 
             for child in &node.children {
@@ -679,6 +795,7 @@ fn emit_css_node(
                 out.push_str("  place-items: center;\n");
             }
             emit_css_box_props(out, app, node, is_root, parent_stack)?;
+            emit_css_animation_declarations(out, node);
             out.push_str("}\n");
         }
         ViewKind::Button => {
@@ -722,6 +839,7 @@ fn emit_css_node(
             }
             emit_css_dimensions_and_bg(out, app, node, is_root, parent_stack)?;
             let _ = writeln!(out, "  border-radius: {radius};");
+            emit_css_animation_declarations(out, node);
             out.push_str("}\n");
         }
         ViewKind::TextField => {
@@ -754,6 +872,7 @@ fn emit_css_node(
             }
             emit_css_dimensions_and_bg(out, app, node, is_root, parent_stack)?;
             let _ = writeln!(out, "  border-radius: {radius};");
+            emit_css_animation_declarations(out, node);
             out.push_str("}\n");
         }
         ViewKind::If => {
@@ -898,9 +1017,14 @@ fn emit_css_color_prop(
             raw,
         } => {
             if app.tokens.find_color(name).is_none() {
-                return Err(CompileError::Internal(format!("unknown color token '{raw}'")));
+                return Err(CompileError::Internal(format!(
+                    "unknown color token '{raw}'"
+                )));
             }
-            Ok(Some(format!("var(--refinel-color-{})", css_token_slug(name))))
+            Ok(Some(format!(
+                "var(--refinel-color-{})",
+                css_token_slug(name)
+            )))
         }
         PropValue::Literal(LiteralValue::Str(hex)) => Ok(Some(hex.clone())),
         _ => Err(CompileError::Internal(
@@ -1009,12 +1133,23 @@ fn css_token_slug(name: &str) -> String {
 
 #[derive(Debug, Clone)]
 enum BindingTarget<'a> {
-    TextContent { expr: &'a Expr, has_icon: bool },
-    ButtonLabel { expr: &'a Expr, has_icon: bool },
+    TextContent {
+        expr: &'a Expr,
+        has_icon: bool,
+    },
+    ButtonLabel {
+        expr: &'a Expr,
+        has_icon: bool,
+    },
     InputPlaceholder(&'a Expr),
-    InputBind { state_name: &'a str },
+    InputBind {
+        state_name: &'a str,
+    },
     IfCondition(&'a Expr),
-    StylePx { css_prop: &'static str, expr: &'a Expr },
+    StylePx {
+        css_prop: &'static str,
+        expr: &'a Expr,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1147,10 +1282,13 @@ fn collect_expr_state_deps(
 fn pattern_binding_name(pattern: &Pattern) -> Option<&str> {
     match pattern {
         Pattern::Binding(name, _) => Some(name.as_str()),
-        Pattern::Some { inner, .. }
-        | Pattern::Ok { inner, .. }
-        | Pattern::Err { inner, .. } => inner.binding_name(),
-        Pattern::EnumVariant { payload: Some(inner), .. } => inner.binding_name(),
+        Pattern::Some { inner, .. } | Pattern::Ok { inner, .. } | Pattern::Err { inner, .. } => {
+            inner.binding_name()
+        }
+        Pattern::EnumVariant {
+            payload: Some(inner),
+            ..
+        } => inner.binding_name(),
         _ => None,
     }
 }
@@ -1352,8 +1490,12 @@ fn emit_js_pure_runtime(out: &mut String) {
     out.push_str("  if (a === b) return true;\n");
     out.push_str("  if (a === null || b === null || typeof a !== \"object\" || typeof b !== \"object\") return false;\n");
     out.push_str("  if (Array.isArray(a) || Array.isArray(b)) {\n");
-    out.push_str("    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;\n");
-    out.push_str("    for (let i = 0; i < a.length; i++) if (!refinelEq(a[i], b[i])) return false;\n");
+    out.push_str(
+        "    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;\n",
+    );
+    out.push_str(
+        "    for (let i = 0; i < a.length; i++) if (!refinelEq(a[i], b[i])) return false;\n",
+    );
     out.push_str("    return true;\n");
     out.push_str("  }\n");
     out.push_str("  const ka = Object.keys(a);\n");
@@ -1405,7 +1547,9 @@ fn emit_js_pure_runtime(out: &mut String) {
     out.push_str("}\n\n");
 
     out.push_str("function refinelFind(items, pred) {\n");
-    out.push_str("  for (const item of items) if (pred(item)) return { some: true, value: item };\n");
+    out.push_str(
+        "  for (const item of items) if (pred(item)) return { some: true, value: item };\n",
+    );
     out.push_str("  return { some: false };\n");
     out.push_str("}\n\n");
 
@@ -1490,7 +1634,8 @@ fn emit_js(app: &App, permissions: &[String]) -> Result<String, CompileError> {
         .iter()
         .any(|p| p == "http/get" || p == "http/post" || p == "http/post-json")
     {
-        out.push_str(r#"async function refinelHttpRequest(method, urlText, body, contentType, headers) {
+        out.push_str(
+            r#"async function refinelHttpRequest(method, urlText, body, contentType, headers) {
   let url;
   try {
     url = new URL(String(urlText));
@@ -1527,7 +1672,8 @@ fn emit_js(app: &App, permissions: &[String]) -> Result<String, CompileError> {
   }
 }
 
-"#);
+"#,
+        );
         if permissions.iter().any(|p| p == "http/get") {
             out.push_str(
                 "async function httpGet(url, headers = []) {\n  return refinelHttpRequest(\"GET\", url, undefined, undefined, headers);\n}\n\n",
@@ -1571,8 +1717,12 @@ fn emit_js(app: &App, permissions: &[String]) -> Result<String, CompileError> {
 
     out.push_str("function renderActiveScreen(screenName) {\n");
     out.push_str("  const target = SCREENS.includes(screenName) ? screenName : DEFAULT_SCREEN;\n");
-    out.push_str("  for (const section of document.querySelectorAll(\"[data-refinel-screen]\")) {\n");
-    out.push_str("    section.hidden = section.getAttribute(\"data-refinel-screen\") !== target;\n");
+    out.push_str(
+        "  for (const section of document.querySelectorAll(\"[data-refinel-screen]\")) {\n",
+    );
+    out.push_str(
+        "    section.hidden = section.getAttribute(\"data-refinel-screen\") !== target;\n",
+    );
     out.push_str("  }\n");
     out.push_str("}\n\n");
 
@@ -1588,7 +1738,9 @@ fn emit_js(app: &App, permissions: &[String]) -> Result<String, CompileError> {
     out.push_str("}\n\n");
 
     out.push_str("window.addEventListener(\"popstate\", (event) => {\n");
-    out.push_str("  const screen = event.state?.screen || screenNameFromPath(window.location.pathname);\n");
+    out.push_str(
+        "  const screen = event.state?.screen || screenNameFromPath(window.location.pathname);\n",
+    );
     out.push_str("  renderActiveScreen(screen);\n");
     out.push_str("});\n\n");
 
@@ -1660,7 +1812,14 @@ fn emit_screen_js(
     let _ = writeln!(out, "{pad}const state = {{");
     for st in &screen.states {
         let key = js_ident(&st.name);
-        let init_js = emit_js_expr(&st.init, app, Some(screen), &empty_types, &empty_params, true)?;
+        let init_js = emit_js_expr(
+            &st.init,
+            app,
+            Some(screen),
+            &empty_types,
+            &empty_params,
+            true,
+        )?;
         let _ = writeln!(out, "{pad}  {key}: {init_js},");
     }
     let _ = writeln!(out, "{pad}}};\n");
@@ -1728,10 +1887,8 @@ fn emit_screen_js(
     }
 
     // Any stateless dynamic expressions (depend on 0 state vars)
-    let stateless_bindings: Vec<&ReactiveBinding<'_>> = bindings
-        .iter()
-        .filter(|b| b.deps.is_empty())
-        .collect();
+    let stateless_bindings: Vec<&ReactiveBinding<'_>> =
+        bindings.iter().filter(|b| b.deps.is_empty()).collect();
 
     // Actions
     for action in &screen.actions {
@@ -1771,8 +1928,8 @@ fn emit_screen_js(
     for (idx, tap) in taps.iter().enumerate() {
         let selector = js_node_selector(&screen.name, multi_screen, tap.node_id);
         let action_decl = actions_map.get(tap.action_name).copied();
-        let is_async = action_decl
-            .is_some_and(|a| a.is_async() || stmt_contains_any_capability(&a.body));
+        let is_async =
+            action_decl.is_some_and(|a| a.is_async() || stmt_contains_any_capability(&a.body));
         let fn_name = action_fn_name(tap.action_name);
         let mut arg_strs = Vec::with_capacity(tap.args.len());
         for arg in tap.args {
@@ -1791,7 +1948,10 @@ fn emit_screen_js(
             "{pad}  const btn_{idx} = document.querySelector('{selector}');"
         );
         let _ = writeln!(out, "{pad}  if (btn_{idx}) {{");
-        let _ = writeln!(out, "{pad}    btn_{idx}.addEventListener(\"click\", () => {{");
+        let _ = writeln!(
+            out,
+            "{pad}    btn_{idx}.addEventListener(\"click\", () => {{"
+        );
         if is_async {
             let _ = writeln!(out, "{pad}      void {call};");
         } else {
@@ -1819,8 +1979,8 @@ fn emit_screen_js(
         let _ = writeln!(out, "{pad}    }});");
         if let Some((action_name, args)) = input.on_submit {
             let action_decl = actions_map.get(action_name).copied();
-            let is_async = action_decl
-                .is_some_and(|a| a.is_async() || stmt_contains_any_capability(&a.body));
+            let is_async =
+                action_decl.is_some_and(|a| a.is_async() || stmt_contains_any_capability(&a.body));
             let fn_name = action_fn_name(action_name);
             let mut arg_strs = Vec::with_capacity(args.len());
             for arg in args {
@@ -1895,19 +2055,28 @@ fn emit_js_for_loop(
     el_counter: &mut usize,
 ) -> Result<(), CompileError> {
     let pad = "  ".repeat(indent);
-    let for_loop = node.for_loop.as_ref().ok_or_else(|| {
-        CompileError::Internal("for view node missing for_loop".to_string())
-    })?;
-    let body = node.children.first().ok_or_else(|| {
-        CompileError::Internal("for view node missing body child".to_string())
-    })?;
+    let for_loop = node
+        .for_loop
+        .as_ref()
+        .ok_or_else(|| CompileError::Internal("for view node missing for_loop".to_string()))?;
+    let body = node
+        .children
+        .first()
+        .ok_or_else(|| CompileError::Internal("for view node missing body child".to_string()))?;
 
     let items_ty = infer_expr_type(ctx.app, Some(ctx.screen), &for_loop.items, env, None);
     let elem_ty = match items_ty {
         Some(ValueType::List(inner)) => Some(*inner),
         _ => None,
     };
-    let items_js = emit_js_expr(&for_loop.items, ctx.app, Some(ctx.screen), env, locals, true)?;
+    let items_js = emit_js_expr(
+        &for_loop.items,
+        ctx.app,
+        Some(ctx.screen),
+        env,
+        locals,
+        true,
+    )?;
     let item_ident = js_ident(&for_loop.item_name);
 
     let mut loop_env = env.clone();
@@ -1966,10 +2135,7 @@ fn emit_js_for_loop(
     } else {
         match parent_sfx {
             Some(ps) => {
-                let _ = writeln!(
-                    out,
-                    "{pad}  const {sfx_var} = `${{{ps}}}#${{{idx_var}}}`;"
-                );
+                let _ = writeln!(out, "{pad}  const {sfx_var} = `${{{ps}}}#${{{idx_var}}}`;");
             }
             None => {
                 let _ = writeln!(out, "{pad}  const {sfx_var} = `#${{{idx_var}}}`;");
@@ -2010,31 +2176,45 @@ fn emit_js_dynamic_string_prop(
 }
 
 fn emit_js_animation(out: &mut String, el_var: &str, node: &ViewNode, pad: &str) {
-    if let Some(spec) = refinel_core::AnimationSpec::from_view_node(node) {
-        let _ = writeln!(
-            out,
-            "{pad}{el_var}.style.animationName = \"refinel-{}\";",
-            spec.preset.keyword()
-        );
-        let _ = writeln!(
-            out,
-            "{pad}{el_var}.style.animationDuration = \"{}ms\";",
-            num_or_zero(spec.duration_ms)
-        );
-        let _ = writeln!(
-            out,
-            "{pad}{el_var}.style.animationDelay = \"{}ms\";",
-            num_or_zero(spec.delay_ms)
-        );
-        let _ = writeln!(
-            out,
-            "{pad}{el_var}.style.animationIterationCount = \"{}\";",
-            if spec.loop_mode == refinel_core::AnimationLoop::Once { "1" } else { "infinite" }
-        );
-        if spec.loop_mode == refinel_core::AnimationLoop::Alternate {
-            let _ = writeln!(out, "{pad}{el_var}.style.animationDirection = \"alternate\";");
+    let Some(spec) = AnimationSpec::from_view_node(node) else {
+        return;
+    };
+    let _ = writeln!(
+        out,
+        "{pad}{el_var}.style.animationName = {};",
+        js_string_literal(&css_animation_keyframes_name(&spec))
+    );
+    let _ = writeln!(
+        out,
+        "{pad}{el_var}.style.animationDuration = \"{}ms\";",
+        format_decimal(spec.duration_ms, 3)
+    );
+    let _ = writeln!(
+        out,
+        "{pad}{el_var}.style.animationDelay = \"{}ms\";",
+        format_decimal(spec.delay_ms, 3)
+    );
+    let _ = writeln!(
+        out,
+        "{pad}{el_var}.style.animationTimingFunction = {};",
+        js_string_literal(&spec.timing_function())
+    );
+    let _ = writeln!(
+        out,
+        "{pad}{el_var}.style.animationIterationCount = \"{}\";",
+        if spec.loop_mode == AnimationLoop::Once {
+            "1"
+        } else {
+            "infinite"
         }
+    );
+    if spec.loop_mode == AnimationLoop::Alternate {
+        let _ = writeln!(
+            out,
+            "{pad}{el_var}.style.animationDirection = \"alternate\";"
+        );
     }
+    let _ = writeln!(out, "{pad}{el_var}.style.animationFillMode = \"both\";");
 }
 
 fn emit_js_dynamic_style_props(
@@ -2097,7 +2277,10 @@ fn emit_js_dynamic_node(
                 ViewKind::Box => "refinel-box",
                 _ => unreachable!(),
             };
-            let _ = writeln!(out, "{pad}const {el_var} = document.createElement(\"div\");");
+            let _ = writeln!(
+                out,
+                "{pad}const {el_var} = document.createElement(\"div\");"
+            );
             let _ = writeln!(
                 out,
                 "{pad}{el_var}.className = {};",
@@ -2113,26 +2296,19 @@ fn emit_js_dynamic_node(
             );
             emit_js_dynamic_style_props(out, &el_var, node, ctx, env, locals, &pad)?;
             emit_js_animation(out, &el_var, node, &pad);
-            emit_js_animation(out, &el_var, node, &pad);
             for child in &node.children {
                 emit_js_dynamic_node(
-                    out,
-                    ctx,
-                    child,
-                    &el_var,
-                    sfx_var,
-                    env,
-                    locals,
-                    indent,
-                    depth,
-                    el_counter,
+                    out, ctx, child, &el_var, sfx_var, env, locals, indent, depth, el_counter,
                 )?;
             }
             let _ = writeln!(out, "{pad}{parent_var}.appendChild({el_var});");
         }
         ViewKind::Text => {
             let text_js = emit_js_dynamic_string_prop(node.prop("value"), ctx, env, locals)?;
-            let _ = writeln!(out, "{pad}const {el_var} = document.createElement(\"span\");");
+            let _ = writeln!(
+                out,
+                "{pad}const {el_var} = document.createElement(\"span\");"
+            );
             let _ = writeln!(
                 out,
                 "{pad}{el_var}.setAttribute(\"data-refinel-id\", {id_tpl});"
@@ -2239,7 +2415,10 @@ fn emit_js_dynamic_node(
         }
         ViewKind::TextField => {
             let ph_js = emit_js_dynamic_string_prop(node.prop("placeholder"), ctx, env, locals)?;
-            let _ = writeln!(out, "{pad}const {el_var} = document.createElement(\"input\");");
+            let _ = writeln!(
+                out,
+                "{pad}const {el_var} = document.createElement(\"input\");"
+            );
             let _ = writeln!(out, "{pad}{el_var}.type = \"text\";");
             let _ = writeln!(
                 out,
@@ -2319,7 +2498,10 @@ fn emit_js_dynamic_node(
                 ));
             }
             let cond_js = emit_js_expr(cond, ctx.app, Some(ctx.screen), env, locals, true)?;
-            let _ = writeln!(out, "{pad}const {el_var} = document.createElement(\"div\");");
+            let _ = writeln!(
+                out,
+                "{pad}const {el_var} = document.createElement(\"div\");"
+            );
             let _ = writeln!(out, "{pad}{el_var}.className = \"refinel-if\";");
             let _ = writeln!(
                 out,
@@ -2359,7 +2541,10 @@ fn emit_js_dynamic_node(
             let _ = writeln!(out, "{pad}{parent_var}.appendChild({el_var});");
         }
         ViewKind::For => {
-            let _ = writeln!(out, "{pad}const {el_var} = document.createElement(\"div\");");
+            let _ = writeln!(
+                out,
+                "{pad}const {el_var} = document.createElement(\"div\");"
+            );
             let _ = writeln!(
                 out,
                 "{pad}{el_var}.setAttribute(\"data-refinel-id\", {id_tpl});"
@@ -2368,7 +2553,10 @@ fn emit_js_dynamic_node(
                 out,
                 "{pad}{el_var}.setAttribute(\"data-refinel-source-id\", {src_lit});"
             );
-            let _ = writeln!(out, "{pad}{el_var}.setAttribute(\"data-refinel-kind\", \"for\");");
+            let _ = writeln!(
+                out,
+                "{pad}{el_var}.setAttribute(\"data-refinel-kind\", \"for\");"
+            );
             let _ = writeln!(out, "{pad}{el_var}.style.display = \"contents\";");
             emit_js_for_loop(
                 out,
@@ -2416,7 +2604,10 @@ fn emit_binding_mutation(
             let js = emit_js_expr(expr, app, Some(screen), state_types, &empty_params, true)?;
             let _ = writeln!(out, "{pad}if ({var}) {{");
             if *has_icon {
-                let _ = writeln!(out, "{pad}  const lbl = {var}.querySelector('.refinel-label');");
+                let _ = writeln!(
+                    out,
+                    "{pad}  const lbl = {var}.querySelector('.refinel-label');"
+                );
                 let _ = writeln!(out, "{pad}  if (lbl) lbl.textContent = {js};");
             } else {
                 let _ = writeln!(out, "{pad}  {var}.textContent = {js};");
@@ -2431,10 +2622,7 @@ fn emit_binding_mutation(
         }
         BindingTarget::InputBind { state_name } => {
             let st_key = js_ident(state_name);
-            let _ = writeln!(
-                out,
-                "{pad}if ({var} && {var}.value !== state.{st_key}) {{"
-            );
+            let _ = writeln!(out, "{pad}if ({var} && {var}.value !== state.{st_key}) {{");
             let _ = writeln!(out, "{pad}  {var}.value = state.{st_key};");
             let _ = writeln!(out, "{pad}}}");
         }
@@ -2635,7 +2823,15 @@ fn emit_js_stmt(
                 if let Some(b) = bind {
                     let _ = writeln!(out, "{pad}    {b}");
                 }
-                emit_js_stmt(out, &arm.body, app, screen, &arm_env, &arm_locals, indent + 2)?;
+                emit_js_stmt(
+                    out,
+                    &arm.body,
+                    app,
+                    screen,
+                    &arm_env,
+                    &arm_locals,
+                    indent + 2,
+                )?;
             }
             if !arms.is_empty() {
                 let _ = writeln!(out, "{pad}  }}");
@@ -2792,10 +2988,7 @@ fn emit_js_expr(
             let r = emit_js_expr(right, app, screen, env, locals, false)?;
             let lt = infer_expr_type(app, screen, left, env, None);
             let rt = infer_expr_type(app, screen, right, env, None);
-            if *op == BinaryOp::Div
-                && lt == Some(ValueType::Int)
-                && rt == Some(ValueType::Int)
-            {
+            if *op == BinaryOp::Div && lt == Some(ValueType::Int) && rt == Some(ValueType::Int) {
                 return Ok(format!("Math.trunc({l} / {r})"));
             }
             if matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
@@ -2899,9 +3092,7 @@ fn emit_js_expr(
                 let body_js = emit_js_expr(body, app, screen, env, locals, true)?;
                 if let Some(headers) = args.get(2) {
                     let headers_js = emit_js_expr(headers, app, screen, env, locals, true)?;
-                    Ok(format!(
-                        "await httpPost({url_js}, {body_js}, {headers_js})"
-                    ))
+                    Ok(format!("await httpPost({url_js}, {body_js}, {headers_js})"))
                 } else {
                     Ok(format!("await httpPost({url_js}, {body_js})"))
                 }
@@ -2941,7 +3132,11 @@ fn emit_js_expr(
                 for arg in args {
                     call_args.push(emit_js_expr(arg, app, screen, env, locals, true)?);
                 }
-                Ok(format!("{}({})", pure_fn_js_name(name), call_args.join(", ")))
+                Ok(format!(
+                    "{}({})",
+                    pure_fn_js_name(name),
+                    call_args.join(", ")
+                ))
             } else {
                 Err(CompileError::Internal(format!(
                     "unknown function '{name}' cannot be compiled"
@@ -2965,10 +3160,9 @@ fn emit_js_callback(
             let mut body_locals = locals.clone();
             let mut p_names = Vec::with_capacity(params.len());
             for (idx, p) in params.iter().enumerate() {
-                let ty = p
-                    .ty
-                    .clone()
-                    .or_else(|| param_tys.get(idx).and_then(|t| t.clone()));
+                let ty =
+                    p.ty.clone()
+                        .or_else(|| param_tys.get(idx).and_then(|t| t.clone()));
                 if let Some(t) = ty {
                     body_env.insert(p.name.as_str(), t);
                 }
@@ -3293,11 +3487,7 @@ fn lucide_inline_svg(icon_name: &str) -> String {
                 html_escape(&shape.d)
             );
         } else {
-            let _ = write!(
-                body,
-                "<path d=\"{}\"/>",
-                html_escape(&shape.d)
-            );
+            let _ = write!(body, "<path d=\"{}\"/>", html_escape(&shape.d));
         }
     }
     format!(

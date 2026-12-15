@@ -1158,56 +1158,73 @@ private struct EditSelectionModifier: ViewModifier {
 #endif
 
 
-/// Parses Refinel animation props into SwiftUI entrance/loop motion for the live preview.
+/// Drives live preview motion with the same keyframe timeline, per-segment cubic-bezier easing,
+/// delay, and loop semantics as the reference runtime.
 struct RefinelNodeMotion: ViewModifier {
-    let preset: String
-    let duration: Double
-    let delay: Double
-    let loop: String
-    let easing: String
-    @State private var appeared = false
+    let spec: RefinelAnimationSpec?
+    @State private var startDate = Date()
+    @State private var startedSpec: RefinelAnimationSpec?
+    @State private var isFinished = false
+    @State private var finishTask: Task<Void, Never>?
 
     init(props: [String: ResolvedPropValue]) {
-        self.preset = RefinelNodeMotion.keyword(props["animate"]) ?? ""
-        self.duration = (RefinelNodeMotion.number(props["duration"]) ?? 340) / 1000.0
-        self.delay = (RefinelNodeMotion.number(props["delay"]) ?? 0) / 1000.0
-        self.loop = RefinelNodeMotion.keyword(props["loop"]) ?? (Self.continuous(preset) ? "infinite" : "once")
-        self.easing = RefinelNodeMotion.keyword(props["easing"]) ?? "ease-out"
-    }
-
-    static func keyword(_ value: ResolvedPropValue?) -> String? {
-        switch value {
-        case .keyword(let raw): return raw.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
-        case .string(let raw): return raw.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
-        default: return nil
-        }
-    }
-
-    static func number(_ value: ResolvedPropValue?) -> Double? {
-        switch value {
-        case .number(let v): return v
-        default: return nil
-        }
-    }
-
-    static func continuous(_ preset: String) -> Bool {
-        ["pulse", "float", "bounce", "shake"].contains(preset)
+        self.spec = RefinelAnimationSpec(resolvedProps: props)
     }
 
     func body(content: Content) -> some View {
-        if preset.isEmpty {
-            content
+        Group {
+            if let spec {
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isFinished)) { context in
+                    let frame = frame(for: spec, at: context.date)
+                    content
+                        .opacity(frame.opacity)
+                        .offset(x: CGFloat(frame.translateX), y: CGFloat(frame.translateY))
+                }
+            } else {
+                content
+            }
+        }
+        .onAppear { restart(for: spec) }
+        .onChange(of: spec) { _, newSpec in restart(for: newSpec) }
+        .onDisappear {
+            finishTask?.cancel()
+            finishTask = nil
+        }
+    }
+
+    private func frame(for spec: RefinelAnimationSpec, at date: Date) -> RefinelAnimationFrame {
+        let elapsedMs: Double
+        if startedSpec == spec {
+            elapsedMs = isFinished
+                ? spec.delayMs + max(spec.durationMs, 1.0)
+                : max(0.0, date.timeIntervalSince(startDate) * 1000.0)
         } else {
-            let repeated = loop == "infinite" || loop == "alternate"
-            let base = Animation.easeOut(duration: duration).delay(delay)
-            let anim = repeated ? base.repeatForever(autoreverses: loop == "alternate") : base
-            content
-                .opacity(preset == "fade-in" ? (appeared ? 1 : 0) : 1)
-                .offset(y: preset == "slide-up" ? (appeared ? 0 : 18) : (preset == "slide-down" ? (appeared ? 0 : -18) : 0))
-                .offset(x: preset == "slide-left" ? (appeared ? 0 : 18) : (preset == "slide-right" ? (appeared ? 0 : -18) : 0))
-                .scaleEffect(repeated && (preset == "pulse" || preset == "bounce") ? (appeared ? 1.04 : 0.96) : 1)
-                .animation(anim, value: appeared)
-                .onAppear { appeared = true }
+            elapsedMs = 0.0
+        }
+        return spec.evaluate(elapsedMs: elapsedMs)
+    }
+
+    private func restart(for spec: RefinelAnimationSpec?) {
+        finishTask?.cancel()
+        finishTask = nil
+        guard let spec else {
+            startedSpec = nil
+            isFinished = false
+            return
+        }
+        startedSpec = spec
+        startDate = Date()
+        isFinished = false
+        guard spec.loopMode == .once else { return }
+        let totalMs = spec.delayMs + max(spec.durationMs, 1.0)
+        guard totalMs.isFinite, totalMs > 0 else { return }
+        // Cap at a duration whose nanosecond representation fits safely in UInt64.
+        let clampedMs = min(totalMs, Double(UInt64.max / 2_000_000))
+        let nanoseconds = UInt64(clampedMs * 1_000_000.0)
+        finishTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled else { return }
+            isFinished = true
         }
     }
 }

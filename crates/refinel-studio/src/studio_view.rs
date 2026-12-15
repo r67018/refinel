@@ -1,6 +1,6 @@
 use crate::backend::{
     BackendEvent, InspectorPresentation, RightDockTab, StudioBackend, StudioClientState,
-    StudioLaunchMode,
+    StudioLaunchMode, editable_node_id,
 };
 use crate::canvas_view::{
     self, CanvasCallbacks, CanvasRenderOptions, DropTargetPreview, NodeBoundsRegistry,
@@ -13,7 +13,9 @@ use crate::hud::{self, HudCallbacks};
 use crate::icons::{Icon, lucide_icon};
 use crate::inspector::{
     self, ColorTarget, InspectorCallbacks, InspectorCategory, InspectorInputs, InspectorUiState,
-    SliderTarget, TokenEditMode,
+    KeyframeChannel, SliderTarget, TokenEditMode, default_custom_keyframes,
+    insert_keyframe_at_midpoint, parse_keyframe_input_key, remove_keyframe_at,
+    update_keyframe_channel,
 };
 use crate::layout::{InsetWorkspaceLayout, LayoutRect, RefinelPopoverLayout};
 use crate::motion::MotionStore;
@@ -25,7 +27,10 @@ use crate::theme::{self, ColorSchemePreference, ResolvedTheme};
 use crate::ui_test::{TestStep, UiTestDriver};
 use crate::widgets;
 use refinel_core::ast::LiteralValue;
-use refinel_core::{PropProvenance, ResolvedPropValue, RewriteOp, RuntimeValue};
+use refinel_core::{
+    AnimationEasing, AnimationKeyframe, AnimationSpec, CubicBezier, PropProvenance,
+    ResolvedPropValue, RewriteOp, RuntimeValue, format_keyframes, parse_keyframes,
+};
 use refinel_server::{
     AiBackendKind, AiConfig, ApiKeySource, ChatMessage, ChatRole, CliPreset, ClientMessage,
     NodeAiSnapshot, SecretUpdate,
@@ -201,6 +206,12 @@ enum ActivePointerDrag {
         engaged: bool,
         drop_preview: Option<DropTargetPreview>,
     },
+    MotionCurve {
+        node_id: String,
+        bounds: Bounds<Pixels>,
+        handle: usize,
+        last_curve: CubicBezier,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -276,6 +287,8 @@ pub struct StudioView {
     animation_now_ms: f64,
     animation_node_starts: HashMap<String, f64>,
     animation_paused: bool,
+    animation_paused_at_raw_ms: Option<f64>,
+    animation_paused_total_ms: f64,
     icon_search_input: Entity<StudioTextInput>,
     icon_search_draft: String,
     icon_search_query: String,
@@ -690,6 +703,8 @@ impl StudioView {
             animation_now_ms: 0.0,
             animation_node_starts: HashMap::new(),
             animation_paused: false,
+            animation_paused_at_raw_ms: None,
+            animation_paused_total_ms: 0.0,
             icon_search_input,
             icon_search_draft: String::new(),
             icon_search_query: String::new(),
@@ -1106,6 +1121,22 @@ impl StudioView {
 
     fn send_commit_ops(&mut self, ops: Vec<RewriteOp>) {
         let normalized = self.client.normalize_rewrite_ops(ops);
+        let mut motion_nodes: Vec<String> = Vec::new();
+        for op in &normalized {
+            if let RewriteOp::SetNodePropLiteral { node_id, prop, .. }
+            | RewriteOp::RemoveNodeProp { node_id, prop } = op
+                && matches!(
+                    prop.as_str(),
+                    "animate" | "duration" | "delay" | "loop" | "easing" | "keyframes"
+                )
+                && !motion_nodes.contains(node_id)
+            {
+                motion_nodes.push(node_id.clone());
+            }
+        }
+        for nid in motion_nodes {
+            self.reset_node_animation(&nid);
+        }
         if !normalized.is_empty() {
             self.backend
                 .send(ClientMessage::CommitEdit { ops: normalized });
@@ -1598,6 +1629,38 @@ impl StudioView {
         }
     }
 
+    fn is_redundant_keyframes(&self, edit_id: &str, encoded: &str) -> bool {
+        self.client
+            .committed_node_prop(edit_id, "keyframes")
+            .is_some_and(|existing| {
+                matches!(&existing.value, ResolvedPropValue::String { value } if value == encoded)
+            })
+    }
+
+    /// Applies a keyframe text field edit to the node's current timeline and returns
+    /// `(editable_node_id, encoded_keyframes)` when the input is a valid number.
+    fn edited_keyframes_for_input(
+        &self,
+        nid: &str,
+        index: usize,
+        channel: KeyframeChannel,
+        raw: &str,
+    ) -> Option<(String, String)> {
+        let value = raw.trim().parse::<f64>().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+        let edit_id = self.client.resolve_editable_node_id(nid);
+        let mut keyframes = self
+            .current_motion_keyframes_for_node(&edit_id)
+            .unwrap_or_else(default_custom_keyframes);
+        if index >= keyframes.len() {
+            return None;
+        }
+        update_keyframe_channel(&mut keyframes, index, channel, value);
+        Some((edit_id, format_keyframes(&keyframes)))
+    }
+
     fn parse_clamped_inspector_number(prop: &str, raw: &str) -> Option<(f64, LiteralValue)> {
         let trimmed = raw.trim();
         if trimmed.is_empty()
@@ -1614,8 +1677,8 @@ impl StudioView {
         }
         let (lo, hi) = match prop {
             "size" => (1.0, 240.0),
-            "duration" => (80.0, 3000.0),
-            "delay" => (0.0, 1500.0),
+            "duration" => (50.0, 5000.0),
+            "delay" => (0.0, 3000.0),
             _ => (0.0, 1200.0),
         };
         let clamped = parsed.clamp(lo, hi);
@@ -1796,6 +1859,38 @@ impl StudioView {
                     } else {
                         self.client.cancel_debounced_commit(key);
                     }
+                } else if let Some((nid, kf_index, channel)) = parse_keyframe_input_key(key) {
+                    let edit_id = self.client.resolve_editable_node_id(&nid);
+                    let draft_key = format!("motion_kf:{edit_id}");
+                    if let Some((edit_id, encoded)) =
+                        self.edited_keyframes_for_input(&nid, kf_index, channel, val)
+                    {
+                        self.client.set_live_node_override(
+                            &edit_id,
+                            "keyframes",
+                            ResolvedPropValue::String {
+                                value: encoded.clone(),
+                            },
+                        );
+                        if let Some(patch) = self.client.take_throttled_preview_patch() {
+                            self.backend.send(patch);
+                        }
+                        if self.is_redundant_keyframes(&edit_id, &encoded) {
+                            self.client.cancel_debounced_commit(&draft_key);
+                        } else {
+                            self.client.schedule_debounced_commit(
+                                draft_key,
+                                350,
+                                vec![RewriteOp::SetNodePropLiteral {
+                                    node_id: edit_id,
+                                    prop: "keyframes".to_string(),
+                                    value: LiteralValue::Str(encoded),
+                                }],
+                            );
+                        }
+                    } else {
+                        self.client.cancel_debounced_commit(&draft_key);
+                    }
                 } else if let Some(rest) = key.strip_prefix("font_custom:")
                     && let Some((nid, prop)) = rest.rsplit_once(':')
                 {
@@ -1914,6 +2009,30 @@ impl StudioView {
                         prop: prop.to_string(),
                         value: lit,
                     }]);
+                } else if let Some((nid, kf_index, channel)) = parse_keyframe_input_key(key) {
+                    let edit_id = self.client.resolve_editable_node_id(&nid);
+                    let draft_key = format!("motion_kf:{edit_id}");
+                    self.client.cancel_debounced_commit(&draft_key);
+                    if let Some((edit_id, encoded)) =
+                        self.edited_keyframes_for_input(&nid, kf_index, channel, val)
+                        && !self.is_redundant_keyframes(&edit_id, &encoded)
+                    {
+                        self.client.set_live_node_override(
+                            &edit_id,
+                            "keyframes",
+                            ResolvedPropValue::String {
+                                value: encoded.clone(),
+                            },
+                        );
+                        if let Some(patch) = self.client.take_throttled_preview_patch() {
+                            self.backend.send(patch);
+                        }
+                        self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
+                            node_id: edit_id,
+                            prop: "keyframes".to_string(),
+                            value: LiteralValue::Str(encoded),
+                        }]);
+                    }
                 } else if let Some(rest) = key.strip_prefix("str:")
                     && let Some((nid, prop)) = rest.rsplit_once(':')
                     && !self.is_redundant_literal_string(nid, prop, val)
@@ -1992,6 +2111,33 @@ impl StudioView {
                 }
                 val
             }
+            SliderTarget::MotionKeyframe {
+                node_id,
+                keyframe_index,
+                channel,
+                min,
+                max,
+            } => {
+                let val = (min + frac * (max - min)).round().clamp(*min, *max);
+                let mut keyframes = self
+                    .current_motion_keyframes_for_node(node_id)
+                    .unwrap_or_else(default_custom_keyframes);
+                let applied = if *keyframe_index < keyframes.len() {
+                    update_keyframe_channel(&mut keyframes, *keyframe_index, *channel, val)
+                } else {
+                    val
+                };
+                let encoded = format_keyframes(&keyframes);
+                self.client.set_live_node_override(
+                    node_id,
+                    "keyframes",
+                    ResolvedPropValue::String { value: encoded },
+                );
+                if let Some(patch) = self.client.take_throttled_preview_patch() {
+                    self.backend.send(patch);
+                }
+                applied
+            }
         }
     }
 
@@ -2025,6 +2171,16 @@ impl StudioView {
                 name: token_name,
                 value: final_value.round(),
             }],
+            SliderTarget::MotionKeyframe { node_id, .. } => {
+                let keyframes = self
+                    .current_motion_keyframes_for_node(&node_id)
+                    .unwrap_or_else(default_custom_keyframes);
+                vec![RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop: "keyframes".to_string(),
+                    value: LiteralValue::Str(format_keyframes(&keyframes)),
+                }]
+            }
         };
         self.send_commit_ops(ops);
     }
@@ -2267,6 +2423,22 @@ impl StudioView {
                     cx.notify();
                     return;
                 }
+                ActivePointerDrag::MotionCurve {
+                    node_id,
+                    bounds,
+                    handle,
+                    ..
+                } => {
+                    let curve = self.apply_curve_drag(&node_id, handle, bounds, event.position);
+                    self.active_drag = Some(ActivePointerDrag::MotionCurve {
+                        node_id,
+                        bounds,
+                        handle,
+                        last_curve: curve,
+                    });
+                    cx.notify();
+                    return;
+                }
             }
         }
 
@@ -2364,6 +2536,18 @@ impl StudioView {
                         index: drop.index,
                     }]);
                 }
+            }
+            ActivePointerDrag::MotionCurve {
+                node_id,
+                last_curve,
+                ..
+            } => {
+                self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop: "easing".to_string(),
+                    value: LiteralValue::Str(last_curve.encode()),
+                }]);
+                self.backend.send(ClientMessage::SetDragLock { active: false });
             }
         }
         cx.notify();
@@ -2621,6 +2805,64 @@ impl StudioView {
                     }
                     driver.advance();
                 }
+                TestStep::SimulateClickPoint { x, y } => {
+                    let win_h = f32::from(window.viewport_size().height) as f64;
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1))
+                            .await;
+                        theme::dispatch_ui_test_left_click(x, y, win_h, false);
+                    })
+                    .detach();
+                    driver.advance();
+                }
+                TestStep::SimulateDragPoint { x1, y1, x2, y2 } => {
+                    let win_h = f32::from(window.viewport_size().height) as f64;
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1))
+                            .await;
+                        theme::dispatch_ui_test_pointer(
+                            theme::UiTestPointerEvent::Move,
+                            x1,
+                            y1,
+                            win_h,
+                        );
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                        theme::dispatch_ui_test_pointer(
+                            theme::UiTestPointerEvent::LeftDown,
+                            x1,
+                            y1,
+                            win_h,
+                        );
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                        let steps = 12usize;
+                        for i in 1..=steps {
+                            let t = i as f64 / steps as f64;
+                            theme::dispatch_ui_test_pointer(
+                                theme::UiTestPointerEvent::LeftDrag,
+                                x1 + (x2 - x1) * t,
+                                y1 + (y2 - y1) * t,
+                                win_h,
+                            );
+                            cx.background_executor()
+                                .timer(Duration::from_millis(16))
+                                .await;
+                        }
+                        theme::dispatch_ui_test_pointer(
+                            theme::UiTestPointerEvent::LeftUp,
+                            x2,
+                            y2,
+                            win_h,
+                        );
+                    })
+                    .detach();
+                    driver.advance();
+                }
                 TestStep::SimulateSpacingHandle { kind, mode, dx, dy } => {
                     let target_kind = if kind.eq_ignore_ascii_case("gap") {
                         SpacingHandleKind::Gap
@@ -2716,6 +2958,12 @@ impl StudioView {
                     window_width,
                     window_height,
                     toast,
+                    animation_paused,
+                    motion_keyframe_count,
+                    motion_selected_keyframe,
+                    motion_animate,
+                    motion_keyframes,
+                    motion_easing,
                 } => {
                     let mut failures = Vec::new();
                     if let Some(expected) = is_option_held
@@ -2839,6 +3087,97 @@ impl StudioView {
                         if actual_toast != Some(expected_toast.as_str()) {
                             failures.push(format!(
                                 "toast expected Some({expected_toast:?}), got {actual_toast:?}"
+                            ));
+                        }
+                    }
+                    if let Some(expected) = animation_paused
+                        && self.animation_paused != expected
+                    {
+                        failures.push(format!(
+                            "animation_paused expected {expected}, got {}",
+                            self.animation_paused
+                        ));
+                    }
+                    let selected_props = self
+                        .client
+                        .selected_node()
+                        .map(|node| self.client.effective_props(node));
+                    let actual_keyframes = selected_props.as_ref().and_then(|props| {
+                        if let Some(spec) = AnimationSpec::from_resolved_props(props)
+                            && spec.is_custom()
+                        {
+                            return Some(format_keyframes(&spec.keyframes));
+                        }
+                        props.get("keyframes").and_then(|value| match value {
+                            ResolvedPropValue::String { value } => Some(value.clone()),
+                            _ => None,
+                        })
+                    });
+                    let actual_kf_count = actual_keyframes
+                        .as_deref()
+                        .and_then(|raw| parse_keyframes(raw).ok())
+                        .map(|kfs| kfs.len())
+                        .unwrap_or(0);
+                    if let Some(expected) = motion_keyframe_count
+                        && actual_kf_count != expected
+                    {
+                        failures.push(format!(
+                            "motion_keyframe_count expected {expected}, got {actual_kf_count}"
+                        ));
+                    }
+                    if let Some(expected) = motion_selected_keyframe {
+                        let actual_selected = self
+                            .client
+                            .selected_node()
+                            .map(|node| {
+                                self.inspector_ui
+                                    .selected_keyframe(&node.id, actual_kf_count)
+                            })
+                            .unwrap_or(0);
+                        if actual_selected != expected {
+                            failures.push(format!(
+                                "motion_selected_keyframe expected {expected}, got {actual_selected}"
+                            ));
+                        }
+                    }
+                    if let Some(expected) = motion_animate {
+                        let actual_animate = selected_props.as_ref().and_then(|props| {
+                            match props.get("animate") {
+                                Some(ResolvedPropValue::Keyword { value }) => {
+                                    Some(value.trim().trim_start_matches(':').to_ascii_lowercase())
+                                }
+                                Some(ResolvedPropValue::String { value }) => {
+                                    Some(value.trim().trim_start_matches(':').to_ascii_lowercase())
+                                }
+                                _ => None,
+                            }
+                        });
+                        if actual_animate != expected {
+                            failures.push(format!(
+                                "motion_animate expected {expected:?}, got {actual_animate:?}"
+                            ));
+                        }
+                    }
+                    if let Some(ref expected) = motion_keyframes
+                        && actual_keyframes.as_deref() != Some(expected.as_str())
+                    {
+                        failures.push(format!(
+                            "motion_keyframes expected Some({expected:?}), got {actual_keyframes:?}"
+                        ));
+                    }
+                    if let Some(ref expected) = motion_easing {
+                        let actual_easing = selected_props.as_ref().and_then(|props| {
+                            match props.get("easing") {
+                                Some(ResolvedPropValue::Keyword { value }) => {
+                                    Some(value.trim().trim_start_matches(':').to_string())
+                                }
+                                Some(ResolvedPropValue::String { value }) => Some(value.clone()),
+                                _ => None,
+                            }
+                        });
+                        if actual_easing.as_deref() != Some(expected.as_str()) {
+                            failures.push(format!(
+                                "motion_easing expected Some({expected:?}), got {actual_easing:?}"
                             ));
                         }
                     }
@@ -3088,6 +3427,98 @@ impl StudioView {
                 TestStep::ScrollInspector { offset_y } => {
                     // GPUI ScrollHandle uses negative y offset to scroll down.
                     self.inspector_scroll.set_offset(point(px(0.0), px(-offset_y)));
+                    driver.advance();
+                }
+                TestStep::MotionSelectKeyframe { index } => {
+                    if let Some(selected) = self.client.selected_node() {
+                        let edit_id = editable_node_id(selected).to_string();
+                        let ui_id = selected.id.clone();
+                        self.inspector_ui.set_selected_keyframe(&ui_id, index);
+                        self.inspector_ui.set_selected_keyframe(&edit_id, index);
+                    }
+                    driver.advance();
+                }
+                TestStep::MotionAddKeyframe => {
+                    let keyframes = self.selected_motion_keyframes();
+                    let selected = self
+                        .client
+                        .selected_node()
+                        .map(|n| self.inspector_ui.selected_keyframe(&n.id, keyframes.len()))
+                        .unwrap_or(0);
+                    if let Some((next, next_selected)) =
+                        insert_keyframe_at_midpoint(&keyframes, selected)
+                    {
+                        self.update_selected_node_keyframes(next, Some(next_selected));
+                    }
+                    driver.advance();
+                }
+                TestStep::MotionRemoveKeyframe => {
+                    let keyframes = self.selected_motion_keyframes();
+                    let selected = self
+                        .client
+                        .selected_node()
+                        .map(|n| self.inspector_ui.selected_keyframe(&n.id, keyframes.len()))
+                        .unwrap_or(0);
+                    if let Some((next, next_selected)) =
+                        remove_keyframe_at(&keyframes, selected)
+                    {
+                        self.update_selected_node_keyframes(next, Some(next_selected));
+                    }
+                    driver.advance();
+                }
+                TestStep::MotionConvertCustom => {
+                    if let Some(selected) = self.client.selected_node() {
+                        let edit_id = editable_node_id(selected).to_string();
+                        let props = self.client.effective_props(selected);
+                        let spec = AnimationSpec::from_resolved_props(&props);
+                        let ops = inspector::motion_custom_conversion_ops(
+                            &edit_id,
+                            spec.as_ref(),
+                            selected.props.iter().any(|p| p.name == "duration"),
+                            selected.props.iter().any(|p| p.name == "loop"),
+                        );
+                        self.inspector_ui.set_selected_keyframe(&selected.id, 0);
+                        self.inspector_ui.set_selected_keyframe(&edit_id, 0);
+                        self.send_commit_ops(ops);
+                    }
+                    driver.advance();
+                }
+                TestStep::MotionSetCurve { x1, y1, x2, y2 } => {
+                    if let Some(selected) = self.client.selected_node() {
+                        let edit_id = editable_node_id(selected).to_string();
+                        if let Some(curve) = CubicBezier::new(x1, y1, x2, y2) {
+                            let encoded = curve.encode();
+                            self.client.set_live_node_override(
+                                &edit_id,
+                                "easing",
+                                ResolvedPropValue::String {
+                                    value: encoded.clone(),
+                                },
+                            );
+                            if let Some(patch) = self.client.take_throttled_preview_patch() {
+                                self.backend.send(patch);
+                            }
+                            self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
+                                node_id: edit_id,
+                                prop: "easing".to_string(),
+                                value: LiteralValue::Str(encoded),
+                            }]);
+                        }
+                    }
+                    driver.advance();
+                }
+                TestStep::MotionTogglePause => {
+                    if self.animation_paused {
+                        self.resume_animation();
+                    } else {
+                        self.pause_animation();
+                    }
+                    driver.advance();
+                }
+                TestStep::MotionReplay => {
+                    if let Some(node_id) = self.client.selected_node_id.clone() {
+                        self.replay_node_animation(&node_id);
+                    }
                     driver.advance();
                 }
                 TestStep::OpenContextMenu { node_id } => {
@@ -3341,8 +3772,52 @@ impl StudioView {
 }
 
 impl StudioView {
+    fn raw_animation_ms(&self) -> f64 {
+        self.animation_clock_start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    fn effective_animation_ms(&self, raw_ms: f64) -> f64 {
+        let base = if self.animation_paused {
+            self.animation_paused_at_raw_ms.unwrap_or(raw_ms)
+        } else {
+            raw_ms
+        };
+        (base - self.animation_paused_total_ms).max(0.0)
+    }
+
+    fn sync_animation_clock_now(&mut self) {
+        let raw = self.raw_animation_ms();
+        self.animation_now_ms = self.effective_animation_ms(raw);
+    }
+
+    fn pause_animation(&mut self) {
+        if !self.animation_paused {
+            let raw = self.raw_animation_ms();
+            self.animation_paused = true;
+            self.animation_paused_at_raw_ms = Some(raw);
+            self.animation_now_ms = self.effective_animation_ms(raw);
+        }
+    }
+
+    fn resume_animation(&mut self) {
+        if self.animation_paused {
+            let raw = self.raw_animation_ms();
+            if let Some(paused_at) = self.animation_paused_at_raw_ms.take() {
+                self.animation_paused_total_ms += (raw - paused_at).max(0.0);
+            }
+            self.animation_paused = false;
+            self.animation_now_ms = self.effective_animation_ms(raw);
+        }
+    }
+
+    fn replay_node_animation(&mut self, node_id: &str) {
+        self.resume_animation();
+        self.reset_node_animation(node_id);
+    }
+
     fn update_animation_clock(&mut self, _cx: &mut Context<Self>) {
-        let now_ms = self.animation_clock_start.elapsed().as_secs_f64() * 1000.0;
+        let raw_ms = self.raw_animation_ms();
+        let now_ms = self.effective_animation_ms(raw_ms);
         self.animation_now_ms = now_ms;
         let Some(snapshot) = self.client.snapshot.as_ref() else {
             return;
@@ -3351,11 +3826,7 @@ impl StudioView {
         let mut stack: Vec<&refinel_core::RenderNode> = vec![&snapshot.tree];
         let mut seen: Vec<String> = Vec::new();
         while let Some(node) = stack.pop() {
-            let props = node
-                .props
-                .iter()
-                .map(|p| (p.name.clone(), p.value.clone()))
-                .collect::<HashMap<_, _>>();
+            let props = self.client.effective_props(node);
             if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
                 let start = *self
                     .animation_node_starts
@@ -3379,11 +3850,150 @@ impl StudioView {
     }
 
     fn reset_node_animation(&mut self, node_id: &str) {
-        let now_ms = self.animation_clock_start.elapsed().as_secs_f64() * 1000.0;
-        self.animation_node_starts.insert(node_id.to_string(), now_ms);
-        self.animation_now_ms = now_ms;
+        self.sync_animation_clock_now();
+        let now_ms = self.animation_now_ms;
+        self.animation_node_starts
+            .insert(node_id.to_string(), now_ms);
+    }
+
+    fn effective_motion_props_for_node(
+        &self,
+        node_id: &str,
+    ) -> Option<HashMap<String, ResolvedPropValue>> {
+        let editable = self.client.resolve_editable_node_id(node_id);
+        if let Some(selected) = self.client.selected_node()
+            && (selected.id == node_id || editable_node_id(selected) == editable)
+        {
+            return Some(self.client.effective_props(selected));
+        }
+        let tree = &self.client.snapshot.as_ref()?.tree;
+        let node = tree
+            .find_by_id(&editable)
+            .or_else(|| find_render_node_by_source(tree, &editable))?;
+        Some(self.client.effective_props(node))
+    }
+
+    fn current_motion_keyframes_for_node(&self, node_id: &str) -> Option<Vec<AnimationKeyframe>> {
+        let props = self.effective_motion_props_for_node(node_id)?;
+        if let Some(spec) = AnimationSpec::from_resolved_props(&props)
+            && spec.is_custom()
+        {
+            return Some(spec.keyframes);
+        }
+        let raw = match props.get("keyframes") {
+            Some(ResolvedPropValue::String { value }) => Some(value.as_str()),
+            _ => None,
+        };
+        raw.and_then(|s| parse_keyframes(s).ok())
+    }
+
+
+    fn update_selected_node_keyframes(
+        &mut self,
+        keyframes: Vec<AnimationKeyframe>,
+        selected: Option<usize>,
+    ) {
+        let Some(selected_node) = self.client.selected_node() else {
+            return;
+        };
+        let edit_id = editable_node_id(selected_node).to_string();
+        let ui_id = selected_node.id.clone();
+        let encoded = format_keyframes(&keyframes);
+        self.client.set_live_node_override(
+            &edit_id,
+            "keyframes",
+            ResolvedPropValue::String {
+                value: encoded.clone(),
+            },
+        );
+        if let Some(patch) = self.client.take_throttled_preview_patch() {
+            self.backend.send(patch);
+        }
+        if let Some(index) = selected {
+            self.inspector_ui.set_selected_keyframe(&ui_id, index);
+            self.inspector_ui.set_selected_keyframe(&edit_id, index);
+        }
+        self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
+            node_id: edit_id,
+            prop: "keyframes".to_string(),
+            value: LiteralValue::Str(encoded),
+        }]);
+    }
+
+    fn selected_motion_keyframes(&self) -> Vec<AnimationKeyframe> {
+        let Some(selected) = self.client.selected_node() else {
+            return default_custom_keyframes();
+        };
+        let edit_id = editable_node_id(selected);
+        self.current_motion_keyframes_for_node(edit_id)
+            .unwrap_or_else(default_custom_keyframes)
+    }
+
+    fn current_motion_curve_for_node(&self, node_id: &str) -> CubicBezier {
+        let Some(props) = self.effective_motion_props_for_node(node_id) else {
+            return AnimationEasing::EaseOut.to_bezier();
+        };
+        if let Some(spec) = AnimationSpec::from_resolved_props(&props) {
+            return spec.easing_curve();
+        }
+        match props.get("easing") {
+            Some(ResolvedPropValue::String { value }) => CubicBezier::parse(value)
+                .unwrap_or_else(|_| AnimationEasing::EaseOut.to_bezier()),
+            Some(ResolvedPropValue::Keyword { value }) => AnimationEasing::from_keyword(value)
+                .map(AnimationEasing::to_bezier)
+                .unwrap_or_else(|| AnimationEasing::EaseOut.to_bezier()),
+            _ => AnimationEasing::EaseOut.to_bezier(),
+        }
+    }
+
+    fn apply_curve_drag(
+        &mut self,
+        node_id: &str,
+        handle: usize,
+        bounds: Bounds<Pixels>,
+        position: Point<Pixels>,
+    ) -> CubicBezier {
+        let mut curve = self.current_motion_curve_for_node(node_id);
+        let (nx, ny) = widgets::curve_graph_value_from_pointer(bounds, position.x, position.y);
+        let nx = nx.clamp(0.0, 1.0);
+        let ny = ny.clamp(widgets::CURVE_GRAPH_Y_MIN, widgets::CURVE_GRAPH_Y_MAX);
+        if handle == 0 {
+            curve.x1 = nx;
+            curve.y1 = ny;
+        } else {
+            curve.x2 = nx;
+            curve.y2 = ny;
+        }
+        let curve = CubicBezier::new(curve.x1, curve.y1, curve.x2, curve.y2).unwrap_or(curve);
+        self.client.set_live_node_override(
+            node_id,
+            "easing",
+            ResolvedPropValue::String {
+                value: curve.encode(),
+            },
+        );
+        if let Some(patch) = self.client.take_throttled_preview_patch() {
+            self.backend.send(patch);
+        }
+        curve
     }
 }
+
+fn find_render_node_by_source<'a>(
+    node: &'a refinel_core::RenderNode,
+    source_id: &str,
+) -> Option<&'a refinel_core::RenderNode> {
+    if node.source_id.as_deref() == Some(source_id) {
+        return Some(node);
+    }
+    for child in &node.children {
+        if let Some(found) = find_render_node_by_source(child, source_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 
 impl Render for StudioView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3881,29 +4491,12 @@ impl Render for StudioView {
                                     if prop == "font"
                             )
                         });
-                        let touched_animation_nodes: Vec<String> = ops
-                            .iter()
-                            .filter_map(|op| match op {
-                                RewriteOp::SetNodePropLiteral { node_id, prop, .. }
-                                | RewriteOp::RemoveNodeProp { node_id, prop } => {
-                                    matches!(
-                                        prop.as_str(),
-                                        "animate" | "duration" | "delay" | "loop" | "easing"
-                                    )
-                                    .then(|| node_id.clone())
-                                }
-                                _ => None,
-                            })
-                            .collect();
                         if touches_font {
                             this.inspector_ui.font_menu_open_key = None;
                             this.inspector_ui
                                 .font_drawer_scroll
                                 .set_offset(point(px(0.0), px(0.0)));
                             window.focus(&this.focus_handle);
-                        }
-                        for nid in touched_animation_nodes {
-                            this.reset_node_animation(&nid);
                         }
                         this.send_commit_ops(ops);
                         cx.notify();
@@ -3915,6 +4508,9 @@ impl Render for StudioView {
                 Rc::new(move |target, bounds, ev, _w, cx| {
                     vh.update(cx, |this, cx| {
                         this.backend.send(ClientMessage::SetDragLock { active: true });
+                        if let SliderTarget::MotionKeyframe { node_id, .. } = &target {
+                            this.reset_node_animation(node_id);
+                        }
                         let val = this.apply_slider_drag(&target, bounds, ev.position.x);
                         this.active_drag = Some(ActivePointerDrag::Slider {
                             target,
@@ -3971,6 +4567,87 @@ impl Render for StudioView {
                             bounds,
                             last_hex: hex,
                         });
+                        cx.notify();
+                    });
+                })
+            },
+            on_start_curve_drag: {
+                let vh = view_handle.clone();
+                Rc::new(move |node_id, handle, bounds, ev, _w, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.backend.send(ClientMessage::SetDragLock { active: true });
+                        this.reset_node_animation(&node_id);
+                        let curve = this.apply_curve_drag(&node_id, handle, bounds, ev.position);
+                        this.active_drag = Some(ActivePointerDrag::MotionCurve {
+                            node_id,
+                            bounds,
+                            handle,
+                            last_curve: curve,
+                        });
+                        cx.notify();
+                    });
+                })
+            },
+            on_replay_animation: {
+                let vh = view_handle.clone();
+                Rc::new(move |node_id, _w, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.replay_node_animation(&node_id);
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_animation_pause: {
+                let vh = view_handle.clone();
+                Rc::new(move |_w, cx| {
+                    vh.update(cx, |this, cx| {
+                        if this.animation_paused {
+                            this.resume_animation();
+                        } else {
+                            this.pause_animation();
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+            on_motion_select_keyframe: {
+                let vh = view_handle.clone();
+                Rc::new(move |node_id, index, _w, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.inspector_ui.set_selected_keyframe(&node_id, index);
+                        if let Some(sel) = this.client.selected_node() {
+                            this.inspector_ui.set_selected_keyframe(&sel.id, index);
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+            on_motion_update_keyframes: {
+                let vh = view_handle.clone();
+                Rc::new(move |node_id, keyframes, selected, _w, cx| {
+                    vh.update(cx, |this, cx| {
+                        let encoded = format_keyframes(&keyframes);
+                        this.client.set_live_node_override(
+                            &node_id,
+                            "keyframes",
+                            ResolvedPropValue::String {
+                                value: encoded.clone(),
+                            },
+                        );
+                        if let Some(patch) = this.client.take_throttled_preview_patch() {
+                            this.backend.send(patch);
+                        }
+                        if let Some(index) = selected {
+                            this.inspector_ui.set_selected_keyframe(&node_id, index);
+                            if let Some(sel) = this.client.selected_node() {
+                                this.inspector_ui.set_selected_keyframe(&sel.id, index);
+                            }
+                        }
+                        this.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
+                            node_id,
+                            prop: "keyframes".to_string(),
+                            value: LiteralValue::Str(encoded),
+                        }]);
                         cx.notify();
                     });
                 })
@@ -4104,6 +4781,7 @@ impl Render for StudioView {
                 &theme,
                 &self.fonts,
                 &mut self.motion,
+                self.animation_paused,
                 InspectorPresentation::Popover,
                 placed.width,
                 &self.inspector_scroll,
@@ -4517,6 +5195,7 @@ impl Render for StudioView {
                         &theme,
                         &self.fonts,
                         &mut self.motion,
+                        self.animation_paused,
                         InspectorPresentation::SidePanel,
                         right_side_w,
                         &self.inspector_scroll,
@@ -4545,11 +5224,7 @@ impl Render for StudioView {
                     let mut stack = vec![&snap.tree];
                     let mut active = false;
                     while let Some(node) = stack.pop() {
-                        let props = node
-                            .props
-                            .iter()
-                            .map(|p| (p.name.clone(), p.value.clone()))
-                            .collect::<HashMap<_, _>>();
+                        let props = self.client.effective_props(node);
                         if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
                             let start = self
                                 .animation_node_starts

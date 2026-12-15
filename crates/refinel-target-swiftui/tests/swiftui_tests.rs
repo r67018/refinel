@@ -513,12 +513,16 @@ fn compile_swiftui_for_loops_cover_keyed_indexed_if_nested_and_typecheck() {
     assert!(logic.contains("public static func indexedItems<T>("));
 
     let board = &bundle.files["BoardView.swift"];
-    assert!(board.contains("ForEach(RefinelRuntime.keyedItems(cards, { (card: Card) in card.id })) { __entry0 in"));
+    assert!(board.contains(
+        "ForEach(RefinelRuntime.keyedItems(cards, { (card: Card) in card.id })) { __entry0 in"
+    ));
     assert!(board.contains("let card = __entry0.value"));
     assert!(board.contains("if card.done {"));
     assert!(board.contains("toggleCard(card.id)"));
     assert!(board.contains("ForEach(RefinelRuntime.indexedItems(tags)) { __entry1 in"));
-    assert!(board.contains("ForEach(RefinelRuntime.keyedItems(groups, { (grp: Group) in grp.name })) { __entry2 in"));
+    assert!(board.contains(
+        "ForEach(RefinelRuntime.keyedItems(groups, { (grp: Group) in grp.name })) { __entry2 in"
+    ));
     assert!(board.contains("ForEach(RefinelRuntime.indexedItems(grp.members)) { __entry3 in"));
     assert!(board.contains(".id(\"member_lbl#\\(__entry2.id)#\\(__entry3.id)\")"));
 
@@ -550,7 +554,10 @@ fn icon_only_buttons_and_texts_omit_empty_label_and_spacing() {
     let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
     let home = &bundle.files["HomeView.swift"];
 
-    assert!(!home.contains("Text(\"\")"), "empty static labels/values must not emit Text(\"\") alongside icons");
+    assert!(
+        !home.contains("Text(\"\")"),
+        "empty static labels/values must not emit Text(\"\") alongside icons"
+    );
     assert!(home.contains("if !__refinelLabel.isEmpty {"));
     assert!(home.contains("if !__refinelText.isEmpty {"));
     assert!(home.contains("Text(\"Add\")"));
@@ -613,7 +620,10 @@ fn text_field_on_submit_emits_swiftui_on_submit_modifier() {
     let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
     let home = &bundle.files["HomeView.swift"];
 
-    assert!(home.contains(".onSubmit {\n                        submitTask()\n                    }") || home.contains(".onSubmit {"));
+    assert!(
+        home.contains(".onSubmit {\n                        submitTask()\n                    }")
+            || home.contains(".onSubmit {")
+    );
     assert!(home.contains("submitTask()"));
     assert!(home.contains("await copyRow(row.id)"));
 
@@ -690,13 +700,25 @@ fn compile_swiftui_supports_http_capabilities() {
     let caps = &bundle.files["RefinelCapabilities.swift"];
     assert!(caps.contains("public enum RefinelHttp"));
     assert!(caps.contains("URLSession.shared.data(for: request)"));
-    assert!(caps.contains("public static func get(_ urlText: String, headers: [HttpHeader] = []) async"));
+    assert!(
+        caps.contains(
+            "public static func get(_ urlText: String, headers: [HttpHeader] = []) async"
+        )
+    );
     assert!(caps.contains("public static func post(_ urlText: String, _ body: String, headers: [HttpHeader] = []) async"));
     assert!(caps.contains("public static func postJson(_ urlText: String, _ body: String, headers: [HttpHeader] = []) async"));
-    assert!(caps.contains("private static func applyHeaders(_ headers: [HttpHeader], to request: inout URLRequest)"));
+    assert!(caps.contains(
+        "private static func applyHeaders(_ headers: [HttpHeader], to request: inout URLRequest)"
+    ));
     assert!(caps.contains("request.httpMethod = \"POST\""));
-    assert!(caps.contains("request.setValue(\"text/plain; charset=utf-8\", forHTTPHeaderField: \"Content-Type\")"));
-    assert!(caps.contains("request.setValue(\"application/json\", forHTTPHeaderField: \"Content-Type\")"));
+    assert!(caps.contains(
+        "request.setValue(\"text/plain; charset=utf-8\", forHTTPHeaderField: \"Content-Type\")"
+    ));
+    assert!(
+        caps.contains(
+            "request.setValue(\"application/json\", forHTTPHeaderField: \"Content-Type\")"
+        )
+    );
 
     let logic = &bundle.files["RefinelLogic.swift"];
     assert!(logic.contains("public struct HttpResponse: Equatable"));
@@ -709,11 +731,137 @@ fn compile_swiftui_supports_http_capabilities() {
     assert!(home.contains("private func load() async {"));
     assert!(home.contains("await RefinelHttp.get(\"https://example.com/data\")"));
     assert!(home.contains("await RefinelHttp.post(\"https://example.com/data\", payload)"));
-    assert!(home.contains("await RefinelHttp.get(\"https://example.com/auth\", headers: [HttpHeader("));
-    assert!(home.contains("await RefinelHttp.post(\"https://example.com/auth\", payload, headers: [HttpHeader("));
+    assert!(
+        home.contains("await RefinelHttp.get(\"https://example.com/auth\", headers: [HttpHeader(")
+    );
+    assert!(home.contains(
+        "await RefinelHttp.post(\"https://example.com/auth\", payload, headers: [HttpHeader("
+    ));
     assert!(home.contains("await RefinelHttp.postJson(\"https://example.com/data\", \"{\\\"done\\\":true}\", headers: [HttpHeader("));
     assert!(home.contains("response.status"));
     assert!(home.contains("response.body"));
 
     swiftc_typecheck_bundle(&bundle.files, "http_capabilities");
+}
+
+#[test]
+fn compile_swiftui_animations_emit_unified_keyframes_and_typecheck() {
+    let source = r##"
+(app MotionSample
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#F1F5F9" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (space :sm 8)
+    (space :md 16)
+    (radius :md 8))
+  (screen Home
+    (state show :bool true)
+    (state items (list :string) ["Alpha" "Beta"])
+    (view
+      (vstack :id "root" :gap :space/sm :bg :color/bg
+        (text :id "title" :value "Hello" :color :color/text
+              :animate :fade-in :duration 350 :delay 50 :easing :ease-out :loop :once)
+        (button :id "cta" :label "Go" :bg :color/primary
+                :animate :pulse :duration 1200 :loop :infinite)
+        (box :id "card" :bg :color/surface :radius :radius/md
+             :animate :custom :duration 600 :delay 80 :easing "0.2 0.9 0.1 1" :loop :alternate
+             :keyframes "0% opacity=0 y=18; 60% opacity=100 y=-4; 100% opacity=100 y=0")
+        (text :id "slide" :value "Up" :color :color/text
+              :animate :slide-up :easing :ease-in)
+        (text :id "floaty" :value "Float" :color :color/text
+              :animate :float :duration 900 :easing :spring)
+        (text :id "ease_io" :value "Ease" :color :color/text
+              :animate :fade-in :duration 300 :easing :ease-in-out)
+        (for :id "item_list" [item items]
+          (text :id "item_label" :value item :color :color/text
+                :animate :custom :keyframes "0% opacity=0 x=-12; 100% opacity=100 x=0" :easing :linear))
+        (if :id "notice" show
+          (box :id "notice_box" :height 8 :bg :color/surface :animate :bounce)
+          (box :id "notice_empty" :height 0))))))
+"##;
+    let app = parse_app(source).expect("motion app should parse");
+    let bundle = compile_swiftui(&app).expect("compile_swiftui should succeed for motion app");
+
+    let runtime = &bundle.files["RefinelIcons.swift"];
+    assert!(runtime.contains("public struct RefinelKeyframe: Equatable, Sendable"));
+    assert!(runtime.contains("public struct RefinelCubicBezier: Equatable, Sendable"));
+    assert!(runtime.contains("public struct RefinelAnimationSpec: Equatable, Sendable"));
+    assert!(runtime.contains("public enum RefinelAnimationLoop: Equatable, Sendable"));
+    assert!(runtime.contains("public struct RefinelAnimationModifier: ViewModifier"));
+    assert!(runtime.contains("private struct RefinelAnimationDriver: ViewModifier, Animatable"));
+    assert!(runtime.contains("nonisolated var animatableData: Double"));
+    assert!(runtime.contains("base.repeatForever(autoreverses: false)"));
+    assert!(runtime.contains("base.repeatForever(autoreverses: true)"));
+    assert!(runtime.contains("return delay > 0 ? looping.delay(delay) : looping"));
+    assert!(runtime.contains(".opacity(frame.opacity)"));
+    assert!(runtime.contains(".offset(x: frame.x, y: frame.y)"));
+    assert!(runtime.contains("private func solveU(_ targetX: Double) -> Double"));
+    assert!(!runtime.contains("scaleEffect"));
+    assert!(!runtime.contains("scaleValue"));
+    assert!(!runtime.contains("easingName"));
+    assert!(!runtime.contains("\"pulse\""));
+    assert!(!runtime.contains("\"bounce\""));
+
+    let home = &bundle.files["HomeView.swift"];
+    assert_eq!(
+        home.matches(".modifier(RefinelAnimationModifier(").count(),
+        8,
+        "every animated node must emit one unified keyframe modifier\n{home}"
+    );
+    let expected_after_id = [
+        (
+            ".id(\"title\")",
+            ".modifier(RefinelAnimationModifier(keyframes: [RefinelKeyframe(atPercent: 0, opacity: 0, x: 0, y: 0), RefinelKeyframe(atPercent: 100, opacity: 1, x: 0, y: 0)], duration: 0.35, delay: 0.05, curve: RefinelCubicBezier(x1: 0.33, y1: 1, x2: 0.68, y2: 1), loop: .once))",
+        ),
+        (
+            ".id(\"cta\")",
+            ".modifier(RefinelAnimationModifier(keyframes: [RefinelKeyframe(atPercent: 0, opacity: 1, x: 0, y: 0), RefinelKeyframe(atPercent: 50, opacity: 0.55, x: 0, y: 0), RefinelKeyframe(atPercent: 100, opacity: 1, x: 0, y: 0)], duration: 1.2, delay: 0, curve: RefinelCubicBezier(x1: 0.33, y1: 1, x2: 0.68, y2: 1), loop: .infinite))",
+        ),
+        (
+            ".id(\"card\")",
+            ".modifier(RefinelAnimationModifier(keyframes: [RefinelKeyframe(atPercent: 0, opacity: 0, x: 0, y: 18), RefinelKeyframe(atPercent: 60, opacity: 1, x: 0, y: -4), RefinelKeyframe(atPercent: 100, opacity: 1, x: 0, y: 0)], duration: 0.6, delay: 0.08, curve: RefinelCubicBezier(x1: 0.2, y1: 0.9, x2: 0.1, y2: 1), loop: .alternate))",
+        ),
+        (
+            ".id(\"slide\")",
+            ".modifier(RefinelAnimationModifier(keyframes: [RefinelKeyframe(atPercent: 0, opacity: 0, x: 0, y: 18), RefinelKeyframe(atPercent: 100, opacity: 1, x: 0, y: 0)], duration: 0.34, delay: 0, curve: RefinelCubicBezier(x1: 0.64, y1: 0, x2: 0.78, y2: 0), loop: .once))",
+        ),
+        (
+            ".id(\"floaty\")",
+            ".modifier(RefinelAnimationModifier(keyframes: [RefinelKeyframe(atPercent: 0, opacity: 1, x: 0, y: 0), RefinelKeyframe(atPercent: 50, opacity: 1, x: 0, y: -6), RefinelKeyframe(atPercent: 100, opacity: 1, x: 0, y: 0)], duration: 0.9, delay: 0, curve: RefinelCubicBezier(x1: 0.34, y1: 1.56, x2: 0.64, y2: 1), loop: .infinite))",
+        ),
+        (
+            ".id(\"ease_io\")",
+            ".modifier(RefinelAnimationModifier(keyframes: [RefinelKeyframe(atPercent: 0, opacity: 0, x: 0, y: 0), RefinelKeyframe(atPercent: 100, opacity: 1, x: 0, y: 0)], duration: 0.3, delay: 0, curve: RefinelCubicBezier(x1: 0.65, y1: 0, x2: 0.35, y2: 1), loop: .once))",
+        ),
+        (
+            ".id(\"item_label#\\(__entry0.id)\")",
+            ".modifier(RefinelAnimationModifier(keyframes: [RefinelKeyframe(atPercent: 0, opacity: 0, x: -12, y: 0), RefinelKeyframe(atPercent: 100, opacity: 1, x: 0, y: 0)], duration: 0.34, delay: 0, curve: RefinelCubicBezier(x1: 0, y1: 0, x2: 1, y2: 1), loop: .once))",
+        ),
+        (
+            ".id(\"notice_box\")",
+            ".modifier(RefinelAnimationModifier(keyframes: [RefinelKeyframe(atPercent: 0, opacity: 1, x: 0, y: 0), RefinelKeyframe(atPercent: 50, opacity: 0.88, x: 0, y: -10), RefinelKeyframe(atPercent: 100, opacity: 1, x: 0, y: 0)], duration: 1.4, delay: 0, curve: RefinelCubicBezier(x1: 0.33, y1: 1, x2: 0.68, y2: 1), loop: .infinite))",
+        ),
+    ];
+    let lines: Vec<&str> = home.lines().collect();
+    for (id_marker, expected_modifier) in expected_after_id {
+        let idx = lines
+            .iter()
+            .position(|line| line.contains(id_marker))
+            .unwrap_or_else(|| panic!("missing id marker {id_marker}\n{home}"));
+        let next = lines.get(idx + 1).unwrap_or(&"");
+        assert_eq!(
+            next.trim_start(),
+            expected_modifier,
+            "unexpected animation modifier after {id_marker}"
+        );
+    }
+    assert!(!home.contains("scaleEffect"));
+    assert!(!home.contains("preset:"));
+    assert_eq!(home.matches("loop: .alternate").count(), 1);
+    assert_eq!(home.matches("loop: .infinite").count(), 3);
+    assert_eq!(home.matches("loop: .once").count(), 4);
+
+    swiftc_typecheck_bundle(&bundle.files, "animations");
 }

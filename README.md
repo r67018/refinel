@@ -58,7 +58,7 @@ Key GPUI Studio capabilities:
 
 - Switch between Run Mode and Edit Mode by holding `Option`, pressing `Cmd+E`, clicking the corner HUD pill, or right-clicking any canvas element and choosing Edit
 - Inspect via a draggable floating popover beside the selected element, switchable to an inset side panel docked inside the window without changing the window size
-- Search and place from the bundled Lucide icon catalog (1,848 icons with Japanese keyword search) plus build reusable motion presets: `:animate`, `:duration`, `:delay`, `:loop`, and `:easing`
+- Search and place from the bundled Lucide icon catalog (1,848 icons with Japanese keyword search) and design motion in the 動き tab: start from a preset, convert it into editable keyframes, drag the easing curve, tune timing and loop, and replay or pause the live preview
 - Edit typography and colors live at 60fps across preset and custom OS fonts, weights, sizes, abstract `:icon/*` icons, and theme tokens showing active `Light`/`Dark` mode and affected usage count
 - Edit layouts visually: drag on-canvas container `:padding` and `:gap` handles, toggle `vstack` and `hstack` axes, and drag-and-drop nodes to reorder or move across stacks with safety checks
 - Stream live `PreviewPatch` updates at 60fps to connected iOS and Android devices while holding a drag lock that defers concurrent AI edits until release
@@ -147,6 +147,24 @@ Declare `http/get`, `http/post`, or `http/post-json` to call HTTP from actions. 
 `http/get` takes a URL and optional request headers. `http/post` takes a URL, a body, and optional request headers, and sends the body as `text/plain; charset=utf-8`. `http/post-json` takes a URL, a JSON string, and optional request headers, and sends the body as `application/json`. A `Content-Type` entry in the request headers overrides the default. The JSON string is not validated or encoded by the capability.
 
 HTTP capabilities are available on `swiftui`, `web`, `compose`, and `winui3`; `gtk4` currently rejects them. Android apps need the `android.permission.INTERNET` permission in their manifest. Live preview sends HTTP from the dev server rather than from connected mobile runtimes.
+
+## Animations
+
+Animated nodes on `swiftui`, `web`, `compose`, `winui3`, and `gtk4` share the same timeline model. Use a built-in preset (`:fade-in`, `:slide-up`, `:slide-down`, `:slide-left`, `:slide-right`, `:pulse`, `:float`, `:bounce`, or `:shake`) with `:duration`, `:delay`, `:loop` (`:once`, `:infinite`, or `:alternate`), and `:easing` (`:linear`, `:ease-in`, `:ease-out`, `:ease-in-out`, or `:spring`).
+
+For custom motion, use `:animate :custom` with up to eight keyframes and an optional cubic-bezier curve:
+
+```lisp
+(box :id "card"
+  :animate :custom
+  :duration 1200
+  :delay 100
+  :easing "0.33 1 0.68 1"
+  :loop :alternate
+  :keyframes "0% opacity=0 x=0 y=24; 55% opacity=100 x=0 y=-6; 100% opacity=100 x=0 y=0")
+```
+
+Keyframe times are percentages (`0%` to `100%`), opacity is `0`–`100`, and `x`/`y` are pixel offsets. Easing applies between each pair of keyframes. Studio's 動き tab converts the selected preset into editable keyframes when choosing カスタム, previews changes live, and exposes replay and pause controls; the same evaluation is used by the SwiftUI and Android live runtime previews and all five compiled targets.
 
 ## MCP Tools
 
