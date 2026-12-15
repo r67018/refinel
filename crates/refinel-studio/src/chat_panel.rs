@@ -59,6 +59,7 @@ pub struct ChatPanelCallbacks {
     pub on_toggle_key_visibility: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_clear_api_key: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_advanced_settings: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_toggle_tool_log: Rc<dyn Fn(u64, &mut Window, &mut gpui::App)>,
 }
 
 /// Returns a concise, designer-friendly placeholder for the API key field without exposing
@@ -97,6 +98,7 @@ pub fn render_chat_panel(
     current_draft: String,
     callbacks: &ChatPanelCallbacks,
 ) -> AnyElement {
+    let expanded_tool_logs = &client.chat_tool_logs_expanded;
     let is_popover = presentation == InspectorPresentation::Popover;
     let panel_surface = if is_popover {
         theme.popover_surface
@@ -436,7 +438,17 @@ pub fn render_chat_panel(
                     .shadow(theme.card_shadows(false));
 
                 if !msg.tool_calls.is_empty() {
-                    card = card.child(render_tool_pills(&msg.tool_calls, fonts, theme));
+                    let expanded = expanded_tool_logs.contains(&msg.id);
+                    let on_toggle = Rc::clone(&callbacks.on_toggle_tool_log);
+                    let msg_id = msg.id;
+                    card = card.child(render_tool_log_accordion(
+                        msg_id,
+                        &msg.tool_calls,
+                        expanded,
+                        fonts,
+                        theme,
+                        move |window, cx| on_toggle(msg_id, window, cx),
+                    ));
                 } else if let Some(ref summary) = msg.tool_summary {
                     let display_summary = format_designer_tool_summary(summary);
                     if !display_summary.is_empty() {
@@ -496,10 +508,6 @@ pub fn render_chat_panel(
             .bg(theme.card_surface)
             .shadow(theme.card_shadows(false));
 
-        if !client.chat_active_tools.is_empty() {
-            live_card = live_card.child(render_tool_pills(&client.chat_active_tools, fonts, theme));
-        }
-
         let live_text = if client.chat_streaming_text.trim().is_empty() {
             if client.chat_active_tools.is_empty() {
                 "応答を待機中..."
@@ -522,6 +530,14 @@ pub fn render_chat_panel(
             px(assistant_text_w),
             true,
         ));
+
+        if !client.chat_active_tools.is_empty() {
+            live_card = live_card.child(render_live_tool_log(
+                &client.chat_active_tools,
+                fonts,
+                theme,
+            ));
+        }
 
         messages_inner = messages_inner.child(
             div()
@@ -644,6 +660,82 @@ pub(crate) fn render_tool_log(
     render_tool_pills(tools, fonts, theme)
 }
 
+fn render_tool_log_accordion(
+    message_id: u64,
+    tools: &[ToolExecutionRecord],
+    expanded: bool,
+    fonts: &FontCatalog,
+    theme: &ResolvedTheme,
+    on_toggle: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let label = format!("作業ログ {}件", tools.len());
+    let mut header = div()
+        .id(("chat_tool_log_toggle", message_id))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .py(px(1.0))
+        .cursor_pointer()
+        .child(lucide_icon(
+            if expanded {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            },
+            12.0,
+            theme.text_secondary,
+        ))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_secondary)
+                .whitespace_nowrap()
+                .child(label),
+        );
+    let hover_text = theme.text_primary;
+    header = header
+        .hover(move |s| s.text_color(hover_text))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_toggle(window, cx);
+        });
+
+    let mut container = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .child(header);
+    if expanded {
+        container = container.child(render_tool_pills(tools, fonts, theme));
+    }
+    container.into_any_element()
+}
+
+fn render_live_tool_log(
+    tools: &[ToolExecutionRecord],
+    fonts: &FontCatalog,
+    theme: &ResolvedTheme,
+) -> AnyElement {
+    let mut log = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(4.0));
+    for tool in tools {
+        log = log.child(render_tool_pill(tool, fonts, theme));
+    }
+    log.into_any_element()
+}
+
 fn render_tool_pills(
     tools: &[ToolExecutionRecord],
     fonts: &FontCatalog,
@@ -659,31 +751,38 @@ fn render_tool_pills(
         .items_center()
         .gap(px(5.0));
     for tool in tools {
-        let dot = match tool.status {
-            ToolRunStatus::Running => theme.status_orange,
-            ToolRunStatus::Success => theme.status_green,
-            ToolRunStatus::Error => theme.status_red,
-        };
-        let base_label = format_designer_tool_label(tool);
-        let label = match tool.status {
-            ToolRunStatus::Running => format!("{base_label} 実行中"),
-            ToolRunStatus::Success => base_label,
-            ToolRunStatus::Error => format!("{base_label} 再試行"),
-        };
-        row = row.child(
-            div()
-                .max_w_full()
-                .overflow_hidden()
-                .child(widgets::status_dot_pill(
-                    dot,
-                    truncate_badge(&label, 26),
-                    false,
-                    fonts.mono(),
-                    theme,
-                )),
-        );
+        row = row.child(render_tool_pill(tool, fonts, theme));
     }
     row.into_any_element()
+}
+
+fn render_tool_pill(
+    tool: &ToolExecutionRecord,
+    fonts: &FontCatalog,
+    theme: &ResolvedTheme,
+) -> AnyElement {
+    let dot = match tool.status {
+        ToolRunStatus::Running => theme.status_orange,
+        ToolRunStatus::Success => theme.status_green,
+        ToolRunStatus::Error => theme.status_red,
+    };
+    let base_label = format_designer_tool_label(tool);
+    let label = match tool.status {
+        ToolRunStatus::Running => format!("{base_label} 実行中"),
+        ToolRunStatus::Success => base_label,
+        ToolRunStatus::Error => format!("{base_label} 再試行"),
+    };
+    div()
+        .max_w_full()
+        .overflow_hidden()
+        .child(widgets::status_dot_pill(
+            dot,
+            truncate_badge(&label, 26),
+            false,
+            fonts.mono(),
+            theme,
+        ))
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1660,6 +1759,58 @@ pub(crate) fn truncate_badge(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_log_accordion_toggles_per_assistant_message() {
+        use refinel_server::{ChatMessage, ChatSnapshot, ToolExecutionRecord, ToolRunStatus};
+
+        let tool_calls = vec![ToolExecutionRecord {
+            id: "tc-1".to_string(),
+            name: "update_node".to_string(),
+            detail: "title · size".to_string(),
+            status: ToolRunStatus::Success,
+        }];
+        let assistant = ChatMessage {
+            id: 10,
+            role: ChatRole::Assistant,
+            content: "変更しました。".to_string(),
+            tool_summary: Some("update_node: title".to_string()),
+            tool_calls,
+        };
+        let user = ChatMessage {
+            id: 11,
+            role: ChatRole::User,
+            content: "大きくして".to_string(),
+            tool_summary: None,
+            tool_calls: Vec::new(),
+        };
+        let mut client = StudioClientState::new("ws://127.0.0.1:0/ws".to_string(), true);
+        client.apply_chat_snapshot(ChatSnapshot {
+            messages: vec![assistant, user.clone()],
+            busy: false,
+            streaming_text: String::new(),
+            active_tools: Vec::new(),
+            session_active: true,
+        });
+        assert!(!client.chat_tool_logs_expanded.contains(&10));
+
+        client.toggle_chat_tool_log(10);
+        assert!(client.chat_tool_logs_expanded.contains(&10));
+
+        client.toggle_chat_tool_log(10);
+        assert!(!client.chat_tool_logs_expanded.contains(&10));
+
+        // Snapshot updates without this message prune stale expansion state.
+        client.toggle_chat_tool_log(10);
+        client.apply_chat_snapshot(ChatSnapshot {
+            messages: vec![user],
+            busy: false,
+            streaming_text: String::new(),
+            active_tools: Vec::new(),
+            session_active: false,
+        });
+        assert!(client.chat_tool_logs_expanded.is_empty());
+    }
 
     #[test]
     fn designer_tool_labels_hide_internal_names_and_dsl_syntax() {

@@ -3773,6 +3773,7 @@ impl Render for StudioView {
                             this.client.chat_messages.clear();
                             this.client.chat_streaming_text.clear();
                             this.client.chat_active_tools.clear();
+                            this.client.chat_tool_logs_expanded.clear();
                             this.client.chat_session_active = false;
                             this.client.chat_busy = false;
                             this.chat_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -3915,6 +3916,15 @@ impl Render for StudioView {
                         vh.update(cx, |this, cx| {
                             this.ai_advanced_settings_open = !this.ai_advanced_settings_open;
                             this.persist_studio_settings_now();
+                            cx.notify();
+                        });
+                    })
+                },
+                on_toggle_tool_log: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |message_id, _w, cx| {
+                        vh.update(cx, |this, cx| {
+                            this.client.toggle_chat_tool_log(message_id);
                             cx.notify();
                         });
                     })

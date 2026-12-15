@@ -12,7 +12,7 @@ use refinel_server::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
@@ -132,6 +132,8 @@ pub struct StudioClientState {
     pub chat_messages: Vec<ChatMessage>,
     pub chat_streaming_text: String,
     pub chat_active_tools: Vec<ToolExecutionRecord>,
+    /// Assistant message IDs whose completed work-log accordion is expanded.
+    pub chat_tool_logs_expanded: BTreeSet<u64>,
     pub chat_session_active: bool,
     pub node_ai: NodeAiSnapshot,
     pub ai_config: AiConfig,
@@ -189,6 +191,7 @@ impl StudioClientState {
             chat_messages: Vec::new(),
             chat_streaming_text: String::new(),
             chat_active_tools: Vec::new(),
+            chat_tool_logs_expanded: BTreeSet::new(),
             chat_session_active: false,
             node_ai: NodeAiSnapshot::default(),
             ai_config: AiConfig::default_for_studio(),
@@ -356,11 +359,23 @@ impl StudioClientState {
     }
 
     pub fn apply_chat_snapshot(&mut self, snap: ChatSnapshot) {
+        use refinel_server::ChatRole;
+        self.chat_tool_logs_expanded.retain(|msg_id| {
+            snap.messages.iter().any(|msg| {
+                msg.id == *msg_id && msg.role == ChatRole::Assistant && !msg.tool_calls.is_empty()
+            })
+        });
         self.chat_messages = snap.messages;
         self.chat_busy = snap.busy;
         self.chat_streaming_text = snap.streaming_text;
         self.chat_active_tools = snap.active_tools;
         self.chat_session_active = snap.session_active;
+    }
+
+    pub fn toggle_chat_tool_log(&mut self, message_id: u64) {
+        if !self.chat_tool_logs_expanded.remove(&message_id) {
+            self.chat_tool_logs_expanded.insert(message_id);
+        }
     }
 
     pub fn apply_node_ai_snapshot(&mut self, snap: NodeAiSnapshot) {
