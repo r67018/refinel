@@ -620,7 +620,7 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "placeholder", label: "プレースホルダ", symbol: "text.cursor", defaultValue: .str("Type here")),
                 AddablePropertySpec(name: "align", label: "テキスト揃え", symbol: "text.alignleft", defaultValue: .keyword("leading")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#FFFFFF")),
-                AddablePropertySpec(name: "padding", label: "内側余白", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(12)),
+                AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(12)),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(12)),
                 AddablePropertySpec(name: "width", label: "幅", symbol: "arrow.left.and.right", defaultValue: .int(240)),
                 AddablePropertySpec(name: "height", label: "高さ", symbol: "arrow.up.and.down", defaultValue: .int(44))
@@ -634,7 +634,7 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "icon", label: "アイコン", symbol: "sparkles", defaultIconRef: ":icon/sparkles"),
                 AddablePropertySpec(name: "align", label: "テキスト揃え", symbol: "text.alignleft", defaultValue: .keyword("center")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#E2E8F0")),
-                AddablePropertySpec(name: "padding", label: "内側余白", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(8)),
+                AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(8)),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(8)),
                 AddablePropertySpec(name: "width", label: "幅", symbol: "arrow.left.and.right", defaultValue: .int(160)),
                 AddablePropertySpec(name: "height", label: "高さ", symbol: "arrow.up.and.down", defaultValue: .int(40))
@@ -647,7 +647,7 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "color", label: "文字色", symbol: "paintpalette", defaultValue: .str("#FFFFFF")),
                 AddablePropertySpec(name: "icon", label: "アイコン", symbol: "doc.on.doc", defaultIconRef: ":icon/copy"),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#2563EB")),
-                AddablePropertySpec(name: "padding", label: "内側余白", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(12)),
+                AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(12)),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(12)),
                 AddablePropertySpec(name: "width", label: "幅", symbol: "arrow.left.and.right", defaultValue: .int(120)),
                 AddablePropertySpec(name: "height", label: "高さ", symbol: "arrow.up.and.down", defaultValue: .int(44))
@@ -655,7 +655,7 @@ private struct AddablePropertySpec: Identifiable {
         case "vstack", "hstack":
             return [
                 AddablePropertySpec(name: "gap", label: "要素間隔", symbol: "distribute.vertical.center", defaultValue: .int(12)),
-                AddablePropertySpec(name: "padding", label: "内側余白", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(16)),
+                AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(16)),
                 AddablePropertySpec(name: "align", label: "整列", symbol: "align.horizontal.center", defaultValue: .keyword("center")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#F1F5F9")),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(12)),
@@ -664,7 +664,7 @@ private struct AddablePropertySpec: Identifiable {
             ]
         case "box":
             return [
-                AddablePropertySpec(name: "padding", label: "内側余白", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(12)),
+                AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(12)),
                 AddablePropertySpec(name: "align", label: "整列", symbol: "align.horizontal.center", defaultValue: .keyword("center")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#F1F5F9")),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(12)),
@@ -734,7 +734,8 @@ private struct PropertyEditorCard: View {
         case "size": return "サイズ"
         case "color": return "文字色"
         case "bg": return "背景色"
-        case "padding": return "内側余白"
+        case "padding": return "パディング"
+        case "margin": return "マージン"
         case "gap": return "要素間隔"
         case "radius": return "角丸"
         case "width": return "幅"

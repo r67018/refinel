@@ -165,6 +165,9 @@ fn emit_node_css(
             let pad = resolve_css_dimension(app, node.prop("padding"))?
                 .unwrap_or_else(|| "0px".to_string());
             decls.push(format!("padding: {pad};"));
+            if let Some(margin) = resolve_css_dimension(app, node.prop("margin"))? {
+                decls.push(format!("margin: {margin};"));
+            }
             if let Some(bg) = node.prop("bg") {
                 decls.push(format!("background-color: {};", emit_css_color(app, &bg.value)?));
             }
@@ -196,6 +199,9 @@ fn emit_node_css(
             }
             if let Some(pad) = resolve_css_dimension(app, node.prop("padding"))? {
                 decls.push(format!("padding: {pad};"));
+            }
+            if let Some(margin) = resolve_css_dimension(app, node.prop("margin"))? {
+                decls.push(format!("margin: {margin};"));
             }
             if let Some(rad) = resolve_css_dimension(app, node.prop("radius"))? {
                 decls.push(format!("border-radius: {rad};"));
@@ -233,6 +239,9 @@ fn emit_node_css(
             decls.push(format!("font-weight: {weight};"));
             decls.push(format!("font-family: {family};"));
             decls.push(format!("padding: {pad};"));
+            if let Some(margin) = resolve_css_dimension(app, node.prop("margin"))? {
+                decls.push(format!("margin: {margin};"));
+            }
             decls.push(format!("border-radius: {rad};"));
             if let Some(c) = node.prop("color") {
                 decls.push(format!("color: {};", emit_css_color(app, &c.value)?));
@@ -262,6 +271,9 @@ fn emit_node_css(
             decls.push(format!("font-weight: {weight};"));
             decls.push(format!("font-family: {family};"));
             decls.push(format!("padding: {pad};"));
+            if let Some(margin) = resolve_css_dimension(app, node.prop("margin"))? {
+                decls.push(format!("margin: {margin};"));
+            }
             decls.push(format!("border-radius: {rad};"));
             if let Some(c) = node.prop("color") {
                 decls.push(format!("color: {};", emit_css_color(app, &c.value)?));

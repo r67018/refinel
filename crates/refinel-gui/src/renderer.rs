@@ -507,10 +507,16 @@ fn apply_explicit_size(
 ) -> Vec2 {
     let w = number_val(props.get("width")).unwrap_or(intrinsic.x);
     let h = number_val(props.get("height")).unwrap_or(intrinsic.y);
-    if is_root {
+    let base = if is_root {
         vec2(avail.x.max(w), avail.y.max(h))
     } else {
         vec2(w, h)
+    };
+    let margin = number_val(props.get("margin")).unwrap_or(0.0);
+    if margin > 0.0 {
+        base + vec2(margin * 2.0, margin * 2.0)
+    } else {
+        base
     }
 }
 
@@ -523,6 +529,8 @@ fn paint_node(
     ctx: &mut PaintCtx<'_>,
 ) {
     let props = node_props(node, ctx.client, ctx.config.apply_live_overrides);
+    let margin = number_val(props.get("margin")).unwrap_or(0.0);
+    let rect = if margin > 0.0 { rect.shrink(margin) } else { rect };
     let raw_radius = number_val(props.get("radius")).unwrap_or(0.0);
     let radius = if is_root && ctx.config.root_corner_radius > 0.0 {
         raw_radius.max(ctx.config.root_corner_radius)

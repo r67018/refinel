@@ -346,6 +346,7 @@ public struct RefinelNodeRenderer: View {
             let fgColor = colorValue(props["color"])
             let alignKeyword = keywordValue(props["align"])
             let paddingVal = numberValue(props["padding"])
+            let marginVal = numberValue(props["margin"])
             let widthVal = numberValue(props["width"])
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
@@ -387,6 +388,7 @@ public struct RefinelNodeRenderer: View {
             optionalLeafBox(
                 baseText,
                 padding: paddingVal,
+                margin: marginVal,
                 width: widthVal,
                 height: heightVal,
                 bg: bgColor,
@@ -416,6 +418,7 @@ public struct RefinelNodeRenderer: View {
             )
             let fgColor = colorValue(props["color"])
             let paddingVal = numberValue(props["padding"])
+            let marginVal = numberValue(props["margin"])
             let widthVal = numberValue(props["width"])
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
@@ -439,6 +442,7 @@ public struct RefinelNodeRenderer: View {
                     font: font,
                     fgColor: fgColor,
                     padding: paddingVal,
+                    margin: marginVal,
                     width: widthVal,
                     height: heightVal,
                     bgColor: bgColor,
@@ -461,6 +465,7 @@ public struct RefinelNodeRenderer: View {
             let fgColor = colorValue(props["color"])
             let alignKeyword = keywordValue(props["align"])
             let paddingVal = numberValue(props["padding"])
+            let marginVal = numberValue(props["margin"])
             let widthVal = numberValue(props["width"])
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
@@ -476,6 +481,7 @@ public struct RefinelNodeRenderer: View {
                 fgColor: fgColor,
                 align: alignKeyword.map { textAlignment(from: $0) },
                 padding: paddingVal,
+                margin: marginVal,
                 width: widthVal,
                 height: heightVal,
                 bgColor: bgColor,
@@ -550,6 +556,7 @@ public struct RefinelNodeRenderer: View {
         props: [String: ResolvedPropValue]
     ) -> some View {
         let paddingVal = numberValue(props["padding"]) ?? 0
+        let marginVal = numberValue(props["margin"]) ?? 0
         let widthVal = numberValue(props["width"])
         let heightVal = numberValue(props["height"])
         let bgColor = colorValue(props["bg"])
@@ -565,8 +572,15 @@ public struct RefinelNodeRenderer: View {
                 backgrounded
             }
         }
+        let spaced = Group {
+            if marginVal > 0 {
+                decorated.padding(marginVal)
+            } else {
+                decorated
+            }
+        }
 
-        decorated
+        spaced
             .refinelEditSelection(
                 nodeID: node.id,
                 cornerRadius: radiusVal,
@@ -599,6 +613,7 @@ public struct RefinelNodeRenderer: View {
     private func optionalLeafBox<Content: View>(
         _ content: Content,
         padding: CGFloat?,
+        margin: CGFloat?,
         width: CGFloat?,
         height: CGFloat?,
         bg: Color?,
@@ -628,10 +643,17 @@ public struct RefinelNodeRenderer: View {
                 step2
             }
         }
-        if let radius {
-            step3.clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        let clipped = Group {
+            if let radius {
+                step3.clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            } else {
+                step3
+            }
+        }
+        if let margin, margin > 0 {
+            clipped.padding(margin)
         } else {
-            step3
+            clipped
         }
     }
 
@@ -642,6 +664,7 @@ public struct RefinelNodeRenderer: View {
         font: Font,
         fgColor: Color?,
         padding: CGFloat?,
+        margin: CGFloat?,
         width: CGFloat?,
         height: CGFloat?,
         bgColor: Color?,
@@ -696,6 +719,7 @@ public struct RefinelNodeRenderer: View {
         framed
             .background(bgColor ?? Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .padding(margin ?? 0)
             .refinelEditSelection(
                 nodeID: node.id,
                 cornerRadius: radius,
@@ -825,6 +849,7 @@ private struct RefinelTextFieldView: View {
     let fgColor: Color?
     let align: TextAlignment?
     let padding: CGFloat?
+    let margin: CGFloat?
     let width: CGFloat?
     let height: CGFloat?
     let bgColor: Color?
@@ -849,6 +874,7 @@ private struct RefinelTextFieldView: View {
         fgColor: Color?,
         align: TextAlignment?,
         padding: CGFloat?,
+        margin: CGFloat?,
         width: CGFloat?,
         height: CGFloat?,
         bgColor: Color?,
@@ -868,6 +894,7 @@ private struct RefinelTextFieldView: View {
         self.fgColor = fgColor
         self.align = align
         self.padding = padding
+        self.margin = margin
         self.width = width
         self.height = height
         self.bgColor = bgColor
@@ -950,8 +977,15 @@ private struct RefinelTextFieldView: View {
                 backgrounded
             }
         }
+        let spaced = Group {
+            if let margin, margin > 0 {
+                clipped.padding(margin)
+            } else {
+                clipped
+            }
+        }
 
-        clipped
+        spaced
             #if !os(iOS)
             .overlay {
                 if isEditMode {

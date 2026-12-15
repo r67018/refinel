@@ -890,7 +890,7 @@ fn render_literal_editor(
             card_inner_w,
             out,
         ),
-        "size" | "padding" | "gap" | "radius" | "width" | "height" => render_numeric_editor(
+        "size" | "padding" | "margin" | "gap" | "radius" | "width" | "height" => render_numeric_editor(
             ui,
             &node.id,
             prop,
@@ -2598,7 +2598,7 @@ fn addable_props_for_kind(kind: &str) -> Vec<AddablePropSpec> {
             AddablePropSpec { name: "placeholder", label: "プレースホルダ", default_value: LiteralValue::Str("Type here".into()) },
             AddablePropSpec { name: "align", label: "テキスト揃え", default_value: LiteralValue::Keyword("leading".into()) },
             AddablePropSpec { name: "bg", label: "背景色", default_value: LiteralValue::Str("#FFFFFF".into()) },
-            AddablePropSpec { name: "padding", label: "内側余白", default_value: LiteralValue::Int(12) },
+            AddablePropSpec { name: "padding", label: "パディング", default_value: LiteralValue::Int(12) },
             AddablePropSpec { name: "radius", label: "角丸", default_value: LiteralValue::Int(12) },
             AddablePropSpec { name: "width", label: "幅", default_value: LiteralValue::Int(240) },
             AddablePropSpec { name: "height", label: "高さ", default_value: LiteralValue::Int(44) },
@@ -2610,7 +2610,7 @@ fn addable_props_for_kind(kind: &str) -> Vec<AddablePropSpec> {
             AddablePropSpec { name: "color", label: "文字色", default_value: LiteralValue::Str("#2563EB".into()) },
             AddablePropSpec { name: "align", label: "テキスト揃え", default_value: LiteralValue::Keyword("center".into()) },
             AddablePropSpec { name: "bg", label: "背景色", default_value: LiteralValue::Str("#E2E8F0".into()) },
-            AddablePropSpec { name: "padding", label: "内側余白", default_value: LiteralValue::Int(8) },
+            AddablePropSpec { name: "padding", label: "パディング", default_value: LiteralValue::Int(8) },
             AddablePropSpec { name: "radius", label: "角丸", default_value: LiteralValue::Int(8) },
             AddablePropSpec { name: "width", label: "幅", default_value: LiteralValue::Int(160) },
             AddablePropSpec { name: "height", label: "高さ", default_value: LiteralValue::Int(40) },
@@ -2621,14 +2621,14 @@ fn addable_props_for_kind(kind: &str) -> Vec<AddablePropSpec> {
             AddablePropSpec { name: "size", label: "サイズ", default_value: LiteralValue::Int(16) },
             AddablePropSpec { name: "color", label: "文字色", default_value: LiteralValue::Str("#FFFFFF".into()) },
             AddablePropSpec { name: "bg", label: "背景色", default_value: LiteralValue::Str("#2563EB".into()) },
-            AddablePropSpec { name: "padding", label: "内側余白", default_value: LiteralValue::Int(12) },
+            AddablePropSpec { name: "padding", label: "パディング", default_value: LiteralValue::Int(12) },
             AddablePropSpec { name: "radius", label: "角丸", default_value: LiteralValue::Int(12) },
             AddablePropSpec { name: "width", label: "幅", default_value: LiteralValue::Int(120) },
             AddablePropSpec { name: "height", label: "高さ", default_value: LiteralValue::Int(44) },
         ],
         "vstack" | "hstack" => vec![
             AddablePropSpec { name: "gap", label: "要素間隔", default_value: LiteralValue::Int(12) },
-            AddablePropSpec { name: "padding", label: "内側余白", default_value: LiteralValue::Int(16) },
+            AddablePropSpec { name: "padding", label: "パディング", default_value: LiteralValue::Int(16) },
             AddablePropSpec { name: "align", label: "整列", default_value: LiteralValue::Keyword("center".into()) },
             AddablePropSpec { name: "bg", label: "背景色", default_value: LiteralValue::Str("#F1F5F9".into()) },
             AddablePropSpec { name: "radius", label: "角丸", default_value: LiteralValue::Int(12) },
@@ -2636,7 +2636,7 @@ fn addable_props_for_kind(kind: &str) -> Vec<AddablePropSpec> {
             AddablePropSpec { name: "height", label: "高さ", default_value: LiteralValue::Int(120) },
         ],
         "box" => vec![
-            AddablePropSpec { name: "padding", label: "内側余白", default_value: LiteralValue::Int(12) },
+            AddablePropSpec { name: "padding", label: "パディング", default_value: LiteralValue::Int(12) },
             AddablePropSpec { name: "align", label: "整列", default_value: LiteralValue::Keyword("center".into()) },
             AddablePropSpec { name: "bg", label: "背景色", default_value: LiteralValue::Str("#F1F5F9".into()) },
             AddablePropSpec { name: "radius", label: "角丸", default_value: LiteralValue::Int(12) },
@@ -2698,7 +2698,8 @@ fn prop_display_title(name: &str) -> &str {
         "size" => "サイズ",
         "color" => "文字色",
         "bg" => "背景色",
-        "padding" => "内側余白",
+        "padding" => "パディング",
+        "margin" => "マージン",
         "gap" => "要素間隔",
         "radius" => "角丸",
         "width" => "幅",
@@ -2716,7 +2717,7 @@ fn prop_display_title(name: &str) -> &str {
 fn slider_range(prop_name: &str) -> (f64, f64) {
     match prop_name {
         "size" => (8.0, 72.0),
-        "padding" | "gap" => (0.0, 64.0),
+        "padding" | "margin" | "gap" => (0.0, 64.0),
         "radius" => (0.0, 40.0),
         "width" | "height" => (0.0, 400.0),
         _ => (0.0, 100.0),
@@ -2745,7 +2746,7 @@ fn align_options(kind: &str) -> &'static [&'static str] {
 fn suggested_token_category(prop_name: &str, tokens: &TokensSnapshot) -> Option<TokenCategory> {
     match prop_name {
         "bg" | "color" if !tokens.colors.is_empty() => Some(TokenCategory::Color),
-        "padding" | "gap" if !tokens.spaces.is_empty() => Some(TokenCategory::Space),
+        "padding" | "margin" | "gap" if !tokens.spaces.is_empty() => Some(TokenCategory::Space),
         "radius" if !tokens.radii.is_empty() => Some(TokenCategory::Radius),
         _ => None,
     }

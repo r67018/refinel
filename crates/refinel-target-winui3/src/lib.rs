@@ -798,6 +798,9 @@ fn emit_xaml_node(
             }
             let padding = resolve_static_dimension(ctx.app, node.prop("padding"))?;
             attrs.push(format!("Padding=\"{}\"", padding.unwrap_or_else(|| "0".to_string())));
+            if let Some(margin) = resolve_static_dimension(ctx.app, node.prop("margin"))? {
+                attrs.push(format!("Margin=\"{margin}\""));
+            }
             append_common_xaml_attrs(&mut attrs, ctx, node, &x_name, is_root, &state_set)?;
             if !is_root {
                 let h_align = match prop_keyword(node, "align") {
@@ -852,6 +855,9 @@ fn emit_xaml_node(
             }
             let padding = resolve_static_dimension(ctx.app, node.prop("padding"))?;
             attrs.push(format!("Padding=\"{}\"", padding.unwrap_or_else(|| "0".to_string())));
+            if let Some(margin) = resolve_static_dimension(ctx.app, node.prop("margin"))? {
+                attrs.push(format!("Margin=\"{margin}\""));
+            }
             append_common_xaml_attrs(&mut attrs, ctx, node, &x_name, is_root, &state_set)?;
             if !is_root {
                 let v_align = match prop_keyword(node, "align") {
@@ -884,6 +890,9 @@ fn emit_xaml_node(
             let mut attrs = vec![format!("x:Name=\"{x_name}\"")];
             let padding = resolve_static_dimension(ctx.app, node.prop("padding"))?;
             attrs.push(format!("Padding=\"{}\"", padding.unwrap_or_else(|| "0".to_string())));
+            if let Some(margin) = resolve_static_dimension(ctx.app, node.prop("margin"))? {
+                attrs.push(format!("Margin=\"{margin}\""));
+            }
             append_common_xaml_attrs(&mut attrs, ctx, node, &x_name, is_root, &state_set)?;
             if !is_root {
                 let (h_align, v_align) = match prop_keyword(node, "align") {
@@ -981,6 +990,9 @@ fn emit_xaml_node(
                 if let Some(p) = resolve_static_dimension(ctx.app, node.prop("padding"))? {
                     border_attrs.push(format!("Padding=\"{p}\""));
                 }
+                if let Some(margin) = resolve_static_dimension(ctx.app, node.prop("margin"))? {
+                    border_attrs.push(format!("Margin=\"{margin}\""));
+                }
                 append_common_xaml_attrs(
                     &mut border_attrs,
                     ctx,
@@ -1032,6 +1044,9 @@ fn emit_xaml_node(
                 if let Some(p) = resolve_static_dimension(ctx.app, node.prop("padding"))? {
                     row_attrs.push(format!("Padding=\"{p}\""));
                 }
+                if let Some(margin) = resolve_static_dimension(ctx.app, node.prop("margin"))? {
+                    row_attrs.push(format!("Margin=\"{margin}\""));
+                }
                 append_size_xaml_attrs(
                     &mut row_attrs,
                     ctx,
@@ -1060,6 +1075,9 @@ fn emit_xaml_node(
             } else {
                 if let Some(p) = resolve_static_dimension(ctx.app, node.prop("padding"))? {
                     text_attrs.push(format!("Padding=\"{p}\""));
+                }
+                if let Some(margin) = resolve_static_dimension(ctx.app, node.prop("margin"))? {
+                    text_attrs.push(format!("Margin=\"{margin}\""));
                 }
                 append_size_xaml_attrs(&mut text_attrs, ctx, node, &x_name, is_root, &state_set)?;
                 let _ = writeln!(xaml, "{pad}<TextBlock {} />", text_attrs.join(" "));
@@ -1131,6 +1149,9 @@ fn emit_xaml_node(
                 None => "16,10,16,10".to_string(),
             };
             attrs.push(format!("Padding=\"{padding}\""));
+            if let Some(margin) = resolve_static_dimension(ctx.app, node.prop("margin"))? {
+                attrs.push(format!("Margin=\"{margin}\""));
+            }
             if let Some(bg) = node.prop("bg") {
                 let brush = emit_xaml_brush(ctx.app, &bg.value)?;
                 attrs.push(format!("Background=\"{brush}\""));
@@ -1258,6 +1279,9 @@ fn emit_xaml_node(
                 None => "12,10,12,10".to_string(),
             };
             attrs.push(format!("Padding=\"{padding}\""));
+            if let Some(margin) = resolve_static_dimension(ctx.app, node.prop("margin"))? {
+                attrs.push(format!("Margin=\"{margin}\""));
+            }
             if let Some(bg) = node.prop("bg") {
                 let brush = emit_xaml_brush(ctx.app, &bg.value)?;
                 attrs.push(format!("Background=\"{brush}\""));
@@ -1934,6 +1958,14 @@ fn emit_dynamic_node_into(
                 &emit_ctx,
             )?
             .unwrap_or_else(|| "0".to_string());
+            let margin_cs = emit_csharp_dimension(
+                dctx.app,
+                node.prop("margin"),
+                scope.env,
+                scope.state_set,
+                &emit_ctx,
+            )?
+            .unwrap_or_else(|| "0".to_string());
             let h_align = match prop_keyword(node, "align") {
                 Some("leading") => "Left",
                 Some("trailing") => "Right",
@@ -1945,6 +1977,7 @@ fn emit_dynamic_node_into(
             let _ = writeln!(out, "{pad}    Orientation = Orientation.Vertical,");
             let _ = writeln!(out, "{pad}    Spacing = {spacing_cs},");
             let _ = writeln!(out, "{pad}    Padding = new Thickness({padding_cs}),");
+            let _ = writeln!(out, "{pad}    Margin = new Thickness({margin_cs}),");
             emit_dynamic_common_props(out, dctx, node, scope, &emit_ctx, indent + 1)?;
             let _ = writeln!(out, "{pad}    HorizontalAlignment = HorizontalAlignment.{h_align},");
             let _ = writeln!(out, "{pad}}};");
@@ -1987,6 +2020,14 @@ fn emit_dynamic_node_into(
                 &emit_ctx,
             )?
             .unwrap_or_else(|| "0".to_string());
+            let margin_cs = emit_csharp_dimension(
+                dctx.app,
+                node.prop("margin"),
+                scope.env,
+                scope.state_set,
+                &emit_ctx,
+            )?
+            .unwrap_or_else(|| "0".to_string());
             let v_align = match prop_keyword(node, "align") {
                 Some("top") => "Top",
                 Some("bottom") => "Bottom",
@@ -1998,6 +2039,7 @@ fn emit_dynamic_node_into(
             let _ = writeln!(out, "{pad}    Orientation = Orientation.Horizontal,");
             let _ = writeln!(out, "{pad}    Spacing = {spacing_cs},");
             let _ = writeln!(out, "{pad}    Padding = new Thickness({padding_cs}),");
+            let _ = writeln!(out, "{pad}    Margin = new Thickness({margin_cs}),");
             emit_dynamic_common_props(out, dctx, node, scope, &emit_ctx, indent + 1)?;
             let _ = writeln!(out, "{pad}    VerticalAlignment = VerticalAlignment.{v_align},");
             let _ = writeln!(out, "{pad}}};");
@@ -2030,6 +2072,14 @@ fn emit_dynamic_node_into(
                 &emit_ctx,
             )?
             .unwrap_or_else(|| "0".to_string());
+            let margin_cs = emit_csharp_dimension(
+                dctx.app,
+                node.prop("margin"),
+                scope.env,
+                scope.state_set,
+                &emit_ctx,
+            )?
+            .unwrap_or_else(|| "0".to_string());
             let (h_align, v_align) = match prop_keyword(node, "align") {
                 Some("leading") => ("Left", "Center"),
                 Some("trailing") => ("Right", "Center"),
@@ -2045,6 +2095,7 @@ fn emit_dynamic_node_into(
             let _ = writeln!(out, "{pad}var {var} = new Grid");
             let _ = writeln!(out, "{pad}{{");
             let _ = writeln!(out, "{pad}    Padding = new Thickness({padding_cs}),");
+            let _ = writeln!(out, "{pad}    Margin = new Thickness({margin_cs}),");
             emit_dynamic_common_props(out, dctx, node, scope, &emit_ctx, indent + 1)?;
             let _ = writeln!(out, "{pad}    HorizontalAlignment = HorizontalAlignment.{h_align},");
             let _ = writeln!(out, "{pad}    VerticalAlignment = VerticalAlignment.{v_align},");
@@ -2122,6 +2173,15 @@ fn emit_dynamic_node_into(
                     )? {
                         let _ = writeln!(out, "{pad}    Padding = new Thickness({p}),");
                     }
+                    if let Some(m) = emit_csharp_dimension(
+                        dctx.app,
+                        node.prop("margin"),
+                        scope.env,
+                        scope.state_set,
+                        &emit_ctx,
+                    )? {
+                        let _ = writeln!(out, "{pad}    Margin = new Thickness({m}),");
+                    }
                     emit_dynamic_size_props(out, dctx.app, node, scope, &emit_ctx, indent + 1)?;
                 }
                 let _ = writeln!(out, "{pad}}};");
@@ -2186,6 +2246,15 @@ fn emit_dynamic_node_into(
                 )? {
                     let _ = writeln!(out, "{pad}    Padding = new Thickness({p}),");
                 }
+                if let Some(m) = emit_csharp_dimension(
+                    dctx.app,
+                    node.prop("margin"),
+                    scope.env,
+                    scope.state_set,
+                    &emit_ctx,
+                )? {
+                    let _ = writeln!(out, "{pad}    Margin = new Thickness({m}),");
+                }
                 emit_dynamic_common_props(out, dctx, node, scope, &emit_ctx, indent + 1)?;
                 let _ = writeln!(out, "{pad}    Child = {child_var},");
                 let _ = writeln!(out, "{pad}}};");
@@ -2223,6 +2292,15 @@ fn emit_dynamic_node_into(
                     &emit_ctx,
                 )? {
                     let _ = writeln!(out, "{pad}    Padding = new Thickness({p}),");
+                }
+                if let Some(m) = emit_csharp_dimension(
+                    dctx.app,
+                    node.prop("margin"),
+                    scope.env,
+                    scope.state_set,
+                    &emit_ctx,
+                )? {
+                    let _ = writeln!(out, "{pad}    Margin = new Thickness({m}),");
                 }
                 emit_dynamic_size_props(out, dctx.app, node, scope, &emit_ctx, indent + 1)?;
                 let _ = writeln!(out, "{pad}}};");
@@ -2351,6 +2429,15 @@ fn emit_dynamic_node_into(
                 let _ = writeln!(out, "{pad}    Foreground = {brush},");
             }
             let _ = writeln!(out, "{pad}    Padding = {padding_expr},");
+            if let Some(m) = emit_csharp_dimension(
+                dctx.app,
+                node.prop("margin"),
+                scope.env,
+                scope.state_set,
+                &emit_ctx,
+            )? {
+                let _ = writeln!(out, "{pad}    Margin = new Thickness({m}),");
+            }
             if let Some(bg) = node.prop("bg") {
                 let brush = emit_csharp_brush(dctx.app, &bg.value)?;
                 let _ = writeln!(out, "{pad}    Background = {brush},");
@@ -2479,6 +2566,15 @@ fn emit_dynamic_node_into(
                 let _ = writeln!(out, "{pad}    TextAlignment = TextAlignment.{text_align},");
             }
             let _ = writeln!(out, "{pad}    Padding = {padding_expr},");
+            if let Some(m) = emit_csharp_dimension(
+                dctx.app,
+                node.prop("margin"),
+                scope.env,
+                scope.state_set,
+                &emit_ctx,
+            )? {
+                let _ = writeln!(out, "{pad}    Margin = new Thickness({m}),");
+            }
             if let Some(bg) = node.prop("bg") {
                 let brush = emit_csharp_brush(dctx.app, &bg.value)?;
                 let _ = writeln!(out, "{pad}    Background = {brush},");

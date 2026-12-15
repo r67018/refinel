@@ -1007,7 +1007,12 @@ fn emit_view_node(
                     "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
                 );
             }
+            if let Some(m) = node.prop("margin") {
+                let m_val = emit_dimension_prop(ctx, &m.value, env)?;
+                let _ = writeln!(out, "{pad}    .padding({m_val})");
+            }
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
         }
         ViewKind::Button => {
             let label_prop = node.prop("label").ok_or_else(|| {
@@ -1117,9 +1122,14 @@ fn emit_view_node(
                 out,
                 "{mod_pad}.clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
             );
+            if let Some(m) = node.prop("margin") {
+                let m_val = emit_dimension_prop(ctx, &m.value, env)?;
+                let _ = writeln!(out, "{mod_pad}.padding({m_val})");
+            }
             let _ = writeln!(out, "{pad}}}");
             let _ = writeln!(out, "{pad}.buttonStyle(.plain)");
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
+            emit_anim(out, &pad);
         }
         ViewKind::TextField => {
             let placeholder_expr = match node.prop("placeholder") {
@@ -1182,6 +1192,10 @@ fn emit_view_node(
                 out,
                 "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
             );
+            if let Some(m) = node.prop("margin") {
+                let m_val = emit_dimension_prop(ctx, &m.value, env)?;
+                let _ = writeln!(out, "{pad}    .padding({m_val})");
+            }
             if let Some(submit) = node.prop("on-submit")
                 && let PropValue::ActionCall { name, args } = &submit.value
             {
@@ -1358,6 +1372,10 @@ fn emit_container_modifiers(
             out,
             "{pad}.clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
         );
+    }
+    if let Some(m) = node.prop("margin") {
+        let m_val = emit_dimension_prop(ctx, &m.value, env)?;
+        let _ = writeln!(out, "{pad}.padding({m_val})");
     }
 
     Ok(())

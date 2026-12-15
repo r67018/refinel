@@ -1630,6 +1630,7 @@ async fn run_deterministic_node_assistant(
     let mentions_padding = norm.contains("余白")
         || norm.contains("パディング")
         || lower.contains("padding");
+    let mentions_margin = norm.contains("マージン") || lower.contains("margin");
     let mentions_gap = norm.contains("間隔")
         || norm.contains("ギャップ")
         || lower.contains("gap")
@@ -1676,7 +1677,7 @@ async fn run_deterministic_node_assistant(
         let current = current_number_prop(node, "radius").unwrap_or(12.0);
         let next = extract_number_near(&norm, &["角丸", "丸み", "radius", "corner"])
             .or_else(|| {
-                if !mentions_size_word && !mentions_padding && !mentions_gap {
+                if !mentions_size_word && !mentions_padding && !mentions_margin && !mentions_gap {
                     extract_first_number(&norm)
                 } else {
                     None
@@ -1703,7 +1704,7 @@ async fn run_deterministic_node_assistant(
         let current = current_number_prop(node, "padding").unwrap_or(16.0);
         let next = extract_number_near(&norm, &["余白", "パディング", "padding"])
             .or_else(|| {
-                if !mentions_size_word && !mentions_radius && !mentions_gap {
+                if !mentions_size_word && !mentions_radius && !mentions_margin && !mentions_gap {
                     extract_first_number(&norm)
                 } else {
                     None
@@ -1731,11 +1732,43 @@ async fn run_deterministic_node_assistant(
         descriptions.push(format!("{} の余白を {} に変更しました", node.id, next));
     }
 
+    if mentions_margin {
+        let current = current_number_prop(node, "margin").unwrap_or(0.0);
+        let next = extract_number_near(&norm, &["マージン", "margin"])
+            .or_else(|| {
+                if !mentions_size_word && !mentions_radius && !mentions_padding && !mentions_gap {
+                    extract_first_number(&norm)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                if norm.contains("減ら")
+                    || norm.contains("狭く")
+                    || norm.contains("小さく")
+                    || lower.contains("less")
+                    || lower.contains("decrease")
+                {
+                    (current - 4.0).max(0.0)
+                } else {
+                    (current + 4.0).min(96.0)
+                }
+            })
+            .clamp(0.0, 96.0)
+            .round() as i64;
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "margin".to_string(),
+            value: LiteralValue::Int(next),
+        });
+        descriptions.push(format!("{} のマージンを {} に変更しました", node.id, next));
+    }
+
     if mentions_gap && matches!(node.kind.as_str(), "vstack" | "hstack") {
         let current = current_number_prop(node, "gap").unwrap_or(12.0);
         let next = extract_number_near(&norm, &["間隔", "ギャップ", "gap", "spacing"])
             .or_else(|| {
-                if !mentions_size_word && !mentions_radius && !mentions_padding {
+                if !mentions_size_word && !mentions_radius && !mentions_padding && !mentions_margin {
                     extract_first_number(&norm)
                 } else {
                     None
@@ -1777,6 +1810,7 @@ async fn run_deterministic_node_assistant(
         || ((size_relative_up || size_relative_down)
             && !mentions_radius
             && !mentions_padding
+            && !mentions_margin
             && !mentions_gap);
 
     if wants_size && matches!(node.kind.as_str(), "text" | "text-field" | "button") {
@@ -2320,6 +2354,7 @@ async fn handle_property_edits(
     let mentions_padding = norm.contains("余白")
         || norm.contains("パディング")
         || lower.contains("padding");
+    let mentions_margin = norm.contains("マージン") || lower.contains("margin");
     let mentions_gap = norm.contains("間隔")
         || norm.contains("ギャップ")
         || lower.contains("gap")
@@ -2378,7 +2413,7 @@ async fn handle_property_edits(
         let current = current_number_prop(node, "radius").unwrap_or(12.0);
         let next = extract_number_near(norm, &["角丸", "丸み", "radius", "corner"])
             .or_else(|| {
-                if !mentions_size_word && !mentions_padding && !mentions_gap {
+                if !mentions_size_word && !mentions_padding && !mentions_margin && !mentions_gap {
                     extract_first_number(norm)
                 } else {
                     None
@@ -2414,7 +2449,7 @@ async fn handle_property_edits(
         let current = current_number_prop(node, "padding").unwrap_or(16.0);
         let next = extract_number_near(norm, &["余白", "パディング", "padding"])
             .or_else(|| {
-                if !mentions_size_word && !mentions_radius && !mentions_gap {
+                if !mentions_size_word && !mentions_radius && !mentions_margin && !mentions_gap {
                     extract_first_number(norm)
                 } else {
                     None
@@ -2438,6 +2473,42 @@ async fn handle_property_edits(
         summary_parts.push(format!("{} :padding {}", node.id, next_i));
     }
 
+    // Margin detection
+    if mentions_margin
+        && let Some(node) = pick_target_node(
+            ctx,
+            norm,
+            lower,
+            &["vstack", "hstack", "box", "button", "text-field", "text"],
+        )
+    {
+        let current = current_number_prop(node, "margin").unwrap_or(0.0);
+        let next = extract_number_near(norm, &["マージン", "margin"])
+            .or_else(|| {
+                if !mentions_size_word && !mentions_radius && !mentions_padding && !mentions_gap {
+                    extract_first_number(norm)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                if norm.contains("減ら") || norm.contains("狭く") || norm.contains("小さく") || lower.contains("less") || lower.contains("decrease") {
+                    (current - 4.0).max(0.0)
+                } else {
+                    (current + 4.0).min(96.0)
+                }
+            })
+            .clamp(0.0, 96.0);
+        let next_i = next.round() as i64;
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "margin".to_string(),
+            value: LiteralValue::Int(next_i),
+        });
+        descriptions.push(format!("{} のマージンを {} に変更しました", node.id, next_i));
+        summary_parts.push(format!("{} :margin {}", node.id, next_i));
+    }
+
     // Gap detection
     if mentions_gap
         && let Some(node) = pick_gap_target(ctx, norm, lower)
@@ -2445,7 +2516,7 @@ async fn handle_property_edits(
         let current = current_number_prop(node, "gap").unwrap_or(12.0);
         let next = extract_number_near(norm, &["間隔", "ギャップ", "gap", "spacing"])
             .or_else(|| {
-                if !mentions_size_word && !mentions_radius && !mentions_padding {
+                if !mentions_size_word && !mentions_radius && !mentions_padding && !mentions_margin {
                     extract_first_number(norm)
                 } else {
                     None
@@ -2484,6 +2555,7 @@ async fn handle_property_edits(
         || ((size_relative_up || size_relative_down)
             && !mentions_radius
             && !mentions_padding
+            && !mentions_margin
             && !mentions_gap);
 
     if wants_size

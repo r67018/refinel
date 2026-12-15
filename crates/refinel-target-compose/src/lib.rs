@@ -1175,6 +1175,10 @@ fn emit_view_node(
             } else {
                 modifier.push_str(".padding(horizontal = 16.dp, vertical = 10.dp)");
             }
+            if let Some(margin) = node.prop("margin") {
+                let m_val = emit_dp_prop(&ctx.emit, &margin.value, env)?;
+                let _ = write!(modifier, ".padding({m_val})");
+            }
             let _ = write!(modifier, ".testTag({test_tag})");
 
             let _ = writeln!(out, "{pad}Box(");
@@ -1474,6 +1478,13 @@ fn build_container_modifier(
         None => "0.dp".to_string(),
     };
     let _ = write!(modifier, ".padding({padding})");
+    if let Some(margin) = node.prop("margin") {
+        let m_val = emit_dp_prop(ctx, &margin.value, env)?;
+        let _ = write!(modifier, ".padding({m_val})");
+    }
+    if let Some(anim) = compose_animation_modifier(node) {
+        modifier.push_str(&anim);
+    }
     let _ = write!(modifier, ".testTag({test_tag})");
     Ok(modifier)
 }
@@ -1504,6 +1515,13 @@ fn build_leaf_modifier(
         let _ = write!(modifier, ".padding({p_val})");
     } else if let Some(default_pad) = default_padding {
         let _ = write!(modifier, ".padding({default_pad})");
+    }
+    if let Some(margin) = node.prop("margin") {
+        let m_val = emit_dp_prop(ctx, &margin.value, env)?;
+        let _ = write!(modifier, ".padding({m_val})");
+    }
+    if let Some(anim) = compose_animation_modifier(node) {
+        modifier.push_str(&anim);
     }
     let _ = write!(modifier, ".testTag({test_tag})");
     Ok(modifier)

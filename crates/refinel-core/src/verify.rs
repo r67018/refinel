@@ -3967,7 +3967,7 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "gap" | "padding" | "width" | "height" => {
+            "gap" | "padding" | "margin" | "width" | "height" => {
                 self.verify_dimension_prop(prop, TokenCategory::Space, false, env, pure_ctx);
             }
             "radius" => {

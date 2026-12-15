@@ -544,6 +544,8 @@ fn emit_css_node(
                 .unwrap_or_else(|| "0px".to_string());
             let padding = emit_css_dimension_prop(app, node.prop("padding"))?
                 .unwrap_or_else(|| "0px".to_string());
+            let margin = emit_css_dimension_prop(app, node.prop("margin"))?
+                .unwrap_or_else(|| "0px".to_string());
 
             let _ = writeln!(out, "\n{selector} {{");
             out.push_str("  display: flex;\n");
@@ -556,6 +558,7 @@ fn emit_css_node(
             }
             let _ = writeln!(out, "  gap: {gap};");
             let _ = writeln!(out, "  padding: {padding};");
+            let _ = writeln!(out, "  margin: {margin};");
             emit_css_box_props(out, app, node, is_root, parent_stack)?;
             out.push_str("}\n");
 
@@ -582,6 +585,8 @@ fn emit_css_node(
                 .unwrap_or_else(|| "0px".to_string());
             let padding = emit_css_dimension_prop(app, node.prop("padding"))?
                 .unwrap_or_else(|| "0px".to_string());
+            let margin = emit_css_dimension_prop(app, node.prop("margin"))?
+                .unwrap_or_else(|| "0px".to_string());
 
             let _ = writeln!(out, "\n{selector} {{");
             out.push_str("  display: flex;\n");
@@ -594,6 +599,7 @@ fn emit_css_node(
             }
             let _ = writeln!(out, "  gap: {gap};");
             let _ = writeln!(out, "  padding: {padding};");
+            let _ = writeln!(out, "  margin: {margin};");
             emit_css_box_props(out, app, node, is_root, parent_stack)?;
             out.push_str("}\n");
 
@@ -613,6 +619,8 @@ fn emit_css_node(
         ViewKind::Box => {
             let padding = emit_css_dimension_prop(app, node.prop("padding"))?
                 .unwrap_or_else(|| "0px".to_string());
+            let margin = emit_css_dimension_prop(app, node.prop("margin"))?
+                .unwrap_or_else(|| "0px".to_string());
 
             let _ = writeln!(out, "\n{selector} {{");
             out.push_str("  display: grid;\n");
@@ -622,6 +630,7 @@ fn emit_css_node(
                 out.push_str("  width: 100%;\n");
             }
             let _ = writeln!(out, "  padding: {padding};");
+            let _ = writeln!(out, "  margin: {margin};");
             emit_css_box_props(out, app, node, is_root, parent_stack)?;
             if !is_root && is_zero_height(node) {
                 out.push_str("  overflow: hidden;\n");
@@ -659,6 +668,9 @@ fn emit_css_node(
             }
             if let Some(pad) = emit_css_dimension_prop(app, node.prop("padding"))? {
                 let _ = writeln!(out, "  padding: {pad};");
+            }
+            if let Some(margin) = emit_css_dimension_prop(app, node.prop("margin"))? {
+                let _ = writeln!(out, "  margin: {margin};");
             }
             if is_root {
                 out.push_str("  min-height: 100vh;\n");
@@ -701,6 +713,9 @@ fn emit_css_node(
             let _ = writeln!(out, "  font-weight: {font_weight};");
             let _ = writeln!(out, "  color: {color};");
             let _ = writeln!(out, "  padding: {padding};");
+            if let Some(margin) = emit_css_dimension_prop(app, node.prop("margin"))? {
+                let _ = writeln!(out, "  margin: {margin};");
+            }
             if is_root {
                 out.push_str("  min-height: 100vh;\n");
                 out.push_str("  width: 100%;\n");
@@ -730,6 +745,9 @@ fn emit_css_node(
                 let _ = writeln!(out, "  text-align: {};", css_text_align(align_kw));
             }
             let _ = writeln!(out, "  padding: {padding};");
+            if let Some(margin) = emit_css_dimension_prop(app, node.prop("margin"))? {
+                let _ = writeln!(out, "  margin: {margin};");
+            }
             if is_root {
                 out.push_str("  min-height: 100vh;\n");
                 out.push_str("  width: 100%;\n");
@@ -1203,6 +1221,7 @@ fn collect_view_analysis<'a>(
         ("width", "width"),
         ("height", "height"),
         ("padding", "padding"),
+        ("margin", "margin"),
         ("gap", "gap"),
         ("radius", "borderRadius"),
         ("size", "fontSize"),
@@ -1973,6 +1992,7 @@ fn emit_js_dynamic_style_props(
         ("width", "width"),
         ("height", "height"),
         ("padding", "padding"),
+        ("margin", "margin"),
         ("gap", "gap"),
         ("radius", "borderRadius"),
         ("size", "fontSize"),

@@ -437,6 +437,7 @@ fun RefinelNodeRenderer(
             val radius = radiusNum.dp
             val bg = colorValue(props["bg"], isDark)
             val paddingVal = numberValue(props["padding"])
+            val marginVal = numberValue(props["margin"]) ?: 0.0
             val action = actionValue(props["on-tap"])
 
             var modifier = Modifier
@@ -463,6 +464,9 @@ fun RefinelNodeRenderer(
                 modifier.padding(10.dp)
             } else {
                 modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+            }
+            if (marginVal > 0.0) {
+                modifier = modifier.padding(marginVal.dp)
             }
             modifier = modifier.testTag(node.id)
 
@@ -692,6 +696,10 @@ private fun buildContainerModifier(
     }
     val padding = (numberValue(props["padding"]) ?: 0.0).dp
     modifier = modifier.padding(padding)
+    val marginVal = numberValue(props["margin"])
+    if (marginVal != null && marginVal > 0.0) {
+        modifier = modifier.padding(marginVal.dp)
+    }
     return modifier.testTag(nodeId)
 }
 
@@ -723,6 +731,10 @@ private fun buildLeafModifier(
         defaultHorizontalPadding != null && defaultVerticalPadding != null ->
             modifier.padding(horizontal = defaultHorizontalPadding, vertical = defaultVerticalPadding)
         else -> modifier
+    }
+    val marginVal = numberValue(props["margin"])
+    if (marginVal != null && marginVal > 0.0) {
+        modifier = modifier.padding(marginVal.dp)
     }
     return modifier.testTag(nodeId)
 }
