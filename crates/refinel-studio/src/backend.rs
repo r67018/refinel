@@ -76,6 +76,14 @@ impl InspectorPresentation {
     }
 }
 
+/// Panels that can share the right-hand dock behind a tab bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RightDockTab {
+    #[default]
+    Edit,
+    Chat,
+}
+
 #[derive(Debug, Clone)]
 pub struct ToastState {
     pub message: String,
@@ -122,6 +130,7 @@ pub struct StudioClientState {
     pub is_option_held: bool,
     pub presentation: InspectorPresentation,
     pub chat_presentation: InspectorPresentation,
+    pub right_dock_tab: RightDockTab,
     pub selected_node_id: Option<String>,
     pub selected_property: Option<String>,
     pub ai_request_note: String,
@@ -180,7 +189,8 @@ impl StudioClientState {
             is_pinned_edit_mode: false,
             is_option_held: false,
             presentation: InspectorPresentation::Popover,
-            chat_presentation: InspectorPresentation::Popover,
+            chat_presentation: InspectorPresentation::SidePanel,
+            right_dock_tab: RightDockTab::Edit,
             selected_node_id: None,
             selected_property: None,
             ai_request_note: String::new(),
@@ -229,6 +239,39 @@ impl StudioClientState {
 
     pub fn toggle_pinned_edit_mode(&mut self) {
         self.is_pinned_edit_mode = !self.is_pinned_edit_mode;
+    }
+
+    /// True when the chat is open in the integrated right-hand dock.
+    pub fn chat_is_docked(&self) -> bool {
+        self.chat_open && self.chat_presentation == InspectorPresentation::SidePanel
+    }
+
+    /// True when the inspector occupies the integrated right-hand dock. While the chat is
+    /// docked, the inspector shares that dock so both panels are reachable through its tabs.
+    pub fn inspector_is_docked(&self, is_comparing: bool) -> bool {
+        !is_comparing
+            && self.presentation == InspectorPresentation::SidePanel
+            && (self.selected_node_id.is_some() || self.chat_is_docked())
+    }
+
+    pub fn right_dock_is_visible(&self, is_comparing: bool) -> bool {
+        self.chat_is_docked() || self.inspector_is_docked(is_comparing)
+    }
+
+    /// Whether the right-hand dock currently needs a tab switcher.
+    pub fn right_dock_has_tabs(&self, is_comparing: bool) -> bool {
+        self.chat_is_docked() && self.inspector_is_docked(is_comparing)
+    }
+
+    pub fn active_right_dock_tab(&self, is_comparing: bool) -> Option<RightDockTab> {
+        let chat_docked = self.chat_is_docked();
+        let inspector_docked = self.inspector_is_docked(is_comparing);
+        match (chat_docked, inspector_docked) {
+            (true, true) => Some(self.right_dock_tab),
+            (true, false) => Some(RightDockTab::Chat),
+            (false, true) => Some(RightDockTab::Edit),
+            (false, false) => None,
+        }
     }
 
     pub fn select_node(
@@ -1989,6 +2032,57 @@ mod tests {
         (text :id "title" :value (str "Count: " count) :size 42 :color :color/text)
         (text-field :id "memo_input" :placeholder "Type here" :bind memo :color :color/text)
         (button :id "inc_btn" :label "+1" :radius :radius/md :on-tap (call increment))))))"##;
+
+    #[test]
+    fn right_dock_tabs_follow_integrated_panels() {
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        assert_eq!(client.active_right_dock_tab(false), None);
+
+        client.presentation = InspectorPresentation::SidePanel;
+        assert_eq!(client.active_right_dock_tab(false), None);
+        client.selected_node_id = Some("title".to_string());
+        assert_eq!(
+            client.active_right_dock_tab(false),
+            Some(RightDockTab::Edit)
+        );
+        assert!(!client.right_dock_has_tabs(false));
+
+        client.chat_open = true;
+        client.chat_presentation = InspectorPresentation::SidePanel;
+        assert!(client.right_dock_has_tabs(false));
+        assert_eq!(
+            client.active_right_dock_tab(false),
+            Some(RightDockTab::Edit)
+        );
+        client.right_dock_tab = RightDockTab::Chat;
+        assert_eq!(
+            client.active_right_dock_tab(false),
+            Some(RightDockTab::Chat)
+        );
+
+        // Clearing the selection keeps the edit tab available while the chat is docked.
+        client.selected_node_id = None;
+        assert!(client.inspector_is_docked(false));
+        assert!(client.right_dock_has_tabs(false));
+
+        // Variant comparison hides the inspector but keeps the chat dock usable.
+        assert_eq!(
+            client.active_right_dock_tab(true),
+            Some(RightDockTab::Chat)
+        );
+        assert!(!client.right_dock_has_tabs(true));
+
+        // A floating chat leaves only the docked inspector behind.
+        client.chat_open = false;
+        client.chat_presentation = InspectorPresentation::Popover;
+        client.selected_node_id = Some("title".to_string());
+        client.right_dock_tab = RightDockTab::Chat;
+        assert_eq!(
+            client.active_right_dock_tab(false),
+            Some(RightDockTab::Edit)
+        );
+        assert!(!client.right_dock_has_tabs(false));
+    }
 
     #[test]
     fn merges_local_and_remote_preview_overrides_and_usage_counts() {

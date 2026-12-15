@@ -77,7 +77,7 @@ pub fn api_key_placeholder(draft: &AiConfig) -> &'static str {
 }
 
 /// Built-in In-App AI Chat panel rendered either as a draggable floating Popover
-/// or as a left-docked inset Side Panel integrated inside the Studio window.
+/// or as an inset Side Panel integrated into the right-hand dock.
 #[allow(clippy::too_many_arguments)]
 pub fn render_chat_panel(
     client: &StudioClientState,
@@ -239,7 +239,7 @@ pub fn render_chat_panel(
     }
 
     let toggle_icon = if is_popover {
-        Icon::SidebarLeft
+        Icon::SidebarRight
     } else {
         Icon::FloatPanel
     };
@@ -291,7 +291,7 @@ pub fn render_chat_panel(
                 .shadow(theme.popover_shadows())
         })
         .when(!is_popover, |el| {
-            el.h_full().shadow(theme.left_side_panel_shadows())
+            el.flex_1().min_h_0()
         })
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

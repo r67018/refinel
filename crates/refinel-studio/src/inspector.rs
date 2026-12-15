@@ -278,7 +278,7 @@ pub struct InspectorInputs<'a> {
 }
 
 /// Renders the full Inspector body inside either the draggable floating Popover (`336px`)
-/// or the inset Side Panel docked inside the Studio window.
+/// or the inset Side Panel docked in the right-hand sidebar.
 #[allow(clippy::too_many_arguments)]
 pub fn render_inspector(
     client: &StudioClientState,
@@ -302,16 +302,17 @@ pub fn render_inspector(
         .flex_col()
         .flex_shrink_0()
         .w(px(panel_width))
-        .h_full()
         .bg(if is_popover {
             theme.popover_surface
         } else {
             theme.side_panel_surface
         })
         .when(is_popover, |el| {
-            el.rounded(px(16.0)).shadow(theme.popover_shadows())
+            el.h_full()
+                .rounded(px(16.0))
+                .shadow(theme.popover_shadows())
         })
-        .when(!is_popover, |el| el.shadow(theme.side_panel_shadows()))
+        .when(!is_popover, |el| el.flex_1().min_h_0())
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation());

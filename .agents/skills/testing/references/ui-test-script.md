@@ -49,6 +49,9 @@
 | `set_theme` | `mode`: `"light"` / `"dark"` / `"system"` | 外観テーマを切り替える |
 | `set_presentation` | `mode`: `"popover"` / `"side_panel"` | インスペクタの表示方式を切り替える |
 | `set_chat_presentation` | `mode`: `"popover"` / `"side_panel"` | チャットパネルの表示方式を切り替える |
+| `set_right_dock_tab` | `tab`: `"edit"` / `"chat"` | 右側ドックの表示タブを切り替える |
+
+AIチャットを統合すると、右側ドックで編集とチャットがタブを共有します。表示タブを指定するときは `set_right_dock_tab` を使います。
 
 ### 編集モード・選択・インスペクタ
 

@@ -52,7 +52,7 @@ impl Default for StudioSettings {
             schema_version: STUDIO_SETTINGS_SCHEMA_VERSION,
             color_scheme_pref: ColorSchemePreference::System,
             inspector_presentation: InspectorPresentation::Popover,
-            chat_presentation: InspectorPresentation::Popover,
+            chat_presentation: InspectorPresentation::SidePanel,
             chat_open: false,
             mock_mode: false,
             ai_advanced_settings_open: false,

@@ -210,15 +210,6 @@ impl ResolvedTheme {
         }]
     }
 
-    pub fn left_side_panel_shadows(&self) -> Vec<BoxShadow> {
-        vec![BoxShadow {
-            color: hsla(0.0, 0.0, 0.0, if self.is_dark { 0.38 } else { 0.10 }),
-            offset: point(px(4.0), px(0.0)),
-            blur_radius: px(18.0),
-            spread_radius: px(0.0),
-        }]
-    }
-
     pub fn card_shadows(&self, elevated: bool) -> Vec<BoxShadow> {
         let (alpha, blur) = if elevated {
             (if self.is_dark { 0.34 } else { 0.12 }, 12.0)

@@ -1,4 +1,4 @@
-use crate::backend::InspectorPresentation;
+use crate::backend::{InspectorPresentation, RightDockTab};
 use crate::theme::ColorSchemePreference;
 use refinel_core::{RewriteOp, RuntimeValue};
 use serde_json::Value;
@@ -109,6 +109,9 @@ pub enum TestStep {
     },
     SetChatPresentation {
         presentation: InspectorPresentation,
+    },
+    SetRightDockTab {
+        tab: RightDockTab,
     },
     ScrollChat {
         offset_y: f32,
@@ -567,6 +570,18 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                 };
                 TestStep::SetChatPresentation { presentation }
             }
+            "set_right_dock_tab" => {
+                let tab = match item.get("tab").and_then(Value::as_str) {
+                    Some("edit") => RightDockTab::Edit,
+                    Some("chat") => RightDockTab::Chat,
+                    other => {
+                        return Err(format!(
+                            "set_right_dock_tab invalid 'tab': {other:?} (expected 'edit' or 'chat')"
+                        ));
+                    }
+                };
+                TestStep::SetRightDockTab { tab }
+            }
             "scroll_chat" => TestStep::ScrollChat {
                 offset_y: item.get("offset_y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
             },
@@ -657,6 +672,7 @@ mod tests {
             {"action": "open_context_menu", "node_id": "inc_btn"},
             {"action": "set_chat_open", "open": true},
             {"action": "set_chat_presentation", "mode": "side_panel"},
+            {"action": "set_right_dock_tab", "tab": "edit"},
             {"action": "scroll_chat", "offset_y": 120.0},
             {"action": "set_ai_settings_open", "open": false},
             {"action": "set_input_text", "target": "chat", "text": "折り返しテスト", "focus": true},
@@ -673,6 +689,6 @@ mod tests {
             {"action": "exit"}
         ]"#;
         let steps = parse_script(json).expect("valid script");
-        assert_eq!(steps.len(), 27);
+        assert_eq!(steps.len(), 28);
     }
 }
