@@ -15,7 +15,9 @@ fn expanded_icon_paths(name: &str, d: &str) -> Rc<Vec<Vec<f32>>> {
             return Rc::clone(found);
         }
         let parsed = Rc::new(refinel_core::expand_icon_path(d));
-        cache.borrow_mut().insert(name.to_string(), Rc::clone(&parsed));
+        cache
+            .borrow_mut()
+            .insert(name.to_string(), Rc::clone(&parsed));
         parsed
     })
 }
@@ -38,6 +40,8 @@ pub enum Icon {
     CloseX,
     Sparkles,
     ArrowUp,
+    Play,
+    Pause,
     StopSquare,
     Check,
     Plus,
@@ -77,8 +81,21 @@ pub enum Icon {
 }
 
 pub const LEGACY_ABSTRACT_ICON_NAMES: &[&str] = &[
-    "copy", "plus", "check", "trash", "edit", "search", "settings", "close", "arrow-right",
-    "sparkles", "refresh", "share", "heart", "star", "info",
+    "copy",
+    "plus",
+    "check",
+    "trash",
+    "edit",
+    "search",
+    "settings",
+    "close",
+    "arrow-right",
+    "sparkles",
+    "refresh",
+    "share",
+    "heart",
+    "star",
+    "info",
 ];
 
 pub fn abstract_icon_names() -> &'static [&'static str] {
@@ -167,6 +184,8 @@ impl Icon {
     fn catalog_name(self) -> Option<&'static str> {
         match self {
             Self::Edit => Some("square-pen"),
+            Self::Play => Some("play"),
+            Self::Pause => Some("pause"),
             Self::CloseX => Some("x"),
             Self::Sparkles => Some("sparkles"),
             Self::Check => Some("check"),
@@ -241,7 +260,12 @@ pub fn catalog_icon(name: &str, size: f32, color: Hsla) -> impl IntoElement {
 }
 
 /// Paints a Lucide catalog icon into `bounds`; returns false when the icon name is unknown.
-pub fn paint_catalog_icon(window: &mut Window, bounds: Bounds<Pixels>, name: &str, color: Hsla) -> bool {
+pub fn paint_catalog_icon(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    name: &str,
+    color: Hsla,
+) -> bool {
     let Some(entry) = refinel_core::lookup_icon(name) else {
         return false;
     };
@@ -304,7 +328,11 @@ pub fn paint_catalog_icon(window: &mut Window, bounds: Bounds<Pixels>, name: &st
         if !any {
             continue;
         }
-        let builder = if path.filled { fill_builder } else { stroke_builder };
+        let builder = if path.filled {
+            fill_builder
+        } else {
+            stroke_builder
+        };
         if let Ok(built) = builder.build() {
             window.paint_path(built, color);
         }
@@ -550,11 +578,7 @@ fn paint_builtin_chrome_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: 
         }
         Icon::ArrowUp => {
             paint_stroke(window, &[p(12.0, 19.0), p(12.0, 5.5)], false);
-            paint_stroke(
-                window,
-                &[p(6.5, 11.0), p(12.0, 5.5), p(17.5, 11.0)],
-                false,
-            );
+            paint_stroke(window, &[p(6.5, 11.0), p(12.0, 5.5), p(17.5, 11.0)], false);
         }
         Icon::StopSquare => {
             let (x0, y0, x1, y1, r) = (6.8_f32, 6.8_f32, 17.2_f32, 17.2_f32, 2.2_f32);
@@ -782,11 +806,7 @@ fn paint_builtin_chrome_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: 
         }
         Icon::ArrowRight => {
             paint_stroke(window, &[p(5.0, 12.0), p(19.0, 12.0)], false);
-            paint_stroke(
-                window,
-                &[p(13.0, 6.0), p(19.0, 12.0), p(13.0, 18.0)],
-                false,
-            );
+            paint_stroke(window, &[p(13.0, 6.0), p(19.0, 12.0), p(13.0, 18.0)], false);
         }
         Icon::Refresh => {
             let (arc, head) = circular_arrow_geometry(true);
@@ -807,12 +827,7 @@ fn paint_builtin_chrome_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: 
             paint_stroke(window, &[p(8.0, 7.8), p(12.0, 3.8), p(16.0, 7.8)], false);
             paint_stroke(
                 window,
-                &[
-                    p(5.0, 12.5),
-                    p(5.0, 19.5),
-                    p(19.0, 19.5),
-                    p(19.0, 12.5),
-                ],
+                &[p(5.0, 12.5), p(5.0, 19.5), p(19.0, 19.5), p(19.0, 12.5)],
                 false,
             );
         }
@@ -839,6 +854,7 @@ fn paint_builtin_chrome_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: 
             paint_stroke(window, &[p(12.0, 11.2), p(12.0, 16.5)], false);
             paint_circle_fill(window, 12.0, 8.0, 1.0);
         }
+        Icon::Play | Icon::Pause => {}
     }
 }
 

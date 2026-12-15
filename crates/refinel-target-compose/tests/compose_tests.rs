@@ -62,7 +62,9 @@ fn compiles_counter_example_to_unstyled_jetpack_compose() {
     let compiler = ComposeCompiler;
     assert_eq!(compiler.target(), TargetId::Compose);
 
-    let bundle = compiler.compile(&app).expect("compose compile should succeed");
+    let bundle = compiler
+        .compile(&app)
+        .expect("compose compile should succeed");
     assert_eq!(bundle.target, "compose");
     assert_eq!(bundle.permissions, vec!["clipboard/copy"]);
     assert!(bundle.files.contains_key("RefinelTokens.kt"));
@@ -444,7 +446,10 @@ fn icon_only_buttons_and_texts_omit_empty_label_and_spacing() {
     let bundle = compile_compose(&app).expect("compile_compose succeeds");
     let screen = &bundle.files["HomeScreen.kt"];
 
-    assert!(!screen.contains("text = \"\","), "empty static labels/values must not emit BasicText alongside icons");
+    assert!(
+        !screen.contains("text = \"\","),
+        "empty static labels/values must not emit BasicText alongside icons"
+    );
     assert!(screen.contains("if (refinelLabel.isNotEmpty()) {"));
     assert!(screen.contains("if (refinelText.isNotEmpty()) {"));
     assert!(screen.contains("text = \"Add\","));
@@ -511,7 +516,9 @@ fn text_field_on_submit_emits_compose_keyboard_actions() {
     assert!(screen.contains("import androidx.compose.ui.text.input.ImeAction"));
     assert!(screen.contains("keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),"));
     assert!(screen.contains("keyboardActions = KeyboardActions(onDone = { submitTask() }),"));
-    assert!(screen.contains("keyboardActions = KeyboardActions(onDone = { coroutineScope.launch { copyRow(row.id) } }),"));
+    assert!(screen.contains(
+        "keyboardActions = KeyboardActions(onDone = { coroutineScope.launch { copyRow(row.id) } }),"
+    ));
 }
 
 #[test]
@@ -585,8 +592,12 @@ fn compile_compose_supports_http_capabilities() {
     assert!(caps.contains("import java.net.HttpURLConnection"));
     assert!(caps.contains("import kotlinx.coroutines.withContext"));
     assert!(caps.contains("object RefinelHttp"));
-    assert!(caps.contains("suspend fun get(urlText: String, headers: List<HttpHeader> = emptyList())"));
-    assert!(caps.contains("suspend fun post(urlText: String, body: String, headers: List<HttpHeader> = emptyList())"));
+    assert!(
+        caps.contains("suspend fun get(urlText: String, headers: List<HttpHeader> = emptyList())")
+    );
+    assert!(caps.contains(
+        "suspend fun post(urlText: String, body: String, headers: List<HttpHeader> = emptyList())"
+    ));
     assert!(caps.contains("suspend fun postJson(urlText: String, body: String, headers: List<HttpHeader> = emptyList())"));
     assert!(caps.contains("connection.setRequestProperty(header.name, header.value)"));
     assert!(caps.contains("connection.setRequestProperty(\"Content-Type\", contentType)"));
@@ -608,7 +619,111 @@ fn compile_compose_supports_http_capabilities() {
     assert!(screen.contains("RefinelHttp.post(\"https://example.com/data\", payload)"));
     assert!(screen.contains("RefinelHttp.get(\"https://example.com/auth\","));
     assert!(screen.contains("RefinelHttp.post(\"https://example.com/auth\", payload,"));
-    assert!(screen.contains("RefinelHttp.postJson(\"https://example.com/data\", \"{\\\"done\\\":true}\","));
+    assert!(
+        screen.contains(
+            "RefinelHttp.postJson(\"https://example.com/data\", \"{\\\"done\\\":true}\","
+        )
+    );
     assert!(screen.contains("response.status"));
     assert!(screen.contains("response.body"));
+}
+
+#[test]
+fn compiles_animations_to_unified_keyframe_helper_and_checks_structure() {
+    let source = r##"
+(app MotionSample
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#F1F5F9" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (space :sm 8)
+    (space :md 16)
+    (radius :md 8))
+  (screen Home
+    (state show :bool true)
+    (state items (list :string) ["Alpha" "Beta"])
+    (view
+      (vstack :id "root" :gap :space/sm :bg :color/bg
+        (text :id "title" :value "Hello" :color :color/text
+              :animate :fade-in :duration 350 :delay 50 :easing :ease-out :loop :once)
+        (button :id "cta" :label "Go" :bg :color/primary
+                :animate :pulse :duration 1200 :loop :infinite)
+        (box :id "card" :bg :color/surface :radius :radius/md
+             :animate :custom :duration 600 :delay 80 :easing "0.2 0.9 0.1 1" :loop :alternate
+             :keyframes "0% opacity=0 y=18; 60% opacity=100 y=-4; 100% opacity=100 y=0")
+        (text :id "slide" :value "Up" :color :color/text
+              :animate :slide-up :easing :ease-in)
+        (text :id "floaty" :value "Float" :color :color/text
+              :animate :float :duration 900 :easing :spring)
+        (text :id "ease_io" :value "Ease" :color :color/text
+              :animate :fade-in :duration 300 :easing :ease-in-out)
+        (for :id "item_list" [item items]
+          (text :id "item_label" :value item :color :color/text
+                :animate :custom :keyframes "0% opacity=0 x=-12; 100% opacity=100 x=0" :easing :linear))
+        (if :id "notice" show
+          (box :id "notice_box" :height 8 :bg :color/surface :animate :bounce)
+          (box :id "notice_empty" :height 0))))))
+"##;
+    let app = parse_app(source).expect("motion app should parse");
+    let bundle = compile_compose(&app).expect("compile_compose should succeed for motion app");
+
+    let runtime = &bundle.files["RefinelAnimation.kt"];
+    assert!(runtime.contains("data class RefinelKeyframe("));
+    assert!(runtime.contains("data class RefinelCubicBezier("));
+    assert!(runtime.contains("fun evaluate(t: Float): Float"));
+    assert!(runtime.contains("private fun solveU(targetX: Float): Float"));
+    assert!(runtime.contains("private fun refinelFrameAtProgress("));
+    assert!(runtime.contains("private fun refinelTimelineFrame("));
+    assert!(runtime.contains("fun refinelAnimated("));
+    assert!(runtime.contains("keyframes: List<RefinelKeyframe>,"));
+    assert!(runtime.contains("durationMs: Int,"));
+    assert!(runtime.contains("delayMs: Int,"));
+    assert!(runtime.contains("loop: String,"));
+    assert!(runtime.contains("curve: RefinelCubicBezier"));
+    assert!(runtime.contains("LaunchedEffect(keyframes, durationMs, delayMs, loop, curve)"));
+    assert!(runtime.contains("withFrameNanos"));
+    assert!(runtime.contains("\"infinite\" -> raw - floor(raw)"));
+    assert!(runtime.contains("\"alternate\" ->"));
+    assert!(runtime.contains("else -> raw.coerceIn(0.0, 1.0)"));
+    assert!(runtime.contains("alpha = frame.opacity"));
+    assert!(runtime.contains("translationX = frame.x"));
+    assert!(runtime.contains("translationY = frame.y"));
+    assert!(!runtime.contains("scaleX"));
+    assert!(!runtime.contains("scaleY"));
+    assert!(!runtime.contains("animateFloatAsState"));
+    assert!(!runtime.contains("infiniteRepeatable"));
+    assert!(!runtime.contains("RepeatMode"));
+    assert!(!runtime.contains("\"pulse\""));
+    assert!(!runtime.contains("\"bounce\""));
+    assert!(!runtime.contains("preset =="));
+
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert_eq!(
+        screen.matches("refinelAnimated(keyframes").count(),
+        8,
+        "every animated node must emit one unified keyframe modifier\n{screen}"
+    );
+    let expected_chains = [
+        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 0f, 0f, 0f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 350, delayMs = 50, loop = "once", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f))).testTag("title")"#,
+        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 1f, 0f, 0f), RefinelKeyframe(50f, 0.55f, 0f, 0f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 1200, delayMs = 0, loop = "infinite", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f))).testTag("cta")"#,
+        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 0f, 0f, 18f), RefinelKeyframe(60f, 1f, 0f, -4f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 600, delayMs = 80, loop = "alternate", curve = RefinelCubicBezier(0.2f, 0.9f, 0.1f, 1f))).testTag("card")"#,
+        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 0f, 0f, 18f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 340, delayMs = 0, loop = "once", curve = RefinelCubicBezier(0.64f, 0f, 0.78f, 0f))).testTag("slide")"#,
+        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 1f, 0f, 0f), RefinelKeyframe(50f, 1f, 0f, -6f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 900, delayMs = 0, loop = "infinite", curve = RefinelCubicBezier(0.34f, 1.56f, 0.64f, 1f))).testTag("floaty")"#,
+        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 0f, 0f, 0f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 300, delayMs = 0, loop = "once", curve = RefinelCubicBezier(0.65f, 0f, 0.35f, 1f))).testTag("ease_io")"#,
+        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 0f, -12f, 0f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 340, delayMs = 0, loop = "once", curve = RefinelCubicBezier(0f, 0f, 1f, 1f))).testTag("item_label#${__key0}")"#,
+        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 1f, 0f, 0f), RefinelKeyframe(50f, 0.88f, 0f, -10f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 1400, delayMs = 0, loop = "infinite", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f))).testTag("notice_box")"#,
+    ];
+    for expected in expected_chains {
+        assert!(
+            screen.contains(expected),
+            "missing generated animation chain {expected}\n{screen}"
+        );
+    }
+    assert!(!screen.contains("scaleX"));
+    assert!(!screen.contains("scaleY"));
+    assert!(!screen.contains("animateFloatAsState"));
+    assert_eq!(screen.matches("loop = \"alternate\"").count(), 1);
+    assert_eq!(screen.matches("loop = \"infinite\"").count(), 3);
+    assert_eq!(screen.matches("loop = \"once\"").count(), 4);
 }

@@ -68,6 +68,18 @@ AIチャットを統合すると、右側ドックで編集とチャットがタ
 | `open_context_menu` | `node_id` | 指定ノード上でコンテキストメニューを開く |
 | `close_context_menu` | なし | コンテキストメニューを閉じる |
 
+### 動きの編集
+
+| action | パラメータ | 説明 |
+| --- | --- | --- |
+| `select_motion_keyframe` | `index` | 選択中ノードのカスタムキーフレームを選択する |
+| `add_motion_keyframe` | なし | 選択中のキーフレームの隣に補間キーフレームを追加する |
+| `remove_motion_keyframe` | なし | 選択中の内部キーフレームを削除する |
+| `convert_motion_to_custom` | なし | 選択中ノードのモーションを編集可能なカスタムキーフレームへ変換する |
+| `set_motion_curve` | `x1`, `y1`, `x2`, `y2` | 選択中ノードのイージングカーブを設定する |
+| `toggle_animation_pause` | なし | プレビューの一時停止と再開を切り替える |
+| `replay_animation` | なし | 選択中ノードのアニメーションを最初から再生する |
+
 ### AI チャット・設定・入力
 
 | action | パラメータ | 説明 |
@@ -97,6 +109,8 @@ AIチャットを統合すると、右側ドックで編集とチャットがタ
 | --- | --- | --- |
 | `simulate_modifiers` | `alt` bool | Option キー押下状態を送信する |
 | `simulate_click_node` | `node_id`, `alt` bool | ノード中央への左クリックを送信する |
+| `simulate_click_point` | `x`, `y` | コンテンツ左上からの座標（ポイント）を左クリックする |
+| `simulate_drag_point` | `x1`, `y1`, `x2`, `y2` | コンテンツ左上からの座標間をドラッグする |
 | `simulate_spacing_handle` | `kind` `"padding"` / `"gap"`, `mode` `"hover"` / `"drag_hold"` / `"release"`, `dx`, `dy` | 余白ハンドル操作を送信する |
 | `simulate_enter_key` | なし | Return キー押下を送信する |
 | `restart_studio` | なし | 再ビルドと再起動を開発用ランチャーへ通知する |
@@ -108,7 +122,7 @@ AIチャットを統合すると、右側ドックで編集とチャットがタ
 
 | action | パラメータ | 説明 |
 | --- | --- | --- |
-| `assert_state` | `is_option_held`, `is_edit_mode`, `selected_node_id`, `count`, `tasks_len`, `draft_title`, `error_message`, `input_target`, `input_text`, `window_width`, `window_height`, `toast` | 指定した項目のみ検証する |
+| `assert_state` | `is_option_held`, `is_edit_mode`, `selected_node_id`, `count`, `tasks_len`, `draft_title`, `error_message`, `input_target`, `input_text`, `window_width`, `window_height`, `toast`, `animation_paused`, `motion_animate`, `motion_keyframe_count`, `motion_selected_keyframe`, `motion_keyframes`, `motion_easing` | 指定した項目のみ検証する |
 | `assert_node_size` | `node_id`, `width`, `height`, `tolerance` 既定 `0.5` | ノードの描画サイズを検証する |
 | `assert_font_drawer_scroll` | `min_font_scroll_y`, `max_font_scroll_y`, `min_inspector_scroll_y`, `max_inspector_scroll_y` | フォントドロワーとインスペクタのスクロール位置を検証する |
 

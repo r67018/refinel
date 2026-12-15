@@ -181,39 +181,6 @@ pub fn search_icons(query: &str) -> Vec<&'static str> {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn catalog_is_large_and_resolves_legacy_aliases() {
-        assert!(known_icons().len() > 1500);
-        assert_eq!(canonical_icon_name(":icon/copy"), Some("copy"));
-        assert_eq!(canonical_icon_name("edit"), Some("square-pen"));
-        assert_eq!(canonical_icon_name("close"), Some("x"));
-        assert_eq!(canonical_icon_name("home"), Some("house"));
-        assert_eq!(canonical_icon_name("refresh"), Some("refresh-cw"));
-        assert!(lookup_icon("heart").is_some());
-    }
-
-    #[test]
-    fn search_matches_names_and_aliases() {
-        let home = search_icons("home");
-        assert!(home.contains(&"house"));
-        let heart = search_icons("heart");
-        assert!(heart.contains(&"heart"));
-        assert!(search_icons("zzzz-not-real").is_empty());
-    }
-
-    #[test]
-    fn expands_common_icon_paths() {
-        let entry = lookup_icon("house").expect("house icon");
-        assert!(!entry.paths.is_empty());
-        let expanded = expand_icon_path(&entry.paths[0].d);
-        assert!(expanded.iter().any(|cmd| cmd[0] == b'C' as f32 || cmd[0] == b'L' as f32));
-    }
-}
-
 fn parse_float_prefix(s: &str, pos: &mut usize) -> Option<f32> {
     let bytes = s.as_bytes();
     while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n' | b',') {
@@ -271,7 +238,7 @@ pub fn expand_icon_path(d: &str) -> Vec<Vec<f32>> {
             cmd = Some(b);
             pos += 1;
             if b == b'Z' || b == b'z' {
-                out.push(vec![b'Z' as u8 as f32]);
+                out.push(vec![b'Z' as f32]);
                 cx = sx;
                 cy = sy;
                 last_ctrl = None;
@@ -291,7 +258,7 @@ pub fn expand_icon_path(d: &str) -> Vec<Vec<f32>> {
             let Some(mut x) = n(&mut pos) else { break };
             let Some(mut y) = n(&mut pos) else { break };
             if rel { x += cx; y += cy; }
-            out.push(vec![b'M' as u8 as f32, x, y]);
+            out.push(vec![b'M' as f32, x, y]);
             sx = x; sy = y; cx = x; cy = y;
             last_ctrl = None;
             cmd = Some(if rel { b'l' } else { b'L' });
@@ -299,23 +266,23 @@ pub fn expand_icon_path(d: &str) -> Vec<Vec<f32>> {
             let Some(mut x) = n(&mut pos) else { break };
             let Some(mut y) = n(&mut pos) else { break };
             if rel { x += cx; y += cy; }
-            out.push(vec![b'L' as u8 as f32, x, y]);
+            out.push(vec![b'L' as f32, x, y]);
             cx = x; cy = y; last_ctrl = None;
         } else if up == b'H' {
             let Some(mut x) = n(&mut pos) else { break };
             if rel { x += cx; }
-            out.push(vec![b'L' as u8 as f32, x, cy]);
+            out.push(vec![b'L' as f32, x, cy]);
             cx = x; last_ctrl = None;
         } else if up == b'V' {
             let Some(mut y) = n(&mut pos) else { break };
             if rel { y += cy; }
-            out.push(vec![b'L' as u8 as f32, cx, y]);
+            out.push(vec![b'L' as f32, cx, y]);
             cy = y; last_ctrl = None;
         } else if up == b'C' {
             let (Some(mut x1), Some(mut y1), Some(mut x2), Some(mut y2), Some(mut x), Some(mut y)) =
                 (n(&mut pos), n(&mut pos), n(&mut pos), n(&mut pos), n(&mut pos), n(&mut pos)) else { break };
             if rel { x1 += cx; y1 += cy; x2 += cx; y2 += cy; x += cx; y += cy; }
-            out.push(vec![b'C' as u8 as f32, x1, y1, x2, y2, x, y]);
+            out.push(vec![b'C' as f32, x1, y1, x2, y2, x, y]);
             last_ctrl = Some((x2, y2)); cx = x; cy = y;
         } else if up == b'S' {
             let (Some(mut x2), Some(mut y2), Some(mut x), Some(mut y)) =
@@ -324,7 +291,7 @@ pub fn expand_icon_path(d: &str) -> Vec<Vec<f32>> {
             let (x1, y1) = if matches!(last_cmd, b'C' | b'c' | b'S' | b's') {
                 last_ctrl.map(|(lx, ly)| (2.0 * cx - lx, 2.0 * cy - ly)).unwrap_or((cx, cy))
             } else { (cx, cy) };
-            out.push(vec![b'C' as u8 as f32, x1, y1, x2, y2, x, y]);
+            out.push(vec![b'C' as f32, x1, y1, x2, y2, x, y]);
             last_ctrl = Some((x2, y2)); cx = x; cy = y;
         } else if up == b'Q' {
             let (Some(mut x1), Some(mut y1), Some(mut x), Some(mut y)) =
@@ -334,7 +301,7 @@ pub fn expand_icon_path(d: &str) -> Vec<Vec<f32>> {
             let c1y = cy + 2.0 / 3.0 * (y1 - cy);
             let c2x = x + 2.0 / 3.0 * (x1 - x);
             let c2y = y + 2.0 / 3.0 * (y1 - y);
-            out.push(vec![b'C' as u8 as f32, c1x, c1y, c2x, c2y, x, y]);
+            out.push(vec![b'C' as f32, c1x, c1y, c2x, c2y, x, y]);
             last_ctrl = Some((x1, y1)); cx = x; cy = y;
         } else if up == b'T' {
             let (Some(mut x), Some(mut y)) = (n(&mut pos), n(&mut pos)) else { break };
@@ -346,7 +313,7 @@ pub fn expand_icon_path(d: &str) -> Vec<Vec<f32>> {
             let c1y = cy + 2.0 / 3.0 * (y1 - cy);
             let c2x = x + 2.0 / 3.0 * (x1 - x);
             let c2y = y + 2.0 / 3.0 * (y1 - y);
-            out.push(vec![b'C' as u8 as f32, c1x, c1y, c2x, c2y, x, y]);
+            out.push(vec![b'C' as f32, c1x, c1y, c2x, c2y, x, y]);
             last_ctrl = Some((x1, y1)); cx = x; cy = y;
         } else if up == b'A' {
             // Arcs are fully converted to cubic segments in the generated catalog.
@@ -358,4 +325,36 @@ pub fn expand_icon_path(d: &str) -> Vec<Vec<f32>> {
         if up == b'M' { last_cmd = if rel { b'l' } else { b'L' }; }
     }
     out
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_is_large_and_resolves_legacy_aliases() {
+        assert!(known_icons().len() > 1500);
+        assert_eq!(canonical_icon_name(":icon/copy"), Some("copy"));
+        assert_eq!(canonical_icon_name("edit"), Some("square-pen"));
+        assert_eq!(canonical_icon_name("close"), Some("x"));
+        assert_eq!(canonical_icon_name("home"), Some("house"));
+        assert_eq!(canonical_icon_name("refresh"), Some("refresh-cw"));
+        assert!(lookup_icon("heart").is_some());
+    }
+
+    #[test]
+    fn search_matches_names_and_aliases() {
+        let home = search_icons("home");
+        assert!(home.contains(&"house"));
+        let heart = search_icons("heart");
+        assert!(heart.contains(&"heart"));
+        assert!(search_icons("zzzz-not-real").is_empty());
+    }
+
+    #[test]
+    fn expands_common_icon_paths() {
+        let entry = lookup_icon("house").expect("house icon");
+        assert!(!entry.paths.is_empty());
+        let expanded = expand_icon_path(&entry.paths[0].d);
+        assert!(expanded.iter().any(|cmd| cmd[0] == b'C' as f32 || cmd[0] == b'L' as f32));
+    }
 }

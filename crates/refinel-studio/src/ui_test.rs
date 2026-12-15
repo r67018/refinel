@@ -8,6 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum TestStep {
     WaitConnected {
         timeout_ms: u64,
@@ -37,6 +38,16 @@ pub enum TestStep {
         node_id: String,
         alt: bool,
     },
+    SimulateClickPoint {
+        x: f64,
+        y: f64,
+    },
+    SimulateDragPoint {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+    },
     SimulateSpacingHandle {
         kind: String,
         mode: String,
@@ -59,6 +70,12 @@ pub enum TestStep {
         window_width: Option<f32>,
         window_height: Option<f32>,
         toast: Option<String>,
+        animation_paused: Option<bool>,
+        motion_keyframe_count: Option<usize>,
+        motion_selected_keyframe: Option<usize>,
+        motion_animate: Option<Option<String>>,
+        motion_keyframes: Option<String>,
+        motion_easing: Option<String>,
     },
     AssertNodeSize {
         node_id: String,
@@ -104,6 +121,20 @@ pub enum TestStep {
     ScrollInspector {
         offset_y: f32,
     },
+    MotionSelectKeyframe {
+        index: usize,
+    },
+    MotionAddKeyframe,
+    MotionRemoveKeyframe,
+    MotionConvertCustom,
+    MotionSetCurve {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    },
+    MotionTogglePause,
+    MotionReplay,
     OpenContextMenu {
         node_id: String,
     },
@@ -412,6 +443,34 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .to_string(),
                 alt: item.get("alt").and_then(Value::as_bool).unwrap_or(false),
             },
+            "simulate_click_point" => TestStep::SimulateClickPoint {
+                x: item
+                    .get("x")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "simulate_click_point missing 'x'".to_string())?,
+                y: item
+                    .get("y")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "simulate_click_point missing 'y'".to_string())?,
+            },
+            "simulate_drag_point" => TestStep::SimulateDragPoint {
+                x1: item
+                    .get("x1")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "simulate_drag_point missing 'x1'".to_string())?,
+                y1: item
+                    .get("y1")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "simulate_drag_point missing 'y1'".to_string())?,
+                x2: item
+                    .get("x2")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "simulate_drag_point missing 'x2'".to_string())?,
+                y2: item
+                    .get("y2")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "simulate_drag_point missing 'y2'".to_string())?,
+            },
             "simulate_spacing_handle" => TestStep::SimulateSpacingHandle {
                 kind: item
                     .get("kind")
@@ -470,6 +529,26 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .map(|v| v as f32),
                 toast: item
                     .get("toast")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                animation_paused: item.get("animation_paused").and_then(Value::as_bool),
+                motion_keyframe_count: item
+                    .get("motion_keyframe_count")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+                motion_selected_keyframe: item
+                    .get("motion_selected_keyframe")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+                motion_animate: item
+                    .get("motion_animate")
+                    .map(|v| v.as_str().map(ToOwned::to_owned)),
+                motion_keyframes: item
+                    .get("motion_keyframes")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                motion_easing: item
+                    .get("motion_easing")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
             },
@@ -559,6 +638,24 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
             "scroll_inspector" => TestStep::ScrollInspector {
                 offset_y: item.get("offset_y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
             },
+            "select_motion_keyframe" => TestStep::MotionSelectKeyframe {
+                index: item
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "select_motion_keyframe missing 'index'".to_string())?
+                    as usize,
+            },
+            "add_motion_keyframe" => TestStep::MotionAddKeyframe,
+            "remove_motion_keyframe" => TestStep::MotionRemoveKeyframe,
+            "convert_motion_to_custom" => TestStep::MotionConvertCustom,
+            "set_motion_curve" => TestStep::MotionSetCurve {
+                x1: item.get("x1").and_then(Value::as_f64).unwrap_or(0.33) as f32,
+                y1: item.get("y1").and_then(Value::as_f64).unwrap_or(1.0) as f32,
+                x2: item.get("x2").and_then(Value::as_f64).unwrap_or(0.68) as f32,
+                y2: item.get("y2").and_then(Value::as_f64).unwrap_or(1.0) as f32,
+            },
+            "toggle_animation_pause" => TestStep::MotionTogglePause,
+            "replay_animation" => TestStep::MotionReplay,
             "open_context_menu" => TestStep::OpenContextMenu {
                 node_id: item
                     .get("node_id")
@@ -697,9 +794,16 @@ mod tests {
             {"action": "simulate_enter_key"},
             {"action": "assert_state", "is_option_held": false, "is_edit_mode": false, "selected_node_id": "title", "tasks_len": 3, "draft_title": "", "input_target": "tf:main:task_input", "input_text": ""},
             {"action": "assert_node_size", "node_id": "task_delete_btn#2", "width": 36.0, "height": 36.0},
+            {"action": "select_motion_keyframe", "index": 1},
+            {"action": "add_motion_keyframe"},
+            {"action": "set_motion_curve", "x1": 0.2, "y1": 0.9, "x2": 0.1, "y2": 1.0},
+            {"action": "toggle_animation_pause"},
+            {"action": "simulate_click_point", "x": 700.0, "y": 400.0},
+            {"action": "simulate_drag_point", "x1": 700.0, "y1": 400.0, "x2": 720.0, "y2": 420.0},
+            {"action": "assert_state", "animation_paused": true, "motion_animate": null, "motion_keyframe_count": 2, "motion_selected_keyframe": 1, "motion_keyframes": "0% opacity=0; 100% opacity=100", "motion_easing": "0.2 0.9 0.1 1"},
             {"action": "exit"}
         ]"#;
         let steps = parse_script(json).expect("valid script");
-        assert_eq!(steps.len(), 28);
+        assert_eq!(steps.len(), 35);
     }
 }

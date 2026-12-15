@@ -2,10 +2,11 @@ use crate::icons::{Icon, lucide_icon};
 use crate::motion::{MotionStore, SpringSpec};
 use crate::theme::{self, ResolvedTheme};
 use gpui::{
-    Bounds, ColorSpace, Corners, FontWeight, Hsla, MouseButton, MouseDownEvent, Pixels,
-    SharedString, Window, canvas, div, fill, linear_color_stop, linear_gradient, point,
+    Bounds, ColorSpace, Corners, FontWeight, Hsla, MouseButton, MouseDownEvent, PathBuilder,
+    Pixels, SharedString, Window, canvas, div, fill, linear_color_stop, linear_gradient, point,
     prelude::*, px, size,
 };
+use refinel_core::{AnimationKeyframe, CubicBezier};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -109,7 +110,9 @@ pub fn segmented_control(
                     FontWeight::MEDIUM
                 })
                 .text_color(text_color)
-                .when(!is_selected, |el| el.hover(move |s| s.text_color(hover_color)))
+                .when(!is_selected, |el| {
+                    el.hover(move |s| s.text_color(hover_color))
+                })
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
                     cb_clone(idx, window, cx);
@@ -225,7 +228,9 @@ pub fn icon_segmented_control(
                 FontWeight::MEDIUM
             })
             .text_color(fg)
-            .when(!is_selected, |el| el.hover(move |s| s.text_color(hover_color)))
+            .when(!is_selected, |el| {
+                el.hover(move |s| s.text_color(hover_color))
+            })
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 cb_clone(idx, window, cx);
@@ -566,10 +571,8 @@ pub fn swiftui_slider(
                         point(px(thumb_x - knob_r - 1.0), px(cy - knob_r + 0.5)),
                         size(px((knob_r + 1.0) * 2.0), px((knob_r + 1.0) * 2.0)),
                     );
-                    let mut shadow_quad = fill(
-                        shadow_bounds,
-                        gpui::hsla(0.0, 0.0, 0.0, knob_shadow_alpha),
-                    );
+                    let mut shadow_quad =
+                        fill(shadow_bounds, gpui::hsla(0.0, 0.0, 0.0, knob_shadow_alpha));
                     shadow_quad.corner_radii = Corners::all(px(knob_r + 1.0));
                     window.paint_quad(shadow_quad);
 
@@ -748,7 +751,7 @@ pub fn hsv_hue_bar(
         )
 }
 
-fn paint_concentric_knob(
+pub(crate) fn paint_concentric_knob(
     window: &mut Window,
     cx: f32,
     cy: f32,
@@ -759,7 +762,10 @@ fn paint_concentric_knob(
 ) {
     let sr = outer_r + 1.0;
     let mut sh = fill(
-        Bounds::new(point(px(cx - sr), px(cy - sr + 0.8)), size(px(sr * 2.0), px(sr * 2.0))),
+        Bounds::new(
+            point(px(cx - sr), px(cy - sr + 0.8)),
+            size(px(sr * 2.0), px(sr * 2.0)),
+        ),
         gpui::hsla(0.0, 0.0, 0.0, if is_dark { 0.42 } else { 0.22 }),
     );
     sh.corner_radii = Corners::all(px(sr));
@@ -786,12 +792,295 @@ fn paint_concentric_knob(
     window.paint_quad(inner);
 }
 
+/// Vertical value range shown by the easing curve editor. Extra headroom above 1 and
+/// below 0 lets overshoot curves (such as spring-like easing) stay visible and editable.
+pub const CURVE_GRAPH_Y_MIN: f32 = -0.35;
+pub const CURVE_GRAPH_Y_MAX: f32 = 1.65;
+
+const CURVE_GRAPH_PAD_X: f32 = 16.0;
+const CURVE_GRAPH_PAD_Y: f32 = 14.0;
+
+/// Returns the plot rectangle (left, top, right, bottom) inside curve graph bounds.
+fn curve_plot_rect(bounds: Bounds<Pixels>) -> (f32, f32, f32, f32) {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    let left = ox + CURVE_GRAPH_PAD_X;
+    let right = (ox + w - CURVE_GRAPH_PAD_X).max(left + 1.0);
+    let top = oy + CURVE_GRAPH_PAD_Y;
+    let bottom = (oy + h - CURVE_GRAPH_PAD_Y).max(top + 1.0);
+    (left, top, right, bottom)
+}
+
+/// Maps normalized curve coordinates (x, y) into pixel coordinates inside graph bounds.
+pub fn curve_graph_point(bounds: Bounds<Pixels>, x: f32, y: f32) -> (f32, f32) {
+    let (left, top, right, bottom) = curve_plot_rect(bounds);
+    let clamped_y = y.clamp(CURVE_GRAPH_Y_MIN, CURVE_GRAPH_Y_MAX);
+    let px_x = left + x.clamp(0.0, 1.0) * (right - left);
+    let y_frac = (clamped_y - CURVE_GRAPH_Y_MIN) / (CURVE_GRAPH_Y_MAX - CURVE_GRAPH_Y_MIN);
+    let px_y = bottom - y_frac * (bottom - top);
+    (px_x, px_y)
+}
+
+/// Maps a pointer position over the graph to normalized curve coordinates (x, y).
+pub fn curve_graph_value_from_pointer(
+    bounds: Bounds<Pixels>,
+    pointer_x: Pixels,
+    pointer_y: Pixels,
+) -> (f32, f32) {
+    let (left, top, right, bottom) = curve_plot_rect(bounds);
+    let x = ((f32::from(pointer_x) - left) / (right - left)).clamp(0.0, 1.0);
+    let y_frac = ((bottom - f32::from(pointer_y)) / (bottom - top)).clamp(0.0, 1.0);
+    let y = (CURVE_GRAPH_Y_MIN + y_frac * (CURVE_GRAPH_Y_MAX - CURVE_GRAPH_Y_MIN))
+        .clamp(CURVE_GRAPH_Y_MIN, CURVE_GRAPH_Y_MAX);
+    (x, y)
+}
+
+/// Picks the nearer of the two cubic-bezier handles for a pointer position.
+pub fn nearest_curve_handle(
+    bounds: Bounds<Pixels>,
+    curve: CubicBezier,
+    pointer: gpui::Point<Pixels>,
+) -> usize {
+    let (x1, y1) = curve_graph_point(bounds, curve.x1, curve.y1);
+    let (x2, y2) = curve_graph_point(bounds, curve.x2, curve.y2);
+    let px_x = f32::from(pointer.x);
+    let px_y = f32::from(pointer.y);
+    let d1 = (px_x - x1).powi(2) + (px_y - y1).powi(2);
+    let d2 = (px_x - x2).powi(2) + (px_y - y2).powi(2);
+    if d1 <= d2 { 0 } else { 1 }
+}
+
+/// Borderless GPU-painted easing curve editor. Dragging either handle calls on_start_drag
+/// with the handle index; StudioView owns live updates and commits through the root pointer loop.
+pub fn motion_curve_graph(
+    id: impl Into<SharedString>,
+    width: f32,
+    height: f32,
+    curve: CubicBezier,
+    theme: &ResolvedTheme,
+    on_start_drag: impl Fn(usize, Bounds<Pixels>, &MouseDownEvent, &mut Window, &mut gpui::App)
+    + 'static,
+) -> impl IntoElement {
+    let captured_bounds: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+    let cap_paint = Rc::clone(&captured_bounds);
+    let cap_click = Rc::clone(&captured_bounds);
+    let bg = theme.recessed_fill;
+    let accent = theme.accent;
+    let is_dark = theme.is_dark;
+    let grid = theme
+        .text_tertiary
+        .opacity(if is_dark { 0.20 } else { 0.16 });
+
+    div()
+        .id(id.into())
+        .relative()
+        .w(px(width))
+        .h(px(height))
+        .rounded(px(10.0))
+        .bg(bg)
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            cx.stop_propagation();
+            if let Some(bounds) = *cap_click.borrow() {
+                let handle = nearest_curve_handle(bounds, curve, event.position);
+                on_start_drag(handle, bounds, event, window, cx);
+            }
+        })
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    *cap_paint.borrow_mut() = Some(bounds);
+                    bounds
+                },
+                move |bounds, _, window, _| {
+                    let (left, top, right, bottom) = curve_plot_rect(bounds);
+                    let mut paint_guide = |x0: f32, y0: f32, x1: f32, y1: f32, color: Hsla| {
+                        let guide_bounds = Bounds::new(
+                            point(px(x0), px(y0)),
+                            size(px((x1 - x0).max(0.5)), px((y1 - y0).max(0.5))),
+                        );
+                        let mut q = fill(guide_bounds, color);
+                        q.corner_radii = Corners::all(px(0.5));
+                        window.paint_quad(q);
+                    };
+                    // Subtle grid: three horizontal and three vertical guides, never a frame.
+                    for frac in [0.25_f32, 0.5, 0.75] {
+                        let gx = left + frac * (right - left);
+                        paint_guide(gx, top, gx + 1.0, bottom, grid);
+                    }
+                    for value in [0.0_f32, 0.5, 1.0] {
+                        let y_frac =
+                            (value - CURVE_GRAPH_Y_MIN) / (CURVE_GRAPH_Y_MAX - CURVE_GRAPH_Y_MIN);
+                        let gy = bottom - y_frac * (bottom - top);
+                        paint_guide(left, gy, right, gy + 1.0, grid);
+                    }
+
+                    // Fixed start/end dots.
+                    for (fx, fy) in [(0.0_f32, 0.0_f32), (1.0_f32, 1.0_f32)] {
+                        let (px_x, px_y) = curve_graph_point(bounds, fx, fy);
+                        let mut dot = fill(
+                            Bounds::new(
+                                point(px(px_x - 2.6), px(px_y - 2.6)),
+                                size(px(5.2), px(5.2)),
+                            ),
+                            accent,
+                        );
+                        dot.corner_radii = Corners::all(px(2.6));
+                        window.paint_quad(dot);
+                    }
+
+                    // Eased curve path.
+                    let samples = 64usize;
+                    let mut builder = PathBuilder::stroke(px(2.2));
+                    for i in 0..=samples {
+                        let t = i as f32 / samples as f32;
+                        let eased = curve.evaluate(t);
+                        let (px_x, px_y) = curve_graph_point(bounds, t, eased);
+                        if i == 0 {
+                            builder.move_to(point(px(px_x), px(px_y)));
+                        } else {
+                            builder.line_to(point(px(px_x), px(px_y)));
+                        }
+                    }
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, accent);
+                    }
+
+                    // Draggable control handles.
+                    for (hx, hy) in [(curve.x1, curve.y1), (curve.x2, curve.y2)] {
+                        let (px_x, px_y) = curve_graph_point(bounds, hx, hy);
+                        paint_concentric_knob(window, px_x, px_y, 7.4, 4.7, accent, is_dark);
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
+/// Interactive keyframe strip: markers are directly selectable and show timeline position.
+#[allow(clippy::too_many_arguments)]
+pub fn motion_keyframe_timeline(
+    id_prefix: &'static str,
+    node_key: &str,
+    width: f32,
+    keyframes: &[AnimationKeyframe],
+    selected: usize,
+    theme: &ResolvedTheme,
+    on_select: impl Fn(usize, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let track_bg = theme.recessed_fill;
+    let track_line = theme.slider_track;
+    let accent = theme.accent;
+    let knob = theme.knob_fill;
+    let shadows = theme.knob_shadows();
+    let callbacks = Rc::new(on_select);
+    let usable_w = (width - 28.0).max(20.0);
+    let mut timeline = div()
+        .relative()
+        .w(px(width))
+        .h(px(44.0))
+        .rounded(px(10.0))
+        .bg(track_bg)
+        .child(
+            div()
+                .absolute()
+                .left(px(14.0))
+                .top(px(20.0))
+                .w(px(usable_w))
+                .h(px(4.0))
+                .rounded(px(2.0))
+                .bg(track_line),
+        );
+    for (idx, kf) in keyframes.iter().enumerate() {
+        let frac = (kf.at_percent / 100.0).clamp(0.0, 1.0);
+        let cx = 14.0 + frac * usable_w;
+        let is_selected = idx == selected;
+        let dot_size = if is_selected { 16.0 } else { 12.0 };
+        let cb = Rc::clone(&callbacks);
+        let marker = div()
+            .id((SharedString::from(format!("{id_prefix}:{node_key}")), idx))
+            .absolute()
+            .left(px(cx - 13.0))
+            .top(px(9.0))
+            .w(px(26.0))
+            .h(px(26.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                cb(idx, window, cx);
+            })
+            .child(
+                div()
+                    .w(px(dot_size))
+                    .h(px(dot_size))
+                    .rounded_full()
+                    .bg(if is_selected { accent } else { knob })
+                    .shadow(shadows.clone()),
+            );
+        timeline = timeline.child(marker);
+    }
+    timeline
+}
+
 /// Computes slider fraction `[0, 1]` from a horizontal pointer coordinate inside `bounds`.
 pub fn slider_fraction_from_x(bounds: Bounds<Pixels>, pointer_x: Pixels) -> f64 {
     let pad_x = 9.0_f32;
     let left = f32::from(bounds.origin.x) + pad_x;
-    let right =
-        (f32::from(bounds.origin.x) + f32::from(bounds.size.width) - pad_x).max(left + 1.0);
+    let right = (f32::from(bounds.origin.x) + f32::from(bounds.size.width) - pad_x).max(left + 1.0);
     let x = f32::from(pointer_x);
     ((x - left) / (right - left)).clamp(0.0, 1.0) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graph_bounds() -> Bounds<Pixels> {
+        Bounds::new(point(px(0.0), px(0.0)), size(px(200.0), px(100.0)))
+    }
+
+    #[test]
+    fn curve_graph_maps_pointer_and_handles_consistently() {
+        let bounds = graph_bounds();
+        let (x, y) = curve_graph_value_from_pointer(
+            bounds,
+            px(100.0),
+            px(50.0),
+        );
+        assert!((x - 0.5).abs() < 0.01);
+        assert!((y - 0.65).abs() < 0.01);
+        let (hx, hy) = curve_graph_point(bounds, 0.0, CURVE_GRAPH_Y_MIN);
+        assert!((hx - 16.0).abs() < 0.01);
+        assert!((hy - 86.0).abs() < 0.01);
+        let (tx, ty) = curve_graph_point(bounds, 0.5, 1.0);
+        let (bx, by) = curve_graph_value_from_pointer(bounds, px(tx), px(ty));
+        assert!((bx - 0.5).abs() < 0.01);
+        assert!((by - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn nearest_curve_handle_picks_closest_control_point() {
+        let bounds = graph_bounds();
+        let (h1x, h1y) = curve_graph_point(bounds, 0.33, 1.0);
+        let (h2x, h2y) = curve_graph_point(bounds, 0.68, 1.0);
+        let curve = CubicBezier {
+            x1: 0.33,
+            y1: 1.0,
+            x2: 0.68,
+            y2: 1.0,
+        };
+        assert_eq!(
+            nearest_curve_handle(bounds, curve, point(px(h1x), px(h1y))),
+            0
+        );
+        assert_eq!(
+            nearest_curve_handle(bounds, curve, point(px(h2x + 4.0), px(h2y - 2.0))),
+            1
+        );
+    }
 }

@@ -8,14 +8,15 @@ use crate::motion::MotionStore;
 use crate::text_input::StudioTextInput;
 use crate::theme::{self, ResolvedTheme};
 use crate::widgets::{self, SegmentStyle};
-use refinel_core::ast::{LiteralValue, TokenCategory};
-use refinel_core::{
-    ColorPair, PropProvenance, RenderNode, ResolvedProp, ResolvedPropValue, RewriteOp,
-    TokensSnapshot,
-};
 use gpui::{
     AnyElement, Bounds, Entity, FontWeight, MouseButton, MouseDownEvent, Pixels, Point,
     ScrollHandle, SharedString, Window, div, prelude::*, px,
+};
+use refinel_core::ast::{LiteralValue, TokenCategory};
+use refinel_core::{
+    AnimationEasing, AnimationKeyframe, AnimationLoop, AnimationPreset, AnimationSpec, ColorPair,
+    CubicBezier, MAX_KEYFRAMES, MAX_OFFSET_PX, PropProvenance, RenderNode, ResolvedProp,
+    ResolvedPropValue, RewriteOp, TokensSnapshot, format_keyframes, parse_keyframes,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -49,6 +50,204 @@ impl TokenEditMode {
             ["この要素だけ変更", "共通設定を変更"]
         }
     }
+}
+
+/// Editable channels of a custom animation keyframe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyframeChannel {
+    Time,
+    Opacity,
+    X,
+    Y,
+}
+
+impl KeyframeChannel {
+    pub const ALL: [Self; 4] = [Self::Time, Self::Opacity, Self::X, Self::Y];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Time => "time",
+            Self::Opacity => "opacity",
+            Self::X => "x",
+            Self::Y => "y",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw {
+            "time" => Some(Self::Time),
+            "opacity" => Some(Self::Opacity),
+            "x" => Some(Self::X),
+            "y" => Some(Self::Y),
+            _ => None,
+        }
+    }
+
+    pub fn unit(self) -> &'static str {
+        match self {
+            Self::Time | Self::Opacity => "%",
+            Self::X | Self::Y => "pt",
+        }
+    }
+
+    pub fn slider_range(self) -> (f64, f64) {
+        match self {
+            Self::Time | Self::Opacity => (0.0, 100.0),
+            Self::X | Self::Y => (-200.0, 200.0),
+        }
+    }
+
+    pub fn value(self, keyframe: &AnimationKeyframe) -> f64 {
+        match self {
+            Self::Time => keyframe.at_percent as f64,
+            Self::Opacity => keyframe.opacity as f64 * 100.0,
+            Self::X => keyframe.x as f64,
+            Self::Y => keyframe.y as f64,
+        }
+    }
+}
+
+/// Default custom timeline used when a designer switches a node from no animation to custom.
+pub fn default_custom_keyframes() -> Vec<AnimationKeyframe> {
+    vec![
+        AnimationKeyframe::new(0.0, 0.0, 0.0, 16.0),
+        AnimationKeyframe::new(100.0, 1.0, 0.0, 0.0),
+    ]
+}
+
+/// Keeps selected index valid after a keyframe is removed or lists change.
+pub fn clamp_selected_keyframe(keyframes: &[AnimationKeyframe], selected: usize) -> usize {
+    if keyframes.is_empty() {
+        0
+    } else {
+        selected.min(keyframes.len() - 1)
+    }
+}
+
+/// Applies a UI value to one keyframe channel, returning the clamped value actually stored.
+pub fn update_keyframe_channel(
+    keyframes: &mut [AnimationKeyframe],
+    index: usize,
+    channel: KeyframeChannel,
+    raw: f64,
+) -> f64 {
+    if index >= keyframes.len() || !raw.is_finite() {
+        return 0.0;
+    }
+    match channel {
+        KeyframeChannel::Time => {
+            if index == 0 {
+                keyframes[0].at_percent = 0.0;
+                return 0.0;
+            }
+            if index + 1 == keyframes.len() {
+                let last = keyframes.len() - 1;
+                keyframes[last].at_percent = 100.0;
+                return 100.0;
+            }
+            let lower = (keyframes[index - 1].at_percent.round() + 1.0) as f64;
+            let upper = (keyframes[index + 1].at_percent.round() - 1.0) as f64;
+            if lower > upper {
+                return keyframes[index].at_percent as f64;
+            }
+            let clamped = raw.round().clamp(lower, upper);
+            keyframes[index].at_percent = clamped as f32;
+            clamped
+        }
+        KeyframeChannel::Opacity => {
+            let clamped = raw.round().clamp(0.0, 100.0);
+            keyframes[index].opacity = (clamped / 100.0) as f32;
+            clamped
+        }
+        KeyframeChannel::X => {
+            let clamped = raw
+                .round()
+                .clamp(-MAX_OFFSET_PX as f64, MAX_OFFSET_PX as f64);
+            keyframes[index].x = clamped as f32;
+            clamped
+        }
+        KeyframeChannel::Y => {
+            let clamped = raw
+                .round()
+                .clamp(-MAX_OFFSET_PX as f64, MAX_OFFSET_PX as f64);
+            keyframes[index].y = clamped as f32;
+            clamped
+        }
+    }
+}
+
+/// Inserts an interpolated keyframe at the midpoint of the segment next to the selection.
+pub fn insert_keyframe_at_midpoint(
+    keyframes: &[AnimationKeyframe],
+    selected: usize,
+) -> Option<(Vec<AnimationKeyframe>, usize)> {
+    if keyframes.len() < 2 || keyframes.len() >= MAX_KEYFRAMES {
+        return None;
+    }
+    let selected = clamp_selected_keyframe(keyframes, selected);
+    let (a_idx, b_idx, insert_idx) = if selected + 1 < keyframes.len() {
+        (selected, selected + 1, selected + 1)
+    } else {
+        (
+            keyframes.len() - 2,
+            keyframes.len() - 1,
+            keyframes.len() - 1,
+        )
+    };
+    let a = keyframes[a_idx];
+    let b = keyframes[b_idx];
+    let span = b.at_percent - a.at_percent;
+    if span < 2.0 {
+        return None;
+    }
+    let mid = ((a.at_percent + b.at_percent) * 0.5).round();
+    if mid <= a.at_percent + 0.5 || mid >= b.at_percent - 0.5 {
+        return None;
+    }
+    let frac = (mid - a.at_percent) / span;
+    let opacity_pct = ((a.opacity + (b.opacity - a.opacity) * frac) * 100.0)
+        .round()
+        .clamp(0.0, 100.0);
+    let x = (a.x + (b.x - a.x) * frac).round();
+    let y = (a.y + (b.y - a.y) * frac).round();
+    let inserted = AnimationKeyframe::new(
+        mid,
+        opacity_pct / 100.0,
+        x,
+        y,
+    );
+    let mut out = keyframes.to_vec();
+    out.insert(insert_idx, inserted);
+    Some((out, insert_idx))
+}
+
+/// Removes an internal keyframe; endpoints (0% and 100%) are always kept.
+pub fn remove_keyframe_at(
+    keyframes: &[AnimationKeyframe],
+    selected: usize,
+) -> Option<(Vec<AnimationKeyframe>, usize)> {
+    if keyframes.len() <= 2 || selected == 0 || selected + 1 >= keyframes.len() {
+        return None;
+    }
+    let mut out = keyframes.to_vec();
+    out.remove(selected);
+    let next_selected = selected.min(out.len() - 2);
+    Some((out, next_selected))
+}
+
+/// Input key for a custom keyframe field, e.g. `kf:title:1:opacity`.
+pub fn keyframe_input_key(node_id: &str, index: usize, channel: KeyframeChannel) -> String {
+    format!("kf:{node_id}:{index}:{}", channel.key())
+}
+
+/// Parses a keyframe input key into `(node_id, keyframe_index, channel)`.
+pub fn parse_keyframe_input_key(key: &str) -> Option<(String, usize, KeyframeChannel)> {
+    let rest = key.strip_prefix("kf:")?;
+    let (rest, channel_raw) = rest.rsplit_once(':')?;
+    let (node_id, index_raw) = rest.rsplit_once(':')?;
+    let index = index_raw.parse::<usize>().ok()?;
+    let channel = KeyframeChannel::from_key(channel_raw)?;
+    Some((node_id.to_string(), index, channel))
 }
 
 /// Inspector parameter categories displayed as Photoshop-style top tabs.
@@ -90,7 +289,9 @@ impl InspectorCategory {
             "layout" | "spacing" | "size" | "margin" | "レイアウト" | "余白" | "サイズ" => {
                 Some(Self::Layout)
             }
-            "motion" | "animation" | "animate" | "動き" | "アニメーション" => Some(Self::Motion),
+            "motion" | "animation" | "animate" | "動き" | "アニメーション" => {
+                Some(Self::Motion)
+            }
             _ => None,
         }
     }
@@ -98,11 +299,7 @@ impl InspectorCategory {
     pub fn for_kind(kind: &str) -> &'static [Self] {
         match kind {
             "text" | "button" | "text-field" => &Self::ALL,
-            "vstack" | "hstack" | "box" => &[
-                Self::Color,
-                Self::Layout,
-                Self::Motion,
-            ],
+            "vstack" | "hstack" | "box" => &[Self::Color, Self::Layout, Self::Motion],
             _ => &[],
         }
     }
@@ -120,7 +317,7 @@ impl InspectorCategory {
         match prop_name {
             "color" | "bg" => Self::Color,
             "radius" | "width" | "height" | "padding" | "margin" | "gap" => Self::Layout,
-            "animate" | "duration" | "delay" | "loop" | "easing" => Self::Motion,
+            "animate" | "duration" | "delay" | "loop" | "easing" | "keyframes" => Self::Motion,
             "align" => {
                 if matches!(kind, "text" | "text-field") {
                     Self::Text
@@ -147,6 +344,8 @@ pub struct InspectorUiState {
     pub font_drawer_scroll: ScrollHandle,
     pub icon_menu_open_key: Option<String>,
     pub icon_drawer_scroll: ScrollHandle,
+    /// Selected keyframe index for each node's custom motion timeline.
+    pub selected_keyframe: HashMap<String, usize>,
 }
 
 impl InspectorUiState {
@@ -156,9 +355,12 @@ impl InspectorUiState {
         selected_property: Option<&str>,
     ) {
         self.font_menu_open_key = None;
-        self.font_drawer_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        self.font_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         self.icon_menu_open_key = None;
-        self.icon_drawer_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        self.icon_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.selected_keyframe.clear();
         self.expanded_color_pickers.clear();
         self.hsv_cache.clear();
         self.color_last_synced_hex.clear();
@@ -174,7 +376,8 @@ impl InspectorUiState {
     pub fn set_category(&mut self, category: InspectorCategory) {
         self.active_category = category;
         self.font_menu_open_key = None;
-        self.font_drawer_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        self.font_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         self.expanded_color_pickers.clear();
     }
 
@@ -184,7 +387,24 @@ impl InspectorUiState {
         } else {
             self.icon_menu_open_key = Some(key.to_string());
         }
-        self.icon_drawer_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        self.icon_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+    }
+
+    pub fn selected_keyframe(&self, node_id: &str, len: usize) -> usize {
+        if len == 0 {
+            0
+        } else {
+            self.selected_keyframe
+                .get(node_id)
+                .copied()
+                .unwrap_or(0)
+                .min(len - 1)
+        }
+    }
+
+    pub fn set_selected_keyframe(&mut self, node_id: &str, index: usize) {
+        self.selected_keyframe.insert(node_id.to_string(), index);
     }
 
     pub fn expand_color_picker(&mut self, picker_key: impl Into<String>) {
@@ -202,7 +422,11 @@ impl InspectorUiState {
         }
     }
 
-    pub fn sync_color_picker_external(&mut self, picker_key: &str, current_hex: &str) -> (f32, f32, f32) {
+    pub fn sync_color_picker_external(
+        &mut self,
+        picker_key: &str,
+        current_hex: &str,
+    ) -> (f32, f32, f32) {
         let changed = self
             .color_last_synced_hex
             .get(picker_key)
@@ -245,6 +469,13 @@ pub enum SliderTarget {
         min: f64,
         max: f64,
     },
+    MotionKeyframe {
+        node_id: String,
+        keyframe_index: usize,
+        channel: KeyframeChannel,
+        min: f64,
+        max: f64,
+    },
 }
 
 /// HSV color picker drag targets handled at root window level.
@@ -283,6 +514,13 @@ pub struct InspectorCallbacks {
         Rc<dyn Fn(ColorTarget, Bounds<Pixels>, &MouseDownEvent, &mut Window, &mut gpui::App)>,
     pub on_start_hsv_hue_drag:
         Rc<dyn Fn(ColorTarget, Bounds<Pixels>, &MouseDownEvent, &mut Window, &mut gpui::App)>,
+    pub on_start_curve_drag:
+        Rc<dyn Fn(String, usize, Bounds<Pixels>, &MouseDownEvent, &mut Window, &mut gpui::App)>,
+    pub on_replay_animation: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_toggle_animation_pause: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_motion_select_keyframe: Rc<dyn Fn(String, usize, &mut Window, &mut gpui::App)>,
+    pub on_motion_update_keyframes:
+        Rc<dyn Fn(String, Vec<AnimationKeyframe>, Option<usize>, &mut Window, &mut gpui::App)>,
     pub on_send_node_ai: Rc<dyn Fn(String, String, &mut Window, &mut gpui::App)>,
     pub on_cancel_node_ai: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_clear_node_ai: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
@@ -309,6 +547,7 @@ pub fn render_inspector(
     theme: &ResolvedTheme,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
+    animation_paused: bool,
     presentation: InspectorPresentation,
     panel_width: f32,
     scroll_handle: &ScrollHandle,
@@ -341,12 +580,7 @@ pub fn render_inspector(
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
 
     // Header (drag grabber in Popover mode + node icon/name + presentation toggle + close)
-    root = root.child(render_header(
-        client,
-        theme,
-        is_popover,
-        callbacks,
-    ));
+    root = root.child(render_header(client, theme, is_popover, callbacks));
 
     let Some(snapshot) = client.snapshot.as_ref() else {
         return root
@@ -431,38 +665,54 @@ pub fn render_inspector(
         ));
     }
 
-    let is_root = client.is_root_node(&node.id);
-    let slots = category_prop_slots_for_node(node, active_category, is_root);
-    if slots.is_empty()
-        && !(active_category == InspectorCategory::Layout
-            && (node.kind == "vstack" || node.kind == "hstack"))
-    {
-        cards_inner = cards_inner.child(inspector_card(theme, card_outer_w, false, |d| {
-            d.child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_secondary)
-                    .child("編集項目なし"),
-            )
-        }));
+    if active_category == InspectorCategory::Motion {
+        cards_inner = cards_inner.child(render_motion_editor(
+            node,
+            client,
+            ui_state,
+            theme,
+            fonts,
+            motion,
+            card_outer_w,
+            card_inner_w,
+            animation_paused,
+            inputs,
+            callbacks,
+        ));
     } else {
-        for slot in &slots {
-            let focused = client.selected_property.as_deref() == Some(slot.name.as_str());
-            cards_inner = cards_inner.child(render_property_card(
-                node,
-                slot,
-                &snapshot.tokens,
-                client,
-                ui_state,
-                theme,
-                fonts,
-                motion,
-                card_outer_w,
-                card_inner_w,
-                focused,
-                inputs,
-                callbacks,
-            ));
+        let is_root = client.is_root_node(&node.id);
+        let slots = category_prop_slots_for_node(node, active_category, is_root);
+        if slots.is_empty()
+            && !(active_category == InspectorCategory::Layout
+                && (node.kind == "vstack" || node.kind == "hstack"))
+        {
+            cards_inner = cards_inner.child(inspector_card(theme, card_outer_w, false, |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_secondary)
+                        .child("編集項目なし"),
+                )
+            }));
+        } else {
+            for slot in &slots {
+                let focused = client.selected_property.as_deref() == Some(slot.name.as_str());
+                cards_inner = cards_inner.child(render_property_card(
+                    node,
+                    slot,
+                    &snapshot.tokens,
+                    client,
+                    ui_state,
+                    theme,
+                    fonts,
+                    motion,
+                    card_outer_w,
+                    card_inner_w,
+                    focused,
+                    inputs,
+                    callbacks,
+                ));
+            }
         }
     }
 
@@ -592,21 +842,19 @@ fn render_node_ai_footer(
 
         if error_text.is_some() && !client.ai_config.is_active_backend_configured() {
             let on_open_settings = Rc::clone(&callbacks.on_open_ai_settings);
-            status_card = status_card.child(
-                div().flex().flex_row().child(widgets::pill_button(
-                    "node_ai_open_settings",
-                    "接続設定を開く",
-                    Some(Icon::Settings),
-                    true,
-                    true,
-                    true,
-                    None,
-                    24.0,
-                    11.0,
-                    theme,
-                    move |window, cx| on_open_settings(window, cx),
-                )),
-            );
+            status_card = status_card.child(div().flex().flex_row().child(widgets::pill_button(
+                "node_ai_open_settings",
+                "接続設定を開く",
+                Some(Icon::Settings),
+                true,
+                true,
+                true,
+                None,
+                24.0,
+                11.0,
+                theme,
+                move |window, cx| on_open_settings(window, cx),
+            )));
         }
 
         footer = footer.child(status_card);
@@ -751,13 +999,13 @@ fn render_header(
         .overflow_hidden();
 
     if is_popover {
-        title_area = title_area.cursor_grab().on_mouse_down(
-            MouseButton::Left,
-            move |ev, window, cx| {
-                cx.stop_propagation();
-                on_drag_title(ev.position, window, cx);
-            },
-        );
+        title_area =
+            title_area
+                .cursor_grab()
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    cx.stop_propagation();
+                    on_drag_title(ev.position, window, cx);
+                });
     }
 
     if let Some(node) = client.selected_node() {
@@ -1173,18 +1421,20 @@ fn render_literal_editor(
             theme,
             callbacks,
         ),
-        "size" | "padding" | "margin" | "gap" | "radius" | "width" | "height" => render_numeric_editor(
-            node,
-            prop_name,
-            effective,
-            is_set_or_live,
-            tokens,
-            theme,
-            fonts,
-            card_inner_w,
-            inputs,
-            callbacks,
-        ),
+        "size" | "padding" | "margin" | "gap" | "radius" | "width" | "height" => {
+            render_numeric_editor(
+                node,
+                prop_name,
+                effective,
+                is_set_or_live,
+                tokens,
+                theme,
+                fonts,
+                card_inner_w,
+                inputs,
+                callbacks,
+            )
+        }
         "align" => render_keyword_pills(
             node,
             prop_name,
@@ -1195,12 +1445,9 @@ fn render_literal_editor(
             callbacks,
         ),
         _ => match effective {
-            ResolvedPropValue::String { .. } => render_literal_string_editor(
-                &node.id,
-                prop_name,
-                theme,
-                inputs,
-            ),
+            ResolvedPropValue::String { .. } => {
+                render_literal_string_editor(&node.id, prop_name, theme, inputs)
+            }
             ResolvedPropValue::Number { .. } => render_numeric_editor(
                 node,
                 prop_name,
@@ -1582,11 +1829,9 @@ fn render_font_editor(
                     })
                     .child(div().flex_1().min_w_0().truncate().child(font_name));
                 if selected {
-                    item = item.shadow(theme.pill_shadows()).child(lucide_icon(
-                        Icon::Check,
-                        12.0,
-                        fg,
-                    ));
+                    item =
+                        item.shadow(theme.pill_shadows())
+                            .child(lucide_icon(Icon::Check, 12.0, fg));
                 }
                 list = list.child(item);
             }
@@ -1763,41 +2008,41 @@ fn render_numeric_editor(
         );
     }
     if !is_auto {
+        let unit = if matches!(prop_name, "duration" | "delay") {
+            "ms"
+        } else {
+            "pt"
+        };
         num_box = num_box.child(
             div()
                 .text_size(px(10.5))
                 .text_color(theme.text_secondary)
-                .child("pt"),
+                .child(unit),
         );
     }
 
-    let mut col = div()
-        .flex()
-        .flex_col()
-        .gap(px(7.0))
-        .w_full()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(gap))
-                .w_full()
-                .child(widgets::swiftui_slider(
-                    format!("num_slider:{key}"),
-                    slider_w,
-                    clamped,
-                    min_v,
-                    max_v,
-                    None,
-                    is_set_or_live,
-                    theme,
-                    move |ev, bounds, window, cx| {
-                        on_drag(target.clone(), bounds, ev, window, cx);
-                    },
-                ))
-                .child(num_box),
-        );
+    let mut col = div().flex().flex_col().gap(px(7.0)).w_full().child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(gap))
+            .w_full()
+            .child(widgets::swiftui_slider(
+                format!("num_slider:{key}"),
+                slider_w,
+                clamped,
+                min_v,
+                max_v,
+                None,
+                is_set_or_live,
+                theme,
+                move |ev, bounds, window, cx| {
+                    on_drag(target.clone(), bounds, ev, window, cx);
+                },
+            ))
+            .child(num_box),
+    );
 
     if let Some(cat) = suggested_token_category(prop_name, tokens) {
         col = col.child(render_token_picker_strip(
@@ -1863,7 +2108,12 @@ fn render_icon_editor(
     } else {
         field = field.child(catalog_icon(&current, 18.0, theme.text_primary));
     }
-    field = field.child(div().flex_1().min_w_0().child(inputs.icon_search_input.clone()));
+    field = field.child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .child(inputs.icon_search_input.clone()),
+    );
     col = col.child(field);
 
     if is_open {
@@ -1913,7 +2163,12 @@ fn render_icon_editor(
             );
         } else {
             if start_row > 0 {
-                list = list.child(div().w_full().flex_shrink_0().h(px(start_row as f32 * row_step)));
+                list = list.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .h(px(start_row as f32 * row_step)),
+                );
             }
             for row_idx in start_row..end_row {
                 let mut row_el = div()
@@ -1982,9 +2237,12 @@ fn render_icon_editor(
                 list = list.child(row_el);
             }
             if end_row < total_rows {
-                list = list.child(div().w_full().flex_shrink_0().h(px(
-                    (total_rows - end_row) as f32 * row_step,
-                )));
+                list = list.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .h(px((total_rows - end_row) as f32 * row_step)),
+                );
             }
         }
         col = col.child(list);
@@ -2020,6 +2278,1052 @@ fn render_icon_editor(
     }
 
     col.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_motion_editor(
+    node: &RenderNode,
+    client: &StudioClientState,
+    ui_state: &InspectorUiState,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    _motion: &mut MotionStore,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    animation_paused: bool,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let edit_id = editable_node_id(node).to_string();
+    let ui_id = node.id.clone();
+    let props = client.effective_props(node);
+    let spec = AnimationSpec::from_resolved_props(&props);
+    let animate_raw = resolved_keyword(&props, "animate");
+    let raw_keyframes = props.get("keyframes").and_then(|v| match v {
+        ResolvedPropValue::String { value } => Some(value.as_str()),
+        _ => None,
+    });
+    let parsed_keyframes = raw_keyframes.and_then(|raw| parse_keyframes(raw).ok());
+    let is_custom = animate_raw.as_deref() == Some("custom")
+        || (animate_raw.is_none() && parsed_keyframes.is_some());
+    let current_preset = spec
+        .as_ref()
+        .and_then(|s| s.preset)
+        .or_else(|| animate_raw.as_deref().and_then(AnimationPreset::from_keyword));
+    let is_active = spec.is_some() || is_custom;
+    let custom_keyframes = if is_custom {
+        parsed_keyframes.unwrap_or_else(default_custom_keyframes)
+    } else {
+        Vec::new()
+    };
+    let selected_keyframe = ui_state.selected_keyframe(&ui_id, custom_keyframes.len());
+    let effective_duration = spec.as_ref().map(|s| s.duration_ms).unwrap_or_else(|| {
+        current_preset
+            .map(AnimationSpec::default_duration_ms)
+            .unwrap_or(refinel_core::animation::DEFAULT_DURATION_MS)
+    });
+    let effective_delay = spec.as_ref().map(|s| s.delay_ms).unwrap_or(0.0);
+    let default_loop = current_preset
+        .map(AnimationSpec::default_loop)
+        .unwrap_or(AnimationLoop::Once);
+    let current_loop = spec.as_ref().map(|s| s.loop_mode).unwrap_or(default_loop);
+    let easing_custom_selected = matches!(
+        props.get("easing"),
+        Some(ResolvedPropValue::String { .. })
+    );
+    let current_easing = match props.get("easing") {
+        Some(ResolvedPropValue::Keyword { value }) => AnimationEasing::from_keyword(value),
+        Some(ResolvedPropValue::String { .. }) => None,
+        _ => Some(AnimationEasing::EaseOut),
+    };
+    let current_curve = spec
+        .as_ref()
+        .map(|s| s.easing_curve())
+        .or_else(|| match props.get("easing") {
+            Some(ResolvedPropValue::String { value }) => CubicBezier::parse(value).ok(),
+            Some(ResolvedPropValue::Keyword { value }) => {
+                AnimationEasing::from_keyword(value).map(AnimationEasing::to_bezier)
+            }
+            _ => Some(AnimationEasing::EaseOut.to_bezier()),
+        })
+        .unwrap_or_else(|| AnimationEasing::EaseOut.to_bezier());
+    let easing_is_set = node.props.iter().any(|p| p.name == "easing");
+
+    let mut panel = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .w(px(card_outer_w))
+        .flex_shrink_0();
+
+    panel = panel.child(render_motion_preset_card(
+        node,
+        spec.as_ref(),
+        current_preset,
+        is_custom,
+        card_outer_w,
+        card_inner_w,
+        theme,
+        callbacks,
+    ));
+
+    if is_active {
+        panel = panel.child(render_motion_preview_card(
+            &edit_id,
+            animation_paused,
+            theme,
+            card_outer_w,
+            card_inner_w,
+            callbacks,
+        ));
+        if is_custom {
+            panel = panel.child(render_motion_keyframes_card(
+                &edit_id,
+                &ui_id,
+                &custom_keyframes,
+                selected_keyframe,
+                theme,
+                fonts,
+                card_outer_w,
+                card_inner_w,
+                inputs,
+                callbacks,
+            ));
+        }
+        panel = panel.child(render_motion_timing_card(
+            &edit_id,
+            &ui_id,
+            effective_duration,
+            effective_delay,
+            theme,
+            fonts,
+            card_outer_w,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ));
+        panel = panel.child(render_motion_easing_card(
+            &edit_id,
+            &ui_id,
+            easing_custom_selected,
+            current_easing,
+            current_curve,
+            easing_is_set,
+            theme,
+            card_outer_w,
+            card_inner_w,
+            callbacks,
+        ));
+        panel = panel.child(render_motion_loop_card(
+            &edit_id,
+            current_loop,
+            theme,
+            card_outer_w,
+            card_inner_w,
+            callbacks,
+        ));
+    }
+
+    panel.into_any_element()
+}
+
+fn resolved_keyword(props: &HashMap<String, ResolvedPropValue>, name: &str) -> Option<String> {
+    match props.get(name) {
+        Some(ResolvedPropValue::Keyword { value }) => {
+            Some(value.trim().trim_start_matches(':').to_ascii_lowercase())
+        }
+        Some(ResolvedPropValue::String { value }) if name == "animate" || name == "loop" => {
+            Some(value.trim().trim_start_matches(':').to_ascii_lowercase())
+        }
+        _ => None,
+    }
+}
+
+fn motion_card_title(title: &'static str, theme: &ResolvedTheme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .whitespace_nowrap()
+                .child(title),
+        )
+}
+
+/// Ops for selecting a built-in preset or removing the animation entirely.
+pub fn motion_preset_selection_ops(
+    edit_id: &str,
+    preset: Option<AnimationPreset>,
+    has_animate_prop: bool,
+    has_keyframes_prop: bool,
+) -> Vec<RewriteOp> {
+    let mut ops = Vec::new();
+    match preset {
+        None => {
+            if has_animate_prop {
+                ops.push(RewriteOp::RemoveNodeProp {
+                    node_id: edit_id.to_string(),
+                    prop: "animate".to_string(),
+                });
+            }
+            if has_keyframes_prop {
+                ops.push(RewriteOp::RemoveNodeProp {
+                    node_id: edit_id.to_string(),
+                    prop: "keyframes".to_string(),
+                });
+            }
+        }
+        Some(preset) => {
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: edit_id.to_string(),
+                prop: "animate".to_string(),
+                value: LiteralValue::Keyword(preset.keyword().to_string()),
+            });
+            if has_keyframes_prop {
+                ops.push(RewriteOp::RemoveNodeProp {
+                    node_id: edit_id.to_string(),
+                    prop: "keyframes".to_string(),
+                });
+            }
+        }
+    }
+    ops
+}
+
+/// Ops that convert a node's current motion (or a default entrance) into an editable custom timeline.
+pub fn motion_custom_conversion_ops(
+    edit_id: &str,
+    spec: Option<&AnimationSpec>,
+    has_duration_prop: bool,
+    has_loop_prop: bool,
+) -> Vec<RewriteOp> {
+    let source_keyframes = spec
+        .map(|s| s.timeline())
+        .unwrap_or_else(default_custom_keyframes);
+    let convert_duration = spec
+        .map(|s| s.duration_ms.round() as i64)
+        .unwrap_or(refinel_core::animation::DEFAULT_DURATION_MS as i64);
+    let convert_loop = spec.map(|s| s.loop_mode).unwrap_or(AnimationLoop::Once);
+    let mut ops = vec![
+        RewriteOp::SetNodePropLiteral {
+            node_id: edit_id.to_string(),
+            prop: "animate".to_string(),
+            value: LiteralValue::Keyword("custom".to_string()),
+        },
+        RewriteOp::SetNodePropLiteral {
+            node_id: edit_id.to_string(),
+            prop: "keyframes".to_string(),
+            value: LiteralValue::Str(format_keyframes(&source_keyframes)),
+        },
+    ];
+    if !has_duration_prop {
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: edit_id.to_string(),
+            prop: "duration".to_string(),
+            value: LiteralValue::Int(convert_duration),
+        });
+    }
+    if !has_loop_prop {
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: edit_id.to_string(),
+            prop: "loop".to_string(),
+            value: LiteralValue::Keyword(convert_loop.keyword().to_string()),
+        });
+    }
+    ops
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_motion_preset_card(
+    node: &RenderNode,
+    spec: Option<&AnimationSpec>,
+    current_preset: Option<AnimationPreset>,
+    is_custom: bool,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    theme: &ResolvedTheme,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let edit_id = editable_node_id(node).to_string();
+    let ui_id = node.id.clone();
+    let has_animate_prop = node.props.iter().any(|p| p.name == "animate");
+    let has_keyframes_prop = node.props.iter().any(|p| p.name == "keyframes");
+    let options: [(&str, &str, Icon); 10] = [
+        ("none", "なし", Icon::CloseX),
+        ("fade-in", "フェードイン", Icon::Sparkles),
+        ("slide-up", "下から", Icon::ArrowUp),
+        ("slide-down", "上から", Icon::ChevronDown),
+        ("slide-left", "右から", Icon::ArrowRight),
+        ("slide-right", "左から", Icon::ChevronRight),
+        ("pulse", "脈動", Icon::Sparkles),
+        ("float", "ふわふわ", Icon::ArrowUp),
+        ("bounce", "弾む", Icon::ArrowUp),
+        ("shake", "揺れる", Icon::Refresh),
+    ];
+    let mut grid = div().flex().flex_row().flex_wrap().gap(px(5.0)).w_full();
+    let cols = 2usize;
+    let cell_gap = 5.0_f32;
+    for (idx, (value, label, icon)) in options.iter().enumerate() {
+        let selected = if *value == "none" {
+            !is_custom && current_preset.is_none() && spec.is_none()
+        } else {
+            !is_custom && current_preset.map(|p| p.keyword()) == Some(*value)
+        };
+        let on_commit = Rc::clone(&callbacks.on_commit_ops);
+        let preset_choice = if *value == "none" {
+            None
+        } else {
+            AnimationPreset::from_keyword(value)
+        };
+        let ops = motion_preset_selection_ops(
+            &edit_id,
+            preset_choice,
+            has_animate_prop,
+            has_keyframes_prop,
+        );
+        grid = grid.child(widgets::pill_button(
+            format!("anim_preset:{ui_id}:{value}"),
+            *label,
+            Some(*icon),
+            selected,
+            true,
+            false,
+            Some(cell_inner_width(card_inner_w, cols, cell_gap, idx)),
+            27.0,
+            11.0,
+            theme,
+            move |window, cx| {
+                if !ops.is_empty() {
+                    on_commit(ops.clone(), window, cx);
+                }
+            },
+        ));
+    }
+
+    // Converting from a preset keeps its keyframes, duration, and loop so fine-tuning starts
+    // from what the designer already sees.
+    let conversion_ops = motion_custom_conversion_ops(
+        &edit_id,
+        spec,
+        node.props.iter().any(|p| p.name == "duration"),
+        node.props.iter().any(|p| p.name == "loop"),
+    );
+    let on_commit_custom = Rc::clone(&callbacks.on_commit_ops);
+    let already_custom = is_custom;
+    let custom_button = widgets::pill_button(
+        format!("anim_preset:{ui_id}:custom"),
+        "カスタム",
+        Some(Icon::Edit),
+        is_custom,
+        true,
+        false,
+        Some(card_inner_w),
+        29.0,
+        11.5,
+        theme,
+        move |window, cx| {
+            if already_custom {
+                return;
+            }
+            on_commit_custom(conversion_ops.clone(), window, cx);
+        },
+    );
+
+    inspector_card(theme, card_outer_w, false, |card| {
+        card.child(motion_card_title("アニメーション", theme))
+            .child(grid)
+            .child(custom_button)
+    })
+}
+
+fn render_motion_preview_card(
+    edit_id: &str,
+    animation_paused: bool,
+    theme: &ResolvedTheme,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let on_replay = Rc::clone(&callbacks.on_replay_animation);
+    let replay_id = edit_id.to_string();
+    let on_pause = Rc::clone(&callbacks.on_toggle_animation_pause);
+    let btn_w = cell_inner_width(card_inner_w, 2, 6.0, 0);
+    inspector_card(theme, card_outer_w, false, |card| {
+        card.child(motion_card_title("プレビュー", theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .w_full()
+                    .child(widgets::pill_button(
+                        format!("motion_replay:{edit_id}"),
+                        "再生",
+                        Some(Icon::Play),
+                        false,
+                        true,
+                        true,
+                        Some(btn_w),
+                        29.0,
+                        11.5,
+                        theme,
+                        move |window, cx| {
+                            on_replay(replay_id.clone(), window, cx);
+                        },
+                    ))
+                    .child(widgets::pill_button(
+                        format!("motion_pause:{edit_id}"),
+                        if animation_paused { "再開" } else { "一時停止" },
+                        Some(if animation_paused { Icon::Play } else { Icon::Pause }),
+                        false,
+                        true,
+                        true,
+                        Some(btn_w),
+                        29.0,
+                        11.5,
+                        theme,
+                        move |window, cx| {
+                            on_pause(window, cx);
+                        },
+                    )),
+            )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_motion_timing_card(
+    edit_id: &str,
+    ui_id: &str,
+    duration_ms: f32,
+    delay_ms: f32,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let mono = fonts.mono();
+    let duration_key = format!("num:{ui_id}:duration");
+    let delay_key = format!("num:{ui_id}:delay");
+    let duration_entity = inputs.entities.get(&duration_key);
+    let delay_entity = inputs.entities.get(&delay_key);
+    let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
+    let duration_drag: Rc<dyn Fn(&MouseDownEvent, Bounds<Pixels>, &mut Window, &mut gpui::App)> = {
+        let on_drag = Rc::clone(&on_drag);
+        let target = SliderTarget::NodeNumber {
+            node_id: edit_id.to_string(),
+            prop: "duration".to_string(),
+            min: 50.0,
+            max: 5000.0,
+        };
+        Rc::new(move |ev, bounds, window, cx| {
+            on_drag(target.clone(), bounds, ev, window, cx);
+        })
+    };
+    let delay_drag: Rc<dyn Fn(&MouseDownEvent, Bounds<Pixels>, &mut Window, &mut gpui::App)> = {
+        let target = SliderTarget::NodeNumber {
+            node_id: edit_id.to_string(),
+            prop: "delay".to_string(),
+            min: 0.0,
+            max: 3000.0,
+        };
+        Rc::new(move |ev, bounds, window, cx| {
+            on_drag(target.clone(), bounds, ev, window, cx);
+        })
+    };
+    inspector_card(theme, card_outer_w, false, |card| {
+        card.child(motion_card_title("タイミング", theme))
+            .child(render_motion_channel_row(
+                format!("motion_duration:{ui_id}"),
+                "時間",
+                duration_ms.clamp(50.0, 5000.0) as f64,
+                50.0,
+                5000.0,
+                "ms",
+                duration_entity,
+                None,
+                mono.clone(),
+                card_inner_w,
+                theme,
+                duration_drag,
+            ))
+            .child(render_motion_channel_row(
+                format!("motion_delay:{ui_id}"),
+                "開始まで",
+                delay_ms.clamp(0.0, 3000.0) as f64,
+                0.0,
+                3000.0,
+                "ms",
+                delay_entity,
+                None,
+                mono,
+                card_inner_w,
+                theme,
+                delay_drag,
+            ))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_motion_easing_card(
+    edit_id: &str,
+    ui_id: &str,
+    custom_selected: bool,
+    current_easing: Option<AnimationEasing>,
+    current_curve: CubicBezier,
+    easing_is_set: bool,
+    theme: &ResolvedTheme,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let options: [(&str, &str, AnimationEasing); 5] = [
+        ("linear", "一定", AnimationEasing::Linear),
+        ("ease-in", "ゆっくり開始", AnimationEasing::EaseIn),
+        ("ease-out", "ゆっくり停止", AnimationEasing::EaseOut),
+        ("ease-in-out", "なめらか", AnimationEasing::EaseInOut),
+        ("spring", "バネ", AnimationEasing::Spring),
+    ];
+    let cols = 3usize;
+    let gap = 5.0_f32;
+    let mut grid = div().flex().flex_row().flex_wrap().gap(px(gap)).w_full();
+    for (idx, (value, label, easing)) in options.iter().enumerate() {
+        let selected = !custom_selected && current_easing == Some(*easing);
+        let on_commit = Rc::clone(&callbacks.on_commit_ops);
+        let nid = edit_id.to_string();
+        let ref_val = value.to_string();
+        grid = grid.child(widgets::pill_button(
+            format!("anim_easing:{ui_id}:{value}"),
+            *label,
+            None,
+            selected,
+            true,
+            false,
+            Some(cell_inner_width(card_inner_w, cols, gap, idx)),
+            27.0,
+            11.0,
+            theme,
+            move |window, cx| {
+                on_commit(
+                    vec![RewriteOp::SetNodePropLiteral {
+                        node_id: nid.clone(),
+                        prop: "easing".to_string(),
+                        value: LiteralValue::Keyword(ref_val.clone()),
+                    }],
+                    window,
+                    cx,
+                );
+            },
+        ));
+    }
+    let custom_encoded = current_curve.encode();
+    let on_commit_custom = Rc::clone(&callbacks.on_commit_ops);
+    let custom_nid = edit_id.to_string();
+    let custom_already = custom_selected;
+    grid = grid.child(widgets::pill_button(
+        format!("anim_easing:{ui_id}:custom"),
+        "カスタム",
+        None,
+        custom_selected,
+        true,
+        false,
+        Some(cell_inner_width(card_inner_w, cols, gap, 5)),
+        27.0,
+        11.0,
+        theme,
+        move |window, cx| {
+            if custom_already {
+                return;
+            }
+            on_commit_custom(
+                vec![RewriteOp::SetNodePropLiteral {
+                    node_id: custom_nid.clone(),
+                    prop: "easing".to_string(),
+                    value: LiteralValue::Str(custom_encoded.clone()),
+                }],
+                window,
+                cx,
+            );
+        },
+    ));
+
+    let on_curve = Rc::clone(&callbacks.on_start_curve_drag);
+    let curve_node = edit_id.to_string();
+    let graph = widgets::motion_curve_graph(
+        format!("motion_curve:{ui_id}"),
+        card_inner_w,
+        112.0,
+        current_curve,
+        theme,
+        move |handle, bounds, ev, window, cx| {
+            on_curve(curve_node.clone(), handle, bounds, ev, window, cx);
+        },
+    );
+
+    let reset_btn = if easing_is_set {
+        let on_commit = Rc::clone(&callbacks.on_commit_ops);
+        let nid = edit_id.to_string();
+        Some(widgets::icon_circle_button(
+            format!("motion_easing_reset:{ui_id}"),
+            Icon::RotateCcw,
+            24.0,
+            false,
+            true,
+            theme,
+            move |window, cx| {
+                on_commit(
+                    vec![RewriteOp::RemoveNodeProp {
+                        node_id: nid.clone(),
+                        prop: "easing".to_string(),
+                    }],
+                    window,
+                    cx,
+                );
+            },
+        ))
+    } else {
+        None
+    };
+
+    inspector_card(theme, card_outer_w, false, |card| {
+        let mut header = motion_card_title("動きの緩急", theme);
+        if let Some(reset) = reset_btn {
+            header = header.child(reset);
+        }
+        card.child(header).child(grid).child(graph)
+    })
+}
+
+fn render_motion_loop_card(
+    edit_id: &str,
+    current_loop: AnimationLoop,
+    theme: &ResolvedTheme,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let options: [(&str, &str, AnimationLoop); 3] = [
+        ("once", "1回", AnimationLoop::Once),
+        ("infinite", "繰り返す", AnimationLoop::Infinite),
+        ("alternate", "往復", AnimationLoop::Alternate),
+    ];
+    let cols = 3usize;
+    let gap = 5.0_f32;
+    let mut row = div().flex().flex_row().gap(px(gap)).w_full();
+    for (idx, (value, label, mode)) in options.iter().enumerate() {
+        let selected = current_loop == *mode;
+        let on_commit = Rc::clone(&callbacks.on_commit_ops);
+        let nid = edit_id.to_string();
+        let ref_val = value.to_string();
+        row = row.child(widgets::pill_button(
+            format!("anim_loop:{nid}:{value}"),
+            *label,
+            None,
+            selected,
+            true,
+            false,
+            Some(cell_inner_width(card_inner_w, cols, gap, idx)),
+            27.0,
+            11.0,
+            theme,
+            move |window, cx| {
+                on_commit(
+                    vec![RewriteOp::SetNodePropLiteral {
+                        node_id: nid.clone(),
+                        prop: "loop".to_string(),
+                        value: LiteralValue::Keyword(ref_val.clone()),
+                    }],
+                    window,
+                    cx,
+                );
+            },
+        ));
+    }
+    inspector_card(theme, card_outer_w, false, |card| {
+        card.child(motion_card_title("繰り返し", theme)).child(row)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_motion_keyframes_card(
+    edit_id: &str,
+    ui_id: &str,
+    keyframes: &[AnimationKeyframe],
+    selected: usize,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let selected = clamp_selected_keyframe(keyframes, selected);
+    let len = keyframes.len();
+    let add_payload = insert_keyframe_at_midpoint(keyframes, selected);
+    let remove_payload = remove_keyframe_at(keyframes, selected);
+    let can_add = add_payload.is_some();
+    let can_remove = remove_payload.is_some();
+    let on_update = Rc::clone(&callbacks.on_motion_update_keyframes);
+    let on_update_remove = Rc::clone(&on_update);
+    let update_id_add = edit_id.to_string();
+    let update_id_remove = edit_id.to_string();
+    let add_button = widgets::pill_button(
+        format!("motion_kf_add:{ui_id}"),
+        "追加",
+        None,
+        false,
+        can_add,
+        true,
+        None,
+        24.0,
+        10.5,
+        theme,
+        move |window, cx| {
+            if let Some((next, next_selected)) = add_payload.clone() {
+                on_update(update_id_add.clone(), next, Some(next_selected), window, cx);
+            }
+        },
+    );
+    let remove_button = widgets::pill_button(
+        format!("motion_kf_remove:{ui_id}"),
+        "削除",
+        None,
+        false,
+        can_remove,
+        true,
+        None,
+        24.0,
+        10.5,
+        theme,
+        move |window, cx| {
+            if let Some((next, next_selected)) = remove_payload.clone() {
+                on_update_remove(
+                    update_id_remove.clone(),
+                    next,
+                    Some(next_selected),
+                    window,
+                    cx,
+                );
+            }
+        },
+    );
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .whitespace_nowrap()
+                        .child("キーフレーム"),
+                )
+                .child(widgets::neutral_badge_pill(
+                    format!("{} / {}", selected + 1, len),
+                    false,
+                    theme,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(add_button)
+                .child(remove_button),
+        );
+
+    let on_select = Rc::clone(&callbacks.on_motion_select_keyframe);
+    let select_ui_id = ui_id.to_string();
+    let timeline = widgets::motion_keyframe_timeline(
+        "motion_kf_track",
+        ui_id,
+        card_inner_w,
+        keyframes,
+        selected,
+        theme,
+        move |idx, window, cx| {
+            on_select(select_ui_id.clone(), idx, window, cx);
+        },
+    );
+
+    let selected_kf = keyframes[selected];
+    let mono = fonts.mono();
+    let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
+    let make_channel_drag = |channel: KeyframeChannel,
+                             index: usize,
+                             min: f64,
+                             max: f64|
+     -> Rc<dyn Fn(&MouseDownEvent, Bounds<Pixels>, &mut Window, &mut gpui::App)> {
+        let on_drag = Rc::clone(&on_drag);
+        let target = SliderTarget::MotionKeyframe {
+            node_id: edit_id.to_string(),
+            keyframe_index: index,
+            channel,
+            min,
+            max,
+        };
+        Rc::new(move |ev, bounds, window, cx| {
+            on_drag(target.clone(), bounds, ev, window, cx);
+        })
+    };
+
+    let mut card_col = div().flex().flex_col().gap(px(6.0)).w_full();
+    // Endpoints stay anchored at 0% / 100%; only internal keyframes expose an editable position row.
+    if selected > 0 && selected + 1 < len {
+        let time_min = (keyframes[selected - 1].at_percent.round() + 1.0) as f64;
+        let time_max = (keyframes[selected + 1].at_percent.round() - 1.0) as f64;
+        if time_min <= time_max {
+            let time_key = keyframe_input_key(ui_id, selected, KeyframeChannel::Time);
+            let time_entity = inputs.entities.get(&time_key);
+            let time_value = (selected_kf.at_percent as f64).clamp(time_min, time_max);
+            card_col = card_col.child(render_motion_channel_row(
+                format!("motion_kf_time:{ui_id}"),
+                "位置",
+                time_value,
+                time_min,
+                time_max,
+                "%",
+                time_entity,
+                Some(format_number(time_value)),
+                mono.clone(),
+                card_inner_w,
+                theme,
+                make_channel_drag(KeyframeChannel::Time, selected, time_min, time_max),
+            ));
+        }
+    }
+    for (channel, label) in [
+        (KeyframeChannel::Opacity, "不透明度"),
+        (KeyframeChannel::X, "横移動"),
+        (KeyframeChannel::Y, "縦移動"),
+    ] {
+        let (target_min, target_max) = channel.slider_range();
+        let value = channel.value(&selected_kf);
+        let key = keyframe_input_key(ui_id, selected, channel);
+        let entity = inputs.entities.get(&key);
+        card_col = card_col.child(render_motion_channel_row(
+            format!("motion_kf_{}:{ui_id}:{selected}", channel.key()),
+            label,
+            value.clamp(target_min, target_max),
+            target_min,
+            target_max,
+            channel.unit(),
+            entity,
+            Some(format_number(value)),
+            mono.clone(),
+            card_inner_w,
+            theme,
+            make_channel_drag(channel, selected, target_min, target_max),
+        ));
+    }
+
+    inspector_card(theme, card_outer_w, false, |card| {
+        card.child(header).child(timeline).child(card_col)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_motion_channel_row(
+    id: String,
+    label: &'static str,
+    value: f64,
+    min: f64,
+    max: f64,
+    unit: &'static str,
+    input_entity: Option<&Entity<StudioTextInput>>,
+    fallback_text: Option<String>,
+    mono: SharedString,
+    row_width: f32,
+    theme: &ResolvedTheme,
+    on_start_drag: Rc<dyn Fn(&MouseDownEvent, Bounds<Pixels>, &mut Window, &mut gpui::App)>,
+) -> AnyElement {
+    let label_w = 54.0_f32;
+    let box_w = 58.0_f32;
+    let unit_w = 18.0_f32;
+    let slider_w = (row_width - label_w - box_w - unit_w - 22.0).max(64.0);
+    let num_box = if let Some(entity) = input_entity {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .w(px(box_w))
+            .h(px(26.0))
+            .px(px(6.0))
+            .rounded(px(7.0))
+            .bg(theme.recessed_fill)
+            .flex_shrink_0()
+            .child(div().flex_1().min_w_0().child(entity.clone()))
+    } else {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .w(px(box_w))
+            .h(px(26.0))
+            .px(px(6.0))
+            .rounded(px(7.0))
+            .bg(theme.recessed_fill)
+            .flex_shrink_0()
+            .child(
+                div()
+                    .font_family(mono)
+                    .text_size(px(11.5))
+                    .text_color(theme.text_primary)
+                    .child(fallback_text.unwrap_or_else(|| format_number(value))),
+            )
+    };
+    div()
+        .id(SharedString::from(format!("motion_row:{id}")))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .w_full()
+        .min_h(px(26.0))
+        .child(
+            div()
+                .w(px(label_w))
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .text_color(theme.text_secondary)
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .child(widgets::swiftui_slider(
+            format!("motion_slider:{id}"),
+            slider_w,
+            value.clamp(min, max),
+            min,
+            max,
+            None,
+            true,
+            theme,
+            move |ev, bounds, window, cx| {
+                on_start_drag(ev, bounds, window, cx);
+            },
+        ))
+        .child(num_box)
+        .child(
+            div()
+                .w(px(unit_w))
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .text_color(theme.text_secondary)
+                .child(unit),
+        )
+        .into_any_element()
+}
+
+/// Builds keyframe input specs for the Motion tab's custom timeline.
+fn collect_motion_input_specs(
+    client: &StudioClientState,
+    node: &RenderNode,
+    ui_state: &InspectorUiState,
+    specs: &mut Vec<InspectorInputSpec>,
+) {
+    let props = client.effective_props(node);
+    let spec = AnimationSpec::from_resolved_props(&props);
+    let animate_raw = resolved_keyword(&props, "animate");
+    let parsed_keyframes = props.get("keyframes").and_then(|v| match v {
+        ResolvedPropValue::String { value } => parse_keyframes(value).ok(),
+        _ => None,
+    });
+    let is_custom = animate_raw.as_deref() == Some("custom")
+        || (animate_raw.is_none() && parsed_keyframes.is_some());
+    let current_preset = spec
+        .as_ref()
+        .and_then(|s| s.preset)
+        .or_else(|| animate_raw.as_deref().and_then(AnimationPreset::from_keyword));
+    let is_active = spec.is_some() || is_custom;
+    if !is_active {
+        return;
+    }
+    let duration_default = spec.as_ref().map(|s| s.duration_ms).unwrap_or_else(|| {
+        current_preset
+            .map(AnimationSpec::default_duration_ms)
+            .unwrap_or(refinel_core::animation::DEFAULT_DURATION_MS)
+    });
+    for (prop, default_value) in [("duration", duration_default), ("delay", 0.0_f32)] {
+        let is_set_or_live = props.contains_key(prop);
+        let value = match prop {
+            "duration" => spec.as_ref().map(|s| s.duration_ms).unwrap_or(default_value),
+            _ => spec.as_ref().map(|s| s.delay_ms).unwrap_or(default_value),
+        };
+        specs.push(InspectorInputSpec {
+            key: format!("num:{}:{prop}", node.id),
+            initial_value: if is_set_or_live {
+                format_number(value as f64)
+            } else {
+                String::new()
+            },
+            placeholder: format_number(default_value as f64),
+            monospace: true,
+            align_right: true,
+            sync_from_external: true,
+            multiline: false,
+            max_lines: 1,
+        });
+    }
+    if !is_custom {
+        return;
+    }
+    let keyframes = parsed_keyframes.unwrap_or_else(default_custom_keyframes);
+    let selected = ui_state.selected_keyframe(&node.id, keyframes.len());
+    let kf = keyframes[selected];
+    let time_is_internal = selected > 0 && selected + 1 < keyframes.len();
+    if time_is_internal {
+        let time_min = keyframes[selected - 1].at_percent.round() + 1.0;
+        let time_max = keyframes[selected + 1].at_percent.round() - 1.0;
+        if time_min <= time_max {
+            specs.push(InspectorInputSpec {
+                key: keyframe_input_key(&node.id, selected, KeyframeChannel::Time),
+                initial_value: format_number(kf.at_percent as f64),
+                placeholder: String::new(),
+                monospace: true,
+                align_right: true,
+                sync_from_external: true,
+                multiline: false,
+                max_lines: 1,
+            });
+        }
+    }
+    for channel in [
+        KeyframeChannel::Opacity,
+        KeyframeChannel::X,
+        KeyframeChannel::Y,
+    ] {
+        specs.push(InspectorInputSpec {
+            key: keyframe_input_key(&node.id, selected, channel),
+            initial_value: format_number(channel.value(&kf)),
+            placeholder: String::new(),
+            monospace: true,
+            align_right: true,
+            sync_from_external: true,
+            multiline: false,
+            max_lines: 1,
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2119,9 +3423,10 @@ fn render_animation_preset_editor(
 }
 
 fn cell_inner_width(card_inner_w: f32, cols: usize, gap: f32, _idx: usize) -> f32 {
-    ((card_inner_w - gap * (cols as f32 - 1.0)) / cols as f32).floor().max(58.0)
+    ((card_inner_w - gap * (cols as f32 - 1.0)) / cols as f32)
+        .floor()
+        .max(58.0)
 }
-
 
 #[allow(clippy::too_many_arguments)]
 fn render_literal_color_editor(
@@ -2285,7 +3590,12 @@ fn render_inline_color_picker(
                 .child(swatch_el),
         );
 
-    let mut col = div().flex().flex_col().gap(px(7.0)).w_full().child(trigger_row);
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap(px(7.0))
+        .w_full()
+        .child(trigger_row);
 
     if !is_expanded {
         return col.into_any_element();
@@ -2444,11 +3754,7 @@ fn render_token_editor(
                                 theme,
                             ))
                             .child(color_pair_preview_pill(
-                                "Dark",
-                                &pair.dark,
-                                is_dark,
-                                fonts,
-                                theme,
+                                "Dark", &pair.dark, is_dark, fonts, theme,
                             )),
                     );
             } else if let Some(cat) = parse_token_category(category) {
@@ -3023,6 +4329,7 @@ fn color_pair_preview_pill(
 
 /// Collects desired text-input descriptors needed by the currently selected node in the Inspector,
 /// so `StudioView` can keep GPUI `Entity<StudioTextInput>` instances up to date.
+#[derive(Debug, Clone)]
 pub struct InspectorInputSpec {
     pub key: String,
     pub initial_value: String,
@@ -3045,6 +4352,10 @@ pub fn collect_inspector_input_specs(
     };
 
     let active_cat = ui_state.active_category.resolve_for_kind(&node.kind);
+    if active_cat == InspectorCategory::Motion {
+        collect_motion_input_specs(client, node, ui_state, &mut specs);
+        return specs;
+    }
     let is_root = client.is_root_node(&node.id);
     for slot in category_prop_slots_for_node(node, active_cat, is_root) {
         let has_live = live_override_value(client, node, &slot.name).is_some();
@@ -3092,8 +4403,16 @@ pub fn collect_inspector_input_specs(
                     };
                     specs.push(InspectorInputSpec {
                         key: format!("num:{}:{}", node.id, slot.name),
-                        initial_value: if is_set_or_live { val_str } else { String::new() },
-                        placeholder: if slot.name == "duration" { "340".to_string() } else { "0".to_string() },
+                        initial_value: if is_set_or_live {
+                            val_str
+                        } else {
+                            String::new()
+                        },
+                        placeholder: if slot.name == "duration" {
+                            "340".to_string()
+                        } else {
+                            "0".to_string()
+                        },
                         monospace: true,
                         align_right: true,
                         sync_from_external: true,
@@ -3323,21 +4642,24 @@ fn standard_category_props(kind: &str, category: InspectorCategory) -> &'static 
     match (kind, category) {
         ("text", InspectorCategory::Text) => &["value", "font", "weight", "size", "align", "icon"],
         ("button", InspectorCategory::Text) => &["label", "font", "weight", "size", "icon"],
-        ("text-field", InspectorCategory::Text) => &["placeholder", "font", "weight", "size", "align"],
+        ("text-field", InspectorCategory::Text) => {
+            &["placeholder", "font", "weight", "size", "align"]
+        }
         ("text" | "button" | "text-field", InspectorCategory::Color) => &["color", "bg"],
         ("vstack" | "hstack" | "box", InspectorCategory::Color) => &["bg"],
-        ("vstack" | "hstack", InspectorCategory::Layout) => {
-            &["gap", "padding", "margin", "align", "radius", "width", "height"]
-        }
+        ("vstack" | "hstack", InspectorCategory::Layout) => &[
+            "gap", "padding", "margin", "align", "radius", "width", "height",
+        ],
         ("box", InspectorCategory::Layout) => {
             &["padding", "margin", "align", "radius", "width", "height"]
         }
         ("text" | "button" | "text-field", InspectorCategory::Layout) => {
             &["padding", "margin", "radius", "width", "height"]
         }
-        ("vstack" | "hstack" | "box" | "text" | "button" | "text-field", InspectorCategory::Motion) => {
-            &["animate", "duration", "delay", "easing", "loop"]
-        }
+        (
+            "vstack" | "hstack" | "box" | "text" | "button" | "text-field",
+            InspectorCategory::Motion,
+        ) => &["animate", "duration", "delay", "easing", "loop"],
         _ => &[],
     }
 }
@@ -3509,8 +4831,8 @@ fn slider_range(prop_name: &str) -> (f64, f64) {
         "padding" | "margin" | "gap" => (0.0, 64.0),
         "radius" => (0.0, 40.0),
         "width" | "height" => (0.0, 400.0),
-        "duration" => (80.0, 3000.0),
-        "delay" => (0.0, 1500.0),
+        "duration" => (50.0, 5000.0),
+        "delay" => (0.0, 3000.0),
         _ => (0.0, 100.0),
     }
 }
@@ -3611,18 +4933,27 @@ mod tests {
             .into_iter()
             .map(|s| s.name)
             .collect();
-        assert_eq!(text_slots, vec!["value", "font", "weight", "size", "align", "icon"]);
+        assert_eq!(
+            text_slots,
+            vec!["value", "font", "weight", "size", "align", "icon"]
+        );
 
         let color_slots = category_prop_slots(&node, InspectorCategory::Color);
         assert_eq!(
-            color_slots.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            color_slots
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
             vec!["color", "bg"]
         );
         assert!(color_slots.iter().all(|s| s.prop.is_none()));
 
         let layout_slots = category_prop_slots(&node, InspectorCategory::Layout);
         assert_eq!(
-            layout_slots.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            layout_slots
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
             vec!["padding", "margin", "radius", "width", "height"]
         );
     }
@@ -4093,6 +5424,261 @@ mod tests {
                 .any(|s| s.key == "hex:detach_color:sample_button:bg")
         );
     }
+
+    #[test]
+    fn keyframe_helpers_insert_remove_interpolate_and_clamp() {
+        let kfs = parse_keyframes("0% opacity=0 y=20; 100% opacity=100 y=0").unwrap();
+        let (inserted, idx) = insert_keyframe_at_midpoint(&kfs, 0).expect("room for midpoint");
+        assert_eq!(idx, 1);
+        assert_eq!(inserted.len(), 3);
+        assert!((inserted[1].at_percent - 50.0).abs() < 0.01);
+        assert!((inserted[1].opacity - 0.5).abs() < 0.01);
+        assert!((inserted[1].y - 10.0).abs() < 0.01);
+
+        let mut edited = inserted.clone();
+        let applied = update_keyframe_channel(&mut edited, 1, KeyframeChannel::Time, 140.0);
+        assert_eq!(applied, 99.0, "internal time clamps below the 100% endpoint");
+        let applied = update_keyframe_channel(&mut edited, 1, KeyframeChannel::X, -999.0);
+        assert_eq!(applied, -(MAX_OFFSET_PX as f64));
+        let applied = update_keyframe_channel(&mut edited, 0, KeyframeChannel::Opacity, 35.4);
+        assert_eq!(applied, 35.0);
+        assert!((edited[0].opacity - 0.35).abs() < 0.001);
+
+        let (removed, next_idx) = remove_keyframe_at(&edited, 1).expect("internal removal");
+        assert_eq!(removed.len(), 2);
+        assert_eq!(next_idx, 0);
+        assert_eq!(removed[0].at_percent, 0.0);
+        assert_eq!(removed[1].at_percent, 100.0);
+        assert!(remove_keyframe_at(&removed, 0).is_none());
+        assert!(remove_keyframe_at(&removed, 1).is_none());
+        assert!(insert_keyframe_at_midpoint(&kfs, 0).is_some());
+    }
+
+    #[test]
+    fn keyframe_input_keys_roundtrip() {
+        let key = keyframe_input_key("card", 2, KeyframeChannel::Y);
+        assert_eq!(key, "kf:card:2:y");
+        assert_eq!(
+            parse_keyframe_input_key(&key),
+            Some(("card".to_string(), 2, KeyframeChannel::Y))
+        );
+        assert_eq!(
+            parse_keyframe_input_key("kf:node:with:colon:1:time"),
+            Some(("node:with:colon".to_string(), 1, KeyframeChannel::Time))
+        );
+        assert!(parse_keyframe_input_key("num:card:y").is_none());
+    }
+
+    #[test]
+    fn changing_keyframe_list_selection_clamps() {
+        let kfs = default_custom_keyframes();
+        let mut state = InspectorUiState::default();
+        state.set_selected_keyframe("card", 5);
+        assert_eq!(state.selected_keyframe("card", kfs.len()), 1);
+        assert_eq!(state.selected_keyframe("other", kfs.len()), 0);
+    }
+
+
+    #[test]
+    fn motion_preset_selection_removes_keyframes_and_none_clears_animation() {
+        let source = r#"(app PresetSwitch
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :custom :duration 900
+          :keyframes "0% opacity=0; 100% opacity=100")))))
+"#;
+        let app = refinel_core::parse_app(source).expect("parse");
+        let card = app.screens[0].view.find_by_id("card").expect("card");
+        let ops = motion_preset_selection_ops(
+            "card",
+            Some(AnimationPreset::FadeIn),
+            card.prop("animate").is_some(),
+            card.prop("keyframes").is_some(),
+        );
+        let updated = refinel_core::apply_rewrites(source, &ops).expect("apply preset");
+        assert!(refinel_core::verify_source(&updated).valid);
+        assert!(updated.contains(":animate :fade-in"));
+        assert!(!updated.contains(":keyframes"));
+        assert!(updated.contains(":duration 900"));
+
+        let app2 = refinel_core::parse_app(&updated).expect("reparse");
+        let card2 = app2.screens[0].view.find_by_id("card").expect("card");
+        let ops = motion_preset_selection_ops(
+            "card",
+            None,
+            card2.prop("animate").is_some(),
+            card2.prop("keyframes").is_some(),
+        );
+        let cleared = refinel_core::apply_rewrites(&updated, &ops).expect("apply none");
+        assert!(refinel_core::verify_source(&cleared).valid);
+        assert!(!cleared.contains(":animate"));
+        assert!(!cleared.contains(":keyframes"));
+        assert!(cleared.contains(":duration 900"));
+
+        let ops = motion_preset_selection_ops("card", None, false, false);
+        assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn motion_custom_conversion_preserves_preset_and_verifies() {
+        let source = r#"(app MotionConv
+  (screen Home
+    (view
+      (vstack :id "root"
+        (button :id "cta" :label "Go" :animate :slide-up :duration 700 :loop :alternate)))))
+"#;
+        let app = refinel_core::parse_app(source).expect("parse source");
+        let node = app.screens[0]
+            .view
+            .find_by_id("cta")
+            .expect("button node");
+        let spec = AnimationSpec::from_view_node(node);
+        assert!(spec.is_some());
+        let ops = motion_custom_conversion_ops(
+            "cta",
+            spec.as_ref(),
+            node.prop("duration").is_some(),
+            node.prop("loop").is_some(),
+        );
+        let updated = refinel_core::apply_rewrites(source, &ops).expect("apply conversion");
+        let report = refinel_core::verify_source(&updated);
+        assert!(report.valid, "converted source valid: {:?}", report.diagnostics);
+        assert!(updated.contains(":animate :custom"));
+        assert!(updated.contains(":keyframes "));
+        let app2 = refinel_core::parse_app(&updated).expect("reparse");
+        let node2 = app2.screens[0]
+            .view
+            .find_by_id("cta")
+            .expect("button node");
+        let spec2 = AnimationSpec::from_view_node(node2).expect("custom spec");
+        assert!(spec2.is_custom());
+        assert_eq!(spec2.duration_ms, 700.0);
+        assert_eq!(spec2.loop_mode, AnimationLoop::Alternate);
+        assert_eq!(spec2.keyframes.len(), 2);
+        assert!((spec2.keyframes[0].y - 18.0).abs() < 0.01);
+
+        // A node with no animation converts to an editable default entrance.
+        let plain = r#"(app PlainConv
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "title" :value "Hi")))))
+"#;
+        let app_plain = refinel_core::parse_app(plain).expect("parse plain");
+        let title = app_plain.screens[0]
+            .view
+            .find_by_id("title")
+            .expect("title node");
+        let ops = motion_custom_conversion_ops(
+            "title",
+            None,
+            title.prop("duration").is_some(),
+            title.prop("loop").is_some(),
+        );
+        let updated_plain = refinel_core::apply_rewrites(plain, &ops).expect("apply plain conversion");
+        assert!(refinel_core::verify_source(&updated_plain).valid);
+        let app_plain2 = refinel_core::parse_app(&updated_plain).expect("reparse plain");
+        let title2 = app_plain2.screens[0]
+            .view
+            .find_by_id("title")
+            .expect("title node");
+        let spec = AnimationSpec::from_view_node(title2).expect("default custom spec");
+        assert!(spec.is_custom());
+        assert_eq!(spec.keyframes.len(), 2);
+        assert_eq!(spec.loop_mode, AnimationLoop::Once);
+    }
+
+    #[test]
+    fn motion_input_specs_include_timing_and_selected_keyframe_fields() {
+        let box_node = sample_node(
+            "box",
+            vec![
+                ResolvedProp {
+                    name: "animate".to_string(),
+                    value: ResolvedPropValue::Keyword {
+                        value: "custom".to_string(),
+                    },
+                    provenance: PropProvenance::Literal {
+                        source: ":custom".to_string(),
+                    },
+                },
+                ResolvedProp {
+                    name: "duration".to_string(),
+                    value: ResolvedPropValue::Number { value: 800.0 },
+                    provenance: PropProvenance::Literal {
+                        source: "800".to_string(),
+                    },
+                },
+                ResolvedProp {
+                    name: "keyframes".to_string(),
+                    value: ResolvedPropValue::String {
+                        value: "0% opacity=0 y=12; 50% opacity=100 y=-4; 100% opacity=100 y=0"
+                            .to_string(),
+                    },
+                    provenance: PropProvenance::Literal {
+                        source: "\"0% opacity=0 y=12; 50% opacity=100 y=-4; 100% opacity=100 y=0\""
+                            .to_string(),
+                    },
+                },
+                ResolvedProp {
+                    name: "easing".to_string(),
+                    value: ResolvedPropValue::String {
+                        value: "0.2 0.8 0.4 1".to_string(),
+                    },
+                    provenance: PropProvenance::Literal {
+                        source: "\"0.2 0.8 0.4 1\"".to_string(),
+                    },
+                },
+                ResolvedProp {
+                    name: "loop".to_string(),
+                    value: ResolvedPropValue::Keyword {
+                        value: "alternate".to_string(),
+                    },
+                    provenance: PropProvenance::Literal {
+                        source: ":alternate".to_string(),
+                    },
+                },
+            ],
+        );
+        let mut root_node = sample_node("vstack", Vec::new());
+        root_node.id = "home".to_string();
+        root_node.children.push(box_node);
+        let mut client = StudioClientState::new("ws://localhost:0/ws".to_string(), true);
+        client.snapshot = Some(refinel_core::RuntimeSnapshot {
+            app_name: "Motion".to_string(),
+            screen: "Home".to_string(),
+            tokens: TokensSnapshot {
+                colors: Vec::new(),
+                spaces: Vec::new(),
+                radii: Vec::new(),
+                usage_counts: std::collections::BTreeMap::new(),
+            },
+            capabilities: Vec::new(),
+            state: std::collections::BTreeMap::new(),
+            tree: root_node,
+            revision: 1,
+        });
+        client.selected_node_id = Some("sample_box".to_string());
+        let mut ui = InspectorUiState::default();
+        ui.set_category(InspectorCategory::Motion);
+        let specs = collect_inspector_input_specs(&client, &ui, true);
+        let find = |key: &str| specs.iter().find(|s| s.key == key).cloned();
+        assert_eq!(find("num:sample_box:duration").expect("duration").initial_value, "800");
+        assert_eq!(find("num:sample_box:delay").expect("delay").initial_value, "");
+        assert_eq!(find("kf:sample_box:0:opacity").expect("opacity0").initial_value, "0");
+        assert_eq!(find("kf:sample_box:0:y").expect("y0").initial_value, "12");
+        assert!(find("kf:sample_box:0:time").is_none());
+
+        ui.set_selected_keyframe("sample_box", 1);
+        let specs = collect_inspector_input_specs(&client, &ui, true);
+        let find = |key: &str| specs.iter().find(|s| s.key == key).cloned();
+        assert_eq!(find("kf:sample_box:1:time").expect("time1").initial_value, "50");
+        assert_eq!(find("kf:sample_box:1:opacity").expect("opacity1").initial_value, "100");
+        assert_eq!(find("kf:sample_box:1:y").expect("y1").initial_value, "-4");
+        assert_eq!(find("kf:sample_box:1:x").expect("x1").initial_value, "0");
+    }
+
     #[test]
     fn motion_category_slots_and_icon_search_inputs_work() {
         let node = sample_node("text", Vec::new());
@@ -4100,11 +5686,29 @@ mod tests {
             .into_iter()
             .map(|s| s.name)
             .collect();
-        assert_eq!(motion, vec!["animate", "duration", "delay", "easing", "loop"]);
-        assert_eq!(InspectorCategory::parse("motion"), Some(InspectorCategory::Motion));
-        assert_eq!(InspectorCategory::parse("動き"), Some(InspectorCategory::Motion));
-        assert_eq!(InspectorCategory::for_prop("text", "duration"), InspectorCategory::Motion);
-        assert_eq!(InspectorCategory::for_prop("button", "easing"), InspectorCategory::Motion);
+        assert_eq!(
+            motion,
+            vec!["animate", "duration", "delay", "easing", "loop"]
+        );
+        assert_eq!(
+            InspectorCategory::parse("motion"),
+            Some(InspectorCategory::Motion)
+        );
+        assert_eq!(
+            InspectorCategory::parse("動き"),
+            Some(InspectorCategory::Motion)
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("text", "duration"),
+            InspectorCategory::Motion
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("button", "easing"),
+            InspectorCategory::Motion
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "keyframes"),
+            InspectorCategory::Motion
+        );
     }
-
 }

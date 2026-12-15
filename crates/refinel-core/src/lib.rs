@@ -8,12 +8,14 @@ pub mod span;
 pub mod target;
 pub mod verify;
 
+pub use animation::{
+    AnimationEasing, AnimationFrame, AnimationKeyframe, AnimationLoop, AnimationPreset,
+    AnimationSpec, CUSTOM_ANIMATE_KEYWORD, CubicBezier, MAX_KEYFRAMES, MAX_OFFSET_PX, format_decimal,
+    format_keyframes, parse_keyframes,
+};
 pub use ast::{
     App, BUILTIN_PURE_FUNCTIONS, EnumDecl, EnumVariant, FnDecl, FnParam, ForLoop, FunctionScope,
     ParseError, RecordDecl, RecordField, is_builtin_pure_fn, parse_app,
-};
-pub use animation::{
-    AnimationEasing, AnimationFrame, AnimationLoop, AnimationPreset, AnimationSpec,
 };
 pub use icons::{
     IconEntry, IconShape, canonical_icon_name, expand_icon_path, is_known_icon, known_icons,
