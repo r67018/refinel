@@ -1399,7 +1399,7 @@ impl DevSession {
             });
         }
 
-        if matches!(capability, "http/get" | "http/post") {
+        if matches!(capability, "http/get" | "http/post" | "http/post-json") {
             if self.is_mock_mode() {
                 return self.mock_host.invoke(capability, args).await;
             }
@@ -1560,15 +1560,15 @@ async fn execute_http_capability(
             message: format!("{capability} expects a string URL"),
         });
     };
-    let (method, body) = match capability {
+    let (method, body, content_type, headers_index) = match capability {
         "http/get" => {
-            if args.len() != 1 {
+            if args.is_empty() || args.len() > 2 {
                 return Err(RuntimeError::CapabilityFailed {
                     capability: capability.to_string(),
-                    message: "http/get expects 1 argument".to_string(),
+                    message: "http/get expects a URL and optional headers".to_string(),
                 });
             }
-            (reqwest::Method::GET, None)
+            (reqwest::Method::GET, None, None, 1)
         }
         "http/post" => {
             let Some(body) = args.get(1).and_then(RuntimeValue::as_str) else {
@@ -1577,13 +1577,39 @@ async fn execute_http_capability(
                     message: "http/post expects a string body".to_string(),
                 });
             };
-            if args.len() != 2 {
+            if args.len() < 2 || args.len() > 3 {
                 return Err(RuntimeError::CapabilityFailed {
                     capability: capability.to_string(),
-                    message: "http/post expects 2 arguments".to_string(),
+                    message: "http/post expects a URL, a body, and optional headers".to_string(),
                 });
             }
-            (reqwest::Method::POST, Some(body))
+            (
+                reqwest::Method::POST,
+                Some(body),
+                Some("text/plain; charset=utf-8"),
+                2,
+            )
+        }
+        "http/post-json" => {
+            let Some(body) = args.get(1).and_then(RuntimeValue::as_str) else {
+                return Err(RuntimeError::CapabilityFailed {
+                    capability: capability.to_string(),
+                    message: "http/post-json expects a string JSON body".to_string(),
+                });
+            };
+            if args.len() < 2 || args.len() > 3 {
+                return Err(RuntimeError::CapabilityFailed {
+                    capability: capability.to_string(),
+                    message: "http/post-json expects a URL, a JSON body, and optional headers"
+                        .to_string(),
+                });
+            }
+            (
+                reqwest::Method::POST,
+                Some(body),
+                Some("application/json"),
+                2,
+            )
         }
         other => {
             return Err(RuntimeError::CapabilityFailed {
@@ -1603,6 +1629,49 @@ async fn execute_http_capability(
         _ => return Ok(http_invalid_url_result()),
     };
 
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(content_type) = content_type {
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static(content_type),
+        );
+    }
+    if let Some(header_arg) = args.get(headers_index) {
+        let RuntimeValue::List(items) = header_arg else {
+            return Err(RuntimeError::CapabilityFailed {
+                capability: capability.to_string(),
+                message: "HTTP headers must be a list of HttpHeader".to_string(),
+            });
+        };
+        for item in items {
+            let RuntimeValue::Record { fields, .. } = item else {
+                return Err(RuntimeError::CapabilityFailed {
+                    capability: capability.to_string(),
+                    message: "HTTP headers must be a list of HttpHeader".to_string(),
+                });
+            };
+            let (Some(RuntimeValue::Str(name)), Some(RuntimeValue::Str(value))) =
+                (fields.get("name"), fields.get("value"))
+            else {
+                return Err(RuntimeError::CapabilityFailed {
+                    capability: capability.to_string(),
+                    message: "HttpHeader requires string name and value fields".to_string(),
+                });
+            };
+            let Ok(header_name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
+                return Ok(http_request_failed_result(format!(
+                    "invalid HTTP header name: {name}"
+                )));
+            };
+            let Ok(header_value) = reqwest::header::HeaderValue::from_str(value) else {
+                return Ok(http_request_failed_result(format!(
+                    "invalid HTTP header value for '{name}'"
+                )));
+            };
+            headers.insert(header_name, header_value);
+        }
+    }
+
     let client = reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
         .build()
@@ -1610,11 +1679,9 @@ async fn execute_http_capability(
             capability: capability.to_string(),
             message: format!("failed to create HTTP client: {err}"),
         })?;
-    let mut request = client.request(method, parsed);
+    let mut request = client.request(method, parsed).headers(headers);
     if let Some(body) = body {
-        request = request
-            .header(reqwest::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(body.to_string());
+        request = request.body(body.to_string());
     }
     let response = match request.send().await {
         Ok(response) => response,

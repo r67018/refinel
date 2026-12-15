@@ -1488,9 +1488,9 @@ fn emit_js(app: &App, permissions: &[String]) -> Result<String, CompileError> {
     }
     if permissions
         .iter()
-        .any(|p| p == "http/get" || p == "http/post")
+        .any(|p| p == "http/get" || p == "http/post" || p == "http/post-json")
     {
-        out.push_str(r#"async function refinelHttpRequest(method, urlText, body) {
+        out.push_str(r#"async function refinelHttpRequest(method, urlText, body, contentType, headers) {
   let url;
   try {
     url = new URL(String(urlText));
@@ -1501,18 +1501,27 @@ fn emit_js(app: &App, permissions: &[String]) -> Result<String, CompileError> {
     return { ok: false, error: { tag: "InvalidUrl" } };
   }
   try {
-    const init = { method };
+    const headerMap = new Headers();
+    if (contentType !== undefined) {
+      headerMap.set("content-type", String(contentType));
+    }
+    for (const header of headers || []) {
+      if (!header || typeof header.name !== "string" || typeof header.value !== "string") {
+        return { ok: false, error: { tag: "RequestFailed", value: "invalid HTTP header" } };
+      }
+      headerMap.set(header.name, header.value);
+    }
+    const init = { method, headers: headerMap };
     if (body !== undefined) {
-      init.headers = { "Content-Type": "text/plain; charset=utf-8" };
       init.body = String(body);
     }
     const response = await fetch(url, init);
-    const headers = [];
+    const responseHeaders = [];
     response.headers.forEach((value, name) => {
-      headers.push({ name, value });
+      responseHeaders.push({ name, value });
     });
     const text = await response.text();
-    return { ok: true, value: { status: response.status, headers, body: text } };
+    return { ok: true, value: { status: response.status, headers: responseHeaders, body: text } };
   } catch (error) {
     return { ok: false, error: { tag: "RequestFailed", value: String(error) } };
   }
@@ -1521,12 +1530,17 @@ fn emit_js(app: &App, permissions: &[String]) -> Result<String, CompileError> {
 "#);
         if permissions.iter().any(|p| p == "http/get") {
             out.push_str(
-                "async function httpGet(url) {\n  return refinelHttpRequest(\"GET\", url);\n}\n\n",
+                "async function httpGet(url, headers = []) {\n  return refinelHttpRequest(\"GET\", url, undefined, undefined, headers);\n}\n\n",
             );
         }
         if permissions.iter().any(|p| p == "http/post") {
             out.push_str(
-                "async function httpPost(url, body) {\n  return refinelHttpRequest(\"POST\", url, body);\n}\n\n",
+                "async function httpPost(url, body, headers = []) {\n  return refinelHttpRequest(\"POST\", url, body, \"text/plain; charset=utf-8\", headers);\n}\n\n",
+            );
+        }
+        if permissions.iter().any(|p| p == "http/post-json") {
+            out.push_str(
+                "async function httpPostJson(url, body, headers = []) {\n  return refinelHttpRequest(\"POST\", url, body, \"application/json\", headers);\n}\n\n",
             );
         }
     }
@@ -2854,13 +2868,28 @@ fn emit_js_expr(
                 Ok(format!("await clipboardCopy({arg_js})"))
             }
             "http/get" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(CompileError::Internal(
+                        "http/get expects a URL and optional headers".to_string(),
+                    ));
+                }
                 let arg0 = args.first().ok_or_else(|| {
                     CompileError::Internal("http/get requires 1 argument".to_string())
                 })?;
                 let url_js = emit_js_expr(arg0, app, screen, env, locals, true)?;
-                Ok(format!("await httpGet({url_js})"))
+                if let Some(headers) = args.get(1) {
+                    let headers_js = emit_js_expr(headers, app, screen, env, locals, true)?;
+                    Ok(format!("await httpGet({url_js}, {headers_js})"))
+                } else {
+                    Ok(format!("await httpGet({url_js})"))
+                }
             }
             "http/post" => {
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(CompileError::Internal(
+                        "http/post expects a URL, a body, and optional headers".to_string(),
+                    ));
+                }
                 let (Some(url), Some(body)) = (args.first(), args.get(1)) else {
                     return Err(CompileError::Internal(
                         "http/post requires 2 arguments".to_string(),
@@ -2868,7 +2897,37 @@ fn emit_js_expr(
                 };
                 let url_js = emit_js_expr(url, app, screen, env, locals, true)?;
                 let body_js = emit_js_expr(body, app, screen, env, locals, true)?;
-                Ok(format!("await httpPost({url_js}, {body_js})"))
+                if let Some(headers) = args.get(2) {
+                    let headers_js = emit_js_expr(headers, app, screen, env, locals, true)?;
+                    Ok(format!(
+                        "await httpPost({url_js}, {body_js}, {headers_js})"
+                    ))
+                } else {
+                    Ok(format!("await httpPost({url_js}, {body_js})"))
+                }
+            }
+            "http/post-json" => {
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(CompileError::Internal(
+                        "http/post-json expects a URL, a JSON body, and optional headers"
+                            .to_string(),
+                    ));
+                }
+                let (Some(url), Some(body)) = (args.first(), args.get(1)) else {
+                    return Err(CompileError::Internal(
+                        "http/post-json requires 2 arguments".to_string(),
+                    ));
+                };
+                let url_js = emit_js_expr(url, app, screen, env, locals, true)?;
+                let body_js = emit_js_expr(body, app, screen, env, locals, true)?;
+                if let Some(headers) = args.get(2) {
+                    let headers_js = emit_js_expr(headers, app, screen, env, locals, true)?;
+                    Ok(format!(
+                        "await httpPostJson({url_js}, {body_js}, {headers_js})"
+                    ))
+                } else {
+                    Ok(format!("await httpPostJson({url_js}, {body_js})"))
+                }
             }
             other => Err(CompileError::Internal(format!(
                 "unsupported capability '{other}' on target 'web'"

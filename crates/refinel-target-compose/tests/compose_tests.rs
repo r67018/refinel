@@ -520,7 +520,8 @@ fn compile_compose_supports_http_capabilities() {
 (app NetApp
   (capabilities
     (use http/get)
-    (use http/post))
+    (use http/post)
+    (use http/post-json))
   (fn error-message [error HttpError] :string
     (match error
       (case HttpError/InvalidUrl "invalid")
@@ -543,6 +544,27 @@ fn compile_compose_supports_http_capabilities() {
           (set! status (. response status)))
         (case (err error)
           (set! payload (error-message error)))))
+    (action load-with-headers []
+      (match (http/get "https://example.com/auth"
+               [(HttpHeader :name "Accept" :value "application/json")])
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! payload (error-message error)))))
+    (action save-with-headers []
+      (match (http/post "https://example.com/auth" payload
+               [(HttpHeader :name "Authorization" :value "Bearer token")])
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! payload (error-message error)))))
+    (action save-json []
+      (match (http/post-json "https://example.com/data" "{\"done\":true}"
+               [(HttpHeader :name "Authorization" :value "Bearer token")])
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! payload (error-message error)))))
     (view
       (vstack :id "root"
         (text :id "status" :value (str status))
@@ -553,17 +575,24 @@ fn compile_compose_supports_http_capabilities() {
     let bundle = compile_compose(&app).expect("compile http app for compose");
     assert_eq!(
         bundle.permissions,
-        vec!["http/get".to_string(), "http/post".to_string()]
+        vec![
+            "http/get".to_string(),
+            "http/post".to_string(),
+            "http/post-json".to_string()
+        ]
     );
     let caps = &bundle.files["RefinelCapabilities.kt"];
     assert!(caps.contains("import java.net.HttpURLConnection"));
     assert!(caps.contains("import kotlinx.coroutines.withContext"));
     assert!(caps.contains("object RefinelHttp"));
-    assert!(caps.contains("suspend fun get(urlText: String)"));
-    assert!(caps.contains("suspend fun post(urlText: String, body: String)"));
+    assert!(caps.contains("suspend fun get(urlText: String, headers: List<HttpHeader> = emptyList())"));
+    assert!(caps.contains("suspend fun post(urlText: String, body: String, headers: List<HttpHeader> = emptyList())"));
+    assert!(caps.contains("suspend fun postJson(urlText: String, body: String, headers: List<HttpHeader> = emptyList())"));
+    assert!(caps.contains("connection.setRequestProperty(header.name, header.value)"));
+    assert!(caps.contains("connection.setRequestProperty(\"Content-Type\", contentType)"));
     assert!(caps.contains("HttpError.InvalidUrl"));
     assert!(caps.contains("HttpError.RequestFailed("));
-    assert!(caps.contains("HttpResponse(status, headers, text)"));
+    assert!(caps.contains("HttpResponse(status, responseHeaders, text)"));
     assert!(caps.contains("withContext(Dispatchers.IO)"));
 
     let logic = &bundle.files["RefinelLogic.kt"];
@@ -577,6 +606,9 @@ fn compile_compose_supports_http_capabilities() {
     assert!(screen.contains("suspend fun load() {"));
     assert!(screen.contains("RefinelHttp.get(\"https://example.com/data\")"));
     assert!(screen.contains("RefinelHttp.post(\"https://example.com/data\", payload)"));
+    assert!(screen.contains("RefinelHttp.get(\"https://example.com/auth\","));
+    assert!(screen.contains("RefinelHttp.post(\"https://example.com/auth\", payload,"));
+    assert!(screen.contains("RefinelHttp.postJson(\"https://example.com/data\", \"{\\\"done\\\":true}\","));
     assert!(screen.contains("response.status"));
     assert!(screen.contains("response.body"));
 }

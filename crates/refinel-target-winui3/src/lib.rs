@@ -177,6 +177,7 @@ fn emit_capabilities_file(
     let mut has_biometrics = false;
     let mut has_http_get = false;
     let mut has_http_post = false;
+    let mut has_http_post_json = false;
 
     for cap in &app.capabilities {
         if !seen.insert(cap.name.as_str()) {
@@ -203,6 +204,10 @@ fn emit_capabilities_file(
                 has_http_post = true;
                 permissions.push("http/post".to_string());
             }
+            "http/post-json" => {
+                has_http_post_json = true;
+                permissions.push("http/post-json".to_string());
+            }
             other => {
                 return Err(CompileError::Internal(format!(
                     "unsupported capability '{other}' for winui3 target"
@@ -213,7 +218,11 @@ fn emit_capabilities_file(
 
     let task_ty = csharp_task_type(app);
     let mut out = String::new();
-    if (has_clipboard || has_biometrics || has_http_get || has_http_post)
+    if (has_clipboard
+        || has_biometrics
+        || has_http_get
+        || has_http_post
+        || has_http_post_json)
         && !csharp_shadows_task(app)
     {
         out.push_str("using System.Threading.Tasks;\n");
@@ -271,7 +280,7 @@ fn emit_capabilities_file(
         out.push_str("    }\n");
     }
 
-    if has_http_get || has_http_post {
+    if has_http_get || has_http_post || has_http_post_json {
         out.push('\n');
         out.push_str("    public static class RefinelHttp\n");
         out.push_str("    {\n");
@@ -316,10 +325,33 @@ fn emit_capabilities_file(
         out.push_str("            return new RefinelResult<HttpResponse, HttpError>.Ok(\n");
         out.push_str("                new HttpResponse((int)response.StatusCode, headers, body));\n");
         out.push_str("        }\n");
+        out.push_str("        private static void ApplyHeaders(\n");
+        out.push_str("            System.Net.Http.HttpRequestMessage request,\n");
+        out.push_str("            System.Collections.Generic.List<HttpHeader> headers)\n");
+        out.push_str("        {\n");
+        out.push_str("            foreach (var header in headers)\n");
+        out.push_str("            {\n");
+        out.push_str("                var content = request.Content;\n");
+        out.push_str("                if (string.Equals(header.Name, \"Content-Type\", System.StringComparison.OrdinalIgnoreCase)\n");
+        out.push_str("                    && content != null)\n");
+        out.push_str("                {\n");
+        out.push_str("                    content.Headers.ContentType =\n");
+        out.push_str("                        System.Net.Http.Headers.MediaTypeHeaderValue.Parse(header.Value);\n");
+        out.push_str("                }\n");
+        out.push_str("                else if (!request.Headers.TryAddWithoutValidation(header.Name, header.Value))\n");
+        out.push_str("                {\n");
+        out.push_str("                    throw new System.ArgumentException($\"invalid HTTP header '{header.Name}'\");\n");
+        out.push_str("                }\n");
+        out.push_str("            }\n");
+        out.push_str("        }\n");
         if has_http_get {
             let _ = write!(
                 out,
-                "\n        public static async {task_ty}<RefinelResult<HttpResponse, HttpError>> GetAsync(string urlText)\n"
+                "\n        public static {task_ty}<RefinelResult<HttpResponse, HttpError>> GetAsync(string urlText) =>\n            GetAsync(urlText, new System.Collections.Generic.List<HttpHeader>());\n"
+            );
+            let _ = write!(
+                out,
+                "\n        public static async {task_ty}<RefinelResult<HttpResponse, HttpError>> GetAsync(string urlText, System.Collections.Generic.List<HttpHeader> headers)\n"
             );
             out.push_str("        {\n");
             out.push_str("            if (!TryParseUrl(urlText, out var uri))\n");
@@ -328,7 +360,9 @@ fn emit_capabilities_file(
             out.push_str("            }\n");
             out.push_str("            try\n");
             out.push_str("            {\n");
-            out.push_str("                using var response = await Client.GetAsync(uri);\n");
+            out.push_str("                using var request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, uri);\n");
+            out.push_str("                ApplyHeaders(request, headers);\n");
+            out.push_str("                using var response = await Client.SendAsync(request);\n");
             out.push_str("                var body = await response.Content.ReadAsStringAsync();\n");
             out.push_str("                return ToResponse(response, body);\n");
             out.push_str("            }\n");
@@ -341,7 +375,11 @@ fn emit_capabilities_file(
         if has_http_post {
             let _ = write!(
                 out,
-                "\n        public static async {task_ty}<RefinelResult<HttpResponse, HttpError>> PostAsync(string urlText, string body)\n"
+                "\n        public static {task_ty}<RefinelResult<HttpResponse, HttpError>> PostAsync(string urlText, string body) =>\n            PostAsync(urlText, body, new System.Collections.Generic.List<HttpHeader>());\n"
+            );
+            let _ = write!(
+                out,
+                "\n        public static async {task_ty}<RefinelResult<HttpResponse, HttpError>> PostAsync(string urlText, string body, System.Collections.Generic.List<HttpHeader> headers)\n"
             );
             out.push_str("        {\n");
             out.push_str("            if (!TryParseUrl(urlText, out var uri))\n");
@@ -350,8 +388,39 @@ fn emit_capabilities_file(
             out.push_str("            }\n");
             out.push_str("            try\n");
             out.push_str("            {\n");
-            out.push_str("                using var content = new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, \"text/plain\");\n");
-            out.push_str("                using var response = await Client.PostAsync(uri, content);\n");
+            out.push_str("                using var request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Post, uri);\n");
+            out.push_str("                request.Content = new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, \"text/plain\");\n");
+            out.push_str("                ApplyHeaders(request, headers);\n");
+            out.push_str("                using var response = await Client.SendAsync(request);\n");
+            out.push_str("                var responseBody = await response.Content.ReadAsStringAsync();\n");
+            out.push_str("                return ToResponse(response, responseBody);\n");
+            out.push_str("            }\n");
+            out.push_str("            catch (System.Exception error)\n");
+            out.push_str("            {\n");
+            out.push_str("                return new RefinelResult<HttpResponse, HttpError>.Err(new HttpError.RequestFailed(error.Message));\n");
+            out.push_str("            }\n");
+            out.push_str("        }\n");
+        }
+        if has_http_post_json {
+            let _ = write!(
+                out,
+                "\n        public static {task_ty}<RefinelResult<HttpResponse, HttpError>> PostJsonAsync(string urlText, string body) =>\n            PostJsonAsync(urlText, body, new System.Collections.Generic.List<HttpHeader>());\n"
+            );
+            let _ = write!(
+                out,
+                "\n        public static async {task_ty}<RefinelResult<HttpResponse, HttpError>> PostJsonAsync(string urlText, string body, System.Collections.Generic.List<HttpHeader> headers)\n"
+            );
+            out.push_str("        {\n");
+            out.push_str("            if (!TryParseUrl(urlText, out var uri))\n");
+            out.push_str("            {\n");
+            out.push_str("                return new RefinelResult<HttpResponse, HttpError>.Err(new HttpError.InvalidUrl());\n");
+            out.push_str("            }\n");
+            out.push_str("            try\n");
+            out.push_str("            {\n");
+            out.push_str("                using var request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Post, uri);\n");
+            out.push_str("                request.Content = new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, \"application/json\");\n");
+            out.push_str("                ApplyHeaders(request, headers);\n");
+            out.push_str("                using var response = await Client.SendAsync(request);\n");
             out.push_str("                var responseBody = await response.Content.ReadAsStringAsync();\n");
             out.push_str("                return ToResponse(response, responseBody);\n");
             out.push_str("            }\n");
@@ -3536,7 +3605,26 @@ fn emit_expr(
                     })
                 }
                 "http/get" => {
-                    let call = format!("RefinelHttp.GetAsync({arg_code})");
+                    if args.is_empty() || args.len() > 2 {
+                        return Err(CompileError::Internal(
+                            "http/get expects a URL and optional headers".to_string(),
+                        ));
+                    }
+                    let call = if let Some(headers) = args.get(1) {
+                        let headers_code = emit_expr(
+                            headers,
+                            env,
+                            state_set,
+                            Some(&ValueType::List(Box::new(ValueType::Named(
+                                "HttpHeader".to_string(),
+                            )))),
+                            true,
+                            ctx,
+                        )?;
+                        format!("RefinelHttp.GetAsync({arg_code}, {headers_code})")
+                    } else {
+                        format!("RefinelHttp.GetAsync({arg_code})")
+                    };
                     Ok(if ctx.auto_await {
                         format!("await {call}")
                     } else {
@@ -3544,6 +3632,11 @@ fn emit_expr(
                     })
                 }
                 "http/post" => {
+                    if args.len() < 2 || args.len() > 3 {
+                        return Err(CompileError::Internal(
+                            "http/post expects a URL, a body, and optional headers".to_string(),
+                        ));
+                    }
                     let body = args.get(1).ok_or_else(|| {
                         CompileError::Internal(
                             "http/post requires 2 arguments".to_string(),
@@ -3551,7 +3644,60 @@ fn emit_expr(
                     })?;
                     let body_code =
                         emit_expr(body, env, state_set, Some(&ValueType::String), true, ctx)?;
-                    let call = format!("RefinelHttp.PostAsync({arg_code}, {body_code})");
+                    let call = if let Some(headers) = args.get(2) {
+                        let headers_code = emit_expr(
+                            headers,
+                            env,
+                            state_set,
+                            Some(&ValueType::List(Box::new(ValueType::Named(
+                                "HttpHeader".to_string(),
+                            )))),
+                            true,
+                            ctx,
+                        )?;
+                        format!(
+                            "RefinelHttp.PostAsync({arg_code}, {body_code}, {headers_code})"
+                        )
+                    } else {
+                        format!("RefinelHttp.PostAsync({arg_code}, {body_code})")
+                    };
+                    Ok(if ctx.auto_await {
+                        format!("await {call}")
+                    } else {
+                        call
+                    })
+                }
+                "http/post-json" => {
+                    if args.len() < 2 || args.len() > 3 {
+                        return Err(CompileError::Internal(
+                            "http/post-json expects a URL, a JSON body, and optional headers"
+                                .to_string(),
+                        ));
+                    }
+                    let body = args.get(1).ok_or_else(|| {
+                        CompileError::Internal(
+                            "http/post-json requires 2 arguments".to_string(),
+                        )
+                    })?;
+                    let body_code =
+                        emit_expr(body, env, state_set, Some(&ValueType::String), true, ctx)?;
+                    let call = if let Some(headers) = args.get(2) {
+                        let headers_code = emit_expr(
+                            headers,
+                            env,
+                            state_set,
+                            Some(&ValueType::List(Box::new(ValueType::Named(
+                                "HttpHeader".to_string(),
+                            )))),
+                            true,
+                            ctx,
+                        )?;
+                        format!(
+                            "RefinelHttp.PostJsonAsync({arg_code}, {body_code}, {headers_code})"
+                        )
+                    } else {
+                        format!("RefinelHttp.PostJsonAsync({arg_code}, {body_code})")
+                    };
                     Ok(if ctx.auto_await {
                         format!("await {call}")
                     } else {

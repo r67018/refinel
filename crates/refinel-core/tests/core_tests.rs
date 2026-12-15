@@ -755,7 +755,8 @@ fn verify_for_target_enforces_capability_support_matrix() {
             "haptics/impact",
             "biometrics/authenticate",
             "http/get",
-            "http/post"
+            "http/post",
+            "http/post-json"
         ]
     );
 
@@ -900,6 +901,12 @@ fn verify_for_target_enforces_capability_support_matrix() {
             "http/post support for {}",
             target.as_str()
         );
+        assert_eq!(
+            capability_supported_on("http/post-json", target),
+            expected,
+            "http/post-json support for {}",
+            target.as_str()
+        );
     }
 }
 
@@ -909,7 +916,8 @@ fn http_capabilities_support_builtin_response_types() {
 (app NetApp
   (capabilities
     (use http/get)
-    (use http/post))
+    (use http/post)
+    (use http/post-json))
   (fn describe-error [error HttpError] :string
     (match error
       (case HttpError/InvalidUrl "invalid url")
@@ -934,6 +942,27 @@ fn http_capabilities_support_builtin_response_types() {
           (set! message (describe-error error)))))
     (action save []
       (match (http/post "https://example.com/tasks" body)
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! message (describe-error error)))))
+    (action load-with-headers []
+      (match (http/get "https://example.com/tasks"
+               [(HttpHeader :name "Accept" :value "application/json")])
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! message (describe-error error)))))
+    (action save-with-headers []
+      (match (http/post "https://example.com/tasks" body
+               [(HttpHeader :name "Authorization" :value "Bearer token")])
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! message (describe-error error)))))
+    (action save-json []
+      (match (http/post-json "https://example.com/tasks" "{\"title\":\"Review\"}"
+               [(HttpHeader :name "Authorization" :value "Bearer token")])
         (case (ok response)
           (set! status (. response status)))
         (case (err error)
@@ -990,6 +1019,39 @@ fn http_capabilities_support_builtin_response_types() {
         .iter()
         .any(|d| d.code == "capability_arity_mismatch"));
 
+    let extra_arity = r#"
+(app NetApp
+  (capabilities (use http/post-json))
+  (screen Home
+    (state done :bool false)
+    (action save []
+      (match (http/post-json "https://example.com" "{}" [] [])
+        (case (ok response) (set! done true))
+        (case (err error) (set! done false))))
+    (view (button :id "root" :label "Save" :on-tap (call save)))))
+"#;
+    let extra_arity_report = verify_source(extra_arity);
+    assert!(extra_arity_report.diagnostics.iter().any(|d| {
+        d.code == "capability_arity_mismatch" && d.message.contains("2 to 3")
+    }));
+
+    let bad_headers_type = r#"
+(app NetApp
+  (capabilities (use http/get))
+  (screen Home
+    (state done :bool false)
+    (action load []
+      (match (http/get "https://example.com" "not headers")
+        (case (ok response) (set! done true))
+        (case (err error) (set! done false))))
+    (view (button :id "root" :label "Load" :on-tap (call load)))))
+"#;
+    let bad_headers_report = verify_source(bad_headers_type);
+    assert!(bad_headers_report
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "type_mismatch"));
+
     let undeclared = r#"
 (app NetApp
   (screen Home
@@ -1033,10 +1095,40 @@ async fn mock_http_capabilities_return_successful_empty_responses() {
             vec![RuntimeValue::Str("https://example.com".to_string())],
         ),
         (
+            "http/get",
+            vec![
+                RuntimeValue::Str("https://example.com".to_string()),
+                RuntimeValue::List(Vec::new()),
+            ],
+        ),
+        (
             "http/post",
             vec![
                 RuntimeValue::Str("https://example.com".to_string()),
                 RuntimeValue::Str("body".to_string()),
+            ],
+        ),
+        (
+            "http/post",
+            vec![
+                RuntimeValue::Str("https://example.com".to_string()),
+                RuntimeValue::Str("body".to_string()),
+                RuntimeValue::List(Vec::new()),
+            ],
+        ),
+        (
+            "http/post-json",
+            vec![
+                RuntimeValue::Str("https://example.com".to_string()),
+                RuntimeValue::Str("{}".to_string()),
+            ],
+        ),
+        (
+            "http/post-json",
+            vec![
+                RuntimeValue::Str("https://example.com".to_string()),
+                RuntimeValue::Str("{}".to_string()),
+                RuntimeValue::List(Vec::new()),
             ],
         ),
     ] {
