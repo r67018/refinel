@@ -1,0 +1,68 @@
+(app TestApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :muted :light "#64748B" :dark "#94A3B8")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (space :sm 8)
+    (space :md 16)
+    (space :lg 24)
+    (radius :md 12))
+
+  (record Item (id :int) (label :string) (done :bool))
+
+  (screen Home
+    (state count :int 0)
+    (state draft :string "")
+    (state items (list Item)
+      [(Item :id 1 :label "First task" :done false)
+       (Item :id 2 :label "Second task" :done false)])
+    (state next-id :int 3)
+
+    (action increment []
+      (set! count (+ count 1)))
+
+    (action reset-counters []
+      (do (set! count 0)
+          (set! draft "")))
+
+    (action add-item []
+      (let [cleaned (trim draft)]
+        (if (empty? cleaned)
+          (set! draft "")
+          (do (set! items (append items (Item :id next-id :label cleaned :done false)))
+              (set! next-id (+ next-id 1))
+              (set! draft "")))))
+
+    (action toggle-item [target-id :int]
+      (set! items
+        (map items (fn [item]
+          (if (= (. item id) target-id)
+            (with item :done (not (. item done)))
+            item)))))
+
+    (view
+      (vstack :id "home" :gap :space/md :padding :space/lg :bg :color/bg :width 420
+        (vstack :id "counter_group" :gap :space/sm
+          (text :id "counter_label" :value "COUNT" :size 12 :weight :bold :color :color/muted :font "Helvetica Neue")
+          (text :id "counter_value" :value (str count) :size 56 :font "Helvetica Neue" :weight :bold :color :color/text))
+        (hstack :id "counter_buttons" :gap :space/sm
+          (button :id "inc_btn" :label "+1" :bg :color/primary :color :color/on-accent :radius :radius/md
+                  :on-tap (call increment))
+          (button :id "reset_btn" :label "Reset" :bg :color/surface :color :color/text :radius :radius/md
+                  :on-tap (call reset-counters)))
+        (hstack :id "input_row" :gap :space/sm
+          (text-field :id "draft_input" :placeholder "Add a task" :bind draft
+                      :on-submit (call add-item)
+                      :font "Helvetica Neue" :size 16 :color :color/text)
+          (button :id "add_btn" :label "Add" :bg :color/primary :color :color/on-accent :radius :radius/md
+                  :on-tap (call add-item)))
+        (vstack :id "list" :gap :space/sm
+          (for :id "items_list" [item items] :key (. item id)
+            (hstack :id "item_row" :gap :space/md :padding :space/md :bg :color/surface :radius :radius/md
+              (text :id "item_label" :value (. item label) :size 16 :color :color/text :font "Helvetica Neue"
+                    :width 240)
+              (button :id "item_toggle" :label "Done" :bg :color/surface :color :color/muted :radius :radius/md
+                      :on-tap (call toggle-item (. item id))))))))))
