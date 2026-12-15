@@ -316,7 +316,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "verify",
-            "description": "Verify Refinel S-expression syntax, node IDs, design tokens, capability declarations, target capability compatibility, and static types.",
+            "description": "Verify Refinel S-expression syntax, node IDs, design tokens, capability declarations, target capability compatibility, and static types. This is a read-only check and never changes the screen; apply edits with update_node or replace_screen.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

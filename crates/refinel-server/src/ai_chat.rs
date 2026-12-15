@@ -2,7 +2,7 @@ use crate::ai_config::{AiBackendKind, AiConfig, AvailableModel, SecretUpdate};
 use crate::ai_providers::{
     AiEditScope, CancelHandle, ConversationItem, PromptContext, ProviderError, ToolResultItem,
     build_system_prompt, fetch_available_models_with_secrets, is_known_refinel_tool,
-    run_provider_turn,
+    run_provider_turn, sanitize_conversation_history, trim_conversation_history,
 };
 use crate::protocol::{SelectionState, VariantProposalInput};
 use crate::session::{DEFAULT_DRAG_LOCK_TIMEOUT, DevSession, SourceResponse};
@@ -21,6 +21,10 @@ use tokio::sync::watch;
 use tracing::warn;
 
 const MAX_AGENT_TURNS: usize = 8;
+const MAX_CONVERSATION_ITEMS: usize = 28;
+const MAX_VERIFY_CALLS_WITHOUT_EDIT: usize = 1;
+const VERIFY_SCREEN_GUIDANCE: &str = "verify は画面を変更しません。変更を反映するには update_node または replace_screen を呼び出してください。検証だけを繰り返さないでください。";
+const VERIFY_NODE_GUIDANCE: &str = "verify は画面を変更しません。変更を反映するには update_node で対象コンポーネントを更新してください。検証だけを繰り返さないでください。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -259,6 +263,7 @@ impl AiChatEngine {
                 }
             }
         }
+        trim_conversation_history(&mut restored_conversation, MAX_CONVERSATION_ITEMS);
 
         let next_msg_id = restored_history
             .iter()
@@ -712,6 +717,12 @@ impl AiChatEngine {
                 .push(ConversationItem::User(user_prompt.to_string()));
             st.conversation.clone()
         };
+        sanitize_conversation_history(&mut conversation);
+        let explicit_verify_request = {
+            let normalized = normalize_prompt(user_prompt);
+            let lower = normalized.to_ascii_lowercase();
+            is_verify_intent(&normalized, &lower)
+        };
         let mut cli_session_id = {
             self.state
                 .lock()
@@ -727,6 +738,9 @@ impl AiChatEngine {
         let mut final_reply = String::new();
         let mut was_cancelled = false;
         let mut edited_since_last_verify = false;
+        let mut applied_edit = false;
+        let mut proposed_variants = false;
+        let mut verify_calls_without_edit = 0usize;
 
         for turn in 0..MAX_AGENT_TURNS {
             if cancel.is_cancelled() {
@@ -890,6 +904,18 @@ impl AiChatEngine {
                     });
                     continue;
                 }
+                if call.name == "verify"
+                    && !explicit_verify_request
+                    && verify_calls_without_edit >= MAX_VERIFY_CALLS_WITHOUT_EDIT
+                {
+                    tool_results.push(ToolResultItem {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        output_json: json!({ "error": VERIFY_SCREEN_GUIDANCE }).to_string(),
+                        is_error: true,
+                    });
+                    continue;
+                }
 
                 let detail = format_tool_detail(&call.name, &call.arguments);
                 let rec = ToolExecutionRecord {
@@ -945,11 +971,28 @@ impl AiChatEngine {
                     )
                     .await
                 {
-                    Ok(val) => {
+                    Ok(mut val) => {
+                        if call.name == "verify" {
+                            verify_calls_without_edit += 1;
+                            if !explicit_verify_request
+                                && !applied_edit
+                                && call.arguments.get("source").is_some()
+                                && let Some(obj) = val.as_object_mut()
+                            {
+                                obj.insert("note".to_string(), json!(VERIFY_SCREEN_GUIDANCE));
+                            }
+                        }
                         if matches!(call.name.as_str(), "update_node" | "replace_screen") {
+                            applied_edit = true;
                             edited_since_last_verify = true;
-                        } else if call.name == "verify" {
+                            verify_calls_without_edit = 0;
+                        } else if call.name == "verify"
+                            && call.arguments.get("source").is_none()
+                        {
                             edited_since_last_verify = false;
+                        }
+                        if call.name == "propose_variants" {
+                            proposed_variants = true;
                         }
                         update_tool_status(
                             &mut executed_tools,
@@ -968,6 +1011,9 @@ impl AiChatEngine {
                         });
                     }
                     Err(err_msg) => {
+                        if call.name == "verify" {
+                            verify_calls_without_edit += 1;
+                        }
                         update_tool_status(
                             &mut executed_tools,
                             &self.state,
@@ -995,10 +1041,7 @@ impl AiChatEngine {
         // Persist updated conversation history for multi-turn session continuity.
         let partial_stream = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if conversation.len() > 28 {
-                let keep_from = conversation.len() - 28;
-                conversation.drain(..keep_from);
-            }
+            trim_conversation_history(&mut conversation, MAX_CONVERSATION_ITEMS);
             st.conversation = conversation;
             st.cli_session_id = cli_session_id;
             st.streaming_text.clone()
@@ -1018,8 +1061,12 @@ impl AiChatEngine {
             }
         } else if !final_reply.trim().is_empty() {
             sanitize_reply(&final_reply)
-        } else if summary.is_some() {
+        } else if applied_edit {
             "変更を適用しました。".to_string()
+        } else if proposed_variants {
+            "比較案を提示しました。".to_string()
+        } else if summary.is_some() {
+            "画面は変更されていません。".to_string()
         } else {
             "応答が空でした。設定を確認して再度お試しください。".to_string()
         };
@@ -1111,6 +1158,11 @@ impl AiChatEngine {
         cancel: &CancelHandle,
     ) -> NodeAiSnapshot {
         let mut conversation = vec![ConversationItem::User(user_prompt.to_string())];
+        let explicit_verify_request = {
+            let normalized = normalize_prompt(user_prompt);
+            let lower = normalized.to_ascii_lowercase();
+            is_verify_intent(&normalized, &lower)
+        };
         let cli_tool_protocol = cfg.backend == AiBackendKind::CustomCli;
         let scope = AiEditScope::Node {
             node_id: node_id.to_string(),
@@ -1121,6 +1173,8 @@ impl AiChatEngine {
         let mut final_reply = String::new();
         let mut was_cancelled = false;
         let mut edited_since_last_verify = false;
+        let mut applied_edit = false;
+        let mut verify_calls_without_edit = 0usize;
 
         for turn in 0..MAX_AGENT_TURNS {
             if cancel.is_cancelled() {
@@ -1262,6 +1316,18 @@ impl AiChatEngine {
                     });
                     continue;
                 }
+                if call.name == "verify"
+                    && !explicit_verify_request
+                    && verify_calls_without_edit >= MAX_VERIFY_CALLS_WITHOUT_EDIT
+                {
+                    tool_results.push(ToolResultItem {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        output_json: json!({ "error": VERIFY_NODE_GUIDANCE }).to_string(),
+                        is_error: true,
+                    });
+                    continue;
+                }
 
                 let detail = format_tool_detail(&call.name, &call.arguments);
                 let rec = ToolExecutionRecord {
@@ -1317,10 +1383,24 @@ impl AiChatEngine {
                     )
                     .await
                 {
-                    Ok(val) => {
+                    Ok(mut val) => {
+                        if call.name == "verify" {
+                            verify_calls_without_edit += 1;
+                            if !explicit_verify_request
+                                && !applied_edit
+                                && call.arguments.get("source").is_some()
+                                && let Some(obj) = val.as_object_mut()
+                            {
+                                obj.insert("note".to_string(), json!(VERIFY_NODE_GUIDANCE));
+                            }
+                        }
                         if call.name == "update_node" {
+                            applied_edit = true;
                             edited_since_last_verify = true;
-                        } else if call.name == "verify" {
+                            verify_calls_without_edit = 0;
+                        } else if call.name == "verify"
+                            && call.arguments.get("source").is_none()
+                        {
                             edited_since_last_verify = false;
                         }
                         update_node_tool_status(
@@ -1340,6 +1420,9 @@ impl AiChatEngine {
                         });
                     }
                     Err(err_msg) => {
+                        if call.name == "verify" {
+                            verify_calls_without_edit += 1;
+                        }
                         update_node_tool_status(
                             &mut executed_tools,
                             &self.node_state,
@@ -1373,10 +1456,16 @@ impl AiChatEngine {
             )
         } else if !final_reply.trim().is_empty() {
             self.finish_node_ai(node_id.to_string(), Some(final_reply), None)
-        } else if summary.is_some() {
+        } else if applied_edit {
             self.finish_node_ai(
                 node_id.to_string(),
                 Some(format!("{node_id} を調整しました。")),
+                None,
+            )
+        } else if summary.is_some() {
+            self.finish_node_ai(
+                node_id.to_string(),
+                Some("変更は適用されていません。".to_string()),
                 None,
             )
         } else {

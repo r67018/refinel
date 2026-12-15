@@ -132,7 +132,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
              自律判断ルール:\n\
              - 明確な数値・色・文言・単一プロパティの指示は update_node または replace_screen で直接適用してください。\n\
              - 雰囲気や配色の刷新、モダン化、レイアウト見直しなど方向性の選択肢が複数あり好みが分かれるデザイン依頼では、ユーザーから比較を指定されなくても自律的に propose_variants を使い、方向性の異なる2案または3案を提示してください。\n\
-             - 編集を適用したらユーザーから指示されなくても自動で整合性を検証し、エラーや不整合があれば自分で修正してから完了報告してください。出力確認の指示がある場合は compile を使ってください。\n\
+             - ユーザーが画面の変更を求めたら、変更内容を考えたらすぐ update_node または replace_screen で画面に適用してください。候補のソースを verify で先に確認する手順は不要です。verify は画面を変更せず、検証だけを求められたときに使います。適用は自動で検証されるため、エラーが返った場合だけ修正して再適用し、完了報告してください。出力確認の指示がある場合は compile を使ってください。\n\
              S式ルール: 部品は vstack, hstack, box, text, button, text-field, if, for を使用し、全ノードに一意の :id 文字列を付けます。トークンは :color/name :space/name :radius/name、アイコンは :icon/name 形式です。画面のルートノードは常に画面全体を満たすため :width や :height を付けず、コンテンツ幅を制限したい場合は子コンテナに指定します。\n\
              ロジック方針: 入力バリデーション・データ加工・リスト絞り込みや並び替え・次の状態の計算は record, enum, list, option, result, let, match を使った純粋関数 (fn name [param Type] Ret expr) で記述し、副作用や状態更新は action 内の set! と宣言済み capabilities に限定します。\n\
              リスト描画: リスト要素の繰り返し描画は (for :id \"...\" [item expr] :key (. item id) <body>) で記述し、要素単位の操作は :on-tap (call action-name (. item id)) のように引数を渡します。text-field で Enter 送信を扱うときは :on-submit (call action-name ...) を指定します。\n\
@@ -163,7 +163,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                  - 画面全体の再構成や比較案の作成は絶対に行わないでください。\n\
                  - 必ず update_node を使い、node_id に {node_id} を指定してそのコンポーネントのプロパティだけを調整してください。\n\
                  - 共有トークン定義を書き換えると他の要素にも影響するため、色や余白や角丸を変更するときはトークン更新ではなく {node_id} への直接プロパティ設定または既存トークン参照の変更を使ってください。\n\
-                 - 編集を適用したら自動で整合性を検証し、エラーや不整合があれば自分で修正してから完了報告してください。\n\
+                 - 変更を求められたら、候補のソースを verify で先に確認せず update_node でそのまま適用してください。verify は画面を変更せず、検証だけを求められたときに使います。適用は自動で検証されるため、エラーが返った場合だけ修正して再適用してください。\n\
                  S式ルール: トークン参照は :color/name :space/name :radius/name、アイコンは :icon/name 形式です。\n\
                  現在の画面: {}\n\
                  対象コンポーネント: {}\n\
@@ -187,7 +187,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                      - update_node: {\"node_id\":\"...\",\"prop\":\"...\",\"value\":...} または token_ref / icon_ref / toggle_stack_axis / move_node / light / dark / ops\n\
                      - replace_screen: {\"screen_name\":\"...\",\"sexpr\":\"(screen ...)\"}\n\
                      - propose_variants: {\"variants\":[{\"id\":\"...\",\"title\":\"...\",\"sexpr\":\"...\"}]}\n\
-                     - verify: {\"source\":\"...\",\"target\":\"swiftui|web|compose|winui3|gtk4\"}\n\
+                     - verify: {\"source\":\"...\",\"target\":\"swiftui|web|compose|winui3|gtk4\"} 画面を変更せず検証だけを行う。検証だけを求められたときに使う\n\
                      - compile: {\"target\":\"swiftui|web|compose|winui3|gtk4\"}\n\
                      ツール結果を受け取った後、エラーがあれば修正して再呼び出しし、完了したらツールタグなしで日本語の短い完了報告だけを返してください。\n",
                 );
@@ -200,7 +200,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                      - get_source: {{}}\n\
                      - get_state: {{}}\n\
                      - update_node: {{\"node_id\":\"{node_id}\",\"prop\":\"...\",\"value\":...}} または token_ref / icon_ref / toggle_stack_axis / remove / ops\n\
-                     - verify: {{\"source\":\"...\",\"target\":\"swiftui|web|compose|winui3|gtk4\"}}\n\
+                     - verify: {{\"source\":\"...\",\"target\":\"swiftui|web|compose|winui3|gtk4\"}} 画面を変更せず検証だけを行う。検証だけを求められたときに使う\n\
                      ツール結果を受け取った後、エラーがあれば修正して再呼び出しし、完了したらツールタグなしで日本語の短い完了報告だけを返してください。\n"
                 ));
             }
@@ -208,6 +208,98 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
     }
 
     prompt
+}
+
+/// Drops malformed tool-call groups from conversation history.
+///
+/// Every assistant tool call must be followed by one result for each call.
+/// Cancellation and older trimming could leave dangling results behind, which
+/// made providers replay an invalid message sequence.
+pub(crate) fn sanitize_conversation_history(history: &mut Vec<ConversationItem>) {
+    let mut cleaned = Vec::with_capacity(history.len());
+    let mut pending: Option<(ConversationItem, Vec<String>)> = None;
+
+    for item in history.drain(..) {
+        match item {
+            ConversationItem::Assistant { text, tool_calls } => {
+                pending = None;
+                if tool_calls.is_empty() {
+                    cleaned.push(ConversationItem::Assistant { text, tool_calls });
+                } else {
+                    let ids = tool_calls.iter().map(|call| call.id.clone()).collect();
+                    pending = Some((ConversationItem::Assistant { text, tool_calls }, ids));
+                }
+            }
+            ConversationItem::User(text) => {
+                pending = None;
+                cleaned.push(ConversationItem::User(text));
+            }
+            ConversationItem::ToolResults(results) => {
+                let Some((assistant, expected_ids)) = pending.take() else {
+                    continue;
+                };
+                let mut matched = Vec::with_capacity(results.len());
+                for result in results {
+                    if expected_ids.contains(&result.tool_call_id) {
+                        matched.push(result);
+                    }
+                }
+                if matched.len() == expected_ids.len() {
+                    cleaned.push(assistant);
+                    cleaned.push(ConversationItem::ToolResults(matched));
+                }
+            }
+        }
+    }
+
+    *history = cleaned;
+}
+
+/// Returns a bounded, structurally valid slice of conversation history.
+///
+/// The latest user request is always retained, even when a long tool loop has
+/// pushed it outside the recent-items budget. A window never starts in the
+/// middle of an assistant tool call and its results.
+pub(crate) fn conversation_window(
+    history: &[ConversationItem],
+    max_items: usize,
+) -> Vec<ConversationItem> {
+    let mut sanitized = history.to_vec();
+    sanitize_conversation_history(&mut sanitized);
+    if max_items == 0 || sanitized.is_empty() {
+        return Vec::new();
+    }
+    if sanitized.len() <= max_items {
+        return sanitized;
+    }
+
+    let latest_user = sanitized
+        .iter()
+        .rposition(|item| matches!(item, ConversationItem::User(_)));
+    let mut start = sanitized.len().saturating_sub(max_items);
+    if let Some(index) = latest_user
+        && index < start
+    {
+        start = sanitized
+            .len()
+            .saturating_sub(max_items.saturating_sub(1));
+    }
+    while start < sanitized.len() && matches!(sanitized[start], ConversationItem::ToolResults(_)) {
+        start += 1;
+    }
+
+    let mut window = Vec::with_capacity(max_items.min(sanitized.len()));
+    if let Some(index) = latest_user
+        && index < start
+    {
+        window.push(sanitized[index].clone());
+    }
+    window.extend(sanitized[start..].iter().cloned());
+    window
+}
+
+pub(crate) fn trim_conversation_history(history: &mut Vec<ConversationItem>, max_items: usize) {
+    *history = conversation_window(history, max_items);
 }
 
 pub fn build_cli_turn_input(
@@ -230,8 +322,7 @@ pub fn build_cli_turn_input(
 
     out.push_str(system_prompt);
     out.push_str("\n--- 会話履歴 ---\n");
-    let start = history.len().saturating_sub(14);
-    for item in &history[start..] {
+    for item in &conversation_window(history, 14) {
         append_conversation_item_text(&mut out, item);
     }
     out
@@ -1999,6 +2090,119 @@ impl Drop for TempPathGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn user_item(text: &str) -> ConversationItem {
+        ConversationItem::User(text.to_string())
+    }
+
+    fn call_item(id: &str, name: &str) -> ConversationItem {
+        ConversationItem::Assistant {
+            text: String::new(),
+            tool_calls: vec![ProviderToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments: json!({}),
+            }],
+        }
+    }
+
+    fn result_item(id: &str, name: &str) -> ConversationItem {
+        ConversationItem::ToolResults(vec![ToolResultItem {
+            tool_call_id: id.to_string(),
+            tool_name: name.to_string(),
+            output_json: "{}".to_string(),
+            is_error: false,
+        }])
+    }
+
+    #[test]
+    fn cli_turn_input_keeps_latest_user_request_after_long_tool_loop() {
+        let mut history = vec![user_item("画面を更新して")];
+        for index in 0..20 {
+            let id = format!("call-{index}");
+            history.push(call_item(&id, "verify"));
+            history.push(result_item(&id, "verify"));
+        }
+
+        let input = build_cli_turn_input("system", &history, false);
+
+        assert!(input.contains("ユーザー: 画面を更新して"));
+        assert!(
+            input.contains("ツール結果"),
+            "expected recent tool results to remain in the prompt"
+        );
+    }
+
+    #[test]
+    fn conversation_windows_keep_latest_user_and_never_start_with_tool_results() {
+        let mut history = vec![user_item("最初の指示")];
+        for index in 0..10 {
+            let id = format!("call-{index}");
+            history.push(call_item(&id, "verify"));
+            history.push(result_item(&id, "verify"));
+        }
+
+        for max_items in 1..=history.len() {
+            let window = conversation_window(&history, max_items);
+            assert!(
+                window.len() <= max_items,
+                "max_items {max_items} exceeded: {window:?}"
+            );
+            assert!(
+                !matches!(window.first(), Some(ConversationItem::ToolResults(_))),
+                "window starts with orphan results for max_items {max_items}: {window:?}"
+            );
+            assert!(
+                window.iter().any(
+                    |item| matches!(item, ConversationItem::User(text) if text == "最初の指示")
+                ),
+                "latest user request was dropped for max_items {max_items}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_conversation_history_removes_broken_tool_groups() {
+        let mut history = vec![
+            result_item("orphan", "verify"),
+            user_item("指示"),
+            ConversationItem::Assistant {
+                text: String::new(),
+                tool_calls: vec![
+                    ProviderToolCall {
+                        id: "call-a".to_string(),
+                        name: "verify".to_string(),
+                        arguments: json!({}),
+                    },
+                    ProviderToolCall {
+                        id: "call-b".to_string(),
+                        name: "verify".to_string(),
+                        arguments: json!({}),
+                    },
+                ],
+            },
+            result_item("call-a", "verify"),
+            call_item("dangling", "update_node"),
+        ];
+
+        sanitize_conversation_history(&mut history);
+
+        assert_eq!(history, vec![user_item("指示")]);
+    }
+
+    #[test]
+    fn sanitize_conversation_history_keeps_complete_tool_groups() {
+        let mut history = vec![
+            user_item("指示"),
+            call_item("call-a", "update_node"),
+            result_item("call-a", "update_node"),
+        ];
+        let expected = history.clone();
+
+        sanitize_conversation_history(&mut history);
+
+        assert_eq!(history, expected);
+    }
 
     #[test]
     fn cli_text_filter_hides_split_tool_tags_while_streaming_prose() {
