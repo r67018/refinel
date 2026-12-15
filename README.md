@@ -61,7 +61,7 @@ Key GPUI Studio capabilities:
 - Stream live `PreviewPatch` updates at 60fps to connected iOS and Android devices while holding a drag lock that defers concurrent AI edits until release
 - Open the floating In-App AI Chat panel to apply natural-language design edits, generate comparison variants, verify, or compile directly on the shared `DevSession` and unified `Cmd+Z` / `Cmd+Shift+Z` Undo/Redo stack
 - Interact with AI-proposed variants side-by-side in Comparison Mode with synced shared state and one-click adoption
-- When launched through `scripts/dev-studio.sh`, press `Cmd+R` or `Ctrl+R` to rebuild `refinel-cli` and restart Studio; a failed build keeps the current Studio running
+- When launched through `scripts/dev-studio.sh`, press `Cmd+R` or `Ctrl+R` to rebuild `refinel-cli` and restart Studio; a failed build keeps the current Studio running and shows a failure notice in Studio
 
 ### 3. Run a headless dev server
 

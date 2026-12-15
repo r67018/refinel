@@ -349,7 +349,15 @@ impl StudioClientState {
     }
 
     pub fn show_toast(&mut self, message: impl Into<String>) {
-        self.toast = Some(ToastState::new(message));
+        self.show_toast_with_duration(message, Duration::from_millis(2800));
+    }
+
+    pub fn show_toast_with_duration(&mut self, message: impl Into<String>, duration: Duration) {
+        self.toast = Some(ToastState {
+            message: message.into(),
+            created_at: Instant::now(),
+            duration,
+        });
     }
 
     pub fn expire_toast_if_needed(&mut self, now: Instant) {
@@ -1181,7 +1189,7 @@ enum BackendCommand {
 }
 
 enum InProcessWorkItem {
-    Message(ClientMessage),
+    Message(Box<ClientMessage>),
     Flush(std_mpsc::SyncSender<()>),
 }
 
@@ -1376,7 +1384,7 @@ impl StudioBackend {
                                     dispatch_in_process_message(
                                         &worker_session,
                                         &worker_event_tx,
-                                        msg,
+                                        *msg,
                                     )
                                     .await;
                                 }
@@ -1405,7 +1413,8 @@ impl StudioBackend {
                                     dispatch_in_process_message(&session, &event_tx, msg).await;
                                 }
                                 other => {
-                                    let _ = work_tx.send(InProcessWorkItem::Message(other));
+                                    let _ =
+                                        work_tx.send(InProcessWorkItem::Message(Box::new(other)));
                                 }
                             },
                             BackendCommand::SendChat(prompt) => {

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build refinel-cli, wrap it in a stably-signed .app bundle, and run it.
 # Press Cmd+R or Ctrl+R in Studio to rebuild refinel-cli and restart Studio.
-# Studio stays open while the rebuild runs, and keeps running if it fails.
+# Studio stays open while the rebuild runs, and keeps running if it fails,
+# showing the failure in Studio.
 # Usage:
 #   scripts/dev-studio.sh studio examples/tasks.rfl --port 4190
 #   scripts/dev-studio.sh studio --ws-url ws://127.0.0.1:4190/ws
@@ -12,6 +13,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/target/RefinelStudio.app"
 STAGE="$ROOT/target/.RefinelStudio.staging"
+BUILD_STATUS_FILE="$ROOT/target/.RefinelStudio.build-status"
 BUNDLE_ID="dev.refinel.studio"
 
 identity="${DEV_SIGN_IDENTITY:-}"
@@ -75,6 +77,13 @@ PLIST
 child_pid=""
 restart_requested=0
 
+write_build_status() {
+  local tmp="$BUILD_STATUS_FILE.tmp.$$"
+  if printf '%s\n' "$1" >"$tmp" 2>/dev/null; then
+    mv -f "$tmp" "$BUILD_STATUS_FILE" 2>/dev/null || rm -f "$tmp"
+  fi
+}
+
 stop_child() {
   if [[ -z "$child_pid" ]]; then
     return
@@ -95,6 +104,7 @@ stop_child() {
 
 cleanup() {
   stop_child
+  rm -f "$BUILD_STATUS_FILE.tmp.$$" 2>/dev/null || true
   rm -rf "$STAGE" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -105,7 +115,9 @@ trap 'restart_requested=1' USR1
 start_child() {
   # The signed binary runs inside the bundle so the same designated requirement
   # is used on every launch without going through LaunchServices.
-  REFINEL_DEV_STUDIO_SUPERVISOR_PID="$$" "$APP/Contents/MacOS/refinel" "$@" &
+  REFINEL_DEV_STUDIO_SUPERVISOR_PID="$$" \
+    REFINEL_DEV_STUDIO_STATUS_FILE="$BUILD_STATUS_FILE" \
+    "$APP/Contents/MacOS/refinel" "$@" &
   child_pid=$!
 }
 
@@ -113,6 +125,7 @@ build_cli
 stage_app
 rm -rf "$APP"
 mv "$STAGE" "$APP"
+write_build_status "idle"
 start_child "$@"
 
 while true; do
@@ -125,12 +138,15 @@ while true; do
     restart_requested=0
     if kill -0 "$child_pid" 2>/dev/null; then
       echo "[dev-studio] rebuilding refinel-cli..." >&2
+      write_build_status "building"
       if build_cli && stage_app; then
+        write_build_status "idle"
         stop_child
         rm -rf "$APP"
         mv "$STAGE" "$APP"
         start_child "$@"
       else
+        write_build_status "failed"
         echo "[dev-studio] build failed; keeping current Studio running" >&2
         rm -rf "$STAGE" 2>/dev/null || true
       fi

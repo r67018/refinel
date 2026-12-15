@@ -104,7 +104,7 @@
 
 | action | パラメータ | 説明 |
 | --- | --- | --- |
-| `assert_state` | `is_option_held`, `is_edit_mode`, `selected_node_id`, `count`, `tasks_len`, `draft_title`, `error_message`, `input_target`, `input_text`, `window_width`, `window_height` | 指定した項目のみ検証する |
+| `assert_state` | `is_option_held`, `is_edit_mode`, `selected_node_id`, `count`, `tasks_len`, `draft_title`, `error_message`, `input_target`, `input_text`, `window_width`, `window_height`, `toast` | 指定した項目のみ検証する |
 | `assert_node_size` | `node_id`, `width`, `height`, `tolerance` 既定 `0.5` | ノードの描画サイズを検証する |
 | `assert_font_drawer_scroll` | `min_font_scroll_y`, `max_font_scroll_y`, `min_inspector_scroll_y`, `max_inspector_scroll_y` | フォントドロワーとインスペクタのスクロール位置を検証する |
 
