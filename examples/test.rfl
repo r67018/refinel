@@ -1,68 +1,327 @@
-(app TestApp
+(app LightsOut
   (tokens
     (color :bg :light "#F8FAFC" :dark "#0F172A")
     (color :surface :light "#FFFFFF" :dark "#1E293B")
     (color :text :light "#0F172A" :dark "#F8FAFC")
     (color :muted :light "#64748B" :dark "#94A3B8")
     (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :accent :light "#F43F5E" :dark "#FB7185")
     (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (space :xs 4)
     (space :sm 8)
     (space :md 16)
     (space :lg 24)
-    (radius :md 12))
+    (radius :md 12)
+    (radius :lg 20))
 
-  (record Item (id :int) (label :string) (done :bool))
+  (record Light (id :int) (on :int))
+  (record Cell (id :int) (mark :int))
+
+  (fn toggle-one [lights (list Light) idx :int] (list Light)
+    (map lights (fn [l] (if (= (. l id) idx) (with l :on (- 1 (. l on))) l))))
+
+  (fn toggle-at [lights (list Light) idx :int] (list Light)
+    (let [a (toggle-one lights idx)
+          b (if (>= idx 3) (toggle-one a (- idx 3)) a)
+          c (if (<= idx 5) (toggle-one b (+ idx 3)) b)
+          d (if (and (not (= idx 0)) (not (= idx 3)) (not (= idx 6))) (toggle-one c (- idx 1)) c)
+          e (if (and (not (= idx 2)) (not (= idx 5)) (not (= idx 8))) (toggle-one d (+ idx 1)) d)]
+      e))
+
+  (fn light-on [lights (list Light) idx :int] :int
+    (match (nth lights idx)
+      (case (some l) (. l on))
+      (case none 0)))
+
+  (fn lit? [lights (list Light) idx :int] :bool
+    (= (light-on lights idx) 1))
+
+  (fn solved? [lights (list Light)] :bool
+    (all? lights (fn [l] (= (. l on) 0))))
+
+  (fn status-text [lights (list Light)] :string
+    (if (solved? lights) "クリア！おめでとう" "光をすべて消そう"))
+
+  (fn pattern-at [n :int] (list Light)
+    (let [p0 [(Light :id 0 :on 1) (Light :id 1 :on 0) (Light :id 2 :on 0)
+              (Light :id 3 :on 0) (Light :id 4 :on 1) (Light :id 5 :on 0)
+              (Light :id 6 :on 0) (Light :id 7 :on 0) (Light :id 8 :on 1)]
+          p1 [(Light :id 0 :on 1) (Light :id 1 :on 1) (Light :id 2 :on 0)
+              (Light :id 3 :on 1) (Light :id 4 :on 0) (Light :id 5 :on 1)
+              (Light :id 6 :on 0) (Light :id 7 :on 1) (Light :id 8 :on 1)]
+          p2 [(Light :id 0 :on 0) (Light :id 1 :on 1) (Light :id 2 :on 0)
+              (Light :id 3 :on 1) (Light :id 4 :on 1) (Light :id 5 :on 1)
+              (Light :id 6 :on 0) (Light :id 7 :on 1) (Light :id 8 :on 0)]
+          p3 [(Light :id 0 :on 1) (Light :id 1 :on 0) (Light :id 2 :on 1)
+              (Light :id 3 :on 0) (Light :id 4 :on 0) (Light :id 5 :on 0)
+              (Light :id 6 :on 1) (Light :id 7 :on 0) (Light :id 8 :on 1)]
+          p4 [(Light :id 0 :on 0) (Light :id 1 :on 0) (Light :id 2 :on 1)
+              (Light :id 3 :on 0) (Light :id 4 :on 0) (Light :id 5 :on 0)
+              (Light :id 6 :on 1) (Light :id 7 :on 0) (Light :id 8 :on 0)]
+          p5 [(Light :id 0 :on 1) (Light :id 1 :on 1) (Light :id 2 :on 1)
+              (Light :id 3 :on 0) (Light :id 4 :on 0) (Light :id 5 :on 0)
+              (Light :id 6 :on 1) (Light :id 7 :on 1) (Light :id 8 :on 1)]
+          p6 [(Light :id 0 :on 0) (Light :id 1 :on 1) (Light :id 2 :on 1)
+              (Light :id 3 :on 1) (Light :id 4 :on 0) (Light :id 5 :on 0)
+              (Light :id 6 :on 0) (Light :id 7 :on 1) (Light :id 8 :on 0)]
+          p7 [(Light :id 0 :on 1) (Light :id 1 :on 0) (Light :id 2 :on 0)
+              (Light :id 3 :on 0) (Light :id 4 :on 0) (Light :id 5 :on 1)
+              (Light :id 6 :on 0) (Light :id 7 :on 0) (Light :id 8 :on 1)]]
+      (match (nth [p0 p1 p2 p3 p4 p5 p6 p7] n)
+        (case (some p) p)
+        (case none p0))))
+
+  (fn empty-board [] (list Cell)
+    [(Cell :id 0 :mark 0) (Cell :id 1 :mark 0) (Cell :id 2 :mark 0)
+     (Cell :id 3 :mark 0) (Cell :id 4 :mark 0) (Cell :id 5 :mark 0)
+     (Cell :id 6 :mark 0) (Cell :id 7 :mark 0) (Cell :id 8 :mark 0)])
+
+  (fn mark-at [b (list Cell) i :int] :int
+    (match (nth b i)
+      (case (some c) (. c mark))
+      (case none 0)))
+
+  (fn put-mark [b (list Cell) i :int m :int] (list Cell)
+    (map b (fn [c] (if (= (. c id) i) (with c :mark m) c))))
+
+  (fn free? [b (list Cell) i :int] :bool
+    (= (mark-at b i) 0))
+
+  (fn line-win [b (list Cell) i1 :int i2 :int i3 :int] :int
+    (let [m1 (mark-at b i1)
+          m2 (mark-at b i2)
+          m3 (mark-at b i3)]
+      (if (and (= m1 m2) (= m2 m3)) m1 0)))
+
+  (fn winner [b (list Cell)] :int
+    (let [w0 (line-win b 0 1 2)
+          w1 (if (= w0 0) (line-win b 3 4 5) w0)
+          w2 (if (= w1 0) (line-win b 6 7 8) w1)
+          w3 (if (= w2 0) (line-win b 0 3 6) w2)
+          w4 (if (= w3 0) (line-win b 1 4 7) w3)
+          w5 (if (= w4 0) (line-win b 2 5 8) w4)
+          w6 (if (= w5 0) (line-win b 0 4 8) w5)
+          w7 (if (= w6 0) (line-win b 2 4 6) w6)]
+      w7))
+
+  (fn full? [b (list Cell)] :bool
+    (all? b (fn [c] (not (= (. c mark) 0)))))
+
+  (fn win-at? [b (list Cell) i :int m :int] :bool
+    (and (free? b i) (= (winner (put-mark b i m)) m)))
+
+  (fn winning-move [b (list Cell) m :int] :int
+    (if (win-at? b 0 m) 0
+      (if (win-at? b 1 m) 1
+        (if (win-at? b 2 m) 2
+          (if (win-at? b 3 m) 3
+            (if (win-at? b 4 m) 4
+              (if (win-at? b 5 m) 5
+                (if (win-at? b 6 m) 6
+                  (if (win-at? b 7 m) 7
+                    (if (win-at? b 8 m) 8 -1))))))))))
+
+  (fn corner-idx [k :int] :int
+    (if (= k 0) 0 (if (= k 1) 2 (if (= k 2) 8 6))))
+
+  (fn edge-idx [k :int] :int
+    (if (= k 0) 1 (if (= k 1) 5 (if (= k 2) 7 3))))
+
+  (fn wr4 [k :int] :int
+    (if (> k 3) (- k 4) k))
+
+  (fn try-edge [b (list Cell) s :int] :int
+    (let [i1 (edge-idx (wr4 s))]
+      (if (free? b i1) i1
+        (let [i2 (edge-idx (wr4 (+ s 1)))]
+          (if (free? b i2) i2
+            (let [i3 (edge-idx (wr4 (+ s 2)))]
+              (if (free? b i3) i3
+                (let [i4 (edge-idx (wr4 (+ s 3)))]
+                  (if (free? b i4) i4 4)))))))))
+
+  (fn try-corner [b (list Cell) s :int] :int
+    (let [i1 (corner-idx (wr4 s))]
+      (if (free? b i1) i1
+        (let [i2 (corner-idx (wr4 (+ s 1)))]
+          (if (free? b i2) i2
+            (let [i3 (corner-idx (wr4 (+ s 2)))]
+              (if (free? b i3) i3
+                (let [i4 (corner-idx (wr4 (+ s 3)))]
+                  (if (free? b i4) i4 (try-edge b s))))))))))
+
+  (fn pick-cpu [b (list Cell) s :int] :int
+    (let [w (winning-move b 2)
+          blk (winning-move b 1)]
+      (if (>= w 0) w
+        (if (>= blk 0) blk
+          (if (and (free? b 4) (not (= s 1))) 4
+            (try-corner b s))))))
+
+  (fn ox-after-tap [b (list Cell) i :int s :int] (list Cell)
+    (if (and (= (winner b) 0) (free? b i))
+      (let [b1 (put-mark b i 1)
+            b2 (if (and (= (winner b1) 0) (not (full? b1)))
+                 (put-mark b1 (pick-cpu b1 s) 2)
+                 b1)]
+        b2)
+      b))
+
+  (fn ox-status [b (list Cell)] :string
+    (let [w (winner b)]
+      (if (= w 1) "あなたの勝ち！"
+        (if (= w 2) "相手の勝ち…"
+          (if (full? b) "引き分け" "あなたの番")))))
 
   (screen Home
-    (state count :int 0)
-    (state draft :string "")
-    (state items (list Item)
-      [(Item :id 1 :label "First task" :done false)
-       (Item :id 2 :label "Second task" :done false)])
-    (state next-id :int 3)
+    (state tab :int 0)
+    (state lights (list Light)
+      [(Light :id 0 :on 1) (Light :id 1 :on 0) (Light :id 2 :on 0)
+       (Light :id 3 :on 0) (Light :id 4 :on 1) (Light :id 5 :on 0)
+       (Light :id 6 :on 0) (Light :id 7 :on 0) (Light :id 8 :on 1)])
+    (state moves :int 0)
+    (state seed :int 0)
+    (state oxseed :int 0)
+    (state ox (list Cell)
+      [(Cell :id 0 :mark 0) (Cell :id 1 :mark 0) (Cell :id 2 :mark 0)
+       (Cell :id 3 :mark 0) (Cell :id 4 :mark 0) (Cell :id 5 :mark 0)
+       (Cell :id 6 :mark 0) (Cell :id 7 :mark 0) (Cell :id 8 :mark 0)])
 
-    (action increment []
-      (set! count (+ count 1)))
+    (action pick [n :int] (set! tab n))
 
-    (action reset-counters []
-      (do (set! count 0)
-          (set! draft "")))
+    (action press [idx :int]
+      (do
+        (set! lights (toggle-at lights idx))
+        (set! moves (+ moves 1))))
 
-    (action add-item []
-      (let [cleaned (trim draft)]
-        (if (empty? cleaned)
-          (set! draft "")
-          (do (set! items (append items (Item :id next-id :label cleaned :done false)))
-              (set! next-id (+ next-id 1))
-              (set! draft "")))))
+    (action reset []
+      (do
+        (set! lights (pattern-at seed))
+        (set! moves 0)))
 
-    (action toggle-item [target-id :int]
-      (set! items
-        (map items (fn [item]
-          (if (= (. item id) target-id)
-            (with item :done (not (. item done)))
-            item)))))
+    (action shuffle []
+      (do
+        (set! seed (if (>= seed 7) 0 (+ seed 1)))
+        (set! lights (pattern-at (if (>= seed 7) 0 (+ seed 1))))
+        (set! moves 0)))
+
+    (action ox-tap [i :int]
+      (do
+        (set! ox (ox-after-tap ox i oxseed))
+        (set! oxseed (if (>= oxseed 3) 0 (+ oxseed 1)))))
+
+    (action ox-reset []
+      (set! ox (empty-board)))
 
     (view
-      (vstack :id "home" :gap :space/md :padding :space/lg :bg :color/bg :width 420
-        (vstack :id "counter_group" :gap :space/sm
-          (text :id "counter_label" :value "COUNT" :size 12 :weight :bold :color :color/muted :font "Helvetica Neue")
-          (text :id "counter_value" :value (str count) :size 56 :font "Helvetica Neue" :weight :bold :color :color/text))
-        (hstack :id "counter_buttons" :gap :space/sm
-          (button :id "inc_btn" :label "+1" :bg :color/primary :color :color/on-accent :radius :radius/md
-                  :on-tap (call increment))
-          (button :id "reset_btn" :label "Reset" :bg :color/surface :color :color/text :radius :radius/md
-                  :on-tap (call reset-counters)))
-        (hstack :id "input_row" :gap :space/sm
-          (text-field :id "draft_input" :placeholder "Add a task" :bind draft
-                      :on-submit (call add-item)
-                      :font "Helvetica Neue" :size 16 :color :color/text)
-          (button :id "add_btn" :label "Add" :bg :color/primary :color :color/on-accent :radius :radius/md
-                  :on-tap (call add-item)))
-        (vstack :id "list" :gap :space/sm
-          (for :id "items_list" [item items] :key (. item id)
-            (hstack :id "item_row" :gap :space/md :padding :space/md :bg :color/surface :radius :radius/md
-              (text :id "item_label" :value (. item label) :size 16 :color :color/text :font "Helvetica Neue"
-                    :width 240)
-              (button :id "item_toggle" :label "Done" :bg :color/surface :color :color/muted :radius :radius/md
-                      :on-tap (call toggle-item (. item id))))))))))
+      (vstack :id "root" :bg :color/bg :padding :space/lg
+        (vstack :id "frame" :gap :space/md :width 380
+          (hstack :id "tabs" :gap :space/sm
+            (if :id "tab_a_sel" (= tab 0)
+              (button :id "tab_a_on" :label "ライツアウト" :bg :color/text :color :color/on-accent
+                      :radius :radius/md :on-tap (call pick 0) :height 25)
+              (button :id "tab_a_off" :label "ライツアウト" :bg :color/surface :color :color/text
+                      :radius :radius/md :on-tap (call pick 0)))
+            (if :id "tab_b_sel" (= tab 1)
+              (button :id "tab_b_on" :label "三目並べ" :bg :color/text :color :color/on-accent
+                      :radius :radius/md :on-tap (call pick 1))
+              (button :id "tab_b_off" :label "三目並べ" :bg :color/surface :color :color/text
+                      :radius :radius/md :on-tap (call pick 1) :height 25)))
+          (if :id "game_sel" (= tab 0)
+            (vstack :id "panel" :gap :space/md
+              (vstack :id "header" :gap :space/xs
+                (text :id "title" :value "LIGHTS OUT" :size 12 :weight :bold :color :color/muted :font "Helvetica Neue")
+                (text :id "status" :value (status-text lights) :size 22 :weight :bold :color :color/text :font "Helvetica Neue" :align :leading))
+              (hstack :id "meter" :gap :space/md
+                (text :id "moves_t" :value (str "手数 " moves) :size 14 :color :color/primary :font "Helvetica Neue"))
+              (vstack :id "board" :gap :space/sm
+                (hstack :id "row0" :gap :space/sm
+                  (if :id "sw0" (lit? lights 0)
+                    (button :id "c0_on" :label "●" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call press 0))
+                    (button :id "c0_off" :label "○" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call press 0)))
+                  (if :id "sw1" (lit? lights 1)
+                    (button :id "c1_on" :label "●" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call press 1))
+                    (button :id "c1_off" :label "○" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call press 1)))
+                  (if :id "sw2" (lit? lights 2)
+                    (button :id "c2_on" :label "●" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call press 2))
+                    (button :id "c2_off" :label "○" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call press 2))))
+                (hstack :id "row1" :gap :space/sm
+                  (if :id "sw3" (lit? lights 3)
+                    (button :id "c3_on" :label "●" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call press 3))
+                    (button :id "c3_off" :label "○" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call press 3)))
+                  (if :id "sw4" (lit? lights 4)
+                    (button :id "c4_on" :label "●" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call press 4))
+                    (button :id "c4_off" :label "○" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call press 4)))
+                  (if :id "sw5" (lit? lights 5)
+                    (button :id "c5_on" :label "●" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call press 5))
+                    (button :id "c5_off" :label "○" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call press 5))))
+                (hstack :id "row2" :gap :space/sm
+                  (if :id "sw6" (lit? lights 6)
+                    (button :id "c6_on" :label "●" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call press 6))
+                    (button :id "c6_off" :label "○" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call press 6)))
+                  (if :id "sw7" (lit? lights 7)
+                    (button :id "c7_on" :label "●" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call press 7))
+                    (button :id "c7_off" :label "○" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call press 7)))
+                  (if :id "sw8" (lit? lights 8)
+                    (button :id "c8_on" :label "●" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call press 8))
+                    (button :id "c8_off" :label "○" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call press 8)))))
+              (hstack :id "actions" :gap :space/sm
+                (button :id "reset_btn" :label "やりなおす" :bg :color/primary :color :color/on-accent :width 176
+                        :radius :radius/md :on-tap (call reset))
+                (button :id "shuffle_btn" :label "シャッフル" :bg :color/surface :color :color/text :width 176
+                        :radius :radius/md :on-tap (call shuffle))))
+            (vstack :id "ox_panel" :gap :space/md
+              (vstack :id "ox_header" :gap :space/xs
+                (text :id "ox_title" :value "OX" :size 12 :weight :bold :color :color/muted :font "Helvetica Neue")
+                (text :id "ox_status" :value (ox-status ox) :size 22 :weight :bold :color :color/text :font "Helvetica Neue"))
+              (vstack :id "ox_board" :gap :space/sm
+                (hstack :id "ox_row0" :gap :space/sm
+                  (if :id "ox0a" (= (mark-at ox 0) 1)
+                    (button :id "p0_1" :label "✕" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 0))
+                    (if :id "ox0b" (= (mark-at ox 0) 2)
+                      (button :id "p0_2" :label "◯" :size 32 :width 100 :height 100 :bg :color/primary :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 0))
+                      (button :id "p0_e" :label "・" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call ox-tap 0))))
+                  (if :id "ox1a" (= (mark-at ox 1) 1)
+                    (button :id "p1_1" :label "✕" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 1))
+                    (if :id "ox1b" (= (mark-at ox 1) 2)
+                      (button :id "p1_2" :label "◯" :size 32 :width 100 :height 100 :bg :color/primary :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 1))
+                      (button :id "p1_e" :label "・" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call ox-tap 1))))
+                  (if :id "ox2a" (= (mark-at ox 2) 1)
+                    (button :id "p2_1" :label "✕" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 2))
+                    (if :id "ox2b" (= (mark-at ox 2) 2)
+                      (button :id "p2_2" :label "◯" :size 32 :width 100 :height 100 :bg :color/primary :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 2))
+                      (button :id "p2_e" :label "・" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call ox-tap 2)))))
+                (hstack :id "ox_row1" :gap :space/sm
+                  (if :id "ox3a" (= (mark-at ox 3) 1)
+                    (button :id "p3_1" :label "✕" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 3))
+                    (if :id "ox3b" (= (mark-at ox 3) 2)
+                      (button :id "p3_2" :label "◯" :size 32 :width 100 :height 100 :bg :color/primary :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 3))
+                      (button :id "p3_e" :label "・" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call ox-tap 3))))
+                  (if :id "ox4a" (= (mark-at ox 4) 1)
+                    (button :id "p4_1" :label "✕" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 4))
+                    (if :id "ox4b" (= (mark-at ox 4) 2)
+                      (button :id "p4_2" :label "◯" :size 32 :width 100 :height 100 :bg :color/primary :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 4))
+                      (button :id "p4_e" :label "・" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call ox-tap 4))))
+                  (if :id "ox5a" (= (mark-at ox 5) 1)
+                    (button :id "p5_1" :label "✕" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 5))
+                    (if :id "ox5b" (= (mark-at ox 5) 2)
+                      (button :id "p5_2" :label "◯" :size 32 :width 100 :height 100 :bg :color/primary :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 5))
+                      (button :id "p5_e" :label "・" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call ox-tap 5)))))
+                (hstack :id "ox_row2" :gap :space/sm
+                  (if :id "ox6a" (= (mark-at ox 6) 1)
+                    (button :id "p6_1" :label "✕" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 6))
+                    (if :id "ox6b" (= (mark-at ox 6) 2)
+                      (button :id "p6_2" :label "◯" :size 32 :width 100 :height 100 :bg :color/primary :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 6))
+                      (button :id "p6_e" :label "・" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call ox-tap 6))))
+                  (if :id "ox7a" (= (mark-at ox 7) 1)
+                    (button :id "p7_1" :label "✕" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 7))
+                    (if :id "ox7b" (= (mark-at ox 7) 2)
+                      (button :id "p7_2" :label "◯" :size 32 :width 100 :height 100 :bg :color/primary :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 7))
+                      (button :id "p7_e" :label "・" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call ox-tap 7))))
+                  (if :id "ox8a" (= (mark-at ox 8) 1)
+                    (button :id "p8_1" :label "✕" :size 32 :width 100 :height 100 :bg :color/accent :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 8))
+                    (if :id "ox8b" (= (mark-at ox 8) 2)
+                      (button :id "p8_2" :label "◯" :size 32 :width 100 :height 100 :bg :color/primary :color :color/on-accent :radius :radius/lg :on-tap (call ox-tap 8))
+                      (button :id "p8_e" :label "・" :size 32 :width 100 :height 100 :bg :color/surface :color :color/muted :radius :radius/lg :on-tap (call ox-tap 8))))))
+              (button :id "ox_reset_btn" :label "もう一回" :bg :color/primary :color :color/on-accent :width 176
+                      :radius :radius/md :on-tap (call ox-reset)))))))))

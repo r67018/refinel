@@ -1,7 +1,10 @@
 (app TasksApp
+  (capabilities
+    (use clipboard/copy))
+
   (tokens
     (color :bg :light "#FFFFFF" :dark "#202124")
-    (color :surface :light "#F8F9FA" :dark "#2A2B2D")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
     (color :field :light "#FFFFFF" :dark "#303134")
     (color :text :light "#202124" :dark "#E8EAED")
     (color :muted :light "#70757A" :dark "#9AA0A6")
@@ -33,9 +36,6 @@
   (fn toggle-task [tasks (list Task) target-id :int] (list Task)
     (map tasks (fn [t] (if (= (. t id) target-id) (with t :done (not (. t done))) t))))
 
-  (fn remove-task [tasks (list Task) target-id :int] (list Task)
-    (filter tasks (fn [t] (not (= (. t id) target-id)))))
-
   (fn filter-tasks [tasks (list Task) active-filter Filter] (list Task)
     (match active-filter
       (case Filter/All tasks)
@@ -53,6 +53,7 @@
   (state draft-title :string "")
   (state active-filter Filter Filter/All)
   (state error-message :string "")
+  (state copied :bool false)
 
   (fn format-summary [tasks (list Task) active-filter Filter] :string
     (let [visible (filter-tasks tasks active-filter)
@@ -68,6 +69,11 @@
       (case ValidationError/Empty "Enter a task title")
       (case (ValidationError/TooLong count) (str "Title exceeds 80 characters: " count))))
 
+  (fn format-task-lines [tasks (list Task)] :string
+    (join
+      (map tasks (fn [t] (str (if (. t done) "Done" "Open") " · " (. t title))))
+      "\n"))
+
   (action submit-task []
     (match (validate-title draft-title)
       (case (ok title)
@@ -79,7 +85,14 @@
 
   (action set-filter [next Filter] (set! active-filter next))
   (action toggle-item [target-id :int] (set! tasks (toggle-task tasks target-id)))
-  (action delete-item [target-id :int] (set! tasks (remove-task tasks target-id)))
+  (action toggle-top []
+    (match (first (sort-tasks (filter-tasks tasks active-filter)))
+      (case (some top) (set! tasks (toggle-task tasks (. top id))))
+      (case none (set! tasks tasks))))
+  (action copy-visible []
+    (let [visible (filter-tasks tasks active-filter)]
+      (do (await (clipboard/copy (format-task-lines visible)))
+          (set! copied true))))
 
   (view
     (vstack :id "home" :gap :space/md :padding :space/lg :bg :color/bg :width 420
@@ -114,20 +127,25 @@
         (button :id "filter_completed_btn" :label "Completed"
                 :bg :color/surface :color :color/muted :radius 18
                 :on-tap (call set-filter Filter/Completed)))
+      (hstack :id "actions_bar" :gap :space/sm :padding :space/sm
+        (button :id "toggle_top_btn" :label "Top"
+                :bg :color/surface :color :color/muted :radius 18
+                :on-tap (call toggle-top))
+        (button :id "copy_visible_btn" :label (if copied "Copied" "Copy")
+                :bg :color/surface :color :color/muted :radius 18
+                :on-tap (call copy-visible)))
       (vstack :id "tasks_area" :width 388 :height 300
         (if :id "tasks_empty_switch" (empty? (filter-tasks tasks active-filter))
           (box :id "empty_state" :padding :space/lg :bg :color/surface :radius 16 :width 388
             (text :id "empty_state_text" :value "No matching tasks" :size 15 :color :color/muted :font "Roboto"))
-          (vstack :id "tasks_list_box" :gap :space/md :width 388
+          (vstack :id "tasks_list_box" :gap :space/sm :width 388
             (for :id "task_list" [task (sort-tasks (filter-tasks tasks active-filter))] :key (. task id)
               (hstack :id "task_row" :gap :space/lg :padding :space/md :bg :color/field :radius 16 :width 388
-                (button :id "task_toggle_btn" :label "" :icon :icon/check
+                (button :id "task_toggle_btn" :label (if (. task done) "Done" "Open") :icon :icon/check
                         :bg :color/surface :color :color/g-blue :radius :radius/md
                         :width 32 :height 32
                         :on-tap (call toggle-item (. task id)))
                 (text :id "task_title" :value (. task title)
                       :size 16 :weight :regular :color :color/text :width 220 :font "Roboto")
-                (button :id "task_delete_btn" :label "" :icon :icon/trash
-                        :bg :color/field :color :color/muted :radius :radius/md
-                        :width 36 :height 36
-                        :on-tap (call delete-item (. task id))))))))))))
+                (text :id "task_priority" :value (str "P" (. task priority))
+                      :size 13 :weight :medium :color :color/muted :font "Roboto"))))))))))
