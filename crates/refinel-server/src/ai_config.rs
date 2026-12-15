@@ -1105,43 +1105,6 @@ impl AiConfig {
         }
     }
 
-    pub fn active_badge_label(&self) -> String {
-        let effort = self.active_effort().trim();
-        let base = match self.backend {
-            AiBackendKind::CustomCli => {
-                if self.cli_command.trim().is_empty() {
-                    return "CLI 未設定".to_string();
-                }
-                let model = self.cli_model.trim();
-                let preset = if self.cli_preset == CliPreset::Custom {
-                    extract_first_token(&self.cli_command).unwrap_or("CLI")
-                } else {
-                    self.cli_preset.label()
-                };
-                if model.is_empty() {
-                    format!("CLI · {preset}")
-                } else {
-                    model.to_string()
-                }
-            }
-            AiBackendKind::OpenAiCompatibleApi => {
-                let model = self.api_model.trim();
-                if !model.is_empty() {
-                    model.to_string()
-                } else if !self.api_base_url.trim().is_empty() {
-                    "API".to_string()
-                } else {
-                    return "API 未設定".to_string();
-                }
-            }
-        };
-        if effort.is_empty() {
-            base
-        } else {
-            format!("{base} · {effort}")
-        }
-    }
-
     /// Resolves a CLI command template into either direct argv or a shell invocation.
     pub fn resolve_cli_invocation(
         &self,
@@ -1613,15 +1576,6 @@ pub fn binary_exists_on_path(bin: &str) -> bool {
         }
     }
     false
-}
-
-fn extract_first_token(cmd: &str) -> Option<&str> {
-    let tok = cmd.split_whitespace().next()?;
-    let base = Path::new(tok)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(tok);
-    if base.is_empty() { None } else { Some(base) }
 }
 
 fn contains_shell_metacharacters(input: &str) -> bool {

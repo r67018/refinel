@@ -110,20 +110,10 @@ pub fn render_chat_panel(
     let on_toggle_presentation = Rc::clone(&callbacks.on_toggle_presentation);
     let on_clear = Rc::clone(&callbacks.on_clear);
     let on_toggle_settings_btn = Rc::clone(&callbacks.on_toggle_settings);
-    let on_toggle_settings_pill = Rc::clone(&callbacks.on_toggle_settings);
 
     let configured = client.ai_config.is_active_backend_configured();
-    let provider_dot = if configured {
-        theme.status_green
-    } else {
-        theme.status_orange
-    };
     let has_clear = !client.ai_settings_open
         && (!client.chat_messages.is_empty() || client.chat_session_active);
-    let badge_avail_w = panel_width - if has_clear { 220.0 } else { 191.0 };
-    let show_provider_badge = !client.ai_settings_open && badge_avail_w >= 48.0;
-    let badge_max_chars = ((badge_avail_w - 26.0) / 6.5).floor().clamp(4.0, 16.0) as usize;
-    let provider_label = truncate_badge(&client.ai_config.active_badge_label(), badge_max_chars);
 
     let mut header_col = div().flex().flex_col().w_full().flex_shrink_0();
 
@@ -194,32 +184,10 @@ pub fn render_chat_panel(
         .gap(px(5.0))
         .flex_shrink_0();
 
-    if show_provider_badge {
-        let hover_bg = theme.control_hover;
-        header_actions = header_actions.child(
-            div()
-                .id("chat_provider_badge")
-                .rounded_full()
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_toggle_settings_pill(window, cx);
-                })
-                .child(widgets::status_dot_pill(
-                    provider_dot,
-                    provider_label,
-                    false,
-                    fonts.mono(),
-                    theme,
-                )),
-        );
-    }
-
     header_actions = header_actions.child(widgets::icon_circle_button(
         "chat_settings_toggle",
         Icon::Settings,
-        24.0,
+        26.0,
         client.ai_settings_open,
         true,
         theme,
@@ -230,7 +198,7 @@ pub fn render_chat_panel(
         header_actions = header_actions.child(widgets::icon_circle_button(
             "chat_clear",
             Icon::Trash,
-            24.0,
+            26.0,
             false,
             true,
             theme,
@@ -246,7 +214,7 @@ pub fn render_chat_panel(
     header_actions = header_actions.child(widgets::icon_circle_button(
         "chat_toggle_presentation",
         toggle_icon,
-        24.0,
+        26.0,
         false,
         true,
         theme,
@@ -256,7 +224,7 @@ pub fn render_chat_panel(
     header_actions = header_actions.child(widgets::icon_circle_button(
         "chat_close",
         Icon::CloseX,
-        24.0,
+        26.0,
         false,
         true,
         theme,
@@ -273,7 +241,7 @@ pub fn render_chat_panel(
             .w_full()
             .px(px(14.0))
             .pt(px(if is_popover { 2.0 } else { 12.0 }))
-            .pb(px(8.0))
+            .pb(px(6.0))
             .child(title_area)
             .child(header_actions),
     );
