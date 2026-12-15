@@ -115,6 +115,27 @@ swift build
 xcodebuild -scheme CounterRelease -destination 'generic/platform=iOS Simulator' build
 ```
 
+## HTTP Capabilities
+
+Declare `http/get` or `http/post` to call HTTP from actions. Both return `(result HttpResponse HttpError)`; HTTP 4xx and 5xx responses are returned as `ok`, while `err` covers invalid URLs and transport failures.
+
+```lisp
+(capabilities
+  (use http/get)
+  (use http/post))
+
+(action load []
+  (match (http/get "https://api.example.com/tasks")
+    (case (ok response)
+      (set! body (. response body)))
+    (case (err error)
+      (set! body "failed"))))
+```
+
+`HttpResponse` has `status`, `headers`, and `body`. Headers are a list of `HttpHeader` records with `name` and `value`. `HttpError` has `InvalidUrl` and `RequestFailed` variants.
+
+`http/post` takes a URL and a body and sends the body as `text/plain; charset=utf-8`. Custom request headers are not supported yet. HTTP capabilities are available on `swiftui`, `web`, `compose`, and `winui3`; `gtk4` currently rejects them. Android apps need the `android.permission.INTERNET` permission in their manifest. Live preview sends HTTP from the dev server rather than from connected mobile runtimes.
+
 ## MCP Tools
 
 | Tool | Purpose |

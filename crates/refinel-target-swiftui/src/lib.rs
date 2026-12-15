@@ -477,6 +477,8 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
         .iter()
         .any(|c| matches!(*c, "clipboard/copy" | "haptics/impact"));
     let needs_local_auth = ordered_caps.contains(&"biometrics/authenticate");
+    let mut has_http_get = false;
+    let mut has_http_post = false;
 
     let mut permissions = Vec::new();
     let mut out = String::new();
@@ -559,7 +561,15 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
                 out.push_str("        return false\n");
                 out.push_str("        #endif\n");
                 out.push_str("    }\n");
-                out.push_str("}\n");
+                    out.push_str("}\n");
+            }
+            "http/get" => {
+                permissions.push("http/get".to_string());
+                has_http_get = true;
+            }
+            "http/post" => {
+                permissions.push("http/post".to_string());
+                has_http_post = true;
             }
             other => {
                 return Err(CompileError::Internal(format!(
@@ -567,6 +577,63 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
                 )));
             }
         }
+    }
+
+    if has_http_get || has_http_post {
+        out.push('\n');
+        out.push_str("public enum RefinelHttp {\n");
+        out.push_str("    private static func parseURL(_ text: String) -> URL? {\n");
+        out.push_str("        guard let url = URL(string: text),\n");
+        out.push_str("              let scheme = url.scheme?.lowercased(),\n");
+        out.push_str("              scheme == \"http\" || scheme == \"https\",\n");
+        out.push_str("              let host = url.host,\n");
+        out.push_str("              !host.isEmpty else {\n");
+        out.push_str("            return nil\n");
+        out.push_str("        }\n");
+        out.push_str("        return url\n");
+        out.push_str("    }\n\n");
+        out.push_str(
+            "    private static func send(_ request: URLRequest) async -> RefinelResult<HttpResponse, HttpError> {\n",
+        );
+        out.push_str("        do {\n");
+        out.push_str("            let (data, response) = try await URLSession.shared.data(for: request)\n");
+        out.push_str("            guard let http = response as? HTTPURLResponse else {\n");
+        out.push_str("                return .err(.requestFailed(\"HTTP response was unavailable\"))\n");
+        out.push_str("            }\n");
+        out.push_str("            var headers: [HttpHeader] = []\n");
+        out.push_str("            for (name, value) in http.allHeaderFields {\n");
+        out.push_str("                headers.append(HttpHeader(name: String(describing: name), value: String(describing: value)))\n");
+        out.push_str("            }\n");
+        out.push_str("            return .ok(HttpResponse(status: http.statusCode, headers: headers, body: String(decoding: data, as: UTF8.self)))\n");
+        out.push_str("        } catch {\n");
+        out.push_str("            return .err(.requestFailed(error.localizedDescription))\n");
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+        if has_http_get {
+            out.push('\n');
+            out.push_str("    public static func get(_ urlText: String) async -> RefinelResult<HttpResponse, HttpError> {\n");
+            out.push_str("        guard let url = parseURL(urlText) else {\n");
+            out.push_str("            return .err(.invalidUrl)\n");
+            out.push_str("        }\n");
+            out.push_str("        var request = URLRequest(url: url)\n");
+            out.push_str("        request.httpMethod = \"GET\"\n");
+            out.push_str("        return await send(request)\n");
+            out.push_str("    }\n");
+        }
+        if has_http_post {
+            out.push('\n');
+            out.push_str("    public static func post(_ urlText: String, _ body: String) async -> RefinelResult<HttpResponse, HttpError> {\n");
+            out.push_str("        guard let url = parseURL(urlText) else {\n");
+            out.push_str("            return .err(.invalidUrl)\n");
+            out.push_str("        }\n");
+            out.push_str("        var request = URLRequest(url: url)\n");
+            out.push_str("        request.httpMethod = \"POST\"\n");
+            out.push_str("        request.setValue(\"text/plain; charset=utf-8\", forHTTPHeaderField: \"Content-Type\")\n");
+            out.push_str("        request.httpBody = Data(body.utf8)\n");
+            out.push_str("        return await send(request)\n");
+            out.push_str("    }\n");
+        }
+        out.push_str("}\n");
     }
 
     Ok((out, permissions))
@@ -1905,6 +1972,33 @@ fn emit_expr(
                     call
                 })
             }
+            "http/get" => {
+                let arg0 = args.first().ok_or_else(|| {
+                    CompileError::Internal("http/get requires 1 argument".to_string())
+                })?;
+                let url_code = emit_expr(arg0, env, Some(&ValueType::String), true, ctx)?;
+                let call = format!("RefinelHttp.get({url_code})");
+                Ok(if ctx.auto_await {
+                    format!("await {call}")
+                } else {
+                    call
+                })
+            }
+            "http/post" => {
+                let (Some(url), Some(body)) = (args.first(), args.get(1)) else {
+                    return Err(CompileError::Internal(
+                        "http/post requires 2 arguments".to_string(),
+                    ));
+                };
+                let url_code = emit_expr(url, env, Some(&ValueType::String), true, ctx)?;
+                let body_code = emit_expr(body, env, Some(&ValueType::String), true, ctx)?;
+                let call = format!("RefinelHttp.post({url_code}, {body_code})");
+                Ok(if ctx.auto_await {
+                    format!("await {call}")
+                } else {
+                    call
+                })
+            }
             other => Err(CompileError::Internal(format!(
                 "unsupported capability '{other}' on target 'swiftui'"
             ))),
@@ -2400,7 +2494,10 @@ fn emit_builtin_swift(
 }
 
 fn capability_is_async(capability: &str) -> bool {
-    matches!(capability, "clipboard/copy" | "biometrics/authenticate")
+    matches!(
+        capability,
+        "clipboard/copy" | "biometrics/authenticate" | "http/get" | "http/post"
+    )
 }
 
 fn prop_keyword<'a>(node: &'a ViewNode, prop_name: &str) -> Option<&'a str> {

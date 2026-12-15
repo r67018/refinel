@@ -619,3 +619,69 @@ fn text_field_on_submit_emits_swiftui_on_submit_modifier() {
 
     swiftc_typecheck_bundle(&bundle.files, "text_field_on_submit");
 }
+
+#[test]
+fn compile_swiftui_supports_http_capabilities() {
+    let source = r##"
+(app NetApp
+  (capabilities
+    (use http/get)
+    (use http/post))
+  (fn error-message [error HttpError] :string
+    (match error
+      (case HttpError/InvalidUrl "invalid")
+      (case (HttpError/RequestFailed message) message)))
+  (screen Home
+    (state status :int 0)
+    (state header-count :int 0)
+    (state payload :string "")
+    (action load []
+      (match (http/get "https://example.com/data")
+        (case (ok response)
+          (do (set! status (. response status))
+              (set! header-count (len (. response headers)))
+              (set! payload (. response body))))
+        (case (err error)
+          (set! payload (error-message error)))))
+    (action save []
+      (match (http/post "https://example.com/data" payload)
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! payload (error-message error)))))
+    (view
+      (vstack :id "root"
+        (text :id "status" :value (str status))
+        (button :id "load_btn" :label "Load" :on-tap (call load))
+        (button :id "save_btn" :label "Save" :on-tap (call save))))))
+"##;
+    let app = parse_app(source).expect("parse http app");
+    let bundle = compile_swiftui(&app).expect("compile http app for swiftui");
+    assert_eq!(
+        bundle.permissions,
+        vec!["http/get".to_string(), "http/post".to_string()]
+    );
+    let caps = &bundle.files["RefinelCapabilities.swift"];
+    assert!(caps.contains("public enum RefinelHttp"));
+    assert!(caps.contains("URLSession.shared.data(for: request)"));
+    assert!(caps.contains("public static func get(_ urlText: String) async"));
+    assert!(caps.contains("public static func post(_ urlText: String, _ body: String) async"));
+    assert!(caps.contains("request.httpMethod = \"POST\""));
+    assert!(caps.contains("request.setValue(\"text/plain; charset=utf-8\", forHTTPHeaderField: \"Content-Type\")"));
+
+    let logic = &bundle.files["RefinelLogic.swift"];
+    assert!(logic.contains("public struct HttpResponse: Equatable"));
+    assert!(logic.contains("public struct HttpHeader: Equatable"));
+    assert!(logic.contains("public enum HttpError: Equatable"));
+    assert!(logic.contains("case invalidUrl"));
+    assert!(logic.contains("case requestFailed(String)"));
+
+    let home = &bundle.files["HomeView.swift"];
+    assert!(home.contains("private func load() async {"));
+    assert!(home.contains("await RefinelHttp.get(\"https://example.com/data\")"));
+    assert!(home.contains("await RefinelHttp.post(\"https://example.com/data\", payload)"));
+    assert!(home.contains("response.status"));
+    assert!(home.contains("response.body"));
+
+    swiftc_typecheck_bundle(&bundle.files, "http_capabilities");
+}

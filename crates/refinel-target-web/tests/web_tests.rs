@@ -1102,3 +1102,55 @@ fn compile_web_renders_arbitrary_lucide_catalog_icons_and_animations() {
     assert_valid_js_if_node_available(&bundle.files["app.js"]);
 }
 
+#[test]
+fn compile_web_emits_fetch_helpers_for_http_capabilities() {
+    let source = r##"
+(app NetApp
+  (capabilities
+    (use http/get)
+    (use http/post))
+  (fn error-message [error HttpError] :string
+    (match error
+      (case HttpError/InvalidUrl "invalid")
+      (case (HttpError/RequestFailed message) message)))
+  (screen Home
+    (state status :int 0)
+    (state body :string "")
+    (action load []
+      (match (http/get "https://example.com/data")
+        (case (ok response)
+          (do (set! status (. response status))
+              (set! body (. response body))))
+        (case (err error)
+          (set! body (error-message error)))))
+    (action save []
+      (match (http/post "https://example.com/data" "payload")
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! body (error-message error)))))
+    (view
+      (vstack :id "root"
+        (text :id "status" :value (str status))
+        (button :id "load_btn" :label "Load" :on-tap (call load))
+        (button :id "save_btn" :label "Save" :on-tap (call save))))))
+"##;
+    let app = parse_app(source).expect("parse http app");
+    let bundle = compile_web(&app).expect("compile http app for web");
+    assert_eq!(
+        bundle.permissions,
+        vec!["http/get".to_string(), "http/post".to_string()]
+    );
+    let js = &bundle.files["app.js"];
+    assert!(js.contains("async function refinelHttpRequest"));
+    assert!(js.contains("async function httpGet(url)"));
+    assert!(js.contains("async function httpPost(url, body)"));
+    assert!(js.contains("return { ok: false, error: { tag: \"InvalidUrl\" } };"));
+    assert!(js.contains("tag: \"RequestFailed\""));
+    assert!(js.contains("init.headers = { \"Content-Type\": \"text/plain; charset=utf-8\" };"));
+    assert!(js.contains("const __m = await httpGet(\"https://example.com/data\");"));
+    assert!(js.contains("await httpPost(\"https://example.com/data\", \"payload\")"));
+    assert!(js.contains("async function action_load()"));
+    assert!(js.contains("async function action_save()"));
+    assert_valid_js_if_node_available(js);
+}

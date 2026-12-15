@@ -1,11 +1,11 @@
 use refinel_core::ast::{App, LiteralValue, PropValue, TokenCategory, ValueType, ViewKind};
 use refinel_core::runtime::{ColorTokenSnapshot, NumberTokenSnapshot};
 use refinel_core::{
-    ColorPair, CompileError, CompiledBundle, CompilerRegistry, MockCapabilityHost, PropProvenance,
-    RenderNode, ResolvedPropValue, RewriteError, RewriteOp, Runtime, RuntimeError, RuntimeValue,
-    Severity, TargetCompiler, TargetId, apply_and_verify, apply_rewrites, capability_supported_on,
-    eval_pure_function, is_known_icon, known_capabilities, known_icons, parse_app,
-    verify_app_for_target, verify_source, verify_source_for_target,
+    CapabilityHost, ColorPair, CompileError, CompiledBundle, CompilerRegistry, MockCapabilityHost,
+    PropProvenance, RenderNode, ResolvedPropValue, RewriteError, RewriteOp, Runtime, RuntimeError,
+    RuntimeValue, Severity, TargetCompiler, TargetId, apply_and_verify, apply_rewrites,
+    capability_supported_on, eval_pure_function, is_known_icon, known_capabilities, known_icons,
+    parse_app, verify_app_for_target, verify_source, verify_source_for_target,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -750,7 +750,13 @@ fn compiler_registry_registers_and_dispatches_targets() {
 fn verify_for_target_enforces_capability_support_matrix() {
     assert_eq!(
         known_capabilities(),
-        &["clipboard/copy", "haptics/impact", "biometrics/authenticate"]
+        &[
+            "clipboard/copy",
+            "haptics/impact",
+            "biometrics/authenticate",
+            "http/get",
+            "http/post"
+        ]
     );
 
     for &target in TargetId::all() {
@@ -879,6 +885,176 @@ fn verify_for_target_enforces_capability_support_matrix() {
         !unknown_web.diagnostics.iter().any(|d| d.code == "E014"),
         "unknown capability should not emit E014"
     );
+
+    for &target in TargetId::all() {
+        let expected = target != TargetId::Gtk4;
+        assert_eq!(
+            capability_supported_on("http/get", target),
+            expected,
+            "http/get support for {}",
+            target.as_str()
+        );
+        assert_eq!(
+            capability_supported_on("http/post", target),
+            expected,
+            "http/post support for {}",
+            target.as_str()
+        );
+    }
+}
+
+#[test]
+fn http_capabilities_support_builtin_response_types() {
+    let source = r#"
+(app NetApp
+  (capabilities
+    (use http/get)
+    (use http/post))
+  (fn describe-error [error HttpError] :string
+    (match error
+      (case HttpError/InvalidUrl "invalid url")
+      (case (HttpError/RequestFailed message) message)))
+  (fn header-count [response HttpResponse] :int
+    (len (. response headers)))
+  (fn first-header-name [response HttpResponse] :string
+    (match (first (. response headers))
+      (case (some header) (. header name))
+      (case none "")))
+  (screen Home
+    (state status :int 0)
+    (state body :string "")
+    (state message :string "")
+    (action load []
+      (match (http/get "https://example.com/tasks")
+        (case (ok response)
+          (do (set! status (. response status))
+              (set! body (. response body))
+              (set! message (str (header-count response) " " (first-header-name response)))))
+        (case (err error)
+          (set! message (describe-error error)))))
+    (action save []
+      (match (http/post "https://example.com/tasks" body)
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! message (describe-error error)))))
+    (view
+      (vstack :id "root"
+        (text :id "status" :value (str status))
+        (text :id "message" :value message)))))
+"#;
+    let app = parse_app(source).expect("http app should parse");
+    assert!(app.find_record("HttpResponse").is_some());
+    assert!(app.find_record("HttpHeader").is_some());
+    assert!(app.find_enum("HttpError").is_some());
+    let report = verify_source(source);
+    assert!(report.valid, "http app should verify: {:?}", report.diagnostics);
+
+    for target in [
+        TargetId::SwiftUi,
+        TargetId::Web,
+        TargetId::Compose,
+        TargetId::WinUi3,
+    ] {
+        let target_report = verify_source_for_target(source, Some(target));
+        assert!(
+            target_report.valid,
+            "http app should verify for {}: {:?}",
+            target.as_str(),
+            target_report.diagnostics
+        );
+    }
+    let gtk4_report = verify_source_for_target(source, Some(TargetId::Gtk4));
+    assert!(!gtk4_report.valid);
+    assert!(
+        gtk4_report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E014" && d.message.contains("http/get"))
+    );
+
+    let bad_arity = r#"
+(app NetApp
+  (capabilities (use http/get))
+  (screen Home
+    (state done :bool false)
+    (action load []
+      (match (http/get)
+        (case (ok response) (set! done true))
+        (case (err error) (set! done false))))
+    (view (button :id "root" :label "Load" :on-tap (call load)))))
+"#;
+    let bad_arity_report = verify_source(bad_arity);
+    assert!(bad_arity_report
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "capability_arity_mismatch"));
+
+    let undeclared = r#"
+(app NetApp
+  (screen Home
+    (state done :bool false)
+    (action load []
+      (match (http/get "https://example.com")
+        (case (ok response) (set! done true))
+        (case (err error) (set! done false))))
+    (view
+      (button :id "load" :label "Load" :on-tap (call load)))))
+"#;
+    let undeclared_report = verify_source(undeclared);
+    assert!(undeclared_report
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "undeclared_capability"));
+
+    let pure_call = r#"
+(app NetApp
+  (capabilities (use http/get))
+  (fn fetch-title [] :string
+    (match (http/get "https://example.com")
+      (case (ok response) (. response body))
+      (case (err error) "error")))
+  (screen Home
+    (view (text :id "root" :value (fetch-title)))))
+"#;
+    let pure_report = verify_source(pure_call);
+    assert!(pure_report
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "capability_in_pure_expr"));
+}
+
+#[tokio::test]
+async fn mock_http_capabilities_return_successful_empty_responses() {
+    let host = MockCapabilityHost::new();
+    for (capability, args) in [
+        (
+            "http/get",
+            vec![RuntimeValue::Str("https://example.com".to_string())],
+        ),
+        (
+            "http/post",
+            vec![
+                RuntimeValue::Str("https://example.com".to_string()),
+                RuntimeValue::Str("body".to_string()),
+            ],
+        ),
+    ] {
+        let value = host.invoke(capability, &args).await.unwrap();
+        let RuntimeValue::Result { ok: true, value } = value else {
+            panic!("{capability} mock should return an ok result");
+        };
+        let RuntimeValue::Record { type_name, fields } = *value else {
+            panic!("{capability} mock should return an HttpResponse record");
+        };
+        assert_eq!(type_name, "HttpResponse");
+        assert_eq!(fields.get("status"), Some(&RuntimeValue::Int(200)));
+        assert_eq!(fields.get("headers"), Some(&RuntimeValue::List(Vec::new())));
+        assert_eq!(
+            fields.get("body"),
+            Some(&RuntimeValue::Str(String::new()))
+        );
+    }
 }
 
 #[test]

@@ -24,7 +24,8 @@ pub use runtime::{
     CapabilityCallRecord, CapabilityHost, ColorPair, ColorTokenSnapshot, MockCapabilityHost,
     NodePatch, NumberTokenSnapshot, PropProvenance, RenderDiff, RenderNode, ResolvedProp,
     ResolvedPropValue, Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue, TokensSnapshot,
-    compute_token_usage_counts, eval_pure_function,
+    compute_token_usage_counts, eval_pure_function, http_invalid_url_result, http_ok_result,
+    http_request_failed_result,
 };
 pub use sexpr::{SExpr, SExprKind, parse_sexpr};
 pub use span::{LineCol, Span, span_to_line_col};

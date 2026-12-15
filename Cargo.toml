@@ -31,3 +31,4 @@ tokio-tungstenite = "0.26"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 arboard = "3"
 keyring = { version = "3", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

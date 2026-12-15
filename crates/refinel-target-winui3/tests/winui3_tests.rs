@@ -590,3 +590,69 @@ fn text_field_on_submit_emits_winui_key_down_handlers() {
     assert!(cs.contains(".KeyDown += async (s, e) =>"));
     assert!(cs.contains("await CopyRowAsync("));
 }
+
+#[test]
+fn compile_winui3_supports_http_capabilities() {
+    let source = r##"
+(app NetApp
+  (capabilities
+    (use http/get)
+    (use http/post))
+  (fn error-message [error HttpError] :string
+    (match error
+      (case HttpError/InvalidUrl "invalid")
+      (case (HttpError/RequestFailed message) message)))
+  (screen Home
+    (state status :int 0)
+    (state header-count :int 0)
+    (state payload :string "")
+    (action load []
+      (match (http/get "https://example.com/data")
+        (case (ok response)
+          (do (set! status (. response status))
+              (set! header-count (len (. response headers)))
+              (set! payload (. response body))))
+        (case (err error)
+          (set! payload (error-message error)))))
+    (action save []
+      (match (http/post "https://example.com/data" payload)
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! payload (error-message error)))))
+    (view
+      (vstack :id "root"
+        (text :id "status" :value (str status))
+        (button :id "load_btn" :label "Load" :on-tap (call load))
+        (button :id "save_btn" :label "Save" :on-tap (call save))))))
+"##;
+    let app = parse_app(source).expect("parse http app");
+    let bundle = compile_winui3(&app).expect("compile http app for winui3");
+    assert_eq!(
+        bundle.permissions,
+        vec!["http/get".to_string(), "http/post".to_string()]
+    );
+    let caps = &bundle.files["RefinelCapabilities.cs"];
+    assert!(caps.contains("using System.Threading.Tasks;"));
+    assert!(caps.contains("public static class RefinelHttp"));
+    assert!(caps.contains("System.Net.Http.HttpClient"));
+    assert!(caps.contains("GetAsync(string urlText)"));
+    assert!(caps.contains("PostAsync(string urlText, string body)"));
+    assert!(caps.contains("new HttpError.InvalidUrl()"));
+    assert!(caps.contains("new HttpError.RequestFailed(error.Message)"));
+    assert!(caps.contains("new RefinelResult<HttpResponse, HttpError>.Ok("));
+
+    let logic = &bundle.files["RefinelLogic.cs"];
+    assert!(logic.contains("public sealed record HttpHeader(string Name, string Value);"));
+    assert!(logic.contains("public sealed record HttpResponse(int Status, List<HttpHeader> Headers, string Body)"));
+    assert!(logic.contains("public abstract record HttpError"));
+    assert!(logic.contains("public sealed record InvalidUrl : HttpError;"));
+    assert!(logic.contains("public sealed record RequestFailed(string Value) : HttpError;"));
+
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    assert!(cs.contains("private async"));
+    assert!(cs.contains("LoadAsync()"));
+    assert!(cs.contains("SaveAsync()"));
+    assert!(cs.contains("await RefinelHttp.GetAsync(\"https://example.com/data\")"));
+    assert!(cs.contains("await RefinelHttp.PostAsync(\"https://example.com/data\", _payload)"));
+}

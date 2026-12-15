@@ -1,3 +1,4 @@
+use crate::icons::is_known_icon;
 use crate::animation::{AnimationEasing, AnimationLoop, AnimationPreset};
 use crate::ast::{
     ActionDecl, App, BinaryOp, EnumDecl, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue,
@@ -8,6 +9,7 @@ use crate::span::{Span, span_to_line_col};
 use crate::target::TargetId;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,7 +66,8 @@ const NATIVE_TARGETS: &[TargetId] = &[
     TargetId::Gtk4,
 ];
 
-const CAPABILITY_REGISTRY: &[CapabilitySignature] = &[
+static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|| {
+    vec![
     CapabilitySignature {
         name: "clipboard/copy",
         params: &[ValueType::String],
@@ -86,30 +89,45 @@ const CAPABILITY_REGISTRY: &[CapabilitySignature] = &[
         is_async: true,
         supported_targets: NATIVE_TARGETS,
     },
-];
+    CapabilitySignature {
+        name: "http/get",
+        params: &[ValueType::String],
+        ret: ValueType::Result {
+            ok: Box::new(ValueType::Named("HttpResponse".to_string())),
+            err: Box::new(ValueType::Named("HttpError".to_string())),
+        },
+        is_async: true,
+        supported_targets: &[
+            TargetId::SwiftUi,
+            TargetId::Web,
+            TargetId::Compose,
+            TargetId::WinUi3,
+        ],
+    },
+    CapabilitySignature {
+        name: "http/post",
+        params: &[ValueType::String, ValueType::String],
+        ret: ValueType::Result {
+            ok: Box::new(ValueType::Named("HttpResponse".to_string())),
+            err: Box::new(ValueType::Named("HttpError".to_string())),
+        },
+        is_async: true,
+        supported_targets: &[
+            TargetId::SwiftUi,
+            TargetId::Web,
+            TargetId::Compose,
+            TargetId::WinUi3,
+        ],
+    },
+    ]
+});
 
 const KNOWN_CAPABILITIES: &[&str] = &[
     "clipboard/copy",
     "haptics/impact",
     "biometrics/authenticate",
-];
-
-const KNOWN_ICONS: &[&str] = &[
-    "copy",
-    "plus",
-    "check",
-    "trash",
-    "edit",
-    "search",
-    "settings",
-    "close",
-    "arrow-right",
-    "sparkles",
-    "refresh",
-    "share",
-    "heart",
-    "star",
-    "info",
+    "http/get",
+    "http/post",
 ];
 
 const RESERVED_FORMS: &[&str] = &[
@@ -158,14 +176,6 @@ pub fn capability_supported_on(capability: &str, target: TargetId) -> bool {
 
 pub fn known_capabilities() -> &'static [&'static str] {
     KNOWN_CAPABILITIES
-}
-
-pub fn known_icons() -> &'static [&'static str] {
-    KNOWN_ICONS
-}
-
-pub fn is_known_icon(name: &str) -> bool {
-    KNOWN_ICONS.contains(&name)
 }
 
 pub fn is_valid_hex_color(value: &str) -> bool {

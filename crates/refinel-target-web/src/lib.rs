@@ -1486,6 +1486,50 @@ fn emit_js(app: &App, permissions: &[String]) -> Result<String, CompileError> {
         out.push_str("  }\n");
         out.push_str("}\n\n");
     }
+    if permissions
+        .iter()
+        .any(|p| p == "http/get" || p == "http/post")
+    {
+        out.push_str(r#"async function refinelHttpRequest(method, urlText, body) {
+  let url;
+  try {
+    url = new URL(String(urlText));
+  } catch (_error) {
+    return { ok: false, error: { tag: "InvalidUrl" } };
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return { ok: false, error: { tag: "InvalidUrl" } };
+  }
+  try {
+    const init = { method };
+    if (body !== undefined) {
+      init.headers = { "Content-Type": "text/plain; charset=utf-8" };
+      init.body = String(body);
+    }
+    const response = await fetch(url, init);
+    const headers = [];
+    response.headers.forEach((value, name) => {
+      headers.push({ name, value });
+    });
+    const text = await response.text();
+    return { ok: true, value: { status: response.status, headers, body: text } };
+  } catch (error) {
+    return { ok: false, error: { tag: "RequestFailed", value: String(error) } };
+  }
+}
+
+"#);
+        if permissions.iter().any(|p| p == "http/get") {
+            out.push_str(
+                "async function httpGet(url) {\n  return refinelHttpRequest(\"GET\", url);\n}\n\n",
+            );
+        }
+        if permissions.iter().any(|p| p == "http/post") {
+            out.push_str(
+                "async function httpPost(url, body) {\n  return refinelHttpRequest(\"POST\", url, body);\n}\n\n",
+            );
+        }
+    }
 
     // 1b. Pure runtime helpers & app-level pure functions (ONLY emitted when needed)
     if app.needs_logic_support() {
@@ -2514,7 +2558,11 @@ fn emit_js_stmt(
         }
         Stmt::Await { expr, .. } => {
             let code = emit_js_expr(expr, app, Some(screen), env, locals, true)?;
-            let _ = writeln!(out, "{pad}await {code};");
+            if matches!(expr, Expr::CallCapability { .. }) {
+                let _ = writeln!(out, "{pad}{code};");
+            } else {
+                let _ = writeln!(out, "{pad}await {code};");
+            }
             Ok(())
         }
         Stmt::If {
@@ -2584,7 +2632,7 @@ fn emit_js_stmt(
         Stmt::Expr(expr) => match expr {
             Expr::CallCapability { .. } => {
                 let code = emit_js_expr(expr, app, Some(screen), env, locals, true)?;
-                let _ = writeln!(out, "{pad}await {code};");
+                let _ = writeln!(out, "{pad}{code};");
                 Ok(())
             }
             _ => {
@@ -2803,7 +2851,24 @@ fn emit_js_expr(
                     CompileError::Internal("clipboard/copy requires 1 argument".to_string())
                 })?;
                 let arg_js = emit_js_expr(arg0, app, screen, env, locals, true)?;
-                Ok(format!("clipboardCopy({arg_js})"))
+                Ok(format!("await clipboardCopy({arg_js})"))
+            }
+            "http/get" => {
+                let arg0 = args.first().ok_or_else(|| {
+                    CompileError::Internal("http/get requires 1 argument".to_string())
+                })?;
+                let url_js = emit_js_expr(arg0, app, screen, env, locals, true)?;
+                Ok(format!("await httpGet({url_js})"))
+            }
+            "http/post" => {
+                let (Some(url), Some(body)) = (args.first(), args.get(1)) else {
+                    return Err(CompileError::Internal(
+                        "http/post requires 2 arguments".to_string(),
+                    ));
+                };
+                let url_js = emit_js_expr(url, app, screen, env, locals, true)?;
+                let body_js = emit_js_expr(body, app, screen, env, locals, true)?;
+                Ok(format!("await httpPost({url_js}, {body_js})"))
             }
             other => Err(CompileError::Internal(format!(
                 "unsupported capability '{other}' on target 'web'"

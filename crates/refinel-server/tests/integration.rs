@@ -3596,3 +3596,286 @@ async fn request_ai_state_surfaces_legacy_migration_startup_warning_over_ws() {
     let _ = ws.close(None).await;
     server_handle.abort();
 }
+
+#[derive(Debug)]
+struct CapturedHttpRequest {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+type LocalHttpResponse = (u16, Vec<(&'static str, &'static str)>, String);
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+async fn spawn_local_http_server(
+    responses: Vec<LocalHttpResponse>,
+) -> (
+    String,
+    tokio::task::JoinHandle<Vec<CapturedHttpRequest>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local http server");
+    let addr = listener.local_addr().expect("local http addr");
+    let handle = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        for (status, response_headers, response_body) in responses {
+            let (mut socket, _) = listener.accept().await.expect("accept http request");
+            let mut buf = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0u8; 4096];
+                let read = socket.read(&mut chunk).await.expect("read http request");
+                if read == 0 {
+                    panic!("connection closed before HTTP headers completed");
+                }
+                buf.extend_from_slice(&chunk[..read]);
+                if let Some(idx) = find_subslice(&buf, b"\r\n\r\n") {
+                    break idx + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end - 4]).to_string();
+            let mut lines = head.split("\r\n");
+            let request_line = lines.next().unwrap_or_default();
+            let mut request_parts = request_line.split_whitespace();
+            let method = request_parts.next().unwrap_or_default().to_string();
+            let path = request_parts.next().unwrap_or_default().to_string();
+            let mut headers = Vec::new();
+            let mut content_length = 0usize;
+            for line in lines {
+                let Some((name, value)) = line.split_once(':') else {
+                    continue;
+                };
+                let name = name.trim().to_ascii_lowercase();
+                let value = value.trim().to_string();
+                if name == "content-length" {
+                    content_length = value.parse().unwrap_or(0);
+                }
+                headers.push((name, value));
+            }
+            while buf.len() < header_end + content_length {
+                let mut chunk = [0u8; 4096];
+                let read = socket.read(&mut chunk).await.expect("read http body");
+                if read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..read]);
+            }
+            let body_end = (header_end + content_length).min(buf.len());
+            let body = String::from_utf8_lossy(&buf[header_end..body_end]).to_string();
+            captured.push(CapturedHttpRequest {
+                method,
+                path,
+                headers,
+                body,
+            });
+
+            let reason = match status {
+                200 => "OK",
+                201 => "Created",
+                500 => "Internal Server Error",
+                _ => "OK",
+            };
+            let mut response = format!("HTTP/1.1 {status} {reason}\r\n");
+            for (name, value) in response_headers {
+                response.push_str(&format!("{name}: {value}\r\n"));
+            }
+            response.push_str(&format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            ));
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write http response");
+            let _ = socket.shutdown().await;
+        }
+        captured
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn http_test_app(base_url: &str) -> String {
+    format!(
+        r#"
+(app NetApp
+  (capabilities
+    (use http/get)
+    (use http/post))
+  (fn error-message [error HttpError] :string
+    (match error
+      (case HttpError/InvalidUrl "invalid")
+      (case (HttpError/RequestFailed message) message)))
+  (screen Home
+    (state status :int 0)
+    (state body :string "")
+    (state message :string "")
+    (state header-count :int 0)
+    (action load []
+      (match (http/get "{base_url}/items")
+        (case (ok response)
+          (do (set! status (. response status))
+              (set! body (. response body))
+              (set! header-count (len (. response headers)))
+              (set! message "")))
+        (case (err error) (set! message (error-message error)))))
+    (action save []
+      (match (http/post "{base_url}/items" "hello=world")
+        (case (ok response)
+          (do (set! status (. response status))
+              (set! body (. response body))
+              (set! message "")))
+        (case (err error) (set! message (error-message error)))))
+    (action fetch [target :string]
+      (match (http/get target)
+        (case (ok response) (set! message (. response body)))
+        (case (err error) (set! message (error-message error)))))
+    (view
+      (vstack :id "root"
+        (text :id "status" :value (str status))
+        (button :id "load" :label "Load" :on-tap (call load))))))
+"#
+    )
+}
+
+#[tokio::test]
+async fn http_capabilities_execute_against_a_local_server() {
+    let (base_url, server_handle) = spawn_local_http_server(vec![
+        (
+            200,
+            vec![("x-test", "yes"), ("content-type", "text/plain")],
+            "hello".to_string(),
+        ),
+        (500, Vec::new(), "server error".to_string()),
+        (201, Vec::new(), "created".to_string()),
+    ])
+    .await;
+    let tmp = TempDirGuard::new("http-caps");
+    let rfl_path = tmp.file("network.rfl");
+    std::fs::write(&rfl_path, http_test_app(&base_url)).expect("write network.rfl");
+    let session = DevSession::load_file(&rfl_path).expect("load network.rfl");
+
+    session.invoke_action("load", vec![]).await.expect("GET 200");
+    let snap = session.snapshot().await.0;
+    assert_eq!(snap.state.get("status"), Some(&RuntimeValue::Int(200)));
+    assert_eq!(
+        snap.state.get("body"),
+        Some(&RuntimeValue::Str("hello".to_string()))
+    );
+    assert_eq!(
+        snap.state.get("message"),
+        Some(&RuntimeValue::Str(String::new()))
+    );
+    assert!(
+        matches!(
+            snap.state.get("header-count"),
+            Some(RuntimeValue::Int(count)) if *count > 0
+        ),
+        "response headers should be exposed: {:?}",
+        snap.state.get("header-count")
+    );
+
+    session.invoke_action("load", vec![]).await.expect("GET 500");
+    let snap = session.snapshot().await.0;
+    assert_eq!(snap.state.get("status"), Some(&RuntimeValue::Int(500)));
+    assert_eq!(
+        snap.state.get("body"),
+        Some(&RuntimeValue::Str("server error".to_string())),
+        "HTTP error statuses should still return an ok response"
+    );
+
+    session
+        .invoke_action("save", vec![])
+        .await
+        .expect("POST 201");
+    let snap = session.snapshot().await.0;
+    assert_eq!(snap.state.get("status"), Some(&RuntimeValue::Int(201)));
+    assert_eq!(
+        snap.state.get("body"),
+        Some(&RuntimeValue::Str("created".to_string()))
+    );
+
+    session
+        .invoke_action(
+            "fetch",
+            vec![RuntimeValue::Str("not a url".to_string())],
+        )
+        .await
+        .expect("invalid URL is a normal result");
+    let snap = session.snapshot().await.0;
+    assert_eq!(
+        snap.state.get("message"),
+        Some(&RuntimeValue::Str("invalid".to_string()))
+    );
+
+    let closed_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("reserve closed port");
+    let closed_port = closed_listener.local_addr().expect("closed port addr").port();
+    drop(closed_listener);
+    session
+        .invoke_action(
+            "fetch",
+            vec![RuntimeValue::Str(format!(
+                "http://127.0.0.1:{closed_port}/unreachable"
+            ))],
+        )
+        .await
+        .expect("transport failure is a normal result");
+    let snap = session.snapshot().await.0;
+    match snap.state.get("message") {
+        Some(RuntimeValue::Str(message)) => {
+            assert!(
+                !message.is_empty() && message != "invalid",
+                "expected a transport failure message, got: {message}"
+            );
+        }
+        other => panic!("expected error message string, got {other:?}"),
+    }
+
+    let captured = server_handle.await.expect("local server task");
+    assert_eq!(captured.len(), 3);
+    assert_eq!(captured[0].method, "GET");
+    assert_eq!(captured[0].path, "/items");
+    assert_eq!(captured[1].method, "GET");
+    assert_eq!(captured[2].method, "POST");
+    assert_eq!(captured[2].path, "/items");
+    assert_eq!(captured[2].body, "hello=world");
+    assert!(
+        captured[2]
+            .headers
+            .iter()
+            .any(|(name, value)| name == "content-type" && value.contains("text/plain"))
+    );
+}
+
+#[tokio::test]
+async fn http_capabilities_use_mock_mode_without_network_access() {
+    let tmp = TempDirGuard::new("http-mock");
+    let rfl_path = tmp.file("network.rfl");
+    std::fs::write(&rfl_path, http_test_app("http://127.0.0.1:1")).expect("write mock app");
+    let session = DevSession::load_file(&rfl_path).expect("load mock app");
+    session.set_mock_mode(true);
+
+    session.invoke_action("load", vec![]).await.expect("mock GET");
+    let snap = session.snapshot().await.0;
+    assert_eq!(snap.state.get("status"), Some(&RuntimeValue::Int(200)));
+    assert_eq!(
+        snap.state.get("body"),
+        Some(&RuntimeValue::Str(String::new()))
+    );
+    let state = session.get_state().await;
+    assert!(state.mock_mode);
+    assert!(
+        state
+            .capability_history
+            .iter()
+            .any(|call| call.capability == "http/get")
+    );
+}

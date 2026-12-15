@@ -6,7 +6,8 @@ use refinel_core::{
     CapabilityCallRecord, CapabilityHost, CompileError, CompilerRegistry, MockCapabilityHost,
     ParseError, RenderDiff, RewriteError, RewriteOp, Runtime, RuntimeError, RuntimeSnapshot,
     RuntimeValue, TargetId, TokensSnapshot, VerifyReport, apply_and_verify, apply_rewrites,
-    parse_app, verify_source, verify_source_for_target,
+    http_invalid_url_result, http_ok_result, http_request_failed_result, parse_app, verify_source,
+    verify_source_for_target,
 };
 use refinel_target_compose::ComposeCompiler;
 use refinel_target_gtk4::Gtk4Compiler;
@@ -25,6 +26,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, oneshot};
 
 const BROADCAST_CAPACITY: usize = 256;
 const CAPABILITY_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_DRAG_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Error)]
@@ -1397,6 +1399,13 @@ impl DevSession {
             });
         }
 
+        if matches!(capability, "http/get" | "http/post") {
+            if self.is_mock_mode() {
+                return self.mock_host.invoke(capability, args).await;
+            }
+            return execute_http_capability(capability, args).await;
+        }
+
         if self.is_mock_mode() || self.connected_clients() == 0 {
             return self.mock_host.invoke(capability, args).await;
         }
@@ -1539,6 +1548,98 @@ impl Drop for ClientGuard {
 
 struct SessionCapabilityHost<'a> {
     session: &'a DevSession,
+}
+
+async fn execute_http_capability(
+    capability: &str,
+    args: &[RuntimeValue],
+) -> Result<RuntimeValue, RuntimeError> {
+    let Some(url) = args.first().and_then(RuntimeValue::as_str) else {
+        return Err(RuntimeError::CapabilityFailed {
+            capability: capability.to_string(),
+            message: format!("{capability} expects a string URL"),
+        });
+    };
+    let (method, body) = match capability {
+        "http/get" => {
+            if args.len() != 1 {
+                return Err(RuntimeError::CapabilityFailed {
+                    capability: capability.to_string(),
+                    message: "http/get expects 1 argument".to_string(),
+                });
+            }
+            (reqwest::Method::GET, None)
+        }
+        "http/post" => {
+            let Some(body) = args.get(1).and_then(RuntimeValue::as_str) else {
+                return Err(RuntimeError::CapabilityFailed {
+                    capability: capability.to_string(),
+                    message: "http/post expects a string body".to_string(),
+                });
+            };
+            if args.len() != 2 {
+                return Err(RuntimeError::CapabilityFailed {
+                    capability: capability.to_string(),
+                    message: "http/post expects 2 arguments".to_string(),
+                });
+            }
+            (reqwest::Method::POST, Some(body))
+        }
+        other => {
+            return Err(RuntimeError::CapabilityFailed {
+                capability: other.to_string(),
+                message: "unsupported HTTP capability".to_string(),
+            });
+        }
+    };
+
+    let parsed = match reqwest::Url::parse(url) {
+        Ok(parsed)
+            if matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some_and(|host| !host.is_empty()) =>
+        {
+            parsed
+        }
+        _ => return Ok(http_invalid_url_result()),
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .map_err(|err| RuntimeError::CapabilityFailed {
+            capability: capability.to_string(),
+            message: format!("failed to create HTTP client: {err}"),
+        })?;
+    let mut request = client.request(method, parsed);
+    if let Some(body) = body {
+        request = request
+            .header(reqwest::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(body.to_string());
+    }
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(err) => return Ok(http_request_failed_result(err.to_string())),
+    };
+
+    let status = i64::from(response.status().as_u16());
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    match response.bytes().await {
+        Ok(body) => Ok(http_ok_result(
+            status,
+            headers,
+            String::from_utf8_lossy(&body).into_owned(),
+        )),
+        Err(err) => Ok(http_request_failed_result(err.to_string())),
+    }
 }
 
 impl CapabilityHost for SessionCapabilityHost<'_> {

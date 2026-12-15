@@ -1045,6 +1045,14 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
         ));
     }
 
+    if capabilities
+        .iter()
+        .any(|cap| cap.name.starts_with("http/"))
+    {
+        records.extend(builtin_http_records(expr.span));
+        enums.extend(builtin_http_enums(expr.span));
+    }
+
     Ok(App {
         name,
         name_span,
@@ -1056,6 +1064,67 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
         screens,
         span: expr.span,
     })
+}
+
+fn builtin_field(name: &str, ty: ValueType, span: Span) -> RecordField {
+    RecordField {
+        name: name.to_string(),
+        name_span: span,
+        ty,
+        ty_span: span,
+        span,
+    }
+}
+
+fn builtin_http_records(span: Span) -> Vec<RecordDecl> {
+    let header = RecordDecl {
+        name: "HttpHeader".to_string(),
+        name_span: span,
+        fields: vec![
+            builtin_field("name", ValueType::String, span),
+            builtin_field("value", ValueType::String, span),
+        ],
+        span,
+    };
+    let response = RecordDecl {
+        name: "HttpResponse".to_string(),
+        name_span: span,
+        fields: vec![
+            builtin_field("status", ValueType::Int, span),
+            builtin_field(
+                "headers",
+                ValueType::List(Box::new(ValueType::Named(header.name.clone()))),
+                span,
+            ),
+            builtin_field("body", ValueType::String, span),
+        ],
+        span,
+    };
+    vec![header, response]
+}
+
+fn builtin_http_enums(span: Span) -> Vec<EnumDecl> {
+    vec![EnumDecl {
+        name: "HttpError".to_string(),
+        name_span: span,
+        variants: vec![
+            EnumVariant {
+                name: "InvalidUrl".to_string(),
+                name_span: span,
+                payload: None,
+                payload_span: None,
+                span,
+            },
+            EnumVariant {
+                name: "RequestFailed".to_string(),
+                name_span: span,
+                payload: Some(ValueType::String),
+                payload_span: Some(span),
+                span,
+            },
+        ],
+        span,
+    }]
 }
 
 fn parse_capability(source: &str, expr: &SExpr) -> Result<CapabilityDecl, ParseError> {

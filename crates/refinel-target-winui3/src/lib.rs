@@ -175,6 +175,8 @@ fn emit_capabilities_file(
     let mut has_clipboard = false;
     let mut has_haptics = false;
     let mut has_biometrics = false;
+    let mut has_http_get = false;
+    let mut has_http_post = false;
 
     for cap in &app.capabilities {
         if !seen.insert(cap.name.as_str()) {
@@ -193,6 +195,14 @@ fn emit_capabilities_file(
                 has_biometrics = true;
                 permissions.push("biometrics/authenticate".to_string());
             }
+            "http/get" => {
+                has_http_get = true;
+                permissions.push("http/get".to_string());
+            }
+            "http/post" => {
+                has_http_post = true;
+                permissions.push("http/post".to_string());
+            }
             other => {
                 return Err(CompileError::Internal(format!(
                     "unsupported capability '{other}' for winui3 target"
@@ -203,7 +213,9 @@ fn emit_capabilities_file(
 
     let task_ty = csharp_task_type(app);
     let mut out = String::new();
-    if (has_clipboard || has_biometrics) && !csharp_shadows_task(app) {
+    if (has_clipboard || has_biometrics || has_http_get || has_http_post)
+        && !csharp_shadows_task(app)
+    {
         out.push_str("using System.Threading.Tasks;\n");
     }
     if has_clipboard {
@@ -256,6 +268,99 @@ fn emit_capabilities_file(
         out.push_str("            var result = await UserConsentVerifier.RequestVerificationAsync(reason);\n");
         out.push_str("            return result == UserConsentVerificationResult.Verified;\n");
         out.push_str("        }\n");
+        out.push_str("    }\n");
+    }
+
+    if has_http_get || has_http_post {
+        out.push('\n');
+        out.push_str("    public static class RefinelHttp\n");
+        out.push_str("    {\n");
+        out.push_str("        private static readonly System.Net.Http.HttpClient Client =\n");
+        out.push_str("            new System.Net.Http.HttpClient { Timeout = System.TimeSpan.FromSeconds(30) };\n\n");
+        out.push_str("        private static bool TryParseUrl(string text, out System.Uri uri)\n");
+        out.push_str("        {\n");
+        out.push_str("            uri = new System.Uri(\"http://localhost\");\n");
+        out.push_str("            if (!System.Uri.TryCreate(text, System.UriKind.Absolute, out var parsed))\n");
+        out.push_str("            {\n");
+        out.push_str("                return false;\n");
+        out.push_str("            }\n");
+        out.push_str("            if (parsed.Scheme != System.Uri.UriSchemeHttp && parsed.Scheme != System.Uri.UriSchemeHttps)\n");
+        out.push_str("            {\n");
+        out.push_str("                return false;\n");
+        out.push_str("            }\n");
+        out.push_str("            if (string.IsNullOrEmpty(parsed.Host))\n");
+        out.push_str("            {\n");
+        out.push_str("                return false;\n");
+        out.push_str("            }\n");
+        out.push_str("            uri = parsed;\n");
+        out.push_str("            return true;\n");
+        out.push_str("        }\n\n");
+        out.push_str("        private static RefinelResult<HttpResponse, HttpError> ToResponse(\n");
+        out.push_str("            System.Net.Http.HttpResponseMessage response, string body)\n");
+        out.push_str("        {\n");
+        out.push_str("            var headers = new System.Collections.Generic.List<HttpHeader>();\n");
+        out.push_str("            foreach (var header in response.Headers)\n");
+        out.push_str("            {\n");
+        out.push_str("                foreach (var value in header.Value)\n");
+        out.push_str("                {\n");
+        out.push_str("                    headers.Add(new HttpHeader(header.Key, value));\n");
+        out.push_str("                }\n");
+        out.push_str("            }\n");
+        out.push_str("            foreach (var header in response.Content.Headers)\n");
+        out.push_str("            {\n");
+        out.push_str("                foreach (var value in header.Value)\n");
+        out.push_str("                {\n");
+        out.push_str("                    headers.Add(new HttpHeader(header.Key, value));\n");
+        out.push_str("                }\n");
+        out.push_str("            }\n");
+        out.push_str("            return new RefinelResult<HttpResponse, HttpError>.Ok(\n");
+        out.push_str("                new HttpResponse((int)response.StatusCode, headers, body));\n");
+        out.push_str("        }\n");
+        if has_http_get {
+            let _ = write!(
+                out,
+                "\n        public static async {task_ty}<RefinelResult<HttpResponse, HttpError>> GetAsync(string urlText)\n"
+            );
+            out.push_str("        {\n");
+            out.push_str("            if (!TryParseUrl(urlText, out var uri))\n");
+            out.push_str("            {\n");
+            out.push_str("                return new RefinelResult<HttpResponse, HttpError>.Err(new HttpError.InvalidUrl());\n");
+            out.push_str("            }\n");
+            out.push_str("            try\n");
+            out.push_str("            {\n");
+            out.push_str("                using var response = await Client.GetAsync(uri);\n");
+            out.push_str("                var body = await response.Content.ReadAsStringAsync();\n");
+            out.push_str("                return ToResponse(response, body);\n");
+            out.push_str("            }\n");
+            out.push_str("            catch (System.Exception error)\n");
+            out.push_str("            {\n");
+            out.push_str("                return new RefinelResult<HttpResponse, HttpError>.Err(new HttpError.RequestFailed(error.Message));\n");
+            out.push_str("            }\n");
+            out.push_str("        }\n");
+        }
+        if has_http_post {
+            let _ = write!(
+                out,
+                "\n        public static async {task_ty}<RefinelResult<HttpResponse, HttpError>> PostAsync(string urlText, string body)\n"
+            );
+            out.push_str("        {\n");
+            out.push_str("            if (!TryParseUrl(urlText, out var uri))\n");
+            out.push_str("            {\n");
+            out.push_str("                return new RefinelResult<HttpResponse, HttpError>.Err(new HttpError.InvalidUrl());\n");
+            out.push_str("            }\n");
+            out.push_str("            try\n");
+            out.push_str("            {\n");
+            out.push_str("                using var content = new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, \"text/plain\");\n");
+            out.push_str("                using var response = await Client.PostAsync(uri, content);\n");
+            out.push_str("                var responseBody = await response.Content.ReadAsStringAsync();\n");
+            out.push_str("                return ToResponse(response, responseBody);\n");
+            out.push_str("            }\n");
+            out.push_str("            catch (System.Exception error)\n");
+            out.push_str("            {\n");
+            out.push_str("                return new RefinelResult<HttpResponse, HttpError>.Err(new HttpError.RequestFailed(error.Message));\n");
+            out.push_str("            }\n");
+            out.push_str("        }\n");
+        }
         out.push_str("    }\n");
     }
 
@@ -3424,6 +3529,29 @@ fn emit_expr(
                 "haptics/impact" => Ok(format!("RefinelHaptics.Impact({arg_code})")),
                 "biometrics/authenticate" => {
                     let call = format!("RefinelBiometrics.AuthenticateAsync({arg_code})");
+                    Ok(if ctx.auto_await {
+                        format!("await {call}")
+                    } else {
+                        call
+                    })
+                }
+                "http/get" => {
+                    let call = format!("RefinelHttp.GetAsync({arg_code})");
+                    Ok(if ctx.auto_await {
+                        format!("await {call}")
+                    } else {
+                        call
+                    })
+                }
+                "http/post" => {
+                    let body = args.get(1).ok_or_else(|| {
+                        CompileError::Internal(
+                            "http/post requires 2 arguments".to_string(),
+                        )
+                    })?;
+                    let body_code =
+                        emit_expr(body, env, state_set, Some(&ValueType::String), true, ctx)?;
+                    let call = format!("RefinelHttp.PostAsync({arg_code}, {body_code})");
                     Ok(if ctx.auto_await {
                         format!("await {call}")
                     } else {

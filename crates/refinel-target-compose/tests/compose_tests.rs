@@ -513,3 +513,70 @@ fn text_field_on_submit_emits_compose_keyboard_actions() {
     assert!(screen.contains("keyboardActions = KeyboardActions(onDone = { submitTask() }),"));
     assert!(screen.contains("keyboardActions = KeyboardActions(onDone = { coroutineScope.launch { copyRow(row.id) } }),"));
 }
+
+#[test]
+fn compile_compose_supports_http_capabilities() {
+    let source = r##"
+(app NetApp
+  (capabilities
+    (use http/get)
+    (use http/post))
+  (fn error-message [error HttpError] :string
+    (match error
+      (case HttpError/InvalidUrl "invalid")
+      (case (HttpError/RequestFailed message) message)))
+  (screen Home
+    (state status :int 0)
+    (state header-count :int 0)
+    (state payload :string "")
+    (action load []
+      (match (http/get "https://example.com/data")
+        (case (ok response)
+          (do (set! status (. response status))
+              (set! header-count (len (. response headers)))
+              (set! payload (. response body))))
+        (case (err error)
+          (set! payload (error-message error)))))
+    (action save []
+      (match (http/post "https://example.com/data" payload)
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! payload (error-message error)))))
+    (view
+      (vstack :id "root"
+        (text :id "status" :value (str status))
+        (button :id "load_btn" :label "Load" :on-tap (call load))
+        (button :id "save_btn" :label "Save" :on-tap (call save))))))
+"##;
+    let app = parse_app(source).expect("parse http app");
+    let bundle = compile_compose(&app).expect("compile http app for compose");
+    assert_eq!(
+        bundle.permissions,
+        vec!["http/get".to_string(), "http/post".to_string()]
+    );
+    let caps = &bundle.files["RefinelCapabilities.kt"];
+    assert!(caps.contains("import java.net.HttpURLConnection"));
+    assert!(caps.contains("import kotlinx.coroutines.withContext"));
+    assert!(caps.contains("object RefinelHttp"));
+    assert!(caps.contains("suspend fun get(urlText: String)"));
+    assert!(caps.contains("suspend fun post(urlText: String, body: String)"));
+    assert!(caps.contains("HttpError.InvalidUrl"));
+    assert!(caps.contains("HttpError.RequestFailed("));
+    assert!(caps.contains("HttpResponse(status, headers, text)"));
+    assert!(caps.contains("withContext(Dispatchers.IO)"));
+
+    let logic = &bundle.files["RefinelLogic.kt"];
+    assert!(logic.contains("data class HttpResponse("));
+    assert!(logic.contains("data class HttpHeader("));
+    assert!(logic.contains("sealed interface HttpError"));
+    assert!(logic.contains("data object InvalidUrl"));
+    assert!(logic.contains("data class RequestFailed(val value: String)"));
+
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(screen.contains("suspend fun load() {"));
+    assert!(screen.contains("RefinelHttp.get(\"https://example.com/data\")"));
+    assert!(screen.contains("RefinelHttp.post(\"https://example.com/data\", payload)"));
+    assert!(screen.contains("response.status"));
+    assert!(screen.contains("response.body"));
+}

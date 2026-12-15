@@ -250,6 +250,8 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
     let mut has_clipboard = false;
     let mut has_haptics = false;
     let mut has_biometrics = false;
+    let mut has_http_get = false;
+    let mut has_http_post = false;
 
     for cap in &app.capabilities {
         if !seen.insert(cap.name.as_str()) {
@@ -267,6 +269,14 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
             "biometrics/authenticate" => {
                 has_biometrics = true;
                 permissions.push("biometrics/authenticate".to_string());
+            }
+            "http/get" => {
+                has_http_get = true;
+                permissions.push("http/get".to_string());
+            }
+            "http/post" => {
+                has_http_post = true;
+                permissions.push("http/post".to_string());
             }
             other => {
                 return Err(CompileError::Internal(format!(
@@ -288,6 +298,12 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
     if has_haptics {
         out.push_str("import android.os.VibrationEffect\n");
         out.push_str("import android.os.Vibrator\n");
+    }
+    if has_http_get || has_http_post {
+        out.push_str("import java.net.HttpURLConnection\n");
+        out.push_str("import java.net.URL\n");
+        out.push_str("import kotlinx.coroutines.Dispatchers\n");
+        out.push_str("import kotlinx.coroutines.withContext\n");
     }
 
     if has_clipboard {
@@ -322,6 +338,55 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
         out.push_str("        val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager\n");
         out.push_str("        return keyguard?.isDeviceSecure == true && reason.isNotEmpty()\n");
         out.push_str("    }\n");
+        out.push_str("}\n");
+    }
+
+    if has_http_get || has_http_post {
+        out.push('\n');
+        out.push_str(r#"object RefinelHttp {
+    private suspend fun request(method: String, urlText: String, body: String?): RefinelResult<HttpResponse, HttpError> {
+        val parsed = try {
+            URL(urlText)
+        } catch (_: Exception) {
+            null
+        }
+        if (parsed == null || (parsed.protocol != "http" && parsed.protocol != "https") || parsed.host.isNullOrEmpty()) {
+            return RefinelResult.Err(HttpError.InvalidUrl)
+        }
+        return withContext(Dispatchers.IO) {
+            try {
+                val connection = parsed.openConnection() as HttpURLConnection
+                connection.requestMethod = method
+                connection.connectTimeout = 30000
+                connection.readTimeout = 30000
+                if (body != null) {
+                    connection.doOutput = true
+                    connection.setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+                    connection.outputStream.use { stream ->
+                        stream.write(body.toByteArray(Charsets.UTF_8))
+                    }
+                }
+                val status = connection.responseCode
+                val stream = if (status >= 400) connection.errorStream else connection.inputStream
+                val text = stream?.bufferedReader(Charsets.UTF_8)?.use { reader -> reader.readText() } ?: ""
+                val headers = connection.headerFields.entries.flatMap { entry ->
+                    val name = entry.key
+                    if (name == null) emptyList() else entry.value.map { value -> HttpHeader(name, value) }
+                }
+                connection.disconnect()
+                RefinelResult.Ok(HttpResponse(status, headers, text))
+            } catch (error: Exception) {
+                RefinelResult.Err(HttpError.RequestFailed(error.message ?: error.javaClass.simpleName))
+            }
+        }
+    }
+"#);
+        if has_http_get {
+            out.push_str("\n    suspend fun get(urlText: String): RefinelResult<HttpResponse, HttpError> = request(\"GET\", urlText, null)\n");
+        }
+        if has_http_post {
+            out.push_str("\n    suspend fun post(urlText: String, body: String): RefinelResult<HttpResponse, HttpError> = request(\"POST\", urlText, body)\n");
+        }
         out.push_str("}\n");
     }
 
@@ -2027,6 +2092,16 @@ fn emit_expr(
                 "haptics/impact" => Ok(format!("RefinelHaptics.impact(context, {arg_code})")),
                 "biometrics/authenticate" => {
                     Ok(format!("RefinelBiometrics.authenticate(context, {arg_code})"))
+                }
+                "http/get" => Ok(format!("RefinelHttp.get({arg_code})")),
+                "http/post" => {
+                    let body = args.get(1).ok_or_else(|| {
+                        CompileError::Internal(
+                            "http/post requires 2 arguments".to_string(),
+                        )
+                    })?;
+                    let body_code = emit_expr(body, env, Some(&ValueType::String), true, ctx)?;
+                    Ok(format!("RefinelHttp.post({arg_code}, {body_code})"))
                 }
                 other => Err(CompileError::Internal(format!(
                     "unsupported capability '{other}' for compose target"

@@ -566,11 +566,84 @@ impl CapabilityHost for MockCapabilityHost {
         match capability {
             "clipboard/copy" | "haptics/impact" => Ok(RuntimeValue::Unit),
             "biometrics/authenticate" => Ok(RuntimeValue::Bool(true)),
+            "http/get" => {
+                if !matches!(args, [RuntimeValue::Str(_)]) {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "http/get expects 1 string argument".to_string(),
+                    });
+                }
+                Ok(http_ok_result(200, std::iter::empty(), String::new()))
+            }
+            "http/post" => {
+                if !matches!(args, [RuntimeValue::Str(_), RuntimeValue::Str(_)]) {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "http/post expects 2 string arguments".to_string(),
+                    });
+                }
+                Ok(http_ok_result(200, std::iter::empty(), String::new()))
+            }
             other => Err(RuntimeError::CapabilityFailed {
                 capability: other.to_string(),
                 message: "unsupported capability in MockCapabilityHost".to_string(),
             }),
         }
+    }
+}
+
+/// Builds the value returned by a successful `http/get` or `http/post` call.
+pub fn http_ok_result(
+    status: i64,
+    headers: impl IntoIterator<Item = (String, String)>,
+    body: impl Into<String>,
+) -> RuntimeValue {
+    let header_values = headers
+        .into_iter()
+        .map(|(name, value)| {
+            let mut fields = BTreeMap::new();
+            fields.insert("name".to_string(), RuntimeValue::Str(name));
+            fields.insert("value".to_string(), RuntimeValue::Str(value));
+            RuntimeValue::Record {
+                type_name: "HttpHeader".to_string(),
+                fields,
+            }
+        })
+        .collect();
+    let mut fields = BTreeMap::new();
+    fields.insert("status".to_string(), RuntimeValue::Int(status));
+    fields.insert("headers".to_string(), RuntimeValue::List(header_values));
+    fields.insert("body".to_string(), RuntimeValue::Str(body.into()));
+    RuntimeValue::Result {
+        ok: true,
+        value: Box::new(RuntimeValue::Record {
+            type_name: "HttpResponse".to_string(),
+            fields,
+        }),
+    }
+}
+
+/// Builds the value returned when an HTTP URL cannot be parsed.
+pub fn http_invalid_url_result() -> RuntimeValue {
+    RuntimeValue::Result {
+        ok: false,
+        value: Box::new(RuntimeValue::Enum {
+            enum_name: "HttpError".to_string(),
+            variant: "InvalidUrl".to_string(),
+            payload: None,
+        }),
+    }
+}
+
+/// Builds the value returned when an HTTP request fails before a response arrives.
+pub fn http_request_failed_result(message: impl Into<String>) -> RuntimeValue {
+    RuntimeValue::Result {
+        ok: false,
+        value: Box::new(RuntimeValue::Enum {
+            enum_name: "HttpError".to_string(),
+            variant: "RequestFailed".to_string(),
+            payload: Some(Box::new(RuntimeValue::Str(message.into()))),
+        }),
     }
 }
 
