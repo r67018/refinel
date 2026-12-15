@@ -3372,3 +3372,23 @@ fn animation_props_verify_and_reject_invalid_values() {
     assert!(report.diagnostics.iter().any(|d| d.code == "invalid_prop_value"));
 }
 
+#[test]
+fn insert_node_rewrite_creates_valid_icon_text() {
+    let source = r#"(app InsertApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "title" :value "Hello")))))
+"#;
+    let updated = apply_rewrites(
+        source,
+        &[RewriteOp::InsertNode {
+            target_parent_id: "root".to_string(),
+            index: 1,
+            new_sexpr: "(text :id \"icon_text\" :value \"Hi\" :icon :icon/house)".to_string(),
+        }],
+    )
+    .expect("insert succeeds");
+    assert!(updated.contains(":icon/house"));
+    assert!(verify_source(&updated).valid);
+}

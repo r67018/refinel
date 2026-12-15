@@ -1395,7 +1395,7 @@ pub(crate) fn validate_node_scoped_tool_call(
                             ));
                         }
                     }
-                    RewriteOp::MoveNode { .. } => {
+                    RewriteOp::InsertNode { .. } | RewriteOp::MoveNode { .. } => {
                         return Err(format!(
                             "個別調整モードのため要素の移動はできません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
                         ));

@@ -381,6 +381,15 @@ impl StudioClientState {
                 target_parent_id: self.resolve_editable_node_id(&target_parent_id),
                 index,
             },
+            RewriteOp::InsertNode {
+                target_parent_id,
+                index,
+                new_sexpr,
+            } => RewriteOp::InsertNode {
+                target_parent_id: self.resolve_editable_node_id(&target_parent_id),
+                index,
+                new_sexpr,
+            },
             other @ (RewriteOp::UpdateColorToken { .. }
             | RewriteOp::UpdateNumberToken { .. }
             | RewriteOp::ReplaceScreen { .. }) => other,

@@ -83,6 +83,11 @@ pub enum RewriteOp {
         target_parent_id: String,
         index: usize,
     },
+    InsertNode {
+        target_parent_id: String,
+        index: usize,
+        new_sexpr: String,
+    },
     ReplaceScreen {
         #[serde(default)]
         screen_name: Option<String>,
@@ -331,6 +336,11 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
             target_parent_id,
             index,
         } => apply_move_node(source, &app, node_id, target_parent_id, *index),
+        RewriteOp::InsertNode {
+            target_parent_id,
+            index,
+            new_sexpr,
+        } => apply_insert_node(source, &app, target_parent_id, *index, new_sexpr),
         RewriteOp::ReplaceScreen {
             screen_name,
             new_sexpr,
@@ -519,6 +529,63 @@ fn scan_sexpr_for_ancestors(
     if is_for {
         for_stack.pop();
     }
+}
+
+fn apply_insert_node(
+    source: &str,
+    app: &App,
+    target_parent_id: &str,
+    index: usize,
+    new_sexpr: &str,
+) -> Result<String, RewriteError> {
+    let trimmed = new_sexpr.trim();
+    if trimmed.is_empty() {
+        return Err(RewriteError::InvalidOp(
+            "new_sexpr cannot be empty".to_string(),
+        ));
+    }
+    let dst_loc = find_node_location(app, target_parent_id)
+        .ok_or_else(|| RewriteError::NodeNotFound(target_parent_id.to_string()))?;
+    let parent = dst_loc.node;
+    if !matches!(
+        parent.kind,
+        ViewKind::VStack | ViewKind::HStack | ViewKind::Box
+    ) {
+        return Err(RewriteError::InvalidOp(format!(
+            "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, or box)",
+            parent.kind.as_str()
+        )));
+    }
+    let children: Vec<&ViewNode> = parent.children.iter().collect();
+    let clamped_index = index.min(children.len());
+    let is_multiline = parent.span.slice(source).contains('\n') || trimmed.contains('\n');
+    let mut insert_offset = if clamped_index == 0 {
+        parent.props_insert_offset
+    } else {
+        children[clamped_index - 1].span.end
+    };
+    let inserted_text = if is_multiline {
+        let child_indent = detect_target_child_indent(source, parent, &children);
+        // If inserting before an existing child, insert directly before its line indent.
+        if clamped_index < children.len() {
+            let child_start = children[clamped_index].span.start;
+            insert_offset = child_start;
+            let child_indent_here = line_indent_at(source, child_start);
+            let body = reindent_node_source(trimmed, 0, &child_indent_here);
+            format!("{body}\n{child_indent_here}")
+        } else {
+            let child_indent = normalize_child_indent_for_append(source, parent, &child_indent);
+            let body = reindent_node_source(trimmed, 0, &child_indent);
+            format!("\n{child_indent}{body}")
+        }
+    } else {
+        format!(" {trimmed}")
+    };
+    Ok(insert_at(source, insert_offset, &inserted_text))
+}
+
+fn normalize_child_indent_for_append(_source: &str, _parent: &ViewNode, indent: &str) -> String {
+    indent.to_string()
 }
 
 fn apply_move_node(
