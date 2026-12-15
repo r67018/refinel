@@ -21,9 +21,20 @@ pub fn render_floating_hud(
     client: &StudioClientState,
     theme: &ResolvedTheme,
     motion: &mut MotionStore,
+    available_width: f32,
     callbacks: &HudCallbacks,
 ) -> AnyElement {
     let is_comparing = client.is_comparing_variants();
+    let compact = available_width < 332.0;
+    let ultra_compact = available_width < 268.0;
+    let item_gap = if compact { 4.5 } else { 7.0 };
+    let pad_x = if compact { 7.0 } else { 10.0 };
+    let pad_y = if compact { 5.0 } else { 6.0 };
+    let icon_btn_size = if compact { 22.0 } else { 24.0 };
+    let mode_w = if compact { 78.0 } else { 96.0 };
+    let mode_h = if compact { 23.0 } else { 25.0 };
+    let mode_font = if compact { 11.0 } else { 11.5 };
+
     let dot_color = match client.connection_state {
         ConnectionState::Connected => theme.status_green,
         ConnectionState::Connecting | ConnectionState::Reconnecting { .. } => theme.status_orange,
@@ -35,17 +46,17 @@ pub fn render_floating_hud(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(7.0))
-        .px(px(10.0))
-        .py(px(6.0))
+        .gap(px(item_gap))
+        .px(px(pad_x))
+        .py(px(pad_y))
         .rounded(px(18.0))
         .bg(theme.hud_surface)
         .shadow(theme.hud_shadows())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
-                .w(px(8.0))
-                .h(px(8.0))
+                .w(px(if compact { 7.0 } else { 8.0 }))
+                .h(px(if compact { 7.0 } else { 8.0 }))
                 .rounded_full()
                 .flex_shrink_0()
                 .bg(dot_color),
@@ -61,8 +72,8 @@ pub fn render_floating_hud(
             true,
             true,
             None,
-            25.0,
-            11.5,
+            mode_h,
+            mode_font,
             theme,
             move |window, cx| on_dismiss(window, cx),
         ));
@@ -74,9 +85,9 @@ pub fn render_floating_hud(
             "hud_mode_seg",
             &["操作", "編集"],
             mode_idx,
-            96.0,
-            25.0,
-            11.5,
+            mode_w,
+            mode_h,
+            mode_font,
             true,
             SegmentStyle::Accent,
             theme,
@@ -127,7 +138,7 @@ pub fn render_floating_hud(
     pill = pill.child(widgets::icon_circle_button(
         "hud_undo",
         Icon::Undo,
-        24.0,
+        icon_btn_size,
         false,
         client.can_undo,
         theme,
@@ -138,7 +149,7 @@ pub fn render_floating_hud(
     pill = pill.child(widgets::icon_circle_button(
         "hud_redo",
         Icon::Redo,
-        24.0,
+        icon_btn_size,
         false,
         client.can_redo,
         theme,
@@ -149,7 +160,7 @@ pub fn render_floating_hud(
     pill = pill.child(widgets::icon_circle_button(
         "hud_theme",
         client.color_scheme_pref.icon(),
-        24.0,
+        icon_btn_size,
         false,
         true,
         theme,
@@ -164,7 +175,7 @@ pub fn render_floating_hud(
         } else {
             Icon::OsCube
         },
-        24.0,
+        icon_btn_size,
         client.mock_mode,
         true,
         theme,
@@ -189,34 +200,39 @@ pub fn render_floating_hud(
     } else {
         theme.text_primary
     };
-    pill = pill.child(
-        div()
-            .id("hud_ai_chat")
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(px(4.0))
-            .h(px(24.0))
-            .px(px(9.0))
-            .rounded_full()
-            .bg(chat_bg)
-            .when(chat_active, |el| el.shadow(theme.pill_shadows()))
-            .cursor_pointer()
-            .hover(move |s| s.bg(chat_hover))
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
-                on_chat(window, cx);
-            })
-            .child(lucide_icon(Icon::Sparkles, 12.0, chat_fg))
+    let mut ai_btn = div()
+        .id("hud_ai_chat")
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .gap(px(if compact { 3.0 } else { 4.0 }))
+        .h(px(icon_btn_size))
+        .rounded_full()
+        .bg(chat_bg)
+        .when(chat_active, |el| el.shadow(theme.pill_shadows()))
+        .cursor_pointer()
+        .hover(move |s| s.bg(chat_hover))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_chat(window, cx);
+        })
+        .child(lucide_icon(Icon::Sparkles, if compact { 11.5 } else { 12.0 }, chat_fg));
+    if ultra_compact {
+        ai_btn = ai_btn.w(px(icon_btn_size));
+    } else {
+        ai_btn = ai_btn
+            .px(px(if compact { 7.0 } else { 9.0 }))
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(if compact { 10.5 } else { 11.0 }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(chat_fg)
                     .child("AI"),
-            ),
-    );
+            );
+    }
+    pill = pill.child(ai_btn);
 
     pill.into_any_element()
 }

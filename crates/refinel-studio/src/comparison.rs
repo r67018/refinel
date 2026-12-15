@@ -63,6 +63,8 @@ pub fn render_comparison_workspace(
             apply_live_overrides: false,
             root_corner_radius: 12.0,
             hovered_node_id: None,
+            hovered_spacing_handle: None,
+            active_spacing_drag: None,
             active_drop_preview: None,
         };
         let bounds_reg = Rc::new(RefCell::new(NodeBoundsRegistry::default()));
@@ -82,7 +84,7 @@ pub fn render_comparison_workspace(
             .flex()
             .flex_col()
             .flex_1()
-            .min_w(px(260.0))
+            .min_w_0()
             .h_full()
             .rounded(px(16.0))
             .bg(theme.card_surface)

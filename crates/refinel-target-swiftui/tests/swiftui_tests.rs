@@ -586,3 +586,36 @@ fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
 
     swiftc_typecheck_bundle(&bundle.files, "root_full_viewport");
 }
+
+#[test]
+fn text_field_on_submit_emits_swiftui_on_submit_modifier() {
+    let source = r##"
+(app SubmitApp
+  (capabilities (use clipboard/copy))
+  (record Row (id :int) (label :string))
+  (screen Home
+    (state draft :string "")
+    (state rows (list Row) [(Row :id 1 :label "Alpha")])
+    (action submit-task []
+      (set! draft ""))
+    (action copy-row [id :int]
+      (await (clipboard/copy (str id))))
+    (view
+      (vstack :id "root"
+        (text-field :id "task_input" :placeholder "Add task" :bind draft
+                    :on-submit (call submit-task))
+        (for :id "row_list" [row rows] :key (. row id)
+          (text-field :id "row_input" :bind draft
+                      :on-submit (call copy-row (. row id))))))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
+    let home = &bundle.files["HomeView.swift"];
+
+    assert!(home.contains(".onSubmit {\n                        submitTask()\n                    }") || home.contains(".onSubmit {"));
+    assert!(home.contains("submitTask()"));
+    assert!(home.contains("await copyRow(row.id)"));
+
+    swiftc_typecheck_bundle(&bundle.files, "text_field_on_submit");
+}

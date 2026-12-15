@@ -3999,7 +3999,7 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "on-tap" => match &prop.value {
+            "on-tap" | "on-submit" => match &prop.value {
                 PropValue::ActionCall { name, args } => {
                     let Some(action) = actions.get(name.as_str()) else {
                         self.error(
@@ -4036,7 +4036,7 @@ impl<'a> Verifier<'a> {
                 _ => {
                     self.error(
                         "invalid_prop_value",
-                        "property ':on-tap' must be (call <action> ...)",
+                        format!("property ':{}' must be (call <action> ...)", prop.name),
                         prop.value_span,
                     );
                 }
@@ -4512,6 +4512,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                 prop,
                 "placeholder"
                     | "bind"
+                    | "on-submit"
                     | "font"
                     | "weight"
                     | "size"

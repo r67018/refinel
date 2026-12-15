@@ -116,7 +116,7 @@ public struct RefinelDevCommands: Commands {
 }
 
 /// Root developer-mode SwiftUI view embedded into the developer's app.
-/// On macOS, preserves exact app canvas width across Run Mode, Edit Mode, Popover, and outward-expanding Side Panel.
+/// On macOS, keeps the host window size fixed across Run Mode, Edit Mode, Popover, and inset Side Panel.
 /// On iOS, runs as a pure live runtime without editing UI or always-visible HUD overlays.
 public struct RefinelDevRootView: View {
     @State private var client: RefinelDevClient
@@ -156,8 +156,17 @@ public struct RefinelDevRootView: View {
         isInspectorVisible && client.inspectorPresentation == .popover
     }
 
-    private var sidePanelExtraWidth: CGFloat {
-        isSidePanelVisible ? RefinelPopoverLayout.defaultWidth : 0
+    private func insetSidePanelWidth(for totalWidth: CGFloat) -> CGFloat {
+        let preferred = RefinelPopoverLayout.defaultWidth
+        let minCanvas: CGFloat = 340
+        let minComfortablePanel: CGFloat = 260
+        if totalWidth >= preferred + minCanvas {
+            return preferred
+        }
+        if totalWidth >= minComfortablePanel + minCanvas {
+            return max(0, totalWidth - minCanvas)
+        }
+        return max(0, (totalWidth * (minComfortablePanel / (minComfortablePanel + minCanvas))).rounded())
     }
     #endif
 
@@ -200,30 +209,34 @@ public struct RefinelDevRootView: View {
     @ViewBuilder
     private var platformRoot: some View {
         #if os(macOS)
-        HStack(spacing: 0) {
-            canvasWorkspace
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        GeometryReader { rootProxy in
+            let sideWidth = isSidePanelVisible ? insetSidePanelWidth(for: rootProxy.size.width) : 0
 
-            if isSidePanelVisible {
-                RefinelInspectorPanel(
-                    client: client,
-                    chromeStyle: .sidePanel,
-                    onTogglePresentation: {
-                        resetPopoverDrag()
-                        client.inspectorPresentation = .popover
-                    },
-                    onClose: {
-                        client.selectNode(nil)
-                    }
-                )
-                .frame(width: RefinelPopoverLayout.defaultWidth)
-                .shadow(color: Color.black.opacity(0.06), radius: 4, x: -1, y: 0)
-                .shadow(color: Color.black.opacity(0.11), radius: 18, x: -4, y: 0)
+            HStack(spacing: 0) {
+                canvasWorkspace
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if isSidePanelVisible {
+                    RefinelInspectorPanel(
+                        client: client,
+                        chromeStyle: .sidePanel,
+                        onTogglePresentation: {
+                            resetPopoverDrag()
+                            client.inspectorPresentation = .popover
+                        },
+                        onClose: {
+                            client.selectNode(nil)
+                        }
+                    )
+                    .frame(width: sideWidth)
+                    .shadow(color: Color.black.opacity(0.06), radius: 4, x: -1, y: 0)
+                    .shadow(color: Color.black.opacity(0.11), radius: 18, x: -4, y: 0)
+                }
             }
+            .frame(width: rootProxy.size.width, height: rootProxy.size.height)
         }
         .background {
-            RefinelMacWindowResizer(
-                targetExtraWidth: sidePanelExtraWidth,
+            RefinelMacWindowConfigurator(
                 colorSchemeOverride: client.colorSchemeOverride,
                 disableWindowRestoration: client.isUITestMode
             )
@@ -675,7 +688,7 @@ public struct RefinelDevRootView: View {
     #endif
 }
 
-// MARK: - macOS Option-Key Monitor & Outward Window Resizer
+// MARK: - macOS Option-Key Monitor & Window Appearance Configurator
 
 #if os(macOS)
 @MainActor
@@ -718,16 +731,13 @@ private final class RefinelMacKeyMonitor {
     }
 }
 
-private struct RefinelMacWindowResizer: NSViewRepresentable {
-    let targetExtraWidth: CGFloat
+private struct RefinelMacWindowConfigurator: NSViewRepresentable {
     let colorSchemeOverride: RefinelColorSchemePreference
     let disableWindowRestoration: Bool
 
     @MainActor
     final class Coordinator {
         weak var observedWindow: NSWindow?
-        var appliedExtraWidth: CGFloat = 0
-        var desiredExtraWidth: CGFloat = 0
         var desiredColorScheme: RefinelColorSchemePreference = .system
         var disableWindowRestoration: Bool = false
 
@@ -741,8 +751,8 @@ private struct RefinelMacWindowResizer: NSViewRepresentable {
                     window.setContentSize(NSSize(width: 920, height: 620))
                 }
             }
+            observedWindow = window
             applyAppearance(to: window)
-            applyDesiredWidth(to: window)
         }
 
         func applyAppearance(to window: NSWindow) {
@@ -761,45 +771,6 @@ private struct RefinelMacWindowResizer: NSViewRepresentable {
                 }
             }
         }
-
-        func applyDesiredWidth(to window: NSWindow) {
-            if observedWindow !== window {
-                observedWindow = window
-                appliedExtraWidth = 0
-            }
-
-            if window.styleMask.contains(.fullScreen) {
-                appliedExtraWidth = 0
-                return
-            }
-
-            let delta = desiredExtraWidth - appliedExtraWidth
-            guard abs(delta) > 0.5 else { return }
-
-            var frame = window.frame
-            let beforeWidth = frame.size.width
-            let nextWidth = max(window.minSize.width, beforeWidth + delta)
-
-            if delta > 0, let visibleFrame = window.screen?.visibleFrame {
-                let overflowRight = (frame.origin.x + nextWidth) - visibleFrame.maxX
-                if overflowRight > 0 {
-                    frame.origin.x = max(visibleFrame.minX, frame.origin.x - overflowRight)
-                }
-            }
-
-            frame.size.width = nextWidth
-            window.setFrame(frame, display: true, animate: false)
-            let actualAppliedDelta = window.frame.size.width - beforeWidth
-            appliedExtraWidth = desiredExtraWidth == 0
-                ? 0
-                : max(0, appliedExtraWidth + actualAppliedDelta)
-        }
-
-        func restoreIfNeeded() {
-            guard let window = observedWindow, abs(appliedExtraWidth) > 0.5 else { return }
-            desiredExtraWidth = 0
-            applyDesiredWidth(to: window)
-        }
     }
 
     func makeCoordinator() -> Coordinator {
@@ -809,7 +780,6 @@ private struct RefinelMacWindowResizer: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = WindowObservingNSView()
         let coordinator = context.coordinator
-        coordinator.desiredExtraWidth = targetExtraWidth
         coordinator.desiredColorScheme = colorSchemeOverride
         coordinator.disableWindowRestoration = disableWindowRestoration
         view.onAttachToWindow = { window in
@@ -820,7 +790,6 @@ private struct RefinelMacWindowResizer: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         let coordinator = context.coordinator
-        coordinator.desiredExtraWidth = targetExtraWidth
         coordinator.desiredColorScheme = colorSchemeOverride
         coordinator.disableWindowRestoration = disableWindowRestoration
         if let observingView = nsView as? WindowObservingNSView {
@@ -833,10 +802,6 @@ private struct RefinelMacWindowResizer: NSViewRepresentable {
                 coordinator.applyWindowState(to: window)
             }
         }
-    }
-
-    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
-        coordinator.restoreIfNeeded()
     }
 }
 

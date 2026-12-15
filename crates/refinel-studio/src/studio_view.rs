@@ -12,11 +12,11 @@ use crate::hud::{self, HudCallbacks};
 use crate::icons::{Icon, lucide_icon};
 use crate::inspector::{
     self, ColorTarget, InspectorCallbacks, InspectorCategory, InspectorInputs, InspectorUiState,
-    SliderTarget,
+    SliderTarget, TokenEditMode,
 };
-use crate::layout::{RefinelPopoverLayout, LayoutRect};
+use crate::layout::{InsetWorkspaceLayout, LayoutRect, RefinelPopoverLayout};
 use crate::motion::MotionStore;
-use crate::storage::{self, MIN_WINDOW_WIDTH, StudioSettings, StudioState, StudioStorage};
+use crate::storage::{self, StudioSettings, StudioState, StudioStorage};
 use crate::text_input::{
     StudioTextInput, TextHorizontalAlign, TextInputEvent, TextInputStyle, bind_text_input_keys,
 };
@@ -90,20 +90,11 @@ pub fn run_studio(mode: StudioLaunchMode) -> Result<(), String> {
             let b = d.bounds();
             (f32::from(b.size.width), f32::from(b.size.height))
         });
-        let startup_extra_w = if initial_settings.chat_open
-            && initial_settings.chat_presentation == InspectorPresentation::SidePanel
-        {
-            chat_panel::CHAT_PANEL_WIDTH
-        } else {
-            0.0
-        };
-        let (open_w, open_h, startup_applied_extra_w) =
-            storage::initial_window_size_with_side_panel(
-                initial_state.window_width,
-                initial_state.window_height,
-                startup_extra_w,
-                display_size,
-            );
+        let (open_w, open_h) = storage::clamp_restored_window_size(
+            initial_state.window_width,
+            initial_state.window_height,
+            display_size,
+        );
 
         let bounds = Bounds::centered(None, size(px(open_w), px(open_h)), cx);
         let options = WindowOptions {
@@ -130,7 +121,6 @@ pub fn run_studio(mode: StudioLaunchMode) -> Result<(), String> {
                     view_storage,
                     view_settings,
                     view_state,
-                    startup_applied_extra_w,
                     window,
                     cx,
                 )
@@ -183,6 +173,7 @@ enum ActivePointerDrag {
         start_value: f64,
         start_pos: Point<Pixels>,
         current_value: f64,
+        changed: bool,
     },
     CanvasReorder {
         node_id: String,
@@ -190,6 +181,13 @@ enum ActivePointerDrag {
         engaged: bool,
         drop_preview: Option<DropTargetPreview>,
     },
+}
+
+#[derive(Debug, Clone)]
+struct CanvasTextInputMeta {
+    state_name: Option<String>,
+    on_submit: Option<(String, Vec<RuntimeValue>)>,
+    variant_id: Option<String>,
 }
 
 pub struct StudioView {
@@ -202,6 +200,7 @@ pub struct StudioView {
     bounds_reg: Rc<RefCell<NodeBoundsRegistry>>,
     canvas_text_inputs: HashMap<String, Entity<StudioTextInput>>,
     canvas_input_subs: HashMap<String, Subscription>,
+    canvas_input_meta: HashMap<String, CanvasTextInputMeta>,
     inspector_inputs: HashMap<String, Entity<StudioTextInput>>,
     inspector_input_subs: HashMap<String, Subscription>,
     inspector_drafts: HashMap<String, String>,
@@ -231,7 +230,6 @@ pub struct StudioView {
     studio_state: StudioState,
     studio_state_dirty: bool,
     pending_studio_state_save_at: Option<Instant>,
-    pending_side_panel_resize: Option<(f32, Instant)>,
     last_resolved_is_dark: bool,
     _focus_lost_sub: Subscription,
     _activation_sub: Subscription,
@@ -247,9 +245,9 @@ pub struct StudioView {
     chat_popover_offset: (f32, f32),
     last_selected_node: Option<String>,
     last_selected_property: Option<String>,
-    applied_side_panel_extra_w: f32,
     last_synced_theme_pref: Option<ColorSchemePreference>,
     hovered_canvas_node: Option<String>,
+    hovered_spacing_handle: Option<SpacingHandleKind>,
     active_drag: Option<ActivePointerDrag>,
     context_menu: Option<ContextMenuState>,
     last_frame_instant: Instant,
@@ -269,7 +267,6 @@ impl StudioView {
         studio_storage: StudioStorage,
         studio_settings: StudioSettings,
         studio_state: StudioState,
-        startup_applied_extra_w: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -504,7 +501,7 @@ impl StudioView {
                     .await;
                 let keep_going = cx.update(|window, cx| {
                     weak_self.update(cx, |view, cx| {
-                        let mut dirty = view.drain_backend_events(cx);
+                        let mut dirty = view.drain_backend_events(window, cx);
                         let held = view.resolve_option_held(window);
                         if view.apply_option_held(held) {
                             dirty = true;
@@ -563,6 +560,7 @@ impl StudioView {
             bounds_reg: Rc::new(RefCell::new(NodeBoundsRegistry::default())),
             canvas_text_inputs: HashMap::new(),
             canvas_input_subs: HashMap::new(),
+            canvas_input_meta: HashMap::new(),
             inspector_inputs: HashMap::new(),
             inspector_input_subs: HashMap::new(),
             inspector_drafts: HashMap::new(),
@@ -592,7 +590,6 @@ impl StudioView {
             studio_state,
             studio_state_dirty: false,
             pending_studio_state_save_at: None,
-            pending_side_panel_resize: None,
             last_resolved_is_dark: false,
             _focus_lost_sub: focus_lost_sub,
             _activation_sub: activation_sub,
@@ -608,9 +605,9 @@ impl StudioView {
             chat_popover_offset: restored_chat_popover_offset,
             last_selected_node: None,
             last_selected_property: None,
-            applied_side_panel_extra_w: startup_applied_extra_w,
             last_synced_theme_pref: None,
             hovered_canvas_node: None,
+            hovered_spacing_handle: None,
             active_drag: None,
             context_menu: None,
             last_frame_instant: Instant::now(),
@@ -619,7 +616,7 @@ impl StudioView {
         }
     }
 
-    fn drain_backend_events(&mut self, cx: &mut Context<Self>) -> bool {
+    fn drain_backend_events(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         for ev in self.backend.drain_events() {
             changed = true;
@@ -631,9 +628,97 @@ impl StudioView {
                     let is_cfg_sync = matches!(&*msg, refinel_server::ServerMessage::AiConfigSync { .. });
                     let is_models_result =
                         matches!(&*msg, refinel_server::ServerMessage::AiModelsResult { .. });
+                    let is_chat_sync = matches!(&*msg, refinel_server::ServerMessage::AiChatState { .. });
                     let is_error = matches!(&*msg, refinel_server::ServerMessage::Error { .. });
+                    let stick_chat_bottom = is_chat_sync && self.is_chat_scrolled_near_bottom();
+
+                    // Extract ordered per-message string state transitions before folding into
+                    // `self.client.snapshot` so same-frame `SetState` -> `InvokeAction` resets
+                    // (e.g. typing then pressing Enter to clear) always reconcile every echo step.
+                    let main_str_updates: Vec<(String, String)> = match &*msg {
+                        refinel_server::ServerMessage::Diff { diff, .. } => diff
+                            .state_changes
+                            .iter()
+                            .filter_map(|(k, v)| {
+                                v.as_str().map(|s| (k.clone(), s.to_string()))
+                            })
+                            .collect(),
+                        refinel_server::ServerMessage::Snapshot { snapshot, .. } => snapshot
+                            .state
+                            .iter()
+                            .filter_map(|(k, v)| {
+                                v.as_str().map(|s| (k.clone(), s.to_string()))
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let prev_variant_strs: HashMap<String, HashMap<String, String>> =
+                        if matches!(&*msg, refinel_server::ServerMessage::Variants { .. }) {
+                            self.client
+                                .variants
+                                .iter()
+                                .map(|v| {
+                                    let strs = v
+                                        .snapshot
+                                        .state
+                                        .iter()
+                                        .filter_map(|(k, val)| {
+                                            val.as_str().map(|s| (k.clone(), s.to_string()))
+                                        })
+                                        .collect();
+                                    (v.id.clone(), strs)
+                                })
+                                .collect()
+                        } else {
+                            HashMap::new()
+                        };
+                    let is_variants =
+                        matches!(&*msg, refinel_server::ServerMessage::Variants { .. });
+
                     if let Some(reply) = self.client.apply_server_message(*msg) {
                         self.backend.send(reply);
+                    }
+                    if !main_str_updates.is_empty() {
+                        self.reconcile_canvas_text_inputs_for_state_changes(
+                            None,
+                            &main_str_updates,
+                            window,
+                            cx,
+                        );
+                    }
+                    if is_variants {
+                        let variant_updates: Vec<(String, Vec<(String, String)>)> = self
+                            .client
+                            .variants
+                            .iter()
+                            .filter_map(|v| {
+                                let prev = prev_variant_strs.get(&v.id);
+                                let changes: Vec<(String, String)> = v
+                                    .snapshot
+                                    .state
+                                    .iter()
+                                    .filter_map(|(k, val)| {
+                                        let s = val.as_str()?;
+                                        let changed = prev
+                                            .and_then(|m| m.get(k))
+                                            .is_none_or(|old| old != s);
+                                        changed.then(|| (k.clone(), s.to_string()))
+                                    })
+                                    .collect();
+                                (!changes.is_empty()).then(|| (v.id.clone(), changes))
+                            })
+                            .collect();
+                        for (vid, changes) in variant_updates {
+                            self.reconcile_canvas_text_inputs_for_state_changes(
+                                Some(&vid),
+                                &changes,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    if stick_chat_bottom {
+                        self.chat_scroll.scroll_to_bottom();
                     }
                     if is_cfg_sync {
                         self.sync_ai_draft_from_server(cx);
@@ -646,7 +731,11 @@ impl StudioView {
                     }
                 }
                 BackendEvent::ChatStateUpdated(snap) => {
+                    let stick_chat_bottom = self.is_chat_scrolled_near_bottom();
                     self.client.apply_chat_snapshot(snap);
+                    if stick_chat_bottom {
+                        self.chat_scroll.scroll_to_bottom();
+                    }
                 }
                 BackendEvent::NodeAiUpdated(snap) => {
                     self.client.apply_node_ai_snapshot(snap);
@@ -677,6 +766,37 @@ impl StudioView {
         changed
     }
 
+    fn reconcile_canvas_text_inputs_for_state_changes(
+        &self,
+        variant_id: Option<&str>,
+        changes: &[(String, String)],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+        for (key, meta) in &self.canvas_input_meta {
+            if meta.variant_id.as_deref() != variant_id {
+                continue;
+            }
+            let Some(ref bound_state) = meta.state_name else {
+                continue;
+            };
+            let Some(entity) = self.canvas_text_inputs.get(key) else {
+                continue;
+            };
+            for (name, val) in changes {
+                if name == bound_state {
+                    let is_focused = entity.read(cx).focus_handle(cx).is_focused(window);
+                    entity.update(cx, |inp, cx| {
+                        inp.apply_external_value(val, is_focused, cx);
+                    });
+                }
+            }
+        }
+    }
+
     fn resolve_theme(&self, window: &Window) -> ResolvedTheme {
         let os_dark = matches!(
             window.appearance(),
@@ -698,62 +818,24 @@ impl StudioView {
         }
     }
 
-    fn sync_outward_side_panel_window(
-        &mut self,
-        window: &mut Window,
-        left_chat_panel_visible: bool,
-        right_inspector_panel_visible: bool,
-    ) {
-        let desired_extra = if left_chat_panel_visible {
-            chat_panel::CHAT_PANEL_WIDTH
-        } else {
-            0.0
-        } + if right_inspector_panel_visible {
-            RefinelPopoverLayout::DEFAULT_WIDTH
-        } else {
-            0.0
-        };
-        let delta = desired_extra - self.applied_side_panel_extra_w;
-        if delta.abs() <= 0.5 {
-            return;
-        }
-        let vp = window.viewport_size();
-        let next_w = (f32::from(vp.width) + delta).max(MIN_WINDOW_WIDTH);
-        self.pending_side_panel_resize = Some((next_w, Instant::now()));
-        window.resize(size(px(next_w), vp.height));
-        self.applied_side_panel_extra_w = desired_extra;
-    }
-
     fn on_window_bounds_changed(&mut self, window: &Window) {
         if !self.studio_storage.is_enabled() || self.is_ui_test_active() || window.is_fullscreen() {
             return;
         }
         let vp = window.viewport_size();
-        let vp_w = f32::from(vp.width);
-        let vp_h = f32::from(vp.height);
-        if let Some((target_w, started_at)) = self.pending_side_panel_resize {
-            if (vp_w - target_w).abs() <= 2.0 {
-                self.pending_side_panel_resize = None;
-                return;
-            }
-            if started_at.elapsed() < Duration::from_millis(250) {
-                return;
-            }
-            self.pending_side_panel_resize = None;
-        }
-        let base_w = storage::saved_base_window_width(vp_w, self.applied_side_panel_extra_w);
-        let base_h = storage::saved_window_height(vp_h);
+        let next_w = storage::saved_window_width(f32::from(vp.width));
+        let next_h = storage::saved_window_height(f32::from(vp.height));
         let changed = self
             .studio_state
             .window_width
-            .is_none_or(|prev| (prev - base_w).abs() >= 1.0)
+            .is_none_or(|prev| (prev - next_w).abs() >= 1.0)
             || self
                 .studio_state
                 .window_height
-                .is_none_or(|prev| (prev - base_h).abs() >= 1.0);
+                .is_none_or(|prev| (prev - next_h).abs() >= 1.0);
         if changed {
-            self.studio_state.window_width = Some(base_w);
-            self.studio_state.window_height = Some(base_h);
+            self.studio_state.window_width = Some(next_w);
+            self.studio_state.window_height = Some(next_h);
             self.schedule_studio_state_save(300);
         }
     }
@@ -828,23 +910,21 @@ impl StudioView {
             && self.studio_storage.is_enabled()
             && !self.is_ui_test_active()
             && !win.is_fullscreen()
-            && self.pending_side_panel_resize.is_none()
         {
             let vp = win.viewport_size();
-            let base_w =
-                storage::saved_base_window_width(f32::from(vp.width), self.applied_side_panel_extra_w);
-            let base_h = storage::saved_window_height(f32::from(vp.height));
+            let next_w = storage::saved_window_width(f32::from(vp.width));
+            let next_h = storage::saved_window_height(f32::from(vp.height));
             let changed = self
                 .studio_state
                 .window_width
-                .is_none_or(|prev| (prev - base_w).abs() >= 1.0)
+                .is_none_or(|prev| (prev - next_w).abs() >= 1.0)
                 || self
                     .studio_state
                     .window_height
-                    .is_none_or(|prev| (prev - base_h).abs() >= 1.0);
+                    .is_none_or(|prev| (prev - next_h).abs() >= 1.0);
             if changed {
-                self.studio_state.window_width = Some(base_w);
-                self.studio_state.window_height = Some(base_h);
+                self.studio_state.window_width = Some(next_w);
+                self.studio_state.window_height = Some(next_h);
                 self.studio_state_dirty = true;
             }
         }
@@ -901,6 +981,12 @@ impl StudioView {
         }
     }
 
+    fn is_chat_scrolled_near_bottom(&self) -> bool {
+        let max_y = f32::from(self.chat_scroll.max_offset().height);
+        let cur_y = -f32::from(self.chat_scroll.offset().y);
+        max_y <= 1.0 || cur_y + 28.0 >= max_y
+    }
+
     fn submit_chat_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
         let trimmed = prompt.trim().to_string();
         if trimmed.is_empty() {
@@ -921,6 +1007,7 @@ impl StudioView {
         });
         self.client.chat_streaming_text.clear();
         self.client.chat_active_tools.clear();
+        self.chat_scroll.scroll_to_bottom();
         self.backend.send_chat(trimmed);
         cx.notify();
     }
@@ -1216,11 +1303,18 @@ impl StudioView {
 
         for spec in specs {
             let key = spec.key;
-            let state_name = spec.state_name;
             let variant_id = key
                 .strip_prefix("tf:variant:")
                 .and_then(|rest| rest.split(':').next())
                 .map(ToOwned::to_owned);
+            self.canvas_input_meta.insert(
+                key.clone(),
+                CanvasTextInputMeta {
+                    state_name: spec.state_name,
+                    on_submit: spec.on_submit,
+                    variant_id,
+                },
+            );
 
             if let Some(entity) = self.canvas_text_inputs.get(&key) {
                 let is_focused = entity.read(cx).focus_handle(cx).is_focused(window);
@@ -1232,22 +1326,46 @@ impl StudioView {
                 let placeholder = spec.placeholder.clone();
                 let style = spec.style;
                 let entity = cx.new(|cx| StudioTextInput::new(cx, init_val, placeholder, style));
+                let key_for_sub = key.clone();
                 let sub = cx.subscribe(&entity, move |this, _e, ev: &TextInputEvent, _cx| {
-                    if let TextInputEvent::Changed(next_text) = ev
-                        && let Some(ref name) = state_name
-                    {
-                        if let Some(ref vid) = variant_id {
-                            this.backend.send(ClientMessage::SetVariantState {
-                                variant_id: vid.clone(),
-                                name: name.clone(),
-                                value: RuntimeValue::Str(next_text.clone()),
-                            });
-                        } else {
-                            this.backend.send(ClientMessage::SetState {
-                                name: name.clone(),
-                                value: RuntimeValue::Str(next_text.clone()),
-                            });
+                    let Some(meta) = this.canvas_input_meta.get(&key_for_sub).cloned() else {
+                        return;
+                    };
+                    match ev {
+                        TextInputEvent::Changed(next_text) => {
+                            if let Some(name) = meta.state_name {
+                                if let Some(vid) = meta.variant_id {
+                                    this.backend.send(ClientMessage::SetVariantState {
+                                        variant_id: vid,
+                                        name,
+                                        value: RuntimeValue::Str(next_text.clone()),
+                                    });
+                                } else {
+                                    this.backend.send(ClientMessage::SetState {
+                                        name,
+                                        value: RuntimeValue::Str(next_text.clone()),
+                                    });
+                                }
+                            }
                         }
+                        TextInputEvent::Submitted(_) => {
+                            let allow_submit =
+                                meta.variant_id.is_some() || !this.client.is_edit_mode();
+                            if allow_submit
+                                && let Some((action, args)) = meta.on_submit
+                            {
+                                if let Some(vid) = meta.variant_id {
+                                    this.backend.send(ClientMessage::InvokeVariantAction {
+                                        variant_id: vid,
+                                        action,
+                                        args,
+                                    });
+                                } else {
+                                    this.backend.send(ClientMessage::InvokeAction { action, args });
+                                }
+                            }
+                        }
+                        TextInputEvent::Blurred(_) => {}
                     }
                 });
                 self.canvas_text_inputs.insert(key.clone(), entity);
@@ -1940,6 +2058,7 @@ impl StudioView {
                     kind,
                     start_value,
                     start_pos,
+                    changed,
                     ..
                 } => {
                     let delta = match kind {
@@ -1956,18 +2075,22 @@ impl StudioView {
                             }
                         }
                     };
-                    let next_val = (start_value + delta * 0.5).round().clamp(0.0, 64.0);
-                    let prop_name = match kind {
-                        SpacingHandleKind::Padding => "padding",
-                        SpacingHandleKind::Gap => "gap",
-                    };
-                    self.client.set_live_node_override(
-                        &node_id,
-                        prop_name,
-                        ResolvedPropValue::Number { value: next_val },
-                    );
-                    if let Some(patch) = self.client.take_throttled_preview_patch() {
-                        self.backend.send(patch);
+                    let max_val = start_value.max(64.0);
+                    let next_val = (start_value + delta * 0.5).round().clamp(0.0, max_val);
+                    let now_changed = changed || (next_val - start_value).abs() > 1e-6;
+                    if now_changed {
+                        let prop_name = match kind {
+                            SpacingHandleKind::Padding => "padding",
+                            SpacingHandleKind::Gap => "gap",
+                        };
+                        self.client.set_live_node_override(
+                            &node_id,
+                            prop_name,
+                            ResolvedPropValue::Number { value: next_val },
+                        );
+                        if let Some(patch) = self.client.take_throttled_preview_patch() {
+                            self.backend.send(patch);
+                        }
                     }
                     self.active_drag = Some(ActivePointerDrag::CanvasSpacing {
                         node_id,
@@ -1975,6 +2098,7 @@ impl StudioView {
                         start_value,
                         start_pos,
                         current_value: next_val,
+                        changed: now_changed,
                     });
                     cx.notify();
                     return;
@@ -2014,17 +2138,24 @@ impl StudioView {
 
         // Hover tracking in Edit Mode
         if self.client.is_edit_mode() && !self.client.is_comparing_variants() {
-            let hit = self
-                .bounds_reg
-                .borrow()
-                .hit_test_deepest(event.position)
-                .map(|g| g.id.clone());
-            if hit != self.hovered_canvas_node {
-                self.hovered_canvas_node = hit;
+            let (hit_handle, hit_node) = {
+                let reg = self.bounds_reg.borrow();
+                let handle = reg.hit_test_spacing_handle(event.position);
+                let node = if handle.is_some() {
+                    None
+                } else {
+                    reg.hit_test_deepest(event.position).map(|g| g.id.clone())
+                };
+                (handle, node)
+            };
+            if hit_handle != self.hovered_spacing_handle || hit_node != self.hovered_canvas_node {
+                self.hovered_spacing_handle = hit_handle;
+                self.hovered_canvas_node = hit_node;
                 cx.notify();
             }
-        } else if self.hovered_canvas_node.is_some() {
+        } else if self.hovered_canvas_node.is_some() || self.hovered_spacing_handle.is_some() {
             self.hovered_canvas_node = None;
+            self.hovered_spacing_handle = None;
             cx.notify();
         }
     }
@@ -2070,17 +2201,20 @@ impl StudioView {
                 node_id,
                 kind,
                 current_value,
+                changed,
                 ..
             } => {
-                let prop = match kind {
-                    SpacingHandleKind::Padding => "padding",
-                    SpacingHandleKind::Gap => "gap",
-                };
-                self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
-                    node_id,
-                    prop: prop.to_string(),
-                    value: LiteralValue::Int(current_value.round() as i64),
-                }]);
+                if changed {
+                    let prop = match kind {
+                        SpacingHandleKind::Padding => "padding",
+                        SpacingHandleKind::Gap => "gap",
+                    };
+                    self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
+                        node_id,
+                        prop: prop.to_string(),
+                        value: LiteralValue::Int(current_value.round() as i64),
+                    }]);
+                }
                 self.backend.send(ClientMessage::SetDragLock { active: false });
             }
             ActivePointerDrag::CanvasReorder {
@@ -2123,6 +2257,7 @@ impl StudioView {
             self.client.set_option_held(held);
             if !self.client.is_edit_mode() {
                 self.hovered_canvas_node = None;
+                self.hovered_spacing_handle = None;
                 if matches!(
                     self.active_drag,
                     Some(ActivePointerDrag::CanvasReorder { engaged: false, .. })
@@ -2287,6 +2422,79 @@ impl StudioView {
                     }
                     driver.advance();
                 }
+                TestStep::SimulateSpacingHandle { kind, mode, dx, dy } => {
+                    let target_kind = if kind.eq_ignore_ascii_case("gap") {
+                        SpacingHandleKind::Gap
+                    } else {
+                        SpacingHandleKind::Padding
+                    };
+                    let maybe_pos = self
+                        .bounds_reg
+                        .borrow()
+                        .spacing_handles
+                        .iter()
+                        .find(|(k, _)| *k == target_kind)
+                        .map(|(_, b)| {
+                            (
+                                f32::from(b.origin.x + b.size.width * 0.5) as f64,
+                                f32::from(b.origin.y + b.size.height * 0.5) as f64,
+                            )
+                        });
+                    if let Some((x, y)) = maybe_pos {
+                        let win_h = f32::from(window.viewport_size().height) as f64;
+                        cx.spawn(async move |_, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(1))
+                                .await;
+                            match mode.as_str() {
+                                "hover" => {
+                                    theme::dispatch_ui_test_pointer(
+                                        theme::UiTestPointerEvent::Move,
+                                        x,
+                                        y,
+                                        win_h,
+                                    );
+                                }
+                                "drag_hold" => {
+                                    theme::dispatch_ui_test_pointer(
+                                        theme::UiTestPointerEvent::Move,
+                                        x,
+                                        y,
+                                        win_h,
+                                    );
+                                    theme::dispatch_ui_test_pointer(
+                                        theme::UiTestPointerEvent::LeftDown,
+                                        x,
+                                        y,
+                                        win_h,
+                                    );
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(16))
+                                        .await;
+                                    theme::dispatch_ui_test_pointer(
+                                        theme::UiTestPointerEvent::LeftDrag,
+                                        x + dx,
+                                        y + dy,
+                                        win_h,
+                                    );
+                                }
+                                "release" => {
+                                    theme::dispatch_ui_test_pointer(
+                                        theme::UiTestPointerEvent::LeftUp,
+                                        x + dx,
+                                        y + dy,
+                                        win_h,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        })
+                        .detach();
+                    } else {
+                        eprintln!("[ui-test] spacing handle '{kind}' not found in bounds registry");
+                    }
+                    driver.advance();
+                }
                 TestStep::FocusInspectorInput { key } => {
                     if let Some(entity) = self.inspector_inputs.get(&key) {
                         let handle = entity.read(cx).focus_handle(cx);
@@ -2301,6 +2509,13 @@ impl StudioView {
                     is_edit_mode,
                     selected_node_id,
                     count,
+                    tasks_len,
+                    draft_title,
+                    error_message,
+                    input_target,
+                    input_text,
+                    window_width,
+                    window_height,
                 } => {
                     let mut failures = Vec::new();
                     if let Some(expected) = is_option_held
@@ -2343,6 +2558,82 @@ impl StudioView {
                             ));
                         }
                     }
+                    if let Some(expected_len) = tasks_len {
+                        let actual_len = self
+                            .client
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.state.get("tasks"))
+                            .and_then(|v| match v {
+                                RuntimeValue::List(items) => Some(items.len()),
+                                _ => None,
+                            });
+                        if actual_len != Some(expected_len) {
+                            failures.push(format!(
+                                "tasks_len expected Some({expected_len}), got {actual_len:?}"
+                            ));
+                        }
+                    }
+                    if let Some(ref expected_draft) = draft_title {
+                        let actual_draft = self
+                            .client
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.state.get("draft-title"))
+                            .and_then(RuntimeValue::as_str);
+                        if actual_draft != Some(expected_draft.as_str()) {
+                            failures.push(format!(
+                                "draft_title expected Some({expected_draft:?}), got {actual_draft:?}"
+                            ));
+                        }
+                    }
+                    if let Some(ref expected_err) = error_message {
+                        let actual_err = self
+                            .client
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.state.get("error-message"))
+                            .and_then(RuntimeValue::as_str);
+                        if actual_err != Some(expected_err.as_str()) {
+                            failures.push(format!(
+                                "error_message expected Some({expected_err:?}), got {actual_err:?}"
+                            ));
+                        }
+                    }
+                    if let (Some(target), Some(expected_text)) = (&input_target, &input_text)
+                    {
+                        let actual_text = if target.starts_with("tf:") {
+                            self.canvas_text_inputs
+                                .get(target)
+                                .map(|e| e.read(cx).text().to_string())
+                        } else {
+                            self.inspector_inputs
+                                .get(target)
+                                .map(|e| e.read(cx).text().to_string())
+                        };
+                        if actual_text.as_deref() != Some(expected_text.as_str()) {
+                            failures.push(format!(
+                                "input '{target}' expected Some({expected_text:?}), got {actual_text:?}"
+                            ));
+                        }
+                    }
+                    let vp = window.viewport_size();
+                    if let Some(expected_w) = window_width {
+                        let actual_w = f32::from(vp.width);
+                        if (actual_w - expected_w).abs() > 1.5 {
+                            failures.push(format!(
+                                "window_width expected {expected_w:.1}, got {actual_w:.1}"
+                            ));
+                        }
+                    }
+                    if let Some(expected_h) = window_height {
+                        let actual_h = f32::from(vp.height);
+                        if (actual_h - expected_h).abs() > 1.5 {
+                            failures.push(format!(
+                                "window_height expected {expected_h:.1}, got {actual_h:.1}"
+                            ));
+                        }
+                    }
                     if !failures.is_empty() {
                         eprintln!("[ui-test] ASSERTION FAILED: {}", failures.join("; "));
                         std::process::exit(1);
@@ -2353,6 +2644,61 @@ impl StudioView {
                         self.client.is_edit_mode(),
                         self.client.selected_node_id
                     );
+                    driver.advance();
+                }
+                TestStep::AssertNodeSize {
+                    node_id,
+                    width,
+                    height,
+                    tolerance,
+                } => {
+                    let bounds = self
+                        .bounds_reg
+                        .borrow()
+                        .nodes
+                        .get(&node_id)
+                        .map(|g| g.bounds);
+                    let Some(bounds) = bounds else {
+                        eprintln!("[ui-test] ASSERTION FAILED: node '{node_id}' missing from bounds registry");
+                        std::process::exit(1);
+                    };
+                    let actual_w = f32::from(bounds.size.width);
+                    let actual_h = f32::from(bounds.size.height);
+                    let mut failures = Vec::new();
+                    if let Some(exp_w) = width
+                        && (actual_w - exp_w).abs() > tolerance
+                    {
+                        failures.push(format!(
+                            "width expected {exp_w} +/- {tolerance}, got {actual_w}"
+                        ));
+                    }
+                    if let Some(exp_h) = height
+                        && (actual_h - exp_h).abs() > tolerance
+                    {
+                        failures.push(format!(
+                            "height expected {exp_h} +/- {tolerance}, got {actual_h}"
+                        ));
+                    }
+                    if !failures.is_empty() {
+                        eprintln!(
+                            "[ui-test] ASSERTION FAILED for '{node_id}': {}",
+                            failures.join("; ")
+                        );
+                        std::process::exit(1);
+                    }
+                    eprintln!(
+                        "[ui-test] assert_node_size OK (node_id={node_id}, w={actual_w:.2}, h={actual_h:.2})"
+                    );
+                    driver.advance();
+                }
+                TestStep::SimulateEnterKey => {
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                        theme::dispatch_ui_test_enter_key();
+                    })
+                    .detach();
                     driver.advance();
                 }
                 TestStep::SetTheme { pref } => {
@@ -2387,10 +2733,26 @@ impl StudioView {
                     if let Some(node) = self.client.selected_node() {
                         let picker_key = match node.props.iter().find(|p| p.name == prop) {
                             Some(resolved_prop) => match &resolved_prop.provenance {
-                                PropProvenance::Token { token_name, .. } => format!(
-                                    "tok_color:{}:{}:{}",
-                                    node.id, resolved_prop.name, token_name
-                                ),
+                                PropProvenance::Token { token_name, .. } => {
+                                    let mode_key =
+                                        format!("tok_mode:{}:{}", node.id, resolved_prop.name);
+                                    match self
+                                        .inspector_ui
+                                        .token_modes
+                                        .get(&mode_key)
+                                        .copied()
+                                        .unwrap_or_default()
+                                    {
+                                        TokenEditMode::DetachNode => format!(
+                                            "detach_color:{}:{}",
+                                            node.id, resolved_prop.name
+                                        ),
+                                        TokenEditMode::EditToken => format!(
+                                            "tok_color:{}:{}:{}",
+                                            node.id, resolved_prop.name, token_name
+                                        ),
+                                    }
+                                }
                                 _ => format!("lit_color:{}:{}", node.id, resolved_prop.name),
                             },
                             None => format!("lit_color:{}:{}", node.id, prop),
@@ -2521,6 +2883,17 @@ impl StudioView {
                     self.client.chat_open = open;
                     driver.advance();
                 }
+                TestStep::SetChatPresentation { presentation } => {
+                    if self.client.chat_presentation != presentation {
+                        self.client.chat_presentation = presentation;
+                        self.chat_popover_offset = (0.0, 0.0);
+                    }
+                    driver.advance();
+                }
+                TestStep::ScrollChat { offset_y } => {
+                    self.chat_scroll.set_offset(point(px(0.0), px(-offset_y)));
+                    driver.advance();
+                }
                 TestStep::SetAiSettingsOpen { open } => {
                     if !open {
                         self.flush_pending_ai_settings_save(cx);
@@ -2612,13 +2985,15 @@ impl StudioView {
         &self,
         menu: &ContextMenuState,
         theme: &ResolvedTheme,
+        canvas_origin_x: f32,
         canvas_w: f32,
         canvas_h: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let menu_w = 188.0_f32;
         let menu_h = 74.0_f32;
-        let x = f32::from(menu.position.x).clamp(12.0, (canvas_w - menu_w - 12.0).max(12.0));
+        let local_x = f32::from(menu.position.x) - canvas_origin_x;
+        let x = local_x.clamp(12.0, (canvas_w - menu_w - 12.0).max(12.0));
         let y = f32::from(menu.position.y).clamp(52.0, (canvas_h - menu_h - 12.0).max(52.0));
         let nid = menu.node_id.clone();
 
@@ -2698,7 +3073,7 @@ impl Render for StudioView {
         self.last_frame_instant = now;
         self.motion.begin_frame(dt);
 
-        self.drain_backend_events(cx);
+        self.drain_backend_events(window, cx);
         self.sync_window_appearance(cx);
         self.sync_selection_transitions(cx);
         let held = self.resolve_option_held(window);
@@ -2720,22 +3095,25 @@ impl Render for StudioView {
         let chat_popover_visible =
             self.client.chat_open && self.client.chat_presentation == InspectorPresentation::Popover;
 
-        self.sync_outward_side_panel_window(window, chat_side_panel_visible, side_panel_visible);
-
         let vp = window.viewport_size();
         let total_w = f32::from(vp.width).max(320.0);
         let total_h = f32::from(vp.height).max(240.0);
-        let left_side_w = if chat_side_panel_visible {
-            chat_panel::CHAT_PANEL_WIDTH
-        } else {
-            0.0
-        };
-        let right_side_w = if side_panel_visible {
-            RefinelPopoverLayout::DEFAULT_WIDTH
-        } else {
-            0.0
-        };
-        let canvas_w = (total_w - left_side_w - right_side_w).max(240.0);
+        let layout = InsetWorkspaceLayout::compute(
+            total_w,
+            if chat_side_panel_visible {
+                chat_panel::CHAT_PANEL_WIDTH
+            } else {
+                0.0
+            },
+            if side_panel_visible {
+                RefinelPopoverLayout::DEFAULT_WIDTH
+            } else {
+                0.0
+            },
+        );
+        let left_side_w = layout.left_width;
+        let right_side_w = layout.right_width;
+        let canvas_w = layout.canvas_width;
         let canvas_h = total_h;
 
         let view_handle = cx.entity();
@@ -2784,6 +3162,18 @@ impl Render for StudioView {
                 _ => None,
             };
 
+            let active_spacing = match &self.active_drag {
+                Some(ActivePointerDrag::CanvasSpacing {
+                    node_id,
+                    kind,
+                    current_value,
+                    ..
+                }) if self.client.selected_node_id.as_deref() == Some(node_id.as_str()) => {
+                    Some((*kind, *current_value))
+                }
+                _ => None,
+            };
+
             let cbs = CanvasCallbacks {
                 on_invoke_action: Rc::new(move |action, args, _w, cx| {
                     vh_act.update(cx, |this, _| {
@@ -2819,7 +3209,7 @@ impl Render for StudioView {
                     });
                 }),
                 on_start_spacing_drag: Rc::new(move |nid, kind, cur_val, pos, _w, cx| {
-                    vh_space.update(cx, |this, _| {
+                    vh_space.update(cx, |this, cx| {
                         this.backend.send(ClientMessage::SetDragLock { active: true });
                         this.active_drag = Some(ActivePointerDrag::CanvasSpacing {
                             node_id: nid,
@@ -2827,7 +3217,9 @@ impl Render for StudioView {
                             start_value: cur_val,
                             start_pos: pos,
                             current_value: cur_val,
+                            changed: false,
                         });
+                        cx.notify();
                     });
                 }),
             };
@@ -2838,6 +3230,8 @@ impl Render for StudioView {
                 apply_live_overrides: true,
                 root_corner_radius: 0.0,
                 hovered_node_id: self.hovered_canvas_node.as_deref(),
+                hovered_spacing_handle: self.hovered_spacing_handle,
+                active_spacing_drag: active_spacing,
                 active_drop_preview: active_drop,
             };
 
@@ -2882,6 +3276,7 @@ impl Render for StudioView {
                         this.sync_option_modifier(window, cx);
                         if !this.client.is_edit_mode() {
                             this.hovered_canvas_node = None;
+                            this.hovered_spacing_handle = None;
                         }
                         cx.notify();
                     });
@@ -2952,7 +3347,7 @@ impl Render for StudioView {
             },
         };
 
-        let hud_el = hud::render_floating_hud(&self.client, &theme, &mut self.motion, &hud_cbs);
+        let hud_el = hud::render_floating_hud(&self.client, &theme, &mut self.motion, canvas_w, &hud_cbs);
 
         // Inspector callbacks (shared between Floating Popover and Outward Side Panel)
         let insp_cbs = InspectorCallbacks {
@@ -3224,11 +3619,11 @@ impl Render for StudioView {
             node_ai_draft: &self.node_ai_draft,
         };
 
-        // Build Canvas Column (preserving exact canvas width even when Side Panel expands!)
+        // Build Canvas Column (inset inside fixed window size alongside any docked side panels)
         let mut canvas_col = div()
             .relative()
             .flex_1()
-            .min_w(px(240.0))
+            .min_w_0()
             .h_full()
             .bg(theme.canvas_bg)
             .overflow_hidden()
@@ -3242,6 +3637,20 @@ impl Render for StudioView {
                 }),
             )
             .child(main_workspace)
+            .when(chat_side_panel_visible, |el| {
+                // Mirror the right side panel's soft drop shadow onto the canvas left edge
+                // because `canvas_col` paints after `left_chat_side_el`.
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(-15.5))
+                        .w(px(16.0))
+                        .bg(theme.side_panel_surface)
+                        .shadow(theme.left_side_panel_shadows()),
+                )
+            })
             // Floating HUD pinned cleanly at top-right of canvas
             .child(
                 div()
@@ -3309,13 +3718,13 @@ impl Render for StudioView {
             );
         }
 
-        // In-App AI Chat Panel: draggable floating Popover OR left-docked outward Side Panel
+        // In-App AI Chat Panel: draggable floating Popover OR left-docked inset Side Panel
         let mut left_chat_side_el: Option<gpui::AnyElement> = None;
         if self.client.chat_open {
             let chat_w = if chat_popover_visible {
                 chat_panel::CHAT_PANEL_WIDTH.min((canvas_w - 24.0).max(220.0))
             } else {
-                chat_panel::CHAT_PANEL_WIDTH
+                left_side_w
             };
             let chat_h = (canvas_h - 66.0).clamp(280.0, 560.0);
             let chat_cbs = ChatPanelCallbacks {
@@ -3366,6 +3775,7 @@ impl Render for StudioView {
                             this.client.chat_active_tools.clear();
                             this.client.chat_session_active = false;
                             this.client.chat_busy = false;
+                            this.chat_scroll.set_offset(point(px(0.0), px(0.0)));
                             cx.notify();
                         });
                     })
@@ -3561,7 +3971,20 @@ impl Render for StudioView {
 
         // Right-Click Context Menu (`この要素を編集`)
         if let Some(ref menu) = self.context_menu {
-            canvas_col = canvas_col.child(self.render_context_menu(menu, &theme, canvas_w, canvas_h, cx));
+            let canvas_origin_x = self
+                .bounds_reg
+                .borrow()
+                .canvas_bounds
+                .map(|b| f32::from(b.origin.x))
+                .unwrap_or(left_side_w);
+            canvas_col = canvas_col.child(self.render_context_menu(
+                menu,
+                &theme,
+                canvas_origin_x,
+                canvas_w,
+                canvas_h,
+                cx,
+            ));
         }
 
         // Toast Pill at bottom-center of canvas
@@ -3624,7 +4047,7 @@ impl Render for StudioView {
                 &self.fonts,
                 &mut self.motion,
                 InspectorPresentation::SidePanel,
-                RefinelPopoverLayout::DEFAULT_WIDTH,
+                right_side_w,
                 &self.inspector_scroll,
                 &insp_inputs,
                 &insp_cbs,

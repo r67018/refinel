@@ -451,6 +451,44 @@ pub fn dispatch_ui_test_option_modifier(alt: bool) {
 #[cfg(not(target_os = "macos"))]
 pub fn dispatch_ui_test_option_modifier(_alt: bool) {}
 
+/// Dispatches a synthetic macOS Return/Enter key press (`KeyDown` + `KeyUp`, keyCode 36) directly
+/// to the Refinel Studio `NSWindow` during opt-in automated UI tests (`REFINEL_UI_TEST_SCRIPT`).
+#[cfg(target_os = "macos")]
+pub fn dispatch_ui_test_enter_key() {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::{NSPoint, NSString};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(win) = app.windows().firstObject() else {
+        return;
+    };
+    let ret_str = NSString::from_str("\r");
+    let w_num = win.windowNumber();
+    for ev_type in [NSEventType::KeyDown, NSEventType::KeyUp] {
+        if let Some(ev) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            ev_type,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            w_num,
+            None,
+            &ret_str,
+            &ret_str,
+            false,
+            36,
+        ) {
+            win.sendEvent(&ev);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn dispatch_ui_test_enter_key() {}
+
 /// Dispatches synthetic macOS mouse move + left click `NSEvent`s directly to the Refinel Studio
 /// `NSWindow` during opt-in automated UI tests (`REFINEL_UI_TEST_SCRIPT`).
 #[cfg(target_os = "macos")]
@@ -496,6 +534,66 @@ pub fn dispatch_ui_test_left_click(x: f64, y: f64, window_height: f64, alt: bool
 
 #[cfg(not(target_os = "macos"))]
 pub fn dispatch_ui_test_left_click(_x: f64, _y: f64, _window_height: f64, _alt: bool) {}
+
+/// Pointer event kind for synthetic UI tests (`REFINEL_UI_TEST_SCRIPT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiTestPointerEvent {
+    Move,
+    LeftDown,
+    LeftDrag,
+    LeftUp,
+}
+
+/// Dispatches a single synthetic macOS pointer `NSEvent` directly to the Refinel Studio `NSWindow`.
+#[cfg(target_os = "macos")]
+pub fn dispatch_ui_test_pointer(
+    kind: UiTestPointerEvent,
+    x: f64,
+    y: f64,
+    window_height: f64,
+) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::NSPoint;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(win) = app.windows().firstObject() else {
+        return;
+    };
+    let loc = NSPoint::new(x, (window_height - y).max(0.0));
+    let w_num = win.windowNumber();
+    let (ev_type, click_count, pressure) = match kind {
+        UiTestPointerEvent::Move => (NSEventType::MouseMoved, 0, 0.0_f32),
+        UiTestPointerEvent::LeftDown => (NSEventType::LeftMouseDown, 1, 1.0_f32),
+        UiTestPointerEvent::LeftDrag => (NSEventType::LeftMouseDragged, 1, 1.0_f32),
+        UiTestPointerEvent::LeftUp => (NSEventType::LeftMouseUp, 1, 0.0_f32),
+    };
+    if let Some(ev) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        ev_type,
+        loc,
+        NSEventModifierFlags::empty(),
+        0.0,
+        w_num,
+        None,
+        0,
+        click_count,
+        pressure,
+    ) {
+        win.sendEvent(&ev);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn dispatch_ui_test_pointer(
+    _kind: UiTestPointerEvent,
+    _x: f64,
+    _y: f64,
+    _window_height: f64,
+) {
+}
 
 /// Dispatches a synthetic macOS `NSScrollWheel` `NSEvent` directly to the Refinel Studio
 /// content view during opt-in automated UI tests (`REFINEL_UI_TEST_SCRIPT`).

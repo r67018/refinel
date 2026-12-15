@@ -1329,6 +1329,23 @@ impl StudioBackend {
                         }
                     });
 
+                    // Serialize state/edit operations on a single FIFO worker so `SetState`
+                    // followed immediately by `InvokeAction` (e.g. typing then pressing Enter)
+                    // always executes in strict send order without blocking `CapabilityResult`.
+                    let (work_tx, mut work_rx) = tokio_mpsc::unbounded_channel::<ClientMessage>();
+                    let worker_session = Arc::clone(&session);
+                    let worker_event_tx = event_tx.clone();
+                    let worker_shutdown = Arc::clone(&thread_shutdown);
+                    tokio::spawn(async move {
+                        while let Some(msg) = work_rx.recv().await {
+                            if worker_shutdown.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            dispatch_in_process_message(&worker_session, &worker_event_tx, msg)
+                                .await;
+                        }
+                    });
+
                     let latest_models_req_by_key =
                         Arc::new(std::sync::Mutex::new(HashMap::<String, u64>::new()));
                     let mut next_models_req: u64 = 0;
@@ -1337,13 +1354,19 @@ impl StudioBackend {
                             break;
                         }
                         match cmd {
-                            BackendCommand::ClientMsg(msg) => {
-                                let sess = Arc::clone(&session);
-                                let tx = event_tx.clone();
-                                tokio::spawn(async move {
-                                    dispatch_in_process_message(&sess, &tx, msg).await;
-                                });
-                            }
+                            BackendCommand::ClientMsg(msg) => match msg {
+                                ClientMessage::CapabilityResult { .. }
+                                | ClientMessage::SelectNode { .. }
+                                | ClientMessage::PreviewPatch { .. }
+                                | ClientMessage::ClearPreview
+                                | ClientMessage::SetDragLock { .. }
+                                | ClientMessage::SetMockMode { .. } => {
+                                    dispatch_in_process_message(&session, &event_tx, msg).await;
+                                }
+                                other => {
+                                    let _ = work_tx.send(other);
+                                }
+                            },
                             BackendCommand::SendChat(prompt) => {
                                 let engine = chat_engine.clone();
                                 tokio::spawn(async move {
@@ -2452,5 +2475,78 @@ mod tests {
             RewriteOp::SetNodePropLiteral { node_id, prop, .. }
                 if node_id == "item_row" && prop == "padding"
         ));
+    }
+
+    #[test]
+    fn in_process_backend_executes_set_state_before_immediate_invoke_action() {
+        let src = include_str!("../../../examples/tasks.rfl");
+        let session = DevSession::from_source(src.to_string(), None).expect("tasks session");
+        let ai_chat = Arc::new(AiChatEngine::new(Arc::clone(&session)));
+        let backend = StudioBackend::start(StudioLaunchMode::InProcess {
+            session,
+            ai_chat,
+            ws_url: "ws://127.0.0.1:0/ws".to_string(),
+        });
+
+        let mut client = StudioClientState::new("ws://127.0.0.1:0/ws".to_string(), true);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while client.snapshot.is_none() && Instant::now() < deadline {
+            for ev in backend.drain_events() {
+                if let BackendEvent::ServerMessage(msg) = ev {
+                    client.apply_server_message(*msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.snapshot.is_some(), "initial snapshot arrived");
+
+        // Rapidly queue SetState immediately followed by InvokeAction (mirrors typing + Enter).
+        for idx in 0..5 {
+            let title = format!("Enter Task {idx}");
+            backend.send(ClientMessage::SetState {
+                name: "draft-title".to_string(),
+                value: RuntimeValue::Str(title),
+            });
+            backend.send(ClientMessage::InvokeAction {
+                action: "submit-task".to_string(),
+                args: Vec::new(),
+            });
+        }
+
+        let wait_until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_until {
+            for ev in backend.drain_events() {
+                if let BackendEvent::ServerMessage(msg) = ev {
+                    client.apply_server_message(*msg);
+                }
+            }
+            let len = client
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.state.get("tasks"))
+                .and_then(|v| match v {
+                    RuntimeValue::List(xs) => Some(xs.len()),
+                    _ => None,
+                });
+            if len == Some(7) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let snap = client.snapshot.as_ref().expect("snapshot");
+        let tasks = match snap.state.get("tasks") {
+            Some(RuntimeValue::List(xs)) => xs,
+            other => panic!("expected tasks list, got {other:?}"),
+        };
+        assert_eq!(tasks.len(), 7, "all 5 rapid Enter submissions should append in order");
+        assert_eq!(
+            snap.state.get("draft-title"),
+            Some(&RuntimeValue::Str(String::new()))
+        );
+        assert_eq!(
+            snap.state.get("error-message"),
+            Some(&RuntimeValue::Str(String::new()))
+        );
     }
 }

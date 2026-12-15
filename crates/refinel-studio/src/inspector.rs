@@ -23,22 +23,30 @@ use std::rc::Rc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TokenEditMode {
     #[default]
-    EditToken,
     DetachNode,
+    EditToken,
 }
 
 impl TokenEditMode {
     pub fn index(self) -> usize {
         match self {
-            Self::EditToken => 0,
-            Self::DetachNode => 1,
+            Self::DetachNode => 0,
+            Self::EditToken => 1,
         }
     }
 
     pub fn from_index(idx: usize) -> Self {
         match idx {
-            0 => Self::EditToken,
-            _ => Self::DetachNode,
+            0 => Self::DetachNode,
+            _ => Self::EditToken,
+        }
+    }
+
+    pub fn labels(is_color: bool) -> [&'static str; 2] {
+        if is_color {
+            ["この要素だけ変更", "テーマ色を変更"]
+        } else {
+            ["この要素だけ変更", "共通設定を変更"]
         }
     }
 }
@@ -54,6 +62,9 @@ pub enum InspectorCategory {
 }
 
 impl InspectorCategory {
+    /// Canonical tab order shared across all editable element kinds.
+    pub const ALL: [Self; 4] = [Self::Text, Self::Color, Self::Spacing, Self::Size];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Text => "テキスト",
@@ -84,8 +95,8 @@ impl InspectorCategory {
 
     pub fn for_kind(kind: &str) -> &'static [Self] {
         match kind {
-            "text" | "button" | "text-field" => &[Self::Text, Self::Color, Self::Spacing, Self::Size],
-            "vstack" | "hstack" | "box" => &[Self::Spacing, Self::Color, Self::Size],
+            "text" | "button" | "text-field" => &Self::ALL,
+            "vstack" | "hstack" | "box" => &Self::ALL[1..],
             _ => &[],
         }
     }
@@ -112,14 +123,8 @@ impl InspectorCategory {
                 }
             }
             "value" | "label" | "placeholder" | "font" | "weight" | "size" | "icon" | "bind"
-            | "on-tap" => Self::Text,
-            _ => {
-                if matches!(kind, "vstack" | "hstack" | "box") {
-                    Self::Spacing
-                } else {
-                    Self::Text
-                }
-            }
+            | "on-tap" | "on-submit" => Self::Text,
+            _ => Self::for_kind(kind).first().copied().unwrap_or(Self::Text),
         }
     }
 }
@@ -273,7 +278,7 @@ pub struct InspectorInputs<'a> {
 }
 
 /// Renders the full Inspector body inside either the draggable floating Popover (`336px`)
-/// or the outward-expanding Side Panel (`336px`).
+/// or the inset Side Panel docked inside the Studio window.
 #[allow(clippy::too_many_arguments)]
 pub fn render_inspector(
     client: &StudioClientState,
@@ -288,13 +293,14 @@ pub fn render_inspector(
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
     let is_popover = presentation == InspectorPresentation::Popover;
-    let card_outer_w = (panel_width - 24.0).max(200.0);
-    let card_inner_w = (card_outer_w - 24.0).max(176.0);
+    let card_outer_w = (panel_width - 24.0).max(120.0);
+    let card_inner_w = (card_outer_w - 24.0).max(96.0);
 
     let mut root = div()
         .id("refinel_inspector_panel")
         .flex()
         .flex_col()
+        .flex_shrink_0()
         .w(px(panel_width))
         .h_full()
         .bg(if is_popover {
@@ -1242,7 +1248,44 @@ fn render_font_editor(
     let key = format!("{ui_id}:{prop_name}");
     let mut col = div().flex().flex_col().gap(px(8.0)).w_full();
 
-    if let Some(preset_kw) = active_preset {
+    let preset_font_size = if card_inner_w < 220.0 { 10.5 } else { 11.5 };
+    if card_inner_w < 190.0 {
+        let gap = 5.0_f32;
+        let btn_w = ((card_inner_w - gap) / 2.0).floor().max(40.0);
+        for chunk in PRESETS.chunks(2) {
+            let mut row = div().flex().flex_row().gap(px(gap)).w_full();
+            for &(kw, label) in chunk {
+                let is_sel = is_set_or_live && active_preset == Some(kw);
+                let on_commit = Rc::clone(&callbacks.on_commit_ops);
+                let nid = edit_id.to_string();
+                let pname = prop_name.to_string();
+                row = row.child(widgets::pill_button(
+                    format!("font_preset:{key}:{kw}"),
+                    label,
+                    None,
+                    is_sel,
+                    true,
+                    false,
+                    Some(btn_w),
+                    27.0,
+                    preset_font_size,
+                    theme,
+                    move |window, cx| {
+                        on_commit(
+                            vec![RewriteOp::SetNodePropLiteral {
+                                node_id: nid.clone(),
+                                prop: pname.clone(),
+                                value: LiteralValue::Keyword(kw.to_string()),
+                            }],
+                            window,
+                            cx,
+                        );
+                    },
+                ));
+            }
+            col = col.child(row);
+        }
+    } else if let Some(preset_kw) = active_preset {
         let sel_idx = PRESETS
             .iter()
             .position(|(k, _)| *k == preset_kw)
@@ -1257,7 +1300,7 @@ fn render_font_editor(
             sel_idx,
             card_inner_w,
             30.0,
-            11.5,
+            preset_font_size,
             false,
             if is_set_or_live {
                 SegmentStyle::Accent
@@ -1296,7 +1339,7 @@ fn render_font_editor(
                 false,
                 Some(btn_w),
                 28.0,
-                11.5,
+                preset_font_size,
                 theme,
                 move |window, cx| {
                     on_commit(
@@ -1319,6 +1362,7 @@ fn render_font_editor(
     let key_menu = key.clone();
     let input_key = format!("font_custom:{key}");
 
+    let custom_btn_w = if card_inner_w < 190.0 { 74.0 } else { 84.0 };
     let mut custom_row = div()
         .flex()
         .flex_row()
@@ -1332,9 +1376,9 @@ fn render_font_editor(
             active_custom.is_some(),
             true,
             false,
-            Some(84.0),
+            Some(custom_btn_w),
             28.0,
-            11.5,
+            if card_inner_w < 190.0 { 10.5 } else { 11.5 },
             theme,
             move |window, cx| on_menu(key_menu.clone(), window, cx),
         ));
@@ -1528,12 +1572,12 @@ fn render_weight_editor(
             },
         ));
 
-    // Compact 3x2 grid of instant weight pills
-    let cols = 3;
+    // Compact 3x2 (or 2x3 when narrow) grid of instant weight pills
+    let cols = if card_inner_w < 190.0 { 2 } else { 3 };
     let gap = 6.0_f32;
     let cell_w = ((card_inner_w - gap * (cols - 1) as f32) / cols as f32)
         .floor()
-        .max(48.0);
+        .max(40.0);
     for row_weights in steps.chunks(cols) {
         let mut row = div().flex().flex_row().gap(px(gap)).w_full();
         for &w in row_weights {
@@ -1974,16 +2018,13 @@ fn render_token_editor(
 ) -> AnyElement {
     let is_color = category == "color";
     let mode_key = format!("tok_mode:{}:{}", node.id, prop.name);
-    let current_mode = *ui_state
+    let current_mode = ui_state
         .token_modes
         .get(&mode_key)
-        .unwrap_or(&TokenEditMode::EditToken);
+        .copied()
+        .unwrap_or_default();
 
-    let labels: [&'static str; 2] = if is_color {
-        ["テーマ色を変更", "この要素だけ変更"]
-    } else {
-        ["共通設定を変更", "この要素だけ変更"]
-    };
+    let labels = TokenEditMode::labels(is_color);
 
     let on_mode = Rc::clone(&callbacks.on_set_token_mode);
     let mk = mode_key.clone();
@@ -2054,6 +2095,7 @@ fn render_token_editor(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
                             .child(color_pair_preview_pill(
@@ -2764,10 +2806,11 @@ pub fn collect_inspector_input_specs(
                 ..
             }) => {
                 let mode_key = format!("tok_mode:{}:{}", node.id, slot.name);
-                let mode = *ui_state
+                let mode = ui_state
                     .token_modes
                     .get(&mode_key)
-                    .unwrap_or(&TokenEditMode::EditToken);
+                    .copied()
+                    .unwrap_or_default();
                 match mode {
                     TokenEditMode::EditToken if category == "color" => {
                         let pk = format!("tok_color:{}:{}:{}", node.id, slot.name, token_name);
@@ -2945,7 +2988,7 @@ pub fn category_prop_slots_for_node(
     }
 
     for p in &node.props {
-        if matches!(p.name.as_str(), "bind" | "on-tap") {
+        if matches!(p.name.as_str(), "bind" | "on-tap" | "on-submit") {
             continue;
         }
         if is_root && matches!(p.name.as_str(), "width" | "height") {
@@ -2989,7 +3032,7 @@ pub fn flatten_nodes<'a>(node: &'a RenderNode, out: &mut Vec<&'a RenderNode>) {
 }
 
 fn can_remove_prop(kind: &str, prop: &str) -> bool {
-    if prop == "on-tap" {
+    if matches!(prop, "on-tap" | "on-submit") {
         return false;
     }
     if kind == "text" && prop == "value" {
@@ -3029,6 +3072,7 @@ fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "label" => "ラベル",
         "value" => "テキスト",
         "on-tap" => "タップ時の動作",
+        "on-submit" => "送信時の動作",
         other => other,
     }
 }
@@ -3177,17 +3221,60 @@ mod tests {
     }
 
     #[test]
-    fn container_resolves_unavailable_text_category_to_spacing() {
+    fn all_element_kinds_share_canonical_category_tab_order() {
+        let canonical = InspectorCategory::ALL;
+        assert_eq!(
+            canonical,
+            [
+                InspectorCategory::Text,
+                InspectorCategory::Color,
+                InspectorCategory::Spacing,
+                InspectorCategory::Size,
+            ]
+        );
+
+        for kind in ["text", "button", "text-field"] {
+            assert_eq!(InspectorCategory::for_kind(kind), &canonical);
+        }
+        for kind in ["vstack", "hstack", "box"] {
+            assert_eq!(
+                InspectorCategory::for_kind(kind),
+                &[
+                    InspectorCategory::Color,
+                    InspectorCategory::Spacing,
+                    InspectorCategory::Size,
+                ]
+            );
+        }
+        for kind in ["text", "button", "text-field", "vstack", "hstack", "box"] {
+            let positions: Vec<usize> = InspectorCategory::for_kind(kind)
+                .iter()
+                .map(|cat| {
+                    canonical
+                        .iter()
+                        .position(|c| c == cat)
+                        .expect("category present in canonical order")
+                })
+                .collect();
+            assert!(
+                positions.windows(2).all(|w| w[0] < w[1]),
+                "tabs for '{kind}' must follow canonical order"
+            );
+        }
+    }
+
+    #[test]
+    fn container_resolves_unavailable_text_category_to_first_tab() {
         let mut state = InspectorUiState::default();
         let vstack = sample_node("vstack", Vec::new());
         state.on_selection_changed(Some(&vstack), None);
-        assert_eq!(state.active_category, InspectorCategory::Spacing);
+        assert_eq!(state.active_category, InspectorCategory::Color);
 
-        // Switching to Color persists across container and text nodes.
-        state.set_category(InspectorCategory::Color);
+        // Switching to Spacing persists across container and text nodes.
+        state.set_category(InspectorCategory::Spacing);
         let text = sample_node("text", Vec::new());
         state.on_selection_changed(Some(&text), None);
-        assert_eq!(state.active_category, InspectorCategory::Color);
+        assert_eq!(state.active_category, InspectorCategory::Spacing);
     }
 
     #[test]
@@ -3224,16 +3311,28 @@ mod tests {
 
         let tf = sample_node(
             "text-field",
-            vec![ResolvedProp {
-                name: "bind".to_string(),
-                value: ResolvedPropValue::StateBind {
-                    state_name: "memo".to_string(),
-                    value: String::new(),
+            vec![
+                ResolvedProp {
+                    name: "bind".to_string(),
+                    value: ResolvedPropValue::StateBind {
+                        state_name: "memo".to_string(),
+                        value: String::new(),
+                    },
+                    provenance: PropProvenance::Literal {
+                        source: "memo".to_string(),
+                    },
                 },
-                provenance: PropProvenance::Literal {
-                    source: "memo".to_string(),
+                ResolvedProp {
+                    name: "on-submit".to_string(),
+                    value: ResolvedPropValue::Action {
+                        name: "submit-task".to_string(),
+                        args: Vec::new(),
+                    },
+                    provenance: PropProvenance::Expression {
+                        source: "(call submit-task)".to_string(),
+                    },
                 },
-            }],
+            ],
         );
         let tf_names: Vec<String> = category_prop_slots(&tf, InspectorCategory::Text)
             .into_iter()
@@ -3492,5 +3591,91 @@ mod tests {
         let child_specs = collect_inspector_input_specs(&client, &ui, false);
         assert!(child_specs.iter().any(|s| s.key == "num:card:width"));
         assert!(child_specs.iter().any(|s| s.key == "num:card:height"));
+    }
+
+    #[test]
+    fn token_edit_mode_defaults_to_detach_node_on_the_left() {
+        assert_eq!(TokenEditMode::default(), TokenEditMode::DetachNode);
+        assert_eq!(TokenEditMode::DetachNode.index(), 0);
+        assert_eq!(TokenEditMode::EditToken.index(), 1);
+        assert_eq!(TokenEditMode::from_index(0), TokenEditMode::DetachNode);
+        assert_eq!(TokenEditMode::from_index(1), TokenEditMode::EditToken);
+        assert_eq!(
+            TokenEditMode::labels(false),
+            ["この要素だけ変更", "共通設定を変更"]
+        );
+        assert_eq!(
+            TokenEditMode::labels(true),
+            ["この要素だけ変更", "テーマ色を変更"]
+        );
+
+        let mut client = StudioClientState::new("ws://localhost:0/ws".to_string(), true);
+        let btn = sample_node(
+            "button",
+            vec![ResolvedProp {
+                name: "bg".to_string(),
+                value: ResolvedPropValue::Color {
+                    light: "#2563EB".to_string(),
+                    dark: "#60A5FA".to_string(),
+                },
+                provenance: PropProvenance::Token {
+                    token_ref: ":color/primary".to_string(),
+                    category: "color".to_string(),
+                    token_name: "primary".to_string(),
+                },
+            }],
+        );
+        client.snapshot = Some(refinel_core::RuntimeSnapshot {
+            app_name: "Test".to_string(),
+            screen: "Home".to_string(),
+            tokens: TokensSnapshot {
+                colors: vec![refinel_core::ColorTokenSnapshot {
+                    name: "primary".to_string(),
+                    light: "#2563EB".to_string(),
+                    dark: "#60A5FA".to_string(),
+                }],
+                spaces: Vec::new(),
+                radii: Vec::new(),
+                usage_counts: std::collections::BTreeMap::new(),
+            },
+            capabilities: Vec::new(),
+            state: std::collections::BTreeMap::new(),
+            tree: btn,
+            revision: 1,
+        });
+        client.selected_node_id = Some("sample_button".to_string());
+
+        let mut ui = InspectorUiState::default();
+        ui.set_category(InspectorCategory::Color);
+        ui.expand_color_picker("detach_color:sample_button:bg");
+        ui.expand_color_picker("tok_color:sample_button:bg:primary");
+
+        let default_specs = collect_inspector_input_specs(&client, &ui, false);
+        assert!(
+            default_specs
+                .iter()
+                .any(|s| s.key == "hex:detach_color:sample_button:bg")
+        );
+        assert!(
+            !default_specs
+                .iter()
+                .any(|s| s.key == "hex:tok_color:sample_button:bg:primary")
+        );
+
+        ui.token_modes.insert(
+            "tok_mode:sample_button:bg".to_string(),
+            TokenEditMode::EditToken,
+        );
+        let shared_specs = collect_inspector_input_specs(&client, &ui, false);
+        assert!(
+            shared_specs
+                .iter()
+                .any(|s| s.key == "hex:tok_color:sample_button:bg:primary")
+        );
+        assert!(
+            !shared_specs
+                .iter()
+                .any(|s| s.key == "hex:detach_color:sample_button:bg")
+        );
     }
 }

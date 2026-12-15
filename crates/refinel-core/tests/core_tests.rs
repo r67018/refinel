@@ -3251,6 +3251,96 @@ fn rewrite_supports_for_instance_ids_intra_body_moves_and_boundary_guards() {
     }
 }
 
+#[test]
+fn text_field_on_submit_parses_verifies_and_resolves() {
+    let src = r##"(app SubmitApp
+  (record Row (id :int) (label :string))
+  (screen Home
+    (state draft :string "")
+    (state rows (list Row) [(Row :id 7 :label "Alpha")])
+    (action submit [] (set! draft ""))
+    (action submit-row [id :int] (set! draft (str "row:" id)))
+    (view
+      (vstack :id "root"
+        (text-field :id "main_input"
+                    :placeholder "Add item"
+                    :bind draft
+                    :on-submit (call submit))
+        (for :id "row_list" [row rows] :key (. row id)
+          (text-field :id "row_input"
+                      :bind draft
+                      :on-submit (call submit-row (. row id))))))))"##;
+
+    let report = verify_source(src);
+    assert!(report.valid, "expected valid diagnostics, got {:?}", report.diagnostics);
+
+    let app = parse_app(src).expect("parse app");
+    let rt = Runtime::new(app).expect("init runtime");
+    let main_input = rt.find_rendered_node("main_input").expect("main_input");
+    let submit_prop = main_input
+        .props
+        .iter()
+        .find(|p| p.name == "on-submit")
+        .expect("on-submit prop");
+    assert_eq!(
+        submit_prop.value,
+        ResolvedPropValue::Action {
+            name: "submit".to_string(),
+            args: Vec::new(),
+        }
+    );
+
+    let row_input = rt.find_rendered_node("row_input#7").expect("row_input#7");
+    let row_submit = row_input
+        .props
+        .iter()
+        .find(|p| p.name == "on-submit")
+        .expect("row on-submit");
+    assert_eq!(
+        row_submit.value,
+        ResolvedPropValue::Action {
+            name: "submit-row".to_string(),
+            args: vec![RuntimeValue::Int(7)],
+        }
+    );
+
+    // Unknown action in :on-submit must fail verification
+    let bad_action = r##"(app Bad
+  (screen Home
+    (state draft :string "")
+    (view (text-field :id "tf" :bind draft :on-submit (call missing)))))"##;
+    let rep = verify_source(bad_action);
+    assert!(!rep.valid);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "unknown_action"));
+
+    // Arity mismatch in :on-submit must fail verification
+    let bad_arity = r##"(app Bad
+  (screen Home
+    (state draft :string "")
+    (action go [x :int] (set! draft (str x)))
+    (view (text-field :id "tf" :bind draft :on-submit (call go)))))"##;
+    let rep = verify_source(bad_arity);
+    assert!(!rep.valid);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "action_arity_mismatch"));
+
+    // :on-submit on non-text-field (button) must fail verification
+    let bad_node = r##"(app Bad
+  (screen Home
+    (action go [] (do))
+    (view (button :id "btn" :label "Go" :on-submit (call go)))))"##;
+    let rep = verify_source(bad_node);
+    assert!(!rep.valid);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "invalid_prop"));
+
+    // Non-(call ...) value on :on-submit must fail parse
+    let bad_syntax = r##"(app Bad
+  (screen Home
+    (state draft :string "")
+    (view (text-field :id "tf" :bind draft :on-submit "submit"))))"##;
+    assert!(parse_app(bad_syntax).is_err());
+}
+
+
 
 
 

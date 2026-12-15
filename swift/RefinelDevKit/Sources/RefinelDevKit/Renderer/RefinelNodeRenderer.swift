@@ -428,6 +428,7 @@ public struct RefinelNodeRenderer: View {
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"])
+            let submitAction = actionValue(props["on-submit"])
 
             RefinelTextFieldView(
                 nodeID: node.id,
@@ -448,6 +449,11 @@ public struct RefinelNodeRenderer: View {
                 onSelect: { client.selectNode(node.id) },
                 onSetState: { name, value in
                     triggerSetState(name: name, value: value)
+                },
+                onSubmit: submitAction.map { action in
+                    {
+                        triggerAction(action.name, args: action.args)
+                    }
                 }
             )
             .id(node.id)
@@ -791,6 +797,7 @@ private struct RefinelTextFieldView: View {
     let isSelected: Bool
     let onSelect: () -> Void
     let onSetState: (String, RuntimeValue) -> Void
+    let onSubmit: (() -> Void)?
 
     @State private var localText: String
     @State private var pendingEchoValues: [String] = []
@@ -813,7 +820,8 @@ private struct RefinelTextFieldView: View {
         isEditMode: Bool,
         isSelected: Bool,
         onSelect: @escaping () -> Void,
-        onSetState: @escaping (String, RuntimeValue) -> Void
+        onSetState: @escaping (String, RuntimeValue) -> Void,
+        onSubmit: (() -> Void)?
     ) {
         self.nodeID = nodeID
         self.placeholder = placeholder
@@ -832,6 +840,7 @@ private struct RefinelTextFieldView: View {
         self.isSelected = isSelected
         self.onSelect = onSelect
         self.onSetState = onSetState
+        self.onSubmit = onSubmit
         _localText = State(initialValue: externalValue)
     }
 
@@ -865,6 +874,11 @@ private struct RefinelTextFieldView: View {
                     .font(font)
                     .foregroundStyle(fgColor ?? Color.primary)
                     .focused($isFocused)
+            }
+        }
+        .onSubmit {
+            if !isEditMode {
+                onSubmit?()
             }
         }
         #if !os(iOS)

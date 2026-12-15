@@ -149,18 +149,12 @@ fn sanitize_offset(offset: (f32, f32)) -> (f32, f32) {
     (x, y)
 }
 
-/// Computes the base window width to save by subtracting any temporary outward side-panel
-/// expansion (`applied_side_panel_extra_w`) so restarting never inflates window width.
-pub fn saved_base_window_width(viewport_width: f32, applied_side_panel_extra_w: f32) -> f32 {
+/// Computes the sanitized window width to save.
+pub fn saved_window_width(viewport_width: f32) -> f32 {
     if !viewport_width.is_finite() || viewport_width <= 0.0 {
         return DEFAULT_WINDOW_WIDTH;
     }
-    let extra = if applied_side_panel_extra_w.is_finite() {
-        applied_side_panel_extra_w.max(0.0)
-    } else {
-        0.0
-    };
-    (viewport_width - extra).clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH)
+    viewport_width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH)
 }
 
 /// Computes the sanitized window height to save.
@@ -200,32 +194,6 @@ pub fn clamp_restored_window_size(
         raw_w.clamp(MIN_WINDOW_WIDTH, max_w),
         raw_h.clamp(MIN_WINDOW_HEIGHT, max_h),
     )
-}
-
-/// Computes initial `(open_width, open_height, applied_side_panel_extra_w)` at startup,
-/// incorporating any startup outward side panel without exceeding display bounds.
-pub fn initial_window_size_with_side_panel(
-    saved_width: Option<f32>,
-    saved_height: Option<f32>,
-    startup_side_panel_extra_w: f32,
-    display_size: Option<(f32, f32)>,
-) -> (f32, f32, f32) {
-    let (base_w, base_h) = clamp_restored_window_size(saved_width, saved_height, display_size);
-    let extra = if startup_side_panel_extra_w.is_finite() {
-        startup_side_panel_extra_w.max(0.0)
-    } else {
-        0.0
-    };
-    if extra <= 0.0 {
-        return (base_w, base_h, 0.0);
-    }
-    let max_w = display_size
-        .map(|(w, _)| w)
-        .filter(|w| w.is_finite() && *w > 0.0)
-        .map(|w| w.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH))
-        .unwrap_or(MAX_WINDOW_WIDTH);
-    let open_w = (base_w + extra).clamp(MIN_WINDOW_WIDTH, max_w);
-    (open_w, base_h, extra)
 }
 
 pub fn is_ui_test_mode_from_env_val(val: Option<&str>) -> bool {
@@ -423,18 +391,11 @@ mod tests {
     }
 
     #[test]
-    fn window_width_subtracts_applied_side_panel_extra_and_clamps_bounds() {
-        // Base 920 + left AI side panel 356 -> saves back as 920 (no inflation across restarts).
-        assert_eq!(saved_base_window_width(920.0 + 356.0, 356.0), 920.0);
-        // Base 920 + left 356 + right inspector 336 -> saves back as 920.
-        assert_eq!(saved_base_window_width(920.0 + 356.0 + 336.0, 692.0), 920.0);
-        // Very small viewport clamps safely to MIN_WINDOW_WIDTH.
-        assert_eq!(saved_base_window_width(400.0, 356.0), MIN_WINDOW_WIDTH);
-        // Non-finite values fall back safely.
-        assert_eq!(
-            saved_base_window_width(f32::NAN, 356.0),
-            DEFAULT_WINDOW_WIDTH
-        );
+    fn window_size_saves_and_restores_without_side_panel_inflation() {
+        assert_eq!(saved_window_width(920.0), 920.0);
+        assert_eq!(saved_window_width(200.0), MIN_WINDOW_WIDTH);
+        assert_eq!(saved_window_width(f32::NAN), DEFAULT_WINDOW_WIDTH);
+        assert_eq!(saved_window_height(620.0), 620.0);
         assert_eq!(saved_window_height(f32::INFINITY), DEFAULT_WINDOW_HEIGHT);
 
         // Restored bounds clamp safely to display dimensions and minimums.
@@ -450,25 +411,10 @@ mod tests {
             clamp_restored_window_size(None, Some(-50.0), Some((1440.0, 900.0))),
             (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
         );
-
-        // Startup with left AI side panel opens at base + extra and tracks exact applied extra.
         assert_eq!(
-            initial_window_size_with_side_panel(
-                Some(920.0),
-                Some(620.0),
-                356.0,
-                Some((1728.0, 1117.0)),
-            ),
-            (1276.0, 620.0, 356.0)
+            clamp_restored_window_size(Some(920.0), Some(620.0), Some((1728.0, 1117.0))),
+            (920.0, 620.0)
         );
-        // And saving from that opened width subtracts back to the exact original base width!
-        let (open_w, _, applied_extra) = initial_window_size_with_side_panel(
-            Some(920.0),
-            Some(620.0),
-            356.0,
-            Some((1728.0, 1117.0)),
-        );
-        assert_eq!(saved_base_window_width(open_w, applied_extra), 920.0);
     }
 
     #[test]

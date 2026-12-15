@@ -720,7 +720,7 @@ private struct PropertyEditorCard: View {
     }
 
     private var canRemoveProperty: Bool {
-        if prop.name == "on-tap" { return false }
+        if prop.name == "on-tap" || prop.name == "on-submit" { return false }
         if node.kind == "text" && prop.name == "value" { return false }
         if node.kind == "button" && prop.name == "label" { return false }
         if node.kind == "text-field" && prop.name == "bind" { return false }
@@ -746,6 +746,7 @@ private struct PropertyEditorCard: View {
         case "value": return "テキスト"
         case "icon": return "アイコン"
         case "on-tap": return "アクション"
+        case "on-submit": return "送信時の動作"
         default: return prop.name
         }
     }

@@ -989,5 +989,83 @@ fn compile_web_ignores_root_width_and_height_and_fills_viewport() {
     assert_valid_js_if_node_available(js);
 }
 
+#[test]
+fn compile_web_wires_text_field_on_submit_enter_listener() {
+    let source = r##"
+(app SubmitApp
+  (capabilities (use clipboard/copy))
+  (record Row (id :int) (label :string))
+  (screen Home
+    (state draft :string "")
+    (state rows (list Row) [(Row :id 1 :label "Alpha")])
+    (action submit-task []
+      (set! draft ""))
+    (action copy-row [id :int]
+      (await (clipboard/copy (str id))))
+    (view
+      (vstack :id "root"
+        (text-field :id "task_input" :placeholder "Add task" :bind draft
+                    :on-submit (call submit-task))
+        (for :id "row_list" [row rows] :key (. row id)
+          (text-field :id "row_input" :bind draft
+                      :on-submit (call copy-row (. row id))))))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_web(&app).expect("compile_web succeeds");
+    let js = &bundle.files["app.js"];
+
+    assert!(js.contains("addEventListener(\"keydown\", (event) => {"));
+    assert!(js.contains("if (event.key === \"Enter\" && !event.isComposing)"));
+    assert!(js.contains("event.preventDefault();"));
+    assert!(js.contains("action_submitTask();"));
+    assert!(js.contains("void action_copyRow(row.id);"));
+    assert_valid_js_if_node_available(js);
+}
+
+#[test]
+fn compile_web_prevents_flex_shrink_on_fixed_main_axis_children_and_buttons() {
+    let source = r##"
+(app FlexShrinkApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#F1F5F9" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (record Row (id :int) (title :string))
+  (screen Home
+    (state draft :string "")
+    (state rows (list Row) [(Row :id 1 :title "Alpha")])
+    (action noop [] (set! draft ""))
+    (view
+      (vstack :id "home" :bg :color/bg
+        (hstack :id "input_row" :width 320 :height 48
+          (text-field :id "flex_input" :placeholder "Type" :bind draft :height 40 :color :color/text)
+          (button :id "submit_btn" :label "" :icon :icon/plus :width 36 :height 36 :on-tap (call noop)))
+        (for :id "rows_loop" [row rows] :key (. row id)
+          (hstack :id "task_row" :width 320 :gap 64
+            (text :id "fixed_title" :value (. row title) :width 220 :color :color/text)
+            (button :id "del_btn" :label "" :icon :icon/trash :width 36 :height 36 :on-tap (call noop))))))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_web(&app).expect("compile_web succeeds");
+    let css = &bundle.files["styles.css"];
+
+    let rule_for = |selector: &str| -> &str {
+        let start = css
+            .find(selector)
+            .unwrap_or_else(|| panic!("missing CSS rule for {selector}"));
+        let end = css[start..].find('}').expect("closing brace") + start;
+        &css[start..=end]
+    };
+
+    assert!(rule_for("[data-refinel-id=\"input_row\"]").contains("flex-shrink: 0;"));
+    assert!(!rule_for("[data-refinel-id=\"flex_input\"]").contains("flex-shrink: 0;"));
+    assert!(rule_for("[data-refinel-id=\"submit_btn\"]").contains("flex-shrink: 0;"));
+    assert!(!rule_for(".refinel-node-task_row").contains("flex-shrink: 0;"));
+    assert!(rule_for(".refinel-node-fixed_title").contains("flex-shrink: 0;"));
+    assert!(rule_for(".refinel-node-del_btn").contains("flex-shrink: 0;"));
+}
+
 
 

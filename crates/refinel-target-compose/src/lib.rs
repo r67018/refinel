@@ -454,6 +454,7 @@ struct ScreenUsage {
     has_box: bool,
     has_basic_text: bool,
     has_text_field: bool,
+    has_text_field_submit: bool,
     has_clickable: bool,
     has_if: bool,
     has_for: bool,
@@ -494,6 +495,9 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
             usage.has_basic_text = true;
             if node.prop("align").is_some() {
                 usage.has_text_align = true;
+            }
+            if node.prop("on-submit").is_some() {
+                usage.has_text_field_submit = true;
             }
         }
         ViewKind::If => usage.has_if = true,
@@ -626,6 +630,10 @@ fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
     if usage.has_text_field {
         out.push_str("import androidx.compose.foundation.text.BasicTextField\n");
     }
+    if usage.has_text_field_submit {
+        out.push_str("import androidx.compose.foundation.text.KeyboardActions\n");
+        out.push_str("import androidx.compose.foundation.text.KeyboardOptions\n");
+    }
     if !usage.used_icons.is_empty() {
         out.push_str("import androidx.compose.material.icons.Icons\n");
         for icon in &usage.used_icons {
@@ -661,6 +669,9 @@ fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
         out.push_str("import androidx.compose.ui.text.TextStyle\n");
         out.push_str("import androidx.compose.ui.text.font.FontFamily\n");
         out.push_str("import androidx.compose.ui.text.font.FontWeight\n");
+    }
+    if usage.has_text_field_submit {
+        out.push_str("import androidx.compose.ui.text.input.ImeAction\n");
     }
     if usage.has_text_align {
         out.push_str("import androidx.compose.ui.text.style.TextAlign\n");
@@ -1169,10 +1180,43 @@ fn emit_view_node(
                 true,
             )?;
 
+            let submit_body = if let Some(submit) = node.prop("on-submit")
+                && let PropValue::ActionCall { name, args } = &submit.value
+            {
+                let action_decl = ctx.actions.get(name.as_str()).copied();
+                let is_async = action_decl.is_some_and(action_is_async);
+                let fn_name = kotlin_ident(name);
+                let mut call_args = Vec::with_capacity(args.len());
+                for (idx, arg) in args.iter().enumerate() {
+                    let expected = action_decl
+                        .and_then(|a| a.params.get(idx))
+                        .and_then(|p| p.ty.as_ref());
+                    call_args.push(emit_expr_coerced(arg, env, expected, &ctx.emit)?);
+                }
+                let call = format!("{fn_name}({})", call_args.join(", "));
+                if is_async {
+                    Some(format!("coroutineScope.launch {{ {call} }}"))
+                } else {
+                    Some(call)
+                }
+            } else {
+                None
+            };
+
             let _ = writeln!(out, "{pad}BasicTextField(");
             let _ = writeln!(out, "{pad}    value = {state_ident},");
             let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
             let _ = writeln!(out, "{pad}    singleLine = true,");
+            if let Some(body) = submit_body {
+                let _ = writeln!(
+                    out,
+                    "{pad}    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),"
+                );
+                let _ = writeln!(
+                    out,
+                    "{pad}    keyboardActions = KeyboardActions(onDone = {{ {body} }}),"
+                );
+            }
             let _ = writeln!(out, "{pad}    textStyle = TextStyle(");
             let _ = writeln!(out, "{pad}        fontSize = {size},");
             let _ = writeln!(out, "{pad}        fontWeight = {weight},");

@@ -10,8 +10,9 @@ use refinel_server::{
     ToolRunStatus,
 };
 use gpui::{
-    AnyElement, Entity, FontWeight, MouseButton, Pixels, Point, ScrollHandle, Window, div,
-    prelude::*, px,
+    AnyElement, App, Bounds, Element, ElementId, Entity, FontWeight, GlobalElementId, Hsla,
+    InspectorElementId, LayoutId, MouseButton, Pixels, Point, ScrollHandle, SharedString, Size,
+    Style, TextAlign, TextRun, Window, WrappedLine, div, point, prelude::*, px, size,
 };
 use std::rc::Rc;
 
@@ -75,7 +76,7 @@ pub fn api_key_placeholder(draft: &AiConfig) -> &'static str {
 }
 
 /// Built-in In-App AI Chat panel rendered either as a draggable floating Popover
-/// or as a left-docked outward Side Panel integrated into the Studio window.
+/// or as a left-docked inset Side Panel integrated inside the Studio window.
 #[allow(clippy::too_many_arguments)]
 pub fn render_chat_panel(
     client: &StudioClientState,
@@ -115,7 +116,12 @@ pub fn render_chat_panel(
     } else {
         theme.status_orange
     };
-    let provider_label = truncate_badge(&client.ai_config.active_badge_label(), 16);
+    let has_clear = !client.ai_settings_open
+        && (!client.chat_messages.is_empty() || client.chat_session_active);
+    let badge_avail_w = panel_width - if has_clear { 220.0 } else { 191.0 };
+    let show_provider_badge = !client.ai_settings_open && badge_avail_w >= 48.0;
+    let badge_max_chars = ((badge_avail_w - 26.0) / 6.5).floor().clamp(4.0, 16.0) as usize;
+    let provider_label = truncate_badge(&client.ai_config.active_badge_label(), badge_max_chars);
 
     let mut header_col = div().flex().flex_col().w_full().flex_shrink_0();
 
@@ -186,7 +192,7 @@ pub fn render_chat_panel(
         .gap(px(5.0))
         .flex_shrink_0();
 
-    if !client.ai_settings_open {
+    if show_provider_badge {
         let hover_bg = theme.control_hover;
         header_actions = header_actions.child(
             div()
@@ -218,8 +224,7 @@ pub fn render_chat_panel(
         move |window, cx| on_toggle_settings_btn(window, cx),
     ));
 
-    if !client.ai_settings_open && (!client.chat_messages.is_empty() || client.chat_session_active)
-    {
+    if has_clear {
         header_actions = header_actions.child(widgets::icon_circle_button(
             "chat_clear",
             Icon::Trash,
@@ -275,6 +280,7 @@ pub fn render_chat_panel(
         .id("refinel_ai_chat_panel")
         .flex()
         .flex_col()
+        .flex_shrink_0()
         .w(px(panel_width))
         .bg(panel_surface)
         .when(is_popover, |el| {
@@ -287,6 +293,7 @@ pub fn render_chat_panel(
         })
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .child(header);
 
     if client.ai_settings_open {
@@ -329,21 +336,26 @@ pub fn render_chat_panel(
         panel = panel.child(ctx_row);
     }
 
-    // Scrollable message history (explicit panel width + min_w_0 prevents Taffy MinContent text overflow)
-    let user_bubble_max_w = (panel_width - 94.0).max(150.0);
-    let assistant_card_w = (panel_width - 52.0).max(180.0);
+    // Scrollable message history (explicit panel width + wrapped text layout prevents Taffy clipping)
+    let inner_max_w = (panel_width - 24.0).max(80.0);
+    let user_bubble_max_w = (panel_width - 94.0).max(120.0).min(inner_max_w);
+    let user_text_max_w = (user_bubble_max_w - 22.0).max(60.0);
+    let assistant_card_w = (panel_width - 52.0).max(120.0).min(inner_max_w);
+    let assistant_text_w = (assistant_card_w - 22.0).max(80.0);
+    let is_empty_state = client.chat_messages.is_empty() && !client.chat_busy;
     let mut messages_inner = div()
         .flex()
         .flex_col()
         .w(px(panel_width))
         .max_w(px(panel_width))
         .min_w_0()
-        .overflow_hidden()
+        .when(is_empty_state, |el| el.min_h_full().justify_center())
         .px(px(12.0))
-        .py(px(6.0))
+        .pt(px(6.0))
+        .pb(px(10.0))
         .gap(px(8.0));
 
-    if client.chat_messages.is_empty() && !client.chat_busy {
+    if is_empty_state {
         let mut empty = div()
             .w_full()
             .py(px(28.0))
@@ -392,33 +404,28 @@ pub fn render_chat_panel(
                         div()
                             .flex()
                             .flex_col()
-                            .flex_shrink()
+                            .flex_shrink_0()
                             .max_w(px(user_bubble_max_w))
-                            .min_w_0()
-                            .overflow_hidden()
                             .px(px(11.0))
                             .py(px(8.0))
                             .rounded(px(12.0))
                             .bg(theme.accent)
                             .shadow(theme.pill_shadows())
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_normal()
-                                    .text_size(px(12.5))
-                                    .line_height(px(17.5))
-                                    .text_color(theme.on_accent)
-                                    .child(msg.content.clone()),
-                            ),
+                            .child(WrappedMessageText::new(
+                                &msg.content,
+                                px(12.5),
+                                px(17.5),
+                                theme.on_accent,
+                                px(user_text_max_w),
+                                false,
+                            )),
                     )
             } else {
                 let mut card = div()
                     .w(px(assistant_card_w))
                     .max_w(px(assistant_card_w))
                     .min_w_0()
-                    .overflow_hidden()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
@@ -451,17 +458,14 @@ pub fn render_chat_panel(
                     }
                 }
 
-                card = card.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_normal()
-                        .text_size(px(12.5))
-                        .line_height(px(17.5))
-                        .text_color(theme.text_primary)
-                        .child(msg.content.clone()),
-                );
+                card = card.child(WrappedMessageText::new(
+                    &msg.content,
+                    px(12.5),
+                    px(17.5),
+                    theme.text_primary,
+                    px(assistant_text_w),
+                    true,
+                ));
 
                 div()
                     .w_full()
@@ -482,7 +486,7 @@ pub fn render_chat_panel(
             .w(px(assistant_card_w))
             .max_w(px(assistant_card_w))
             .min_w_0()
-            .overflow_hidden()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -506,21 +510,18 @@ pub fn render_chat_panel(
             client.chat_streaming_text.as_str()
         };
 
-        live_card = live_card.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_normal()
-                .text_size(px(12.5))
-                .line_height(px(17.5))
-                .text_color(if client.chat_streaming_text.trim().is_empty() {
-                    theme.text_secondary
-                } else {
-                    theme.text_primary
-                })
-                .child(live_text.to_string()),
-        );
+        live_card = live_card.child(WrappedMessageText::new(
+            live_text,
+            px(12.5),
+            px(17.5),
+            if client.chat_streaming_text.trim().is_empty() {
+                theme.text_secondary
+            } else {
+                theme.text_primary
+            },
+            px(assistant_text_w),
+            true,
+        ));
 
         messages_inner = messages_inner.child(
             div()
@@ -611,6 +612,7 @@ pub fn render_chat_panel(
     let send_row = div()
         .flex()
         .flex_row()
+        .flex_shrink_0()
         .items_end()
         .gap(px(6.0))
         .w_full()
@@ -706,7 +708,7 @@ fn render_settings_body(
         "ai_backend_seg",
         &["CLI", "API"],
         draft.backend.index(),
-        (panel_width - 28.0).max(160.0),
+        (panel_width - 28.0).max(120.0),
         28.0,
         11.5,
         false,
@@ -1371,6 +1373,278 @@ fn humanize_prop_token(token: &str) -> String {
     }
 }
 
+/// Multi-line wrapped message text element that shapes and sizes text directly against its
+/// known `max_width` so Taffy intermediate probes (`MaxContent` or zero-width passes) never
+/// clip wrapped lines or inflate bubble heights.
+struct WrappedMessageText {
+    text: SharedString,
+    font_size: Pixels,
+    line_height: Pixels,
+    color: Hsla,
+    max_width: Pixels,
+    fill_width: bool,
+}
+
+struct WrappedMessageLayout {
+    lines: Vec<WrappedLine>,
+    size: Size<Pixels>,
+}
+
+impl WrappedMessageText {
+    fn new(
+        text: impl AsRef<str>,
+        font_size: Pixels,
+        line_height: Pixels,
+        color: Hsla,
+        max_width: Pixels,
+        fill_width: bool,
+    ) -> Self {
+        Self {
+            text: normalize_message_text(text.as_ref()),
+            font_size,
+            line_height,
+            color,
+            max_width: px(f32::from(max_width).max(16.0)),
+            fill_width,
+        }
+    }
+}
+
+impl IntoElement for WrappedMessageText {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for WrappedMessageText {
+    type RequestLayoutState = Option<WrappedMessageLayout>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let font = window.text_style().font();
+        let layout = measure_wrapped_message_lines(
+            window,
+            &self.text,
+            &font,
+            self.font_size,
+            self.line_height,
+            self.color,
+            self.max_width,
+            self.fill_width,
+        );
+
+        let mut style = Style::default();
+        style.size.width = layout.size.width.into();
+        style.size.height = layout.size.height.into();
+        style.min_size.width = layout.size.width.into();
+        style.min_size.height = layout.size.height.into();
+        style.flex_shrink = 0.0;
+
+        let layout_id = window.request_layout(style, [], cx);
+        (layout_id, Some(layout))
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let needs_remeasure = match state.as_ref() {
+            None => true,
+            Some(layout) => bounds.size.width > px(16.0) && bounds.size.width + px(0.5) < layout.size.width,
+        };
+        if needs_remeasure {
+            let wrap_w = px(f32::from(bounds.size.width)
+                .min(f32::from(self.max_width))
+                .max(16.0));
+            let font = window.text_style().font();
+            *state = Some(measure_wrapped_message_lines(
+                window,
+                &self.text,
+                &font,
+                self.font_size,
+                self.line_height,
+                self.color,
+                wrap_w,
+                self.fill_width,
+            ));
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(layout) = state.as_ref() else {
+            return;
+        };
+        let mut y_offset = bounds.origin.y;
+        for line in &layout.lines {
+            let _ = line.paint(
+                point(bounds.origin.x, y_offset),
+                self.line_height,
+                TextAlign::Left,
+                Some(bounds),
+                window,
+                cx,
+            );
+            y_offset += line.size(self.line_height).height;
+        }
+    }
+}
+
+fn normalize_message_text(raw: &str) -> SharedString {
+    if raw.contains('\r') {
+        SharedString::from(raw.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        SharedString::from(raw.to_string())
+    }
+}
+
+fn build_message_text_runs(text: &str, font: &gpui::Font, color: Hsla) -> Vec<TextRun> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![TextRun {
+            len: text.len(),
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }]
+    }
+}
+
+fn wrapped_line_max_row_width(line: &WrappedLine) -> Pixels {
+    let unwrapped = &line.unwrapped_layout;
+    let boundaries = &line.wrap_boundaries;
+    if boundaries.is_empty() {
+        return unwrapped.width;
+    }
+
+    let mut max_w = px(0.0);
+    let mut start_x = px(0.0);
+    for boundary in boundaries {
+        let end_x = unwrapped
+            .runs
+            .get(boundary.run_ix)
+            .and_then(|run| run.glyphs.get(boundary.glyph_ix))
+            .map(|glyph| glyph.position.x)
+            .unwrap_or(unwrapped.width);
+        let row_w = (end_x - start_x).max(px(0.0));
+        if row_w > max_w {
+            max_w = row_w;
+        }
+        start_x = end_x;
+    }
+    let last_row_w = (unwrapped.width - start_x).max(px(0.0));
+    if last_row_w > max_w {
+        max_w = last_row_w;
+    }
+    max_w
+}
+
+fn max_wrapped_lines_width(lines: &[WrappedLine]) -> Pixels {
+    lines
+        .iter()
+        .map(wrapped_line_max_row_width)
+        .fold(px(0.0), Pixels::max)
+}
+
+fn resolve_wrapped_message_width(
+    actual_w: Pixels,
+    wrap_limit: Pixels,
+    fill_width: bool,
+) -> Pixels {
+    let limit = f32::from(wrap_limit).max(16.0);
+    let measured = f32::from(actual_w);
+    if fill_width {
+        px(limit.max(measured).ceil())
+    } else {
+        let fitted = if measured > 0.0 {
+            (measured + 0.5).ceil()
+        } else {
+            1.0
+        };
+        px(fitted.clamp(1.0, limit.ceil()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_wrapped_message_lines(
+    window: &Window,
+    text: &SharedString,
+    font: &gpui::Font,
+    font_size: Pixels,
+    line_height: Pixels,
+    color: Hsla,
+    max_wrap_w: Pixels,
+    fill_width: bool,
+) -> WrappedMessageLayout {
+    let wrap_limit = px(f32::from(max_wrap_w).max(16.0));
+    let runs = build_message_text_runs(text, font, color);
+
+    let shape = |wrap_w: Pixels| -> Vec<WrappedLine> {
+        window
+            .text_system()
+            .shape_text(text.clone(), font_size, &runs, Some(wrap_w), None)
+            .map(|v| v.into_iter().collect())
+            .unwrap_or_default()
+    };
+
+    let mut lines = shape(wrap_limit);
+    let mut actual_w = max_wrapped_lines_width(&lines);
+
+    if actual_w > wrap_limit + px(0.5) {
+        let overflow = f32::from(actual_w) - f32::from(wrap_limit);
+        let tightened = px((f32::from(wrap_limit) - overflow - 1.0).max(16.0));
+        let retried = shape(tightened);
+        let retried_w = max_wrapped_lines_width(&retried);
+        if retried_w < actual_w {
+            lines = retried;
+            actual_w = retried_w;
+        }
+    }
+
+    let total_h = lines
+        .iter()
+        .fold(px(0.0), |acc, l| acc + l.size(line_height).height)
+        .max(line_height);
+    let width = resolve_wrapped_message_width(actual_w, wrap_limit, fill_width);
+
+    WrappedMessageLayout {
+        lines,
+        size: size(width, total_h),
+    }
+}
+
 pub(crate) fn truncate_badge(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (idx, ch) in text.chars().enumerate() {
@@ -1488,6 +1762,35 @@ mod tests {
         assert_eq!(
             clamp_chat_popover_origin(920.0, 620.0, 356.0, 500.0, (2000.0, 2000.0)),
             (552.0, 108.0)
+        );
+    }
+
+    #[test]
+    fn resolve_wrapped_message_width_fits_short_and_caps_long() {
+        assert_eq!(
+            resolve_wrapped_message_width(px(25.3), px(240.0), false),
+            px(26.0)
+        );
+        assert_eq!(
+            resolve_wrapped_message_width(px(239.8), px(240.0), false),
+            px(240.0)
+        );
+        assert_eq!(
+            resolve_wrapped_message_width(px(0.0), px(240.0), false),
+            px(1.0)
+        );
+        assert_eq!(
+            resolve_wrapped_message_width(px(80.0), px(282.0), true),
+            px(282.0)
+        );
+    }
+
+    #[test]
+    fn normalize_message_text_converts_crlf_and_cr() {
+        assert_eq!(normalize_message_text("a\r\nb\rc\nd").as_ref(), "a\nb\nc\nd");
+        assert_eq!(
+            normalize_message_text("そのまま\nテキスト").as_ref(),
+            "そのまま\nテキスト"
         );
     }
 }

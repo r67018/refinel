@@ -13,7 +13,7 @@ Direct-editable app development platform built around a single OS-agnostic S-exp
 | `crates/refinel-target-winui3` | Independent Windows WinUI 3 compiler emitting unstyled XAML templates, C# code-behind, and Fluent Icons |
 | `crates/refinel-target-gtk4` | Independent Linux GTK 4 compiler emitting CSS-reset stylesheets, Rust GTK 4 modules, and Lucide icon helpers |
 | `crates/refinel-server` | WebSocket live sync server, 60fps `PreviewPatch` relay, bidirectional `SelectionSync`, drag-time AI lock, monotonic revision guard, unified Undo/Redo, Comparison Mode coordinator, built-in `AiChatEngine`, and MCP JSON-RPC 2.0 server |
-| `crates/refinel-studio` | Cross-platform Rust GPUI desktop Dev Studio with native CoreText/DirectWrite/Parley typography, Lucide vector icons, floating/outward Inspector, layout editing, In-App AI Chat, and Comparison Mode; strictly dev-only and never linked into compiled release apps |
+| `crates/refinel-studio` | Cross-platform Rust GPUI desktop Dev Studio with native CoreText/DirectWrite/Parley typography, Lucide vector icons, floating/inset Inspector, layout editing, In-App AI Chat, and Comparison Mode; strictly dev-only and never linked into compiled release apps |
 | `crates/refinel-cli` | `refinel` CLI binary |
 | `swift/RefinelDevKit` | Run-only iOS SwiftUI live preview runtime with zero phone HUD or editing UI, plus macOS SwiftUI host with SF Symbols `:icon/*` rendering, 60fps `PreviewPatch` sync, popover/side-panel Inspector, Comparison Mode, and `CounterDevApp` |
 | `android/RefinelDevKit` | Run-only Android Jetpack Compose live preview runtime library and `sample-counter` dev app with OkHttp WebSocket sync, 60fps `PreviewPatch` rendering, Material Symbols `:icon/*` icons, and zero phone HUD or editing UI |
@@ -55,7 +55,7 @@ nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- stud
 Key GPUI Studio capabilities:
 
 - Switch between Run Mode and Edit Mode by holding `Option`, pressing `Cmd+E`, clicking the corner HUD pill, or right-clicking any canvas element and choosing Edit
-- Inspect without shrinking the app canvas: draggable floating popover beside the selected element, switchable to an outward-expanding side panel that preserves exact canvas width
+- Inspect via a draggable floating popover beside the selected element, switchable to an inset side panel docked inside the window without changing the window size
 - Edit typography and colors live at 60fps across preset and custom OS fonts, weights, sizes, abstract `:icon/*` icons, and theme tokens showing active `Light`/`Dark` mode and affected usage count
 - Edit layouts visually: drag on-canvas container `:padding` and `:gap` handles, toggle `vstack` and `hstack` axes, and drag-and-drop nodes to reorder or move across stacks with safety checks
 - Stream live `PreviewPatch` updates at 60fps to connected iOS and Android devices while holding a drag lock that defers concurrent AI edits until release

@@ -2713,14 +2713,18 @@ fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Result<PropVa
         return Ok(PropValue::StateBind { name: state_name });
     }
 
-    if prop_name == "on-tap" {
+    if prop_name == "on-tap" || prop_name == "on-submit" {
         let items = val.as_list().ok_or_else(|| {
-            ParseError::ast(source, ":on-tap must be (call <action> ...)", val.span)
+            ParseError::ast(
+                source,
+                format!(":{prop_name} must be (call <action> ...)"),
+                val.span,
+            )
         })?;
         if items.len() < 2 || items[0].as_symbol() != Some("call") {
             return Err(ParseError::ast(
                 source,
-                ":on-tap must be (call <action> ...)",
+                format!(":{prop_name} must be (call <action> ...)"),
                 val.span,
             ));
         }

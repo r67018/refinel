@@ -479,3 +479,37 @@ fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
     assert!(!screen.contains(".height(800.dp)"));
     assert!(screen.contains(".width(388.dp).height(120.dp)"));
 }
+
+#[test]
+fn text_field_on_submit_emits_compose_keyboard_actions() {
+    let source = r##"
+(app SubmitApp
+  (capabilities (use clipboard/copy))
+  (record Row (id :int) (label :string))
+  (screen Home
+    (state draft :string "")
+    (state rows (list Row) [(Row :id 1 :label "Alpha")])
+    (action submit-task []
+      (set! draft ""))
+    (action copy-row [id :int]
+      (await (clipboard/copy (str id))))
+    (view
+      (vstack :id "root"
+        (text-field :id "task_input" :placeholder "Add task" :bind draft
+                    :on-submit (call submit-task))
+        (for :id "row_list" [row rows] :key (. row id)
+          (text-field :id "row_input" :bind draft
+                      :on-submit (call copy-row (. row id))))))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_compose(&app).expect("compile_compose succeeds");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(screen.contains("import androidx.compose.foundation.text.KeyboardActions"));
+    assert!(screen.contains("import androidx.compose.foundation.text.KeyboardOptions"));
+    assert!(screen.contains("import androidx.compose.ui.text.input.ImeAction"));
+    assert!(screen.contains("keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),"));
+    assert!(screen.contains("keyboardActions = KeyboardActions(onDone = { submitTask() }),"));
+    assert!(screen.contains("keyboardActions = KeyboardActions(onDone = { coroutineScope.launch { copyRow(row.id) } }),"));
+}

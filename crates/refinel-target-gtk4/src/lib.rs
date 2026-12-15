@@ -609,6 +609,7 @@ struct GtkScreenCtx<'a> {
     sync_bindings: Vec<SyncBinding>,
     button_bindings: Vec<ButtonBinding>,
     entry_bindings: Vec<EntryBinding>,
+    entry_activate_bindings: Vec<ButtonBinding>,
     uses_icons: bool,
     has_for: bool,
     uses_sync_ui_slot: bool,
@@ -657,6 +658,7 @@ fn emit_screen_file(
         sync_bindings: Vec::new(),
         button_bindings: Vec::new(),
         entry_bindings: Vec::new(),
+        entry_activate_bindings: Vec::new(),
         uses_icons: false,
         has_for: false,
         uses_sync_ui_slot: false,
@@ -817,6 +819,41 @@ fn emit_screen_file(
         let _ = writeln!(out, "                state.borrow_mut().{} = next;", entry.state_field);
         out.push_str("                sync_ui();\n");
         out.push_str("            }\n");
+        out.push_str("        });\n");
+        out.push_str("    }\n");
+    }
+
+    // Entry activate (Enter key) handlers
+    for entry in &ctx.entry_activate_bindings {
+        out.push('\n');
+        out.push_str("    {\n");
+        out.push_str("        let state = Rc::clone(&state);\n");
+        out.push_str("        let sync_ui = Rc::clone(&sync_ui);\n");
+        let _ = writeln!(out, "        {}.connect_activate(move |_| {{", entry.widget_var);
+        let mut call_args = Vec::new();
+        for (idx, (arg_expr, reads_state)) in entry.arg_exprs.iter().enumerate() {
+            if *reads_state {
+                let _ = writeln!(out, "            let arg_{idx} = {{");
+                out.push_str("                let st = state.borrow();\n");
+                let _ = writeln!(out, "                {arg_expr}");
+                out.push_str("            };\n");
+            } else {
+                let _ = writeln!(out, "            let arg_{idx} = {arg_expr};");
+            }
+            call_args.push(format!("arg_{idx}"));
+        }
+        if entry.is_async {
+            let mut full_args = vec![
+                "Rc::clone(&state)".to_string(),
+                "Rc::clone(&sync_ui)".to_string(),
+            ];
+            full_args.extend(call_args);
+            let _ = writeln!(out, "            {}({});", entry.action_fn, full_args.join(", "));
+        } else {
+            let mut full_args = vec!["&state".to_string(), "&sync_ui".to_string()];
+            full_args.extend(call_args);
+            let _ = writeln!(out, "            {}({});", entry.action_fn, full_args.join(", "));
+        }
         out.push_str("        });\n");
         out.push_str("    }\n");
     }
@@ -1426,6 +1463,34 @@ fn emit_gtk_widget(
                 widget_var: var.clone(),
                 state_field: state_field.clone(),
             });
+            if let Some(submit) = node.prop("on-submit")
+                && let PropValue::ActionCall { name, args } = &submit.value
+            {
+                let action_decl = ctx.actions.get(name.as_str()).copied();
+                let is_async = action_decl.is_some_and(action_is_async);
+                let action_fn = format!("action_{}", snake_case(name));
+                let mut arg_exprs = Vec::with_capacity(args.len());
+                for (idx, arg) in args.iter().enumerate() {
+                    let expected = action_decl
+                        .and_then(|a| a.params.get(idx))
+                        .and_then(|p| p.ty.as_ref());
+                    let code = emit_rust_expr_coerced(
+                        arg,
+                        &ctx.state_types,
+                        &state_set,
+                        expected,
+                        &emit_ctx,
+                    )?;
+                    let reads_state = expr_references_state(arg, &state_set);
+                    arg_exprs.push((code, reads_state));
+                }
+                ctx.entry_activate_bindings.push(ButtonBinding {
+                    widget_var: var.clone(),
+                    action_fn,
+                    is_async,
+                    arg_exprs,
+                });
+            }
             ctx.sync_bindings.push(SyncBinding {
                 widget_var: var.clone(),
                 update_code: format!(
@@ -2179,6 +2244,70 @@ fn emit_gtk_dynamic_widget(
             let _ = writeln!(out, "{pad}        }}");
             let _ = writeln!(out, "{pad}    }});");
             let _ = writeln!(out, "{pad}}}");
+            if let Some(submit) = node.prop("on-submit")
+                && let PropValue::ActionCall { name, args } = &submit.value
+            {
+                ctx.uses_sync_ui_slot = true;
+                let action_decl = ctx.actions.get(name.as_str()).copied();
+                let is_async = action_decl.is_some_and(action_is_async);
+                let action_fn = format!("action_{}", snake_case(name));
+                let mut pre_eval_args = Vec::with_capacity(args.len());
+                for (idx, arg) in args.iter().enumerate() {
+                    let expected = action_decl
+                        .and_then(|a| a.params.get(idx))
+                        .and_then(|p| p.ty.as_ref());
+                    let arg_ty = expected
+                        .cloned()
+                        .or_else(|| infer_expr_type(ctx.app, Some(ctx.screen), arg, env, expected));
+                    let is_copy = arg_ty.as_ref().is_some_and(is_rust_copy);
+                    let code = emit_rust_expr_coerced(arg, env, state_set, expected, &emit_ctx)?;
+                    if expr_references_state(arg, state_set) {
+                        *reads_state = true;
+                    }
+                    pre_eval_args.push((idx, code, is_copy));
+                }
+
+                let _ = writeln!(out, "{pad}{{");
+                let _ = writeln!(out, "{pad}    let state = Rc::clone(&state);");
+                let _ = writeln!(out, "{pad}    let sync_ui_slot = Rc::clone(&sync_ui_slot);");
+                for (idx, code, _) in &pre_eval_args {
+                    let _ = writeln!(out, "{pad}    let arg_{idx} = {code};");
+                }
+                let _ = writeln!(out, "{pad}    {var}.connect_activate(move |_| {{");
+                let _ = writeln!(
+                    out,
+                    "{pad}        let sync_ui = sync_ui_slot.borrow().as_ref().cloned();"
+                );
+                let _ = writeln!(out, "{pad}        if let Some(sync_ui) = sync_ui {{");
+                let mut call_args = Vec::with_capacity(pre_eval_args.len());
+                for (idx, _, is_copy) in &pre_eval_args {
+                    if *is_copy {
+                        call_args.push(format!("arg_{idx}"));
+                    } else {
+                        call_args.push(format!("arg_{idx}.clone()"));
+                    }
+                }
+                if is_async {
+                    let mut full_args = vec!["Rc::clone(&state)".to_string(), "sync_ui".to_string()];
+                    full_args.extend(call_args);
+                    let _ = writeln!(
+                        out,
+                        "{pad}            {action_fn}({});",
+                        full_args.join(", ")
+                    );
+                } else {
+                    let mut full_args = vec!["&state".to_string(), "&sync_ui".to_string()];
+                    full_args.extend(call_args);
+                    let _ = writeln!(
+                        out,
+                        "{pad}            {action_fn}({});",
+                        full_args.join(", ")
+                    );
+                }
+                let _ = writeln!(out, "{pad}        }}");
+                let _ = writeln!(out, "{pad}    }});");
+                let _ = writeln!(out, "{pad}}}");
+            }
             var
         }
         ViewKind::If => {

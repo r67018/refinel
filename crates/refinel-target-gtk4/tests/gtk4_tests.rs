@@ -802,6 +802,7 @@ impl Entry {
     pub fn new() -> Self { Self }
     pub fn set_placeholder_text(&self, _: Option<&str>) {}
     pub fn set_alignment(&self, _: f32) {}
+    pub fn connect_activate<F: Fn(&Entry) + 'static>(&self, _: F) {}
 }
 impl Stack {
     pub fn new() -> Self { Self }
@@ -1049,6 +1050,7 @@ impl Entry {
     pub fn new() -> Self { Self }
     pub fn set_placeholder_text(&self, _: Option<&str>) {}
     pub fn set_alignment(&self, _: f32) {}
+    pub fn connect_activate<F: Fn(&Entry) + 'static>(&self, _: F) {}
 }
 impl Stack {
     pub fn new() -> Self { Self }
@@ -1403,4 +1405,39 @@ fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
     assert!(home.contains("box_card.set_size_request(388, 120);"));
 
     assert_gtk4_bundle_compiles_with_rustc("root_full_viewport", &bundle, &["home"]);
+}
+
+#[test]
+fn text_field_on_submit_emits_gtk4_connect_activate_and_compiles() {
+    let source = r##"
+(app SubmitApp
+  (capabilities (use clipboard/copy))
+  (record Row (id :int) (label :string))
+  (screen Home
+    (state draft :string "")
+    (state rows (list Row) [(Row :id 1 :label "Alpha")])
+    (action submit-task []
+      (set! draft ""))
+    (action copy-row [id :int]
+      (do (await (clipboard/copy (str id)))
+          (set! draft "")))
+    (view
+      (vstack :id "root"
+        (text-field :id "task_input" :placeholder "Add task" :bind draft
+                    :on-submit (call submit-task))
+        (for :id "row_list" [row rows] :key (. row id)
+          (text-field :id "row_input" :bind draft
+                      :on-submit (call copy-row (. row id))))))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_gtk4(&app).expect("compile_gtk4 succeeds");
+    let home = &bundle.files["home.rs"];
+
+    assert!(home.contains("entry_task_input.connect_activate(move |_| {"));
+    assert!(home.contains("action_submit_task(&state, &sync_ui);"));
+    assert!(home.contains("entry_row_input.connect_activate(move |_| {"));
+    assert!(home.contains("action_copy_row(Rc::clone(&state), sync_ui, arg_0);"));
+
+    assert_gtk4_bundle_compiles_with_rustc("text_field_on_submit", &bundle, &["home"]);
 }

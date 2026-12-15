@@ -37,6 +37,12 @@ pub enum TestStep {
         node_id: String,
         alt: bool,
     },
+    SimulateSpacingHandle {
+        kind: String,
+        mode: String,
+        dx: f64,
+        dy: f64,
+    },
     FocusInspectorInput {
         key: String,
     },
@@ -45,7 +51,21 @@ pub enum TestStep {
         is_edit_mode: Option<bool>,
         selected_node_id: Option<Option<String>>,
         count: Option<i64>,
+        tasks_len: Option<usize>,
+        draft_title: Option<String>,
+        error_message: Option<String>,
+        input_target: Option<String>,
+        input_text: Option<String>,
+        window_width: Option<f32>,
+        window_height: Option<f32>,
     },
+    AssertNodeSize {
+        node_id: String,
+        width: Option<f32>,
+        height: Option<f32>,
+        tolerance: f32,
+    },
+    SimulateEnterKey,
     SetTheme {
         pref: ColorSchemePreference,
     },
@@ -85,6 +105,12 @@ pub enum TestStep {
     CloseContextMenu,
     SetChatOpen {
         open: bool,
+    },
+    SetChatPresentation {
+        presentation: InspectorPresentation,
+    },
+    ScrollChat {
+        offset_y: f32,
     },
     SetAiSettingsOpen {
         open: bool,
@@ -378,6 +404,20 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .to_string(),
                 alt: item.get("alt").and_then(Value::as_bool).unwrap_or(false),
             },
+            "simulate_spacing_handle" => TestStep::SimulateSpacingHandle {
+                kind: item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("padding")
+                    .to_string(),
+                mode: item
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("hover")
+                    .to_string(),
+                dx: item.get("dx").and_then(Value::as_f64).unwrap_or(0.0),
+                dy: item.get("dy").and_then(Value::as_f64).unwrap_or(0.0),
+            },
             "focus_inspector_input" => TestStep::FocusInspectorInput {
                 key: item
                     .get("key")
@@ -392,7 +432,46 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .get("selected_node_id")
                     .map(|v| v.as_str().map(ToOwned::to_owned)),
                 count: item.get("count").and_then(Value::as_i64),
+                tasks_len: item
+                    .get("tasks_len")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+                draft_title: item
+                    .get("draft_title")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                error_message: item
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                input_target: item
+                    .get("input_target")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                input_text: item
+                    .get("input_text")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                window_width: item
+                    .get("window_width")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32),
+                window_height: item
+                    .get("window_height")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32),
             },
+            "assert_node_size" => TestStep::AssertNodeSize {
+                node_id: item
+                    .get("node_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "assert_node_size missing 'node_id'".to_string())?
+                    .to_string(),
+                width: item.get("width").and_then(Value::as_f64).map(|v| v as f32),
+                height: item.get("height").and_then(Value::as_f64).map(|v| v as f32),
+                tolerance: item.get("tolerance").and_then(Value::as_f64).unwrap_or(0.5) as f32,
+            },
+            "simulate_enter_key" => TestStep::SimulateEnterKey,
             "set_theme" => {
                 let mode = item.get("mode").and_then(Value::as_str).unwrap_or("dark");
                 let pref = match mode {
@@ -474,6 +553,20 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
             "close_context_menu" => TestStep::CloseContextMenu,
             "set_chat_open" => TestStep::SetChatOpen {
                 open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "set_chat_presentation" => {
+                let mode = item
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("popover");
+                let presentation = match mode {
+                    "side_panel" | "sidepanel" => InspectorPresentation::SidePanel,
+                    _ => InspectorPresentation::Popover,
+                };
+                TestStep::SetChatPresentation { presentation }
+            }
+            "scroll_chat" => TestStep::ScrollChat {
+                offset_y: item.get("offset_y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
             },
             "set_ai_settings_open" => TestStep::SetAiSettingsOpen {
                 open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
@@ -561,6 +654,8 @@ mod tests {
             {"action": "assert_font_drawer_scroll", "min_font_scroll_y": 100.0, "max_inspector_scroll_y": 0.5},
             {"action": "open_context_menu", "node_id": "inc_btn"},
             {"action": "set_chat_open", "open": true},
+            {"action": "set_chat_presentation", "mode": "side_panel"},
+            {"action": "scroll_chat", "offset_y": 120.0},
             {"action": "set_ai_settings_open", "open": false},
             {"action": "set_input_text", "target": "chat", "text": "折り返しテスト", "focus": true},
             {"action": "send_chat", "prompt": "2案比較して"},
@@ -570,10 +665,12 @@ mod tests {
             {"action": "simulate_click_node", "node_id": "title", "alt": true},
             {"action": "focus_inspector_input", "key": "num:title:size"},
             {"action": "simulate_modifiers", "alt": false},
-            {"action": "assert_state", "is_option_held": false, "is_edit_mode": false, "selected_node_id": "title"},
+            {"action": "simulate_enter_key"},
+            {"action": "assert_state", "is_option_held": false, "is_edit_mode": false, "selected_node_id": "title", "tasks_len": 3, "draft_title": "", "input_target": "tf:main:task_input", "input_text": ""},
+            {"action": "assert_node_size", "node_id": "task_delete_btn#2", "width": 36.0, "height": 36.0},
             {"action": "exit"}
         ]"#;
         let steps = parse_script(json).expect("valid script");
-        assert_eq!(steps.len(), 23);
+        assert_eq!(steps.len(), 27);
     }
 }

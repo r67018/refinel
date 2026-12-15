@@ -135,7 +135,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
              - 編集を適用したらユーザーから指示されなくても自動で整合性を検証し、エラーや不整合があれば自分で修正してから完了報告してください。出力確認の指示がある場合は compile を使ってください。\n\
              S式ルール: 部品は vstack, hstack, box, text, button, text-field, if, for を使用し、全ノードに一意の :id 文字列を付けます。トークンは :color/name :space/name :radius/name、アイコンは :icon/name 形式です。画面のルートノードは常に画面全体を満たすため :width や :height を付けず、コンテンツ幅を制限したい場合は子コンテナに指定します。\n\
              ロジック方針: 入力バリデーション・データ加工・リスト絞り込みや並び替え・次の状態の計算は record, enum, list, option, result, let, match を使った純粋関数 (fn name [param Type] Ret expr) で記述し、副作用や状態更新は action 内の set! と宣言済み capabilities に限定します。\n\
-             リスト描画: リスト要素の繰り返し描画は (for :id \"...\" [item expr] :key (. item id) <body>) で記述し、要素単位の操作は :on-tap (call action-name (. item id)) のように引数を渡します。\n\
+             リスト描画: リスト要素の繰り返し描画は (for :id \"...\" [item expr] :key (. item id) <body>) で記述し、要素単位の操作は :on-tap (call action-name (. item id)) のように引数を渡します。text-field で Enter 送信を扱うときは :on-submit (call action-name ...) を指定します。\n\
              現在の画面: {}\n\
              実行中の状態: {}\n\
              現在の .rfl ソース:\n{}\n",

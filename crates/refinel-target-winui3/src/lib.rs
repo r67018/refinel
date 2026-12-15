@@ -529,6 +529,12 @@ struct TextChangedHandler {
     state_field: String,
 }
 
+struct KeyDownHandler {
+    handler_name: String,
+    is_async: bool,
+    call_expr: String,
+}
+
 #[derive(Clone, Debug)]
 struct ParentLayout {
     orientation: &'static str,
@@ -563,8 +569,10 @@ struct ScreenCodegen<'a> {
     ui_updates: Vec<String>,
     button_handlers: Vec<ButtonHandler>,
     text_handlers: Vec<TextChangedHandler>,
+    key_down_handlers: Vec<KeyDownHandler>,
     for_rebuilds: Vec<ForRebuildHelper>,
     uses_xaml_media: bool,
+    uses_xaml_input: bool,
     uses_ui_text: bool,
     has_dynamic_text_field: bool,
 }
@@ -575,6 +583,7 @@ struct DynamicCodegen<'a> {
     actions: &'a HashMap<&'a str, &'a ActionDecl>,
     var_counter: usize,
     uses_xaml_media: bool,
+    uses_xaml_input: bool,
     uses_ui_text: bool,
     has_text_field: bool,
 }
@@ -611,8 +620,10 @@ fn emit_screen_files(
         ui_updates: Vec::new(),
         button_handlers: Vec::new(),
         text_handlers: Vec::new(),
+        key_down_handlers: Vec::new(),
         for_rebuilds: Vec::new(),
         uses_xaml_media: false,
+        uses_xaml_input: false,
         uses_ui_text: false,
         has_dynamic_text_field: false,
     };
@@ -1262,6 +1273,34 @@ fn emit_xaml_node(
                 element_name: x_name.clone(),
                 state_field: state_field.clone(),
             });
+            if let Some(submit) = node.prop("on-submit")
+                && let PropValue::ActionCall { name, args } = &submit.value
+            {
+                ctx.uses_xaml_input = true;
+                let action_decl = ctx.actions.get(name.as_str()).copied();
+                let is_async = action_decl.is_some_and(action_is_async);
+                let method = csharp_action_method_name(name, is_async);
+                let mut call_args = Vec::with_capacity(args.len());
+                for (idx, arg) in args.iter().enumerate() {
+                    let expected = action_decl
+                        .and_then(|a| a.params.get(idx))
+                        .and_then(|p| p.ty.as_ref());
+                    call_args.push(emit_expr_coerced(
+                        arg,
+                        &ctx.state_types,
+                        &state_set,
+                        expected,
+                        &emit_ctx,
+                    )?);
+                }
+                let kd_handler_name = format!("On{}KeyDown", pascal_case(&x_name));
+                attrs.push(format!("KeyDown=\"{kd_handler_name}\""));
+                ctx.key_down_handlers.push(KeyDownHandler {
+                    handler_name: kd_handler_name,
+                    is_async,
+                    call_expr: format!("{method}({})", call_args.join(", ")),
+                });
+            }
             ctx.ui_updates.push(format!(
                 "if ({x_name}.Text != {state_field}) {{ {x_name}.Text = {state_field}; }}"
             ));
@@ -1329,6 +1368,7 @@ fn emit_xaml_node(
                 actions: &ctx.actions,
                 var_counter: 0,
                 uses_xaml_media: false,
+                uses_xaml_input: false,
                 uses_ui_text: false,
                 has_text_field: false,
             };
@@ -1346,6 +1386,7 @@ fn emit_xaml_node(
             };
             let code = emit_for_rebuild_method(&mut dctx, node, &x_name, &method_name, &scope)?;
             ctx.uses_xaml_media |= dctx.uses_xaml_media;
+            ctx.uses_xaml_input |= dctx.uses_xaml_input;
             ctx.uses_ui_text |= dctx.uses_ui_text;
             ctx.has_dynamic_text_field |= dctx.has_text_field;
             ctx.for_rebuilds.push(ForRebuildHelper { method_name, code });
@@ -1446,8 +1487,14 @@ fn emit_page_codebehind(
     }
     out.push_str("using Microsoft.UI.Xaml;\n");
     out.push_str("using Microsoft.UI.Xaml.Controls;\n");
+    if ctx.uses_xaml_input {
+        out.push_str("using Microsoft.UI.Xaml.Input;\n");
+    }
     if ctx.uses_xaml_media {
         out.push_str("using Microsoft.UI.Xaml.Media;\n");
+    }
+    if ctx.uses_xaml_input {
+        out.push_str("using Windows.System;\n");
     }
     out.push('\n');
     let _ = writeln!(out, "namespace {namespace}");
@@ -1554,6 +1601,37 @@ fn emit_page_codebehind(
         );
         out.push_str("            UpdateUi();\n");
         out.push_str("        }\n");
+    }
+
+    for handler in &ctx.key_down_handlers {
+        out.push('\n');
+        if handler.is_async {
+            let _ = writeln!(
+                out,
+                "        private async void {}(object sender, KeyRoutedEventArgs e)",
+                handler.handler_name
+            );
+            out.push_str("        {\n");
+            out.push_str("            if (e.Key == VirtualKey.Enter)\n");
+            out.push_str("            {\n");
+            out.push_str("                e.Handled = true;\n");
+            let _ = writeln!(out, "                await {};", handler.call_expr);
+            out.push_str("            }\n");
+            out.push_str("        }\n");
+        } else {
+            let _ = writeln!(
+                out,
+                "        private void {}(object sender, KeyRoutedEventArgs e)",
+                handler.handler_name
+            );
+            out.push_str("        {\n");
+            out.push_str("            if (e.Key == VirtualKey.Enter)\n");
+            out.push_str("            {\n");
+            out.push_str("                e.Handled = true;\n");
+            let _ = writeln!(out, "                {};", handler.call_expr);
+            out.push_str("            }\n");
+            out.push_str("        }\n");
+        }
     }
 
     for action in &screen.actions {
@@ -2416,6 +2494,53 @@ fn emit_dynamic_node_into(
             let _ = writeln!(out, "{pad}    {state_field} = {tb_var}.Text;");
             let _ = writeln!(out, "{pad}    UpdateUi();");
             let _ = writeln!(out, "{pad}}};");
+            if let Some(submit) = node.prop("on-submit")
+                && let PropValue::ActionCall { name, args } = &submit.value
+            {
+                dctx.uses_xaml_input = true;
+                let action_decl = dctx.actions.get(name.as_str()).copied();
+                let is_async = action_decl.is_some_and(action_is_async);
+                let method = csharp_action_method_name(name, is_async);
+                let mut captured_vars = Vec::with_capacity(args.len());
+                for (idx, arg) in args.iter().enumerate() {
+                    let expected = action_decl
+                        .and_then(|a| a.params.get(idx))
+                        .and_then(|p| p.ty.as_ref());
+                    let arg_code = emit_expr_coerced(
+                        arg,
+                        scope.env,
+                        scope.state_set,
+                        expected,
+                        &emit_ctx,
+                    )?;
+                    let arg_var = dctx.next_var("arg");
+                    let decl_ty = expected
+                        .map(csharp_type)
+                        .unwrap_or_else(|| "var".to_string());
+                    let _ = writeln!(out, "{pad}{decl_ty} {arg_var} = {arg_code};");
+                    captured_vars.push(arg_var);
+                }
+                let call_expr = format!("{method}({})", captured_vars.join(", "));
+                if is_async {
+                    let _ = writeln!(out, "{pad}{tb_var}.KeyDown += async (s, e) =>");
+                    let _ = writeln!(out, "{pad}{{");
+                    let _ = writeln!(out, "{pad}    if (e.Key == VirtualKey.Enter)");
+                    let _ = writeln!(out, "{pad}    {{");
+                    let _ = writeln!(out, "{pad}        e.Handled = true;");
+                    let _ = writeln!(out, "{pad}        await {call_expr};");
+                    let _ = writeln!(out, "{pad}    }}");
+                    let _ = writeln!(out, "{pad}}};");
+                } else {
+                    let _ = writeln!(out, "{pad}{tb_var}.KeyDown += (s, e) =>");
+                    let _ = writeln!(out, "{pad}{{");
+                    let _ = writeln!(out, "{pad}    if (e.Key == VirtualKey.Enter)");
+                    let _ = writeln!(out, "{pad}    {{");
+                    let _ = writeln!(out, "{pad}        e.Handled = true;");
+                    let _ = writeln!(out, "{pad}        {call_expr};");
+                    let _ = writeln!(out, "{pad}    }}");
+                    let _ = writeln!(out, "{pad}}};");
+                }
+            }
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({tb_var});");
         }
         ViewKind::If => {

@@ -1118,6 +1118,36 @@ fn emit_view_node(
                 out,
                 "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
             );
+            if let Some(submit) = node.prop("on-submit")
+                && let PropValue::ActionCall { name, args } = &submit.value
+            {
+                let action_decl = actions.get(name.as_str()).copied();
+                let is_async = action_decl
+                    .is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
+                let method = swift_ident(name);
+                let mut call_args = Vec::with_capacity(args.len());
+                for (idx, arg) in args.iter().enumerate() {
+                    let expected = action_decl
+                        .and_then(|a| a.params.get(idx))
+                        .and_then(|p| p.ty.as_ref());
+                    call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
+                }
+                let call = format!("{method}({})", call_args.join(", "));
+                let _ = writeln!(out, "{pad}    .onSubmit {{");
+                if is_async {
+                    let task_ctor = if swift_shadows_concurrency_task(app) {
+                        "_Concurrency.Task"
+                    } else {
+                        "Task"
+                    };
+                    let _ = writeln!(out, "{pad}        {task_ctor} {{");
+                    let _ = writeln!(out, "{pad}            await {call}");
+                    let _ = writeln!(out, "{pad}        }}");
+                } else {
+                    let _ = writeln!(out, "{pad}        {call}");
+                }
+                let _ = writeln!(out, "{pad}    }}");
+            }
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
         }
         ViewKind::If => {

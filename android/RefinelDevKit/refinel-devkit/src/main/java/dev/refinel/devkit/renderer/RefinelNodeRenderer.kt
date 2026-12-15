@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowForward
@@ -52,6 +54,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -435,6 +438,7 @@ fun RefinelNodeRenderer(
             val fontFamily = RefinelTypography.fontFamily(props["font"])
             val fg = colorValue(props["color"], isDark) ?: defaultForeground
             val alignKw = keywordValue(props["align"])
+            val submitAction = actionValue(props["on-submit"])
 
             RefinelTextFieldNode(
                 nodeId = node.id,
@@ -458,6 +462,9 @@ fun RefinelNodeRenderer(
                     color = fg.copy(alpha = 0.5f),
                 ),
                 onSetState = onSetState,
+                onSubmit = submitAction?.let { action ->
+                    { onInvokeAction(action.name, action.args) }
+                },
             )
         }
 
@@ -518,6 +525,7 @@ private fun RefinelTextFieldNode(
     textStyle: TextStyle,
     placeholderStyle: TextStyle,
     onSetState: (String, RuntimeValue) -> Unit,
+    onSubmit: (() -> Unit)? = null,
 ) {
     var localText by remember(nodeId, stateName) { mutableStateOf(externalValue) }
     val pendingEchoes = remember(nodeId, stateName) { mutableStateListOf<String>() }
@@ -558,6 +566,8 @@ private fun RefinelTextFieldNode(
             }
         },
         singleLine = true,
+        keyboardOptions = if (onSubmit != null) KeyboardOptions(imeAction = ImeAction.Done) else KeyboardOptions.Default,
+        keyboardActions = if (onSubmit != null) KeyboardActions(onDone = { onSubmit() }) else KeyboardActions.Default,
         textStyle = textStyle,
         cursorBrush = SolidColor(textStyle.color),
         modifier = fieldModifier,

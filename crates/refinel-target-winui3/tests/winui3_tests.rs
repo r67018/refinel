@@ -553,3 +553,40 @@ fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
     assert!(card_line.contains("Width=\"388\""));
     assert!(card_line.contains("Height=\"120\""));
 }
+
+#[test]
+fn text_field_on_submit_emits_winui_key_down_handlers() {
+    let source = r##"
+(app SubmitApp
+  (capabilities (use clipboard/copy))
+  (record Row (id :int) (label :string))
+  (screen Home
+    (state draft :string "")
+    (state rows (list Row) [(Row :id 1 :label "Alpha")])
+    (action submit-task []
+      (set! draft ""))
+    (action copy-row [id :int]
+      (await (clipboard/copy (str id))))
+    (view
+      (vstack :id "root"
+        (text-field :id "task_input" :placeholder "Add task" :bind draft
+                    :on-submit (call submit-task))
+        (for :id "row_list" [row rows] :key (. row id)
+          (text-field :id "row_input" :bind draft
+                      :on-submit (call copy-row (. row id))))))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_winui3(&app).expect("compile_winui3 succeeds");
+    let xaml = &bundle.files["HomePage.xaml"];
+    let cs = &bundle.files["HomePage.xaml.cs"];
+
+    assert!(xaml.contains("KeyDown=\"OnTaskInputKeyDown\""));
+    assert!(cs.contains("using Microsoft.UI.Xaml.Input;"));
+    assert!(cs.contains("using Windows.System;"));
+    assert!(cs.contains("private void OnTaskInputKeyDown(object sender, KeyRoutedEventArgs e)"));
+    assert!(cs.contains("if (e.Key == VirtualKey.Enter)"));
+    assert!(cs.contains("SubmitTask();"));
+    assert!(cs.contains(".KeyDown += async (s, e) =>"));
+    assert!(cs.contains("await CopyRowAsync("));
+}

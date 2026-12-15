@@ -432,7 +432,16 @@ fn emit_css(app: &App) -> Result<String, CompileError> {
 
     let multi_screen = app.screens.len() > 1;
     for screen in &app.screens {
-        emit_css_node(&mut out, app, &screen.name, multi_screen, &screen.view, true, false)?;
+        emit_css_node(
+            &mut out,
+            app,
+            &screen.name,
+            multi_screen,
+            &screen.view,
+            true,
+            false,
+            None,
+        )?;
     }
 
     Ok(out)
@@ -466,6 +475,7 @@ fn css_selector(screen_name: &str, multi_screen: bool, node_id: &str, in_for: bo
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_css_node(
     out: &mut String,
     app: &App,
@@ -474,6 +484,7 @@ fn emit_css_node(
     node: &ViewNode,
     is_root: bool,
     in_for: bool,
+    parent_stack: Option<ViewKind>,
 ) -> Result<(), CompileError> {
     let node_id = node.id.as_deref().unwrap_or("");
     let selector = css_selector(screen_name, multi_screen, node_id, in_for);
@@ -501,11 +512,20 @@ fn emit_css_node(
             }
             let _ = writeln!(out, "  gap: {gap};");
             let _ = writeln!(out, "  padding: {padding};");
-            emit_css_box_props(out, app, node, is_root)?;
+            emit_css_box_props(out, app, node, is_root, parent_stack)?;
             out.push_str("}\n");
 
             for child in &node.children {
-                emit_css_node(out, app, screen_name, multi_screen, child, false, in_for)?;
+                emit_css_node(
+                    out,
+                    app,
+                    screen_name,
+                    multi_screen,
+                    child,
+                    false,
+                    in_for,
+                    Some(ViewKind::VStack),
+                )?;
             }
         }
         ViewKind::HStack => {
@@ -530,11 +550,20 @@ fn emit_css_node(
             }
             let _ = writeln!(out, "  gap: {gap};");
             let _ = writeln!(out, "  padding: {padding};");
-            emit_css_box_props(out, app, node, is_root)?;
+            emit_css_box_props(out, app, node, is_root, parent_stack)?;
             out.push_str("}\n");
 
             for child in &node.children {
-                emit_css_node(out, app, screen_name, multi_screen, child, false, in_for)?;
+                emit_css_node(
+                    out,
+                    app,
+                    screen_name,
+                    multi_screen,
+                    child,
+                    false,
+                    in_for,
+                    Some(ViewKind::HStack),
+                )?;
             }
         }
         ViewKind::Box => {
@@ -549,14 +578,23 @@ fn emit_css_node(
                 out.push_str("  width: 100%;\n");
             }
             let _ = writeln!(out, "  padding: {padding};");
-            emit_css_box_props(out, app, node, is_root)?;
+            emit_css_box_props(out, app, node, is_root, parent_stack)?;
             if !is_root && is_zero_height(node) {
                 out.push_str("  overflow: hidden;\n");
             }
             out.push_str("}\n");
 
             for child in &node.children {
-                emit_css_node(out, app, screen_name, multi_screen, child, false, in_for)?;
+                emit_css_node(
+                    out,
+                    app,
+                    screen_name,
+                    multi_screen,
+                    child,
+                    false,
+                    in_for,
+                    None,
+                )?;
             }
         }
         ViewKind::Text => {
@@ -584,7 +622,7 @@ fn emit_css_node(
                 out.push_str("  display: grid;\n");
                 out.push_str("  place-items: center;\n");
             }
-            emit_css_box_props(out, app, node, is_root)?;
+            emit_css_box_props(out, app, node, is_root, parent_stack)?;
             out.push_str("}\n");
         }
         ViewKind::Button => {
@@ -623,7 +661,7 @@ fn emit_css_node(
                 out.push_str("  min-height: 100vh;\n");
                 out.push_str("  width: 100%;\n");
             }
-            emit_css_dimensions_and_bg(out, app, node, is_root)?;
+            emit_css_dimensions_and_bg(out, app, node, is_root, parent_stack)?;
             let _ = writeln!(out, "  border-radius: {radius};");
             out.push_str("}\n");
         }
@@ -652,18 +690,36 @@ fn emit_css_node(
                 out.push_str("  min-height: 100vh;\n");
                 out.push_str("  width: 100%;\n");
             }
-            emit_css_dimensions_and_bg(out, app, node, is_root)?;
+            emit_css_dimensions_and_bg(out, app, node, is_root, parent_stack)?;
             let _ = writeln!(out, "  border-radius: {radius};");
             out.push_str("}\n");
         }
         ViewKind::If => {
             for child in &node.children {
-                emit_css_node(out, app, screen_name, multi_screen, child, is_root, in_for)?;
+                emit_css_node(
+                    out,
+                    app,
+                    screen_name,
+                    multi_screen,
+                    child,
+                    is_root,
+                    in_for,
+                    parent_stack,
+                )?;
             }
         }
         ViewKind::For => {
             for child in &node.children {
-                emit_css_node(out, app, screen_name, multi_screen, child, false, true)?;
+                emit_css_node(
+                    out,
+                    app,
+                    screen_name,
+                    multi_screen,
+                    child,
+                    false,
+                    true,
+                    parent_stack,
+                )?;
             }
         }
     }
@@ -716,6 +772,7 @@ fn emit_css_dimensions_and_bg(
     app: &App,
     node: &ViewNode,
     is_root: bool,
+    parent_stack: Option<ViewKind>,
 ) -> Result<(), CompileError> {
     if !is_root {
         if let Some(w) = emit_css_dimension_prop(app, node.prop("width"))? {
@@ -723,6 +780,16 @@ fn emit_css_dimensions_and_bg(
         }
         if let Some(h) = emit_css_dimension_prop(app, node.prop("height"))? {
             let _ = writeln!(out, "  height: {h};");
+        }
+        let prevent_shrink = match parent_stack {
+            Some(ViewKind::HStack) => node.kind == ViewKind::Button || node.prop("width").is_some(),
+            Some(ViewKind::VStack) => {
+                node.kind == ViewKind::Button || node.prop("height").is_some()
+            }
+            _ => false,
+        };
+        if prevent_shrink {
+            out.push_str("  flex-shrink: 0;\n");
         }
     }
     if let Some(bg) = emit_css_color_prop(app, node.prop("bg"))? {
@@ -736,8 +803,9 @@ fn emit_css_box_props(
     app: &App,
     node: &ViewNode,
     is_root: bool,
+    parent_stack: Option<ViewKind>,
 ) -> Result<(), CompileError> {
-    emit_css_dimensions_and_bg(out, app, node, is_root)?;
+    emit_css_dimensions_and_bg(out, app, node, is_root, parent_stack)?;
     if let Some(rad) = emit_css_dimension_prop(app, node.prop("radius"))? {
         let _ = writeln!(out, "  border-radius: {rad};");
     }
@@ -903,6 +971,7 @@ struct TapWiring<'a> {
 struct InputWiring<'a> {
     node_id: &'a str,
     state_name: &'a str,
+    on_submit: Option<(&'a str, &'a [Expr])>,
 }
 
 struct ForLoopWiring<'a> {
@@ -1176,9 +1245,14 @@ fn collect_view_analysis<'a>(
                         state_name: name.as_str(),
                     },
                 });
+                let on_submit = node.prop("on-submit").and_then(|s| match &s.value {
+                    PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                    _ => None,
+                });
                 inputs.push(InputWiring {
                     node_id,
                     state_name: name.as_str(),
+                    on_submit,
                 });
             }
         }
@@ -1622,6 +1696,40 @@ fn emit_screen_js(
         let _ = writeln!(out, "{pad}      state.{st_key} = event.target.value;");
         let _ = writeln!(out, "{pad}      {sync_name}();");
         let _ = writeln!(out, "{pad}    }});");
+        if let Some((action_name, args)) = input.on_submit {
+            let action_decl = actions_map.get(action_name).copied();
+            let is_async = action_decl
+                .is_some_and(|a| a.is_async() || stmt_contains_any_capability(&a.body));
+            let fn_name = action_fn_name(action_name);
+            let mut arg_strs = Vec::with_capacity(args.len());
+            for arg in args {
+                arg_strs.push(emit_js_expr(
+                    arg,
+                    app,
+                    Some(screen),
+                    &state_types,
+                    &empty_params,
+                    true,
+                )?);
+            }
+            let call = format!("{fn_name}({})", arg_strs.join(", "));
+            let _ = writeln!(
+                out,
+                "{pad}    input_{idx}.addEventListener(\"keydown\", (event) => {{"
+            );
+            let _ = writeln!(
+                out,
+                "{pad}      if (event.key === \"Enter\" && !event.isComposing) {{"
+            );
+            let _ = writeln!(out, "{pad}        event.preventDefault();");
+            if is_async {
+                let _ = writeln!(out, "{pad}        void {call};");
+            } else {
+                let _ = writeln!(out, "{pad}        {call};");
+            }
+            let _ = writeln!(out, "{pad}      }}");
+            let _ = writeln!(out, "{pad}    }});");
+        }
         let _ = writeln!(out, "{pad}  }}");
     }
 
@@ -2006,6 +2114,42 @@ fn emit_js_dynamic_node(
                 );
                 let _ = writeln!(out, "{pad}  state.{st_key} = event.target.value;");
                 let _ = writeln!(out, "{pad}  {sync_name}();");
+                let _ = writeln!(out, "{pad}}});");
+            }
+            if let Some(submit) = node.prop("on-submit")
+                && let PropValue::ActionCall { name, args } = &submit.value
+            {
+                let action_decl = ctx.actions.get(name.as_str()).copied();
+                let is_async = action_decl
+                    .is_some_and(|a| a.is_async() || stmt_contains_any_capability(&a.body));
+                let fn_name = action_fn_name(name);
+                let mut arg_strs = Vec::with_capacity(args.len());
+                for arg in args {
+                    arg_strs.push(emit_js_expr(
+                        arg,
+                        ctx.app,
+                        Some(ctx.screen),
+                        env,
+                        locals,
+                        true,
+                    )?);
+                }
+                let call = format!("{fn_name}({})", arg_strs.join(", "));
+                let _ = writeln!(
+                    out,
+                    "{pad}{el_var}.addEventListener(\"keydown\", (event) => {{"
+                );
+                let _ = writeln!(
+                    out,
+                    "{pad}  if (event.key === \"Enter\" && !event.isComposing) {{"
+                );
+                let _ = writeln!(out, "{pad}    event.preventDefault();");
+                if is_async {
+                    let _ = writeln!(out, "{pad}    void {call};");
+                } else {
+                    let _ = writeln!(out, "{pad}    {call};");
+                }
+                let _ = writeln!(out, "{pad}  }}");
                 let _ = writeln!(out, "{pad}}});");
             }
             let _ = writeln!(out, "{pad}{parent_var}.appendChild({el_var});");

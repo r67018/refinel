@@ -151,7 +151,19 @@ pub fn icon_segmented_control(
     };
 
     let cb = Rc::new(on_select);
-    let icon_size = (font_size + 1.5).clamp(11.0, 14.0);
+    let compact = seg_w < 68.0;
+    let icon_only = seg_w < 50.0;
+    let effective_font = if compact {
+        (font_size - 0.8).max(9.5)
+    } else {
+        font_size
+    };
+    let icon_size = if compact {
+        (effective_font + 1.0).clamp(10.5, 13.0)
+    } else {
+        (font_size + 1.5).clamp(11.0, 14.0)
+    };
+    let item_gap = if compact { 2.5 } else { 4.5 };
 
     let mut row = div()
         .relative()
@@ -194,33 +206,35 @@ pub fn icon_segmented_control(
         };
         let cb_clone = Rc::clone(&cb);
         let hover_color = theme.text_primary;
-        row = row.child(
-            div()
-                .id((SharedString::from(format!("{id_prefix}:{anim_key}")), idx))
-                .relative()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .gap(px(4.5))
-                .w(px(seg_w))
-                .h(px(inner_h))
-                .cursor_pointer()
-                .text_size(px(font_size))
-                .font_weight(if is_selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(fg)
-                .when(!is_selected, |el| el.hover(move |s| s.text_color(hover_color)))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    cb_clone(idx, window, cx);
-                })
-                .child(lucide_icon(icon, icon_size, fg))
-                .child(div().whitespace_nowrap().child(label)),
-        );
+        let mut seg = div()
+            .id((SharedString::from(format!("{id_prefix}:{anim_key}")), idx))
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(item_gap))
+            .w(px(seg_w))
+            .h(px(inner_h))
+            .overflow_hidden()
+            .cursor_pointer()
+            .text_size(px(effective_font))
+            .font_weight(if is_selected {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(fg)
+            .when(!is_selected, |el| el.hover(move |s| s.text_color(hover_color)))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                cb_clone(idx, window, cx);
+            })
+            .child(lucide_icon(icon, icon_size, fg));
+        if !icon_only {
+            seg = seg.child(div().whitespace_nowrap().child(label));
+        }
+        row = row.child(seg);
     }
 
     row
