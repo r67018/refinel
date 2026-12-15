@@ -1,4 +1,5 @@
 /target
+/dist
 /swift/RefinelDevKit/.build
 /swift/RefinelDevKit/.swiftpm
 /swift/CounterRelease/.build
