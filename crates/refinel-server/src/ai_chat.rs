@@ -598,9 +598,10 @@ impl AiChatEngine {
         let snapshot = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.history.push(msg.clone());
+            // A completed assistant turn should not leave its streamed text in the live card.
+            st.streaming_text.clear();
             if finish_busy {
                 st.busy = false;
-                st.streaming_text.clear();
                 st.active_tools.clear();
                 st.active_cancel = None;
             }
@@ -808,9 +809,7 @@ impl AiChatEngine {
                 st.cli_session_id = Some(sid);
             }
 
-            if !turn_out.text.trim().is_empty() {
-                final_reply = turn_out.text.trim().to_string();
-            }
+            let turn_text = turn_out.text.trim().to_string();
 
             if turn_out.tool_calls.is_empty() {
                 conversation.push(ConversationItem::Assistant {
@@ -837,13 +836,36 @@ impl AiChatEngine {
                             st.active_tools.push(rec);
                         }
                         self.publish_snapshot();
+                        if !turn_text.is_empty() {
+                            self.push_message(
+                                ChatRole::Assistant,
+                                sanitize_reply(&turn_text),
+                                None,
+                                Vec::new(),
+                                false,
+                            );
+                        }
                         conversation.push(ConversationItem::User(format!(
                             "自動検証でエラーが見つかりました。修正してください: {diag_json}"
                         )));
                         continue;
                     }
                 }
+                if !turn_text.is_empty() {
+                    final_reply = turn_text;
+                }
                 break;
+            }
+
+            // Keep intermediate commentary from multi-turn tool use in the visible chat log.
+            if !turn_text.is_empty() {
+                self.push_message(
+                    ChatRole::Assistant,
+                    sanitize_reply(&turn_text),
+                    None,
+                    Vec::new(),
+                    false,
+                );
             }
 
             conversation.push(ConversationItem::Assistant {

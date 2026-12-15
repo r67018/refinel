@@ -317,27 +317,6 @@ pub fn render_chat_panel(
         return panel.into_any_element();
     }
 
-    // Active whole-screen session pill (Left AI panel is always whole-screen scope)
-    if client.chat_session_active {
-        let ctx_row = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(14.0))
-            .pb(px(8.0))
-            .child(widgets::status_dot_pill(
-                theme.accent,
-                "会話継続中",
-                false,
-                fonts.mono(),
-                theme,
-            ));
-
-        panel = panel.child(ctx_row);
-    }
-
     // Scrollable message history (explicit panel width + wrapped text layout prevents Taffy clipping)
     let inner_max_w = (panel_width - 24.0).max(80.0);
     let user_bubble_max_w = (panel_width - 94.0).max(120.0).min(inner_max_w);
@@ -351,7 +330,6 @@ pub fn render_chat_panel(
         .w(px(panel_width))
         .max_w(px(panel_width))
         .min_w_0()
-        .when(is_empty_state, |el| el.min_h_full().justify_center())
         .px(px(12.0))
         .pt(px(6.0))
         .pb(px(10.0))
@@ -558,6 +536,7 @@ pub fn render_chat_panel(
         .min_w_0()
         .w_full()
         .overflow_y_scroll()
+        .when(is_empty_state, |el| el.flex().flex_col().justify_center())
         .track_scroll(scroll_handle)
         .child(messages_inner);
 
@@ -722,6 +701,14 @@ fn render_live_tool_log(
     fonts: &FontCatalog,
     theme: &ResolvedTheme,
 ) -> AnyElement {
+    render_tool_pills(tools, fonts, theme)
+}
+
+fn render_tool_pills(
+    tools: &[ToolExecutionRecord],
+    fonts: &FontCatalog,
+    theme: &ResolvedTheme,
+) -> AnyElement {
     let mut log = div()
         .w_full()
         .min_w_0()
@@ -736,24 +723,13 @@ fn render_live_tool_log(
     log.into_any_element()
 }
 
-fn render_tool_pills(
-    tools: &[ToolExecutionRecord],
-    fonts: &FontCatalog,
-    theme: &ResolvedTheme,
-) -> AnyElement {
-    let mut row = div()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(5.0));
-    for tool in tools {
-        row = row.child(render_tool_pill(tool, fonts, theme));
+fn tool_log_dot_color(status: ToolRunStatus, theme: &ResolvedTheme) -> gpui::Hsla {
+    let muted = |c: gpui::Hsla| gpui::hsla(c.h, c.s * 0.55, c.l * 0.82, 0.78);
+    match status {
+        ToolRunStatus::Running => muted(theme.status_orange),
+        ToolRunStatus::Success => muted(theme.status_green),
+        ToolRunStatus::Error => muted(theme.status_red),
     }
-    row.into_any_element()
 }
 
 fn render_tool_pill(
@@ -761,11 +737,7 @@ fn render_tool_pill(
     fonts: &FontCatalog,
     theme: &ResolvedTheme,
 ) -> AnyElement {
-    let dot = match tool.status {
-        ToolRunStatus::Running => theme.status_orange,
-        ToolRunStatus::Success => theme.status_green,
-        ToolRunStatus::Error => theme.status_red,
-    };
+    let dot = tool_log_dot_color(tool.status, theme);
     let base_label = format_designer_tool_label(tool);
     let label = match tool.status {
         ToolRunStatus::Running => format!("{base_label} 実行中"),
@@ -775,13 +747,30 @@ fn render_tool_pill(
     div()
         .max_w_full()
         .overflow_hidden()
-        .child(widgets::status_dot_pill(
-            dot,
-            truncate_badge(&label, 26),
-            false,
-            fonts.mono(),
-            theme,
-        ))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            div()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(dot),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .font_family(fonts.mono())
+                .text_color(theme.text_badge)
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(truncate_badge(&label, 26)),
+        )
         .into_any_element()
 }
 

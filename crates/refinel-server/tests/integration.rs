@@ -2361,6 +2361,16 @@ echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"
     assert_eq!(reply.tool_calls[0].status, ToolRunStatus::Error);
     assert_eq!(reply.tool_calls[1].status, ToolRunStatus::Success);
 
+    // Intermediate assistant commentary from each tool-use turn must stay in the log,
+    // not be replaced by only the final reply.
+    let turn_messages = chat.messages();
+    assert_eq!(turn_messages.len(), 4, "got: {turn_messages:?}");
+    assert_eq!(turn_messages[0].role, ChatRole::User);
+    assert!(turn_messages[1].content.contains("変更を試します"));
+    assert!(turn_messages[2].content.contains("サイズを更新します"));
+    assert!(turn_messages[3].content.contains("44"));
+    assert!(chat.current_snapshot().streaming_text.is_empty());
+
     let (saw_streaming, saw_active_tools_during_run) = observer.await.expect("observer join");
     assert!(saw_streaming, "expected live streaming deltas");
     assert!(saw_active_tools_during_run, "expected live active tool records while busy");
