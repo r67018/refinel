@@ -140,6 +140,78 @@ where
         .expect("send ws frame");
 }
 
+async fn read_http_request(socket: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = socket.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(header_end) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            if buf.len() >= header_end + 4 + content_length {
+                break;
+            }
+        }
+        if buf.len() > 4_000_000 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn http_json_body(request: &str) -> Value {
+    let (_, body) = request.split_once("\r\n\r\n").expect("http body separator");
+    serde_json::from_str(body).expect("json request body")
+}
+
+fn sse_tool_call(id: &str, name: &str, arguments: &str) -> String {
+    let chunk = json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": arguments
+                    }
+                }]
+            }
+        }]
+    });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+fn sse_text(text: &str) -> String {
+    let chunk = json!({ "choices": [{ "delta": { "content": text } }] });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+async fn write_sse_response(socket: &mut TcpStream, body: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = socket.shutdown().await;
+}
+
 async fn call_mcp_tool(server: &McpServer, id: u64, name: &str, arguments: Value) -> (bool, Value) {
     let resp = server
         .handle_json_rpc(json!({
@@ -2496,6 +2568,148 @@ async fn direct_openai_sse_streaming_executes_multi_turn_tool_loop() {
     assert!(src.contains(":size 36"), "src was:\n{src}");
     assert_eq!(snap.state.get("count"), Some(&RuntimeValue::Int(1)));
 
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn openai_verify_loop_is_redirected_to_applying_screen_changes() {
+    let tmp = TempDirGuard::new("openai-verify-loop");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let verify_arguments = json!({
+        "source": "(app Candidate (screen Home (view (text :id \"candidate\" :value \"x\"))))",
+        "target": "web"
+    })
+    .to_string();
+
+    let mock_server = tokio::spawn(async move {
+        let mut sent_update = false;
+        let mut sent_final = false;
+        for turn in 0..8 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let request = read_http_request(&mut socket).await;
+            let body = http_json_body(&request);
+            let blocked_verify = body["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["role"] == "tool"
+                        && message["content"].as_str().is_some_and(|content| {
+                            content.contains("\"error\"")
+                                && content.contains("検証だけを繰り返さないでください")
+                        })
+                })
+            });
+
+            let response_body = if sent_update {
+                sent_final = true;
+                sse_text("適用しました。")
+            } else if blocked_verify {
+                sent_update = true;
+                let arguments =
+                    json!({ "node_id": "title", "prop": "size", "value": 42 }).to_string();
+                sse_tool_call(&format!("call_update_{turn}"), "update_node", &arguments)
+            } else {
+                sse_tool_call(
+                    &format!("call_verify_{turn}"),
+                    "verify",
+                    &verify_arguments,
+                )
+            };
+            write_sse_response(&mut socket, &response_body).await;
+            if sent_final {
+                break;
+            }
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("画面を大きく更新して").await;
+
+    assert_eq!(
+        reply
+            .tool_calls
+            .iter()
+            .filter(|record| record.name == "verify")
+            .count(),
+        1,
+        "repeated verify probes must not pile up in the work log: {:?}",
+        reply.tool_calls
+    );
+    assert!(
+        reply
+            .tool_calls
+            .iter()
+            .any(|record| record.name == "update_node" && record.status == ToolRunStatus::Success),
+        "expected the edit to be applied: {:?}",
+        reply.tool_calls
+    );
+    assert!(
+        reply.content.contains("適用しました"),
+        "reply: {}",
+        reply.content
+    );
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 42"), "source:\n{source}");
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn openai_verify_only_turn_does_not_claim_changes_were_applied() {
+    let tmp = TempDirGuard::new("openai-verify-only");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mock_server = tokio::spawn(async move {
+        for turn in 0..2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let _request = read_http_request(&mut socket).await;
+            let response_body = if turn == 0 {
+                sse_tool_call("call_verify_0", "verify", "{}")
+            } else {
+                sse_text("")
+            };
+            write_sse_response(&mut socket, &response_body).await;
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("画面を更新して").await;
+
+    assert_eq!(reply.content, "画面は変更されていません。");
+    assert_eq!(reply.tool_calls.len(), 1);
+    assert_eq!(reply.tool_calls[0].name, "verify");
+    let (_, source) = session.snapshot().await;
+    assert_eq!(source, COUNTER_RFL);
     let _ = mock_server.await;
 }
 
