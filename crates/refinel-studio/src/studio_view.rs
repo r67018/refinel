@@ -48,8 +48,17 @@ actions!(
         StudioRedo,
         StudioEscape,
         StudioQuit,
+        StudioRestart,
     ]
 );
+
+const DEV_STUDIO_SUPERVISOR_PID_ENV: &str = "REFINEL_DEV_STUDIO_SUPERVISOR_PID";
+
+fn dev_studio_supervisor_pid() -> Option<u32> {
+    std::env::var(DEV_STUDIO_SUPERVISOR_PID_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+}
 
 /// Launches the cross-platform GPUI Refinel Studio window on the OS main thread.
 pub fn run_studio(mode: StudioLaunchMode) -> Result<(), String> {
@@ -68,6 +77,8 @@ pub fn run_studio(mode: StudioLaunchMode) -> Result<(), String> {
         cx.bind_keys([
             KeyBinding::new("cmd-e", ToggleEditMode, None),
             KeyBinding::new("ctrl-e", ToggleEditMode, None),
+            KeyBinding::new("cmd-r", StudioRestart, Some("StudioRoot")),
+            KeyBinding::new("ctrl-r", StudioRestart, Some("StudioRoot")),
             KeyBinding::new("cmd-z", StudioUndo, Some("StudioRoot")),
             KeyBinding::new("ctrl-z", StudioUndo, Some("StudioRoot")),
             KeyBinding::new("cmd-shift-z", StudioRedo, Some("StudioRoot")),
@@ -2356,6 +2367,42 @@ impl StudioView {
         cx.quit();
     }
 
+    fn prepare_for_restart(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let pending = self.client.drain_all_debounced_commits();
+        for ops in pending {
+            self.send_commit_ops(ops);
+        }
+        self.flush_all_pending_saves(Some(window), Some(cx));
+        self.backend.flush_edits_blocking(Duration::from_secs(5));
+    }
+
+    fn request_dev_studio_restart(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(supervisor_pid) = dev_studio_supervisor_pid() else {
+            self.client
+                .show_toast("再起動は開発用ランチャーから起動したときに使えます");
+            cx.notify();
+            return false;
+        };
+        self.prepare_for_restart(window, cx);
+        let sent = std::process::Command::new("kill")
+            .arg("-USR1")
+            .arg(supervisor_pid.to_string())
+            .status()
+            .is_ok_and(|status| status.success());
+        if sent {
+            self.client.show_toast("再ビルドしています…");
+        } else {
+            self.client
+                .show_toast("再ビルドをランチャーに通知できませんでした");
+        }
+        cx.notify();
+        sent
+    }
+
+    fn action_restart(&mut self, _: &StudioRestart, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.request_dev_studio_restart(window, cx);
+    }
+
     fn step_ui_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut driver) = self.ui_test.take() else {
             return;
@@ -2699,6 +2746,10 @@ impl StudioView {
                         theme::dispatch_ui_test_enter_key();
                     })
                     .detach();
+                    driver.advance();
+                }
+                TestStep::RestartStudio => {
+                    let _ = self.request_dev_studio_restart(window, cx);
                     driver.advance();
                 }
                 TestStep::SetTheme { pref } => {
@@ -4041,7 +4092,8 @@ impl Render for StudioView {
             .on_action(cx.listener(Self::action_undo))
             .on_action(cx.listener(Self::action_redo))
             .on_action(cx.listener(Self::action_escape))
-            .on_action(cx.listener(Self::action_quit));
+            .on_action(cx.listener(Self::action_quit))
+            .on_action(cx.listener(Self::action_restart));
 
         if let Some(chat_side_el) = left_chat_side_el {
             root = root.child(chat_side_el);

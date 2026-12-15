@@ -66,6 +66,7 @@ pub enum TestStep {
         tolerance: f32,
     },
     SimulateEnterKey,
+    RestartStudio,
     SetTheme {
         pref: ColorSchemePreference,
     },
@@ -472,6 +473,7 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                 tolerance: item.get("tolerance").and_then(Value::as_f64).unwrap_or(0.5) as f32,
             },
             "simulate_enter_key" => TestStep::SimulateEnterKey,
+            "restart_studio" => TestStep::RestartStudio,
             "set_theme" => {
                 let mode = item.get("mode").and_then(Value::as_str).unwrap_or("dark");
                 let pref = match mode {

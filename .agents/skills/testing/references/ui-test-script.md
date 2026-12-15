@@ -95,6 +95,7 @@
 | `simulate_click_node` | `node_id`, `alt` bool | ノード中央への左クリックを送信する |
 | `simulate_spacing_handle` | `kind` `"padding"` / `"gap"`, `mode` `"hover"` / `"drag_hold"` / `"release"`, `dx`, `dy` | 余白ハンドル操作を送信する |
 | `simulate_enter_key` | なし | Return キー押下を送信する |
+| `restart_studio` | なし | 再ビルドと再起動を開発用ランチャーへ通知する |
 | `simulate_scroll_font_drawer` | `target` `"font_drawer"` / `"inspector"`, `delta_y`, `y_fraction`, `steps` | ホイールスクロールを送信する |
 
 ### アサーション

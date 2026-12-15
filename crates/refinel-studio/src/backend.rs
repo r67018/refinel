@@ -592,6 +592,13 @@ impl StudioClientState {
         self.pending_debounced_commits.clear();
     }
 
+    pub fn drain_all_debounced_commits(&mut self) -> Vec<Vec<RewriteOp>> {
+        self.pending_debounced_commits
+            .drain()
+            .map(|(_, entry)| entry.ops)
+            .collect()
+    }
+
     pub fn committed_node_prop(&self, node_id: &str, prop_name: &str) -> Option<&ResolvedProp> {
         let tree = &self.snapshot.as_ref()?.tree;
         let node = tree
@@ -1168,6 +1175,14 @@ enum BackendCommand {
         cache_key: String,
         config: AiConfig,
     },
+    FlushEdits {
+        ack: Option<std_mpsc::SyncSender<()>>,
+    },
+}
+
+enum InProcessWorkItem {
+    Message(ClientMessage),
+    Flush(std_mpsc::SyncSender<()>),
 }
 
 /// Events delivered from the backend worker to the GPUI UI thread.
@@ -1347,17 +1362,28 @@ impl StudioBackend {
                     // Serialize state/edit operations on a single FIFO worker so `SetState`
                     // followed immediately by `InvokeAction` (e.g. typing then pressing Enter)
                     // always executes in strict send order without blocking `CapabilityResult`.
-                    let (work_tx, mut work_rx) = tokio_mpsc::unbounded_channel::<ClientMessage>();
+                    let (work_tx, mut work_rx) = tokio_mpsc::unbounded_channel::<InProcessWorkItem>();
                     let worker_session = Arc::clone(&session);
                     let worker_event_tx = event_tx.clone();
                     let worker_shutdown = Arc::clone(&thread_shutdown);
                     tokio::spawn(async move {
-                        while let Some(msg) = work_rx.recv().await {
+                        while let Some(item) = work_rx.recv().await {
                             if worker_shutdown.load(Ordering::Relaxed) {
                                 break;
                             }
-                            dispatch_in_process_message(&worker_session, &worker_event_tx, msg)
-                                .await;
+                            match item {
+                                InProcessWorkItem::Message(msg) => {
+                                    dispatch_in_process_message(
+                                        &worker_session,
+                                        &worker_event_tx,
+                                        msg,
+                                    )
+                                    .await;
+                                }
+                                InProcessWorkItem::Flush(ack) => {
+                                    let _ = ack.send(());
+                                }
+                            }
                         }
                     });
 
@@ -1379,7 +1405,7 @@ impl StudioBackend {
                                     dispatch_in_process_message(&session, &event_tx, msg).await;
                                 }
                                 other => {
-                                    let _ = work_tx.send(other);
+                                    let _ = work_tx.send(InProcessWorkItem::Message(other));
                                 }
                             },
                             BackendCommand::SendChat(prompt) => {
@@ -1468,6 +1494,11 @@ impl StudioBackend {
                                         }
                                     }
                                 });
+                            }
+                            BackendCommand::FlushEdits { ack } => {
+                                if let Some(tx) = ack {
+                                    let _ = work_tx.send(InProcessWorkItem::Flush(tx));
+                                }
                             }
                         }
                     }
@@ -1625,6 +1656,12 @@ impl StudioBackend {
                                                         break;
                                                     }
                                                 }
+                                                Some(BackendCommand::FlushEdits { ack }) => {
+                                                    let _ = write.flush().await;
+                                                    if let Some(tx) = ack {
+                                                        let _ = tx.send(());
+                                                    }
+                                                }
                                                 None => return,
                                             }
                                         }
@@ -1692,6 +1729,22 @@ impl StudioBackend {
             self.mock_mode_flag.store(enabled, Ordering::Relaxed);
         }
         let _ = self.cmd_tx.send(BackendCommand::ClientMsg(msg));
+    }
+
+    /// Waits until every edit queued before this call has been processed by the backend,
+    /// so restarting the process cannot drop in-flight file writes.
+    pub fn flush_edits_blocking(&self, timeout: Duration) {
+        if !self.connected_flag.load(Ordering::Relaxed) {
+            return;
+        }
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        if self
+            .cmd_tx
+            .send(BackendCommand::FlushEdits { ack: Some(tx) })
+            .is_ok()
+        {
+            let _ = rx.recv_timeout(timeout);
+        }
     }
 
     pub fn send_chat(&self, prompt: String) {
