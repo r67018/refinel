@@ -85,6 +85,9 @@ pub enum TestStep {
     ExpandFontMenu {
         open: bool,
     },
+    ExpandIconMenu {
+        open: bool,
+    },
     SimulateScrollFontDrawer {
         target: String,
         delta_y: f32,
@@ -513,6 +516,9 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .and_then(Value::as_str)
                     .unwrap_or("color")
                     .to_string(),
+            },
+            "expand_icon_menu" => TestStep::ExpandIconMenu {
+                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
             },
             "expand_font_menu" => TestStep::ExpandFontMenu {
                 open: item.get("open").and_then(Value::as_bool).unwrap_or(true),

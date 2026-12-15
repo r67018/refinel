@@ -220,6 +220,7 @@ pub struct StudioView {
     _chat_input_sub: Subscription,
     node_ai_input: Entity<StudioTextInput>,
     _node_ai_input_sub: Subscription,
+    _icon_search_sub: Subscription,
     ai_cli_cmd_input: Entity<StudioTextInput>,
     _ai_cli_cmd_sub: Subscription,
     ai_cli_resume_input: Entity<StudioTextInput>,
@@ -263,6 +264,13 @@ pub struct StudioView {
     active_drag: Option<ActivePointerDrag>,
     context_menu: Option<ContextMenuState>,
     last_frame_instant: Instant,
+    animation_clock_start: Instant,
+    animation_now_ms: f64,
+    animation_node_starts: HashMap<String, f64>,
+    animation_paused: bool,
+    icon_search_input: Entity<StudioTextInput>,
+    icon_search_draft: String,
+    icon_search_query: String,
     ui_test: Option<UiTestDriver>,
     next_local_chat_id: u64,
 }
@@ -350,6 +358,31 @@ impl StudioView {
                     TextInputEvent::Blurred(_) => {}
                 }
             });
+
+        let icon_search_input = cx.new(|cx| {
+            StudioTextInput::new(cx, "", "アイコンを検索", TextInputStyle::default())
+        });
+        let icon_search_sub = cx.subscribe(&icon_search_input, |this, _entity, ev: &TextInputEvent, cx| {
+            match ev {
+                TextInputEvent::Changed(val) => {
+                    this.icon_search_draft = val.clone();
+                    this.icon_search_query = val.trim().to_string();
+                    this.inspector_ui
+                        .icon_drawer_scroll
+                        .set_offset(point(px(0.0), px(0.0)));
+                    if let Some(node) = this.client.selected_node() {
+                        this.inspector_ui.icon_menu_open_key = Some(format!("{}:icon", node.id));
+                    }
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(val) => {
+                    this.icon_search_draft = val.clone();
+                    this.icon_search_query = val.trim().to_string();
+                    cx.notify();
+                }
+                TextInputEvent::Blurred(_) => {}
+            }
+        });
 
         let init_cli_cmd = ai_config_draft.cli_command.clone();
         let ai_cli_cmd_input = cx.new(|cx| {
@@ -585,6 +618,7 @@ impl StudioView {
             _chat_input_sub: chat_input_sub,
             node_ai_input,
             _node_ai_input_sub: node_ai_input_sub,
+            _icon_search_sub: icon_search_sub,
             ai_cli_cmd_input,
             _ai_cli_cmd_sub: ai_cli_cmd_sub,
             ai_cli_resume_input,
@@ -628,6 +662,13 @@ impl StudioView {
             active_drag: None,
             context_menu: None,
             last_frame_instant: Instant::now(),
+            animation_clock_start: Instant::now(),
+            animation_now_ms: 0.0,
+            animation_node_starts: HashMap::new(),
+            animation_paused: false,
+            icon_search_input,
+            icon_search_draft: String::new(),
+            icon_search_query: String::new(),
             ui_test,
             next_local_chat_id: 1000,
         }
@@ -977,6 +1018,9 @@ impl StudioView {
             {
                 self.client.right_dock_tab = RightDockTab::Edit;
             }
+            self.icon_search_draft.clear();
+            self.icon_search_query.clear();
+            self.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
             self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
         } else if self.last_selected_property != self.client.selected_property {
             self.last_selected_property = self.client.selected_property.clone();
@@ -1460,6 +1504,8 @@ impl StudioView {
                     2.0
                 } else if spec.key.starts_with("font_custom:") {
                     6.0
+                } else if spec.key.starts_with("icon_search:") {
+                    0.0
                 } else {
                     9.0
                 },
@@ -1541,10 +1587,11 @@ impl StudioView {
         if !parsed.is_finite() {
             return None;
         }
-        let (lo, hi) = if prop == "size" {
-            (1.0, 240.0)
-        } else {
-            (0.0, 1200.0)
+        let (lo, hi) = match prop {
+            "size" => (1.0, 240.0),
+            "duration" => (80.0, 3000.0),
+            "delay" => (0.0, 1500.0),
+            _ => (0.0, 1200.0),
         };
         let clamped = parsed.clamp(lo, hi);
         let lit = if (clamped - clamped.round()).abs() < 1e-6 {
@@ -2400,6 +2447,15 @@ impl StudioView {
                 .font_drawer_scroll
                 .set_offset(point(px(0.0), px(0.0)));
             window.focus(&self.focus_handle);
+        } else if self.inspector_ui.icon_menu_open_key.is_some() {
+            self.inspector_ui.icon_menu_open_key = None;
+            self.inspector_ui
+                .icon_drawer_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+            self.icon_search_draft.clear();
+            self.icon_search_query.clear();
+            self.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+            window.focus(&self.focus_handle);
         } else if self.client.ai_settings_open {
             self.flush_pending_ai_settings_save(cx);
             self.clear_api_key_draft_input(cx);
@@ -2827,6 +2883,9 @@ impl StudioView {
                     self.last_selected_property = self.client.selected_property.clone();
                     let node = self.client.selected_node().cloned();
                     self.inspector_ui.on_selection_changed(node.as_ref(), None);
+                    self.icon_search_draft.clear();
+                    self.icon_search_query.clear();
+                    self.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
                     self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
                     driver.advance();
                 }
@@ -2867,6 +2926,22 @@ impl StudioView {
                         };
                         self.inspector_ui.expand_color_picker(picker_key);
                     }
+                    driver.advance();
+                }
+                TestStep::ExpandIconMenu { open } => {
+                    if open && let Some(node) = self.client.selected_node() {
+                        self.inspector_ui.icon_menu_open_key = Some(format!("{}:icon", node.id));
+                        let handle = self.icon_search_input.read(cx).focus_handle(cx);
+                        window.focus(&handle);
+                    } else {
+                        self.inspector_ui.icon_menu_open_key = None;
+                        self.icon_search_draft.clear();
+                        self.icon_search_query.clear();
+                        self.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                    }
+                    self.inspector_ui
+                        .icon_drawer_scroll
+                        .set_offset(point(px(0.0), px(0.0)));
                     driver.advance();
                 }
                 TestStep::ExpandFontMenu { open } => {
@@ -3063,8 +3138,21 @@ impl StudioView {
                         other if other.starts_with("tf:") => {
                             self.canvas_text_inputs.get(other).cloned()
                         }
+                        other if other.starts_with("icon_search:") => {
+                            self.inspector_inputs.get(other).cloned()
+                        }
                         other => self.inspector_inputs.get(other).cloned(),
                     };
+                    if target.starts_with("icon_search:") && entity.is_none() {
+                        self.icon_search_draft = text.clone();
+                        self.icon_search_query = text.trim().to_string();
+                        self.icon_search_input.update(cx, |inp, cx| inp.set_text(text.clone(), cx));
+                        if let Some(node) = self.client.selected_node() {
+                            self.inspector_ui.icon_menu_open_key = Some(format!("{}:icon", node.id));
+                        }
+                        driver.advance();
+                        return;
+                    }
                     if let Some(entity) = entity {
                         if focus {
                             let handle = entity.read(cx).focus_handle(cx);
@@ -3201,6 +3289,51 @@ impl StudioView {
     }
 }
 
+impl StudioView {
+    fn update_animation_clock(&mut self, _cx: &mut Context<Self>) {
+        let now_ms = self.animation_clock_start.elapsed().as_secs_f64() * 1000.0;
+        self.animation_now_ms = now_ms;
+        let Some(snapshot) = self.client.snapshot.as_ref() else {
+            return;
+        };
+        let mut animated_active = false;
+        let mut stack: Vec<&refinel_core::RenderNode> = vec![&snapshot.tree];
+        let mut seen: Vec<String> = Vec::new();
+        while let Some(node) = stack.pop() {
+            let props = node
+                .props
+                .iter()
+                .map(|p| (p.name.clone(), p.value.clone()))
+                .collect::<HashMap<_, _>>();
+            if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
+                let start = *self
+                    .animation_node_starts
+                    .entry(node.id.clone())
+                    .or_insert(now_ms);
+                seen.push(node.id.clone());
+                if !self.animation_paused {
+                    let elapsed = (now_ms - start).max(0.0) as f32;
+                    if !spec.evaluate(elapsed).finished {
+                        animated_active = true;
+                    }
+                }
+            }
+            for child in &node.children {
+                stack.push(child);
+            }
+        }
+        // Drop entries for nodes that disappeared (e.g. loop items removed or animation removed)
+        self.animation_node_starts.retain(|k, _| seen.contains(k));
+        let _ = animated_active;
+    }
+
+    fn reset_node_animation(&mut self, node_id: &str) {
+        let now_ms = self.animation_clock_start.elapsed().as_secs_f64() * 1000.0;
+        self.animation_node_starts.insert(node_id.to_string(), now_ms);
+        self.animation_now_ms = now_ms;
+    }
+}
+
 impl Render for StudioView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
@@ -3214,6 +3347,7 @@ impl Render for StudioView {
         self.drain_backend_events(window, cx);
         self.sync_window_appearance(cx);
         self.sync_selection_transitions(cx);
+        self.update_animation_clock(cx);
         let held = self.resolve_option_held(window);
         self.apply_option_held(held);
         self.step_ui_test(window, cx);
@@ -3371,6 +3505,8 @@ impl Render for StudioView {
                 hovered_spacing_handle: self.hovered_spacing_handle,
                 active_spacing_drag: active_spacing,
                 active_drop_preview: active_drop,
+                animation_now_ms: Some(self.animation_now_ms),
+                animation_starts: Some(&self.animation_node_starts),
             };
 
             canvas_view::render_canvas_tree(
@@ -3583,6 +3719,55 @@ impl Render for StudioView {
                     });
                 })
             },
+            on_toggle_icon_menu: {
+                let vh = view_handle.clone();
+                Rc::new(move |key, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.inspector_ui.toggle_icon_menu(&key);
+                        if this.inspector_ui.icon_menu_open_key.as_deref() == Some(key.as_str()) {
+                            let handle = this.icon_search_input.read(cx).focus_handle(cx);
+                            window.focus(&handle);
+                        } else {
+                            this.icon_search_draft.clear();
+                            this.icon_search_query.clear();
+                            this.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+            on_pick_icon: {
+                let vh = view_handle.clone();
+                Rc::new(move |node_id, prop, icon_name, key, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.client.set_live_node_override(
+                            &node_id,
+                            &prop,
+                            ResolvedPropValue::Icon {
+                                name: icon_name.clone(),
+                            },
+                        );
+                        if let Some(patch) = this.client.take_throttled_preview_patch() {
+                            this.backend.send(patch);
+                        }
+                        this.send_commit_ops(vec![RewriteOp::SetNodePropIcon {
+                            node_id,
+                            prop,
+                            icon_ref: format!(":icon/{icon_name}"),
+                        }]);
+                        this.inspector_ui.icon_menu_open_key = None;
+                        this.inspector_ui
+                            .icon_drawer_scroll
+                            .set_offset(point(px(0.0), px(0.0)));
+                        this.icon_search_draft.clear();
+                        this.icon_search_query.clear();
+                        this.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                        let _ = key;
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    });
+                })
+            },
             on_pick_custom_font: {
                 let vh = view_handle.clone();
                 Rc::new(move |node_id, prop, font_name, key, window, cx| {
@@ -3645,12 +3830,29 @@ impl Render for StudioView {
                                     if prop == "font"
                             )
                         });
+                        let touched_animation_nodes: Vec<String> = ops
+                            .iter()
+                            .filter_map(|op| match op {
+                                RewriteOp::SetNodePropLiteral { node_id, prop, .. }
+                                | RewriteOp::RemoveNodeProp { node_id, prop } => {
+                                    matches!(
+                                        prop.as_str(),
+                                        "animate" | "duration" | "delay" | "loop" | "easing"
+                                    )
+                                    .then(|| node_id.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect();
                         if touches_font {
                             this.inspector_ui.font_menu_open_key = None;
                             this.inspector_ui
                                 .font_drawer_scroll
                                 .set_offset(point(px(0.0), px(0.0)));
                             window.focus(&this.focus_handle);
+                        }
+                        for nid in touched_animation_nodes {
+                            this.reset_node_animation(&nid);
                         }
                         this.send_commit_ops(ops);
                         cx.notify();
@@ -3779,6 +3981,8 @@ impl Render for StudioView {
             drafts: &self.inspector_drafts,
             node_ai_input: &self.node_ai_input,
             node_ai_draft: &self.node_ai_draft,
+            icon_search_input: &self.icon_search_input,
+            icon_search_query: &self.icon_search_query,
         };
 
         // Build Canvas Column (inset inside fixed window size alongside any docked side panels)
@@ -4280,8 +4484,42 @@ impl Render for StudioView {
             root = root.child(dock);
         }
 
-        // Request next animation frame at 120fps only while springs are active (0% idle CPU!)
-        if self.motion.should_repaint() {
+        let has_live_animations = if self.animation_paused {
+            false
+        } else {
+            self.client
+                .snapshot
+                .as_ref()
+                .is_some_and(|snap| {
+                    let mut stack = vec![&snap.tree];
+                    let mut active = false;
+                    while let Some(node) = stack.pop() {
+                        let props = node
+                            .props
+                            .iter()
+                            .map(|p| (p.name.clone(), p.value.clone()))
+                            .collect::<HashMap<_, _>>();
+                        if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
+                            let start = self
+                                .animation_node_starts
+                                .get(&node.id)
+                                .copied()
+                                .unwrap_or(self.animation_now_ms);
+                            let elapsed = (self.animation_now_ms - start).max(0.0) as f32;
+                            if !spec.evaluate(elapsed).finished {
+                                active = true;
+                                break;
+                            }
+                        }
+                        for child in &node.children {
+                            stack.push(child);
+                        }
+                    }
+                    active
+                })
+        };
+        // Request next animation frame only while springs or canvas animations are active (0% idle CPU!)
+        if self.motion.should_repaint() || has_live_animations {
             window.request_animation_frame();
         }
 

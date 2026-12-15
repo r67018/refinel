@@ -66,6 +66,8 @@ pub fn render_comparison_workspace(
             hovered_spacing_handle: None,
             active_spacing_drag: None,
             active_drop_preview: None,
+            animation_now_ms: None,
+            animation_starts: None,
         };
         let bounds_reg = Rc::new(RefCell::new(NodeBoundsRegistry::default()));
 

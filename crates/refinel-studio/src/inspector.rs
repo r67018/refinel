@@ -3,7 +3,7 @@ use crate::backend::{
 };
 use crate::chat_panel;
 use crate::fonts::{self, FontCatalog, RefinelWeight};
-use crate::icons::{ABSTRACT_ICON_NAMES, Icon, lucide_icon};
+use crate::icons::{Icon, catalog_icon, lucide_icon};
 use crate::motion::MotionStore;
 use crate::text_input::StudioTextInput;
 use crate::theme::{self, ResolvedTheme};
@@ -57,20 +57,20 @@ pub enum InspectorCategory {
     #[default]
     Text,
     Color,
-    Spacing,
-    Size,
+    Layout,
+    Motion,
 }
 
 impl InspectorCategory {
     /// Canonical tab order shared across all editable element kinds.
-    pub const ALL: [Self; 4] = [Self::Text, Self::Color, Self::Spacing, Self::Size];
+    pub const ALL: [Self; 4] = [Self::Text, Self::Color, Self::Layout, Self::Motion];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Text => "テキスト",
             Self::Color => "色",
-            Self::Spacing => "余白",
-            Self::Size => "サイズ",
+            Self::Layout => "レイアウト",
+            Self::Motion => "動き",
         }
     }
 
@@ -78,8 +78,8 @@ impl InspectorCategory {
         match self {
             Self::Text => Icon::NodeText,
             Self::Color => Icon::Palette,
-            Self::Spacing => Icon::Spacing,
-            Self::Size => Icon::Dimensions,
+            Self::Layout => Icon::Spacing,
+            Self::Motion => Icon::Sparkles,
         }
     }
 
@@ -87,8 +87,10 @@ impl InspectorCategory {
         match raw.trim().to_ascii_lowercase().as_str() {
             "text" | "テキスト" => Some(Self::Text),
             "color" | "色" => Some(Self::Color),
-            "spacing" | "margin" | "layout" | "余白" => Some(Self::Spacing),
-            "size" | "shape" | "サイズ" => Some(Self::Size),
+            "layout" | "spacing" | "size" | "margin" | "レイアウト" | "余白" | "サイズ" => {
+                Some(Self::Layout)
+            }
+            "motion" | "animation" | "animate" | "動き" | "アニメーション" => Some(Self::Motion),
             _ => None,
         }
     }
@@ -96,7 +98,11 @@ impl InspectorCategory {
     pub fn for_kind(kind: &str) -> &'static [Self] {
         match kind {
             "text" | "button" | "text-field" => &Self::ALL,
-            "vstack" | "hstack" | "box" => &Self::ALL[1..],
+            "vstack" | "hstack" | "box" => &[
+                Self::Color,
+                Self::Layout,
+                Self::Motion,
+            ],
             _ => &[],
         }
     }
@@ -113,13 +119,13 @@ impl InspectorCategory {
     pub fn for_prop(kind: &str, prop_name: &str) -> Self {
         match prop_name {
             "color" | "bg" => Self::Color,
-            "radius" | "width" | "height" => Self::Size,
-            "padding" | "gap" => Self::Spacing,
+            "radius" | "width" | "height" | "padding" | "margin" | "gap" => Self::Layout,
+            "animate" | "duration" | "delay" | "loop" | "easing" => Self::Motion,
             "align" => {
                 if matches!(kind, "text" | "text-field") {
                     Self::Text
                 } else {
-                    Self::Spacing
+                    Self::Layout
                 }
             }
             "value" | "label" | "placeholder" | "font" | "weight" | "size" | "icon" | "bind"
@@ -139,6 +145,8 @@ pub struct InspectorUiState {
     pub color_last_synced_hex: HashMap<String, String>,
     pub font_menu_open_key: Option<String>,
     pub font_drawer_scroll: ScrollHandle,
+    pub icon_menu_open_key: Option<String>,
+    pub icon_drawer_scroll: ScrollHandle,
 }
 
 impl InspectorUiState {
@@ -149,6 +157,8 @@ impl InspectorUiState {
     ) {
         self.font_menu_open_key = None;
         self.font_drawer_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        self.icon_menu_open_key = None;
+        self.icon_drawer_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         self.expanded_color_pickers.clear();
         self.hsv_cache.clear();
         self.color_last_synced_hex.clear();
@@ -166,6 +176,15 @@ impl InspectorUiState {
         self.font_menu_open_key = None;
         self.font_drawer_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         self.expanded_color_pickers.clear();
+    }
+
+    pub fn toggle_icon_menu(&mut self, key: &str) {
+        if self.icon_menu_open_key.as_deref() == Some(key) {
+            self.icon_menu_open_key = None;
+        } else {
+            self.icon_menu_open_key = Some(key.to_string());
+        }
+        self.icon_drawer_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
     }
 
     pub fn expand_color_picker(&mut self, picker_key: impl Into<String>) {
@@ -250,6 +269,8 @@ pub struct InspectorCallbacks {
     pub on_start_popover_drag: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut gpui::App)>,
     pub on_select_category: Rc<dyn Fn(InspectorCategory, &mut Window, &mut gpui::App)>,
     pub on_toggle_font_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_toggle_icon_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_pick_icon: Rc<dyn Fn(String, String, String, String, &mut Window, &mut gpui::App)>,
     pub on_open_font_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_pick_custom_font:
         Rc<dyn Fn(String, String, String, String, &mut Window, &mut gpui::App)>,
@@ -275,6 +296,8 @@ pub struct InspectorInputs<'a> {
     pub drafts: &'a HashMap<String, String>,
     pub node_ai_input: &'a Entity<StudioTextInput>,
     pub node_ai_draft: &'a str,
+    pub icon_search_input: &'a Entity<StudioTextInput>,
+    pub icon_search_query: &'a str,
 }
 
 /// Renders the full Inspector body inside either the draggable floating Popover (`336px`)
@@ -346,7 +369,7 @@ pub fn render_inspector(
             .into_any_element();
     };
 
-    // Photoshop-style category tab bar (`テキスト` / `色` / `余白` / `サイズ`)
+    // Photoshop-style category tab bar (`テキスト` / `色` / `レイアウト`)
     let active_category = client.selected_node().map(|node| {
         ui_state.active_category.resolve_for_kind(&node.kind)
     });
@@ -378,8 +401,8 @@ pub fn render_inspector(
         .gap(px(10.0));
 
     if let (Some(node), Some(cat)) = (client.selected_node(), active_category) {
-        // Layout axis toggle card (`縦並び` / `横並び`) inside `余白` on `vstack`/`hstack`
-        if cat == InspectorCategory::Spacing && (node.kind == "vstack" || node.kind == "hstack") {
+        // Layout axis toggle card (`縦並び` / `横並び`) inside `レイアウト` on `vstack`/`hstack`
+        if cat == InspectorCategory::Layout && (node.kind == "vstack" || node.kind == "hstack") {
             cards_inner = cards_inner.child(render_stack_axis_card(
                 node,
                 theme,
@@ -392,7 +415,7 @@ pub fn render_inspector(
 
         let is_root = client.is_root_node(&node.id);
         let slots = category_prop_slots_for_node(node, cat, is_root);
-        if slots.is_empty() && !(cat == InspectorCategory::Spacing && (node.kind == "vstack" || node.kind == "hstack")) {
+        if slots.is_empty() && !(cat == InspectorCategory::Layout && (node.kind == "vstack" || node.kind == "hstack")) {
             cards_inner = cards_inner.child(inspector_card(theme, card_outer_w, false, |d| {
                 d.child(
                     div()
@@ -1105,8 +1128,57 @@ fn render_literal_editor(
             inputs,
             callbacks,
         ),
-        "icon" => render_icon_editor(node, prop_name, effective, theme, callbacks),
-        "size" | "padding" | "gap" | "radius" | "width" | "height" => render_numeric_editor(
+        "icon" => render_icon_editor(
+            node,
+            prop_name,
+            effective,
+            is_set_or_live,
+            ui_state,
+            theme,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        "animate" => render_animation_preset_editor(
+            node,
+            prop_name,
+            effective,
+            is_set_or_live,
+            theme,
+            card_inner_w,
+            callbacks,
+        ),
+        "duration" | "delay" => render_numeric_editor(
+            node,
+            prop_name,
+            effective,
+            is_set_or_live,
+            tokens,
+            theme,
+            fonts,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        "loop" => render_keyword_pills(
+            node,
+            prop_name,
+            effective,
+            is_set_or_live,
+            &["once", "infinite", "alternate"],
+            theme,
+            callbacks,
+        ),
+        "easing" => render_keyword_pills(
+            node,
+            prop_name,
+            effective,
+            is_set_or_live,
+            &["linear", "ease-in", "ease-out", "ease-in-out", "spring"],
+            theme,
+            callbacks,
+        ),
+        "size" | "padding" | "margin" | "gap" | "radius" | "width" | "height" => render_numeric_editor(
             node,
             prop_name,
             effective,
@@ -1190,9 +1262,17 @@ fn render_literal_editor(
                 inputs,
                 callbacks,
             ),
-            ResolvedPropValue::Icon { .. } => {
-                render_icon_editor(node, prop_name, effective, theme, callbacks)
-            }
+            ResolvedPropValue::Icon { .. } => render_icon_editor(
+                node,
+                prop_name,
+                effective,
+                is_set_or_live,
+                ui_state,
+                theme,
+                card_inner_w,
+                inputs,
+                callbacks,
+            ),
             ResolvedPropValue::Keyword { value } => {
                 let kw = fonts::normalize_keyword(value).to_string();
                 render_keyword_pills(
@@ -1733,48 +1813,209 @@ fn render_numeric_editor(
     col.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_icon_editor(
     node: &RenderNode,
     prop_name: &str,
     effective: &ResolvedPropValue,
+    is_set_or_live: bool,
+    ui_state: &InspectorUiState,
     theme: &ResolvedTheme,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
     let ui_id = node.id.as_str();
     let edit_id = editable_node_id(node);
+    let key = format!("{ui_id}:{prop_name}");
     let current = match effective {
-        ResolvedPropValue::Icon { name } => name.as_str(),
-        ResolvedPropValue::Keyword { value } => value
-            .trim()
-            .trim_start_matches(':')
-            .strip_prefix("icon/")
-            .unwrap_or(value.trim()),
-        _ => "",
+        ResolvedPropValue::Icon { name } => refinel_core::canonical_icon_name(name)
+            .unwrap_or(name.as_str())
+            .to_string(),
+        ResolvedPropValue::Keyword { value } if !value.trim().is_empty() => {
+            refinel_core::canonical_icon_name(value)
+                .unwrap_or(value.trim())
+                .to_string()
+        }
+        _ => String::new(),
     };
+    let is_open = ui_state.icon_menu_open_key.as_deref() == Some(key.as_str());
 
-    let mut grid = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
-    for &name in ABSTRACT_ICON_NAMES {
-        let Some(ic) = Icon::from_abstract_name(name) else {
-            continue;
-        };
-        let selected = name.eq_ignore_ascii_case(current);
+    let mut col = div().flex().flex_col().gap(px(8.0)).w_full();
+
+    // Single searchable field: clicking it opens the list and focuses the same text input.
+    let on_open = Rc::clone(&callbacks.on_toggle_icon_menu);
+    let key_for_open = key.clone();
+    let mut field = div()
+        .id(SharedString::from(format!("icon_search_field:{key}")))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .w_full()
+        .h(px(34.0))
+        .px(px(9.0))
+        .rounded(px(9.0))
+        .bg(theme.recessed_fill)
+        .when(!is_open, |el| {
+            el.capture_any_mouse_down(move |_, window, cx| {
+                cx.stop_propagation();
+                on_open(key_for_open.clone(), window, cx);
+            })
+        });
+    if current.is_empty() {
+        field = field.child(lucide_icon(Icon::Search, 14.0, theme.text_tertiary));
+    } else {
+        field = field.child(catalog_icon(&current, 18.0, theme.text_primary));
+    }
+    field = field.child(div().flex_1().min_w_0().child(inputs.icon_search_input.clone()));
+    col = col.child(field);
+
+    if is_open {
+        let query = inputs.icon_search_query;
+        let matches_owned: Vec<&'static str> = refinel_core::search_icons(query);
+        let match_count = matches_owned.len();
+        let cell = 36.0_f32;
+        let gap = 8.0_f32;
+        let row_step = cell + gap;
+        let list_pad = 8.0_f32;
+        let available_w = (card_inner_w - list_pad * 2.0).max(120.0);
+        let per_row = (((available_w + gap) / row_step).floor() as usize).max(3);
+        let row_w = per_row as f32 * cell + (per_row.saturating_sub(1) as f32) * gap;
+        let total_rows = match_count.div_ceil(per_row);
+        let viewport_h = 232.0_f32;
+        let scroll_y = (-f32::from(ui_state.icon_drawer_scroll.offset().y)).max(0.0);
+        let start_row = ((scroll_y / row_step).floor() as usize).saturating_sub(1);
+        let visible_rows = ((viewport_h / row_step).ceil() as usize) + 2;
+        let end_row = (start_row + visible_rows).min(total_rows);
+
+        let mut list = div()
+            .id(SharedString::from(format!("icon_drawer:{key}")))
+            .flex()
+            .flex_col()
+            .items_center()
+            .flex_shrink_0()
+            .w_full()
+            .max_h(px(viewport_h))
+            .p(px(list_pad))
+            .rounded(px(10.0))
+            .bg(theme.recessed_fill)
+            .overflow_y_scroll()
+            .track_scroll(&ui_state.icon_drawer_scroll)
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+
+        if match_count == 0 {
+            list = list.child(
+                div()
+                    .w_full()
+                    .py(px(12.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_tertiary)
+                    .child("一致するアイコンなし"),
+            );
+        } else {
+            if start_row > 0 {
+                list = list.child(div().w_full().flex_shrink_0().h(px(start_row as f32 * row_step)));
+            }
+            for row_idx in start_row..end_row {
+                let mut row_el = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(gap))
+                    .w(px(row_w))
+                    .h(px(cell))
+                    .mb(px(gap));
+                let row_start = row_idx * per_row;
+                let row_end = (row_start + per_row).min(match_count);
+                for name in matches_owned[row_start..row_end].iter().copied() {
+                    let selected = current.eq_ignore_ascii_case(name);
+                    let on_pick = Rc::clone(&callbacks.on_pick_icon);
+                    let nid = edit_id.to_string();
+                    let pname = prop_name.to_string();
+                    let icon_name = name.to_string();
+                    let icon_name_for_closure = icon_name.clone();
+                    let k_close = key.clone();
+                    let base_fill = if selected {
+                        theme.accent
+                    } else {
+                        theme.control_fill
+                    };
+                    let hover_fill = if selected {
+                        theme.accent_hover
+                    } else {
+                        theme.control_hover
+                    };
+                    let fg = if selected {
+                        theme.on_accent
+                    } else {
+                        theme.text_primary
+                    };
+                    let mut cell_el = div()
+                        .id(SharedString::from(format!("icon_pick:{key}:{name}")))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .w(px(cell))
+                        .h(px(cell))
+                        .rounded(px(9.0))
+                        .bg(base_fill)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_fill))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_pick(
+                                nid.clone(),
+                                pname.clone(),
+                                icon_name_for_closure.clone(),
+                                k_close.clone(),
+                                window,
+                                cx,
+                            );
+                        })
+                        .child(catalog_icon(icon_name.as_str(), 18.0, fg));
+                    if selected {
+                        cell_el = cell_el.shadow(theme.pill_shadows());
+                    }
+                    row_el = row_el.child(cell_el);
+                }
+                list = list.child(row_el);
+            }
+            if end_row < total_rows {
+                list = list.child(div().w_full().flex_shrink_0().h(px(
+                    (total_rows - end_row) as f32 * row_step,
+                )));
+            }
+        }
+        col = col.child(list);
+    }
+
+    // Quick curated strip remains visible while closed so choosing a common icon is one click.
+    if !is_open && is_set_or_live {
         let on_commit = Rc::clone(&callbacks.on_commit_ops);
         let nid = edit_id.to_string();
         let pname = prop_name.to_string();
-        let ref_str = format!(":icon/{name}");
-        grid = grid.child(widgets::icon_circle_button(
-            format!("icon_pick:{ui_id}:{name}"),
-            ic,
-            28.0,
-            selected,
+        col = col.child(widgets::pill_button(
+            format!("icon_clear:{key}"),
+            "アイコンを外す",
+            Some(Icon::CloseX),
+            false,
             true,
+            true,
+            None,
+            24.0,
+            10.5,
             theme,
             move |window, cx| {
                 on_commit(
-                    vec![RewriteOp::SetNodePropIcon {
+                    vec![RewriteOp::RemoveNodeProp {
                         node_id: nid.clone(),
                         prop: pname.clone(),
-                        icon_ref: ref_str.clone(),
                     }],
                     window,
                     cx,
@@ -1783,8 +2024,109 @@ fn render_icon_editor(
         ));
     }
 
+    col.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_animation_preset_editor(
+    node: &RenderNode,
+    prop_name: &str,
+    effective: &ResolvedPropValue,
+    is_set_or_live: bool,
+    theme: &ResolvedTheme,
+    card_inner_w: f32,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let edit_id = editable_node_id(node);
+    let current = match effective {
+        ResolvedPropValue::Keyword { value } => value.trim().trim_start_matches(':').to_string(),
+        _ => String::new(),
+    };
+    let options: [(&str, &str, Icon); 10] = [
+        ("none", "なし", Icon::CloseX),
+        ("fade-in", "フェードイン", Icon::Sparkles),
+        ("slide-up", "下から", Icon::ArrowUp),
+        ("slide-down", "上から", Icon::ChevronDown),
+        ("slide-left", "右から", Icon::ArrowRight),
+        ("slide-right", "左から", Icon::ChevronRight),
+        ("pulse", "脈動", Icon::Sparkles),
+        ("float", "ふわふわ", Icon::ArrowUp),
+        ("bounce", "弾む", Icon::ArrowUp),
+        ("shake", "揺れる", Icon::Refresh),
+    ];
+    let mut grid = div().flex().flex_row().flex_wrap().gap(px(2.0)).w_full();
+    let label_w = 16.0_f32;
+    let cols = 2usize;
+    let cell_gap = 5.0_f32;
+    let per_cell = ((card_inner_w - cell_gap) / cols as f32).floor().max(70.0);
+    for (idx, (value, label, icon)) in options.iter().enumerate() {
+        let selected = if *value == "none" {
+            !is_set_or_live || current.is_empty() || current == "none"
+        } else {
+            is_set_or_live && current.eq_ignore_ascii_case(value)
+        };
+        let on_commit = Rc::clone(&callbacks.on_commit_ops);
+        let nid = edit_id.to_string();
+        let pname = prop_name.to_string();
+        let ref_val = value.to_string();
+        if *value == "none" {
+            grid = grid.child(widgets::pill_button(
+                format!("anim_preset:{}:{value}", node.id),
+                *label,
+                Some(*icon),
+                selected,
+                true,
+                false,
+                Some(cell_inner_width(card_inner_w, cols, cell_gap, idx)),
+                27.0,
+                11.0,
+                theme,
+                move |window, cx| {
+                    on_commit(
+                        vec![RewriteOp::RemoveNodeProp {
+                            node_id: nid.clone(),
+                            prop: pname.clone(),
+                        }],
+                        window,
+                        cx,
+                    );
+                },
+            ));
+        } else {
+            grid = grid.child(widgets::pill_button(
+                format!("anim_preset:{}:{value}", node.id),
+                *label,
+                Some(*icon),
+                selected,
+                true,
+                false,
+                Some(cell_inner_width(card_inner_w, cols, cell_gap, idx)),
+                27.0,
+                11.0,
+                theme,
+                move |window, cx| {
+                    on_commit(
+                        vec![RewriteOp::SetNodePropLiteral {
+                            node_id: nid.clone(),
+                            prop: pname.clone(),
+                            value: LiteralValue::Keyword(ref_val.clone()),
+                        }],
+                        window,
+                        cx,
+                    );
+                },
+            ));
+        }
+    }
+    let _ = label_w;
+    let _ = per_cell;
     grid.into_any_element()
 }
+
+fn cell_inner_width(card_inner_w: f32, cols: usize, gap: f32, _idx: usize) -> f32 {
+    ((card_inner_w - gap * (cols as f32 - 1.0)) / cols as f32).floor().max(58.0)
+}
+
 
 #[allow(clippy::too_many_arguments)]
 fn render_literal_color_editor(
@@ -2378,8 +2720,7 @@ fn render_dynamic_value_preview(
             .child(keyword_display_label(fonts::normalize_keyword(value)).to_string())
             .into_any_element(),
         ResolvedPropValue::Icon { name } => {
-            let ic = Icon::from_abstract_name(name)?;
-            lucide_icon(ic, 14.0, theme.text_primary).into_any_element()
+            catalog_icon(name, 14.0, theme.text_primary).into_any_element()
         }
     };
 
@@ -2733,7 +3074,39 @@ pub fn collect_inspector_input_specs(
                         max_lines: 1,
                     });
                 }
-                "size" | "padding" | "gap" | "radius" | "width" | "height" => {
+                "icon" => {
+                    if ui_state.icon_menu_open_key.as_deref()
+                        == Some(format!("{}:{}", node.id, slot.name).as_str())
+                    {
+                        specs.push(InspectorInputSpec {
+                            key: format!("icon_search:{}:{}", node.id, slot.name),
+                            initial_value: String::new(),
+                            placeholder: "アイコンを検索".to_string(),
+                            monospace: false,
+                            align_right: false,
+                            sync_from_external: false,
+                            multiline: false,
+                            max_lines: 1,
+                        });
+                    }
+                }
+                "duration" | "delay" => {
+                    let val_str = match &effective {
+                        ResolvedPropValue::Number { value } => format_number(*value),
+                        _ => "0".to_string(),
+                    };
+                    specs.push(InspectorInputSpec {
+                        key: format!("num:{}:{}", node.id, slot.name),
+                        initial_value: if is_set_or_live { val_str } else { String::new() },
+                        placeholder: if slot.name == "duration" { "340".to_string() } else { "0".to_string() },
+                        monospace: true,
+                        align_right: true,
+                        sync_from_external: true,
+                        multiline: false,
+                        max_lines: 1,
+                    });
+                }
+                "size" | "padding" | "margin" | "gap" | "radius" | "width" | "height" => {
                     let val_str = match &effective {
                         ResolvedPropValue::Number { value } => format_number(*value),
                         _ => "0".to_string(),
@@ -2913,7 +3286,9 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
                 0.0
             },
         },
-        "gap" | "radius" | "width" | "height" => ResolvedPropValue::Number { value: 0.0 },
+        "margin" | "gap" | "radius" | "width" | "height" => {
+            ResolvedPropValue::Number { value: 0.0 }
+        }
         "align" => ResolvedPropValue::Keyword {
             value: if kind == "text-field" {
                 "leading".to_string()
@@ -2923,6 +3298,17 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
         },
         "icon" => ResolvedPropValue::Icon {
             name: String::new(),
+        },
+        "animate" => ResolvedPropValue::Keyword {
+            value: "none".to_string(),
+        },
+        "duration" => ResolvedPropValue::Number { value: 340.0 },
+        "delay" => ResolvedPropValue::Number { value: 0.0 },
+        "easing" => ResolvedPropValue::Keyword {
+            value: "ease-out".to_string(),
+        },
+        "loop" => ResolvedPropValue::Keyword {
+            value: "once".to_string(),
         },
         "color" => ResolvedPropValue::Color {
             light: "#0F172A".to_string(),
@@ -2945,11 +3331,17 @@ fn standard_category_props(kind: &str, category: InspectorCategory) -> &'static 
         ("text-field", InspectorCategory::Text) => &["placeholder", "font", "weight", "size", "align"],
         ("text" | "button" | "text-field", InspectorCategory::Color) => &["color", "bg"],
         ("vstack" | "hstack" | "box", InspectorCategory::Color) => &["bg"],
-        ("vstack" | "hstack", InspectorCategory::Spacing) => &["gap", "padding", "align"],
-        ("box", InspectorCategory::Spacing) => &["padding", "align"],
-        ("text" | "button" | "text-field", InspectorCategory::Spacing) => &["padding"],
-        ("text" | "button" | "text-field" | "vstack" | "hstack" | "box", InspectorCategory::Size) => {
-            &["radius", "width", "height"]
+        ("vstack" | "hstack", InspectorCategory::Layout) => {
+            &["gap", "padding", "margin", "align", "radius", "width", "height"]
+        }
+        ("box", InspectorCategory::Layout) => {
+            &["padding", "margin", "align", "radius", "width", "height"]
+        }
+        ("text" | "button" | "text-field", InspectorCategory::Layout) => {
+            &["padding", "margin", "radius", "width", "height"]
+        }
+        ("vstack" | "hstack" | "box" | "text" | "button" | "text-field", InspectorCategory::Motion) => {
+            &["animate", "duration", "delay", "easing", "loop"]
         }
         _ => &[],
     }
@@ -3056,7 +3448,8 @@ fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "color" => "文字色",
         "bg" => "背景色",
         "icon" => "アイコン",
-        "padding" => "内側余白",
+        "padding" => "パディング",
+        "margin" => "マージン",
         "gap" => "要素間隔",
         "radius" => "角丸",
         "width" => "幅",
@@ -3074,6 +3467,11 @@ fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "value" => "テキスト",
         "on-tap" => "タップ時の動作",
         "on-submit" => "送信時の動作",
+        "animate" => "アニメーション",
+        "duration" => "時間",
+        "delay" => "開始まで",
+        "loop" => "繰り返し",
+        "easing" => "動きの緩急",
         other => other,
     }
 }
@@ -3085,6 +3483,23 @@ fn keyword_display_label(keyword: &str) -> &str {
         "trailing" => "右揃え",
         "top" => "上揃え",
         "bottom" => "下揃え",
+        "once" => "1回",
+        "infinite" => "繰り返す",
+        "alternate" => "往復",
+        "linear" => "一定",
+        "ease-in" => "ゆっくり開始",
+        "ease-out" => "ゆっくり停止",
+        "ease-in-out" => "なめらか",
+        "spring" => "バネ",
+        "fade-in" => "フェードイン",
+        "slide-up" => "下から",
+        "slide-down" => "上から",
+        "slide-left" => "右から",
+        "slide-right" => "左から",
+        "pulse" => "脈動",
+        "float" => "ふわふわ",
+        "bounce" => "弾む",
+        "shake" => "揺れる",
         "top-leading" => "左上",
         "top-trailing" => "右上",
         "bottom-leading" => "左下",
@@ -3096,9 +3511,11 @@ fn keyword_display_label(keyword: &str) -> &str {
 fn slider_range(prop_name: &str) -> (f64, f64) {
     match prop_name {
         "size" => (8.0, 72.0),
-        "padding" | "gap" => (0.0, 64.0),
+        "padding" | "margin" | "gap" => (0.0, 64.0),
         "radius" => (0.0, 40.0),
         "width" | "height" => (0.0, 400.0),
+        "duration" => (80.0, 3000.0),
+        "delay" => (0.0, 1500.0),
         _ => (0.0, 100.0),
     }
 }
@@ -3125,7 +3542,7 @@ fn align_options(kind: &str) -> &'static [&'static str] {
 fn suggested_token_category(prop_name: &str, tokens: &TokensSnapshot) -> Option<TokenCategory> {
     match prop_name {
         "bg" | "color" if !tokens.colors.is_empty() => Some(TokenCategory::Color),
-        "padding" | "gap" if !tokens.spaces.is_empty() => Some(TokenCategory::Space),
+        "padding" | "margin" | "gap" if !tokens.spaces.is_empty() => Some(TokenCategory::Space),
         "radius" if !tokens.radii.is_empty() => Some(TokenCategory::Radius),
         _ => None,
     }
@@ -3208,16 +3625,10 @@ mod tests {
         );
         assert!(color_slots.iter().all(|s| s.prop.is_none()));
 
-        let spacing_slots = category_prop_slots(&node, InspectorCategory::Spacing);
+        let layout_slots = category_prop_slots(&node, InspectorCategory::Layout);
         assert_eq!(
-            spacing_slots.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["padding"]
-        );
-
-        let size_slots = category_prop_slots(&node, InspectorCategory::Size);
-        assert_eq!(
-            size_slots.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["radius", "width", "height"]
+            layout_slots.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["padding", "margin", "radius", "width", "height"]
         );
     }
 
@@ -3229,8 +3640,8 @@ mod tests {
             [
                 InspectorCategory::Text,
                 InspectorCategory::Color,
-                InspectorCategory::Spacing,
-                InspectorCategory::Size,
+                InspectorCategory::Layout,
+                InspectorCategory::Motion,
             ]
         );
 
@@ -3242,8 +3653,8 @@ mod tests {
                 InspectorCategory::for_kind(kind),
                 &[
                     InspectorCategory::Color,
-                    InspectorCategory::Spacing,
-                    InspectorCategory::Size,
+                    InspectorCategory::Layout,
+                    InspectorCategory::Motion,
                 ]
             );
         }
@@ -3271,11 +3682,11 @@ mod tests {
         state.on_selection_changed(Some(&vstack), None);
         assert_eq!(state.active_category, InspectorCategory::Color);
 
-        // Switching to Spacing persists across container and text nodes.
-        state.set_category(InspectorCategory::Spacing);
+        // Switching to Layout persists across container and text nodes.
+        state.set_category(InspectorCategory::Layout);
         let text = sample_node("text", Vec::new());
         state.on_selection_changed(Some(&text), None);
-        assert_eq!(state.active_category, InspectorCategory::Spacing);
+        assert_eq!(state.active_category, InspectorCategory::Layout);
     }
 
     #[test]
@@ -3380,7 +3791,7 @@ mod tests {
         client.selected_node_id = Some("sample_box".to_string());
 
         let mut ui = InspectorUiState::default();
-        ui.set_category(InspectorCategory::Size);
+        ui.set_category(InspectorCategory::Layout);
         let specs = collect_inspector_input_specs(&client, &ui, true);
 
         let radius = specs
@@ -3398,15 +3809,21 @@ mod tests {
         assert_eq!(width.placeholder, "自動");
         assert!(!width.monospace);
 
-        ui.set_category(InspectorCategory::Spacing);
-        let spacing_specs = collect_inspector_input_specs(&client, &ui, true);
-        let padding = spacing_specs
+        let padding = specs
             .iter()
             .find(|s| s.key == "num:sample_box:padding")
             .expect("unset padding spec");
         assert_eq!(padding.initial_value, "");
         assert_eq!(padding.placeholder, "自動");
         assert!(!padding.monospace);
+
+        let margin = specs
+            .iter()
+            .find(|s| s.key == "num:sample_box:margin")
+            .expect("unset margin spec");
+        assert_eq!(margin.initial_value, "");
+        assert_eq!(margin.placeholder, "自動");
+        assert!(!margin.monospace);
     }
 
     #[test]
@@ -3433,9 +3850,8 @@ mod tests {
         };
 
         assert!(category_prop_slots(&for_node, InspectorCategory::Text).is_empty());
-        assert!(category_prop_slots(&for_node, InspectorCategory::Spacing).is_empty());
+        assert!(category_prop_slots(&for_node, InspectorCategory::Layout).is_empty());
         assert!(category_prop_slots(&for_node, InspectorCategory::Color).is_empty());
-        assert!(category_prop_slots(&for_node, InspectorCategory::Size).is_empty());
 
         let mut flat = Vec::new();
         flatten_nodes(&for_node, &mut flat);
@@ -3501,7 +3917,7 @@ mod tests {
         client.selected_node_id = Some("task_row#2".to_string());
 
         let mut ui = InspectorUiState::default();
-        ui.set_category(InspectorCategory::Size);
+        ui.set_category(InspectorCategory::Layout);
         let specs = collect_inspector_input_specs(&client, &ui, false);
         let radius = specs
             .iter()
@@ -3567,18 +3983,21 @@ mod tests {
         });
 
         let mut ui = InspectorUiState::default();
-        ui.set_category(InspectorCategory::Size);
+        ui.set_category(InspectorCategory::Layout);
 
-        // Selecting root hides width and height while keeping radius.
+        // Selecting root hides width and height while keeping layout spacing and radius.
         client.selected_node_id = Some("home".to_string());
         let root_node = client.selected_node().expect("root selected");
         assert!(client.is_root_node(&root_node.id));
         let root_slot_names: Vec<String> =
-            category_prop_slots_for_node(root_node, InspectorCategory::Size, true)
+            category_prop_slots_for_node(root_node, InspectorCategory::Layout, true)
                 .into_iter()
                 .map(|s| s.name)
                 .collect();
-        assert_eq!(root_slot_names, vec!["radius"]);
+        assert_eq!(
+            root_slot_names,
+            vec!["gap", "padding", "margin", "align", "radius"]
+        );
 
         let root_specs = collect_inspector_input_specs(&client, &ui, false);
         assert!(root_specs.iter().any(|s| s.key == "num:home:radius"));
@@ -3679,4 +4098,18 @@ mod tests {
                 .any(|s| s.key == "hex:detach_color:sample_button:bg")
         );
     }
+    #[test]
+    fn motion_category_slots_and_icon_search_inputs_work() {
+        let node = sample_node("text", Vec::new());
+        let motion: Vec<String> = category_prop_slots(&node, InspectorCategory::Motion)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(motion, vec!["animate", "duration", "delay", "easing", "loop"]);
+        assert_eq!(InspectorCategory::parse("motion"), Some(InspectorCategory::Motion));
+        assert_eq!(InspectorCategory::parse("動き"), Some(InspectorCategory::Motion));
+        assert_eq!(InspectorCategory::for_prop("text", "duration"), InspectorCategory::Motion);
+        assert_eq!(InspectorCategory::for_prop("button", "easing"), InspectorCategory::Motion);
+    }
+
 }

@@ -58,6 +58,7 @@ Key GPUI Studio capabilities:
 
 - Switch between Run Mode and Edit Mode by holding `Option`, pressing `Cmd+E`, clicking the corner HUD pill, or right-clicking any canvas element and choosing Edit
 - Inspect via a draggable floating popover beside the selected element, switchable to an inset side panel docked inside the window without changing the window size
+- Search and place from the bundled Lucide icon catalog (1,848 icons with Japanese keyword search) plus build reusable motion presets: `:animate`, `:duration`, `:delay`, `:loop`, and `:easing`
 - Edit typography and colors live at 60fps across preset and custom OS fonts, weights, sizes, abstract `:icon/*` icons, and theme tokens showing active `Light`/`Dark` mode and affected usage count
 - Edit layouts visually: drag on-canvas container `:padding` and `:gap` handles, toggle `vstack` and `hstack` axes, and drag-and-drop nodes to reorder or move across stacks with safety checks
 - Stream live `PreviewPatch` updates at 60fps to connected iOS and Android devices while holding a drag lock that defers concurrent AI edits until release

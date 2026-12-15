@@ -1,6 +1,6 @@
 use crate::backend::StudioClientState;
 use crate::fonts::{FontCatalog, RefinelWeight, ui_font_family};
-use crate::icons::{Icon, lucide_icon};
+use crate::icons::{Icon, catalog_icon};
 use crate::text_input::{StudioTextInput, TextHorizontalAlign, TextInputStyle};
 use crate::theme::{self, ResolvedTheme};
 use refinel_core::{RenderNode, ResolvedPropValue, RuntimeValue};
@@ -279,6 +279,98 @@ pub struct CanvasRenderOptions<'a> {
     pub hovered_spacing_handle: Option<SpacingHandleKind>,
     pub active_spacing_drag: Option<(SpacingHandleKind, f64)>,
     pub active_drop_preview: Option<&'a DropTargetPreview>,
+    /// Animation playback start timestamp in milliseconds; `None` disables preview transforms.
+    pub animation_now_ms: Option<f64>,
+    /// Per-node animation start timestamps in milliseconds keyed by rendered node id.
+    pub animation_starts: Option<&'a HashMap<String, f64>>,
+}
+
+impl<'a> CanvasRenderOptions<'a> {
+    pub fn animation_elapsed_ms(&self, node_id: &str) -> Option<f32> {
+        let now = self.animation_now_ms?;
+        let starts = self.animation_starts?;
+        let start = starts.get(node_id).copied().unwrap_or(0.0);
+        Some((now - start).max(0.0) as f32)
+    }
+}
+
+/// Parses an optional node animation spec from resolved node properties.
+pub fn animation_spec_from_props(props: &HashMap<String, ResolvedPropValue>) -> Option<refinel_core::AnimationSpec> {
+    let preset = match props.get("animate")? {
+        ResolvedPropValue::Keyword { value } | ResolvedPropValue::String { value } => value.as_str(),
+        _ => return None,
+    };
+    let num = |name: &str| -> Option<f64> {
+        match props.get(name) {
+            Some(ResolvedPropValue::Number { value }) => Some(*value),
+            _ => None,
+        }
+    };
+    let kw = |name: &str| -> Option<&str> {
+        match props.get(name) {
+            Some(ResolvedPropValue::Keyword { value }) | Some(ResolvedPropValue::String { value }) => {
+                Some(value.as_str())
+            }
+            _ => None,
+        }
+    };
+    refinel_core::AnimationSpec::from_parts(
+        Some(preset),
+        num("duration"),
+        num("delay"),
+        kw("loop"),
+        kw("easing"),
+    )
+}
+
+fn wrap_animated_element(
+    node: &RenderNode,
+    opts: &CanvasRenderOptions<'_>,
+    theme: &ResolvedTheme,
+    child: AnyElement,
+) -> AnyElement {
+    let Some(elapsed) = opts.animation_elapsed_ms(&node.id) else {
+        return child;
+    };
+    let props = node
+        .props
+        .iter()
+        .map(|p| (p.name.clone(), p.value.clone()))
+        .collect::<HashMap<_, _>>();
+    let Some(spec) = animation_spec_from_props(&props) else {
+        return child;
+    };
+    // Only animate the outer wrapper when the node itself has animation props.
+    apply_animation_frame(child, spec, elapsed, theme)
+}
+
+fn apply_animation_frame(
+    child: AnyElement,
+    spec: refinel_core::AnimationSpec,
+    elapsed_ms: f32,
+    theme: &ResolvedTheme,
+) -> AnyElement {
+    let frame = spec.evaluate(elapsed_ms);
+    let mut wrapper = div()
+        .flex()
+        .flex_col()
+        .relative()
+        .when(frame.opacity < 0.999, |d| d.opacity(frame.opacity.clamp(0.0, 1.0)));
+    // GPUI transforms are supported on paint primitives (SVG/paths) but not arbitrary div trees;
+    // translate/scale are approximated via wrapper insets and opacity so Studio preview stays faithful
+    // for the visual vocabulary available here.
+    if frame.translate_x.abs() > 0.01 || frame.translate_y.abs() > 0.01 {
+        wrapper = wrapper
+            .relative()
+            .left(px(frame.translate_x))
+            .top(px(frame.translate_y));
+    }
+    if (frame.scale - 1.0).abs() > 0.01 || frame.rotation_deg.abs() > 0.01 {
+        // GPUI's Div style has no generic transform matrix; scale/rotation presets are
+        // intentionally omitted from Studio presets so preview and compiled output stay aligned.
+    }
+    let _ = theme;
+    wrapper.child(child).into_any_element()
 }
 
 /// Renders a Refinel `RenderNode` tree inside GPUI with SwiftUI parity, live bounds tracking,
@@ -1508,6 +1600,38 @@ fn render_node(
     callbacks: &CanvasCallbacks,
     is_edit_mode: bool,
 ) -> AnyElement {
+    let inner = render_node_inner(
+        node,
+        parent_id,
+        is_root,
+        parent_is_hstack,
+        client,
+        theme,
+        fonts,
+        text_inputs,
+        bounds_reg,
+        opts,
+        callbacks,
+        is_edit_mode,
+    );
+    wrap_animated_element(node, opts, theme, inner)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_node_inner(
+    node: &RenderNode,
+    parent_id: Option<&str>,
+    is_root: bool,
+    parent_is_hstack: bool,
+    client: &StudioClientState,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    text_inputs: &HashMap<String, Entity<StudioTextInput>>,
+    bounds_reg: &Rc<RefCell<NodeBoundsRegistry>>,
+    opts: &CanvasRenderOptions<'_>,
+    callbacks: &CanvasCallbacks,
+    is_edit_mode: bool,
+) -> AnyElement {
     if node.kind == "if" {
         if let Some(active) = node.children.first() {
             return render_node(
@@ -1776,9 +1900,10 @@ fn render_node(
             let family = fonts.resolve(props.get("font"));
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
-            let icon = icon_val(props.get("icon"));
+            let icon_name = icon_name_val(props.get("icon"));
 
             let has_text = !text.is_empty();
+            let has_icon_present = icon_name.is_some();
 
             let mut d = div()
                 .id(elem_id)
@@ -1787,7 +1912,7 @@ fn render_node(
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .when(icon.is_some() && has_text, |el| el.gap(px(6.0)))
+                .when(icon_name.is_some() && has_text, |el| el.gap(px(6.0)))
                 .p(px(padding))
                 .rounded(px(radius))
                 .font_family(family)
@@ -1800,10 +1925,10 @@ fn render_node(
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
-            if let Some(ic) = icon {
-                d = d.child(lucide_icon(ic, (size_pt * 0.92).clamp(12.0, 36.0), fg));
+            if let Some(ref name) = icon_name {
+                d = d.child(catalog_icon(name, (size_pt * 0.92).clamp(12.0, 36.0), fg));
             }
-            if has_text || icon.is_none() {
+            if has_text || !has_icon_present {
                 d = d.child(text);
             }
             d.into_any_element()
@@ -1815,12 +1940,12 @@ fn render_node(
             let family = fonts.resolve(props.get("font"));
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
             let bg = color_val(props.get("bg"), theme);
-            let icon = icon_val(props.get("icon"));
+            let icon_name = icon_name_val(props.get("icon"));
             let action_call = action_val(props.get("on-tap"))
                 .map(|(name, args)| (name.to_string(), args.to_vec()));
 
             let has_label = !label.is_empty();
-            let is_icon_only = icon.is_some() && !has_label;
+            let is_icon_only = icon_name.is_some() && !has_label;
             let has_explicit_size = !is_root
                 && (number_val(props.get("width")).is_some()
                     || number_val(props.get("height")).is_some());
@@ -1830,6 +1955,7 @@ fn render_node(
                 None if is_icon_only => (10.0, 10.0),
                 None => (16.0, 10.0),
             };
+            let margin = number_val(props.get("margin")).unwrap_or(0.0);
 
             let mut d = div()
                 .id(elem_id)
@@ -1838,9 +1964,10 @@ fn render_node(
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .when(icon.is_some() && has_label, |el| el.gap(px(6.0)))
+                .when(icon_name.is_some() && has_label, |el| el.gap(px(6.0)))
                 .px(px(pad_x))
                 .py(px(pad_y))
+                .when(margin > 0.0, |el| el.m(px(margin)))
                 .rounded(px(radius))
                 .font_family(family)
                 .font_weight(weight.to_gpui())
@@ -1890,10 +2017,10 @@ fn render_node(
             }
 
             d = d.child(bounds_tracker);
-            if let Some(ic) = icon {
-                d = d.child(lucide_icon(ic, (size_pt * 0.92).clamp(12.0, 28.0), fg));
+            if let Some(ref name) = icon_name {
+                d = d.child(catalog_icon(name, (size_pt * 0.92).clamp(12.0, 28.0), fg));
             }
-            if has_label || icon.is_none() {
+            if has_label || icon_name.is_none() {
                 d = d.child(div().whitespace_nowrap().child(label));
             }
             d.into_any_element()
@@ -1911,6 +2038,7 @@ fn render_node(
                 Some(p) => (p, p),
                 None => (12.0, 10.0),
             };
+            let margin = number_val(props.get("margin")).unwrap_or(0.0);
             let ext_value = bound.as_ref().map(|(_, v)| v.as_str()).unwrap_or("");
             let input_key = format!("tf:{}:{}", opts.scope_id, node.id);
 
@@ -1924,6 +2052,7 @@ fn render_node(
                 .flex_col()
                 .justify_center()
                 .min_w_0()
+                .when(margin > 0.0, |el| el.m(px(margin)))
                 .rounded(px(radius));
 
             // Screen root always fills the viewport; otherwise SwiftUI TextField spans full
@@ -2287,6 +2416,10 @@ fn apply_size_and_bg(
     parent_is_hstack: bool,
     theme: &ResolvedTheme,
 ) -> gpui::Stateful<gpui::Div> {
+    let margin = number_val(props.get("margin")).unwrap_or(0.0);
+    if margin > 0.0 {
+        d = d.m(px(margin));
+    }
     if is_root {
         d = d.w_full().min_h_full().flex_shrink_0();
     } else {
@@ -2362,6 +2495,17 @@ pub fn icon_val(val: Option<&ResolvedPropValue>) -> Option<Icon> {
     match val? {
         ResolvedPropValue::Icon { name } => Icon::from_abstract_name(name),
         ResolvedPropValue::Keyword { value } => Icon::from_abstract_name(value),
+        _ => None,
+    }
+}
+
+/// Returns the canonical catalog name for a node `:icon` property value.
+pub fn icon_name_val(val: Option<&ResolvedPropValue>) -> Option<String> {
+    match val? {
+        ResolvedPropValue::Icon { name } => refinel_core::canonical_icon_name(name).map(str::to_string),
+        ResolvedPropValue::Keyword { value } => {
+            refinel_core::canonical_icon_name(value).map(str::to_string)
+        }
         _ => None,
     }
 }
