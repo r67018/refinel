@@ -18,6 +18,16 @@ Refinel の機能実装・修正後に実行するテストと画面確認の標
 - スクリーンショットを撮影できなかった、または画像を確認できなかった場合は成功とみなさず、原因を明記して報告する
 - テスト用の JSON スクリプトやスクリーンショット画像は `/tmp` 配下に出力し、リポジトリ内に一時ファイルを残さない
 
+## ビルド環境の分離
+
+worktree を並列に開発・検証するため、Cargo のビルド成果物とロックを worktree ごとに分ける。
+
+- Cargo は worktree のルートで `nix develop --command cargo` により実行し、既定の `<worktree>/target` を使う。`CARGO_TARGET_DIR` をメインの worktree や別の worktree の `target` に向けない。
+- `CARGO_HOME` も切り替えない。既定の `$HOME/.cargo` を使い、コマンドごとに `/tmp/cargo-home` などを指定して同じ target の成果物を作り直さない。
+- worktree ごとに target が独立しているため、別 worktree のテストや検証は同時に実行してよい。同じ worktree 内では Cargo が自動的に直列化する。
+- `Blocking waiting for file lock on build directory` が出た場合は、`lsof <worktree>/target/debug/.cargo-lock` でロック保持者とその作業ディレクトリを確認する。別の worktree のプロセスが保持しているなら共有 target を使っていないか確認して直す。他のセッションのプロセスは勝手に停止しない。
+- Studio を手動起動する場合もその worktree の target を使う。共有の `CARGO_TARGET_DIR` が設定されている場合は解除してから `./scripts/dev-studio.sh studio <file> --port 4190` を実行する。
+
 ## 1. 自動テストと静的チェック
 
 `cargo` コマンドは必ずリポジトリルートで `nix develop --command` を付けて実行する。devShell が `rustc`、`cargo`、`rustfmt`、`clippy` を提供する。

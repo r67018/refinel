@@ -69,9 +69,9 @@ SCRIPT_SRC="$2"
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
   if command -v nix >/dev/null 2>&1; then
-    (cd "$REPO_ROOT" && nix develop --command cargo build -p refinel-cli)
+    (cd "$REPO_ROOT" && CARGO_TARGET_DIR="$REPO_ROOT/target" CARGO_HOME="$HOME/.cargo" nix develop --command cargo build -p refinel-cli)
   elif command -v cargo >/dev/null 2>&1; then
-    (cd "$REPO_ROOT" && cargo build -p refinel-cli)
+    (cd "$REPO_ROOT" && CARGO_TARGET_DIR="$REPO_ROOT/target" CARGO_HOME="$HOME/.cargo" cargo build -p refinel-cli)
   else
     echo "error: neither nix nor cargo found in PATH" >&2
     exit 1
