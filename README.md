@@ -26,13 +26,15 @@ Direct-editable app development platform built around a single OS-agnostic S-exp
 - Swift 6 and Xcode for macOS and iOS Simulator builds
 - Android Studio or Gradle with JDK 17 for building `android/RefinelDevKit`
 
+Rust のコマンドはリポジトリルートで `nix develop --command cargo ...` として devShell 経由で実行する。direnv を導入している場合は `.envrc` により devShell が自動で読み込まれる。
+
 ## Quick Start
 
 ### 1. Verify the example source
 
 ```sh
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- verify examples/counter.rfl
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- verify examples/counter.rfl --target web
+nix develop --command cargo run -p refinel-cli -- verify examples/counter.rfl
+nix develop --command cargo run -p refinel-cli -- verify examples/counter.rfl --target web
 ```
 
 Pass `--target` with `swiftui`, `web`, `compose`, `winui3`, or `gtk4` to enforce target-specific capability support. Add `--json` for machine-readable diagnostics.
@@ -42,8 +44,8 @@ Pass `--target` with `swiftui`, `web`, `compose`, `winui3`, or `gtk4` to enforce
 Start GPUI Dev Studio with an in-process zero-hop `DevSession` plus live WebSocket and MCP HTTP endpoints in one command, or pass `--ws-url` to attach to an existing server:
 
 ```sh
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- studio examples/counter.rfl --port 4190
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- studio --ws-url ws://127.0.0.1:4190/ws
+nix develop --command cargo run -p refinel-cli -- studio examples/counter.rfl --port 4190
+nix develop --command cargo run -p refinel-cli -- studio --ws-url ws://127.0.0.1:4190/ws
 ```
 
 `refinel preview` and `refinel gui` are aliases for `refinel studio`. Endpoints exposed while running:
@@ -66,7 +68,7 @@ Key GPUI Studio capabilities:
 ### 3. Run a headless dev server
 
 ```sh
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- dev examples/counter.rfl --port 4190
+nix develop --command cargo run -p refinel-cli -- dev examples/counter.rfl --port 4190
 ```
 
 ### 4. Connect mobile thin runtimes
@@ -87,7 +89,7 @@ Android Jetpack Compose runtime in `android/RefinelDevKit`:
 ### 5. Connect an external AI client via stdio MCP
 
 ```sh
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- mcp --server http://127.0.0.1:4190
+nix develop --command cargo run -p refinel-cli -- mcp --server http://127.0.0.1:4190
 ```
 
 Pass `--file examples/counter.rfl` instead of `--server` to run stdio MCP directly against a file without a separate server.
@@ -97,11 +99,11 @@ Pass `--file examples/counter.rfl` instead of `--server` to run stdio MCP direct
 Supported `--target` values are `swiftui`, `web`, `compose`, `winui3`, and `gtk4`. Abstract `:icon/<name>` references compile to native platform icons on every target with zero bundled font or icon files.
 
 ```sh
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- compile examples/counter.rfl --target swiftui --out swift/CounterRelease/Sources/CounterApp
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- compile examples/counter.rfl --target web --out dist/web
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- compile examples/counter.rfl --target compose --out dist/compose
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- compile examples/counter.rfl --target winui3 --out dist/winui3
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- compile examples/counter.rfl --target gtk4 --out dist/gtk4
+nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target swiftui --out swift/CounterRelease/Sources/CounterApp
+nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target web --out dist/web
+nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target compose --out dist/compose
+nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target winui3 --out dist/winui3
+nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target gtk4 --out dist/gtk4
 ```
 
 Build the generated zero-dependency SwiftUI package for macOS and iOS Simulator:
@@ -128,9 +130,9 @@ xcodebuild -scheme CounterRelease -destination 'generic/platform=iOS Simulator' 
 ## Verification Commands
 
 ```sh
-nix shell nixpkgs#rustc nixpkgs#cargo nixpkgs#clippy --command cargo clippy --workspace --all-targets -- -D warnings
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo build --workspace
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo test --workspace
+nix develop --command cargo clippy --workspace --all-targets -- -D warnings
+nix develop --command cargo build --workspace
+nix develop --command cargo test --workspace
 cd swift/RefinelDevKit && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors
 cd swift/RefinelDevKit && xcodebuild -scheme RefinelDevKit -destination 'generic/platform=iOS Simulator' build OTHER_SWIFT_FLAGS="-warnings-as-errors"
 cd swift/CounterRelease && swift build -Xswiftc -warnings-as-errors

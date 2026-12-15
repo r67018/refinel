@@ -20,21 +20,21 @@ Refinel の機能実装・修正後に実行するテストと画面確認の標
 
 ## 1. 自動テストと静的チェック
 
-`cargo` が `PATH` にある場合はそのまま実行し、ない場合は `nix shell nixpkgs#rustc nixpkgs#cargo nixpkgs#clippy --command ...` または `nix develop --command ...` を使う。
+`cargo` コマンドは必ずリポジトリルートで `nix develop --command` を付けて実行する。devShell が `rustc`、`cargo`、`rustfmt`、`clippy` を提供する。
 
 ### Rust ワークスペース `crates/*`
 
 ```sh
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build --workspace
-cargo test --workspace
+nix develop --command cargo clippy --workspace --all-targets -- -D warnings
+nix develop --command cargo build --workspace
+nix develop --command cargo test --workspace
 ```
 
 ### `.rfl` サンプルと CLI 検証
 
 ```sh
-cargo run -p refinel-cli -- verify examples/counter.rfl
-cargo run -p refinel-cli -- verify examples/tasks.rfl
+nix develop --command cargo run -p refinel-cli -- verify examples/counter.rfl
+nix develop --command cargo run -p refinel-cli -- verify examples/tasks.rfl
 ```
 
 ターゲット固有の変更時は `--target <swiftui|web|compose|winui3|gtk4>` と `compile` の出力確認も行う。
@@ -123,7 +123,7 @@ swift scripts/ui_test_capture.swift --pid "$APP_PID" --out /tmp/refinel-ui-test/
 1. `/tmp` 配下にコンパイルする。
 
 ```sh
-cargo run -p refinel-cli -- compile examples/counter.rfl --target web --out /tmp/refinel-web-test
+nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target web --out /tmp/refinel-web-test
 ```
 
 2. ローカル HTTP サーバまたは直接ファイル経由でブラウザに開き、スクリーンショットを撮影して確認する。

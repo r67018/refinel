@@ -26,12 +26,12 @@ fi
 
 if [[ -n "${DEV_STUDIO_CARGO:-}" ]]; then
   read -r -a CARGO <<< "$DEV_STUDIO_CARGO"
+elif command -v nix >/dev/null 2>&1; then
+  CARGO=(nix develop --command cargo)
 elif command -v cargo >/dev/null 2>&1; then
   CARGO=(cargo)
-elif command -v nix >/dev/null 2>&1; then
-  CARGO=(nix shell nixpkgs#rustc nixpkgs#cargo --command cargo)
 else
-  echo "Neither cargo nor nix found in PATH." >&2
+  echo "Neither nix nor cargo found in PATH." >&2
   exit 1
 fi
 

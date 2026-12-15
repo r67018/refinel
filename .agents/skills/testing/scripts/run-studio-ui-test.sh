@@ -68,12 +68,12 @@ SCRIPT_SRC="$2"
 [[ -f "$SCRIPT_SRC" ]] || { echo "error: script file not found: $SCRIPT_SRC" >&2; exit 1; }
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
-  if command -v cargo >/dev/null 2>&1; then
+  if command -v nix >/dev/null 2>&1; then
+    (cd "$REPO_ROOT" && nix develop --command cargo build -p refinel-cli)
+  elif command -v cargo >/dev/null 2>&1; then
     (cd "$REPO_ROOT" && cargo build -p refinel-cli)
-  elif command -v nix >/dev/null 2>&1; then
-    (cd "$REPO_ROOT" && nix shell nixpkgs#rustc nixpkgs#cargo --command cargo build -p refinel-cli)
   else
-    echo "error: neither cargo nor nix found in PATH" >&2
+    echo "error: neither nix nor cargo found in PATH" >&2
     exit 1
   fi
 fi
