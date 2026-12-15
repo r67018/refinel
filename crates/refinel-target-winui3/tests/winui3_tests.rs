@@ -597,7 +597,8 @@ fn compile_winui3_supports_http_capabilities() {
 (app NetApp
   (capabilities
     (use http/get)
-    (use http/post))
+    (use http/post)
+    (use http/post-json))
   (fn error-message [error HttpError] :string
     (match error
       (case HttpError/InvalidUrl "invalid")
@@ -620,6 +621,27 @@ fn compile_winui3_supports_http_capabilities() {
           (set! status (. response status)))
         (case (err error)
           (set! payload (error-message error)))))
+    (action load-with-headers []
+      (match (http/get "https://example.com/auth"
+               [(HttpHeader :name "Accept" :value "application/json")])
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! payload (error-message error)))))
+    (action save-with-headers []
+      (match (http/post "https://example.com/auth" payload
+               [(HttpHeader :name "Authorization" :value "Bearer token")])
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! payload (error-message error)))))
+    (action save-json []
+      (match (http/post-json "https://example.com/data" "{\"done\":true}"
+               [(HttpHeader :name "Authorization" :value "Bearer token")])
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! payload (error-message error)))))
     (view
       (vstack :id "root"
         (text :id "status" :value (str status))
@@ -630,7 +652,11 @@ fn compile_winui3_supports_http_capabilities() {
     let bundle = compile_winui3(&app).expect("compile http app for winui3");
     assert_eq!(
         bundle.permissions,
-        vec!["http/get".to_string(), "http/post".to_string()]
+        vec![
+            "http/get".to_string(),
+            "http/post".to_string(),
+            "http/post-json".to_string()
+        ]
     );
     let caps = &bundle.files["RefinelCapabilities.cs"];
     assert!(caps.contains("using System.Threading.Tasks;"));
@@ -638,6 +664,12 @@ fn compile_winui3_supports_http_capabilities() {
     assert!(caps.contains("System.Net.Http.HttpClient"));
     assert!(caps.contains("GetAsync(string urlText)"));
     assert!(caps.contains("PostAsync(string urlText, string body)"));
+    assert!(caps.contains("PostJsonAsync(string urlText, string body)"));
+    assert!(caps.contains("System.Collections.Generic.List<HttpHeader> headers"));
+    assert!(caps.contains("private static void ApplyHeaders("));
+    assert!(caps.contains("new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, uri)"));
+    assert!(caps.contains("System.Net.Http.HttpMethod.Post, uri"));
+    assert!(caps.contains("MediaTypeHeaderValue.Parse(header.Value)"));
     assert!(caps.contains("new HttpError.InvalidUrl()"));
     assert!(caps.contains("new HttpError.RequestFailed(error.Message)"));
     assert!(caps.contains("new RefinelResult<HttpResponse, HttpError>.Ok("));
@@ -655,4 +687,7 @@ fn compile_winui3_supports_http_capabilities() {
     assert!(cs.contains("SaveAsync()"));
     assert!(cs.contains("await RefinelHttp.GetAsync(\"https://example.com/data\")"));
     assert!(cs.contains("await RefinelHttp.PostAsync(\"https://example.com/data\", _payload)"));
+    assert!(cs.contains("await RefinelHttp.GetAsync(\"https://example.com/auth\","));
+    assert!(cs.contains("await RefinelHttp.PostAsync(\"https://example.com/auth\", _payload,"));
+    assert!(cs.contains("await RefinelHttp.PostJsonAsync(\"https://example.com/data\", \"{\\\"done\\\":true}\","));
 }

@@ -1108,7 +1108,8 @@ fn compile_web_emits_fetch_helpers_for_http_capabilities() {
 (app NetApp
   (capabilities
     (use http/get)
-    (use http/post))
+    (use http/post)
+    (use http/post-json))
   (fn error-message [error HttpError] :string
     (match error
       (case HttpError/InvalidUrl "invalid")
@@ -1129,6 +1130,27 @@ fn compile_web_emits_fetch_helpers_for_http_capabilities() {
           (set! status (. response status)))
         (case (err error)
           (set! body (error-message error)))))
+    (action load-with-headers []
+      (match (http/get "https://example.com/auth"
+               [(HttpHeader :name "Accept" :value "application/json")])
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! body (error-message error)))))
+    (action save-with-headers []
+      (match (http/post "https://example.com/auth" "payload"
+               [(HttpHeader :name "Authorization" :value "Bearer token")])
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! body (error-message error)))))
+    (action save-json []
+      (match (http/post-json "https://example.com/data" "{\"done\":true}"
+               [(HttpHeader :name "Authorization" :value "Bearer token")])
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! body (error-message error)))))
     (view
       (vstack :id "root"
         (text :id "status" :value (str status))
@@ -1139,18 +1161,31 @@ fn compile_web_emits_fetch_helpers_for_http_capabilities() {
     let bundle = compile_web(&app).expect("compile http app for web");
     assert_eq!(
         bundle.permissions,
-        vec!["http/get".to_string(), "http/post".to_string()]
+        vec![
+            "http/get".to_string(),
+            "http/post".to_string(),
+            "http/post-json".to_string()
+        ]
     );
     let js = &bundle.files["app.js"];
     assert!(js.contains("async function refinelHttpRequest"));
-    assert!(js.contains("async function httpGet(url)"));
-    assert!(js.contains("async function httpPost(url, body)"));
+    assert!(js.contains("async function refinelHttpRequest(method, urlText, body, contentType, headers)"));
+    assert!(js.contains("async function httpGet(url, headers = [])"));
+    assert!(js.contains("async function httpPost(url, body, headers = [])"));
+    assert!(js.contains("async function httpPostJson(url, body, headers = [])"));
     assert!(js.contains("return { ok: false, error: { tag: \"InvalidUrl\" } };"));
     assert!(js.contains("tag: \"RequestFailed\""));
-    assert!(js.contains("init.headers = { \"Content-Type\": \"text/plain; charset=utf-8\" };"));
+    assert!(js.contains("new Headers()"));
+    assert!(js.contains("headerMap.set(header.name, header.value)"));
+    assert!(js.contains("\"text/plain; charset=utf-8\""));
+    assert!(js.contains("\"application/json\""));
     assert!(js.contains("const __m = await httpGet(\"https://example.com/data\");"));
     assert!(js.contains("await httpPost(\"https://example.com/data\", \"payload\")"));
+    assert!(js.contains("await httpGet(\"https://example.com/auth\","));
+    assert!(js.contains("await httpPost(\"https://example.com/auth\", \"payload\","));
+    assert!(js.contains("httpPostJson(\"https://example.com/data\", \"{\\\"done\\\":true}\""));
     assert!(js.contains("async function action_load()"));
     assert!(js.contains("async function action_save()"));
+    assert!(js.contains("async function action_saveJson()"));
     assert_valid_js_if_node_available(js);
 }

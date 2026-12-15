@@ -46,6 +46,7 @@ impl VerifyReport {
 pub struct CapabilitySignature {
     pub name: &'static str,
     pub params: &'static [ValueType],
+    pub optional_params: Vec<ValueType>,
     pub ret: ValueType,
     pub is_async: bool,
     pub supported_targets: &'static [TargetId],
@@ -67,10 +68,12 @@ const NATIVE_TARGETS: &[TargetId] = &[
 ];
 
 static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|| {
+    let http_headers = || ValueType::List(Box::new(ValueType::Named("HttpHeader".to_string())));
     vec![
     CapabilitySignature {
         name: "clipboard/copy",
         params: &[ValueType::String],
+        optional_params: Vec::new(),
         ret: ValueType::Unit,
         is_async: true,
         supported_targets: ALL_TARGETS,
@@ -78,6 +81,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
     CapabilitySignature {
         name: "haptics/impact",
         params: &[ValueType::String],
+        optional_params: Vec::new(),
         ret: ValueType::Unit,
         is_async: false,
         supported_targets: NATIVE_TARGETS,
@@ -85,6 +89,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
     CapabilitySignature {
         name: "biometrics/authenticate",
         params: &[ValueType::String],
+        optional_params: Vec::new(),
         ret: ValueType::Bool,
         is_async: true,
         supported_targets: NATIVE_TARGETS,
@@ -92,6 +97,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
     CapabilitySignature {
         name: "http/get",
         params: &[ValueType::String],
+        optional_params: vec![http_headers()],
         ret: ValueType::Result {
             ok: Box::new(ValueType::Named("HttpResponse".to_string())),
             err: Box::new(ValueType::Named("HttpError".to_string())),
@@ -107,6 +113,23 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
     CapabilitySignature {
         name: "http/post",
         params: &[ValueType::String, ValueType::String],
+        optional_params: vec![http_headers()],
+        ret: ValueType::Result {
+            ok: Box::new(ValueType::Named("HttpResponse".to_string())),
+            err: Box::new(ValueType::Named("HttpError".to_string())),
+        },
+        is_async: true,
+        supported_targets: &[
+            TargetId::SwiftUi,
+            TargetId::Web,
+            TargetId::Compose,
+            TargetId::WinUi3,
+        ],
+    },
+    CapabilitySignature {
+        name: "http/post-json",
+        params: &[ValueType::String, ValueType::String],
+        optional_params: vec![http_headers()],
         ret: ValueType::Result {
             ok: Box::new(ValueType::Named("HttpResponse".to_string())),
             err: Box::new(ValueType::Named("HttpError".to_string())),
@@ -128,6 +151,7 @@ const KNOWN_CAPABILITIES: &[&str] = &[
     "biometrics/authenticate",
     "http/get",
     "http/post",
+    "http/post-json",
 ];
 
 const RESERVED_FORMS: &[&str] = &[
@@ -1957,20 +1981,29 @@ impl<'a> Verifier<'a> {
                         *span,
                     );
                 }
-                if args.len() != sig.params.len() {
+                let required = sig.params.len();
+                let max = required + sig.optional_params.len();
+                if args.len() < required || args.len() > max {
+                    let expected = if sig.optional_params.is_empty() {
+                        required.to_string()
+                    } else {
+                        format!("{required} to {max}")
+                    };
                     self.error(
                         "capability_arity_mismatch",
                         format!(
                             "capability '{capability}' expects {} argument(s), got {}",
-                            sig.params.len(),
-                            args.len()
+                            expected, args.len()
                         ),
                         *span,
                     );
                 } else {
-                    for (idx, (actual, expected_p)) in
-                        arg_types.iter().zip(sig.params.iter()).enumerate()
-                    {
+                    for (idx, actual) in arg_types.iter().enumerate() {
+                        let expected_p = if idx < required {
+                            &sig.params[idx]
+                        } else {
+                            &sig.optional_params[idx - required]
+                        };
                         self.expect_assignable(
                             actual,
                             expected_p,

@@ -479,6 +479,7 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
     let needs_local_auth = ordered_caps.contains(&"biometrics/authenticate");
     let mut has_http_get = false;
     let mut has_http_post = false;
+    let mut has_http_post_json = false;
 
     let mut permissions = Vec::new();
     let mut out = String::new();
@@ -571,6 +572,10 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
                 permissions.push("http/post".to_string());
                 has_http_post = true;
             }
+            "http/post-json" => {
+                permissions.push("http/post-json".to_string());
+                has_http_post_json = true;
+            }
             other => {
                 return Err(CompileError::Internal(format!(
                     "unsupported capability '{other}' on target 'swiftui'"
@@ -579,7 +584,7 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
         }
     }
 
-    if has_http_get || has_http_post {
+    if has_http_get || has_http_post || has_http_post_json {
         out.push('\n');
         out.push_str("public enum RefinelHttp {\n");
         out.push_str("    private static func parseURL(_ text: String) -> URL? {\n");
@@ -591,6 +596,11 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
         out.push_str("            return nil\n");
         out.push_str("        }\n");
         out.push_str("        return url\n");
+        out.push_str("    }\n\n");
+        out.push_str("    private static func applyHeaders(_ headers: [HttpHeader], to request: inout URLRequest) {\n");
+        out.push_str("        for header in headers {\n");
+        out.push_str("            request.setValue(header.value, forHTTPHeaderField: header.name)\n");
+        out.push_str("        }\n");
         out.push_str("    }\n\n");
         out.push_str(
             "    private static func send(_ request: URLRequest) async -> RefinelResult<HttpResponse, HttpError> {\n",
@@ -611,24 +621,40 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
         out.push_str("    }\n");
         if has_http_get {
             out.push('\n');
-            out.push_str("    public static func get(_ urlText: String) async -> RefinelResult<HttpResponse, HttpError> {\n");
+            out.push_str("    public static func get(_ urlText: String, headers: [HttpHeader] = []) async -> RefinelResult<HttpResponse, HttpError> {\n");
             out.push_str("        guard let url = parseURL(urlText) else {\n");
             out.push_str("            return .err(.invalidUrl)\n");
-            out.push_str("        }\n");
+        out.push_str("        }\n");
             out.push_str("        var request = URLRequest(url: url)\n");
             out.push_str("        request.httpMethod = \"GET\"\n");
+            out.push_str("        applyHeaders(headers, to: &request)\n");
             out.push_str("        return await send(request)\n");
             out.push_str("    }\n");
         }
         if has_http_post {
             out.push('\n');
-            out.push_str("    public static func post(_ urlText: String, _ body: String) async -> RefinelResult<HttpResponse, HttpError> {\n");
+            out.push_str("    public static func post(_ urlText: String, _ body: String, headers: [HttpHeader] = []) async -> RefinelResult<HttpResponse, HttpError> {\n");
+            out.push_str("        guard let url = parseURL(urlText) else {\n");
+            out.push_str("            return .err(.invalidUrl)\n");
+        out.push_str("        }\n");
+            out.push_str("        var request = URLRequest(url: url)\n");
+            out.push_str("        request.httpMethod = \"POST\"\n");
+            out.push_str("        request.setValue(\"text/plain; charset=utf-8\", forHTTPHeaderField: \"Content-Type\")\n");
+            out.push_str("        applyHeaders(headers, to: &request)\n");
+            out.push_str("        request.httpBody = Data(body.utf8)\n");
+            out.push_str("        return await send(request)\n");
+            out.push_str("    }\n");
+        }
+        if has_http_post_json {
+            out.push('\n');
+            out.push_str("    public static func postJson(_ urlText: String, _ body: String, headers: [HttpHeader] = []) async -> RefinelResult<HttpResponse, HttpError> {\n");
             out.push_str("        guard let url = parseURL(urlText) else {\n");
             out.push_str("            return .err(.invalidUrl)\n");
             out.push_str("        }\n");
             out.push_str("        var request = URLRequest(url: url)\n");
             out.push_str("        request.httpMethod = \"POST\"\n");
-            out.push_str("        request.setValue(\"text/plain; charset=utf-8\", forHTTPHeaderField: \"Content-Type\")\n");
+            out.push_str("        request.setValue(\"application/json\", forHTTPHeaderField: \"Content-Type\")\n");
+            out.push_str("        applyHeaders(headers, to: &request)\n");
             out.push_str("        request.httpBody = Data(body.utf8)\n");
             out.push_str("        return await send(request)\n");
             out.push_str("    }\n");
@@ -1973,11 +1999,29 @@ fn emit_expr(
                 })
             }
             "http/get" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(CompileError::Internal(
+                        "http/get expects a URL and optional headers".to_string(),
+                    ));
+                }
                 let arg0 = args.first().ok_or_else(|| {
                     CompileError::Internal("http/get requires 1 argument".to_string())
                 })?;
                 let url_code = emit_expr(arg0, env, Some(&ValueType::String), true, ctx)?;
-                let call = format!("RefinelHttp.get({url_code})");
+                let call = if let Some(headers) = args.get(1) {
+                    let headers_code = emit_expr(
+                        headers,
+                        env,
+                        Some(&ValueType::List(Box::new(ValueType::Named(
+                            "HttpHeader".to_string(),
+                        )))),
+                        true,
+                        ctx,
+                    )?;
+                    format!("RefinelHttp.get({url_code}, headers: {headers_code})")
+                } else {
+                    format!("RefinelHttp.get({url_code})")
+                };
                 Ok(if ctx.auto_await {
                     format!("await {call}")
                 } else {
@@ -1985,6 +2029,11 @@ fn emit_expr(
                 })
             }
             "http/post" => {
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(CompileError::Internal(
+                        "http/post expects a URL, a body, and optional headers".to_string(),
+                    ));
+                }
                 let (Some(url), Some(body)) = (args.first(), args.get(1)) else {
                     return Err(CompileError::Internal(
                         "http/post requires 2 arguments".to_string(),
@@ -1992,7 +2041,54 @@ fn emit_expr(
                 };
                 let url_code = emit_expr(url, env, Some(&ValueType::String), true, ctx)?;
                 let body_code = emit_expr(body, env, Some(&ValueType::String), true, ctx)?;
-                let call = format!("RefinelHttp.post({url_code}, {body_code})");
+                let call = if let Some(headers) = args.get(2) {
+                    let headers_code = emit_expr(
+                        headers,
+                        env,
+                        Some(&ValueType::List(Box::new(ValueType::Named(
+                            "HttpHeader".to_string(),
+                        )))),
+                        true,
+                        ctx,
+                    )?;
+                    format!("RefinelHttp.post({url_code}, {body_code}, headers: {headers_code})")
+                } else {
+                    format!("RefinelHttp.post({url_code}, {body_code})")
+                };
+                Ok(if ctx.auto_await {
+                    format!("await {call}")
+                } else {
+                    call
+                })
+            }
+            "http/post-json" => {
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(CompileError::Internal(
+                        "http/post-json expects a URL, a JSON body, and optional headers"
+                            .to_string(),
+                    ));
+                }
+                let (Some(url), Some(body)) = (args.first(), args.get(1)) else {
+                    return Err(CompileError::Internal(
+                        "http/post-json requires 2 arguments".to_string(),
+                    ));
+                };
+                let url_code = emit_expr(url, env, Some(&ValueType::String), true, ctx)?;
+                let body_code = emit_expr(body, env, Some(&ValueType::String), true, ctx)?;
+                let call = if let Some(headers) = args.get(2) {
+                    let headers_code = emit_expr(
+                        headers,
+                        env,
+                        Some(&ValueType::List(Box::new(ValueType::Named(
+                            "HttpHeader".to_string(),
+                        )))),
+                        true,
+                        ctx,
+                    )?;
+                    format!("RefinelHttp.postJson({url_code}, {body_code}, headers: {headers_code})")
+                } else {
+                    format!("RefinelHttp.postJson({url_code}, {body_code})")
+                };
                 Ok(if ctx.auto_await {
                     format!("await {call}")
                 } else {
@@ -2496,7 +2592,11 @@ fn emit_builtin_swift(
 fn capability_is_async(capability: &str) -> bool {
     matches!(
         capability,
-        "clipboard/copy" | "biometrics/authenticate" | "http/get" | "http/post"
+        "clipboard/copy"
+            | "biometrics/authenticate"
+            | "http/get"
+            | "http/post"
+            | "http/post-json"
     )
 }
 

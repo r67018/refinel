@@ -567,19 +567,28 @@ impl CapabilityHost for MockCapabilityHost {
             "clipboard/copy" | "haptics/impact" => Ok(RuntimeValue::Unit),
             "biometrics/authenticate" => Ok(RuntimeValue::Bool(true)),
             "http/get" => {
-                if !matches!(args, [RuntimeValue::Str(_)]) {
+                if args.is_empty()
+                    || args.len() > 2
+                    || !matches!(args.first(), Some(RuntimeValue::Str(_)))
+                {
                     return Err(RuntimeError::CapabilityFailed {
                         capability: capability.to_string(),
-                        message: "http/get expects 1 string argument".to_string(),
+                        message: "http/get expects a string URL and optional headers".to_string(),
                     });
                 }
                 Ok(http_ok_result(200, std::iter::empty(), String::new()))
             }
-            "http/post" => {
-                if !matches!(args, [RuntimeValue::Str(_), RuntimeValue::Str(_)]) {
+            "http/post" | "http/post-json" => {
+                if args.len() < 2
+                    || args.len() > 3
+                    || !matches!(args.first(), Some(RuntimeValue::Str(_)))
+                    || !matches!(args.get(1), Some(RuntimeValue::Str(_)))
+                {
                     return Err(RuntimeError::CapabilityFailed {
                         capability: capability.to_string(),
-                        message: "http/post expects 2 string arguments".to_string(),
+                        message: format!(
+                            "{capability} expects a string URL, a string body, and optional headers"
+                        ),
                     });
                 }
                 Ok(http_ok_result(200, std::iter::empty(), String::new()))
@@ -592,7 +601,7 @@ impl CapabilityHost for MockCapabilityHost {
     }
 }
 
-/// Builds the value returned by a successful `http/get` or `http/post` call.
+/// Builds the value returned by a successful HTTP capability call.
 pub fn http_ok_result(
     status: i64,
     headers: impl IntoIterator<Item = (String, String)>,

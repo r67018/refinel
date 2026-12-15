@@ -3707,7 +3707,8 @@ fn http_test_app(base_url: &str) -> String {
 (app NetApp
   (capabilities
     (use http/get)
-    (use http/post))
+    (use http/post)
+    (use http/post-json))
   (fn error-message [error HttpError] :string
     (match error
       (case HttpError/InvalidUrl "invalid")
@@ -3735,6 +3736,22 @@ fn http_test_app(base_url: &str) -> String {
     (action fetch [target :string]
       (match (http/get target)
         (case (ok response) (set! message (. response body)))
+        (case (err error) (set! message (error-message error)))))
+    (action load-auth []
+      (match (http/get "{base_url}/auth"
+               [(HttpHeader :name "Authorization" :value "Bearer token")])
+        (case (ok response) (set! body (. response body)))
+        (case (err error) (set! message (error-message error)))))
+    (action save-headers []
+      (match (http/post "{base_url}/headers" "payload"
+               [(HttpHeader :name "Authorization" :value "Bearer token")
+                (HttpHeader :name "Content-Type" :value "application/json")])
+        (case (ok response) (set! body (. response body)))
+        (case (err error) (set! message (error-message error)))))
+    (action save-json []
+      (match (http/post-json "{base_url}/json" "{{\"title\":\"Review\"}}"
+               [(HttpHeader :name "Authorization" :value "Bearer token")])
+        (case (ok response) (set! body (. response body)))
         (case (err error) (set! message (error-message error)))))
     (view
       (vstack :id "root"
@@ -3864,6 +3881,10 @@ async fn http_capabilities_use_mock_mode_without_network_access() {
     session.set_mock_mode(true);
 
     session.invoke_action("load", vec![]).await.expect("mock GET");
+    session
+        .invoke_action("save-json", vec![])
+        .await
+        .expect("mock JSON POST");
     let snap = session.snapshot().await.0;
     assert_eq!(snap.state.get("status"), Some(&RuntimeValue::Int(200)));
     assert_eq!(
@@ -3878,4 +3899,78 @@ async fn http_capabilities_use_mock_mode_without_network_access() {
             .iter()
             .any(|call| call.capability == "http/get")
     );
+    assert!(
+        state
+            .capability_history
+            .iter()
+            .any(|call| call.capability == "http/post-json")
+    );
+}
+
+#[tokio::test]
+async fn http_capabilities_send_custom_headers_and_post_json() {
+    let (base_url, server_handle) = spawn_local_http_server(vec![
+        (200, Vec::new(), "auth-ok".to_string()),
+        (200, Vec::new(), "headers-ok".to_string()),
+        (201, Vec::new(), "json-ok".to_string()),
+    ])
+    .await;
+    let tmp = TempDirGuard::new("http-headers");
+    let rfl_path = tmp.file("network.rfl");
+    std::fs::write(&rfl_path, http_test_app(&base_url)).expect("write network.rfl");
+    let session = DevSession::load_file(&rfl_path).expect("load network.rfl");
+
+    session
+        .invoke_action("load-auth", vec![])
+        .await
+        .expect("GET with headers");
+    session
+        .invoke_action("save-headers", vec![])
+        .await
+        .expect("POST with headers");
+    session
+        .invoke_action("save-json", vec![])
+        .await
+        .expect("JSON POST");
+    let snap = session.snapshot().await.0;
+    assert_eq!(
+        snap.state.get("body"),
+        Some(&RuntimeValue::Str("json-ok".to_string()))
+    );
+
+    let captured = server_handle.await.expect("local server task");
+    assert_eq!(captured.len(), 3);
+    assert_eq!(captured[0].method, "GET");
+    assert_eq!(captured[0].path, "/auth");
+    assert!(captured[0]
+        .headers
+        .iter()
+        .any(|(name, value)| name == "authorization" && value == "Bearer token"));
+
+    assert_eq!(captured[1].method, "POST");
+    assert_eq!(captured[1].path, "/headers");
+    assert_eq!(captured[1].body, "payload");
+    assert!(captured[1]
+        .headers
+        .iter()
+        .any(|(name, value)| name == "authorization" && value == "Bearer token"));
+    let content_types: Vec<&str> = captured[1]
+        .headers
+        .iter()
+        .filter(|(name, _)| name == "content-type")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(content_types, vec!["application/json"]);
+
+    assert_eq!(captured[2].method, "POST");
+    assert_eq!(captured[2].path, "/json");
+    assert_eq!(captured[2].body, "{\"title\":\"Review\"}");
+    assert!(captured[2]
+        .headers
+        .iter()
+        .any(|(name, value)| name == "authorization" && value == "Bearer token"));
+    assert!(captured[2]
+        .headers
+        .iter()
+        .any(|(name, value)| name == "content-type" && value == "application/json"));
 }
