@@ -369,23 +369,40 @@ pub fn render_inspector(
             .into_any_element();
     };
 
+    let Some(node) = client.selected_node() else {
+        return root
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .child(lucide_icon(Icon::Pointer, 24.0, theme.text_secondary))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(theme.text_secondary)
+                            .child("要素を選択"),
+                    ),
+            )
+            .into_any_element();
+    };
+
     // Photoshop-style category tab bar (`テキスト` / `色` / `レイアウト`)
-    let active_category = client.selected_node().map(|node| {
-        ui_state.active_category.resolve_for_kind(&node.kind)
-    });
-    if let (Some(node), Some(cat)) = (client.selected_node(), active_category) {
-        let tabs = InspectorCategory::for_kind(&node.kind);
-        if !tabs.is_empty() {
-            root = root.child(render_category_bar(
-                node,
-                tabs,
-                cat,
-                card_outer_w,
-                theme,
-                motion,
-                callbacks,
-            ));
-        }
+    let active_category = ui_state.active_category.resolve_for_kind(&node.kind);
+    let tabs = InspectorCategory::for_kind(&node.kind);
+    if !tabs.is_empty() {
+        root = root.child(render_category_bar(
+            node,
+            tabs,
+            active_category,
+            card_outer_w,
+            theme,
+            motion,
+            callbacks,
+        ));
     }
 
     // Clean 10px immutable gap below fixed header/tabs so scrolled cards never collide
@@ -400,68 +417,53 @@ pub fn render_inspector(
         .pb(px(16.0))
         .gap(px(10.0));
 
-    if let (Some(node), Some(cat)) = (client.selected_node(), active_category) {
-        // Layout axis toggle card (`縦並び` / `横並び`) inside `レイアウト` on `vstack`/`hstack`
-        if cat == InspectorCategory::Layout && (node.kind == "vstack" || node.kind == "hstack") {
-            cards_inner = cards_inner.child(render_stack_axis_card(
+    // Layout axis toggle card (`縦並び` / `横並び`) inside `レイアウト` on `vstack`/`hstack`
+    if active_category == InspectorCategory::Layout
+        && (node.kind == "vstack" || node.kind == "hstack")
+    {
+        cards_inner = cards_inner.child(render_stack_axis_card(
+            node,
+            theme,
+            motion,
+            card_outer_w,
+            card_inner_w,
+            callbacks,
+        ));
+    }
+
+    let is_root = client.is_root_node(&node.id);
+    let slots = category_prop_slots_for_node(node, active_category, is_root);
+    if slots.is_empty()
+        && !(active_category == InspectorCategory::Layout
+            && (node.kind == "vstack" || node.kind == "hstack"))
+    {
+        cards_inner = cards_inner.child(inspector_card(theme, card_outer_w, false, |d| {
+            d.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_secondary)
+                    .child("編集項目なし"),
+            )
+        }));
+    } else {
+        for slot in &slots {
+            let focused = client.selected_property.as_deref() == Some(slot.name.as_str());
+            cards_inner = cards_inner.child(render_property_card(
                 node,
+                slot,
+                &snapshot.tokens,
+                client,
+                ui_state,
                 theme,
+                fonts,
                 motion,
                 card_outer_w,
                 card_inner_w,
+                focused,
+                inputs,
                 callbacks,
             ));
         }
-
-        let is_root = client.is_root_node(&node.id);
-        let slots = category_prop_slots_for_node(node, cat, is_root);
-        if slots.is_empty() && !(cat == InspectorCategory::Layout && (node.kind == "vstack" || node.kind == "hstack")) {
-            cards_inner = cards_inner.child(inspector_card(theme, card_outer_w, false, |d| {
-                d.child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_secondary)
-                        .child("編集項目なし"),
-                )
-            }));
-        } else {
-            for slot in &slots {
-                let focused = client.selected_property.as_deref() == Some(slot.name.as_str());
-                cards_inner = cards_inner.child(render_property_card(
-                    node,
-                    slot,
-                    &snapshot.tokens,
-                    client,
-                    ui_state,
-                    theme,
-                    fonts,
-                    motion,
-                    card_outer_w,
-                    card_inner_w,
-                    focused,
-                    inputs,
-                    callbacks,
-                ));
-            }
-        }
-    } else {
-        cards_inner = cards_inner.child(
-            div()
-                .w_full()
-                .py(px(40.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(8.0))
-                .child(lucide_icon(Icon::Pointer, 24.0, theme.text_secondary))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(theme.text_secondary)
-                        .child("要素を選択"),
-                ),
-        );
     }
 
     let cards_col = div()
@@ -475,16 +477,9 @@ pub fn render_inspector(
 
     root = root.child(cards_col);
 
-    if let Some(node) = client.selected_node() {
-        root = root.child(render_node_ai_footer(
-            node,
-            client,
-            theme,
-            fonts,
-            inputs,
-            callbacks,
-        ));
-    }
+    root = root.child(render_node_ai_footer(
+        node, client, theme, fonts, inputs, callbacks,
+    ));
 
     root.into_any_element()
 }
