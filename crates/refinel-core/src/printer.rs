@@ -2,10 +2,11 @@
 
 use crate::ast::{LiteralValue, TokenCategory, ViewKind};
 use crate::document::{
-    ActionSpec, BindingSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec, ParamSpec, PatternSpec,
-    PayloadPatternSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec, StmtSpec, StyleSpec,
-    TypeSpec,
+    ActionSpec, BindingSpec, DocumentSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec, ParamSpec,
+    PatternSpec, PayloadPatternSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec, StmtSpec,
+    StyleSpec, TickSpec, TypeSpec,
 };
+use crate::schema::all_view_kind_tags;
 use crate::sexpr::{escape_string, format_number};
 
 fn spaces(count: usize) -> String {
@@ -613,8 +614,9 @@ fn render_props(
 pub fn render_node(node: &NodeSpec, indent: usize) -> Result<String, String> {
     let kind = ViewKind::from_tag(&node.kind).ok_or_else(|| {
         format!(
-            "unknown view kind '{}' (allowed: vstack, hstack, box, text, button, text-field, if, for)",
-            node.kind
+            "unknown view kind '{}' (allowed: {})",
+            node.kind,
+            all_view_kind_tags().join(", ")
         )
     })?;
     if kind == ViewKind::For && node.condition.is_some() {
@@ -790,6 +792,23 @@ pub fn render_action(action: &ActionSpec, indent: usize) -> Result<String, Strin
     ))
 }
 
+pub fn render_tick(tick: &TickSpec) -> Result<String, String> {
+    if !tick.every_ms.is_finite() || tick.every_ms <= 0.0 {
+        return Err(format!(
+            "on-tick ':every' must be a positive finite number in milliseconds, got {}",
+            tick.every_ms
+        ));
+    }
+    let mut out = format!("(on-tick :every {}", format_number(tick.every_ms));
+    if let Some(when) = &tick.when {
+        out.push_str(&format!(" :when {}", render_expr(when)?));
+    }
+    out.push(' ');
+    out.push_str(&render_action_call(&tick.action, &tick.args)?);
+    out.push(')');
+    Ok(out)
+}
+
 pub fn render_screen(screen: &ScreenSpec, indent: usize) -> Result<String, String> {
     let name = validate_ident(&screen.name, "screen name")?;
     let mut out = format!("(screen {name}");
@@ -807,6 +826,11 @@ pub fn render_screen(screen: &ScreenSpec, indent: usize) -> Result<String, Strin
         out.push('\n');
         out.push_str(&spaces(indent + 2));
         out.push_str(&render_action(action, indent + 2)?);
+    }
+    for tick in &screen.ticks {
+        out.push('\n');
+        out.push_str(&spaces(indent + 2));
+        out.push_str(&render_tick(tick)?);
     }
     out.push('\n');
     out.push_str(&spaces(indent + 2));
@@ -893,4 +917,71 @@ pub fn render_screen_document(screen: &ScreenSpec) -> Result<String, String> {
 /// Renders a structured node with two-space canonical indentation starting at column 0.
 pub fn render_node_document(node: &NodeSpec) -> Result<String, String> {
     render_node(node, 0)
+}
+
+fn indent_multiline(block: &str, indent: usize) -> String {
+    let prefix = spaces(indent);
+    block
+        .lines()
+        .map(|line| format!("{prefix}{line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Renders an entire structured `DocumentSpec` to canonical `.rfl` source text.
+pub fn render_document(doc: &DocumentSpec) -> Result<String, String> {
+    let app_name = validate_ident(&doc.app_name, "app name")?;
+    let mut sections: Vec<String> = Vec::new();
+
+    if !doc.capabilities.is_empty() {
+        sections.push(indent_multiline(&render_capabilities(&doc.capabilities)?, 2));
+    }
+
+    if !doc.tokens.is_empty() {
+        let mut entries = Vec::new();
+        for color in &doc.tokens.colors {
+            entries.push(render_color_token(&color.name, &color.light, &color.dark)?);
+        }
+        for space in &doc.tokens.spaces {
+            entries.push(render_number_token(
+                TokenCategory::Space,
+                &space.name,
+                space.value,
+            )?);
+        }
+        for radius in &doc.tokens.radii {
+            entries.push(render_number_token(
+                TokenCategory::Radius,
+                &radius.name,
+                radius.value,
+            )?);
+        }
+        sections.push(indent_multiline(&render_tokens_section(&entries), 2));
+    }
+
+    if !doc.styles.is_empty() {
+        sections.push(indent_multiline(&render_styles_section(&doc.styles)?, 2));
+    }
+
+    for record in &doc.records {
+        sections.push(indent_multiline(&render_record(record)?, 2));
+    }
+
+    for decl in &doc.enums {
+        sections.push(indent_multiline(&render_enum(decl)?, 2));
+    }
+
+    for function in &doc.functions {
+        sections.push(indent_multiline(&render_function(function)?, 2));
+    }
+
+    for screen in &doc.screens {
+        sections.push(format!("  {}", render_screen(screen, 2)?));
+    }
+
+    if sections.is_empty() {
+        Ok(format!("(app {app_name})\n"))
+    } else {
+        Ok(format!("(app {app_name}\n{})\n", sections.join("\n\n")))
+    }
 }

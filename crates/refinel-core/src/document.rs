@@ -6,7 +6,7 @@
 
 use crate::ast::{
     ActionDecl, App, EnumDecl, Expr, FnDecl, Pattern, PayloadPattern, PropValue, RecordDecl,
-    Screen, StateDecl, Stmt, StyleDef, Tokens, ValueType, ViewNode,
+    Screen, StateDecl, Stmt, StyleDef, TickDecl, Tokens, ValueType, ViewNode,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -1837,6 +1837,28 @@ impl NodeSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TickSpec {
+    #[serde(alias = "every")]
+    pub every_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<ExprSpec>,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<ExprSpec>,
+}
+
+impl TickSpec {
+    pub fn from_ast(decl: &TickDecl) -> Self {
+        TickSpec {
+            every_ms: decl.every_ms,
+            when: decl.when.as_ref().map(ExprSpec::from_ast),
+            action: decl.action.clone(),
+            args: decl.args.iter().map(ExprSpec::from_ast).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScreenSpec {
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1845,6 +1867,8 @@ pub struct ScreenSpec {
     pub functions: Vec<FnSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ActionSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ticks: Vec<TickSpec>,
     pub view: NodeSpec,
 }
 
@@ -1855,6 +1879,7 @@ impl ScreenSpec {
             states: screen.states.iter().map(StateSpec::from_ast).collect(),
             functions: screen.functions.iter().map(FnSpec::from_ast).collect(),
             actions: screen.actions.iter().map(ActionSpec::from_ast).collect(),
+            ticks: screen.ticks.iter().map(TickSpec::from_ast).collect(),
             view: NodeSpec::from_ast(&screen.view),
         }
     }

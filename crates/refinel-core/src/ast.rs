@@ -1023,6 +1023,18 @@ impl TextWrap {
 }
 
 impl ViewKind {
+    pub const ALL: [Self; 9] = [
+        Self::VStack,
+        Self::HStack,
+        Self::ZStack,
+        Self::Box,
+        Self::Text,
+        Self::Button,
+        Self::TextField,
+        Self::If,
+        Self::For,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             ViewKind::VStack => "vstack",

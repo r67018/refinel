@@ -448,6 +448,8 @@ impl StudioClientState {
             | RewriteOp::RemoveState { .. }
             | RewriteOp::UpsertAction { .. }
             | RewriteOp::RemoveAction { .. }
+            | RewriteOp::UpsertTick { .. }
+            | RewriteOp::RemoveTick { .. }
             | RewriteOp::SetAppName { .. }) => other,
         }
     }

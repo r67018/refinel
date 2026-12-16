@@ -1688,7 +1688,13 @@ pub(crate) fn validate_node_scoped_tool_call(
     arguments: &Value,
 ) -> Result<(), String> {
     match tool_name {
-        "get_source" | "get_document" | "get_selection" | "get_state" | "verify" | "compile" => {
+        "get_source"
+        | "get_document"
+        | "get_selection"
+        | "get_state"
+        | "get_language_reference"
+        | "verify"
+        | "compile" => {
             Ok(())
         }
         "replace_screen" => Err(format!(
@@ -1759,6 +1765,8 @@ pub(crate) fn validate_node_scoped_tool_call(
                     | RewriteOp::RemoveState { .. }
                     | RewriteOp::UpsertAction { .. }
                     | RewriteOp::RemoveAction { .. }
+                    | RewriteOp::UpsertTick { .. }
+                    | RewriteOp::RemoveTick { .. }
                     | RewriteOp::SetAppName { .. } => {
                         return Err(format!(
                             "個別調整モードのため画面構成やロジックは変更できません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
@@ -1952,6 +1960,16 @@ fn format_tool_detail(name: &str, args: &Value) -> String {
             .and_then(Value::as_str)
             .map(String::from)
             .unwrap_or_else(|| "アクション".to_string()),
+        "upsert_tick" | "remove_tick" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| "定期処理".to_string()),
+        "get_language_reference" => args
+            .get("topic")
+            .and_then(Value::as_str)
+            .map(|topic| format!("仕様確認 · {topic}"))
+            .unwrap_or_else(|| "仕様を確認".to_string()),
         "rename_app" => args
             .get("name")
             .and_then(Value::as_str)
