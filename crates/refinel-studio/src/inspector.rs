@@ -349,6 +349,8 @@ pub struct InspectorUiState {
     pub font_drawer_scroll: ScrollHandle,
     pub icon_menu_open_key: Option<String>,
     pub icon_drawer_scroll: ScrollHandle,
+    pub style_menu_open_key: Option<String>,
+    pub style_drawer_scroll: ScrollHandle,
     /// Selected keyframe index for each node's custom motion timeline.
     pub selected_keyframe: HashMap<String, usize>,
 }
@@ -364,6 +366,9 @@ impl InspectorUiState {
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.icon_menu_open_key = None;
         self.icon_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.style_menu_open_key = None;
+        self.style_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.selected_keyframe.clear();
         self.expanded_color_pickers.clear();
@@ -401,7 +406,20 @@ impl InspectorUiState {
         self.font_menu_open_key = None;
         self.font_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.style_menu_open_key = None;
+        self.style_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         self.expanded_color_pickers.clear();
+    }
+
+    pub fn toggle_style_menu(&mut self, key: &str) {
+        if self.style_menu_open_key.as_deref() == Some(key) {
+            self.style_menu_open_key = None;
+        } else {
+            self.style_menu_open_key = Some(key.to_string());
+        }
+        self.style_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
     }
 
     pub fn toggle_icon_menu(&mut self, key: &str) {
@@ -524,6 +542,7 @@ pub struct InspectorCallbacks {
     pub on_select_category: Rc<dyn Fn(InspectorCategory, &mut Window, &mut gpui::App)>,
     pub on_toggle_font_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_toggle_icon_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_toggle_style_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_pick_icon: Rc<dyn Fn(String, String, String, String, &mut Window, &mut gpui::App)>,
     pub on_open_font_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_pick_custom_font:
@@ -559,6 +578,8 @@ pub struct InspectorInputs<'a> {
     pub node_ai_draft: &'a str,
     pub icon_search_input: &'a Entity<StudioTextInput>,
     pub icon_search_query: &'a str,
+    pub style_search_input: &'a Entity<StudioTextInput>,
+    pub style_search_query: &'a str,
 }
 
 /// Renders the full Inspector body inside either the draggable floating Popover (`336px`)
@@ -647,6 +668,33 @@ pub fn render_inspector(
             .into_any_element();
     };
 
+    let has_style_binding = node
+        .props
+        .iter()
+        .any(|prop| prop.name == "style" && matches!(prop.value, ResolvedPropValue::String { .. }));
+    if !matches!(node.kind.as_str(), "if" | "for")
+        && (!snapshot.tokens.styles.is_empty() || has_style_binding)
+    {
+        root = root.child(
+            div()
+                .w_full()
+                .px(px(12.0))
+                .pt(px(2.0))
+                .pb(px(6.0))
+                .flex_shrink_0()
+                .child(render_style_picker_card(
+                    node,
+                    &snapshot.tokens.styles,
+                    ui_state,
+                    theme,
+                    card_outer_w,
+                    card_inner_w,
+                    inputs,
+                    callbacks,
+                )),
+        );
+    }
+
     // Photoshop-style category tab bar (`テキスト` / `色` / `レイアウト`)
     let active_category = ui_state.active_category.resolve_for_kind(&node.kind);
     let tabs = InspectorCategory::for_kind(&node.kind);
@@ -684,22 +732,6 @@ pub fn render_inspector(
             motion,
             card_outer_w,
             card_inner_w,
-            callbacks,
-        ));
-    }
-
-    let has_style_binding = node
-        .props
-        .iter()
-        .any(|prop| prop.name == "style" && matches!(prop.value, ResolvedPropValue::String { .. }));
-    if !matches!(node.kind.as_str(), "if" | "for")
-        && (!snapshot.tokens.styles.is_empty() || has_style_binding)
-    {
-        cards_inner = cards_inner.child(render_style_picker_card(
-            node,
-            &snapshot.tokens.styles,
-            theme,
-            card_outer_w,
             callbacks,
         ));
     }
@@ -1241,11 +1273,72 @@ fn inspector_card(
     build(base).into_any_element()
 }
 
+fn render_style_option_row(
+    id: String,
+    label: String,
+    selected: bool,
+    theme: &ResolvedTheme,
+    row_w: f32,
+    on_pick: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let base_fill = if selected {
+        theme.accent
+    } else {
+        theme.control_fill
+    };
+    let hover_fill = if selected {
+        theme.accent_hover
+    } else {
+        theme.control_hover
+    };
+    let fg = if selected {
+        theme.on_accent
+    } else {
+        theme.text_primary
+    };
+    let mut row = div()
+        .id(SharedString::from(id))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_shrink_0()
+        .gap(px(6.0))
+        .w(px(row_w))
+        .h(px(27.0))
+        .px(px(9.0))
+        .rounded(px(8.0))
+        .bg(base_fill)
+        .text_size(px(11.5))
+        .font_weight(if selected {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(fg)
+        .overflow_hidden()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_fill))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_pick(window, cx);
+        })
+        .child(div().flex_1().min_w_0().truncate().child(label));
+    if selected {
+        row = row.shadow(theme.pill_shadows()).child(lucide_icon(Icon::Check, 12.0, fg));
+    }
+    row.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_style_picker_card(
     node: &RenderNode,
     styles: &[String],
+    ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
     card_outer_w: f32,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
     let current = node.props.iter().find_map(|prop| {
@@ -1258,6 +1351,8 @@ fn render_style_picker_card(
         }
     });
     let edit_id = editable_node_id(node).to_string();
+    let menu_key = node.id.clone();
+    let is_open = ui_state.style_menu_open_key.as_deref() == Some(menu_key.as_str());
 
     inspector_card(theme, card_outer_w, false, |mut card| {
         card = card.child(
@@ -1280,66 +1375,182 @@ fn render_style_picker_card(
                 ),
         );
 
-        let mut wrap = div().flex().flex_row().flex_wrap().gap(px(5.0)).w_full();
-        let on_commit = Rc::clone(&callbacks.on_commit_ops);
-        let nid = edit_id.clone();
-        let has_current = current.is_some();
-        wrap = wrap.child(widgets::pill_button(
-            format!("style_pick:{}:none", node.id),
-            "なし",
-            None,
-            current.is_none(),
-            true,
-            false,
-            None,
-            26.0,
-            11.5,
-            theme,
-            move |window, cx| {
-                if has_current {
-                    on_commit(
-                        vec![RewriteOp::RemoveNodeProp {
-                            node_id: nid.clone(),
-                            prop: "style".to_string(),
-                        }],
-                        window,
-                        cx,
-                    );
-                }
-            },
-        ));
+        let on_toggle = Rc::clone(&callbacks.on_toggle_style_menu);
+        let toggle_key = menu_key.clone();
+        let trigger_label = current.clone().unwrap_or_else(|| "なし".to_string());
+        let trigger_fg = if current.is_some() {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        };
+        let trigger_bg = if is_open {
+            theme.control_hover
+        } else {
+            theme.recessed_fill
+        };
+        let hover_bg = theme.control_hover;
+        card = card.child(
+            div()
+                .id(SharedString::from(format!("style_picker_trigger:{}", node.id)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .w_full()
+                .h(px(34.0))
+                .px(px(10.0))
+                .rounded(px(9.0))
+                .bg(trigger_bg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle(toggle_key.clone(), window, cx);
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(if current.is_some() {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(trigger_fg)
+                        .child(trigger_label),
+                )
+                .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
+        );
 
-        for style_name in styles {
-            let is_sel = current.as_deref() == Some(style_name.as_str());
-            let on_commit = Rc::clone(&callbacks.on_commit_ops);
-            let nid = edit_id.clone();
-            let sname = style_name.clone();
-            wrap = wrap.child(widgets::pill_button(
-                format!("style_pick:{}:{}", node.id, style_name),
-                style_name.clone(),
-                None,
-                is_sel,
-                true,
-                false,
-                None,
-                26.0,
-                11.5,
-                theme,
-                move |window, cx| {
-                    on_commit(
-                        vec![RewriteOp::SetNodePropLiteral {
-                            node_id: nid.clone(),
-                            prop: "style".to_string(),
-                            value: LiteralValue::Keyword(format!("style/{sname}")),
-                        }],
-                        window,
-                        cx,
-                    );
-                },
-            ));
+        if is_open {
+            let query = inputs.style_search_query.trim();
+            let query_lower = query.to_ascii_lowercase();
+            let row_w = (card_inner_w - 12.0).max(120.0);
+
+            let mut dropdown = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .w_full()
+                .p(px(6.0))
+                .rounded(px(10.0))
+                .bg(theme.recessed_fill);
+            dropdown = dropdown.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme.control_fill)
+                    .child(lucide_icon(Icon::Search, 13.0, theme.text_tertiary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(inputs.style_search_input.clone()),
+                    ),
+            );
+
+            let show_none = query.is_empty()
+                || "なし".contains(query)
+                || "none".contains(query_lower.as_str());
+            let mut options: Vec<(String, Option<String>)> = Vec::new();
+            if show_none {
+                options.push(("なし".to_string(), None));
+            }
+            for style_name in styles {
+                if query.is_empty()
+                    || style_name
+                        .to_ascii_lowercase()
+                        .contains(query_lower.as_str())
+                {
+                    options.push((style_name.clone(), Some(style_name.clone())));
+                }
+            }
+
+            let mut list = div()
+                .id(SharedString::from(format!("style_drawer:{}", node.id)))
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(3.0))
+                .w_full()
+                .max_h(px(180.0))
+                .overflow_y_scroll()
+                .track_scroll(&ui_state.style_drawer_scroll)
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+
+            if options.is_empty() {
+                list = list.child(
+                    div()
+                        .w(px(row_w))
+                        .py(px(10.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_tertiary)
+                        .child("一致するスタイルなし"),
+                );
+            } else {
+                for (label, option_name) in options {
+                    let selected = match &option_name {
+                        Some(name) => current.as_deref() == Some(name.as_str()),
+                        None => current.is_none(),
+                    };
+                    let on_commit = Rc::clone(&callbacks.on_commit_ops);
+                    let on_toggle = Rc::clone(&callbacks.on_toggle_style_menu);
+                    let nid = edit_id.clone();
+                    let close_key = menu_key.clone();
+                    let current_snapshot = current.clone();
+                    let row_id = match &option_name {
+                        Some(name) => format!("style_pick:{}:{}", node.id, name),
+                        None => format!("style_pick:{}:none", node.id),
+                    };
+                    list = list.child(render_style_option_row(
+                        row_id,
+                        label,
+                        selected,
+                        theme,
+                        row_w,
+                        move |window, cx| {
+                            let is_same = match (&option_name, current_snapshot.as_deref()) {
+                                (Some(name), Some(cur)) => name == cur,
+                                (None, None) => true,
+                                _ => false,
+                            };
+                            if !is_same {
+                                let ops = match &option_name {
+                                    Some(name) => vec![RewriteOp::SetNodePropLiteral {
+                                        node_id: nid.clone(),
+                                        prop: "style".to_string(),
+                                        value: LiteralValue::Keyword(format!("style/{name}")),
+                                    }],
+                                    None => vec![RewriteOp::RemoveNodeProp {
+                                        node_id: nid.clone(),
+                                        prop: "style".to_string(),
+                                    }],
+                                };
+                                on_commit(ops, window, cx);
+                            }
+                            on_toggle(close_key.clone(), window, cx);
+                        },
+                    ));
+                }
+            }
+
+            dropdown = dropdown.child(list);
+            card = card.child(dropdown);
         }
 
-        card.child(wrap)
+        card
     })
 }
 

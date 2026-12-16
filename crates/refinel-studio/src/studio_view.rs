@@ -249,6 +249,7 @@ pub struct StudioView {
     node_ai_input: Entity<StudioTextInput>,
     _node_ai_input_sub: Subscription,
     _icon_search_sub: Subscription,
+    _style_search_sub: Subscription,
     ai_cli_cmd_input: Entity<StudioTextInput>,
     _ai_cli_cmd_sub: Subscription,
     ai_cli_resume_input: Entity<StudioTextInput>,
@@ -301,6 +302,9 @@ pub struct StudioView {
     icon_search_input: Entity<StudioTextInput>,
     icon_search_draft: String,
     icon_search_query: String,
+    style_search_input: Entity<StudioTextInput>,
+    style_search_draft: String,
+    style_search_query: String,
     ui_test: Option<UiTestDriver>,
     dev_studio_build_watch: Option<Instant>,
     next_local_chat_id: u64,
@@ -409,6 +413,28 @@ impl StudioView {
                 TextInputEvent::Submitted(val) => {
                     this.icon_search_draft = val.clone();
                     this.icon_search_query = val.trim().to_string();
+                    cx.notify();
+                }
+                TextInputEvent::Blurred(_) => {}
+            }
+        });
+
+        let style_search_input = cx.new(|cx| {
+            StudioTextInput::new(cx, "", "スタイルを検索", TextInputStyle::default())
+        });
+        let style_search_sub = cx.subscribe(&style_search_input, |this, _entity, ev: &TextInputEvent, cx| {
+            match ev {
+                TextInputEvent::Changed(val) => {
+                    this.style_search_draft = val.clone();
+                    this.style_search_query = val.trim().to_string();
+                    this.inspector_ui
+                        .style_drawer_scroll
+                        .set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(val) => {
+                    this.style_search_draft = val.clone();
+                    this.style_search_query = val.trim().to_string();
                     cx.notify();
                 }
                 TextInputEvent::Blurred(_) => {}
@@ -666,6 +692,7 @@ impl StudioView {
             node_ai_input,
             _node_ai_input_sub: node_ai_input_sub,
             _icon_search_sub: icon_search_sub,
+            _style_search_sub: style_search_sub,
             ai_cli_cmd_input,
             _ai_cli_cmd_sub: ai_cli_cmd_sub,
             ai_cli_resume_input,
@@ -718,6 +745,9 @@ impl StudioView {
             icon_search_input,
             icon_search_draft: String::new(),
             icon_search_query: String::new(),
+            style_search_input,
+            style_search_draft: String::new(),
+            style_search_query: String::new(),
             ui_test,
             dev_studio_build_watch: None,
             next_local_chat_id: 1000,
@@ -1074,6 +1104,9 @@ impl StudioView {
             self.icon_search_draft.clear();
             self.icon_search_query.clear();
             self.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+            self.style_search_draft.clear();
+            self.style_search_query.clear();
+            self.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
             self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
         } else if self.last_selected_property != self.client.selected_property {
             self.last_selected_property = self.client.selected_property.clone();
@@ -1569,10 +1602,23 @@ impl StudioView {
             inp.update_style_and_placeholder("画面全体のデザイン変更を依頼", chat_style.clone());
         });
 
-        let mut node_ai_style = chat_style;
+        let mut node_ai_style = chat_style.clone();
         node_ai_style.max_lines = 3;
         self.node_ai_input.update(cx, |inp, _| {
             inp.update_style_and_placeholder("この要素をAIで調整", node_ai_style);
+        });
+        let mut search_style = chat_style;
+        search_style.font_size = 12.0;
+        search_style.pad_x = 2.0;
+        search_style.pad_y = 3.5;
+        search_style.radius = 7.0;
+        search_style.multiline = false;
+        search_style.max_lines = 1;
+        self.icon_search_input.update(cx, |inp, _| {
+            inp.update_style_and_placeholder("アイコンを検索", search_style.clone());
+        });
+        self.style_search_input.update(cx, |inp, _| {
+            inp.update_style_and_placeholder("スタイルを検索", search_style);
         });
 
         let ai_mono_style = TextInputStyle {
@@ -2891,6 +2937,15 @@ impl StudioView {
             self.icon_search_query.clear();
             self.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
             window.focus(&self.focus_handle);
+        } else if self.inspector_ui.style_menu_open_key.is_some() {
+            self.inspector_ui.style_menu_open_key = None;
+            self.inspector_ui
+                .style_drawer_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+            self.style_search_draft.clear();
+            self.style_search_query.clear();
+            self.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+            window.focus(&self.focus_handle);
         } else if self.client.ai_settings_open {
             self.flush_pending_ai_settings_save(cx);
             self.clear_api_key_draft_input(cx);
@@ -3547,6 +3602,9 @@ impl StudioView {
                     self.icon_search_draft.clear();
                     self.icon_search_query.clear();
                     self.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                    self.style_search_draft.clear();
+                    self.style_search_query.clear();
+                    self.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
                     self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
                     driver.advance();
                 }
@@ -3888,6 +3946,7 @@ impl StudioView {
                         "ai_model" => Some(self.ai_model_input.clone()),
                         "ai_api_key" => Some(self.ai_api_key_input.clone()),
                         "ai_base_url" => Some(self.ai_base_url_input.clone()),
+                        "style_search" => Some(self.style_search_input.clone()),
                         "inline" => self.inline_text_edit.as_ref().map(|edit| edit.input.clone()),
                         other if other.starts_with("tf:") => {
                             self.canvas_text_inputs.get(other).cloned()
@@ -4632,6 +4691,9 @@ impl Render for StudioView {
                     vh.update(cx, |this, cx| {
                         window.focus(&this.focus_handle);
                         this.inspector_ui.set_category(cat);
+                        this.style_search_draft.clear();
+                        this.style_search_query.clear();
+                        this.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
                         this.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
                         cx.notify();
                     });
@@ -4679,6 +4741,23 @@ impl Render for StudioView {
                             this.icon_search_draft.clear();
                             this.icon_search_query.clear();
                             this.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_style_menu: {
+                let vh = view_handle.clone();
+                Rc::new(move |key, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.inspector_ui.toggle_style_menu(&key);
+                        if this.inspector_ui.style_menu_open_key.as_deref() == Some(key.as_str()) {
+                            let handle = this.style_search_input.read(cx).focus_handle(cx);
+                            window.focus(&handle);
+                        } else {
+                            this.style_search_draft.clear();
+                            this.style_search_query.clear();
+                            this.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
                         }
                         cx.notify();
                     });
@@ -4998,6 +5077,8 @@ impl Render for StudioView {
             node_ai_draft: &self.node_ai_draft,
             icon_search_input: &self.icon_search_input,
             icon_search_query: &self.icon_search_query,
+            style_search_input: &self.style_search_input,
+            style_search_query: &self.style_search_query,
         };
 
         // Build Canvas Column (inset inside fixed window size alongside any docked side panels)
@@ -5013,6 +5094,10 @@ impl Render for StudioView {
                 cx.listener(|this, _, window, cx| {
                     this.context_menu = None;
                     this.inspector_ui.font_menu_open_key = None;
+                    this.inspector_ui.style_menu_open_key = None;
+                    this.style_search_draft.clear();
+                    this.style_search_query.clear();
+                    this.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
                     this.finish_inline_text_edit(cx);
                     window.focus(&this.focus_handle);
                     cx.notify();
