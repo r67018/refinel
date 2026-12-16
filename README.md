@@ -178,7 +178,7 @@ Actions can replay the `:animate` timeline of any animated node with `(animate "
 
 The target node must define `:animate`; referencing an unknown node or a node without an animation fails verification.
 
-Declarative triggers replay an animated node from a button press or text-field submission. Put `:animate-on` on the animated node with `:tap/<button-id>` or `:submit/<text-field-id>` matching the source control's `:id`. A triggered animation stays at its final resting frame on appearance and replays each time the event fires; the source control can still have its own `:on-tap` or `:on-submit` action. Studio's 動き tab exposes these choices as 動きの始まり using readable labels such as the button label or text-field placeholder.
+Declarative triggers replay an animated node from a button press or text-field submission. Put `:animate-on` on the animated node with `:tap/<button-id>` or `:submit/<text-field-id>` matching the source control's `:id`. A triggered animation stays at its final resting frame on appearance and replays each time the event fires; the source control can still have its own `:on-tap` or `:on-submit` action. Studio's 動き tab exposes them under トリガー with separate event and target selectors using readable labels such as the button label or text-field placeholder.
 
 ```lisp
 (box :id "card"

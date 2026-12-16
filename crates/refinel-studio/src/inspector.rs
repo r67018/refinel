@@ -3292,16 +3292,18 @@ fn render_motion_preset_card(
     })
 }
 
-struct AnimationTriggerOption {
-    keyword: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnimationTriggerSource {
+    event: &'static str,
+    source_id: String,
     label: String,
 }
 
-fn collect_animation_trigger_options(
+fn collect_animation_trigger_sources(
     node: &RenderNode,
     client: &StudioClientState,
     seen: &mut std::collections::HashSet<String>,
-    out: &mut Vec<AnimationTriggerOption>,
+    out: &mut Vec<AnimationTriggerSource>,
 ) {
     if node.kind == "button" || node.kind == "text-field" {
         let source_id = node
@@ -3313,31 +3315,97 @@ fn collect_animation_trigger_options(
             if node.kind == "button" {
                 let label = match props.get("label") {
                     Some(ResolvedPropValue::String { value }) if !value.trim().is_empty() => {
-                        format!("{} を押したとき", value.trim())
+                        value.trim().to_string()
                     }
-                    _ => "ボタンを押したとき".to_string(),
+                    _ => "ボタン".to_string(),
                 };
-                out.push(AnimationTriggerOption {
-                    keyword: Some(format!("tap/{source_id}")),
+                out.push(AnimationTriggerSource {
+                    event: "tap",
+                    source_id,
                     label,
                 });
             } else {
                 let label = match props.get("placeholder") {
                     Some(ResolvedPropValue::String { value }) if !value.trim().is_empty() => {
-                        format!("{} を送信したとき", value.trim())
+                        value.trim().to_string()
                     }
-                    _ => "入力欄を送信したとき".to_string(),
+                    _ => "入力欄".to_string(),
                 };
-                out.push(AnimationTriggerOption {
-                    keyword: Some(format!("submit/{source_id}")),
+                out.push(AnimationTriggerSource {
+                    event: "submit",
+                    source_id,
                     label,
                 });
             }
         }
     }
     for child in &node.children {
-        collect_animation_trigger_options(child, client, seen, out);
+        collect_animation_trigger_sources(child, client, seen, out);
     }
+}
+
+fn parse_animation_trigger_keyword(current: Option<&str>) -> (Option<&str>, Option<&str>) {
+    let Some(trigger) = current else {
+        return (None, None);
+    };
+    let Some((event, source_id)) = trigger.trim().trim_start_matches(':').split_once('/') else {
+        return (None, None);
+    };
+    let event = if event.trim().trim_start_matches(':').eq_ignore_ascii_case("tap") {
+        "tap"
+    } else if event
+        .trim()
+        .trim_start_matches(':')
+        .eq_ignore_ascii_case("submit")
+    {
+        "submit"
+    } else {
+        return (None, None);
+    };
+    (Some(event), Some(source_id.trim()))
+}
+
+fn motion_trigger_target_selection_ops(
+    edit_id: &str,
+    event: &str,
+    source_id: &str,
+) -> Vec<RewriteOp> {
+    vec![RewriteOp::SetNodePropLiteral {
+        node_id: edit_id.to_string(),
+        prop: "animate-on".to_string(),
+        value: LiteralValue::Keyword(format!("{event}/{source_id}")),
+    }]
+}
+
+fn motion_trigger_event_selection_ops(
+    edit_id: &str,
+    event: Option<&str>,
+    current_target: Option<&str>,
+    sources: &[AnimationTriggerSource],
+    has_trigger_prop: bool,
+) -> Vec<RewriteOp> {
+    let Some(event) = event else {
+        return motion_trigger_selection_ops(edit_id, None, has_trigger_prop);
+    };
+    let target = current_target
+        .and_then(|target| {
+            sources
+                .iter()
+                .find(|source| source.event == event && source.source_id == target)
+        })
+        .or_else(|| sources.iter().find(|source| source.event == event));
+    let Some(target) = target else {
+        return Vec::new();
+    };
+    motion_trigger_target_selection_ops(edit_id, event, &target.source_id)
+}
+
+fn trigger_field_label(label: &'static str, theme: &ResolvedTheme) -> gpui::Div {
+    div()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.text_secondary)
+        .child(label)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3352,39 +3420,52 @@ fn render_motion_trigger_card(
     card_inner_w: f32,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
-    let mut options = vec![AnimationTriggerOption {
-        keyword: None,
-        label: "表示したとき".to_string(),
-    }];
+    let mut sources = Vec::new();
     if let Some(snapshot) = client.snapshot.as_ref() {
         let mut seen = std::collections::HashSet::new();
-        collect_animation_trigger_options(&snapshot.tree, client, &mut seen, &mut options);
+        collect_animation_trigger_sources(&snapshot.tree, client, &mut seen, &mut sources);
     }
+    let (current_event, current_target) = parse_animation_trigger_keyword(current_trigger);
     let has_trigger_prop = node.props.iter().any(|p| p.name == "animate-on")
         || current_trigger.is_some();
-    let mut list = div().flex().flex_col().gap(px(5.0)).w_full();
-    for (idx, option) in options.iter().enumerate() {
-        let selected = match &option.keyword {
-            Some(keyword) => current_trigger
-                .is_some_and(|current| current.eq_ignore_ascii_case(keyword)),
-            None => current_trigger.is_none(),
+    let has_tap = sources.iter().any(|source| source.event == "tap");
+    let has_submit = sources.iter().any(|source| source.event == "submit");
+    let events: [(&str, &str, bool); 3] = [
+        ("appear", "表示したとき", true),
+        ("tap", "押したとき", has_tap),
+        ("submit", "送信したとき", has_submit),
+    ];
+    let cols = 3usize;
+    let gap = 5.0_f32;
+    let mut event_row = div().flex().flex_row().gap(px(gap)).w_full();
+    for (idx, (event_key, label, enabled)) in events.iter().enumerate() {
+        let selected = match current_event {
+            Some(event) => *event_key == event,
+            None => *event_key == "appear",
         };
-        let ops = motion_trigger_selection_ops(
+        let event_choice = if *event_key == "appear" {
+            None
+        } else {
+            Some(*event_key)
+        };
+        let ops = motion_trigger_event_selection_ops(
             edit_id,
-            option.keyword.as_deref(),
+            event_choice,
+            current_target,
+            &sources,
             has_trigger_prop,
         );
         let on_commit = Rc::clone(&callbacks.on_commit_ops);
-        list = list.child(widgets::pill_button(
-            format!("anim_trigger:{ui_id}:{idx}"),
-            option.label.clone(),
+        event_row = event_row.child(widgets::pill_button(
+            format!("anim_trigger_event:{ui_id}:{event_key}"),
+            *label,
             None,
             selected,
-            true,
+            *enabled,
             false,
-            Some(card_inner_w),
+            Some(cell_inner_width(card_inner_w, cols, gap, idx)),
             27.0,
-            11.5,
+            11.0,
             theme,
             move |window, cx| {
                 if !ops.is_empty() {
@@ -3393,9 +3474,73 @@ fn render_motion_trigger_card(
             },
         ));
     }
+
+    let mut fields = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .w_full()
+        .child(trigger_field_label("イベント", theme))
+        .child(event_row);
+
+    if let Some(event) = current_event {
+        let targets: Vec<&AnimationTriggerSource> = sources
+            .iter()
+            .filter(|source| source.event == event)
+            .collect();
+        let mut target_row = div().flex().flex_row().flex_wrap().gap(px(gap)).w_full();
+        if targets.is_empty() {
+            target_row = target_row.child(widgets::pill_button(
+                format!("anim_trigger_target:{ui_id}:none"),
+                "なし",
+                None,
+                false,
+                false,
+                false,
+                Some(card_inner_w),
+                27.0,
+                11.5,
+                theme,
+                move |_, _| {},
+            ));
+        } else {
+            let target_cols = targets.len().min(2);
+            for (idx, source) in targets.iter().enumerate() {
+                let selected = current_target == Some(source.source_id.as_str());
+                let ops = motion_trigger_target_selection_ops(edit_id, event, &source.source_id);
+                let on_commit = Rc::clone(&callbacks.on_commit_ops);
+                let width = if targets.len() == 1 {
+                    card_inner_w
+                } else {
+                    cell_inner_width(card_inner_w, target_cols, gap, idx)
+                };
+                target_row = target_row.child(widgets::pill_button(
+                    format!("anim_trigger_target:{ui_id}:{idx}"),
+                    source.label.clone(),
+                    None,
+                    selected,
+                    true,
+                    false,
+                    Some(width),
+                    27.0,
+                    11.5,
+                    theme,
+                    move |window, cx| {
+                        if !ops.is_empty() {
+                            on_commit(ops.clone(), window, cx);
+                        }
+                    },
+                ));
+            }
+        }
+        fields = fields
+            .child(trigger_field_label("ターゲット", theme))
+            .child(target_row);
+    }
+
     inspector_card(theme, card_outer_w, false, |card| {
-        card.child(motion_card_title("動きの始まり", theme))
-            .child(list)
+        card.child(motion_card_title("トリガー", theme))
+            .child(fields)
     })
 }
 
@@ -7134,48 +7279,49 @@ mod tests {
         assert!(motion_trigger_selection_ops("card", None, false).is_empty());
     }
 
-    #[test]
-    fn animation_trigger_options_use_readable_labels_without_internal_ids() {
-        fn node(
-            id: &str,
-            kind: &str,
-            props: Vec<(&str, &str)>,
-            children: Vec<RenderNode>,
-        ) -> RenderNode {
-            RenderNode {
-                id: id.to_string(),
-                source_id: None,
-                kind: kind.to_string(),
-                props: props
-                    .into_iter()
-                    .map(|(name, value)| ResolvedProp {
-                        name: name.to_string(),
-                        value: ResolvedPropValue::String {
-                            value: value.to_string(),
-                        },
-                        provenance: PropProvenance::Literal {
-                            source: format!("\"{value}\""),
-                        },
-                    })
-                    .collect(),
-                active_branch: None,
-                children,
-            }
+    fn trigger_test_node(
+        id: &str,
+        kind: &str,
+        props: Vec<(&str, &str)>,
+        children: Vec<RenderNode>,
+    ) -> RenderNode {
+        RenderNode {
+            id: id.to_string(),
+            source_id: None,
+            kind: kind.to_string(),
+            props: props
+                .into_iter()
+                .map(|(name, value)| ResolvedProp {
+                    name: name.to_string(),
+                    value: ResolvedPropValue::String {
+                        value: value.to_string(),
+                    },
+                    provenance: PropProvenance::Literal {
+                        source: format!("\"{value}\""),
+                    },
+                })
+                .collect(),
+            active_branch: None,
+            children,
         }
-        let tree = node(
+    }
+
+    #[test]
+    fn animation_trigger_sources_use_readable_labels_without_internal_ids() {
+        let tree = trigger_test_node(
             "root",
             "vstack",
             vec![],
             vec![
-                node("press_btn", "button", vec![("label", "Press")], vec![]),
-                node(
+                trigger_test_node("press_btn", "button", vec![("label", "Press")], vec![]),
+                trigger_test_node(
                     "search_input",
                     "text-field",
                     vec![("placeholder", "Search")],
                     vec![],
                 ),
-                node("empty_btn", "button", vec![("label", "")], vec![]),
-                node("plain_input", "text-field", vec![], vec![]),
+                trigger_test_node("empty_btn", "button", vec![("label", "")], vec![]),
+                trigger_test_node("plain_input", "text-field", vec![], vec![]),
             ],
         );
         let mut client = StudioClientState::new("ws://localhost:0/ws".to_string(), true);
@@ -7194,43 +7340,127 @@ mod tests {
             tree,
             revision: 1,
         });
-        let mut options = vec![AnimationTriggerOption {
-            keyword: None,
-            label: "表示したとき".to_string(),
-        }];
+        let mut sources = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        collect_animation_trigger_options(
+        collect_animation_trigger_sources(
             &client.snapshot.as_ref().unwrap().tree,
             &client,
             &mut seen,
-            &mut options,
+            &mut sources,
         );
-        let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+        let rows: Vec<(&str, &str, &str)> = sources
+            .iter()
+            .map(|source| (source.event, source.source_id.as_str(), source.label.as_str()))
+            .collect();
         assert_eq!(
-            labels,
+            rows,
             vec![
-                "表示したとき",
-                "Press を押したとき",
-                "Search を送信したとき",
-                "ボタンを押したとき",
-                "入力欄を送信したとき",
+                ("tap", "press_btn", "Press"),
+                ("submit", "search_input", "Search"),
+                ("tap", "empty_btn", "ボタン"),
+                ("submit", "plain_input", "入力欄"),
             ]
         );
-        let keywords: Vec<Option<&str>> = options.iter().map(|o| o.keyword.as_deref()).collect();
+        assert!(sources.iter().all(|source| {
+            !source.label.contains("press_btn")
+                && !source.label.contains("search_input")
+                && !source.label.contains(':')
+                && !source.label.contains('/')
+                && !source.label.contains("押したとき")
+                && !source.label.contains("送信したとき")
+        }));
         assert_eq!(
-            keywords,
-            vec![
-                None,
-                Some("tap/press_btn"),
-                Some("submit/search_input"),
-                Some("tap/empty_btn"),
-                Some("submit/plain_input"),
-            ]
+            parse_animation_trigger_keyword(Some("tap/press_btn")),
+            (Some("tap"), Some("press_btn"))
         );
-        assert!(labels.iter().all(|label| !label.contains("press_btn")
-            && !label.contains("search_input")
-            && !label.contains(':')
-            && !label.contains('/')));
+        assert_eq!(
+            parse_animation_trigger_keyword(Some(":submit/search_input")),
+            (Some("submit"), Some("search_input"))
+        );
+        assert_eq!(
+            parse_animation_trigger_keyword(Some("hold/press_btn")),
+            (None, None)
+        );
+        assert_eq!(parse_animation_trigger_keyword(None), (None, None));
+    }
+
+    #[test]
+    fn motion_trigger_event_and_target_ops_choose_event_and_target_separately() {
+        let sources = vec![
+            AnimationTriggerSource {
+                event: "tap",
+                source_id: "press_btn".to_string(),
+                label: "Press".to_string(),
+            },
+            AnimationTriggerSource {
+                event: "tap",
+                source_id: "reset_btn".to_string(),
+                label: "Reset".to_string(),
+            },
+            AnimationTriggerSource {
+                event: "submit",
+                source_id: "search_input".to_string(),
+                label: "Search".to_string(),
+            },
+        ];
+        let assert_keyword = |ops: Vec<RewriteOp>, expected: &str| {
+            assert_eq!(ops.len(), 1);
+            assert!(
+                matches!(
+                    &ops[0],
+                    RewriteOp::SetNodePropLiteral { node_id, prop, value: LiteralValue::Keyword(value) }
+                        if node_id == "card" && prop == "animate-on" && value == expected
+                ),
+                "unexpected ops: {ops:?}"
+            );
+        };
+
+        let appear =
+            motion_trigger_event_selection_ops("card", None, Some("press_btn"), &sources, true);
+        assert_eq!(appear.len(), 1);
+        assert!(matches!(
+            &appear[0],
+            RewriteOp::RemoveNodeProp { node_id, prop }
+                if node_id == "card" && prop == "animate-on"
+        ));
+        assert!(motion_trigger_event_selection_ops("card", None, None, &sources, false).is_empty());
+
+        assert_keyword(
+            motion_trigger_event_selection_ops("card", Some("tap"), None, &sources, false),
+            "tap/press_btn",
+        );
+        assert_keyword(
+            motion_trigger_event_selection_ops(
+                "card",
+                Some("tap"),
+                Some("reset_btn"),
+                &sources,
+                true,
+            ),
+            "tap/reset_btn",
+        );
+        assert_keyword(
+            motion_trigger_event_selection_ops(
+                "card",
+                Some("tap"),
+                Some("search_input"),
+                &sources,
+                true,
+            ),
+            "tap/press_btn",
+        );
+        assert_keyword(
+            motion_trigger_event_selection_ops("card", Some("submit"), None, &sources, true),
+            "submit/search_input",
+        );
+        assert_keyword(
+            motion_trigger_target_selection_ops("card", "tap", "reset_btn"),
+            "tap/reset_btn",
+        );
+        assert!(
+            motion_trigger_event_selection_ops("card", Some("submit"), None, &sources[..2], true)
+                .is_empty()
+        );
     }
 
 }
