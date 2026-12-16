@@ -901,3 +901,41 @@ fn compiles_actions_that_replay_node_animations() {
         "loop = \"once\", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f), replayKey = __refinelAnimTicks[\"cta\"] ?: 0)).testTag(\"cta\")"
     ));
 }
+
+const SHADOW_RFL: &str = r##"(app ShadowApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (state depth :int 20)
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md
+        (box :id "card" :padding :space/md :bg :color/surface :radius :radius/md :shadow 35
+          (text :id "label" :value "Hello" :shadow 0))
+        (button :id "btn" :label "Go" :bg :color/surface :shadow (+ depth 10))))))
+"##;
+
+#[test]
+fn compiles_shadow_strength_to_compose_shadow_modifier() {
+    let app = parse_app(SHADOW_RFL).unwrap();
+    let bundle = compile_compose(&app).expect("compile compose with shadow");
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(screen.contains("import androidx.compose.ui.draw.shadow"));
+    assert!(
+        screen.contains("Color.Black.copy(alpha = 0.35f)"),
+        "compose missing shadow alpha:\n{screen}"
+    );
+    assert!(
+        screen.contains(".shadow(elevation =") && screen.contains("shape = RoundedCornerShape(RefinelTokens.radiusMd)"),
+        "compose missing shadow modifier:\n{screen}"
+    );
+    assert!(
+        screen.contains("((depth + 10) / 100f).coerceIn(0f, 1f)")
+            || screen.contains("coerceIn(0f, 1f)"),
+        "compose missing dynamic shadow alpha:\n{screen}"
+    );
+    let label_start = screen.find("testTag(\"label\")").unwrap_or(0);
+    let _ = label_start;
+}

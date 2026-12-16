@@ -229,7 +229,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     },
                     "prop": {
                         "type": "string",
-                        "description": "Node property name (e.g. 'size', 'weight', 'color', 'bg', 'border', 'border-color', 'padding', 'margin', 'gap', 'radius', 'value', 'label', 'placeholder', 'width', 'height', 'font', 'align', 'icon')."
+                        "description": "Node property name (e.g. 'size', 'weight', 'color', 'bg', 'border', 'border-color', 'padding', 'margin', 'gap', 'radius', 'shadow', 'value', 'label', 'placeholder', 'width', 'height', 'font', 'align', 'icon'). ':shadow' takes a number from 0 to 100 controlling shadow strength; 0 removes the shadow."
                     },
                     "value": {
                         "description": "Literal property value (string, custom font name, number, boolean, ':keyword', ':icon/<name>', or tagged LiteralValue object), or numeric value when updating a space/radius token."

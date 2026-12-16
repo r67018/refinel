@@ -1993,6 +1993,27 @@ async fn run_deterministic_node_assistant(
         || norm.contains("フォントサイズ")
         || lower.contains("size")
         || lower.contains("pt");
+    let mentions_shadow = norm.contains("影") || lower.contains("shadow");
+
+    if mentions_shadow
+        && matches!(
+            node.kind.as_str(),
+            "button" | "text-field" | "box" | "vstack" | "hstack" | "text"
+        )
+    {
+        let current = current_number_prop(node, "shadow").unwrap_or(0.0);
+        let next = shadow_next_strength(&norm, &lower, current).round().clamp(0.0, 100.0) as i64;
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "shadow".to_string(),
+            value: LiteralValue::Int(next),
+        });
+        descriptions.push(if next <= 0 {
+            format!("{} の影を外しました", node.id)
+        } else {
+            format!("{} の影の濃さを {}% に変更しました", node.id, next)
+        });
+    }
 
     if let Some((font_lit, font_label)) = detect_font(prompt, &norm, &lower)
         && matches!(node.kind.as_str(), "text" | "text-field" | "button")
@@ -2768,6 +2789,32 @@ async fn handle_icon_addition(
     }
 }
 
+fn shadow_next_strength(norm: &str, lower: &str, current: f64) -> f64 {
+    if let Some(explicit) = extract_number_near(norm, &["影の濃さ", "影", "濃さ", "shadow"]) {
+        return explicit.clamp(0.0, 100.0);
+    }
+    if norm.contains("消") || norm.contains("なし") || lower.contains("remove") || lower.contains("off") {
+        return 0.0;
+    }
+    if norm.contains("薄く")
+        || norm.contains("弱く")
+        || norm.contains("軽く")
+        || lower.contains("lighter")
+        || lower.contains("less")
+    {
+        return if current <= 0.0 {
+            0.0
+        } else {
+            (current - 10.0).max(0.0)
+        };
+    }
+    if current <= 0.0 {
+        30.0
+    } else {
+        (current + 10.0).min(100.0)
+    }
+}
+
 async fn handle_property_edits(
     session: &Arc<DevSession>,
     original: &str,
@@ -2842,6 +2889,32 @@ async fn handle_property_edits(
             weight_display_name(next_weight)
         ));
         summary_parts.push(format!("{} :weight :{}", node.id, next_weight));
+    }
+
+    let mentions_shadow = norm.contains("影") || lower.contains("shadow");
+
+    // Shadow detection
+    if mentions_shadow
+        && let Some(node) = pick_target_node(
+            ctx,
+            norm,
+            lower,
+            &["button", "text-field", "box", "vstack", "hstack", "text"],
+        )
+    {
+        let current = current_number_prop(node, "shadow").unwrap_or(0.0);
+        let next = shadow_next_strength(norm, lower, current).round().clamp(0.0, 100.0) as i64;
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "shadow".to_string(),
+            value: LiteralValue::Int(next),
+        });
+        descriptions.push(if next <= 0 {
+            format!("{} の影を外しました", node.id)
+        } else {
+            format!("{} の影の濃さを {}% に変更しました", node.id, next)
+        });
+        summary_parts.push(format!("{} :shadow {}", node.id, next));
     }
 
     // Radius detection

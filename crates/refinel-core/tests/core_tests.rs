@@ -4550,3 +4550,113 @@ fn border_and_border_color_verify_resolve_rewrite_and_reject_invalid_values() {
         bad_style_color.diagnostics
     );
 }
+
+#[test]
+fn shadow_prop_verifies_runtime_styles_and_rewrites() {
+    let source = r##"(app ShadowApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (space :md 16)
+    (radius :md 12))
+  (styles
+    (style :card
+      :bg :color/surface
+      :radius :radius/md
+      :shadow 40))
+  (screen Home
+    (state depth :int 20)
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md
+        (box :id "card" :style :style/card :padding :space/md :shadow 35
+          (text :id "label" :value "Hello" :color :color/bg))
+        (button :id "btn" :label "Go" :bg :color/surface :shadow (+ depth 10))
+        (text :id "flat" :value "Flat" :shadow 0)))))
+"##;
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    let app = parse_app(source).expect("parse shadow app");
+    let runtime = Runtime::new(app).expect("runtime");
+    let tree = runtime.tree();
+    let card = tree.find_by_id("card").expect("card");
+    assert_eq!(
+        card.props
+            .iter()
+            .find(|p| p.name == "shadow")
+            .map(|p| p.value.clone()),
+        Some(ResolvedPropValue::Number { value: 35.0 })
+    );
+    let btn = tree.find_by_id("btn").expect("btn");
+    assert_eq!(
+        btn.props
+            .iter()
+            .find(|p| p.name == "shadow")
+            .map(|p| p.value.clone()),
+        Some(ResolvedPropValue::Number { value: 30.0 })
+    );
+
+    // Style resolution carries `:shadow` onto styled nodes.
+    let resolved = parse_app(source).unwrap().with_resolved_styles();
+    let card_node = resolved.screens[0].view.find_by_id("card").expect("card");
+    assert_eq!(
+        card_node.prop("shadow").and_then(|p| match &p.value {
+            PropValue::Literal(LiteralValue::Int(v)) => Some(*v),
+            _ => None,
+        }),
+        Some(35)
+    );
+
+    // Rewrites insert, update, and remove `:shadow`.
+    let (inserted, _) = apply_and_verify(
+        source,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "flat".to_string(),
+            prop: "shadow".to_string(),
+            value: LiteralValue::Int(55),
+        }],
+    )
+    .expect("insert shadow");
+    assert!(inserted.contains(":shadow 55"));
+    let (updated, _) = apply_and_verify(
+        &inserted,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "flat".to_string(),
+            prop: "shadow".to_string(),
+            value: LiteralValue::Int(75),
+        }],
+    )
+    .expect("update shadow");
+    assert!(updated.contains(":shadow 75"));
+    let (removed, _) = apply_and_verify(
+        &updated,
+        &[RewriteOp::RemoveNodeProp {
+            node_id: "flat".to_string(),
+            prop: "shadow".to_string(),
+        }],
+    )
+    .expect("remove shadow");
+    assert!(!removed.contains(":shadow 75"));
+
+    // Invalid shadow values are rejected.
+    let negative = source.replace(":shadow 35", ":shadow -1");
+    assert!(verify_source(&negative).diagnostics.iter().any(|d| d.code == "invalid_prop_value"));
+    let too_large = source.replace(":shadow 35", ":shadow 101");
+    assert!(verify_source(&too_large).diagnostics.iter().any(|d| d.code == "invalid_prop_value"));
+    let keyword = source.replace(":shadow 35", ":shadow :strong");
+    assert!(verify_source(&keyword).diagnostics.iter().any(|d| d.code == "invalid_prop_value"));
+    let bad_type = source.replace(":shadow 35", ":shadow \"dark\"");
+    assert!(verify_source(&bad_type).diagnostics.iter().any(|d| d.code == "invalid_prop_value"));
+    let bad_expr = source.replace(":shadow (+ depth 10)", ":shadow (str depth)");
+    assert!(verify_source(&bad_expr).diagnostics.iter().any(|d| d.code == "type_mismatch"));
+    let bad_style = source.replace(":shadow 40", ":shadow 140");
+    let style_report = verify_source(&bad_style);
+    assert!(
+        style_report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_style_value"),
+        "got: {:?}",
+        style_report.diagnostics
+    );
+}

@@ -231,6 +231,38 @@ fn emit_stylesheet(app: &App) -> Result<String, CompileError> {
     Ok(out)
 }
 
+fn push_shadow_decl(
+    app: &App,
+    node: &ViewNode,
+    decls: &mut Vec<String>,
+) -> Result<(), CompileError> {
+    let Some(prop) = node.prop("shadow") else {
+        return Ok(());
+    };
+    let strength = match &prop.value {
+        PropValue::Literal(LiteralValue::Int(i)) => *i as f64,
+        PropValue::Literal(LiteralValue::Float(f)) => *f,
+        PropValue::Expr { .. } => return Ok(()),
+        _ => {
+            return Err(CompileError::Internal(
+                "invalid shadow property value".to_string(),
+            ));
+        }
+    };
+    let alpha = refinel_core::shadow_alpha(strength);
+    if alpha <= 0.0 {
+        return Ok(());
+    }
+    let _ = app;
+    decls.push(format!(
+        "box-shadow: 0 {}px {}px rgba(0, 0, 0, {});",
+        format_number(refinel_core::SHADOW_OFFSET_Y),
+        format_number(refinel_core::SHADOW_BLUR_RADIUS),
+        format_number(alpha)
+    ));
+    Ok(())
+}
+
 fn emit_node_css(
     out: &mut String,
     app: &App,
@@ -264,6 +296,7 @@ fn emit_node_css(
             if let Some(rad) = resolve_css_dimension(app, node.prop("radius"))? {
                 decls.push(format!("border-radius: {rad};"));
             }
+            push_shadow_decl(app, node, &mut decls)?;
             if !is_root {
                 if let Some(w) = resolve_css_dimension(app, node.prop("width"))? {
                     decls.push(format!("min-width: {w};"));
@@ -299,6 +332,7 @@ fn emit_node_css(
             if let Some(rad) = resolve_css_dimension(app, node.prop("radius"))? {
                 decls.push(format!("border-radius: {rad};"));
             }
+            push_shadow_decl(app, node, &mut decls)?;
             if !is_root {
                 if let Some(w) = resolve_css_dimension(app, node.prop("width"))? {
                     decls.push(format!("min-width: {w};"));
@@ -336,6 +370,7 @@ fn emit_node_css(
                 decls.push(format!("margin: {margin};"));
             }
             decls.push(format!("border-radius: {rad};"));
+            push_shadow_decl(app, node, &mut decls)?;
             if let Some(c) = node.prop("color") {
                 decls.push(format!("color: {};", emit_css_color(app, &c.value)?));
             }
@@ -371,6 +406,7 @@ fn emit_node_css(
                 decls.push(format!("margin: {margin};"));
             }
             decls.push(format!("border-radius: {rad};"));
+            push_shadow_decl(app, node, &mut decls)?;
             if let Some(c) = node.prop("color") {
                 decls.push(format!("color: {};", emit_css_color(app, &c.value)?));
             }

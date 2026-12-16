@@ -1379,6 +1379,7 @@ fn emit_view_node(
                     "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
                 );
             }
+            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
             emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), &rad_val)?;
             if let Some(m) = node.prop("margin") {
                 let m_val = emit_dimension_prop(ctx, &m.value, env)?;
@@ -1495,6 +1496,7 @@ fn emit_view_node(
                 out,
                 "{mod_pad}.clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
             );
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, &rad_val)?;
             if let Some(m) = node.prop("margin") {
                 let m_val = emit_dimension_prop(ctx, &m.value, env)?;
@@ -1569,6 +1571,7 @@ fn emit_view_node(
                 out,
                 "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
             );
+            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
             emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), &rad_val)?;
             if let Some(m) = node.prop("margin") {
                 let m_val = emit_dimension_prop(ctx, &m.value, env)?;
@@ -1754,6 +1757,7 @@ fn emit_container_modifiers(
             "{pad}.clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
         );
     }
+    emit_shadow_modifier(out, ctx, node, env, pad)?;
     emit_border_overlay(out, ctx, node, env, pad, &rad_val)?;
     if let Some(m) = node.prop("margin") {
         let m_val = emit_dimension_prop(ctx, &m.value, env)?;
@@ -1782,6 +1786,50 @@ fn emit_border_overlay(
     let _ = writeln!(
         out,
         "{pad}.overlay(RoundedRectangle(cornerRadius: {radius_expr}, style: .continuous).strokeBorder({color}, lineWidth: {width}))"
+    );
+    Ok(())
+}
+
+fn emit_shadow_modifier(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    let Some(prop) = node.prop("shadow") else {
+        return Ok(());
+    };
+    let alpha_expr = match &prop.value {
+        PropValue::Literal(LiteralValue::Int(i)) => {
+            let alpha = refinel_core::shadow_alpha(*i as f64);
+            if alpha <= 0.0 {
+                return Ok(());
+            }
+            format_number(alpha)
+        }
+        PropValue::Literal(LiteralValue::Float(f)) => {
+            let alpha = refinel_core::shadow_alpha(*f);
+            if alpha <= 0.0 {
+                return Ok(());
+            }
+            format_number(alpha)
+        }
+        PropValue::Expr { expr, .. } => {
+            let code = emit_expr(expr, env, None, true, ctx)?;
+            format!("Swift.min(Swift.max(Double({code}) / 100.0, 0.0), 1.0)")
+        }
+        _ => {
+            return Err(CompileError::Internal(
+                "invalid shadow property value".to_string(),
+            ));
+        }
+    };
+    let _ = writeln!(
+        out,
+        "{pad}.shadow(color: Color.black.opacity({alpha_expr}), radius: {}, x: 0, y: {})",
+        format_number(refinel_core::SHADOW_BLUR_RADIUS),
+        format_number(refinel_core::SHADOW_OFFSET_Y)
     );
     Ok(())
 }

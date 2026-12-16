@@ -793,6 +793,7 @@ struct ScreenUsage {
     has_text_align: bool,
     has_async_action: bool,
     has_capabilities: bool,
+    has_shadow: bool,
     used_icons: BTreeSet<&'static str>,
     used_vector_icons: BTreeSet<String>,
 }
@@ -851,6 +852,9 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
         && matches!(font_prop.value, PropValue::Literal(LiteralValue::Str(_)))
     {
         usage.has_custom_font = true;
+    }
+    if node.prop("shadow").is_some() {
+        usage.has_shadow = true;
     }
     for child in &node.children {
         collect_usage(child, usage);
@@ -1031,6 +1035,10 @@ fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
     out.push_str("import androidx.compose.ui.Alignment\n");
     out.push_str("import androidx.compose.ui.Modifier\n");
     out.push_str("import androidx.compose.ui.draw.clip\n");
+    if usage.has_shadow {
+        out.push_str("import androidx.compose.ui.draw.shadow\n");
+        out.push_str("import androidx.compose.ui.graphics.Color\n");
+    }
     if usage.has_capabilities {
         out.push_str("import androidx.compose.ui.platform.LocalContext\n");
     }
@@ -1465,6 +1473,7 @@ fn emit_view_node(
                 is_root,
                 parent_stack,
             )?;
+            append_shadow_modifier(&mut modifier, &ctx.emit, node, env)?;
             let radius = match node.prop("radius") {
                 Some(r) => emit_dp_prop(&ctx.emit, &r.value, env)?,
                 None => "0.dp".to_string(),
@@ -1841,6 +1850,7 @@ fn build_container_modifier(
 ) -> Result<String, CompileError> {
     let mut modifier = String::from("Modifier");
     append_size_modifiers(&mut modifier, ctx, node, env, is_root, parent_stack)?;
+    append_shadow_modifier(&mut modifier, ctx, node, env)?;
     let rad_val = match node.prop("radius") {
         Some(rad) => emit_dp_prop(ctx, &rad.value, env)?,
         None => "0.dp".to_string(),
@@ -1882,6 +1892,7 @@ fn build_leaf_modifier(
 ) -> Result<String, CompileError> {
     let mut modifier = String::from("Modifier");
     append_size_modifiers(&mut modifier, ctx, node, env, is_root, parent_stack)?;
+    append_shadow_modifier(&mut modifier, ctx, node, env)?;
     let rad_val = match node.prop("radius") {
         Some(rad) => emit_dp_prop(ctx, &rad.value, env)?,
         None => "0.dp".to_string(),
@@ -1931,6 +1942,60 @@ fn append_border_modifier(
     let _ = write!(
         modifier,
         ".border({width}, {color}, RoundedCornerShape({radius_expr}))"
+    );
+    Ok(())
+}
+
+fn append_shadow_modifier(
+    modifier: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+) -> Result<(), CompileError> {
+    let Some(prop) = node.prop("shadow") else {
+        return Ok(());
+    };
+    let (alpha_code, elevation_code) = match &prop.value {
+        PropValue::Literal(LiteralValue::Int(i)) => {
+            let alpha = refinel_core::shadow_alpha(*i as f64);
+            if alpha <= 0.0 {
+                return Ok(());
+            }
+            (
+                format!("{}f", format_number(alpha)),
+                format!("{}.dp", format_number(4.0 + alpha * 12.0)),
+            )
+        }
+        PropValue::Literal(LiteralValue::Float(f)) => {
+            let alpha = refinel_core::shadow_alpha(*f);
+            if alpha <= 0.0 {
+                return Ok(());
+            }
+            (
+                format!("{}f", format_number(alpha)),
+                format!("{}.dp", format_number(4.0 + alpha * 12.0)),
+            )
+        }
+        PropValue::Expr { expr, .. } => {
+            let code = emit_expr(expr, env, None, true, ctx)?;
+            (
+                format!("(({code}) / 100f).coerceIn(0f, 1f)"),
+                format!("(4f + (({code}) / 100f).coerceIn(0f, 1f) * 12f).dp"),
+            )
+        }
+        _ => {
+            return Err(CompileError::Internal(
+                "invalid shadow property value".to_string(),
+            ));
+        }
+    };
+    let radius = match node.prop("radius") {
+        Some(r) => emit_dp_prop(ctx, &r.value, env)?,
+        None => "0.dp".to_string(),
+    };
+    let _ = write!(
+        modifier,
+        ".shadow(elevation = {elevation_code}, shape = RoundedCornerShape({radius}), clip = false, ambientColor = Color.Black.copy(alpha = {alpha_code}), spotColor = Color.Black.copy(alpha = {alpha_code}))"
     );
     Ok(())
 }
