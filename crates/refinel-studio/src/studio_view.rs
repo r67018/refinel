@@ -1321,7 +1321,7 @@ impl StudioView {
     }
 
     fn send_commit_ops(&mut self, ops: Vec<RewriteOp>) {
-        let normalized = self.client.normalize_rewrite_ops(ops);
+        let normalized = self.client.prepare_rewrite_ops(ops);
         let mut motion_nodes: Vec<String> = Vec::new();
         for op in &normalized {
             if let RewriteOp::SetNodePropLiteral { node_id, prop, .. }

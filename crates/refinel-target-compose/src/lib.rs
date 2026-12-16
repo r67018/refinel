@@ -936,6 +936,7 @@ fn emit_screen_file(
         None,
         1,
         true,
+        None,
     )?;
     out.push_str("}\n");
 
@@ -1165,6 +1166,7 @@ fn emit_test_tag_expr(node_id: &str, key_suffix: Option<&str>) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_view_node(
     out: &mut String,
     ctx: &ScreenCtx<'_>,
@@ -1173,6 +1175,7 @@ fn emit_view_node(
     key_suffix: Option<&str>,
     indent: usize,
     is_root: bool,
+    parent_stack: Option<ViewKind>,
 ) -> Result<(), CompileError> {
     let pad = "    ".repeat(indent);
     let node_id = node.id.as_deref().unwrap_or("");
@@ -1189,7 +1192,8 @@ fn emit_view_node(
                 Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
                 None => "0.dp".to_string(),
             };
-            let modifier = build_container_modifier(&ctx.emit, node, env, is_root, &test_tag)?;
+            let modifier =
+                build_container_modifier(&ctx.emit, node, env, is_root, &test_tag, parent_stack)?;
             let _ = writeln!(out, "{pad}Column(");
             let _ = writeln!(out, "{pad}    modifier = {modifier},");
             let _ = writeln!(
@@ -1199,7 +1203,16 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    horizontalAlignment = {align},");
             let _ = writeln!(out, "{pad}) {{");
             for child in &node.children {
-                emit_view_node(out, ctx, child, env, key_suffix, indent + 1, false)?;
+                emit_view_node(
+                    out,
+                    ctx,
+                    child,
+                    env,
+                    key_suffix,
+                    indent + 1,
+                    false,
+                    Some(ViewKind::VStack),
+                )?;
             }
             let _ = writeln!(out, "{pad}}}");
         }
@@ -1213,7 +1226,8 @@ fn emit_view_node(
                 Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
                 None => "0.dp".to_string(),
             };
-            let modifier = build_container_modifier(&ctx.emit, node, env, is_root, &test_tag)?;
+            let modifier =
+                build_container_modifier(&ctx.emit, node, env, is_root, &test_tag, parent_stack)?;
             let _ = writeln!(out, "{pad}Row(");
             let _ = writeln!(out, "{pad}    modifier = {modifier},");
             let _ = writeln!(
@@ -1223,7 +1237,16 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    verticalAlignment = {align},");
             let _ = writeln!(out, "{pad}) {{");
             for child in &node.children {
-                emit_view_node(out, ctx, child, env, key_suffix, indent + 1, false)?;
+                emit_view_node(
+                    out,
+                    ctx,
+                    child,
+                    env,
+                    key_suffix,
+                    indent + 1,
+                    false,
+                    Some(ViewKind::HStack),
+                )?;
             }
             let _ = writeln!(out, "{pad}}}");
         }
@@ -1239,13 +1262,23 @@ fn emit_view_node(
                 Some("bottom-trailing") => "Alignment.BottomEnd",
                 _ => "Alignment.Center",
             };
-            let modifier = build_container_modifier(&ctx.emit, node, env, is_root, &test_tag)?;
+            let modifier =
+                build_container_modifier(&ctx.emit, node, env, is_root, &test_tag, parent_stack)?;
             let _ = writeln!(out, "{pad}Box(");
             let _ = writeln!(out, "{pad}    modifier = {modifier},");
             let _ = writeln!(out, "{pad}    contentAlignment = {align},");
             let _ = writeln!(out, "{pad}) {{");
             for child in &node.children {
-                emit_view_node(out, ctx, child, env, key_suffix, indent + 1, false)?;
+                emit_view_node(
+                    out,
+                    ctx,
+                    child,
+                    env,
+                    key_suffix,
+                    indent + 1,
+                    false,
+                    Some(ViewKind::Box),
+                )?;
             }
             let _ = writeln!(out, "{pad}}}");
         }
@@ -1264,8 +1297,16 @@ fn emit_view_node(
                 Some(p) => emit_color_prop(ctx.app, &p.value)?,
                 None => "RefinelTokens.defaultForeground".to_string(),
             };
-            let modifier =
-                build_leaf_modifier(&ctx.emit, node, env, is_root, &test_tag, None, false)?;
+            let modifier = build_leaf_modifier(
+                &ctx.emit,
+                node,
+                env,
+                is_root,
+                &test_tag,
+                None,
+                false,
+                parent_stack,
+            )?;
 
             if let Some(icon_name) = prop_icon(node) {
                 let icon_dp = match node.prop("size") {
@@ -1399,7 +1440,14 @@ fn emit_view_node(
             };
 
             let mut modifier = String::from("Modifier");
-            append_size_modifiers(&mut modifier, &ctx.emit, node, env, is_root)?;
+            append_size_modifiers(
+                &mut modifier,
+                &ctx.emit,
+                node,
+                env,
+                is_root,
+                parent_stack,
+            )?;
             let radius = match node.prop("radius") {
                 Some(r) => emit_dp_prop(&ctx.emit, &r.value, env)?,
                 None => "0.dp".to_string(),
@@ -1549,6 +1597,7 @@ fn emit_view_node(
                 &test_tag,
                 Some("horizontal = 12.dp, vertical = 10.dp"),
                 true,
+                parent_stack,
             )?;
 
             let submit_body = if let Some(submit) = node.prop("on-submit")
@@ -1638,6 +1687,7 @@ fn emit_view_node(
                 key_suffix,
                 indent + 2,
                 is_root,
+                parent_stack,
             )?;
             let _ = writeln!(out, "{pad}    }} else {{");
             emit_view_node(
@@ -1648,6 +1698,7 @@ fn emit_view_node(
                 key_suffix,
                 indent + 2,
                 is_root,
+                parent_stack,
             )?;
             let _ = writeln!(out, "{pad}    }}");
             let _ = writeln!(out, "{pad}}}");
@@ -1693,6 +1744,7 @@ fn emit_view_node(
                     Some(&next_suffix),
                     indent + 2,
                     false,
+                    parent_stack,
                 )?;
                 let _ = writeln!(out, "{pad}    }}");
                 let _ = writeln!(out, "{pad}}}");
@@ -1710,6 +1762,7 @@ fn emit_view_node(
                     Some(&next_suffix),
                     indent + 2,
                     false,
+                    parent_stack,
                 )?;
                 let _ = writeln!(out, "{pad}    }}");
                 let _ = writeln!(out, "{pad}}}");
@@ -1755,9 +1808,10 @@ fn build_container_modifier(
     env: &HashMap<&str, ValueType>,
     is_root: bool,
     test_tag: &str,
+    parent_stack: Option<ViewKind>,
 ) -> Result<String, CompileError> {
     let mut modifier = String::from("Modifier");
-    append_size_modifiers(&mut modifier, ctx, node, env, is_root)?;
+    append_size_modifiers(&mut modifier, ctx, node, env, is_root, parent_stack)?;
     if let Some(rad) = node.prop("radius") {
         let rad_val = emit_dp_prop(ctx, &rad.value, env)?;
         let _ = write!(modifier, ".clip(RoundedCornerShape({rad_val}))");
@@ -1782,6 +1836,7 @@ fn build_container_modifier(
     Ok(modifier)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_leaf_modifier(
     ctx: &EmitCtx<'_>,
     node: &ViewNode,
@@ -1790,9 +1845,10 @@ fn build_leaf_modifier(
     test_tag: &str,
     default_padding: Option<&str>,
     always_clip: bool,
+    parent_stack: Option<ViewKind>,
 ) -> Result<String, CompileError> {
     let mut modifier = String::from("Modifier");
-    append_size_modifiers(&mut modifier, ctx, node, env, is_root)?;
+    append_size_modifiers(&mut modifier, ctx, node, env, is_root, parent_stack)?;
     if let Some(rad) = node.prop("radius") {
         let rad_val = emit_dp_prop(ctx, &rad.value, env)?;
         let _ = write!(modifier, ".clip(RoundedCornerShape({rad_val}))");
@@ -1826,32 +1882,42 @@ fn append_size_modifiers(
     node: &ViewNode,
     env: &HashMap<&str, ValueType>,
     is_root: bool,
+    parent_stack: Option<ViewKind>,
 ) -> Result<(), CompileError> {
     if is_root {
         modifier.push_str(".fillMaxSize()");
         return Ok(());
     }
 
-    let width = node
+    let width_fill = node.prop("width").is_some_and(|p| p.is_fill());
+    let height_fill = node.prop("height").is_some_and(|p| p.is_fill());
+
+    if width_fill {
+        if matches!(parent_stack, Some(ViewKind::HStack)) {
+            modifier.push_str(".weight(1f)");
+        } else {
+            modifier.push_str(".fillMaxWidth()");
+        }
+    } else if let Some(w) = node
         .prop("width")
         .map(|p| emit_dp_prop(ctx, &p.value, env))
-        .transpose()?;
-    let height = node
+        .transpose()?
+    {
+        let _ = write!(modifier, ".width({w})");
+    }
+
+    if height_fill {
+        if matches!(parent_stack, Some(ViewKind::VStack)) {
+            modifier.push_str(".weight(1f)");
+        } else {
+            modifier.push_str(".fillMaxHeight()");
+        }
+    } else if let Some(h) = node
         .prop("height")
         .map(|p| emit_dp_prop(ctx, &p.value, env))
-        .transpose()?;
-
-    match (width, height) {
-        (Some(w), Some(h)) => {
-            let _ = write!(modifier, ".width({w}).height({h})");
-        }
-        (Some(w), None) => {
-            let _ = write!(modifier, ".width({w})");
-        }
-        (None, Some(h)) => {
-            let _ = write!(modifier, ".height({h})");
-        }
-        (None, None) => {}
+        .transpose()?
+    {
+        let _ = write!(modifier, ".height({h})");
     }
     Ok(())
 }

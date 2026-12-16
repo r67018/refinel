@@ -1443,7 +1443,20 @@ fn render_literal_editor(
             theme,
             callbacks,
         ),
-        "size" | "padding" | "margin" | "gap" | "radius" | "width" | "height" => {
+        "width" | "height" => render_size_editor(
+            node,
+            prop_name,
+            effective,
+            is_set_or_live,
+            tokens,
+            theme,
+            fonts,
+            motion,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        "size" | "padding" | "margin" | "gap" | "radius" => {
             render_numeric_editor(
                 node,
                 prop_name,
@@ -2072,6 +2085,127 @@ fn render_numeric_editor(
         ));
     }
 
+    col.into_any_element()
+}
+
+const DEFAULT_FIXED_SIZE: i64 = 100;
+
+fn size_mode_index(effective: &ResolvedPropValue, is_set_or_live: bool) -> usize {
+    match effective {
+        ResolvedPropValue::Keyword { value }
+            if value
+                .trim()
+                .trim_start_matches(':')
+                .eq_ignore_ascii_case("fill") =>
+        {
+            1
+        }
+        ResolvedPropValue::Number { .. } if is_set_or_live => 2,
+        _ => 0,
+    }
+}
+
+fn size_mode_ops(
+    node_id: &str,
+    prop_name: &str,
+    target_mode: usize,
+    has_source_prop: bool,
+    is_set_or_live: bool,
+    effective: &ResolvedPropValue,
+) -> Vec<RewriteOp> {
+    let current_mode = size_mode_index(effective, is_set_or_live);
+    if target_mode == current_mode {
+        return Vec::new();
+    }
+    match target_mode {
+        0 => {
+            if has_source_prop {
+                vec![RewriteOp::RemoveNodeProp {
+                    node_id: node_id.to_string(),
+                    prop: prop_name.to_string(),
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        1 => vec![RewriteOp::SetNodePropLiteral {
+            node_id: node_id.to_string(),
+            prop: prop_name.to_string(),
+            value: LiteralValue::Keyword("fill".to_string()),
+        }],
+        2 => vec![RewriteOp::SetNodePropLiteral {
+            node_id: node_id.to_string(),
+            prop: prop_name.to_string(),
+            value: LiteralValue::Int(DEFAULT_FIXED_SIZE),
+        }],
+        _ => Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_size_editor(
+    node: &RenderNode,
+    prop_name: &str,
+    effective: &ResolvedPropValue,
+    is_set_or_live: bool,
+    tokens: &TokensSnapshot,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    motion: &mut MotionStore,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let edit_id = editable_node_id(node);
+    let has_source_prop = node.props.iter().any(|p| p.name == prop_name);
+    let mode = size_mode_index(effective, is_set_or_live);
+    let seg_w = ((card_inner_w - 5.0) / 3.0).max(1.0);
+    let font_size = ((seg_w - 4.0) / 8.0).clamp(8.0, 10.5);
+    let on_commit = Rc::clone(&callbacks.on_commit_ops);
+    let nid = edit_id.to_string();
+    let pname = prop_name.to_string();
+    let effective_for_cb = effective.clone();
+    let mut col = div().flex().flex_col().gap(px(8.0)).w_full();
+    col = col.child(widgets::segmented_control(
+        "size_mode",
+        &format!("size_mode:{}:{}", node.id, prop_name),
+        &["中身に合わせる", "親要素に合わせる", "固定"],
+        mode,
+        card_inner_w,
+        29.0,
+        font_size,
+        false,
+        SegmentStyle::Accent,
+        theme,
+        motion,
+        move |idx, window, cx| {
+            let ops = size_mode_ops(
+                &nid,
+                &pname,
+                idx,
+                has_source_prop,
+                is_set_or_live,
+                &effective_for_cb,
+            );
+            if !ops.is_empty() {
+                on_commit(ops, window, cx);
+            }
+        },
+    ));
+    if mode == 2 {
+        col = col.child(render_numeric_editor(
+            node,
+            prop_name,
+            effective,
+            true,
+            tokens,
+            theme,
+            fonts,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ));
+    }
     col.into_any_element()
 }
 
@@ -4442,7 +4576,23 @@ pub fn collect_inspector_input_specs(
                         max_lines: 1,
                     });
                 }
-                "size" | "padding" | "margin" | "gap" | "radius" | "width" | "height" => {
+                "width" | "height" => {
+                    if is_set_or_live
+                        && let ResolvedPropValue::Number { value } = &effective
+                    {
+                        specs.push(InspectorInputSpec {
+                            key: format!("num:{}:{}", node.id, slot.name),
+                            initial_value: format_number(*value),
+                            placeholder: "0".to_string(),
+                            monospace: true,
+                            align_right: true,
+                            sync_from_external: true,
+                            multiline: false,
+                            max_lines: 1,
+                        });
+                    }
+                }
+                "size" | "padding" | "margin" | "gap" | "radius" => {
                     let val_str = match &effective {
                         ResolvedPropValue::Number { value } => format_number(*value),
                         _ => "0".to_string(),
@@ -5178,13 +5328,10 @@ mod tests {
         assert_eq!(radius.initial_value, "0");
         assert!(radius.monospace);
 
-        let width = specs
-            .iter()
-            .find(|s| s.key == "num:sample_box:width")
-            .expect("unset width spec");
-        assert_eq!(width.initial_value, "");
-        assert_eq!(width.placeholder, "自動");
-        assert!(!width.monospace);
+        assert!(
+            specs.iter().all(|s| s.key != "num:sample_box:width"),
+            "content-sized width uses the 3-way mode control instead of a numeric input"
+        );
 
         let padding = specs
             .iter()
@@ -5387,7 +5534,7 @@ mod tests {
         assert!(!client.is_root_node(&child_node.id));
         let child_specs = collect_inspector_input_specs(&client, &ui, false);
         assert!(child_specs.iter().any(|s| s.key == "num:card:width"));
-        assert!(child_specs.iter().any(|s| s.key == "num:card:height"));
+        assert!(!child_specs.iter().any(|s| s.key == "num:card:height"));
     }
 
     #[test]
@@ -5761,5 +5908,91 @@ mod tests {
             InspectorCategory::for_prop("box", "keyframes"),
             InspectorCategory::Motion
         );
+    }
+
+    #[test]
+    fn width_height_mode_switch_handles_content_fill_and_fixed() {
+        let fill = ResolvedPropValue::Keyword {
+            value: "fill".to_string(),
+        };
+        let number = ResolvedPropValue::Number { value: 388.0 };
+        assert_eq!(size_mode_index(&fill, true), 1);
+        assert_eq!(size_mode_index(&number, true), 2);
+        assert_eq!(size_mode_index(&number, false), 0);
+
+        let ops_to_fill = size_mode_ops("card", "width", 1, false, false, &number);
+        assert!(matches!(
+            ops_to_fill.as_slice(),
+            [RewriteOp::SetNodePropLiteral {
+                prop,
+                value: LiteralValue::Keyword(kw),
+                ..
+            }] if prop == "width" && kw == "fill"
+        ));
+
+        let ops_to_content = size_mode_ops("card", "width", 0, true, true, &fill);
+        assert!(matches!(
+            ops_to_content.as_slice(),
+            [RewriteOp::RemoveNodeProp { prop, .. }] if prop == "width"
+        ));
+
+        let ops_to_fixed = size_mode_ops("card", "width", 2, true, true, &fill);
+        assert!(matches!(
+            ops_to_fixed.as_slice(),
+            [RewriteOp::SetNodePropLiteral {
+                value: LiteralValue::Int(DEFAULT_FIXED_SIZE),
+                ..
+            }]
+        ));
+        assert!(size_mode_ops("card", "width", 1, true, true, &fill).is_empty());
+
+        let box_node = sample_node(
+            "box",
+            vec![
+                ResolvedProp {
+                    name: "width".to_string(),
+                    value: fill,
+                    provenance: PropProvenance::Literal {
+                        source: ":fill".to_string(),
+                    },
+                },
+                ResolvedProp {
+                    name: "height".to_string(),
+                    value: number,
+                    provenance: PropProvenance::Literal {
+                        source: "388".to_string(),
+                    },
+                },
+            ],
+        );
+        let mut root_node = sample_node("vstack", Vec::new());
+        root_node.id = "home".to_string();
+        root_node.children.push(box_node);
+        let mut client = StudioClientState::new("ws://localhost:0/ws".to_string(), true);
+        client.snapshot = Some(refinel_core::RuntimeSnapshot {
+            app_name: "Test".to_string(),
+            screen: "Home".to_string(),
+            tokens: TokensSnapshot {
+                colors: Vec::new(),
+                spaces: Vec::new(),
+                radii: Vec::new(),
+                usage_counts: std::collections::BTreeMap::new(),
+            },
+            capabilities: Vec::new(),
+            state: std::collections::BTreeMap::new(),
+            tree: root_node,
+            revision: 1,
+        });
+        client.selected_node_id = Some("sample_box".to_string());
+        let mut ui = InspectorUiState::default();
+        ui.set_category(InspectorCategory::Layout);
+        let specs = collect_inspector_input_specs(&client, &ui, true);
+        assert!(specs.iter().all(|s| s.key != "num:sample_box:width"));
+        let height = specs
+            .iter()
+            .find(|s| s.key == "num:sample_box:height")
+            .expect("fixed height spec");
+        assert_eq!(height.initial_value, "388");
+        assert!(height.monospace);
     }
 }

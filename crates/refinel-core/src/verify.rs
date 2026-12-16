@@ -4227,14 +4227,45 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "gap" | "padding" | "margin" | "width" | "height" => {
-                self.verify_dimension_prop(prop, TokenCategory::Space, false, env, pure_ctx);
+            "gap" | "padding" | "margin" => {
+                self.verify_dimension_prop(
+                    prop,
+                    TokenCategory::Space,
+                    false,
+                    false,
+                    env,
+                    pure_ctx,
+                );
+            }
+            "width" | "height" => {
+                self.verify_dimension_prop(
+                    prop,
+                    TokenCategory::Space,
+                    false,
+                    true,
+                    env,
+                    pure_ctx,
+                );
             }
             "radius" => {
-                self.verify_dimension_prop(prop, TokenCategory::Radius, false, env, pure_ctx);
+                self.verify_dimension_prop(
+                    prop,
+                    TokenCategory::Radius,
+                    false,
+                    false,
+                    env,
+                    pure_ctx,
+                );
             }
             "size" => {
-                self.verify_dimension_prop(prop, TokenCategory::Space, true, env, pure_ctx);
+                self.verify_dimension_prop(
+                    prop,
+                    TokenCategory::Space,
+                    true,
+                    false,
+                    env,
+                    pure_ctx,
+                );
             }
             "weight" => match &prop.value {
                 PropValue::Literal(LiteralValue::Keyword(kw)) if is_valid_weight(kw) => {}
@@ -4407,9 +4438,34 @@ impl<'a> Verifier<'a> {
         prop: &'a PropEntry,
         expected_cat: TokenCategory,
         strictly_positive: bool,
+        allow_fill: bool,
         env: &HashMap<&'a str, InferredType>,
         pure_ctx: &CheckCtx<'_, 'a>,
     ) {
+        if let PropValue::Literal(LiteralValue::Keyword(kw)) = &prop.value {
+            let is_fill = kw.trim().trim_start_matches(':').eq_ignore_ascii_case("fill");
+            if allow_fill && is_fill {
+                return;
+            }
+            self.error(
+                "invalid_prop_value",
+                if allow_fill {
+                    format!(
+                        "property ':{}' must be a number, :{}/* token, or :fill",
+                        prop.name,
+                        expected_cat.as_str()
+                    )
+                } else {
+                    format!(
+                        "property ':{}' must be a number or :{}/* token",
+                        prop.name,
+                        expected_cat.as_str()
+                    )
+                },
+                prop.value_span,
+            );
+            return;
+        }
         match &prop.value {
             PropValue::Literal(LiteralValue::Int(i)) => {
                 let valid = if strictly_positive { *i > 0 } else { *i >= 0 };

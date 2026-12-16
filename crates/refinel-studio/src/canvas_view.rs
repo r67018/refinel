@@ -1990,8 +1990,11 @@ fn render_node_inner(
             let has_label = !label.is_empty();
             let is_icon_only = icon_name.is_some() && !has_label;
             let has_explicit_size = !is_root
-                && (number_val(props.get("width")).is_some()
-                    || number_val(props.get("height")).is_some());
+                && (props.get("width").is_some_and(|v| {
+                    number_val(Some(v)).is_some() || is_fill_val(Some(v))
+                }) || props.get("height").is_some_and(|v| {
+                    number_val(Some(v)).is_some() || is_fill_val(Some(v))
+                }));
             let (pad_x, pad_y) = match number_val(props.get("padding")) {
                 Some(p) => (p, p),
                 None if is_icon_only && has_explicit_size => (0.0, 0.0),
@@ -2032,18 +2035,39 @@ fn render_node_inner(
             } else {
                 let explicit_w = number_val(props.get("width"));
                 let explicit_h = number_val(props.get("height"));
-                if let Some(w) = explicit_w {
+                let width_fill = is_fill_val(props.get("width"));
+                let height_fill = is_fill_val(props.get("height"));
+                if width_fill {
+                    if parent_is_hstack {
+                        d = d.flex_1().min_w_0();
+                    } else {
+                        d = d.w_full().min_w_0();
+                    }
+                } else if let Some(w) = explicit_w {
                     d = d.w(px(w));
                 }
-                if let Some(h) = explicit_h {
+                if height_fill {
+                    if parent_is_hstack {
+                        d = d.h_full();
+                    } else {
+                        d = d.flex_1().min_h_0();
+                    }
+                } else if let Some(h) = explicit_h {
                     d = d.h(px(h));
                 }
-                if should_prevent_flex_shrink(
-                    "button",
-                    explicit_w.is_some(),
-                    explicit_h.is_some(),
-                    parent_is_hstack,
-                ) {
+                let main_axis_fill = if parent_is_hstack {
+                    width_fill
+                } else {
+                    height_fill
+                };
+                if !main_axis_fill
+                    && should_prevent_flex_shrink(
+                        "button",
+                        explicit_w.is_some(),
+                        explicit_h.is_some(),
+                        parent_is_hstack,
+                    )
+                {
                     d = d.flex_shrink_0();
                 }
             }
@@ -2107,6 +2131,9 @@ fn render_node_inner(
             let input_key = format!("tf:{}:{}", opts.scope_id, node.id);
 
             let explicit_width = number_val(props.get("width"));
+            let width_fill = is_fill_val(props.get("width"));
+            let height_fill = is_fill_val(props.get("height"));
+            let has_explicit_width = explicit_width.is_some() || width_fill;
             let ideal_content_w = default_text_field_content_width(&placeholder, size_pt, pad_x);
 
             let mut d = div()
@@ -2125,22 +2152,41 @@ fn render_node_inner(
                 d = d.w_full().min_h_full().flex_shrink_0();
             } else {
                 let explicit_h = number_val(props.get("height"));
-                if let Some(w) = explicit_width {
+                if width_fill {
+                    if parent_is_hstack {
+                        d = d.flex_1().min_w_0();
+                    } else {
+                        d = d.w_full().max_w_full();
+                    }
+                } else if let Some(w) = explicit_width {
                     d = d.w(px(w));
                 } else if parent_is_hstack {
                     d = d.flex_grow().flex_shrink().max_w_full();
                 } else {
                     d = d.w_full().max_w_full();
                 }
-                if let Some(h) = explicit_h {
+                if height_fill {
+                    if parent_is_hstack {
+                        d = d.h_full();
+                    } else {
+                        d = d.flex_1().min_h_0();
+                    }
+                } else if let Some(h) = explicit_h {
                     d = d.h(px(h));
                 }
-                if should_prevent_flex_shrink(
-                    "text-field",
-                    explicit_width.is_some(),
-                    explicit_h.is_some(),
-                    parent_is_hstack,
-                ) {
+                let main_axis_fill = if parent_is_hstack {
+                    width_fill
+                } else {
+                    height_fill
+                };
+                if !main_axis_fill
+                    && should_prevent_flex_shrink(
+                        "text-field",
+                        explicit_width.is_some(),
+                        explicit_h.is_some(),
+                        parent_is_hstack,
+                    )
+                {
                     d = d.flex_shrink_0();
                 }
             }
@@ -2189,7 +2235,7 @@ fn render_node_inner(
                     .px(px(pad_x))
                     .py(px(pad_y))
                     .child(text_row.child(display));
-                if explicit_width.is_none() {
+                if !has_explicit_width {
                     inner = inner.child(IntrinsicWidthSpacer::new(ideal_content_w));
                 }
                 d = d.child(inner);
@@ -2227,7 +2273,7 @@ fn render_node_inner(
                             })
                             .child(display),
                     );
-                if explicit_width.is_none() {
+                if !has_explicit_width {
                     inner = inner.child(IntrinsicWidthSpacer::new(ideal_content_w));
                 }
                 d = d.child(inner);
@@ -2296,8 +2342,8 @@ pub fn collect_text_field_specs(
         };
         let radius = number_val(props.get("radius")).unwrap_or(0.0);
         let explicit_width = number_val(props.get("width"));
-        let intrinsic_content_width = explicit_width
-            .is_none()
+        let has_explicit_width = explicit_width.is_some() || is_fill_val(props.get("width"));
+        let intrinsic_content_width = (!has_explicit_width)
             .then(|| default_text_field_content_width(&placeholder, size_pt, pad_x));
         out.push(TextFieldSyncSpec {
             key: format!("tf:{scope_id}:{}", node.id),
@@ -2489,18 +2535,39 @@ fn apply_size_and_bg(
     } else {
         let explicit_w = number_val(props.get("width"));
         let explicit_h = number_val(props.get("height"));
-        if let Some(w) = explicit_w {
+        let width_fill = is_fill_val(props.get("width"));
+        let height_fill = is_fill_val(props.get("height"));
+        if width_fill {
+            if parent_is_hstack {
+                d = d.flex_1().min_w_0();
+            } else {
+                d = d.w_full().min_w_0();
+            }
+        } else if let Some(w) = explicit_w {
             d = d.w(px(w));
         }
-        if let Some(h) = explicit_h {
+        if height_fill {
+            if parent_is_hstack {
+                d = d.h_full();
+            } else {
+                d = d.flex_1().min_h_0();
+            }
+        } else if let Some(h) = explicit_h {
             d = d.h(px(h));
         }
-        if should_prevent_flex_shrink(
-            kind,
-            explicit_w.is_some(),
-            explicit_h.is_some(),
-            parent_is_hstack,
-        ) {
+        let main_axis_fill = if parent_is_hstack {
+            width_fill
+        } else {
+            height_fill
+        };
+        if !main_axis_fill
+            && should_prevent_flex_shrink(
+                kind,
+                explicit_w.is_some(),
+                explicit_h.is_some(),
+                parent_is_hstack,
+            )
+        {
             d = d.flex_shrink_0();
         }
     }
@@ -2553,6 +2620,14 @@ pub fn keyword_val(val: Option<&ResolvedPropValue>) -> Option<&str> {
         }
         _ => None,
     }
+}
+
+pub fn is_fill_val(val: Option<&ResolvedPropValue>) -> bool {
+    matches!(
+        val,
+        Some(ResolvedPropValue::Keyword { value })
+            if value.trim().trim_start_matches(':').eq_ignore_ascii_case("fill")
+    )
 }
 
 pub fn icon_val(val: Option<&ResolvedPropValue>) -> Option<Icon> {

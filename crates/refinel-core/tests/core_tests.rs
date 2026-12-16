@@ -286,6 +286,65 @@ fn verify_rejects_bad_tokens_and_type_errors() {
 }
 
 #[test]
+fn verify_accepts_fill_only_for_width_and_height() {
+    let valid = r#"
+(app TestApp
+  (screen Home
+    (state name :string "")
+    (view
+      (vstack :id "root" :width :fill :height :fill
+        (box :id "card" :width :fill :height :fill)
+        (text :id "title" :value "Title" :width :fill)
+        (button :id "ok" :label "OK" :width :fill :height :fill)
+        (text-field :id "name" :bind name :width :fill)))))
+"#;
+    let report = verify_source(valid);
+    assert!(
+        report.valid,
+        "fill should be valid for width/height: {:?}",
+        report.diagnostics
+    );
+
+    let invalid = r#"
+(app TestApp
+  (screen Home
+    (view
+      (vstack :id "root" :gap :fill
+        (box :id "card" :width :auto)
+        (box :id "pad" :padding :fill)
+        (box :id "rad" :radius :fill)))))
+"#;
+    let report = verify_source(invalid);
+    assert!(!report.valid);
+    let fill_errors = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "invalid_prop_value")
+        .count();
+    assert_eq!(fill_errors, 4);
+
+    let (updated, app) = apply_and_verify(
+        valid,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "card".to_string(),
+            prop: "width".to_string(),
+            value: LiteralValue::Keyword("fill".to_string()),
+        }],
+    )
+    .expect("rewriting width to :fill should verify");
+    assert!(
+        app.screens[0]
+            .view
+            .find_by_id("card")
+            .unwrap()
+            .prop("width")
+            .unwrap()
+            .is_fill()
+    );
+    assert!(updated.contains(":width :fill"));
+}
+
+#[test]
 fn surgical_rewrite_preserves_comments_and_supports_all_ops() {
     let commented = format!(
         "; Top-level comment preserved\n{}",

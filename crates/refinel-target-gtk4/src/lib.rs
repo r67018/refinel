@@ -2564,8 +2564,26 @@ fn emit_gtk_size_request_indented(
     var: &str,
     pad: &str,
 ) -> Result<(), CompileError> {
-    let width = resolve_i32_dimension(app, node.prop("width"))?;
-    let height = resolve_i32_dimension(app, node.prop("height"))?;
+    let width_fill = node.prop("width").is_some_and(|p| p.is_fill());
+    let height_fill = node.prop("height").is_some_and(|p| p.is_fill());
+    let width = if width_fill {
+        None
+    } else {
+        resolve_i32_dimension(app, node.prop("width"))?
+    };
+    let height = if height_fill {
+        None
+    } else {
+        resolve_i32_dimension(app, node.prop("height"))?
+    };
+    if width_fill {
+        let _ = writeln!(out, "{pad}{var}.set_hexpand(true);");
+        let _ = writeln!(out, "{pad}{var}.set_halign(gtk4::Align::Fill);");
+    }
+    if height_fill {
+        let _ = writeln!(out, "{pad}{var}.set_vexpand(true);");
+        let _ = writeln!(out, "{pad}{var}.set_valign(gtk4::Align::Fill);");
+    }
     if width.is_some() || height.is_some() {
         let w = width.unwrap_or(-1);
         let h = height.unwrap_or(-1);
@@ -3146,6 +3164,11 @@ fn resolve_css_dimension(
             Ok(Some(format!("{}px", format_number(val))))
         }
         PropValue::Expr { .. } => Ok(None),
+        PropValue::Literal(LiteralValue::Keyword(kw))
+            if kw.trim().trim_start_matches(':').eq_ignore_ascii_case("fill") =>
+        {
+            Ok(None)
+        }
         _ => Err(CompileError::Internal(
             "invalid dimension property value".to_string(),
         )),
@@ -3177,6 +3200,11 @@ fn resolve_i32_dimension(
             Ok(Some(val.round() as i32))
         }
         PropValue::Expr { .. } => Ok(None),
+        PropValue::Literal(LiteralValue::Keyword(kw))
+            if kw.trim().trim_start_matches(':').eq_ignore_ascii_case("fill") =>
+        {
+            Ok(None)
+        }
         _ => Err(CompileError::Internal(
             "invalid dimension property value".to_string(),
         )),

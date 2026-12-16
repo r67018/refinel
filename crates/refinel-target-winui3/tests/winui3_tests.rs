@@ -599,6 +599,59 @@ fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
 }
 
 #[test]
+fn compile_winui3_maps_fill_to_stretch_alignment() {
+    let source = r##"
+(app FillApp
+  (record Row (label :string))
+  (screen Home
+    (state rows (list Row) [(Row :label "A")])
+    (view
+      (vstack :id "root" :width :fill :height :fill
+        (box :id "width_fill" :width :fill)
+        (box :id "height_fill" :height :fill)
+        (box :id "both_fill" :width :fill :height :fill)
+        (box :id "fixed" :width 120 :height 80)
+        (for :id "row_list" [row rows] :key (. row label)
+          (box :id "row_fill" :width :fill))))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_winui3(&app).expect("compile_winui3 succeeds");
+    let xaml = &bundle.files["HomePage.xaml"];
+    let cs = &bundle.files["HomePage.xaml.cs"];
+
+    let line_for = |name: &str| {
+        xaml.lines()
+            .find(|l| l.contains(&format!("x:Name=\"{name}\"")))
+            .unwrap_or_else(|| panic!("missing element {name}\n{xaml}"))
+            .to_string()
+    };
+
+    let width_fill = line_for("width_fill");
+    assert!(width_fill.contains("HorizontalAlignment=\"Stretch\""));
+    assert!(!width_fill.contains("Width="));
+
+    let height_fill = line_for("height_fill");
+    assert!(height_fill.contains("VerticalAlignment=\"Stretch\""));
+    assert!(!height_fill.contains("Height="));
+
+    let both_fill = line_for("both_fill");
+    assert_eq!(both_fill.matches("HorizontalAlignment=\"").count(), 1);
+    assert_eq!(both_fill.matches("VerticalAlignment=\"").count(), 1);
+    assert!(both_fill.contains("HorizontalAlignment=\"Stretch\""));
+    assert!(both_fill.contains("VerticalAlignment=\"Stretch\""));
+    assert!(!both_fill.contains("Width="));
+    assert!(!both_fill.contains("Height="));
+
+    let fixed = line_for("fixed");
+    assert!(fixed.contains("Width=\"120\""));
+    assert!(fixed.contains("Height=\"80\""));
+
+    assert!(cs.contains("HorizontalAlignment = HorizontalAlignment.Stretch,"));
+    assert!(!cs.contains("rowFill.Width ="));
+}
+
+#[test]
 fn text_field_on_submit_emits_winui_key_down_handlers() {
     let source = r##"
 (app SubmitApp

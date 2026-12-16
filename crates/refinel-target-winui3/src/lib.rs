@@ -1390,7 +1390,7 @@ fn emit_xaml_node(
                 attrs.push(format!("Margin=\"{margin}\""));
             }
             append_common_xaml_attrs(&mut attrs, ctx, node, &x_name, is_root, &state_set)?;
-            if !is_root {
+            if !is_root && !node.prop("width").is_some_and(|p| p.is_fill()) {
                 let h_align = match prop_keyword(node, "align") {
                     Some("leading") => "Left",
                     Some("trailing") => "Right",
@@ -1450,7 +1450,7 @@ fn emit_xaml_node(
                 attrs.push(format!("Margin=\"{margin}\""));
             }
             append_common_xaml_attrs(&mut attrs, ctx, node, &x_name, is_root, &state_set)?;
-            if !is_root {
+            if !is_root && !node.prop("height").is_some_and(|p| p.is_fill()) {
                 let v_align = match prop_keyword(node, "align") {
                     Some("top") => "Top",
                     Some("bottom") => "Bottom",
@@ -1500,8 +1500,12 @@ fn emit_xaml_node(
                     Some("bottom-trailing") => ("Right", "Bottom"),
                     _ => ("Center", "Center"),
                 };
-                attrs.push(format!("HorizontalAlignment=\"{h_align}\""));
-                attrs.push(format!("VerticalAlignment=\"{v_align}\""));
+                if !node.prop("width").is_some_and(|p| p.is_fill()) {
+                    attrs.push(format!("HorizontalAlignment=\"{h_align}\""));
+                }
+                if !node.prop("height").is_some_and(|p| p.is_fill()) {
+                    attrs.push(format!("VerticalAlignment=\"{v_align}\""));
+                }
             }
 
             let box_layout = ParentLayout::default();
@@ -2088,11 +2092,24 @@ fn append_size_xaml_attrs(
         screen: Some(ctx.screen),
         auto_await: false,
     };
-    let width = resolve_static_dimension(ctx.app, node.prop("width"))?;
-    let height = resolve_static_dimension(ctx.app, node.prop("height"))?;
+    let width_fill = node.prop("width").is_some_and(|p| p.is_fill());
+    let height_fill = node.prop("height").is_some_and(|p| p.is_fill());
+    let width = if width_fill {
+        None
+    } else {
+        resolve_static_dimension(ctx.app, node.prop("width"))?
+    };
+    let height = if height_fill {
+        None
+    } else {
+        resolve_static_dimension(ctx.app, node.prop("height"))?
+    };
 
     if let Some(w) = width {
         attrs.push(format!("Width=\"{w}\""));
+    }
+    if width_fill {
+        attrs.push("HorizontalAlignment=\"Stretch\"".to_string());
     }
     if let Some(p) = node.prop("width")
         && let PropValue::Expr { expr, .. } = &p.value
@@ -2103,6 +2120,9 @@ fn append_size_xaml_attrs(
 
     if let Some(h) = height {
         attrs.push(format!("Height=\"{h}\""));
+    }
+    if height_fill {
+        attrs.push("VerticalAlignment=\"Stretch\"".to_string());
     }
     if let Some(p) = node.prop("height")
         && let PropValue::Expr { expr, .. } = &p.value
@@ -2657,10 +2677,12 @@ fn emit_dynamic_node_into(
             let _ = writeln!(out, "{pad}    Padding = new Thickness({padding_cs}),");
             let _ = writeln!(out, "{pad}    Margin = new Thickness({margin_cs}),");
             emit_dynamic_common_props(out, dctx, node, scope, &emit_ctx, indent + 1)?;
-            let _ = writeln!(
-                out,
-                "{pad}    HorizontalAlignment = HorizontalAlignment.{h_align},"
-            );
+            if !node.prop("width").is_some_and(|p| p.is_fill()) {
+                let _ = writeln!(
+                    out,
+                    "{pad}    HorizontalAlignment = HorizontalAlignment.{h_align},"
+                );
+            }
             let _ = writeln!(out, "{pad}}};");
 
             let child_layout = ParentLayout {
@@ -2723,10 +2745,12 @@ fn emit_dynamic_node_into(
             let _ = writeln!(out, "{pad}    Padding = new Thickness({padding_cs}),");
             let _ = writeln!(out, "{pad}    Margin = new Thickness({margin_cs}),");
             emit_dynamic_common_props(out, dctx, node, scope, &emit_ctx, indent + 1)?;
-            let _ = writeln!(
-                out,
-                "{pad}    VerticalAlignment = VerticalAlignment.{v_align},"
-            );
+            if !node.prop("height").is_some_and(|p| p.is_fill()) {
+                let _ = writeln!(
+                    out,
+                    "{pad}    VerticalAlignment = VerticalAlignment.{v_align},"
+                );
+            }
             let _ = writeln!(out, "{pad}}};");
 
             let child_layout = ParentLayout {
@@ -2783,14 +2807,18 @@ fn emit_dynamic_node_into(
             let _ = writeln!(out, "{pad}    Padding = new Thickness({padding_cs}),");
             let _ = writeln!(out, "{pad}    Margin = new Thickness({margin_cs}),");
             emit_dynamic_common_props(out, dctx, node, scope, &emit_ctx, indent + 1)?;
-            let _ = writeln!(
-                out,
-                "{pad}    HorizontalAlignment = HorizontalAlignment.{h_align},"
-            );
-            let _ = writeln!(
-                out,
-                "{pad}    VerticalAlignment = VerticalAlignment.{v_align},"
-            );
+            if !node.prop("width").is_some_and(|p| p.is_fill()) {
+                let _ = writeln!(
+                    out,
+                    "{pad}    HorizontalAlignment = HorizontalAlignment.{h_align},"
+                );
+            }
+            if !node.prop("height").is_some_and(|p| p.is_fill()) {
+                let _ = writeln!(
+                    out,
+                    "{pad}    VerticalAlignment = VerticalAlignment.{v_align},"
+                );
+            }
             let _ = writeln!(out, "{pad}}};");
 
             let box_layout = ParentLayout::default();
@@ -3538,7 +3566,12 @@ fn emit_dynamic_size_props(
     indent: usize,
 ) -> Result<(), CompileError> {
     let pad = "    ".repeat(indent);
-    if let Some(w) = emit_csharp_dimension(
+    if node.prop("width").is_some_and(|p| p.is_fill()) {
+        let _ = writeln!(
+            out,
+            "{pad}HorizontalAlignment = HorizontalAlignment.Stretch,"
+        );
+    } else if let Some(w) = emit_csharp_dimension(
         app,
         node.prop("width"),
         scope.env,
@@ -3547,7 +3580,12 @@ fn emit_dynamic_size_props(
     )? {
         let _ = writeln!(out, "{pad}Width = {w},");
     }
-    if let Some(h) = emit_csharp_dimension(
+    if node.prop("height").is_some_and(|p| p.is_fill()) {
+        let _ = writeln!(
+            out,
+            "{pad}VerticalAlignment = VerticalAlignment.Stretch,"
+        );
+    } else if let Some(h) = emit_csharp_dimension(
         app,
         node.prop("height"),
         scope.env,

@@ -738,7 +738,7 @@ fn emitted_screen_rs_typechecks_and_borrowchecks_with_rustc() {
     let gtk4_stub_rs = r##"#![allow(dead_code, unused_variables, unused_imports)]
 pub const STYLE_PROVIDER_PRIORITY_APPLICATION: u32 = 600;
 pub enum Orientation { Vertical, Horizontal }
-pub enum Align { Start, Center, End }
+pub enum Align { Fill, Start, Center, End }
 pub enum Justification { Left, Center, Right }
 #[derive(Clone)] pub struct Widget;
 #[derive(Clone)] pub struct Box;
@@ -976,7 +976,7 @@ fn assert_gtk4_bundle_compiles_with_rustc(
     let gtk4_stub_rs = r##"#![allow(dead_code, unused_variables, unused_imports)]
 pub const STYLE_PROVIDER_PRIORITY_APPLICATION: u32 = 600;
 pub enum Orientation { Vertical, Horizontal }
-pub enum Align { Start, Center, End }
+pub enum Align { Fill, Start, Center, End }
 pub enum Justification { Left, Center, Right }
 #[derive(Clone)] pub struct Widget;
 #[derive(Clone)] pub struct Box;
@@ -1425,6 +1425,47 @@ fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
     assert!(home.contains("box_card.set_size_request(388, 120);"));
 
     assert_gtk4_bundle_compiles_with_rustc("root_full_viewport", &bundle, &["home"]);
+}
+
+#[test]
+fn compile_gtk4_maps_fill_to_expand_and_fill_alignment() {
+    let source = r##"
+(app FillApp
+  (screen Home
+    (state title :string "Hi")
+    (view
+      (vstack :id "root" :width :fill :height :fill
+        (text :id "label" :value title)
+        (box :id "width_fill" :width :fill)
+        (box :id "height_fill" :height :fill)
+        (box :id "both_fill" :width :fill :height :fill)
+        (box :id "fixed" :width 120 :height 80)))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_gtk4(&app).expect("compile_gtk4 succeeds");
+    let home = &bundle.files["home.rs"];
+    let css = &bundle.files["style.css"];
+
+    assert!(home.contains("box_width_fill.set_hexpand(true);"));
+    assert!(home.contains("box_width_fill.set_halign(gtk4::Align::Fill);"));
+    assert!(!home.contains("box_width_fill.set_size_request("));
+    assert!(home.contains("box_height_fill.set_vexpand(true);"));
+    assert!(home.contains("box_height_fill.set_valign(gtk4::Align::Fill);"));
+    assert!(!home.contains("box_height_fill.set_size_request("));
+    assert!(home.contains("box_both_fill.set_hexpand(true);"));
+    assert!(home.contains("box_both_fill.set_vexpand(true);"));
+    assert!(!home.contains("box_both_fill.set_size_request("));
+    assert!(home.contains("box_fixed.set_size_request(120, 80);"));
+    assert!(!home.contains("root.set_size_request("));
+
+    let fill_css = gtk_css_rule(css, ".refinel-node-width-fill {");
+    assert!(!fill_css.contains("min-width:"));
+    let fixed_css = gtk_css_rule(css, ".refinel-node-fixed {");
+    assert!(fixed_css.contains("min-width: 120px;"));
+    assert!(fixed_css.contains("min-height: 80px;"));
+
+    assert_gtk4_bundle_compiles_with_rustc("fill_expand", &bundle, &["home"]);
 }
 
 #[test]
