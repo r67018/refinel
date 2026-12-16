@@ -622,6 +622,7 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#FFFFFF")),
                 AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(12)),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(12)),
+                AddablePropertySpec(name: "shadow", label: "影の濃さ", symbol: "square.on.square", defaultValue: .int(30)),
                 AddablePropertySpec(name: "width", label: "幅", symbol: "arrow.left.and.right", defaultValue: .int(240)),
                 AddablePropertySpec(name: "height", label: "高さ", symbol: "arrow.up.and.down", defaultValue: .int(44))
             ]
@@ -636,6 +637,7 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#E2E8F0")),
                 AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(8)),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(8)),
+                AddablePropertySpec(name: "shadow", label: "影の濃さ", symbol: "square.on.square", defaultValue: .int(30)),
                 AddablePropertySpec(name: "width", label: "幅", symbol: "arrow.left.and.right", defaultValue: .int(160)),
                 AddablePropertySpec(name: "height", label: "高さ", symbol: "arrow.up.and.down", defaultValue: .int(40))
             ]
@@ -649,6 +651,7 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#2563EB")),
                 AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(12)),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(12)),
+                AddablePropertySpec(name: "shadow", label: "影の濃さ", symbol: "square.on.square", defaultValue: .int(30)),
                 AddablePropertySpec(name: "width", label: "幅", symbol: "arrow.left.and.right", defaultValue: .int(120)),
                 AddablePropertySpec(name: "height", label: "高さ", symbol: "arrow.up.and.down", defaultValue: .int(44))
             ]
@@ -659,6 +662,7 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "align", label: "整列", symbol: "align.horizontal.center", defaultValue: .keyword("center")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#F1F5F9")),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(12)),
+                AddablePropertySpec(name: "shadow", label: "影の濃さ", symbol: "square.on.square", defaultValue: .int(30)),
                 AddablePropertySpec(name: "width", label: "幅", symbol: "arrow.left.and.right", defaultValue: .int(240)),
                 AddablePropertySpec(name: "height", label: "高さ", symbol: "arrow.up.and.down", defaultValue: .int(120))
             ]
@@ -668,6 +672,7 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "align", label: "整列", symbol: "align.horizontal.center", defaultValue: .keyword("center")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#F1F5F9")),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(12)),
+                AddablePropertySpec(name: "shadow", label: "影の濃さ", symbol: "square.on.square", defaultValue: .int(30)),
                 AddablePropertySpec(name: "width", label: "幅", symbol: "arrow.left.and.right", defaultValue: .int(120)),
                 AddablePropertySpec(name: "height", label: "高さ", symbol: "arrow.up.and.down", defaultValue: .int(48))
             ]
@@ -738,6 +743,7 @@ private struct PropertyEditorCard: View {
         case "margin": return "マージン"
         case "gap": return "要素間隔"
         case "radius": return "角丸"
+        case "shadow": return "影の濃さ"
         case "width": return "幅"
         case "height": return "高さ"
         case "align": return "整列"
@@ -1390,7 +1396,7 @@ private struct PropertyEditorCard: View {
                     Text("\(Int(currentVal.rounded()))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.primary)
-                    Text("pt")
+                    Text(prop.name == "shadow" ? "%" : "pt")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -1663,7 +1669,7 @@ private struct PropertyEditorCard: View {
     }
 
     private func isNumericProperty(_ name: String) -> Bool {
-        ["size", "padding", "gap", "radius", "width", "height"].contains(name)
+        ["size", "padding", "gap", "radius", "shadow", "width", "height"].contains(name)
     }
 
     private func suggestedTokenCategory(for propName: String) -> TokenCategory? {
@@ -1680,6 +1686,7 @@ private struct PropertyEditorCard: View {
         case "size": return 8...72
         case "padding", "gap": return 0...64
         case "radius": return 0...40
+        case "shadow": return 0...100
         case "width", "height": return 0...400
         default: return 0...100
         }
@@ -2106,7 +2113,7 @@ private struct NumericPropertyEditor: View {
                                 return
                             }
                             let minAllowed: Double = prop.name == "size" ? 1 : 0
-                            let maxAllowed: Double = prop.name == "size" ? 240 : 1200
+                            let maxAllowed: Double = prop.name == "size" ? 240 : (prop.name == "shadow" ? 100 : 1200)
                             let clamped = min(max(parsed, minAllowed), maxAllowed)
                             client.setLiveNodePropOverride(
                                 nodeID: nodeID,
@@ -2138,7 +2145,7 @@ private struct NumericPropertyEditor: View {
                             }
                         }
 
-                    Text("pt")
+                    Text(prop.name == "shadow" ? "%" : "pt")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -2213,7 +2220,7 @@ private struct NumericPropertyEditor: View {
             return
         }
         let minAllowed: Double = prop.name == "size" ? 1 : 0
-        let maxAllowed: Double = prop.name == "size" ? 240 : 1200
+        let maxAllowed: Double = prop.name == "size" ? 240 : (prop.name == "shadow" ? 100 : 1200)
         let clamped = min(max(parsed, minAllowed), maxAllowed)
         guard abs(clamped - currentNumber) > 0.001 else {
             numericDraft = formatNumber(currentNumber)

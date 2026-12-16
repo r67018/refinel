@@ -4,6 +4,7 @@ pub mod icons;
 pub mod rewrite;
 pub mod runtime;
 pub mod sexpr;
+pub mod shadow;
 pub mod span;
 pub mod target;
 pub mod verify;
@@ -30,6 +31,9 @@ pub use runtime::{
     http_request_failed_result,
 };
 pub use sexpr::{SExpr, SExprKind, parse_sexpr};
+pub use shadow::{
+    SHADOW_BLUR_RADIUS, SHADOW_MAX_STRENGTH, SHADOW_OFFSET_Y, shadow_alpha, shadow_strength,
+};
 pub use span::{LineCol, Span, span_to_line_col};
 pub use target::{CompileError, CompiledBundle, CompilerRegistry, TargetCompiler, TargetId};
 pub use verify::{

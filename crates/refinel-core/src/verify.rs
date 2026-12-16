@@ -957,6 +957,19 @@ impl<'a> Verifier<'a> {
                     ),
                 }
             }
+            "shadow" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if (0..=100).contains(i) => {}
+                PropValue::Literal(LiteralValue::Float(f))
+                    if f.is_finite() && *f >= 0.0 && *f <= 100.0 => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':shadow' in style ':style/{}' must be a number from 0 to 100",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
             "font" => match &prop.value {
                 PropValue::Literal(LiteralValue::Keyword(kw)) if is_valid_font_preset(kw) => {}
                 PropValue::Literal(LiteralValue::Str(name)) if !name.trim().is_empty() => {}
@@ -4542,6 +4555,7 @@ impl<'a> Verifier<'a> {
                     pure_ctx,
                 );
             }
+            "shadow" => self.verify_shadow_prop(prop, env, pure_ctx),
             "weight" => match &prop.value {
                 PropValue::Literal(LiteralValue::Keyword(kw)) if is_valid_weight(kw) => {}
                 _ => {
@@ -4702,6 +4716,44 @@ impl<'a> Verifier<'a> {
                 self.error(
                     "invalid_prop_value",
                     format!("property ':{}' must be a number", prop.name),
+                    prop.value_span,
+                );
+            }
+        }
+    }
+
+    fn verify_shadow_prop(
+        &mut self,
+        prop: &'a PropEntry,
+        env: &HashMap<&'a str, InferredType>,
+        pure_ctx: &CheckCtx<'_, 'a>,
+    ) {
+        match &prop.value {
+            PropValue::Literal(LiteralValue::Int(i)) if (0..=100).contains(i) => {}
+            PropValue::Literal(LiteralValue::Float(f))
+                if f.is_finite() && *f >= 0.0 && *f <= 100.0 => {}
+            PropValue::Expr { expr, .. } => {
+                let ty = self.check_expr(expr, env, pure_ctx, None);
+                match ty {
+                    InferredType::Known(ValueType::Int | ValueType::Float)
+                    | InferredType::Any
+                    | InferredType::Error => {}
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "property ':shadow' expects a numeric value, got {}",
+                                other.display()
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+            }
+            _ => {
+                self.error(
+                    "invalid_prop_value",
+                    "property ':shadow' must be a number from 0 to 100 (shadow strength percentage)",
                     prop.value_span,
                 );
             }
@@ -5161,6 +5213,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "margin"
                     | "bg"
                     | "radius"
+                    | "shadow"
                     | "align"
                     | "width"
                     | "height"
@@ -5180,6 +5233,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "margin"
                     | "bg"
                     | "radius"
+                    | "shadow"
                     | "align"
                     | "width"
                     | "height"
@@ -5205,6 +5259,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "padding"
                     | "margin"
                     | "radius"
+                    | "shadow"
                     | "width"
                     | "height"
                     | "align"
@@ -5231,6 +5286,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "padding"
                     | "margin"
                     | "radius"
+                    | "shadow"
                     | "width"
                     | "height"
                     | "animate"
@@ -5256,6 +5312,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "padding"
                     | "margin"
                     | "radius"
+                    | "shadow"
                     | "width"
                     | "height"
                     | "align"
@@ -5280,6 +5337,7 @@ fn is_styleable_prop(prop: &str) -> bool {
             | "margin"
             | "bg"
             | "radius"
+            | "shadow"
             | "align"
             | "width"
             | "height"

@@ -91,7 +91,15 @@ pub fn compile_winui3(app: &App) -> Result<CompiledBundle, CompileError> {
         );
     }
 
-    // 5. <Screen>Page.xaml and <Screen>Page.xaml.cs for every screen
+    // 5. RefinelShadow.cs (ONLY emitted when a screen uses shadow props)
+    if app_uses_shadow(app) {
+        files.insert(
+            "RefinelShadow.cs".to_string(),
+            emit_shadow_file(&app_namespace),
+        );
+    }
+
+    // 6. <Screen>Page.xaml and <Screen>Page.xaml.cs for every screen
     for screen in &app.screens {
         let page_name = screen_page_name(&screen.name)?;
         let (xaml, cs) = emit_screen_files(app, screen, &app_namespace, &page_name)?;
@@ -115,6 +123,49 @@ fn app_uses_animation(app: &App) -> bool {
 
 fn view_uses_animation(node: &ViewNode) -> bool {
     AnimationSpec::from_view_node(node).is_some() || node.children.iter().any(view_uses_animation)
+}
+
+/// The runtime shadow helper is only emitted when some view node uses `:shadow`.
+fn app_uses_shadow(app: &App) -> bool {
+    app.screens
+        .iter()
+        .any(|screen| view_uses_shadow(&screen.view))
+}
+
+fn view_uses_shadow(node: &ViewNode) -> bool {
+    node.prop("shadow").is_some() || node.children.iter().any(view_uses_shadow)
+}
+
+fn emit_shadow_file(namespace: &str) -> String {
+    let mut out = String::new();
+    out.push_str("using System;\n");
+    out.push_str("using System.Numerics;\n");
+    out.push_str("using Microsoft.UI.Xaml;\n");
+    out.push_str("using Microsoft.UI.Xaml.Hosting;\n");
+    out.push_str("using Windows.UI;\n\n");
+    let _ = writeln!(out, "namespace {namespace}");
+    out.push_str("{\n");
+    out.push_str("    public static class RefinelShadow\n");
+    out.push_str("    {\n");
+    out.push_str("        public static void Apply(UIElement element, double strength)\n");
+    out.push_str("        {\n");
+    out.push_str("            double alpha = Math.Clamp(strength / 100.0, 0.0, 1.0);\n");
+    out.push_str("            if (alpha <= 0.0)\n");
+    out.push_str("            {\n");
+    out.push_str("                return;\n");
+    out.push_str("            }\n");
+    out.push_str("            var visual = ElementCompositionPreview.GetElementVisual(element);\n");
+    out.push_str("            var compositor = visual.Compositor;\n");
+    out.push_str("            var shadow = compositor.CreateDropShadow();\n");
+    out.push_str("            shadow.Color = Color.FromArgb((byte)Math.Round(alpha * 255.0), 0, 0, 0);\n");
+    out.push_str("            shadow.Opacity = (float)alpha;\n");
+    out.push_str("            shadow.BlurRadius = 12f;\n");
+    out.push_str("            shadow.Offset = new Vector3(0f, 4f, 0f);\n");
+    out.push_str("            visual.Shadow = shadow;\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
+    out
 }
 
 fn reserve_view_names(node: &ViewNode, names: &mut HashSet<String>) {
@@ -1125,6 +1176,7 @@ struct ScreenCodegen<'a> {
     for_rebuilds: Vec<ForRebuildHelper>,
     motions: MotionRegistry,
     static_motion_calls: Vec<MotionCall>,
+    static_shadow_calls: Vec<String>,
     uses_xaml_media: bool,
     uses_xaml_input: bool,
     uses_ui_text: bool,
@@ -1185,6 +1237,7 @@ fn emit_screen_files(
         for_rebuilds: Vec::new(),
         motions,
         static_motion_calls: Vec::new(),
+        static_shadow_calls: Vec::new(),
         uses_xaml_media: false,
         uses_xaml_input: false,
         uses_ui_text: false,
@@ -1417,6 +1470,7 @@ fn emit_xaml_node(
                 }
                 let _ = writeln!(xaml, "{pad}</StackPanel>");
             }
+            record_static_shadow(ctx, node, &x_name, &state_set)?;
         }
         ViewKind::HStack => {
             let mut attrs = vec![
@@ -1476,6 +1530,7 @@ fn emit_xaml_node(
                 }
                 let _ = writeln!(xaml, "{pad}</StackPanel>");
             }
+            record_static_shadow(ctx, node, &x_name, &state_set)?;
         }
         ViewKind::Box => {
             let mut attrs = vec![format!("x:Name=\"{x_name}\"")];
@@ -1510,6 +1565,7 @@ fn emit_xaml_node(
                 }
                 let _ = writeln!(xaml, "{pad}</Grid>");
             }
+            record_static_shadow(ctx, node, &x_name, &state_set)?;
         }
         ViewKind::Text => {
             let icon_opt = prop_icon(node);
@@ -1622,6 +1678,7 @@ fn emit_xaml_node(
                     let _ = writeln!(xaml, "{pad}    <TextBlock {} />", text_attrs.join(" "));
                 }
                 let _ = writeln!(xaml, "{pad}</Border>");
+                record_static_shadow(ctx, node, &format!("{x_name}_container"), &state_set)?;
             } else if let Some(icon_name) = icon_opt {
                 let glyph = winui_fluent_glyph(icon_name).unwrap_or("&#xE946;");
                 let container_name = format!("{x_name}_container");
@@ -1667,6 +1724,7 @@ fn emit_xaml_node(
                     let _ = writeln!(xaml, "{pad}    <TextBlock {} />", text_attrs.join(" "));
                 }
                 let _ = writeln!(xaml, "{pad}</StackPanel>");
+                record_static_shadow(ctx, node, &container_name, &state_set)?;
             } else {
                 if let Some(p) = resolve_static_dimension(ctx.app, node.prop("padding"))? {
                     text_attrs.push(format!("Padding=\"{p}\""));
@@ -1676,6 +1734,7 @@ fn emit_xaml_node(
                 }
                 append_size_xaml_attrs(&mut text_attrs, ctx, node, &x_name, is_root, &state_set)?;
                 let _ = writeln!(xaml, "{pad}<TextBlock {} />", text_attrs.join(" "));
+                record_static_shadow(ctx, node, &x_name, &state_set)?;
             }
         }
         ViewKind::Button => {
@@ -1814,6 +1873,7 @@ fn emit_xaml_node(
             } else {
                 let _ = writeln!(xaml, "{pad}<Button {} />", attrs.join(" "));
             }
+            record_static_shadow(ctx, node, &x_name, &state_set)?;
         }
         ViewKind::TextField => {
             let bind_prop = node.prop("bind").ok_or_else(|| {
@@ -1926,6 +1986,7 @@ fn emit_xaml_node(
             ));
 
             let _ = writeln!(xaml, "{pad}<TextBox {} />", attrs.join(" "));
+            record_static_shadow(ctx, node, &x_name, &state_set)?;
         }
         ViewKind::If => {
             let cond = node.condition.as_ref().ok_or_else(|| {
@@ -2044,6 +2105,53 @@ fn emit_xaml_node(
         });
     }
 
+    Ok(())
+}
+
+fn record_static_shadow(
+    ctx: &mut ScreenCodegen<'_>,
+    node: &ViewNode,
+    target: &str,
+    state_set: &HashSet<&str>,
+) -> Result<(), CompileError> {
+    let Some(prop) = node.prop("shadow") else {
+        return Ok(());
+    };
+    match &prop.value {
+        PropValue::Literal(LiteralValue::Int(i)) => {
+            let strength = refinel_core::shadow_strength(*i as f64);
+            if strength > 0.0 {
+                ctx.static_shadow_calls.push(format!(
+                    "RefinelShadow.Apply({target}, {});",
+                    format_number(strength)
+                ));
+            }
+        }
+        PropValue::Literal(LiteralValue::Float(f)) => {
+            let strength = refinel_core::shadow_strength(*f);
+            if strength > 0.0 {
+                ctx.static_shadow_calls.push(format!(
+                    "RefinelShadow.Apply({target}, {});",
+                    format_number(strength)
+                ));
+            }
+        }
+        PropValue::Expr { expr, .. } => {
+            let emit_ctx = EmitCtx {
+                app: ctx.app,
+                screen: Some(ctx.screen),
+                auto_await: false,
+            };
+            let code = emit_expr(expr, &ctx.state_types, state_set, None, true, &emit_ctx)?;
+            ctx.ui_updates
+                .push(format!("RefinelShadow.Apply({target}, {code});"));
+        }
+        _ => {
+            return Err(CompileError::Internal(
+                "invalid shadow property value".to_string(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -2215,6 +2323,9 @@ fn emit_page_codebehind(
             "            RefinelAnimation.Play({}, {});",
             call.target, call.spec
         );
+    }
+    for call in &ctx.static_shadow_calls {
+        let _ = writeln!(out, "            {call}");
     }
     out.push_str("        }\n\n");
 
@@ -2693,6 +2804,7 @@ fn emit_dynamic_node_into(
                 emit_dynamic_node_into(out, dctx, child, &children_expr, &child_scope, indent)?;
             }
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({var});");
+            emit_dynamic_shadow(out, dctx, node, &var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &var, &pad)?;
         }
         ViewKind::HStack => {
@@ -2760,6 +2872,7 @@ fn emit_dynamic_node_into(
                 emit_dynamic_node_into(out, dctx, child, &children_expr, &child_scope, indent)?;
             }
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({var});");
+            emit_dynamic_shadow(out, dctx, node, &var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &var, &pad)?;
         }
         ViewKind::Box => {
@@ -2814,6 +2927,7 @@ fn emit_dynamic_node_into(
                 emit_dynamic_node_into(out, dctx, child, &children_expr, &child_scope, indent)?;
             }
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({var});");
+            emit_dynamic_shadow(out, dctx, node, &var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &var, &pad)?;
         }
         ViewKind::Text => {
@@ -2971,6 +3085,7 @@ fn emit_dynamic_node_into(
                 let _ = writeln!(out, "{pad}    Child = {child_var},");
                 let _ = writeln!(out, "{pad}}};");
                 let _ = writeln!(out, "{pad}{parent_children_expr}.Add({border_var});");
+                emit_dynamic_shadow(out, dctx, node, &border_var, scope, &emit_ctx, &pad)?;
                 emit_dynamic_animation(out, dctx, node, &border_var, &pad)?;
             } else if let Some(icon_name) = icon_opt {
                 let row_var = dctx.next_var("textRow");
@@ -3025,10 +3140,12 @@ fn emit_dynamic_node_into(
                     let _ = writeln!(out, "{pad}{row_var}.Children.Add({text_var});");
                 }
                 let _ = writeln!(out, "{pad}{parent_children_expr}.Add({row_var});");
+                emit_dynamic_shadow(out, dctx, node, &row_var, scope, &emit_ctx, &pad)?;
                 emit_dynamic_animation(out, dctx, node, &row_var, &pad)?;
             } else {
                 let text_var = text_var.expect("text_var emitted when icon is absent");
                 let _ = writeln!(out, "{pad}{parent_children_expr}.Add({text_var});");
+                emit_dynamic_shadow(out, dctx, node, &text_var, scope, &emit_ctx, &pad)?;
                 emit_dynamic_animation(out, dctx, node, &text_var, &pad)?;
             }
         }
@@ -3210,6 +3327,7 @@ fn emit_dynamic_node_into(
             }
 
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({btn_var});");
+            emit_dynamic_shadow(out, dctx, node, &btn_var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &btn_var, &pad)?;
         }
         ViewKind::TextField => {
@@ -3362,6 +3480,7 @@ fn emit_dynamic_node_into(
                 }
             }
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({tb_var});");
+            emit_dynamic_shadow(out, dctx, node, &tb_var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &tb_var, &pad)?;
         }
         ViewKind::If => {
@@ -3510,6 +3629,29 @@ fn emit_dynamic_animation(
         out,
         "{pad}RefinelAnimation.Play({target_var}, {spec_name});"
     );
+    Ok(())
+}
+
+fn emit_dynamic_shadow(
+    out: &mut String,
+    dctx: &mut DynamicCodegen<'_>,
+    node: &ViewNode,
+    target_var: &str,
+    scope: &DynamicScope<'_>,
+    emit_ctx: &EmitCtx<'_>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    let Some(prop) = node.prop("shadow") else {
+        return Ok(());
+    };
+    match &prop.value {
+        PropValue::Literal(LiteralValue::Int(i)) if *i <= 0 => return Ok(()),
+        PropValue::Literal(LiteralValue::Float(f)) if *f <= 0.0 => return Ok(()),
+        _ => {}
+    }
+    let strength = emit_csharp_dimension(dctx.app, Some(prop), scope.env, scope.state_set, emit_ctx)?
+        .unwrap_or_else(|| "0".to_string());
+    let _ = writeln!(out, "{pad}RefinelShadow.Apply({target_var}, {strength});");
     Ok(())
 }
 

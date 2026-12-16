@@ -354,6 +354,7 @@ public struct RefinelNodeRenderer: View {
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"])
+            let shadowVal = numberValue(props["shadow"])
 
             let baseText = Group {
                 if let iconName {
@@ -396,6 +397,7 @@ public struct RefinelNodeRenderer: View {
                 height: heightVal,
                 bg: bgColor,
                 radius: radiusVal,
+                shadow: shadowVal,
                 isRoot: isRoot
             )
             .refinelEditSelection(
@@ -426,6 +428,7 @@ public struct RefinelNodeRenderer: View {
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"]) ?? 0
+            let shadowVal = numberValue(props["shadow"])
             let action = actionValue(props["on-tap"])
 
             Button {
@@ -449,7 +452,8 @@ public struct RefinelNodeRenderer: View {
                     width: widthVal,
                     height: heightVal,
                     bgColor: bgColor,
-                    radius: radiusVal
+                    radius: radiusVal,
+                    shadow: shadowVal
                 )
             }
             .buttonStyle(.plain)
@@ -473,6 +477,7 @@ public struct RefinelNodeRenderer: View {
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"])
+            let shadowVal = numberValue(props["shadow"])
             let submitAction = actionValue(props["on-submit"])
 
             RefinelTextFieldView(
@@ -489,6 +494,7 @@ public struct RefinelNodeRenderer: View {
                 height: heightVal,
                 bgColor: bgColor,
                 radius: radiusVal,
+                shadow: shadowVal,
                 isRoot: isRoot,
                 isEditMode: isEditModeActive,
                 isSelected: isSelected,
@@ -565,6 +571,7 @@ public struct RefinelNodeRenderer: View {
         let heightVal = numberValue(props["height"])
         let bgColor = colorValue(props["bg"])
         let radiusVal = numberValue(props["radius"]) ?? 0
+        let shadowVal = numberValue(props["shadow"])
 
         let padded = content.padding(paddingVal)
         let framed = applyContainerFrame(
@@ -582,11 +589,24 @@ public struct RefinelNodeRenderer: View {
                 backgrounded
             }
         }
-        let spaced = Group {
-            if marginVal > 0 {
-                decorated.padding(marginVal)
+        let shadowed = Group {
+            if let shadowVal, shadowVal > 0 {
+                decorated
+                    .shadow(
+                        color: Color.black.opacity(Double(min(max(shadowVal / 100, 0), 1))),
+                        radius: 12,
+                        x: 0,
+                        y: 4
+                    )
             } else {
                 decorated
+            }
+        }
+        let spaced = Group {
+            if marginVal > 0 {
+                shadowed.padding(marginVal)
+            } else {
+                shadowed
             }
         }
 
@@ -629,6 +649,7 @@ public struct RefinelNodeRenderer: View {
         height: CGFloat?,
         bg: Color?,
         radius: CGFloat?,
+        shadow: CGFloat?,
         isRoot: Bool
     ) -> some View {
         let step1 = Group {
@@ -661,10 +682,11 @@ public struct RefinelNodeRenderer: View {
                 step3
             }
         }
+        let shadowed = clipped.refinelElementShadow(shadow)
         if let margin, margin > 0 {
-            clipped.padding(margin)
+            shadowed.padding(margin)
         } else {
-            clipped
+            shadowed
         }
     }
 
@@ -679,7 +701,8 @@ public struct RefinelNodeRenderer: View {
         width: CGFloat?,
         height: CGFloat?,
         bgColor: Color?,
-        radius: CGFloat
+        radius: CGFloat,
+        shadow: CGFloat?
     ) -> some View {
         let base = Group {
             if let iconName {
@@ -730,6 +753,7 @@ public struct RefinelNodeRenderer: View {
         framed
             .background(bgColor ?? Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .refinelElementShadow(shadow)
             .padding(margin ?? 0)
             .refinelEditSelection(
                 nodeID: node.id,
@@ -865,6 +889,7 @@ private struct RefinelTextFieldView: View {
     let height: CGFloat?
     let bgColor: Color?
     let radius: CGFloat?
+    let shadow: CGFloat?
     let isRoot: Bool
     let isEditMode: Bool
     let isSelected: Bool
@@ -890,6 +915,7 @@ private struct RefinelTextFieldView: View {
         height: CGFloat?,
         bgColor: Color?,
         radius: CGFloat?,
+        shadow: CGFloat?,
         isRoot: Bool,
         isEditMode: Bool,
         isSelected: Bool,
@@ -910,6 +936,7 @@ private struct RefinelTextFieldView: View {
         self.height = height
         self.bgColor = bgColor
         self.radius = radius
+        self.shadow = shadow
         self.isRoot = isRoot
         self.isEditMode = isEditMode
         self.isSelected = isSelected
@@ -988,11 +1015,12 @@ private struct RefinelTextFieldView: View {
                 backgrounded
             }
         }
+        let shadowed = clipped.refinelElementShadow(shadow)
         let spaced = Group {
             if let margin, margin > 0 {
-                clipped.padding(margin)
+                shadowed.padding(margin)
             } else {
-                clipped
+                shadowed
             }
         }
 
@@ -1038,6 +1066,20 @@ private struct RefinelTextFieldView: View {
                 }
             }
             #endif
+    }
+}
+
+// MARK: - Element Shadow
+
+private extension View {
+    @ViewBuilder
+    func refinelElementShadow(_ strength: CGFloat?) -> some View {
+        if let strength, strength > 0 {
+            let alpha = Double(min(max(strength / 100, 0), 1))
+            self.shadow(color: Color.black.opacity(alpha), radius: 12, x: 0, y: 4)
+        } else {
+            self
+        }
     }
 }
 

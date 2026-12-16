@@ -1959,6 +1959,7 @@ impl StudioView {
             "size" => (1.0, 240.0),
             "duration" => (50.0, 5000.0),
             "delay" => (0.0, 3000.0),
+            "shadow" => (0.0, 100.0),
             _ => (0.0, 1200.0),
         };
         let clamped = parsed.clamp(lo, hi);

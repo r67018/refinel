@@ -1634,3 +1634,35 @@ fn stacks_map_two_dimensional_align_keywords_to_axes() {
     assert_eq!(web_css_value(panel, "align-items"), "flex-end");
     assert_eq!(web_css_value(panel, "justify-content"), "flex-end");
 }
+
+const SHADOW_RFL: &str = r##"(app ShadowApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (state depth :int 20)
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md
+        (box :id "card" :padding :space/md :bg :color/surface :radius :radius/md :shadow 35
+          (text :id "label" :value "Hello" :shadow 0))
+        (button :id "btn" :label "Go" :bg :color/surface :shadow (+ depth 10))))))
+"##;
+
+#[test]
+fn compiles_shadow_strength_to_css_and_dynamic_js() {
+    let app = parse_app(SHADOW_RFL).unwrap();
+    let bundle = compile_web(&app).expect("compile web with shadow");
+    let css = &bundle.files["styles.css"];
+    assert!(
+        css.contains("box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);"),
+        "css missing static shadow:\n{css}"
+    );
+    let js = &bundle.files["app.js"];
+    assert!(
+        js.contains("boxShadow") && js.contains("__shadowStrength"),
+        "js missing dynamic shadow update:\n{js}"
+    );
+    assert_valid_js_if_node_available(js);
+}

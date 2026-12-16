@@ -1274,3 +1274,40 @@ fn named_styles_apply_to_winui3_views() {
     assert!(xaml.contains("FontSize=\"18\""));
     assert!(xaml.contains("FontFamily=\"Georgia\""));
 }
+
+const SHADOW_RFL: &str = r##"(app ShadowApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (state depth :int 20)
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md
+        (box :id "card" :padding :space/md :bg :color/surface :radius :radius/md :shadow 35
+          (text :id "label" :value "Hello" :shadow 0))
+        (button :id "btn" :label "Go" :bg :color/surface :shadow (+ depth 10))))))
+"##;
+
+#[test]
+fn compiles_shadow_strength_with_refinel_shadow_helper() {
+    let app = parse_app(SHADOW_RFL).unwrap();
+    let bundle = compile_winui3(&app).expect("compile winui3 with shadow");
+    let shadow = bundle
+        .files
+        .get("RefinelShadow.cs")
+        .expect("RefinelShadow.cs emitted when shadow used");
+    assert!(shadow.contains("CreateDropShadow"));
+    assert!(shadow.contains("shadow.Opacity = (float)alpha;"));
+    assert!(shadow.contains("shadow.BlurRadius = 12f;"));
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    assert!(
+        cs.contains("RefinelShadow.Apply(card, 35);"),
+        "winui3 missing static shadow call:\n{cs}"
+    );
+    assert!(
+        cs.contains("RefinelShadow.Apply(btn,"),
+        "winui3 missing dynamic shadow call:\n{cs}"
+    );
+}
