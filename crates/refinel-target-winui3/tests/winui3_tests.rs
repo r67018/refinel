@@ -5,6 +5,26 @@ use refinel_target_winui3::{WinUi3Compiler, compile_winui3};
 
 const TASKS_EXAMPLE_RFL: &str = include_str!("../../../examples/tasks.rfl");
 
+const BORDER_RFL: &str = r##"(app BorderApp
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :stroke :light "#0F172A" :dark "#F8FAFC")
+    (space :thin 2)
+    (radius :md 10))
+  (screen Home
+    (state memo :string "")
+    (state items (list :int) [1 2])
+    (view
+      (vstack :id "root" :padding 16 :border 1 :border-color :color/stroke
+        (box :id "card" :border :space/thin :border-color :color/stroke :radius :radius/md :bg :color/surface
+          (text :id "label" :value "Framed" :border 2 :radius 6 :border-color "#FF0000"))
+        (button :id "ok" :label "OK" :border 1)
+        (text-field :id "memo" :bind memo :placeholder "Memo" :border :space/thin)
+        (for :id "rows" [item items]
+          (box :id "row" :border 2
+            (text :id "row_label" :value (str item) :border 1 :border-color "#00FF00")))))))
+"##;
+
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
     (use clipboard/copy))
@@ -95,7 +115,8 @@ fn compiles_counter_example_to_unstyled_winui3() {
     assert!(xaml.contains("<ControlTemplate TargetType=\"Button\">"));
     assert!(xaml.contains("<ControlTemplate TargetType=\"TextBox\">"));
     assert!(xaml.contains("PlaceholderTextContentPresenter"));
-    assert!(xaml.contains("BorderThickness=\"0\""));
+    assert!(xaml.contains("Property=\"BorderThickness\" Value=\"0\""));
+    assert!(xaml.contains("BorderThickness=\"{TemplateBinding BorderThickness}\""));
 
     // Theme dictionaries for light & dark colors
     assert!(xaml.contains("<ResourceDictionary x:Key=\"Light\">"));
@@ -1273,6 +1294,113 @@ fn named_styles_apply_to_winui3_views() {
     assert!(xaml.contains("FontSize=\"12\""));
     assert!(xaml.contains("FontSize=\"18\""));
     assert!(xaml.contains("FontFamily=\"Georgia\""));
+}
+
+#[test]
+fn winui3_maps_text_wrap_modes_for_static_and_dynamic_text() {
+    let src = r##"(app WrapWinUi
+  (record Row (id :int) (title :string))
+  (screen Home
+    (state rows (list Row) [(Row :id 1 :title "Dynamic long label")])
+    (view
+      (vstack :id "root"
+        (text :id "wrapped" :value "Wrap this long label" :wrap :wrap)
+        (text :id "single" :value "No wrap" :wrap :nowrap)
+        (text :id "clamped" :value "Truncate this label" :wrap :ellipsis)
+        (text :id "legacy" :value "Bool alias" :wrap false)
+        (for :id "rows_loop" [row rows] :key (. row id)
+          (text :id "row_text" :value (. row title) :wrap :ellipsis))))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_winui3(&app).expect("compile");
+    let xaml = &bundle.files["HomePage.xaml"];
+    let cs = &bundle.files["HomePage.xaml.cs"];
+
+    let xaml_block = |id: &str| {
+        let needle = format!("<TextBlock x:Name=\"{id}\"");
+        let start = xaml
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing static TextBlock {id}"));
+        let end = xaml[start..].find("/>").expect("self closing TextBlock") + start;
+        &xaml[start..=end]
+    };
+
+    let wrapped = xaml_block("wrapped");
+    assert!(wrapped.contains("TextWrapping=\"Wrap\""));
+    assert!(!wrapped.contains("TextTrimming"));
+
+    let single = xaml_block("single");
+    assert!(single.contains("TextWrapping=\"NoWrap\""));
+    assert!(!single.contains("TextTrimming"));
+
+    let clamped = xaml_block("clamped");
+    assert!(clamped.contains("TextWrapping=\"NoWrap\""));
+    assert!(clamped.contains("TextTrimming=\"CharacterEllipsis\""));
+
+    let legacy = xaml_block("legacy");
+    assert!(legacy.contains("TextWrapping=\"NoWrap\""));
+
+    assert!(cs.contains("TextWrapping = TextWrapping.NoWrap,"));
+    assert!(cs.contains("TextTrimming = TextTrimming.CharacterEllipsis,"));
+}
+
+#[test]
+fn compiles_borders_and_border_colors() {
+    let app = parse_app(BORDER_RFL).expect("parse");
+    let bundle = compile_winui3(&app).expect("compile");
+    let xaml = &bundle.files["HomePage.xaml"];
+    let cs = &bundle.files["HomePage.xaml.cs"];
+
+    assert!(xaml.contains(
+        "x:Key=\"RefinelDefaultBorderBrush\" Color=\"#0F172A\""
+    ));
+    assert!(xaml.contains(
+        "x:Key=\"RefinelDefaultBorderBrush\" Color=\"#F8FAFC\""
+    ));
+    assert_eq!(
+        xaml.matches("BorderThickness=\"{TemplateBinding BorderThickness}\"")
+            .count(),
+        2
+    );
+
+    let root_line = xaml
+        .lines()
+        .find(|line| line.contains("x:Name=\"root\""))
+        .expect("root line");
+    assert!(root_line.contains("BorderThickness=\"1\""));
+    assert!(root_line.contains("BorderBrush=\"{ThemeResource RefinelColorStrokeBrush}\""));
+
+    let card_line = xaml
+        .lines()
+        .find(|line| line.contains("x:Name=\"card\""))
+        .expect("card line");
+    assert!(card_line.contains("BorderThickness=\"2\""));
+    assert!(card_line.contains("BorderBrush=\"{ThemeResource RefinelColorStrokeBrush}\""));
+
+    let label_line = xaml
+        .lines()
+        .find(|line| line.contains("x:Name=\"label_container\""))
+        .expect("label wrapper line");
+    assert!(label_line.contains("BorderThickness=\"2\""));
+    assert!(label_line.contains("BorderBrush=\"#FF0000\""));
+
+    let ok_line = xaml
+        .lines()
+        .find(|line| line.contains("x:Name=\"ok\""))
+        .expect("button line");
+    assert!(ok_line.contains("BorderThickness=\"1\""));
+    assert!(ok_line.contains("BorderBrush=\"{ThemeResource RefinelDefaultBorderBrush}\""));
+
+    let memo_line = xaml
+        .lines()
+        .find(|line| line.contains("x:Name=\"memo\""))
+        .expect("text field line");
+    assert!(memo_line.contains("BorderThickness=\"2\""));
+    assert!(memo_line.contains("BorderBrush=\"{ThemeResource RefinelDefaultBorderBrush}\""));
+
+    assert!(cs.contains("BorderThickness = new Thickness(2)"));
+    assert!(cs.contains("BorderBrush = RefinelTokens.DynamicBrush(\"#0F172A\", \"#F8FAFC\")"));
+    assert!(cs.contains("BorderBrush = RefinelTokens.HexBrush(\"#00FF00\")"));
 }
 
 #[test]

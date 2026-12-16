@@ -3,6 +3,26 @@ use refinel_target_compose::{ComposeCompiler, compile_compose};
 
 const TASKS_EXAMPLE_RFL: &str = include_str!("../../../examples/tasks.rfl");
 
+const BORDER_RFL: &str = r##"(app BorderApp
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :stroke :light "#0F172A" :dark "#F8FAFC")
+    (space :thin 2)
+    (radius :md 10))
+  (screen Home
+    (state memo :string "")
+    (state items (list :int) [1 2])
+    (view
+      (vstack :id "root" :padding 16 :border 1 :border-color :color/stroke
+        (box :id "card" :border :space/thin :border-color :color/stroke :radius :radius/md :bg :color/surface
+          (text :id "label" :value "Framed" :border 2 :radius 6 :border-color "#FF0000"))
+        (button :id "ok" :label "OK" :border 1)
+        (text-field :id "memo" :bind memo :placeholder "Memo" :border :space/thin)
+        (for :id "rows" [item items]
+          (box :id "row" :border 2
+            (text :id "row_label" :value (str item) :border 1 :border-color "#00FF00")))))))
+"##;
+
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
     (use clipboard/copy))
@@ -809,6 +829,83 @@ fn stacks_map_two_dimensional_align_keywords_to_axes() {
         "horizontalArrangement = Arrangement.spacedBy(0.dp, alignment = Alignment.Start)"
     ));
     assert!(kotlin.contains("verticalAlignment = Alignment.CenterVertically"));
+}
+
+#[test]
+fn compose_maps_text_wrap_modes() {
+    let src = r##"(app WrapCompose
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :ink :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg :width 200
+        (text :id "wrapped" :value "Wrap this long label" :width 120 :wrap :wrap)
+        (text :id "single" :value "Keep on one line" :width 120 :wrap :nowrap)
+        (text :id "clamped" :value "Truncate this label" :width 120 :wrap :ellipsis)
+        (text :id "legacy" :value "Bool alias" :width 120 :wrap false)))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_compose(&app).expect("compile_compose succeeds");
+    let kotlin = &bundle.files["HomeScreen.kt"];
+
+    let block_for = |value: &str| {
+        let needle = format!("text = \"{value}\"");
+        let start = kotlin
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing text block for {value}"));
+        let rest = &kotlin[start + needle.len()..];
+        let end = rest.find("BasicText(").unwrap_or(rest.len());
+        &kotlin[start..start + needle.len() + end]
+    };
+
+    let wrapped = block_for("Wrap this long label");
+    assert!(!wrapped.contains("softWrap = false"));
+    assert!(!wrapped.contains("TextOverflow.Ellipsis"));
+
+    let single = block_for("Keep on one line");
+    assert!(single.contains("softWrap = false,"));
+    assert!(single.contains("maxLines = 1,"));
+    assert!(!single.contains("TextOverflow.Ellipsis"));
+
+    let clamped = block_for("Truncate this label");
+    assert!(clamped.contains("softWrap = false,"));
+    assert!(clamped.contains("maxLines = 1,"));
+    assert!(clamped.contains("overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,"));
+
+    let legacy = block_for("Bool alias");
+    assert!(legacy.contains("softWrap = false,"));
+    assert!(legacy.contains("maxLines = 1,"));
+}
+
+#[test]
+fn compiles_borders_and_border_colors() {
+    let app = parse_app(BORDER_RFL).expect("parse");
+    let bundle = compile_compose(&app).expect("compile_compose succeeds");
+    let kotlin = &bundle.files["HomeScreen.kt"];
+
+    assert!(kotlin.contains("import androidx.compose.foundation.border"));
+    assert!(kotlin.contains(
+        ".border(1.dp, RefinelTokens.colorStroke, RoundedCornerShape(0.dp))"
+    ));
+    assert!(kotlin.contains(
+        ".border(RefinelTokens.spaceThin, RefinelTokens.colorStroke, RoundedCornerShape(RefinelTokens.radiusMd))"
+    ));
+    assert!(kotlin.contains(
+        ".border(2.dp, RefinelTokens.hexColor(\"#FF0000\"), RoundedCornerShape(6.dp))"
+    ));
+    assert!(kotlin.contains(
+        ".border(1.dp, RefinelTokens.defaultForeground, RoundedCornerShape(0.dp))"
+    ));
+    assert!(kotlin.contains(
+        ".border(RefinelTokens.spaceThin, RefinelTokens.defaultForeground, RoundedCornerShape(0.dp))"
+    ));
+    assert!(kotlin.contains(
+        ".border(2.dp, RefinelTokens.defaultForeground, RoundedCornerShape(0.dp))"
+    ));
+    assert!(kotlin.contains(
+        ".border(1.dp, RefinelTokens.hexColor(\"#00FF00\"), RoundedCornerShape(0.dp))"
+    ));
 }
 
 #[test]

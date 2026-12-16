@@ -4,8 +4,8 @@ use crate::animation::{
 };
 use crate::ast::{
     ActionDecl, App, BinaryOp, EnumDecl, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue,
-    RecordDecl, Screen, Stmt, StyleDef, TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode,
-    is_builtin_pure_fn, parse_app,
+    RecordDecl, Screen, Stmt, StyleDef, TextWrap, TokenCategory, UnaryOp, ValueType, ViewKind,
+    ViewNode, is_builtin_pure_fn, parse_app,
 };
 use crate::icons::is_known_icon;
 use crate::span::{Span, span_to_line_col};
@@ -836,7 +836,7 @@ impl<'a> Verifier<'a> {
             return;
         }
         match prop.name.as_str() {
-            "color" | "bg" => match &prop.value {
+            "color" | "bg" | "border-color" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
                         self.error(
@@ -880,7 +880,7 @@ impl<'a> Verifier<'a> {
                     prop.value_span,
                 ),
             },
-            "gap" | "padding" | "margin" | "width" | "height" | "radius" | "size" => {
+            "gap" | "padding" | "margin" | "width" | "height" | "radius" | "border" | "size" => {
                 let is_radius = prop.name == "radius";
                 let strictly_positive = prop.name == "size";
                 let expected_name = if is_radius { "radius" } else { "space" };
@@ -1015,6 +1015,19 @@ impl<'a> Verifier<'a> {
                     "invalid_style_value",
                     format!(
                         "property ':align' in style ':style/{}' must be an alignment keyword",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "wrap" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if TextWrap::from_keyword(kw).is_some() => {}
+                PropValue::Literal(LiteralValue::Bool(_)) => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':wrap' in style ':style/{}' must be :wrap, :nowrap, or :ellipsis",
                         style.name
                     ),
                     prop.value_span,
@@ -4599,7 +4612,7 @@ impl<'a> Verifier<'a> {
             "duration" | "delay" => {
                 self.verify_animation_number_prop(prop, env, pure_ctx);
             }
-            "color" | "bg" => match &prop.value {
+            "color" | "bg" | "border-color" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
                         self.error(
@@ -4645,7 +4658,7 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "gap" | "padding" | "margin" => {
+            "gap" | "padding" | "margin" | "border" => {
                 self.verify_dimension_prop(
                     prop,
                     TokenCategory::Space,
@@ -4717,6 +4730,18 @@ impl<'a> Verifier<'a> {
                             kind.as_str(),
                             align_choices(kind)
                         ),
+                        prop.value_span,
+                    );
+                }
+            },
+            "wrap" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if TextWrap::from_keyword(kw).is_some() => {}
+                PropValue::Literal(LiteralValue::Bool(_)) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':wrap' must be :wrap, :nowrap, or :ellipsis",
                         prop.value_span,
                     );
                 }
@@ -5351,6 +5376,8 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "padding"
                     | "margin"
                     | "bg"
+                    | "border"
+                    | "border-color"
                     | "radius"
                     | "shadow"
                     | "align"
@@ -5372,6 +5399,8 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                 "padding"
                     | "margin"
                     | "bg"
+                    | "border"
+                    | "border-color"
                     | "radius"
                     | "shadow"
                     | "align"
@@ -5397,6 +5426,8 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "font"
                     | "color"
                     | "bg"
+                    | "border"
+                    | "border-color"
                     | "padding"
                     | "margin"
                     | "radius"
@@ -5404,6 +5435,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "width"
                     | "height"
                     | "align"
+                    | "wrap"
                     | "animate"
                     | "animate-on"
                     | "duration"
@@ -5425,6 +5457,8 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "font"
                     | "color"
                     | "bg"
+                    | "border"
+                    | "border-color"
                     | "padding"
                     | "margin"
                     | "radius"
@@ -5452,6 +5486,8 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "size"
                     | "color"
                     | "bg"
+                    | "border"
+                    | "border-color"
                     | "padding"
                     | "margin"
                     | "radius"
@@ -5480,9 +5516,12 @@ fn is_styleable_prop(prop: &str) -> bool {
             | "padding"
             | "margin"
             | "bg"
+            | "border"
+            | "border-color"
             | "radius"
             | "shadow"
             | "align"
+            | "wrap"
             | "width"
             | "height"
             | "color"

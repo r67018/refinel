@@ -1,6 +1,7 @@
 use crate::ast::{
     App, BinaryOp, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue, Screen, Stmt,
-    StyleDef, TokenCategory, Tokens, UnaryOp, ValueType, ViewKind, ViewNode, is_builtin_pure_fn,
+    StyleDef, TextWrap, TokenCategory, Tokens, UnaryOp, ValueType, ViewKind, ViewNode,
+    is_builtin_pure_fn,
 };
 use crate::sexpr::{escape_string, format_number};
 use serde::{Deserialize, Serialize};
@@ -439,6 +440,20 @@ pub enum ResolvedPropValue {
         args: Vec<RuntimeValue>,
     },
     StateBind { state_name: String, value: String },
+}
+
+impl TextWrap {
+    pub fn from_resolved(value: Option<&ResolvedPropValue>) -> Self {
+        match value {
+            Some(ResolvedPropValue::Keyword { value })
+            | Some(ResolvedPropValue::String { value }) => {
+                Self::from_keyword(value).unwrap_or(Self::Wrap)
+            }
+            Some(ResolvedPropValue::Bool { value: true }) => Self::Wrap,
+            Some(ResolvedPropValue::Bool { value: false }) => Self::NoWrap,
+            _ => Self::Wrap,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1234,7 +1249,7 @@ fn resolve_prop(
     env: &BTreeMap<String, RuntimeValue>,
     state: &BTreeMap<String, RuntimeValue>,
 ) -> Result<ResolvedProp, RuntimeError> {
-    let is_color_prop = matches!(prop.name.as_str(), "bg" | "color");
+    let is_color_prop = matches!(prop.name.as_str(), "bg" | "color" | "border-color");
 
     let (value, provenance) = match &prop.value {
         PropValue::Literal(lit) => {

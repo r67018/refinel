@@ -16,9 +16,10 @@ pub use animation::{
 };
 pub use ast::{
     AlignAnchor, App, AxisAlign, BUILTIN_PURE_FUNCTIONS, EnumDecl, EnumVariant, FnDecl, FnParam,
-    ForLoop, FunctionScope, ParseError, RecordDecl, RecordField, collect_animation_trigger_targets,
-    is_builtin_pure_fn, parse_animation_trigger_keyword, parse_app, screen_has_animation_trigger,
-    view_has_animation_trigger, view_has_animation_trigger_event,
+    ForLoop, FunctionScope, ParseError, RecordDecl, RecordField, TextWrap,
+    collect_animation_trigger_targets, is_builtin_pure_fn, parse_animation_trigger_keyword,
+    parse_app, screen_has_animation_trigger, view_has_animation_trigger,
+    view_has_animation_trigger_event,
 };
 pub use icons::{
     IconEntry, IconShape, canonical_icon_name, expand_icon_path, is_known_icon, known_icons,

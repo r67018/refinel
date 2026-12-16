@@ -1940,6 +1940,80 @@ fn verify_stacks_accept_two_dimensional_align_keywords() {
 }
 
 #[test]
+fn verify_text_wrap_accepts_modes_and_rejects_invalid_values() {
+    let valid = r#"
+(app WrapApp
+  (styles
+    (style :clamped :wrap :ellipsis))
+  (screen Home
+    (view
+      (vstack :id "root" :width 200
+        (text :id "a" :value "Long label" :wrap :wrap)
+        (text :id "b" :value "Long label" :wrap :nowrap)
+        (text :id "c" :value "Long label" :wrap :ellipsis :style :style/clamped)
+        (text :id "d" :value "Long label" :wrap false)))))
+"#;
+    let report = verify_source(valid);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    // TextWrap parsing and runtime resolution agree on canonical modes and bool aliases.
+    let app = parse_app(valid).expect("parse wrap app");
+    let node = app.screens[0].view.find_by_id("b").unwrap();
+    assert_eq!(
+        refinel_core::TextWrap::from_node(node),
+        refinel_core::TextWrap::NoWrap
+    );
+    let rt = Runtime::new(app).expect("runtime");
+    let tree = rt.tree();
+    let node = tree.find_by_id("c").expect("styled wrap node");
+    let wrap = node.props.iter().find(|p| p.name == "wrap").expect("wrap");
+    assert_eq!(
+        wrap.value,
+        ResolvedPropValue::Keyword {
+            value: "ellipsis".to_string()
+        }
+    );
+    let node = tree.find_by_id("d").expect("bool wrap node");
+    let wrap = node.props.iter().find(|p| p.name == "wrap").expect("wrap");
+    assert_eq!(
+        refinel_core::TextWrap::from_resolved(Some(&wrap.value)),
+        refinel_core::TextWrap::NoWrap
+    );
+
+    let invalid_value = r#"
+(app BadWrapApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "a" :value "A" :wrap :middle)))))
+"#;
+    let report = verify_source(invalid_value);
+    assert!(!report.valid);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value" && d.message.contains(":wrap"))
+    );
+
+    let invalid_kind = r#"
+(app BadWrapTargetApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (button :id "b" :label "B" :wrap :nowrap)))))
+"#;
+    let report = verify_source(invalid_kind);
+    assert!(!report.valid);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop" && d.message.contains(":wrap"))
+    );
+}
+
+#[test]
 fn rewrite_move_node_reorders_cross_moves_and_enforces_safety_guards() {
     let move_op = RewriteOp::MoveNode {
         node_id: "copy_btn".to_string(),
@@ -4354,6 +4428,202 @@ fn named_style_rewrites_update_insert_remove_and_reject_invalid_refs() {
     );
 }
 
+#[test]
+fn border_and_border_color_verify_resolve_rewrite_and_reject_invalid_values() {
+    let src = r##"(app BorderApp
+  (tokens
+    (color :ink :light "#111827" :dark "#F9FAFB")
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (space :sm 4)
+    (radius :md 8))
+  (styles
+    (style :framed :border :space/sm :border-color :color/accent))
+  (screen Home
+    (state active :bool true)
+    (state memo :string "")
+    (view
+      (vstack :id "root" :border 2 :border-color :color/ink
+        (box :id "card" :border :space/sm :radius :radius/md
+          (text :id "title" :value "Hello" :border 2 :border-color :color/accent))
+        (button :id "btn" :label "Go" :border 0 :border-color "#00FF00")
+        (text-field :id "field" :bind memo :border 1)
+        (box :id "styled" :style :style/framed)))))
+"##;
+
+    let app = parse_app(src).expect("border app should parse");
+    let report = verify_source(src);
+    assert!(report.valid, "unexpected diagnostics: {:?}", report.diagnostics);
+
+    let runtime = Runtime::new(app.clone()).expect("runtime should build");
+    let tree = runtime.tree();
+    let root = tree.find_by_id("root").expect("root");
+    let root_border = root.props.iter().find(|p| p.name == "border").expect("root border");
+    assert_eq!(root_border.value, ResolvedPropValue::Number { value: 2.0 });
+    let root_color = root.props.iter().find(|p| p.name == "border-color").expect("root border-color");
+    assert_eq!(
+        root_color.value,
+        ResolvedPropValue::Color {
+            light: "#111827".to_string(),
+            dark: "#F9FAFB".to_string(),
+        }
+    );
+    assert!(matches!(
+        &root_color.provenance,
+        PropProvenance::Token { token_ref, .. } if token_ref == ":color/ink"
+    ));
+
+    let card = tree.find_by_id("card").expect("card");
+    let card_border = card.props.iter().find(|p| p.name == "border").expect("card border");
+    assert_eq!(card_border.value, ResolvedPropValue::Number { value: 4.0 });
+    assert!(matches!(
+        &card_border.provenance,
+        PropProvenance::Token { token_ref, category, token_name }
+            if token_ref == ":space/sm" && category == "space" && token_name == "sm"
+    ));
+
+    let title = tree.find_by_id("title").expect("title");
+    let title_color = title
+        .props
+        .iter()
+        .find(|p| p.name == "border-color")
+        .expect("title border-color");
+    assert_eq!(
+        title_color.value,
+        ResolvedPropValue::Color {
+            light: "#2563EB".to_string(),
+            dark: "#60A5FA".to_string(),
+        }
+    );
+
+    let styled = tree.find_by_id("styled").expect("styled");
+    let styled_border = styled
+        .props
+        .iter()
+        .find(|p| p.name == "border")
+        .expect("style border");
+    assert_eq!(styled_border.value, ResolvedPropValue::Number { value: 4.0 });
+    assert!(matches!(
+        &styled_border.provenance,
+        PropProvenance::Token { category, token_name, .. }
+            if category == "style" && token_name == "framed"
+    ));
+
+    let literal = apply_and_verify(
+        src,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "root".to_string(),
+            prop: "border".to_string(),
+            value: LiteralValue::Int(3),
+        }],
+    )
+    .expect("set literal border");
+    assert!(literal.0.contains(":border 3 :border-color :color/ink"));
+
+    let literal_color = apply_and_verify(
+        src,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "root".to_string(),
+            prop: "border-color".to_string(),
+            value: LiteralValue::Str("#123456".to_string()),
+        }],
+    )
+    .expect("set literal border-color");
+    assert!(literal_color.0.contains(":border-color \"#123456\""));
+
+    let tokens = apply_and_verify(
+        src,
+        &[
+            RewriteOp::SetNodePropToken {
+                node_id: "root".to_string(),
+                prop: "border".to_string(),
+                token_ref: ":space/sm".to_string(),
+            },
+            RewriteOp::SetNodePropToken {
+                node_id: "root".to_string(),
+                prop: "border-color".to_string(),
+                token_ref: ":color/accent".to_string(),
+            },
+        ],
+    )
+    .expect("set token border props");
+    assert!(tokens.0.contains(":border :space/sm :border-color :color/accent"));
+
+    let style_rewrite = apply_and_verify(
+        src,
+        &[
+            RewriteOp::SetStylePropLiteral {
+                style_name: "framed".to_string(),
+                prop: "border".to_string(),
+                value: LiteralValue::Int(6),
+            },
+            RewriteOp::SetStylePropToken {
+                style_name: "framed".to_string(),
+                prop: "border-color".to_string(),
+                token_ref: ":color/ink".to_string(),
+            },
+        ],
+    )
+    .expect("update style border props");
+    assert!(style_rewrite.0.contains(":border 6 :border-color :color/ink"));
+
+    let neg_border = verify_source(&src.replace(":border 2", ":border -1"));
+    assert!(
+        neg_border
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value" && d.message.contains(":border")),
+        "got: {:?}",
+        neg_border.diagnostics
+    );
+    let wrong_border_token = verify_source(&src.replace(":border 2", ":border :color/ink"));
+    assert!(
+        wrong_border_token
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "token_category_mismatch" && d.message.contains(":border")),
+        "got: {:?}",
+        wrong_border_token.diagnostics
+    );
+    let wrong_color_token =
+        verify_source(&src.replace(":border-color :color/ink", ":border-color :space/sm"));
+    assert!(
+        wrong_color_token
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "token_category_mismatch" && d.message.contains(":border-color")),
+        "got: {:?}",
+        wrong_color_token.diagnostics
+    );
+    let numeric_color =
+        verify_source(&src.replace(":border-color :color/ink", ":border-color 12"));
+    assert!(
+        numeric_color
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value" && d.message.contains(":border-color")),
+        "got: {:?}",
+        numeric_color.diagnostics
+    );
+    let bad_style_border = verify_source(&src.replace(":border :space/sm", ":border -2"));
+    assert!(
+        bad_style_border
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_style_value"),
+        "got: {:?}",
+        bad_style_border.diagnostics
+    );
+    let bad_style_color =
+        verify_source(&src.replace(":border-color :color/accent))", ":border-color :space/sm))"));
+    assert!(
+        bad_style_color
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "token_category_mismatch"),
+        "got: {:?}",
+        bad_style_color.diagnostics
+    );
+}
 
 #[test]
 fn shadow_prop_verifies_runtime_styles_and_rewrites() {

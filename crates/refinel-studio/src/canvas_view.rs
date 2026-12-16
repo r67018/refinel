@@ -7,11 +7,11 @@ use gpui::{
     AnyElement, App, AvailableSpace, Bounds, BoxShadow, ContentMask, Corners, CursorStyle,
     DispatchPhase, Element, ElementId, Entity, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
     Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    PathBuilder, Pixels, Point, ShapedLine, SharedString, Style, TextRun, Window, canvas, div,
-    fill, font, hsla, point, prelude::*, px, relative, size,
+    PathBuilder, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, Window,
+    WrappedLine, canvas, div, fill, font, hsla, point, prelude::*, px, relative, size,
 };
 use refinel_core::{
-    AlignAnchor, AxisAlign, PropProvenance, RenderNode, ResolvedPropValue, RuntimeValue,
+    AlignAnchor, AxisAlign, PropProvenance, RenderNode, ResolvedPropValue, RuntimeValue, TextWrap,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1800,6 +1800,7 @@ fn render_node_inner(
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1847,6 +1848,7 @@ fn render_node_inner(
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1891,6 +1893,7 @@ fn render_node_inner(
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1925,6 +1928,10 @@ fn render_node_inner(
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
             let icon_name = icon_name_val(props.get("icon"));
+            let wrap_mode = TextWrap::from_resolved(props.get("wrap"));
+            let text_align = keyword_val(props.get("align"))
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
             let inline_edit = opts
                 .inline_text_edit
                 .as_ref()
@@ -1948,8 +1955,15 @@ fn render_node_inner(
                 .text_size(px(size_pt))
                 .line_height(px((size_pt * 1.24).max(16.0)))
                 .text_color(fg);
+            if !is_root
+                && number_val(props.get("width")).is_none()
+                && !is_fill_val(props.get("width"))
+            {
+                d = d.max_w_full().min_w_0();
+            }
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             if inline_edit.is_some() && !is_root && number_val(props.get("width")).is_none() {
                 d = d.min_w(px((size_pt * 2.5).max(64.0)));
             }
@@ -1960,11 +1974,48 @@ fn render_node_inner(
                 d = d.child(catalog_icon(name, (size_pt * 0.92).clamp(12.0, 36.0), fg));
             }
             if has_text || !has_icon_present {
-                d = d.child(
-                    div()
+                if wrap_mode == TextWrap::Ellipsis {
+                    let align = match text_align.as_str() {
+                        "center" => TextAlign::Center,
+                        "trailing" | "right" => TextAlign::Right,
+                        _ => TextAlign::Left,
+                    };
+                    d = d.child(CanvasEllipsisText {
+                        text: SharedString::from(
+                            text.replace("\r\n", " ").replace(['\r', '\n'], " "),
+                        ),
+                        font_size: px(size_pt),
+                        line_height: px((size_pt * 1.24).max(16.0)),
+                        color: fg,
+                        align,
+                        hidden: inline_edit.is_some(),
+                    });
+                } else {
+                    let mut text_el = div()
                         .when(inline_edit.is_some(), |el| el.opacity(0.0))
-                        .child(text),
-                );
+                        .min_w_0();
+                    match wrap_mode {
+                        TextWrap::Wrap => {
+                            text_el = text_el.whitespace_normal().max_w_full();
+                            if icon_name.is_some() {
+                                text_el = text_el.flex_1();
+                            }
+                        }
+                        TextWrap::NoWrap => {
+                            text_el = text_el.whitespace_nowrap().flex_shrink_0();
+                        }
+                        TextWrap::Ellipsis => {}
+                    }
+                    if wrap_mode != TextWrap::NoWrap {
+                        text_el = match text_align.as_str() {
+                            "leading" | "left" => text_el.text_left(),
+                            "trailing" | "right" => text_el.text_right(),
+                            "center" => text_el.text_center(),
+                            _ => text_el,
+                        };
+                    }
+                    d = d.child(text_el.child(text));
+                }
             }
             if let Some(edit) = inline_edit {
                 d = d.child(
@@ -2041,6 +2092,7 @@ fn render_node_inner(
                 };
                 d = d.bg(base_bg).hover(move |s| s.bg(hover_bg));
             }
+            d = apply_border(d, &props, theme);
             d = apply_element_shadow(d, &props);
             if is_root {
                 d = d.w_full().min_h_full().flex_shrink_0();
@@ -2217,6 +2269,7 @@ fn render_node_inner(
             if let Some(fill_bg) = bg {
                 d = d.bg(fill_bg);
             }
+            d = apply_border(d, &props, theme);
             d = apply_element_shadow(d, &props);
 
             d = wrap_interactive(d);
@@ -2628,6 +2681,170 @@ fn apply_element_shadow(
         spread_radius: px(0.0),
     }]);
     d
+}
+
+fn apply_border(
+    mut d: gpui::Stateful<gpui::Div>,
+    props: &HashMap<String, ResolvedPropValue>,
+    theme: &ResolvedTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let width = number_val(props.get("border")).unwrap_or(0.0);
+    if width > 0.0 {
+        let color = color_val(props.get("border-color"), theme).unwrap_or(theme.text_primary);
+        d = d.border(px(width)).border_color(color);
+    }
+    d
+}
+
+struct CanvasEllipsisText {
+    text: SharedString,
+    font_size: Pixels,
+    line_height: Pixels,
+    color: Hsla,
+    align: TextAlign,
+    hidden: bool,
+}
+
+struct CanvasEllipsisLayout {
+    line: Option<WrappedLine>,
+    width: Pixels,
+}
+
+impl IntoElement for CanvasEllipsisText {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for CanvasEllipsisText {
+    type RequestLayoutState = Option<CanvasEllipsisLayout>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let natural_width = if self.text.is_empty() {
+            px(0.0)
+        } else {
+            let font = window.text_style().font();
+            let runs = vec![TextRun {
+                len: self.text.len(),
+                font,
+                color: self.color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }];
+            window
+                .text_system()
+                .shape_text(self.text.clone(), self.font_size, &runs, None, None)
+                .ok()
+                .and_then(|lines| lines.first().map(|line| line.unwrapped_layout.width))
+                .unwrap_or(px(0.0))
+        };
+        let mut style = Style::default();
+        style.size.width = natural_width.into();
+        style.size.height = self.line_height.into();
+        style.min_size.width = px(0.0).into();
+        style.min_size.height = self.line_height.into();
+        style.flex_grow = 1.0;
+        style.flex_shrink = 1.0;
+        let layout_id = window.request_layout(style, [], cx);
+        (layout_id, None)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let max_width = (bounds.size.width - px(1.0)).max(px(1.0));
+        let line = if self.text.is_empty() {
+            None
+        } else {
+            let font = window.text_style().font();
+            let mut runs = vec![TextRun {
+                len: self.text.len(),
+                font: font.clone(),
+                color: self.color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }];
+            let mut line_wrapper = window.text_system().line_wrapper(font, self.font_size);
+            let truncated = line_wrapper.truncate_line(
+                self.text.clone(),
+                max_width,
+                "…",
+                &mut runs,
+            );
+            window
+                .text_system()
+                .shape_text(truncated, self.font_size, &runs, None, None)
+                .ok()
+                .and_then(|lines| lines.into_iter().next())
+        };
+        *state = Some(CanvasEllipsisLayout {
+            line,
+            width: max_width,
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.hidden {
+            return;
+        }
+        let Some(layout) = state.as_ref() else {
+            return;
+        };
+        let Some(line) = layout.line.as_ref() else {
+            return;
+        };
+        let line_width = line.unwrapped_layout.width;
+        let available = bounds.size.width.min(layout.width);
+        let x = match self.align {
+            TextAlign::Center => {
+                bounds.origin.x + (available - line_width).max(px(0.0)) * 0.5
+            }
+            TextAlign::Right => bounds.origin.x + (available - line_width).max(px(0.0)),
+            _ => bounds.origin.x,
+        };
+        let _ = line.paint(
+            point(x, bounds.origin.y),
+            self.line_height,
+            TextAlign::Left,
+            Some(bounds),
+            window,
+            cx,
+        );
+    }
 }
 
 fn node_props(

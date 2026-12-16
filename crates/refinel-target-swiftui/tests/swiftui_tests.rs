@@ -5,6 +5,26 @@ use std::process::Command;
 
 const TASKS_EXAMPLE_RFL: &str = include_str!("../../../examples/tasks.rfl");
 
+const BORDER_RFL: &str = r##"(app BorderApp
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :stroke :light "#0F172A" :dark "#F8FAFC")
+    (space :thin 2)
+    (radius :md 10))
+  (screen Home
+    (state memo :string "")
+    (state items (list :int) [1 2])
+    (view
+      (vstack :id "root" :padding 16 :border 1 :border-color :color/stroke
+        (box :id "card" :border :space/thin :border-color :color/stroke :radius :radius/md :bg :color/surface
+          (text :id "label" :value "Framed" :border 2 :radius 6 :border-color "#FF0000"))
+        (button :id "ok" :label "OK" :border 1)
+        (text-field :id "memo" :bind memo :placeholder "Memo" :border :space/thin)
+        (for :id "rows" [item items]
+          (box :id "row" :border 2
+            (text :id "row_label" :value (str item) :border 1 :border-color "#00FF00")))))))
+"##;
+
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
     (use clipboard/copy))
@@ -344,6 +364,24 @@ fn swiftc_typecheck_bundle(files: &std::collections::BTreeMap<String, String>, l
     if sdk_path.is_empty() {
         return;
     }
+    let plugin_path = Command::new("/usr/bin/xcrun")
+        .args(["--find", "swiftc"])
+        .env_remove("DEVELOPER_DIR")
+        .env_remove("SDKROOT")
+        .env_remove("MACOSX_DEPLOYMENT_TARGET")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .and_then(|swiftc| {
+            std::path::Path::new(&swiftc)
+                .ancestors()
+                .nth(5)
+                .map(|developer| {
+                    developer.join("Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins")
+                })
+        })
+        .filter(|path| path.is_dir());
 
     let tmp_dir: PathBuf = std::env::temp_dir().join(format!(
         "refinel_swiftui_typecheck_{}_{}",
@@ -372,7 +410,9 @@ fn swiftc_typecheck_bundle(files: &std::collections::BTreeMap<String, String>, l
         .arg(&module_cache)
         .arg("-sdk")
         .arg(&sdk_path);
-    if let Some(plugin_dir) = std::path::Path::new(&sdk_path)
+    if let Some(path) = &plugin_path {
+        command.arg("-plugin-path").arg(path);
+    } else if let Some(plugin_dir) = std::path::Path::new(&sdk_path)
         .parent()
         .and_then(std::path::Path::parent)
         .map(|developer| developer.join("usr/lib/swift/host/plugins"))
@@ -664,9 +704,11 @@ fn compile_swiftui_maps_stack_main_and_cross_axis_alignment() {
     let home = &bundle.files["HomeView.swift"];
 
     assert!(home.contains("VStack(alignment: .trailing, spacing: 0)"));
-    assert!(home.contains(
-        ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)"
-    ));
+    assert!(
+        home.contains(
+            ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)"
+        )
+    );
     assert!(home.contains("HStack(alignment: .center, spacing: 0)"));
     assert!(home.contains(".frame(maxWidth: .infinity, alignment: .leading)"));
     assert!(home.contains(
@@ -676,6 +718,56 @@ fn compile_swiftui_maps_stack_main_and_cross_axis_alignment() {
     assert!(home.contains(".frame(width: 120, height: 80, alignment: .leading)"));
 
     swiftc_typecheck_bundle(&bundle.files, "stack_alignment");
+}
+
+#[test]
+fn compile_swiftui_maps_text_wrap_modes() {
+    let source = r##"
+(app WrapApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :ink :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg :width 200 :gap 8
+        (text :id "wrapped" :value "Wrap this long label across lines" :width 120 :wrap :wrap)
+        (text :id "single" :value "Do not wrap this long label" :width 120 :wrap :nowrap)
+        (text :id "clamped" :value "Truncate this long label" :width 120 :wrap :ellipsis)
+        (text :id "legacy" :value "Bool alias" :width 120 :wrap false)))))
+"##;
+    let app = parse_app(source).unwrap();
+    let bundle = compile_swiftui(&app).expect("compile_swiftui should succeed");
+    let home = &bundle.files["HomeView.swift"];
+
+    let block_for = |id: &str, needle: &str| {
+        let idx = home
+            .find(&format!(".id(\"{id}\")"))
+            .unwrap_or_else(|| panic!("missing id {id}"));
+        let before = &home[..idx];
+        let start = before
+            .rfind(needle)
+            .unwrap_or_else(|| panic!("missing text needle {needle}"));
+        &home[start..idx]
+    };
+
+    let single = block_for("single", "Text(\"Do not wrap this long label\")");
+    assert!(single.contains(".lineLimit(1)"));
+    assert!(single.contains(".fixedSize(horizontal: true, vertical: false)"));
+
+    let clamped = block_for("clamped", "Text(\"Truncate this long label\")");
+    assert!(clamped.contains(".lineLimit(1)"));
+    assert!(clamped.contains(".truncationMode(.tail)"));
+    assert!(!clamped.contains(".fixedSize("));
+
+    let wrapped = block_for("wrapped", "Text(\"Wrap this long label across lines\")");
+    assert!(!wrapped.contains(".lineLimit(1)"));
+    assert!(!wrapped.contains(".fixedSize("));
+
+    let legacy = block_for("legacy", "Text(\"Bool alias\")");
+    assert!(legacy.contains(".lineLimit(1)"));
+    assert!(legacy.contains(".fixedSize(horizontal: true, vertical: false)"));
+
+    swiftc_typecheck_bundle(&bundle.files, "text_wrap");
 }
 
 #[test]
@@ -966,6 +1058,28 @@ fn named_styles_apply_to_swiftui_views() {
     let swift = &bundle.files["HomeView.swift"];
     assert!(swift.contains("Font.custom(\"Georgia\", size: 12)"));
     assert!(swift.contains("Font.custom(\"Georgia\", size: 18)"));
+}
+
+#[test]
+fn compiles_borders_and_border_colors() {
+    let app = parse_app(BORDER_RFL).expect("parse");
+    let bundle = compile_swiftui(&app).expect("compile");
+    let home = &bundle.files["HomeView.swift"];
+    assert!(home.contains(
+        ".overlay(RoundedRectangle(cornerRadius: 0, style: .continuous).strokeBorder(RefinelTokens.colorStroke, lineWidth: 1))"
+    ));
+    assert!(home.contains(
+        ".overlay(RoundedRectangle(cornerRadius: RefinelTokens.radiusMd, style: .continuous).strokeBorder(RefinelTokens.colorStroke, lineWidth: RefinelTokens.spaceThin))"
+    ));
+    assert!(home.contains(
+        ".overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(RefinelTokens.hexColor(\"#FF0000\"), lineWidth: 2))"
+    ));
+    assert!(home.contains(
+        ".overlay(RoundedRectangle(cornerRadius: 0, style: .continuous).strokeBorder(.primary, lineWidth: 1))"
+    ));
+    assert!(home.contains(
+        ".overlay(RoundedRectangle(cornerRadius: 0, style: .continuous).strokeBorder(RefinelTokens.hexColor(\"#00FF00\"), lineWidth: 1))"
+    ));
 }
 
 #[test]

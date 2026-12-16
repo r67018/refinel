@@ -1,6 +1,26 @@
 use refinel_core::{CompileError, TargetCompiler, TargetId, parse_app};
 use refinel_target_gtk4::{Gtk4Compiler, compile_gtk4};
 
+const BORDER_RFL: &str = r##"(app BorderApp
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :stroke :light "#0F172A" :dark "#F8FAFC")
+    (space :thin 2)
+    (radius :md 10))
+  (screen Home
+    (state memo :string "")
+    (state items (list :int) [1 2])
+    (view
+      (vstack :id "root" :padding 16 :border 1 :border-color :color/stroke
+        (box :id "card" :border :space/thin :border-color :color/stroke :radius :radius/md :bg :color/surface
+          (text :id "label" :value "Framed" :border 2 :radius 6 :border-color "#FF0000"))
+        (button :id "ok" :label "OK" :border 1)
+        (text-field :id "memo" :bind memo :placeholder "Memo" :border :space/thin)
+        (for :id "rows" [item items]
+          (box :id "row" :border 2
+            (text :id "row_label" :value (str item) :border 1 :border-color "#00FF00")))))))
+"##;
+
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
     (use clipboard/copy))
@@ -139,6 +159,61 @@ fn omits_capabilities_file_when_none_declared() {
     let main_rs = &bundle.files["main.rs"];
     assert!(!main_rs.contains("use crate::capabilities;"));
     assert!(main_rs.contains(".set_wrap(true);"));
+}
+
+#[test]
+fn gtk4_maps_text_wrap_modes_for_static_and_dynamic_text() {
+    let source = r##"
+(app WrapGtk
+  (record Row (id :int) (title :string))
+  (screen Home
+    (state rows (list Row) [(Row :id 1 :title "Dynamic long label")])
+    (view
+      (vstack :id "root" :width 200 :gap 8
+        (text :id "wrapped" :value "Wrap this long label" :width 120 :wrap :wrap)
+        (text :id "single" :value "No wrap" :width 120 :wrap :nowrap)
+        (text :id "clamped" :value "Truncate this label" :width 120 :wrap :ellipsis)
+        (text :id "legacy" :value "Bool alias" :width 120 :wrap false)
+        (for :id "rows_loop" [row rows] :key (. row id)
+          (text :id "row_text" :value (. row title) :width 120 :wrap :ellipsis))))))
+"##;
+    let app = parse_app(source).expect("parse");
+    let bundle = compile_gtk4(&app).expect("compile");
+    let home = &bundle.files["home.rs"];
+
+    let label_block = |name: &str| {
+        let needle = format!("let label_{name} = gtk4::Label::new");
+        let start = home
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing label {name}"));
+        let rest = &home[start..];
+        let end = rest.find(".set_widget_name").unwrap_or(rest.len());
+        &rest[..end]
+    };
+
+    assert!(label_block("wrapped").contains(".set_wrap(true);"));
+    assert!(!label_block("wrapped").contains(".set_ellipsize"));
+    assert!(label_block("single").contains(".set_wrap(false);"));
+    assert!(!label_block("single").contains(".set_ellipsize"));
+    let clamped = label_block("clamped");
+    assert!(clamped.contains(".set_wrap(false);"));
+    assert!(clamped.contains(".set_ellipsize(gtk4::pango::EllipsizeMode::End);"));
+    assert!(label_block("legacy").contains(".set_wrap(false);"));
+
+    // For-loop text goes through the dynamic builder and keeps the same wrap behavior.
+    assert!(home.contains("let label_row_text = gtk4::Label::new"));
+    let row_start = home
+        .find("let label_row_text = gtk4::Label::new")
+        .expect("row label");
+    let row_block = &home[row_start..];
+    let row_end = row_block
+        .find(".set_widget_name")
+        .unwrap_or(row_block.len());
+    let row_block = &row_block[..row_end];
+    assert!(row_block.contains(".set_wrap(false);"));
+    assert!(row_block.contains(".set_ellipsize(gtk4::pango::EllipsizeMode::End);"));
+
+    assert_gtk4_bundle_compiles_with_rustc("text_wrap", &bundle, &["home"]);
 }
 
 #[test]
@@ -795,6 +870,7 @@ impl Label {
     pub fn new(_: Option<&str>) -> Self { Self }
     pub fn set_text(&self, _: &str) {}
     pub fn set_wrap(&self, _: bool) {}
+    pub fn set_ellipsize(&self, _: pango::EllipsizeMode) {}
     pub fn set_xalign(&self, _: f32) {}
     pub fn set_justify(&self, _: Justification) {}
 }
@@ -829,6 +905,9 @@ pub mod gdk {
         pub fn clipboard(&self) -> Clipboard { Clipboard }
         pub fn beep(&self) {}
     }
+}
+pub mod pango {
+    pub enum EllipsizeMode { End }
 }
 pub mod glib {
     pub struct MainContext;
@@ -1045,6 +1124,7 @@ impl Label {
     pub fn new(_: Option<&str>) -> Self { Self }
     pub fn set_text(&self, _: &str) {}
     pub fn set_wrap(&self, _: bool) {}
+    pub fn set_ellipsize(&self, _: pango::EllipsizeMode) {}
     pub fn set_xalign(&self, _: f32) {}
     pub fn set_justify(&self, _: Justification) {}
 }
@@ -1086,6 +1166,9 @@ pub mod gdk {
     impl Texture {
         pub fn from_bytes(_: &super::glib::Bytes) -> Result<Self, ()> { Ok(Self) }
     }
+}
+pub mod pango {
+    pub enum EllipsizeMode { End }
 }
 pub mod glib {
     pub struct Bytes;
@@ -1705,6 +1788,31 @@ fn named_styles_apply_to_gtk4_views() {
     assert!(css.contains("font-size: 12px"));
     assert!(css.contains("font-size: 18px"));
     assert!(css.contains("font-family: \"Georgia\", sans-serif"));
+}
+
+#[test]
+fn compiles_borders_and_border_colors() {
+    let app = parse_app(BORDER_RFL).expect("parse");
+    let bundle = compile_gtk4(&app).expect("compile");
+    let css = &bundle.files["style.css"];
+
+    assert!(css.contains("@define-color refinel_default_border #0F172A;"));
+    assert!(css.contains("@define-color refinel_default_border #F8FAFC;"));
+    assert!(css.contains(".refinel-node-root {"));
+    assert!(css.contains("border: 1px solid @refinel_color_stroke;"));
+    assert!(css.contains(".refinel-node-card {"));
+    assert!(css.contains("border: 2px solid @refinel_color_stroke;"));
+    assert!(css.contains(".refinel-node-label {"));
+    assert!(css.contains("border: 2px solid #FF0000;"));
+    assert!(css.contains(".refinel-node-ok {"));
+    assert!(css.contains("border: 1px solid @refinel_default_border;"));
+    assert!(css.contains(".refinel-node-memo {"));
+    let memo_rule = gtk_css_rule(css, ".refinel-node-memo");
+    assert!(memo_rule.contains("border: 2px solid @refinel_default_border;"));
+    assert!(css.contains(".refinel-node-row {"));
+    assert!(css.contains("border: 2px solid @refinel_default_border;"));
+    assert!(css.contains(".refinel-node-row-label {"));
+    assert!(css.contains("border: 1px solid #00FF00;"));
 }
 
 #[test]

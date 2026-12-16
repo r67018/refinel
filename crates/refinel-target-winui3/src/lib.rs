@@ -7,8 +7,8 @@ use refinel_core::ast::{
 use refinel_core::sexpr::format_number;
 use refinel_core::{
     AlignAnchor, AnimationLoop, AnimationSpec, AxisAlign, CompileError, CompiledBundle,
-    TargetCompiler, TargetId, capability_supported_on, infer_expr_type, is_builtin_pure_fn,
-    stmt_contains_async_capability, verify_app_for_target,
+    TargetCompiler, TargetId, TextWrap, capability_supported_on, infer_expr_type,
+    is_builtin_pure_fn, stmt_contains_async_capability, verify_app_for_target,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -1340,30 +1340,38 @@ fn emit_screen_files(
 fn emit_page_resources(xaml: &mut String, app: &App) {
     xaml.push_str("    <Page.Resources>\n");
     xaml.push_str("        <ResourceDictionary>\n");
-    if !app.tokens.colors.is_empty() {
-        xaml.push_str("            <ResourceDictionary.ThemeDictionaries>\n");
-        xaml.push_str("                <ResourceDictionary x:Key=\"Light\">\n");
-        for color in &app.tokens.colors {
-            let key = xaml_brush_key(&color.name);
-            let hex = xaml_hex_color(&color.light);
-            let _ = writeln!(
-                xaml,
-                "                    <SolidColorBrush x:Key=\"{key}\" Color=\"{hex}\" />"
-            );
-        }
-        xaml.push_str("                </ResourceDictionary>\n");
-        xaml.push_str("                <ResourceDictionary x:Key=\"Dark\">\n");
-        for color in &app.tokens.colors {
-            let key = xaml_brush_key(&color.name);
-            let hex = xaml_hex_color(&color.dark);
-            let _ = writeln!(
-                xaml,
-                "                    <SolidColorBrush x:Key=\"{key}\" Color=\"{hex}\" />"
-            );
-        }
-        xaml.push_str("                </ResourceDictionary>\n");
-        xaml.push_str("            </ResourceDictionary.ThemeDictionaries>\n");
+    xaml.push_str("            <ResourceDictionary.ThemeDictionaries>\n");
+    xaml.push_str("                <ResourceDictionary x:Key=\"Light\">\n");
+    let light_border = xaml_hex_color("#0F172A");
+    let _ = writeln!(
+        xaml,
+        "                    <SolidColorBrush x:Key=\"RefinelDefaultBorderBrush\" Color=\"{light_border}\" />"
+    );
+    for color in &app.tokens.colors {
+        let key = xaml_brush_key(&color.name);
+        let hex = xaml_hex_color(&color.light);
+        let _ = writeln!(
+            xaml,
+            "                    <SolidColorBrush x:Key=\"{key}\" Color=\"{hex}\" />"
+        );
     }
+    xaml.push_str("                </ResourceDictionary>\n");
+    xaml.push_str("                <ResourceDictionary x:Key=\"Dark\">\n");
+    let dark_border = xaml_hex_color("#F8FAFC");
+    let _ = writeln!(
+        xaml,
+        "                    <SolidColorBrush x:Key=\"RefinelDefaultBorderBrush\" Color=\"{dark_border}\" />"
+    );
+    for color in &app.tokens.colors {
+        let key = xaml_brush_key(&color.name);
+        let hex = xaml_hex_color(&color.dark);
+        let _ = writeln!(
+            xaml,
+            "                    <SolidColorBrush x:Key=\"{key}\" Color=\"{hex}\" />"
+        );
+    }
+    xaml.push_str("                </ResourceDictionary>\n");
+    xaml.push_str("            </ResourceDictionary.ThemeDictionaries>\n");
 
     // Minimal unstyled Button template (zero default WinUI chrome)
     xaml.push_str("            <Style x:Key=\"RefinelPlainButtonStyle\" TargetType=\"Button\">\n");
@@ -1382,7 +1390,7 @@ fn emit_page_resources(xaml: &mut String, app: &App) {
     xaml.push_str(
         "                                    BorderBrush=\"{TemplateBinding BorderBrush}\"\n",
     );
-    xaml.push_str("                                    BorderThickness=\"0\"\n");
+    xaml.push_str("                                    BorderThickness=\"{TemplateBinding BorderThickness}\"\n");
     xaml.push_str(
         "                                    CornerRadius=\"{TemplateBinding CornerRadius}\"\n",
     );
@@ -1422,7 +1430,7 @@ fn emit_page_resources(xaml: &mut String, app: &App) {
     xaml.push_str(
         "                                    BorderBrush=\"{TemplateBinding BorderBrush}\"\n",
     );
-    xaml.push_str("                                    BorderThickness=\"0\"\n");
+    xaml.push_str("                                    BorderThickness=\"{TemplateBinding BorderThickness}\"\n");
     xaml.push_str(
         "                                    CornerRadius=\"{TemplateBinding CornerRadius}\"\n",
     );
@@ -1456,6 +1464,7 @@ fn visibility_target_name(node: &ViewNode) -> String {
     if node.kind == ViewKind::Text
         && (node.prop("bg").is_some()
             || node.prop("radius").is_some()
+            || node.prop("border").is_some()
             || node.prop("icon").is_some())
     {
         format!("{name}_container")
@@ -1669,7 +1678,9 @@ fn emit_xaml_node(
             };
 
             let is_empty_static_text = static_text.as_deref() == Some("");
-            let needs_border = node.prop("bg").is_some() || node.prop("radius").is_some();
+            let needs_border = node.prop("bg").is_some()
+                || node.prop("radius").is_some()
+                || node.prop("border").is_some();
             let mut text_attrs = vec![format!("x:Name=\"{x_name}\"")];
             if let Some(s) = static_text {
                 text_attrs.push(format!("Text=\"{}\"", xml_escape_attr(&s)));
@@ -1698,7 +1709,18 @@ fn emit_xaml_node(
                 let text_align = winui_text_align(align_kw);
                 text_attrs.push(format!("TextAlignment=\"{text_align}\""));
             }
-            text_attrs.push("TextWrapping=\"Wrap\"".to_string());
+            match TextWrap::from_node(node) {
+                TextWrap::Wrap => {
+                    text_attrs.push("TextWrapping=\"Wrap\"".to_string());
+                }
+                TextWrap::NoWrap => {
+                    text_attrs.push("TextWrapping=\"NoWrap\"".to_string());
+                }
+                TextWrap::Ellipsis => {
+                    text_attrs.push("TextWrapping=\"NoWrap\"".to_string());
+                    text_attrs.push("TextTrimming=\"CharacterEllipsis\"".to_string());
+                }
+            }
 
             if needs_border {
                 let container_name = format!("{x_name}_container");
@@ -1883,6 +1905,7 @@ fn emit_xaml_node(
             let radius = resolve_static_dimension(ctx.app, node.prop("radius"))?
                 .unwrap_or_else(|| "0".to_string());
             attrs.push(format!("CornerRadius=\"{radius}\""));
+            append_static_border_attrs(&mut attrs, ctx, node, &x_name, &state_set)?;
             append_size_xaml_attrs(&mut attrs, ctx, node, &x_name, is_root, &state_set)?;
 
             let node_id = node.id.as_deref().unwrap_or("");
@@ -2028,6 +2051,7 @@ fn emit_xaml_node(
             let radius = resolve_static_dimension(ctx.app, node.prop("radius"))?
                 .unwrap_or_else(|| "0".to_string());
             attrs.push(format!("CornerRadius=\"{radius}\""));
+            append_static_border_attrs(&mut attrs, ctx, node, &x_name, &state_set)?;
             append_size_xaml_attrs(&mut attrs, ctx, node, &x_name, is_root, &state_set)?;
 
             let handler_name = format!("On{}TextChanged", pascal_case(&x_name));
@@ -2271,7 +2295,38 @@ fn append_common_xaml_attrs(
     if let Some(rad) = resolve_static_dimension(ctx.app, node.prop("radius"))? {
         attrs.push(format!("CornerRadius=\"{rad}\""));
     }
+    append_static_border_attrs(attrs, ctx, node, x_name, state_set)?;
     append_size_xaml_attrs(attrs, ctx, node, x_name, is_root, state_set)
+}
+
+fn append_static_border_attrs(
+    attrs: &mut Vec<String>,
+    ctx: &mut ScreenCodegen<'_>,
+    node: &ViewNode,
+    x_name: &str,
+    state_set: &HashSet<&str>,
+) -> Result<(), CompileError> {
+    let Some(border) = node.prop("border") else {
+        return Ok(());
+    };
+    if let Some(width) = resolve_static_dimension(ctx.app, Some(border))? {
+        attrs.push(format!("BorderThickness=\"{width}\""));
+    } else if let PropValue::Expr { expr, .. } = &border.value {
+        let emit_ctx = EmitCtx {
+            app: ctx.app,
+            screen: Some(ctx.screen),
+            auto_await: false,
+        };
+        let code = emit_expr(expr, &ctx.state_types, state_set, None, true, &emit_ctx)?;
+        ctx.ui_updates
+            .push(format!("{x_name}.BorderThickness = new Thickness({code});"));
+    }
+    let brush = match node.prop("border-color") {
+        Some(c) => emit_xaml_brush(ctx.app, &c.value)?,
+        None => "{ThemeResource RefinelDefaultBorderBrush}".to_string(),
+    };
+    attrs.push(format!("BorderBrush=\"{brush}\""));
+    Ok(())
 }
 
 fn append_size_xaml_attrs(
@@ -3159,7 +3214,9 @@ fn emit_dynamic_node_into(
             } else {
                 None
             };
-            let needs_border = node.prop("bg").is_some() || node.prop("radius").is_some();
+            let needs_border = node.prop("bg").is_some()
+                || node.prop("radius").is_some()
+                || node.prop("border").is_some();
             let icon_opt = prop_icon(node);
             let is_empty_static_text =
                 matches!(&val_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty());
@@ -3184,7 +3241,21 @@ fn emit_dynamic_node_into(
                     let text_align = winui_text_align(align_kw);
                     let _ = writeln!(out, "{pad}    TextAlignment = TextAlignment.{text_align},");
                 }
-                let _ = writeln!(out, "{pad}    TextWrapping = TextWrapping.Wrap,");
+                match TextWrap::from_node(node) {
+                    TextWrap::Wrap => {
+                        let _ = writeln!(out, "{pad}    TextWrapping = TextWrapping.Wrap,");
+                    }
+                    TextWrap::NoWrap => {
+                        let _ = writeln!(out, "{pad}    TextWrapping = TextWrapping.NoWrap,");
+                    }
+                    TextWrap::Ellipsis => {
+                        let _ = writeln!(out, "{pad}    TextWrapping = TextWrapping.NoWrap,");
+                        let _ = writeln!(
+                            out,
+                            "{pad}    TextTrimming = TextTrimming.CharacterEllipsis,"
+                        );
+                    }
+                }
                 if !needs_border && icon_opt.is_none() {
                     if let Some(p) = emit_csharp_dimension(
                         dctx.app,
@@ -3497,6 +3568,28 @@ fn emit_dynamic_node_into(
                 out,
                 "{pad}    CornerRadius = new CornerRadius({radius_expr}),"
             );
+            if let Some(border) = node.prop("border") {
+                let width = emit_csharp_dimension(
+                    dctx.app,
+                    Some(border),
+                    scope.env,
+                    scope.state_set,
+                    &emit_ctx,
+                )?
+                .unwrap_or_else(|| "0".to_string());
+                let brush = match node.prop("border-color") {
+                    Some(c) => {
+                        dctx.uses_xaml_media = true;
+                        emit_csharp_brush(dctx.app, &c.value)?
+                    }
+                    None => "RefinelTokens.DynamicBrush(\"#0F172A\", \"#F8FAFC\")".to_string(),
+                };
+                let _ = writeln!(
+                    out,
+                    "{pad}    BorderThickness = new Thickness({width}),"
+                );
+                let _ = writeln!(out, "{pad}    BorderBrush = {brush},");
+            }
             emit_dynamic_size_props(out, dctx.app, node, scope, &emit_ctx, indent + 1)?;
             let _ = writeln!(out, "{pad}}};");
 
@@ -3659,6 +3752,28 @@ fn emit_dynamic_node_into(
                 out,
                 "{pad}    CornerRadius = new CornerRadius({radius_expr}),"
             );
+            if let Some(border) = node.prop("border") {
+                let width = emit_csharp_dimension(
+                    dctx.app,
+                    Some(border),
+                    scope.env,
+                    scope.state_set,
+                    &emit_ctx,
+                )?
+                .unwrap_or_else(|| "0".to_string());
+                let brush = match node.prop("border-color") {
+                    Some(c) => {
+                        dctx.uses_xaml_media = true;
+                        emit_csharp_brush(dctx.app, &c.value)?
+                    }
+                    None => "RefinelTokens.DynamicBrush(\"#0F172A\", \"#F8FAFC\")".to_string(),
+                };
+                let _ = writeln!(
+                    out,
+                    "{pad}    BorderThickness = new Thickness({width}),"
+                );
+                let _ = writeln!(out, "{pad}    BorderBrush = {brush},");
+            }
             emit_dynamic_size_props(out, dctx.app, node, scope, &emit_ctx, indent + 1)?;
             let _ = writeln!(out, "{pad}}};");
             let _ = writeln!(out, "{pad}{tb_var}.TextChanged += (s, e) =>");
@@ -3934,6 +4049,25 @@ fn emit_dynamic_common_props(
         emit_ctx,
     )? {
         let _ = writeln!(out, "{pad}CornerRadius = new CornerRadius({rad}),");
+    }
+    if let Some(border) = node.prop("border") {
+        let width = emit_csharp_dimension(
+            dctx.app,
+            Some(border),
+            scope.env,
+            scope.state_set,
+            emit_ctx,
+        )?
+        .unwrap_or_else(|| "0".to_string());
+        let brush = match node.prop("border-color") {
+            Some(c) => {
+                dctx.uses_xaml_media = true;
+                emit_csharp_brush(dctx.app, &c.value)?
+            }
+            None => "RefinelTokens.DynamicBrush(\"#0F172A\", \"#F8FAFC\")".to_string(),
+        };
+        let _ = writeln!(out, "{pad}BorderThickness = new Thickness({width}),");
+        let _ = writeln!(out, "{pad}BorderBrush = {brush},");
     }
     emit_dynamic_size_props(out, dctx.app, node, scope, emit_ctx, indent)
 }

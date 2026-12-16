@@ -8,7 +8,7 @@ use refinel_core::ast::{
 use refinel_core::sexpr::format_number;
 use refinel_core::{
     AlignAnchor, AnimationKeyframe, AnimationLoop, AnimationPreset, AnimationSpec, AxisAlign,
-    CompileError, CompiledBundle, TargetCompiler, TargetId, capability_supported_on,
+    CompileError, CompiledBundle, TargetCompiler, TargetId, TextWrap, capability_supported_on,
     format_decimal, format_keyframes, infer_expr_type, is_builtin_pure_fn,
     stmt_contains_async_capability, verify_app_for_target,
 };
@@ -179,6 +179,11 @@ fn emit_stylesheet(app: &App) -> Result<String, CompileError> {
     out.push_str("    box-shadow: none;\n");
     out.push_str("    border: none;\n");
     out.push_str("    background-image: none;\n");
+    out.push_str("}\n");
+
+    out.push_str("\n@define-color refinel_default_border #0F172A;\n");
+    out.push_str("@media (prefers-color-scheme: dark) {\n");
+    out.push_str("    @define-color refinel_default_border #F8FAFC;\n");
     out.push_str("}\n");
 
     if !app.tokens.colors.is_empty() {
@@ -421,6 +426,16 @@ fn emit_node_css(
             }
         }
         ViewKind::If | ViewKind::For => {}
+    }
+
+    if !matches!(node.kind, ViewKind::If | ViewKind::For)
+        && let Some(width) = resolve_css_dimension(app, node.prop("border"))?
+    {
+        let color = match node.prop("border-color") {
+            Some(c) => emit_css_color(app, &c.value)?,
+            None => "@refinel_default_border".to_string(),
+        };
+        decls.push(format!("border: {width} solid {color};"));
     }
 
     let mut active_animation_decls: Vec<String> = Vec::new();
@@ -1469,8 +1484,21 @@ fn emit_gtk_widget(
                         ));
                     }
                 }
-                // Mandatory per Section 6: GTK 4 labels must enable wrapping
-                let _ = writeln!(out, "    {var}.set_wrap(true);");
+                match TextWrap::from_node(node) {
+                    TextWrap::Wrap => {
+                        let _ = writeln!(out, "    {var}.set_wrap(true);");
+                    }
+                    TextWrap::NoWrap => {
+                        let _ = writeln!(out, "    {var}.set_wrap(false);");
+                    }
+                    TextWrap::Ellipsis => {
+                        let _ = writeln!(out, "    {var}.set_wrap(false);");
+                        let _ = writeln!(
+                            out,
+                            "    {var}.set_ellipsize(gtk4::pango::EllipsizeMode::End);"
+                        );
+                    }
+                }
                 if let Some(align_kw) = prop_keyword(node, "align") {
                     let (xalign, justify) = match align_kw {
                         "leading" => ("0.0", "gtk4::Justification::Left"),
@@ -2269,7 +2297,21 @@ fn emit_gtk_dynamic_widget(
                         ));
                     }
                 }
-                let _ = writeln!(out, "{pad}{var}.set_wrap(true);");
+                match TextWrap::from_node(node) {
+                    TextWrap::Wrap => {
+                        let _ = writeln!(out, "{pad}{var}.set_wrap(true);");
+                    }
+                    TextWrap::NoWrap => {
+                        let _ = writeln!(out, "{pad}{var}.set_wrap(false);");
+                    }
+                    TextWrap::Ellipsis => {
+                        let _ = writeln!(out, "{pad}{var}.set_wrap(false);");
+                        let _ = writeln!(
+                            out,
+                            "{pad}{var}.set_ellipsize(gtk4::pango::EllipsizeMode::End);"
+                        );
+                    }
+                }
                 if let Some(align_kw) = prop_keyword(node, "align") {
                     let (xalign, justify) = match align_kw {
                         "leading" => ("0.0", "gtk4::Justification::Left"),
