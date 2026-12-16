@@ -166,6 +166,17 @@ For custom motion, use `:animate :custom` with up to eight keyframes and an opti
 
 Keyframe times are percentages (`0%` to `100%`), opacity is `0`–`100`, and `x`/`y` are pixel offsets. Easing applies between each pair of keyframes. Studio's 動き tab converts the selected preset into editable keyframes when choosing カスタム, previews changes live, and exposes replay and pause controls; the same evaluation is used by the SwiftUI and Android live runtime previews and all five compiled targets.
 
+Actions can replay the `:animate` timeline of any animated node with `(animate "<node-id>")`. The statement replays all currently rendered instances of that node, including items inside `for` loops, after state updates are applied. This works in live preview on Studio and connected mobile runtimes and in all five compiled targets:
+
+```lisp
+(action press []
+  (do
+    (set! count (+ count 1))
+    (animate "card")))
+```
+
+The target node must define `:animate`; referencing an unknown node or a node without an animation fails verification.
+
 ## MCP Tools
 
 | Tool | Purpose |

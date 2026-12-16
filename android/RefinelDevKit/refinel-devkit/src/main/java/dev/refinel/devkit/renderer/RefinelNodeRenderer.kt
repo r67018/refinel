@@ -283,6 +283,7 @@ fun RefinelNodeRenderer(
                 isRoot = isRoot,
                 isDark = isDark,
                 nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
             )
             Column(
                 modifier = modifier,
@@ -321,6 +322,7 @@ fun RefinelNodeRenderer(
                 isRoot = isRoot,
                 isDark = isDark,
                 nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
             )
             Row(
                 modifier = modifier,
@@ -358,6 +360,7 @@ fun RefinelNodeRenderer(
                 isRoot = isRoot,
                 isDark = isDark,
                 nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
             )
             Box(
                 modifier = modifier,
@@ -397,6 +400,7 @@ fun RefinelNodeRenderer(
                 isRoot = isRoot,
                 isDark = isDark,
                 nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
                 defaultHorizontalPadding = null,
                 defaultVerticalPadding = null,
                 alwaysClip = false,
@@ -453,7 +457,7 @@ fun RefinelNodeRenderer(
             val action = actionValue(props["on-tap"])
 
             var modifier = Modifier
-                .refinelMotion(props)
+                .refinelMotion(props, uiState.animationReplayToken(node))
                 .applySizeModifiers(props, isRoot)
                 .clip(RoundedCornerShape(radius))
             if (bg != null) {
@@ -540,6 +544,7 @@ fun RefinelNodeRenderer(
                 props = props,
                 isRoot = isRoot,
                 isDark = isDark,
+                replayKey = uiState.animationReplayToken(node),
                 textStyle = TextStyle(
                     fontSize = sizeNum.sp,
                     fontWeight = fontWeight,
@@ -614,6 +619,7 @@ private fun RefinelTextFieldNode(
     props: Map<String, ResolvedPropValue>,
     isRoot: Boolean,
     isDark: Boolean,
+    replayKey: Int,
     textStyle: TextStyle,
     placeholderStyle: TextStyle,
     onSetState: (String, RuntimeValue) -> Unit,
@@ -639,6 +645,7 @@ private fun RefinelTextFieldNode(
         isRoot = isRoot,
         isDark = isDark,
         nodeId = nodeId,
+        replayKey = replayKey,
         defaultHorizontalPadding = 12.dp,
         defaultVerticalPadding = 10.dp,
         alwaysClip = true,
@@ -695,9 +702,10 @@ private fun buildContainerModifier(
     isRoot: Boolean,
     isDark: Boolean,
     nodeId: String,
+    replayKey: Int,
 ): Modifier {
     val radius = numberValue(props["radius"])
-    var modifier = Modifier.refinelMotion(props).applySizeModifiers(props, isRoot)
+    var modifier = Modifier.refinelMotion(props, replayKey).applySizeModifiers(props, isRoot)
     if (radius != null) {
         modifier = modifier.clip(RoundedCornerShape(radius.dp))
     }
@@ -723,12 +731,13 @@ private fun buildLeafModifier(
     isRoot: Boolean,
     isDark: Boolean,
     nodeId: String,
+    replayKey: Int,
     defaultHorizontalPadding: Dp?,
     defaultVerticalPadding: Dp?,
     alwaysClip: Boolean,
 ): Modifier {
     val radius = numberValue(props["radius"])
-    var modifier = Modifier.refinelMotion(props).applySizeModifiers(props, isRoot)
+    var modifier = Modifier.refinelMotion(props, replayKey).applySizeModifiers(props, isRoot)
     when {
         radius != null -> modifier = modifier.clip(RoundedCornerShape(radius.dp))
         alwaysClip -> modifier = modifier.clip(RoundedCornerShape(0.dp))

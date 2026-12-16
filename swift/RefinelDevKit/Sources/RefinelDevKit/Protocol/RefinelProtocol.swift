@@ -628,6 +628,7 @@ public struct RenderDiff: Codable, Sendable, Equatable {
     public let tokens: TokensSnapshot?
     public let nodePatches: [NodePatch]
     public let fullTree: RenderNode?
+    public let animations: [String]
 
     private enum CodingKeys: String, CodingKey {
         case revision
@@ -636,6 +637,18 @@ public struct RenderDiff: Codable, Sendable, Equatable {
         case tokens
         case nodePatches = "node_patches"
         case fullTree = "full_tree"
+        case animations
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try container.decode(UInt64.self, forKey: .revision)
+        stateChanges = try container.decode([String: RuntimeValue].self, forKey: .stateChanges)
+        tokensChanged = try container.decode(Bool.self, forKey: .tokensChanged)
+        tokens = try container.decodeIfPresent(TokensSnapshot.self, forKey: .tokens)
+        nodePatches = try container.decode([NodePatch].self, forKey: .nodePatches)
+        fullTree = try container.decodeIfPresent(RenderNode.self, forKey: .fullTree)
+        animations = try container.decodeIfPresent([String].self, forKey: .animations) ?? []
     }
 
     public init(
@@ -644,7 +657,8 @@ public struct RenderDiff: Codable, Sendable, Equatable {
         tokensChanged: Bool = false,
         tokens: TokensSnapshot? = nil,
         nodePatches: [NodePatch] = [],
-        fullTree: RenderNode? = nil
+        fullTree: RenderNode? = nil,
+        animations: [String] = []
     ) {
         self.revision = revision
         self.stateChanges = stateChanges
@@ -652,6 +666,7 @@ public struct RenderDiff: Codable, Sendable, Equatable {
         self.tokens = tokens
         self.nodePatches = nodePatches
         self.fullTree = fullTree
+        self.animations = animations
     }
 }
 

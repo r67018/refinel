@@ -773,6 +773,10 @@ impl StudioView {
                     let is_chat_sync = matches!(&*msg, refinel_server::ServerMessage::AiChatState { .. });
                     let is_error = matches!(&*msg, refinel_server::ServerMessage::Error { .. });
                     let stick_chat_bottom = is_chat_sync && self.is_chat_scrolled_near_bottom();
+                    let animation_triggers: Vec<String> = match &*msg {
+                        refinel_server::ServerMessage::Diff { diff, .. } => diff.animations.clone(),
+                        _ => Vec::new(),
+                    };
 
                     // Extract ordered per-message string state transitions before folding into
                     // `self.client.snapshot` so same-frame `SetState` -> `InvokeAction` resets
@@ -819,6 +823,9 @@ impl StudioView {
 
                     if let Some(reply) = self.client.apply_server_message(*msg) {
                         self.backend.send(reply);
+                    }
+                    for target in animation_triggers {
+                        self.trigger_node_animations(&target);
                     }
                     if self.inline_text_edit.is_some() {
                         self.reapply_inline_text_override(cx);
@@ -4197,6 +4204,16 @@ impl StudioView {
             .insert(node_id.to_string(), now_ms);
     }
 
+    fn trigger_node_animations(&mut self, target: &str) {
+        let mut node_ids = Vec::new();
+        if let Some(snapshot) = self.client.snapshot.as_ref() {
+            collect_animation_targets(&snapshot.tree, target, &self.client, &mut node_ids);
+        }
+        for node_id in node_ids {
+            self.reset_node_animation(&node_id);
+        }
+    }
+
     fn effective_motion_props_for_node(
         &self,
         node_id: &str,
@@ -4333,6 +4350,23 @@ fn find_render_node_by_source<'a>(
         }
     }
     None
+}
+
+fn collect_animation_targets(
+    node: &refinel_core::RenderNode,
+    target: &str,
+    client: &StudioClientState,
+    out: &mut Vec<String>,
+) {
+    if node.id == target || node.source_id.as_deref() == Some(target) {
+        let props = client.effective_props(node);
+        if canvas_view::animation_spec_from_props(&props).is_some() {
+            out.push(node.id.clone());
+        }
+    }
+    for child in &node.children {
+        collect_animation_targets(child, target, client, out);
+    }
 }
 
 fn inline_text_edit_target_is_valid(
@@ -5653,7 +5687,8 @@ impl Drop for StudioView {
 
 #[cfg(test)]
 mod tests {
-    use super::inline_text_edit_target_is_valid;
+    use super::{collect_animation_targets, inline_text_edit_target_is_valid};
+    use crate::backend::StudioClientState;
 
     #[test]
     fn inline_text_edit_stays_open_after_edit_mode_ends() {
@@ -5683,5 +5718,38 @@ mod tests {
             true,
             "title"
         ));
+    }
+
+    #[test]
+    fn animation_triggers_match_static_and_loop_source_nodes() {
+        let source = r#"(app MotionTriggerTest
+  (record Row (id :int))
+  (screen Home
+    (state rows (list Row) [(Row :id 1) (Row :id 2)])
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse)
+        (for :id "list" [row rows] :key (. row id)
+          (button :id "row_btn" :label "Row" :animate :fade-in))))))"#;
+        let app = refinel_core::parse_app(source).expect("parse motion trigger app");
+        let snapshot = refinel_core::Runtime::new(app)
+            .expect("runtime init")
+            .snapshot();
+        let mut client = StudioClientState::new("ws://localhost:4190/ws".to_string(), true);
+        client.snapshot = Some(snapshot);
+        let tree = &client.snapshot.as_ref().unwrap().tree;
+
+        let mut card_targets = Vec::new();
+        collect_animation_targets(tree, "card", &client, &mut card_targets);
+        assert_eq!(card_targets, vec!["card".to_string()]);
+
+        let mut row_targets = Vec::new();
+        collect_animation_targets(tree, "row_btn", &client, &mut row_targets);
+        assert_eq!(row_targets.len(), 2);
+        assert!(row_targets.iter().all(|id| id.starts_with("row_btn#")));
+
+        let mut missing_targets = Vec::new();
+        collect_animation_targets(tree, "missing", &client, &mut missing_targets);
+        assert!(missing_targets.is_empty());
     }
 }

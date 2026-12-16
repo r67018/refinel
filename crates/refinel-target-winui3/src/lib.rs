@@ -553,8 +553,21 @@ fn emit_animation_file(namespace: &str) -> String {
     out.push_str("    }\n\n");
     out.push_str("    public static class RefinelAnimation\n");
     out.push_str("    {\n");
+    out.push_str("        private static readonly System.Collections.Generic.Dictionary<FrameworkElement, Storyboard> ActiveStoryboards = new System.Collections.Generic.Dictionary<FrameworkElement, Storyboard>();\n\n");
     out.push_str(
         "        public static void Play(FrameworkElement element, RefinelAnimationSpec spec)\n",
+    );
+    out.push_str("        {\n");
+    out.push_str("            PlayInternal(element, spec, true);\n");
+    out.push_str("        }\n\n");
+    out.push_str(
+        "        public static void Replay(FrameworkElement element, RefinelAnimationSpec spec)\n",
+    );
+    out.push_str("        {\n");
+    out.push_str("            PlayInternal(element, spec, false);\n");
+    out.push_str("        }\n\n");
+    out.push_str(
+        "        private static void PlayInternal(FrameworkElement element, RefinelAnimationSpec spec, bool manageLifecycle)\n",
     );
     out.push_str("        {\n");
     out.push_str("            if (spec.Keyframes.Length == 0)\n");
@@ -616,6 +629,11 @@ fn emit_animation_file(namespace: &str) -> String {
     out.push_str("                storyboard.AutoReverse = true;\n");
     out.push_str("                storyboard.RepeatBehavior = new RepeatBehavior { Type = RepeatBehaviorType.Forever };\n");
     out.push_str("            }\n\n");
+    out.push_str("            if (ActiveStoryboards.TryGetValue(element, out var previous))\n");
+    out.push_str("            {\n");
+    out.push_str("                previous.Stop();\n");
+    out.push_str("            }\n");
+    out.push_str("            ActiveStoryboards[element] = storyboard;\n\n");
     out.push_str("            if (animateOpacity)\n");
     out.push_str("            {\n");
     out.push_str(
@@ -665,6 +683,15 @@ fn emit_animation_file(namespace: &str) -> String {
     out.push_str("                    started = false;\n");
     out.push_str("                    storyboard.Stop();\n");
     out.push_str("                }\n");
+    out.push_str("                if (ActiveStoryboards.TryGetValue(element, out var active) && ReferenceEquals(active, storyboard))\n");
+    out.push_str("                {\n");
+    out.push_str("                    ActiveStoryboards.Remove(element);\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
+    out.push_str("            if (!manageLifecycle)\n");
+    out.push_str("            {\n");
+    out.push_str("                storyboard.Begin();\n");
+    out.push_str("                return;\n");
     out.push_str("            }\n");
     out.push_str("            element.Loaded += OnLoaded;\n");
     out.push_str("            element.Unloaded += OnUnloaded;\n");
@@ -1109,6 +1136,7 @@ fn format_motion_spec_initializer(spec: &AnimationSpec) -> String {
 }
 
 struct MotionCall {
+    node_id: String,
     target: String,
     spec: String,
 }
@@ -1125,6 +1153,7 @@ struct ScreenCodegen<'a> {
     for_rebuilds: Vec<ForRebuildHelper>,
     motions: MotionRegistry,
     static_motion_calls: Vec<MotionCall>,
+    uses_animation_triggers: bool,
     uses_xaml_media: bool,
     uses_xaml_input: bool,
     uses_ui_text: bool,
@@ -1136,6 +1165,7 @@ struct DynamicCodegen<'a> {
     screen: &'a Screen,
     actions: &'a HashMap<&'a str, &'a ActionDecl>,
     motions: &'a mut MotionRegistry,
+    uses_animation_triggers: bool,
     var_counter: usize,
     uses_xaml_media: bool,
     uses_xaml_input: bool,
@@ -1185,6 +1215,7 @@ fn emit_screen_files(
         for_rebuilds: Vec::new(),
         motions,
         static_motion_calls: Vec::new(),
+        uses_animation_triggers: screen.actions.iter().any(|a| a.body.contains_animate()),
         uses_xaml_media: false,
         uses_xaml_input: false,
         uses_ui_text: false,
@@ -2006,6 +2037,7 @@ fn emit_xaml_node(
                 screen: ctx.screen,
                 actions: &ctx.actions,
                 motions: &mut ctx.motions,
+                uses_animation_triggers: ctx.uses_animation_triggers,
                 var_counter: 0,
                 uses_xaml_media: false,
                 uses_xaml_input: false,
@@ -2039,6 +2071,7 @@ fn emit_xaml_node(
         let target = visibility_target_name(node);
         let spec_name = ctx.motions.register(node, &spec);
         ctx.static_motion_calls.push(MotionCall {
+            node_id: node.id.as_deref().unwrap_or("").to_string(),
             target,
             spec: spec_name,
         });
@@ -2145,6 +2178,8 @@ fn emit_page_codebehind(
         out.push_str("using System;\n");
         out.push_str("using System.Collections.Generic;\n");
         out.push_str("using System.Linq;\n");
+    } else if ctx.uses_animation_triggers {
+        out.push_str("using System.Collections.Generic;\n");
     }
     if has_async && !csharp_shadows_task(ctx.app) {
         out.push_str("using System.Threading.Tasks;\n");
@@ -2204,17 +2239,71 @@ fn emit_page_codebehind(
         }
     }
 
+    if ctx.uses_animation_triggers {
+        out.push('\n');
+        out.push_str("        private readonly Dictionary<string, RefinelAnimationSpec> __refinelMotionSpecs = new();\n");
+        out.push_str("        private readonly Dictionary<string, List<FrameworkElement>> __refinelMotionTargets = new();\n");
+        out.push_str(
+            "        private readonly List<string> __refinelPendingAnimations = new();\n\n",
+        );
+        out.push_str("        private void RegisterRefinelMotion(string nodeId, FrameworkElement element, RefinelAnimationSpec spec)\n");
+        out.push_str("        {\n");
+        out.push_str("            __refinelMotionSpecs[nodeId] = spec;\n");
+        out.push_str(
+            "            if (!__refinelMotionTargets.TryGetValue(nodeId, out var targets))\n",
+        );
+        out.push_str("            {\n");
+        out.push_str("                targets = new List<FrameworkElement>();\n");
+        out.push_str("                __refinelMotionTargets[nodeId] = targets;\n");
+        out.push_str("            }\n");
+        out.push_str("            targets.Add(element);\n");
+        out.push_str("            RefinelAnimation.Play(element, spec);\n");
+        out.push_str("        }\n\n");
+        out.push_str("        private void ReplayRefinelMotion(string nodeId)\n");
+        out.push_str("        {\n");
+        out.push_str(
+            "            if (!__refinelMotionSpecs.TryGetValue(nodeId, out var spec)) return;\n",
+        );
+        out.push_str("            if (!__refinelMotionTargets.TryGetValue(nodeId, out var targets)) return;\n");
+        out.push_str("            targets.RemoveAll(element => !element.IsLoaded);\n");
+        out.push_str("            foreach (var element in targets)\n");
+        out.push_str("            {\n");
+        out.push_str("                RefinelAnimation.Replay(element, spec);\n");
+        out.push_str("            }\n");
+        out.push_str("        }\n\n");
+        out.push_str("        private void FlushRefinelAnimations()\n");
+        out.push_str("        {\n");
+        out.push_str("            if (__refinelPendingAnimations.Count == 0) return;\n");
+        out.push_str("            var pending = new List<string>(__refinelPendingAnimations);\n");
+        out.push_str("            __refinelPendingAnimations.Clear();\n");
+        out.push_str("            foreach (var nodeId in pending)\n");
+        out.push_str("            {\n");
+        out.push_str("                ReplayRefinelMotion(nodeId);\n");
+        out.push_str("            }\n");
+        out.push_str("        }\n");
+    }
+
     out.push('\n');
     let _ = writeln!(out, "        public {page_name}()");
     out.push_str("        {\n");
     out.push_str("            this.InitializeComponent();\n");
     out.push_str("            UpdateUi();\n");
     for call in &ctx.static_motion_calls {
-        let _ = writeln!(
-            out,
-            "            RefinelAnimation.Play({}, {});",
-            call.target, call.spec
-        );
+        if ctx.uses_animation_triggers {
+            let _ = writeln!(
+                out,
+                "            RegisterRefinelMotion({}, {}, {});",
+                csharp_string_literal(&call.node_id),
+                call.target,
+                call.spec
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "            RefinelAnimation.Play({}, {});",
+                call.target, call.spec
+            );
+        }
     }
     out.push_str("        }\n\n");
 
@@ -2379,6 +2468,9 @@ fn emit_action_method(
         3,
     )?;
     out.push_str("            UpdateUi();\n");
+    if action.body.contains_animate() {
+        out.push_str("            FlushRefinelAnimations();\n");
+    }
     out.push_str("        }\n");
     Ok(())
 }
@@ -2414,6 +2506,14 @@ fn emit_stmt(
             };
             let code = emit_expr(expr, env, state_set, None, true, &no_auto)?;
             let _ = writeln!(out, "{pad}await {code};");
+            Ok(())
+        }
+        Stmt::Animate { node_id, .. } => {
+            let _ = writeln!(
+                out,
+                "{pad}__refinelPendingAnimations.Add({});",
+                csharp_string_literal(node_id)
+            );
             Ok(())
         }
         Stmt::If {
@@ -3506,10 +3606,18 @@ fn emit_dynamic_animation(
         return Ok(());
     };
     let spec_name = dctx.motions.register(node, &spec);
-    let _ = writeln!(
-        out,
-        "{pad}RefinelAnimation.Play({target_var}, {spec_name});"
-    );
+    if dctx.uses_animation_triggers {
+        let _ = writeln!(
+            out,
+            "{pad}RegisterRefinelMotion({}, {target_var}, {spec_name});",
+            csharp_string_literal(node.id.as_deref().unwrap_or(""))
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{pad}RefinelAnimation.Play({target_var}, {spec_name});"
+        );
+    }
     Ok(())
 }
 

@@ -719,7 +719,9 @@ fn compiles_animations_to_unified_keyframe_helper_and_checks_structure() {
     assert!(runtime.contains("delayMs: Int,"));
     assert!(runtime.contains("loop: String,"));
     assert!(runtime.contains("curve: RefinelCubicBezier"));
-    assert!(runtime.contains("LaunchedEffect(keyframes, durationMs, delayMs, loop, curve)"));
+    assert!(
+        runtime.contains("LaunchedEffect(keyframes, durationMs, delayMs, loop, curve, replayKey)")
+    );
     assert!(runtime.contains("withFrameNanos"));
     assert!(runtime.contains("\"infinite\" -> raw - floor(raw)"));
     assert!(runtime.contains("\"alternate\" ->"));
@@ -807,4 +809,45 @@ fn stacks_map_two_dimensional_align_keywords_to_axes() {
         "horizontalArrangement = Arrangement.spacedBy(0.dp, alignment = Alignment.Start)"
     ));
     assert!(kotlin.contains("verticalAlignment = Alignment.CenterVertically"));
+}
+
+#[test]
+fn compiles_actions_that_replay_node_animations() {
+    let source = r##"(app AnimateActionCompose
+  (screen Home
+    (state count :int 0)
+    (action bump []
+      (do
+        (set! count (+ count 1))
+        (animate "card")))
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse)
+        (button :id "cta" :label (str "Go " count) :animate :fade-in
+                :on-tap (call bump))))))
+"##;
+    let app = parse_app(source).expect("parse animate action app");
+    let bundle = compile_compose(&app).expect("compile compose animate action app");
+
+    let runtime = &bundle.files["RefinelAnimation.kt"];
+    assert!(runtime.contains("replayKey: Int = 0"));
+    assert!(
+        runtime.contains("LaunchedEffect(keyframes, durationMs, delayMs, loop, curve, replayKey)")
+    );
+    assert!(runtime.contains("remember(keyframes, durationMs, delayMs, loop, curve, replayKey)"));
+
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(screen.contains("import androidx.compose.runtime.mutableStateMapOf"));
+    assert!(
+        screen.contains("val __refinelAnimTicks = remember { mutableStateMapOf<String, Int>() }")
+    );
+    assert!(
+        screen.contains("__refinelAnimTicks[\"card\"] = (__refinelAnimTicks[\"card\"] ?: 0) + 1")
+    );
+    assert!(screen.contains(
+        "loop = \"infinite\", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f), replayKey = __refinelAnimTicks[\"card\"] ?: 0)).testTag(\"card\")"
+    ));
+    assert!(screen.contains(
+        "loop = \"once\", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f), replayKey = __refinelAnimTicks[\"cta\"] ?: 0)).testTag(\"cta\")"
+    ));
 }

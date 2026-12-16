@@ -787,6 +787,40 @@ class RefinelProtocolTest {
         )
     }
 
+    @Test
+    fun diffAnimationsAdvanceReplayTokensAndResetOnSnapshot() = runTest {
+        val legacyDiff = RefinelJson.decodeFromString<RenderDiff>(
+            """{"revision":1,"state_changes":{},"tokens_changed":false,"tokens":null,"node_patches":[],"full_tree":null}"""
+        )
+        assertTrue(legacyDiff.animations.isEmpty())
+
+        val sent = mutableListOf<ClientMessage>()
+        val client = RefinelDevClient(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            outgoingMessageHandler = { sent.add(it) },
+        )
+        val snap = sampleSnapshot(count = 1)
+        client.handleServerMessage(ServerMessage.Snapshot(snap, "(app ...)"))
+        client.handleServerMessage(
+            ServerMessage.Diff(RenderDiff(revision = 2, animations = listOf("card", "card", "row_btn")))
+        )
+        assertEquals(2, client.state.value.animationReplayTokens["card"])
+        assertEquals(1, client.state.value.animationReplayTokens["row_btn"])
+        assertEquals(
+            2,
+            client.state.value.animationReplayToken(RenderNode(id = "card", kind = "box")),
+        )
+        assertEquals(
+            1,
+            client.state.value.animationReplayToken(
+                RenderNode(id = "row_btn#1", kind = "button", sourceId = "row_btn")
+            ),
+        )
+
+        client.handleServerMessage(ServerMessage.Snapshot(snap, "(app ...)"))
+        assertTrue(client.state.value.animationReplayTokens.isEmpty())
+    }
+
     private fun sampleSnapshot(count: Long): RuntimeSnapshot {
         val tokens = TokensSnapshot(
             colors = listOf(

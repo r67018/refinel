@@ -759,6 +759,7 @@ pub mod prelude {
     pub trait WidgetExt {
         fn set_widget_name(&self, _: &str) {}
         fn add_css_class(&self, _: &str) {}
+        fn remove_css_class(&self, _: &str) {}
         fn set_hexpand(&self, _: bool) {}
         fn set_vexpand(&self, _: bool) {}
         fn set_halign(&self, _: Align) {}
@@ -835,6 +836,7 @@ pub mod glib {
         pub fn default() -> Self { Self }
         pub fn spawn_local<F: std::future::Future<Output = ()> + 'static>(&self, _: F) {}
     }
+    pub fn idle_add_local_once<F: FnOnce() + 'static>(_f: F) {}
 }
 "##;
 
@@ -998,6 +1000,7 @@ pub mod prelude {
     pub trait WidgetExt {
         fn set_widget_name(&self, _: &str) {}
         fn add_css_class(&self, _: &str) {}
+        fn remove_css_class(&self, _: &str) {}
         fn set_hexpand(&self, _: bool) {}
         fn set_vexpand(&self, _: bool) {}
         fn set_halign(&self, _: Align) {}
@@ -1094,6 +1097,7 @@ pub mod glib {
         pub fn default() -> Self { Self }
         pub fn spawn_local<F: std::future::Future<Output = ()> + 'static>(&self, _: F) {}
     }
+    pub fn idle_add_local_once<F: FnOnce() + 'static>(_f: F) {}
 }
 "##;
 
@@ -1701,4 +1705,49 @@ fn named_styles_apply_to_gtk4_views() {
     assert!(css.contains("font-size: 12px"));
     assert!(css.contains("font-size: 18px"));
     assert!(css.contains("font-family: \"Georgia\", sans-serif"));
+}
+
+#[test]
+fn compiles_actions_that_replay_gtk4_animations() {
+    let source = r##"(app AnimateActionGtk
+  (screen Home
+    (state count :int 0)
+    (action bump []
+      (do
+        (set! count (+ count 1))
+        (animate "card")))
+    (view
+      (vstack :id "root"
+        (text :id "label" :value (str count))
+        (box :id "card" :animate :pulse)
+        (button :id "cta" :label (str "Go " count) :animate :fade-in
+                :on-tap (call bump))))))
+"##;
+    let app = parse_app(source).expect("parse animate action app");
+    let bundle = compile_gtk4(&app).expect("compile gtk4 animate action app");
+    let home = &bundle.files["home.rs"];
+
+    assert!(
+        home.contains("type RefinelMotionTarget = (&'static str, gtk4::Widget, &'static str);")
+    );
+    assert!(home.contains("fn refinel_restart_animation(widget: &gtk4::Widget, css_class: &str)"));
+    assert!(home.contains("fn refinel_flush_animations("));
+    assert!(home.contains(
+        "let motion_targets: Rc<RefCell<Vec<RefinelMotionTarget>>> = Rc::new(RefCell::new(Vec::new()));"
+    ));
+    assert!(home.contains(
+        "let pending_animations: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));"
+    ));
+    assert!(home.contains(
+        "fn action_bump(state: &Rc<RefCell<HomeState>>, sync_ui: &Rc<dyn Fn()>, animations: &Rc<RefCell<Vec<String>>>)"
+    ));
+    assert!(home.contains("animations.borrow_mut().push(String::from(\"card\"));"));
+    assert!(home.contains("motion_targets.borrow_mut().push((\"card\","));
+    assert!(home.contains("\"refinel-node-card\"));"));
+    assert!(home.contains("motion_targets.borrow_mut().push((\"cta\","));
+    assert!(home.contains("refinel_flush_animations(&motion_targets, &pending_animations);"));
+    assert!(home.contains("action_bump(&state, &sync_ui, &animations);"));
+    assert!(home.contains("gtk4::glib::idle_add_local_once"));
+
+    assert_gtk4_bundle_compiles_with_rustc("animate_actions", &bundle, &["home"]);
 }
