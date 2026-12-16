@@ -110,6 +110,52 @@ public enum RefinelTypography {
     }
 }
 
+/// Text wrapping mode shared by the renderer and inspector editors.
+public enum RefinelTextWrap: String, Sendable {
+    case wrap
+    case nowrap
+    case ellipsis
+
+    public static func resolve(_ value: ResolvedPropValue?) -> RefinelTextWrap {
+        switch value {
+        case .keyword(let raw), .string(let raw):
+            return resolveKeyword(raw)
+        case .bool(let enabled):
+            return enabled ? .wrap : .nowrap
+        default:
+            return .wrap
+        }
+    }
+
+    public static func resolveKeyword(_ raw: String?) -> RefinelTextWrap {
+        switch RefinelTypography.normalizeKeyword(raw)?.lowercased() {
+        case "nowrap": return .nowrap
+        case "ellipsis": return .ellipsis
+        default: return .wrap
+        }
+    }
+}
+
+private struct RefinelTextWrapModifier: ViewModifier {
+    let wrap: RefinelTextWrap
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        switch wrap {
+        case .wrap:
+            content
+        case .nowrap:
+            content
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        case .ellipsis:
+            content
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+}
+
 /// Abstract `:icon/<name>` to native SF Symbols mapper (zero bundled icon asset files).
 public enum RefinelIcons {
     public static let knownNames: [String] = [
@@ -367,6 +413,7 @@ public struct RefinelNodeRenderer: View {
             let borderVal = numberValue(props["border"])
             let borderColor = colorValue(props["border-color"])
             let shadowVal = numberValue(props["shadow"])
+            let wrap = RefinelTextWrap.resolve(props["wrap"])
 
             let baseText = Group {
                 if let iconName {
@@ -402,7 +449,7 @@ public struct RefinelNodeRenderer: View {
             }
 
             optionalLeafBox(
-                baseText,
+                baseText.modifier(RefinelTextWrapModifier(wrap: wrap)),
                 padding: paddingVal,
                 margin: marginVal,
                 width: widthVal,

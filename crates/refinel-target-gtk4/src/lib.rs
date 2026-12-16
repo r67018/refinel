@@ -8,7 +8,7 @@ use refinel_core::ast::{
 use refinel_core::sexpr::format_number;
 use refinel_core::{
     AlignAnchor, AnimationKeyframe, AnimationLoop, AnimationPreset, AnimationSpec, AxisAlign,
-    CompileError, CompiledBundle, TargetCompiler, TargetId, capability_supported_on,
+    CompileError, CompiledBundle, TargetCompiler, TargetId, TextWrap, capability_supported_on,
     format_decimal, format_keyframes, infer_expr_type, is_builtin_pure_fn,
     stmt_contains_async_capability, verify_app_for_target,
 };
@@ -1421,8 +1421,21 @@ fn emit_gtk_widget(
                         ));
                     }
                 }
-                // Mandatory per Section 6: GTK 4 labels must enable wrapping
-                let _ = writeln!(out, "    {var}.set_wrap(true);");
+                match TextWrap::from_node(node) {
+                    TextWrap::Wrap => {
+                        let _ = writeln!(out, "    {var}.set_wrap(true);");
+                    }
+                    TextWrap::NoWrap => {
+                        let _ = writeln!(out, "    {var}.set_wrap(false);");
+                    }
+                    TextWrap::Ellipsis => {
+                        let _ = writeln!(out, "    {var}.set_wrap(false);");
+                        let _ = writeln!(
+                            out,
+                            "    {var}.set_ellipsize(gtk4::pango::EllipsizeMode::End);"
+                        );
+                    }
+                }
                 if let Some(align_kw) = prop_keyword(node, "align") {
                     let (xalign, justify) = match align_kw {
                         "leading" => ("0.0", "gtk4::Justification::Left"),
@@ -2192,7 +2205,21 @@ fn emit_gtk_dynamic_widget(
                         ));
                     }
                 }
-                let _ = writeln!(out, "{pad}{var}.set_wrap(true);");
+                match TextWrap::from_node(node) {
+                    TextWrap::Wrap => {
+                        let _ = writeln!(out, "{pad}{var}.set_wrap(true);");
+                    }
+                    TextWrap::NoWrap => {
+                        let _ = writeln!(out, "{pad}{var}.set_wrap(false);");
+                    }
+                    TextWrap::Ellipsis => {
+                        let _ = writeln!(out, "{pad}{var}.set_wrap(false);");
+                        let _ = writeln!(
+                            out,
+                            "{pad}{var}.set_ellipsize(gtk4::pango::EllipsizeMode::End);"
+                        );
+                    }
+                }
                 if let Some(align_kw) = prop_keyword(node, "align") {
                     let (xalign, justify) = match align_kw {
                         "leading" => ("0.0", "gtk4::Justification::Left"),

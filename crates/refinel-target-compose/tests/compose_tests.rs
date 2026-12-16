@@ -832,6 +832,53 @@ fn stacks_map_two_dimensional_align_keywords_to_axes() {
 }
 
 #[test]
+fn compose_maps_text_wrap_modes() {
+    let src = r##"(app WrapCompose
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :ink :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg :width 200
+        (text :id "wrapped" :value "Wrap this long label" :width 120 :wrap :wrap)
+        (text :id "single" :value "Keep on one line" :width 120 :wrap :nowrap)
+        (text :id "clamped" :value "Truncate this label" :width 120 :wrap :ellipsis)
+        (text :id "legacy" :value "Bool alias" :width 120 :wrap false)))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_compose(&app).expect("compile_compose succeeds");
+    let kotlin = &bundle.files["HomeScreen.kt"];
+
+    let block_for = |value: &str| {
+        let needle = format!("text = \"{value}\"");
+        let start = kotlin
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing text block for {value}"));
+        let rest = &kotlin[start + needle.len()..];
+        let end = rest.find("BasicText(").unwrap_or(rest.len());
+        &kotlin[start..start + needle.len() + end]
+    };
+
+    let wrapped = block_for("Wrap this long label");
+    assert!(!wrapped.contains("softWrap = false"));
+    assert!(!wrapped.contains("TextOverflow.Ellipsis"));
+
+    let single = block_for("Keep on one line");
+    assert!(single.contains("softWrap = false,"));
+    assert!(single.contains("maxLines = 1,"));
+    assert!(!single.contains("TextOverflow.Ellipsis"));
+
+    let clamped = block_for("Truncate this label");
+    assert!(clamped.contains("softWrap = false,"));
+    assert!(clamped.contains("maxLines = 1,"));
+    assert!(clamped.contains("overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,"));
+
+    let legacy = block_for("Bool alias");
+    assert!(legacy.contains("softWrap = false,"));
+    assert!(legacy.contains("maxLines = 1,"));
+}
+
+#[test]
 fn compiles_borders_and_border_colors() {
     let app = parse_app(BORDER_RFL).expect("parse");
     let bundle = compile_compose(&app).expect("compile_compose succeeds");

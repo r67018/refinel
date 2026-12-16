@@ -5,7 +5,7 @@ use refinel_core::ast::{
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
-    AlignAnchor, AxisAlign, CompileError, CompiledBundle, TargetCompiler, TargetId,
+    AlignAnchor, AxisAlign, CompileError, CompiledBundle, TargetCompiler, TargetId, TextWrap,
     capability_supported_on, format_decimal, infer_expr_type, stmt_contains_async_capability,
     verify_app_for_target,
 };
@@ -1359,6 +1359,17 @@ fn emit_view_node(
                     _ => ".center",
                 };
                 let _ = writeln!(out, "{pad}    .multilineTextAlignment({text_align})");
+            }
+            match TextWrap::from_node(node) {
+                TextWrap::Wrap => {}
+                TextWrap::NoWrap => {
+                    let _ = writeln!(out, "{pad}    .lineLimit(1)");
+                    let _ = writeln!(out, "{pad}    .fixedSize(horizontal: true, vertical: false)");
+                }
+                TextWrap::Ellipsis => {
+                    let _ = writeln!(out, "{pad}    .lineLimit(1)");
+                    let _ = writeln!(out, "{pad}    .truncationMode(.tail)");
+                }
             }
             if let Some(p) = node.prop("padding") {
                 let p_val = emit_dimension_prop(ctx, &p.value, env)?;

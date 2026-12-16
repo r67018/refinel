@@ -4,8 +4,8 @@ use crate::animation::{
 };
 use crate::ast::{
     ActionDecl, App, BinaryOp, EnumDecl, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue,
-    RecordDecl, Screen, Stmt, StyleDef, TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode,
-    is_builtin_pure_fn, parse_app,
+    RecordDecl, Screen, Stmt, StyleDef, TextWrap, TokenCategory, UnaryOp, ValueType, ViewKind,
+    ViewNode, is_builtin_pure_fn, parse_app,
 };
 use crate::icons::is_known_icon;
 use crate::span::{Span, span_to_line_col};
@@ -1015,6 +1015,19 @@ impl<'a> Verifier<'a> {
                     "invalid_style_value",
                     format!(
                         "property ':align' in style ':style/{}' must be an alignment keyword",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "wrap" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if TextWrap::from_keyword(kw).is_some() => {}
+                PropValue::Literal(LiteralValue::Bool(_)) => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':wrap' in style ':style/{}' must be :wrap, :nowrap, or :ellipsis",
                         style.name
                     ),
                     prop.value_span,
@@ -4625,6 +4638,18 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
+            "wrap" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if TextWrap::from_keyword(kw).is_some() => {}
+                PropValue::Literal(LiteralValue::Bool(_)) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':wrap' must be :wrap, :nowrap, or :ellipsis",
+                        prop.value_span,
+                    );
+                }
+            },
             "icon" => match &prop.value {
                 PropValue::IconRef { name, raw } => {
                     if !is_known_icon(name) {
@@ -5312,6 +5337,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "width"
                     | "height"
                     | "align"
+                    | "wrap"
                     | "animate"
                     | "duration"
                     | "delay"
@@ -5394,6 +5420,7 @@ fn is_styleable_prop(prop: &str) -> bool {
             | "radius"
             | "shadow"
             | "align"
+            | "wrap"
             | "width"
             | "height"
             | "color"

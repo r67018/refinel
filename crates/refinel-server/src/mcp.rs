@@ -229,7 +229,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     },
                     "prop": {
                         "type": "string",
-                        "description": "Node property name (e.g. 'size', 'weight', 'color', 'bg', 'border', 'border-color', 'padding', 'margin', 'gap', 'radius', 'shadow', 'value', 'label', 'placeholder', 'width', 'height', 'font', 'align', 'icon'). ':shadow' takes a number from 0 to 100 controlling shadow strength; 0 removes the shadow."
+                        "description": "Node property name (e.g. 'size', 'weight', 'color', 'bg', 'border', 'border-color', 'padding', 'margin', 'gap', 'radius', 'shadow', 'value', 'label', 'placeholder', 'width', 'height', 'font', 'align', 'wrap', 'icon'). ':shadow' takes a number from 0 to 100 controlling shadow strength; 0 removes the shadow."
                     },
                     "value": {
                         "description": "Literal property value (string, custom font name, number, boolean, ':keyword', ':icon/<name>', or tagged LiteralValue object), or numeric value when updating a space/radius token."
@@ -736,7 +736,7 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
                     prop,
                     value: LiteralValue::Keyword(kw.to_string()),
                 })
-            } else if matches!(prop.as_str(), "weight" | "align")
+            } else if matches!(prop.as_str(), "weight" | "align" | "wrap")
                 || (matches!(prop.as_str(), "width" | "height")
                     && s.eq_ignore_ascii_case("fill"))
                 || (prop == "font"

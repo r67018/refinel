@@ -5,7 +5,7 @@ use refinel_core::ast::{
 use refinel_core::sexpr::format_number;
 use refinel_core::{
     AlignAnchor, AnimationKeyframe, AnimationLoop, AnimationPreset, AnimationSpec, CompileError,
-    CompiledBundle, RenderNode, ResolvedPropValue, Runtime, TargetCompiler, TargetId,
+    CompiledBundle, RenderNode, ResolvedPropValue, Runtime, TargetCompiler, TargetId, TextWrap,
     capability_supported_on, format_decimal, format_keyframes, infer_expr_type,
     stmt_contains_any_capability, verify_app_for_target,
 };
@@ -553,6 +553,10 @@ fn emit_css(app: &App) -> Result<String, CompileError> {
     out.push_str("  display: none;\n");
     out.push_str("}\n\n");
 
+    out.push_str(".refinel-has-icon > .refinel-label {\n");
+    out.push_str("  min-width: 0;\n");
+    out.push_str("}\n\n");
+
     out.push_str(".refinel-icon {\n");
     out.push_str("  flex-shrink: 0;\n");
     out.push_str("  display: inline-block;\n");
@@ -792,6 +796,18 @@ fn emit_css_node(
             if let Some(align_kw) = prop_keyword(node, "align") {
                 let _ = writeln!(out, "  text-align: {};", css_text_align(align_kw));
             }
+            match TextWrap::from_node(node) {
+                TextWrap::Wrap => {}
+                TextWrap::NoWrap => {
+                    out.push_str("  white-space: nowrap;\n");
+                }
+                TextWrap::Ellipsis => {
+                    out.push_str("  white-space: nowrap;\n");
+                    out.push_str("  overflow: hidden;\n");
+                    out.push_str("  text-overflow: ellipsis;\n");
+                    out.push_str("  max-width: 100%;\n");
+                }
+            }
             if let Some(pad) = emit_css_dimension_prop(app, node.prop("padding"))? {
                 let _ = writeln!(out, "  padding: {pad};");
             }
@@ -807,6 +823,14 @@ fn emit_css_node(
             emit_css_box_props(out, app, node, is_root, parent_stack)?;
             emit_css_animation_declarations(out, node);
             out.push_str("}\n");
+            if TextWrap::from_node(node) == TextWrap::Ellipsis && prop_icon(node).is_some() {
+                let _ = writeln!(out, "\n{selector} > .refinel-label {{");
+                out.push_str("  min-width: 0;\n");
+                out.push_str("  overflow: hidden;\n");
+                out.push_str("  text-overflow: ellipsis;\n");
+                out.push_str("  white-space: nowrap;\n");
+                out.push_str("}\n");
+            }
         }
         ViewKind::Button => {
             let font_family = emit_css_font_family(node);

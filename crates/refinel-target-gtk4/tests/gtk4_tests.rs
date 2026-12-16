@@ -162,6 +162,61 @@ fn omits_capabilities_file_when_none_declared() {
 }
 
 #[test]
+fn gtk4_maps_text_wrap_modes_for_static_and_dynamic_text() {
+    let source = r##"
+(app WrapGtk
+  (record Row (id :int) (title :string))
+  (screen Home
+    (state rows (list Row) [(Row :id 1 :title "Dynamic long label")])
+    (view
+      (vstack :id "root" :width 200 :gap 8
+        (text :id "wrapped" :value "Wrap this long label" :width 120 :wrap :wrap)
+        (text :id "single" :value "No wrap" :width 120 :wrap :nowrap)
+        (text :id "clamped" :value "Truncate this label" :width 120 :wrap :ellipsis)
+        (text :id "legacy" :value "Bool alias" :width 120 :wrap false)
+        (for :id "rows_loop" [row rows] :key (. row id)
+          (text :id "row_text" :value (. row title) :width 120 :wrap :ellipsis))))))
+"##;
+    let app = parse_app(source).expect("parse");
+    let bundle = compile_gtk4(&app).expect("compile");
+    let home = &bundle.files["home.rs"];
+
+    let label_block = |name: &str| {
+        let needle = format!("let label_{name} = gtk4::Label::new");
+        let start = home
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing label {name}"));
+        let rest = &home[start..];
+        let end = rest.find(".set_widget_name").unwrap_or(rest.len());
+        &rest[..end]
+    };
+
+    assert!(label_block("wrapped").contains(".set_wrap(true);"));
+    assert!(!label_block("wrapped").contains(".set_ellipsize"));
+    assert!(label_block("single").contains(".set_wrap(false);"));
+    assert!(!label_block("single").contains(".set_ellipsize"));
+    let clamped = label_block("clamped");
+    assert!(clamped.contains(".set_wrap(false);"));
+    assert!(clamped.contains(".set_ellipsize(gtk4::pango::EllipsizeMode::End);"));
+    assert!(label_block("legacy").contains(".set_wrap(false);"));
+
+    // For-loop text goes through the dynamic builder and keeps the same wrap behavior.
+    assert!(home.contains("let label_row_text = gtk4::Label::new"));
+    let row_start = home
+        .find("let label_row_text = gtk4::Label::new")
+        .expect("row label");
+    let row_block = &home[row_start..];
+    let row_end = row_block
+        .find(".set_widget_name")
+        .unwrap_or(row_block.len());
+    let row_block = &row_block[..row_end];
+    assert!(row_block.contains(".set_wrap(false);"));
+    assert!(row_block.contains(".set_ellipsize(gtk4::pango::EllipsizeMode::End);"));
+
+    assert_gtk4_bundle_compiles_with_rustc("text_wrap", &bundle, &["home"]);
+}
+
+#[test]
 fn supports_native_capabilities_and_multi_screen_scoping() {
     let source = r##"
 (app MultiGtk
@@ -815,6 +870,7 @@ impl Label {
     pub fn new(_: Option<&str>) -> Self { Self }
     pub fn set_text(&self, _: &str) {}
     pub fn set_wrap(&self, _: bool) {}
+    pub fn set_ellipsize(&self, _: pango::EllipsizeMode) {}
     pub fn set_xalign(&self, _: f32) {}
     pub fn set_justify(&self, _: Justification) {}
 }
@@ -849,6 +905,9 @@ pub mod gdk {
         pub fn clipboard(&self) -> Clipboard { Clipboard }
         pub fn beep(&self) {}
     }
+}
+pub mod pango {
+    pub enum EllipsizeMode { End }
 }
 pub mod glib {
     pub struct MainContext;
@@ -1065,6 +1124,7 @@ impl Label {
     pub fn new(_: Option<&str>) -> Self { Self }
     pub fn set_text(&self, _: &str) {}
     pub fn set_wrap(&self, _: bool) {}
+    pub fn set_ellipsize(&self, _: pango::EllipsizeMode) {}
     pub fn set_xalign(&self, _: f32) {}
     pub fn set_justify(&self, _: Justification) {}
 }
@@ -1106,6 +1166,9 @@ pub mod gdk {
     impl Texture {
         pub fn from_bytes(_: &super::glib::Bytes) -> Result<Self, ()> { Ok(Self) }
     }
+}
+pub mod pango {
+    pub enum EllipsizeMode { End }
 }
 pub mod glib {
     pub struct Bytes;

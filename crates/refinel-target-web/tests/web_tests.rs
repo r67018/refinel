@@ -1211,6 +1211,53 @@ fn compile_web_renders_arbitrary_lucide_catalog_icons_and_animations() {
 }
 
 #[test]
+fn compile_web_maps_text_wrap_modes_to_css() {
+    let source = r##"
+(app WrapWebApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (view
+      (vstack :id "home" :bg :color/bg :width 200
+        (text :id "wrapped" :value "Wrap this long label" :width 120 :wrap :wrap)
+        (text :id "single" :value "Keep on one line" :width 120 :wrap :nowrap)
+        (text :id "clamped" :value "Truncate this label" :width 120 :wrap :ellipsis)
+        (text :id "icon_clamped" :value "Icon label" :icon :icon/star :width 120 :wrap :ellipsis)
+        (text :id "bool_off" :value "Bool alias" :width 120 :wrap false)))))
+"##;
+    let app = parse_app(source).expect("parse wrap app");
+    let bundle = compile_web(&app).expect("compile_web succeeds");
+    let css = &bundle.files["styles.css"];
+
+    let wrapped = web_css_rule(css, "[data-refinel-id=\"wrapped\"]");
+    assert!(!wrapped.contains("white-space"));
+    assert!(!wrapped.contains("text-overflow"));
+
+    let single = web_css_rule(css, "[data-refinel-id=\"single\"]");
+    assert_eq!(web_css_value(single, "white-space"), "nowrap");
+    assert!(!single.contains("text-overflow"));
+    assert!(!single.contains("overflow: hidden"));
+
+    let clamped = web_css_rule(css, "[data-refinel-id=\"clamped\"]");
+    assert_eq!(web_css_value(clamped, "white-space"), "nowrap");
+    assert_eq!(web_css_value(clamped, "overflow"), "hidden");
+    assert_eq!(web_css_value(clamped, "text-overflow"), "ellipsis");
+    assert_eq!(web_css_value(clamped, "max-width"), "100%");
+
+    let icon_clamped = web_css_rule(css, "[data-refinel-id=\"icon_clamped\"]");
+    assert_eq!(web_css_value(icon_clamped, "text-overflow"), "ellipsis");
+    let icon_label = web_css_rule(css, "[data-refinel-id=\"icon_clamped\"] > .refinel-label");
+    assert_eq!(web_css_value(icon_label, "text-overflow"), "ellipsis");
+    assert_eq!(web_css_value(icon_label, "min-width"), "0");
+
+    let bool_off = web_css_rule(css, "[data-refinel-id=\"bool_off\"]");
+    assert_eq!(web_css_value(bool_off, "white-space"), "nowrap");
+
+    assert_valid_js_if_node_available(&bundle.files["app.js"]);
+}
+
+#[test]
 fn compile_web_emits_fetch_helpers_for_http_capabilities() {
     let source = r##"
 (app NetApp
