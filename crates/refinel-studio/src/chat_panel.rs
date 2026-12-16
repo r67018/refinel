@@ -1407,6 +1407,7 @@ fn humanize_prop_token(token: &str) -> String {
         "margin" => "マージン".to_string(),
         "gap" => "要素間隔".to_string(),
         "radius" => "角丸".to_string(),
+        "shadow" => "影の濃さ".to_string(),
         "width" => "幅".to_string(),
         "height" => "高さ".to_string(),
         "align" => "揃え".to_string(),

@@ -83,6 +83,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -459,6 +460,7 @@ fun RefinelNodeRenderer(
             var modifier = Modifier
                 .refinelMotion(props, uiState.animationReplayToken(node))
                 .applySizeModifiers(props, isRoot)
+                .refinelShadow(props)
                 .clip(RoundedCornerShape(radius))
             if (bg != null) {
                 modifier = modifier.background(bg)
@@ -681,6 +683,21 @@ private fun RefinelTextFieldNode(
     )
 }
 
+private fun Modifier.refinelShadow(props: Map<String, ResolvedPropValue>): Modifier {
+    val strength = numberValue(props["shadow"]) ?: return this
+    val alpha = (strength / 100.0).coerceIn(0.0, 1.0)
+    if (alpha <= 0.0) return this
+    val radius = numberValue(props["radius"]) ?: 0.0
+    val elevation = (4.0 + alpha * 12.0).dp
+    return this.shadow(
+        elevation = elevation,
+        shape = RoundedCornerShape(radius.dp),
+        clip = false,
+        ambientColor = Color.Black.copy(alpha = alpha.toFloat()),
+        spotColor = Color.Black.copy(alpha = alpha.toFloat()),
+    )
+}
+
 private fun Modifier.applySizeModifiers(
     props: Map<String, ResolvedPropValue>,
     isRoot: Boolean,
@@ -705,7 +722,7 @@ private fun buildContainerModifier(
     replayKey: Int,
 ): Modifier {
     val radius = numberValue(props["radius"])
-    var modifier = Modifier.refinelMotion(props, replayKey).applySizeModifiers(props, isRoot)
+    var modifier = Modifier.refinelMotion(props, replayKey).applySizeModifiers(props, isRoot).refinelShadow(props)
     if (radius != null) {
         modifier = modifier.clip(RoundedCornerShape(radius.dp))
     }
@@ -737,7 +754,7 @@ private fun buildLeafModifier(
     alwaysClip: Boolean,
 ): Modifier {
     val radius = numberValue(props["radius"])
-    var modifier = Modifier.refinelMotion(props, replayKey).applySizeModifiers(props, isRoot)
+    var modifier = Modifier.refinelMotion(props, replayKey).applySizeModifiers(props, isRoot).refinelShadow(props)
     when {
         radius != null -> modifier = modifier.clip(RoundedCornerShape(radius.dp))
         alwaysClip -> modifier = modifier.clip(RoundedCornerShape(0.dp))

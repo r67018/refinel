@@ -318,7 +318,7 @@ impl InspectorCategory {
     pub fn for_prop(kind: &str, prop_name: &str) -> Self {
         match prop_name {
             "color" | "bg" => Self::Color,
-            "radius" | "width" | "height" | "padding" | "margin" | "gap" => Self::Layout,
+            "radius" | "shadow" | "width" | "height" | "padding" | "margin" | "gap" => Self::Layout,
             "animate" | "duration" | "delay" | "loop" | "easing" | "keyframes" => Self::Motion,
             "align" => {
                 if matches!(kind, "text" | "text-field") {
@@ -1901,7 +1901,7 @@ fn render_literal_editor(
             inputs,
             callbacks,
         ),
-        "size" | "padding" | "margin" | "gap" | "radius" => {
+        "size" | "padding" | "margin" | "gap" | "radius" | "shadow" => {
             render_numeric_editor(
                 node,
                 prop_name,
@@ -2487,7 +2487,7 @@ fn render_numeric_editor(
             div()
                 .text_size(px(11.0))
                 .text_color(theme.text_tertiary)
-                .child("自動"),
+                .child(if prop_name == "shadow" { "0" } else { "自動" }),
         );
     } else {
         num_box = num_box.child(
@@ -2498,9 +2498,11 @@ fn render_numeric_editor(
                 .child(format_number(current)),
         );
     }
-    if !is_auto {
+    if !is_auto || prop_name == "shadow" {
         let unit = if matches!(prop_name, "duration" | "delay") {
             "ms"
+        } else if prop_name == "shadow" {
+            "%"
         } else {
             "pt"
         };
@@ -5205,13 +5207,15 @@ pub fn collect_inspector_input_specs(
                         });
                     }
                 }
-                "size" | "padding" | "margin" | "gap" | "radius" => {
+                "size" | "padding" | "margin" | "gap" | "radius" | "shadow" => {
                     let val_str = match &effective {
                         ResolvedPropValue::Number { value } => format_number(*value),
                         _ => "0".to_string(),
                     };
                     let (initial_value, placeholder) = if is_set_or_live {
                         (val_str, "0".to_string())
+                    } else if slot.name == "shadow" {
+                        (String::new(), "0".to_string())
                     } else {
                         (String::new(), "自動".to_string())
                     };
@@ -5385,7 +5389,7 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
                 0.0
             },
         },
-        "margin" | "gap" | "radius" | "width" | "height" => {
+        "margin" | "gap" | "radius" | "shadow" | "width" | "height" => {
             ResolvedPropValue::Number { value: 0.0 }
         }
         "align" => ResolvedPropValue::Keyword {
@@ -5433,13 +5437,13 @@ fn standard_category_props(kind: &str, category: InspectorCategory) -> &'static 
         ("text" | "button" | "text-field", InspectorCategory::Color) => &["color", "bg"],
         ("vstack" | "hstack" | "box", InspectorCategory::Color) => &["bg"],
         ("vstack" | "hstack", InspectorCategory::Layout) => &[
-            "gap", "padding", "margin", "align", "radius", "width", "height",
+            "gap", "padding", "margin", "align", "radius", "shadow", "width", "height",
         ],
         ("box", InspectorCategory::Layout) => {
-            &["padding", "margin", "align", "radius", "width", "height"]
+            &["padding", "margin", "align", "radius", "shadow", "width", "height"]
         }
         ("text" | "button" | "text-field", InspectorCategory::Layout) => {
-            &["padding", "margin", "radius", "width", "height"]
+            &["padding", "margin", "radius", "shadow", "width", "height"]
         }
         (
             "vstack" | "hstack" | "box" | "text" | "button" | "text-field",
@@ -5563,6 +5567,7 @@ fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "margin" => "マージン",
         "gap" => "要素間隔",
         "radius" => "角丸",
+        "shadow" => "影の濃さ",
         "width" => "幅",
         "height" => "高さ",
         "align" => {
@@ -5626,6 +5631,7 @@ fn slider_range(prop_name: &str) -> (f64, f64) {
         "size" => (8.0, 72.0),
         "padding" | "margin" | "gap" => (0.0, 64.0),
         "radius" => (0.0, 40.0),
+        "shadow" => (0.0, 100.0),
         "width" | "height" => (0.0, 400.0),
         "duration" => (50.0, 5000.0),
         "delay" => (0.0, 3000.0),
@@ -5731,7 +5737,7 @@ mod tests {
                 .iter()
                 .map(|s| s.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["padding", "margin", "radius", "width", "height"]
+            vec!["padding", "margin", "radius", "shadow", "width", "height"]
         );
     }
 
@@ -6210,11 +6216,12 @@ mod tests {
                 .collect();
         assert_eq!(
             root_slot_names,
-            vec!["gap", "padding", "margin", "align", "radius"]
+            vec!["gap", "padding", "margin", "align", "radius", "shadow"]
         );
 
         let root_specs = collect_inspector_input_specs(&client, &ui, false);
         assert!(root_specs.iter().any(|s| s.key == "num:home:radius"));
+        assert!(root_specs.iter().any(|s| s.key == "num:home:shadow"));
         assert!(!root_specs.iter().any(|s| s.key == "num:home:width"));
         assert!(!root_specs.iter().any(|s| s.key == "num:home:height"));
 

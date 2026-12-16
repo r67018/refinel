@@ -849,6 +849,7 @@ fn emit_css_node(
             }
             emit_css_dimensions_and_bg(out, app, node, is_root, parent_stack)?;
             let _ = writeln!(out, "  border-radius: {radius};");
+            emit_css_shadow_props(out, app, node)?;
             emit_css_animation_declarations(out, node);
             out.push_str("}\n");
         }
@@ -882,6 +883,7 @@ fn emit_css_node(
             }
             emit_css_dimensions_and_bg(out, app, node, is_root, parent_stack)?;
             let _ = writeln!(out, "  border-radius: {radius};");
+            emit_css_shadow_props(out, app, node)?;
             emit_css_animation_declarations(out, node);
             out.push_str("}\n");
         }
@@ -1018,7 +1020,48 @@ fn emit_css_box_props(
     if let Some(rad) = emit_css_dimension_prop(app, node.prop("radius"))? {
         let _ = writeln!(out, "  border-radius: {rad};");
     }
+    emit_css_shadow_props(out, app, node)?;
     Ok(())
+}
+
+fn emit_css_shadow_props(
+    out: &mut String,
+    app: &App,
+    node: &ViewNode,
+) -> Result<(), CompileError> {
+    let Some(prop) = node.prop("shadow") else {
+        return Ok(());
+    };
+    match &prop.value {
+        PropValue::Literal(LiteralValue::Int(i)) => {
+            emit_css_shadow_decl(out, *i as f64);
+        }
+        PropValue::Literal(LiteralValue::Float(f)) => {
+            emit_css_shadow_decl(out, *f);
+        }
+        PropValue::Expr { .. } => {}
+        _ => {
+            return Err(CompileError::Internal(
+                "invalid shadow property value".to_string(),
+            ));
+        }
+    }
+    let _ = app;
+    Ok(())
+}
+
+fn emit_css_shadow_decl(out: &mut String, strength: f64) {
+    let alpha = refinel_core::shadow_alpha(strength);
+    if alpha <= 0.0 {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "  box-shadow: 0 {}px {}px rgba(0, 0, 0, {});",
+        format_number(refinel_core::SHADOW_OFFSET_Y),
+        format_number(refinel_core::SHADOW_BLUR_RADIUS),
+        format_number(alpha)
+    );
 }
 
 fn is_zero_height(node: &ViewNode) -> bool {
@@ -1176,6 +1219,9 @@ enum BindingTarget<'a> {
     IfCondition(&'a Expr),
     StylePx {
         css_prop: &'static str,
+        expr: &'a Expr,
+    },
+    StyleShadow {
         expr: &'a Expr,
     },
 }
@@ -1406,6 +1452,18 @@ fn collect_view_analysis<'a>(
                 target: BindingTarget::StylePx { css_prop, expr },
             });
         }
+    }
+
+    if let Some(p) = node.prop("shadow")
+        && let PropValue::Expr { expr, .. } = &p.value
+    {
+        let mut deps = BTreeSet::new();
+        collect_expr_state_deps(expr, state_names, &HashSet::new(), &mut deps);
+        bindings.push(ReactiveBinding {
+            node_id,
+            deps,
+            target: BindingTarget::StyleShadow { expr },
+        });
     }
 
     match node.kind {
@@ -2314,6 +2372,20 @@ fn emit_js_dynamic_style_props(
             let _ = writeln!(out, "{pad}{el_var}.style.{css_prop} = `${{{js}}}px`;");
         }
     }
+    if let Some(p) = node.prop("shadow")
+        && let PropValue::Expr { expr, .. } = &p.value
+    {
+        let js = emit_js_expr(expr, ctx.app, Some(ctx.screen), env, locals, true)?;
+        let _ = writeln!(out, "{pad}{{");
+        let _ = writeln!(out, "{pad}  const __shadowStrength = Number({js});");
+        let _ = writeln!(
+            out,
+            "{pad}  {el_var}.style.boxShadow = __shadowStrength > 0 ? `0 {}px {}px rgba(0, 0, 0, ${{Math.min(Math.max(__shadowStrength / 100, 0), 1)}})` : \"none\";",
+            format_number(refinel_core::SHADOW_OFFSET_Y),
+            format_number(refinel_core::SHADOW_BLUR_RADIUS),
+        );
+        let _ = writeln!(out, "{pad}}}");
+    }
     Ok(())
 }
 
@@ -2718,6 +2790,18 @@ fn emit_binding_mutation(
             let js = emit_js_expr(expr, app, Some(screen), state_types, &empty_params, true)?;
             let _ = writeln!(out, "{pad}if ({var}) {{");
             let _ = writeln!(out, "{pad}  {var}.style.{css_prop} = `${{{js}}}px`;");
+            let _ = writeln!(out, "{pad}}}");
+        }
+        BindingTarget::StyleShadow { expr } => {
+            let js = emit_js_expr(expr, app, Some(screen), state_types, &empty_params, true)?;
+            let _ = writeln!(out, "{pad}if ({var}) {{");
+            let _ = writeln!(out, "{pad}  const __shadowStrength = Number({js});");
+            let _ = writeln!(
+                out,
+                "{pad}  {var}.style.boxShadow = __shadowStrength > 0 ? `0 {}px {}px rgba(0, 0, 0, ${{Math.min(Math.max(__shadowStrength / 100, 0), 1)}})` : \"none\";",
+                format_number(refinel_core::SHADOW_OFFSET_Y),
+                format_number(refinel_core::SHADOW_BLUR_RADIUS),
+            );
             let _ = writeln!(out, "{pad}}}");
         }
     }

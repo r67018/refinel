@@ -1007,3 +1007,34 @@ fn compile_swiftui_actions_replay_animation_modifiers_and_typecheck() {
     );
     swiftc_typecheck_bundle(&bundle.files, "animate_actions");
 }
+
+const SHADOW_RFL: &str = r##"(app ShadowApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (state depth :int 20)
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md
+        (box :id "card" :padding :space/md :bg :color/surface :radius :radius/md :shadow 35
+          (text :id "label" :value "Hello" :shadow 0))
+        (button :id "btn" :label "Go" :bg :color/surface :shadow (+ depth 10))))))
+"##;
+
+#[test]
+fn compiles_shadow_strength_to_swiftui_shadow_modifier() {
+    let app = parse_app(SHADOW_RFL).unwrap();
+    let bundle = compile_swiftui(&app).expect("compile swiftui with shadow");
+    let home = &bundle.files["HomeView.swift"];
+    assert!(
+        home.contains(".shadow(color: Color.black.opacity(0.35), radius: 12, x: 0, y: 4)"),
+        "swiftui missing static shadow:\n{home}"
+    );
+    assert!(
+        home.contains(".shadow(color: Color.black.opacity(Swift.min(Swift.max(Double(depth + 10) / 100.0, 0.0), 1.0)), radius: 12, x: 0, y: 4)"),
+        "swiftui missing dynamic shadow:\n{home}"
+    );
+    assert!(!home.contains("Color.black.opacity(0), radius: 12"), "zero shadow should be omitted");
+}
