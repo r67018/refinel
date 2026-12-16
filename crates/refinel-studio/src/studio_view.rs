@@ -4902,6 +4902,15 @@ impl Render for StudioView {
                     });
                 })
             },
+            on_select_theme_color_mode: {
+                let vh = view_handle.clone();
+                Rc::new(move |is_dark, _window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.inspector_ui.theme_color_is_dark = Some(is_dark);
+                        cx.notify();
+                    });
+                })
+            },
             on_toggle_weight_menu: {
                 let vh = view_handle.clone();
                 Rc::new(move |key, _window, cx| {

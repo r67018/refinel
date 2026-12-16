@@ -1,6 +1,6 @@
 use crate::theme::ColorSchemePreference;
 use futures_util::{SinkExt, StreamExt};
-use refinel_core::ast::TokenCategory;
+use refinel_core::ast::{PropValue, TokenCategory};
 use refinel_core::{
     ColorPair, PropProvenance, RenderDiff, RenderNode, ResolvedProp, ResolvedPropValue, RewriteOp,
     RuntimeSnapshot, RuntimeValue,
@@ -167,6 +167,11 @@ pub struct StudioClientState {
     /// Transient remote overrides received from mobile devices via `ServerMessage::PreviewPatch`.
     pub remote_preview: PreviewOverlay,
 
+    /// Token references used by shared-style properties, keyed by `(style_name, prop_name)`.
+    /// Runtime resolves style props into concrete values, so this index lets live theme-token
+    /// drags update style-inherited properties before the edit is committed.
+    style_token_refs: HashMap<(String, String), (TokenCategory, String)>,
+
     pending_debounced_commits: HashMap<String, PendingDebouncedCommit>,
     last_preview_broadcast: Instant,
 }
@@ -222,6 +227,7 @@ impl StudioClientState {
             live_color_token_overrides: BTreeMap::new(),
             live_number_token_overrides: BTreeMap::new(),
             remote_preview: PreviewOverlay::default(),
+            style_token_refs: HashMap::new(),
             pending_debounced_commits: HashMap::new(),
             last_preview_broadcast: Instant::now() - Duration::from_secs(1),
         }
@@ -980,6 +986,30 @@ impl StudioClientState {
         None
     }
 
+    fn resolve_token_override(
+        &self,
+        category: TokenCategory,
+        token_name: &str,
+    ) -> Option<ResolvedPropValue> {
+        match category {
+            TokenCategory::Color => self
+                .live_color_token_overrides
+                .get(token_name)
+                .or_else(|| self.remote_preview.color_token_overrides.get(token_name))
+                .map(|pair| ResolvedPropValue::Color {
+                    light: pair.light.clone(),
+                    dark: pair.dark.clone(),
+                }),
+            TokenCategory::Space | TokenCategory::Radius => {
+                let key = number_token_key(category, token_name);
+                self.live_number_token_overrides
+                    .get(&key)
+                    .or_else(|| self.remote_preview.number_token_overrides.get(&key))
+                    .map(|&value| ResolvedPropValue::Number { value })
+            }
+        }
+    }
+
     fn resolve_token_or_prop_value(&self, prop: &ResolvedProp) -> ResolvedPropValue {
         if let PropProvenance::Token {
             category,
@@ -987,36 +1017,24 @@ impl StudioClientState {
             ..
         } = &prop.provenance
         {
-            if category == "color"
-                && let Some(pair) = self
-                    .live_color_token_overrides
-                    .get(token_name)
-                    .or_else(|| self.remote_preview.color_token_overrides.get(token_name))
+            let token_category = match category.as_str() {
+                "color" => Some(TokenCategory::Color),
+                "space" => Some(TokenCategory::Space),
+                "radius" => Some(TokenCategory::Radius),
+                _ => None,
+            };
+            if let Some(category) = token_category
+                && let Some(value) = self.resolve_token_override(category, token_name)
             {
-                return ResolvedPropValue::Color {
-                    light: pair.light.clone(),
-                    dark: pair.dark.clone(),
-                };
+                return value;
             }
-            if category == "space" {
-                let k = format!("space/{token_name}");
-                if let Some(&val) = self
-                    .live_number_token_overrides
-                    .get(&k)
-                    .or_else(|| self.remote_preview.number_token_overrides.get(&k))
-                {
-                    return ResolvedPropValue::Number { value: val };
-                }
-            }
-            if category == "radius" {
-                let k = format!("radius/{token_name}");
-                if let Some(&val) = self
-                    .live_number_token_overrides
-                    .get(&k)
-                    .or_else(|| self.remote_preview.number_token_overrides.get(&k))
-                {
-                    return ResolvedPropValue::Number { value: val };
-                }
+            if category == "style"
+                && let Some((category, name)) = self
+                    .style_token_refs
+                    .get(&(token_name.clone(), prop.name.clone()))
+                && let Some(value) = self.resolve_token_override(*category, name)
+            {
+                return value;
             }
         }
         prop.value.clone()
@@ -1090,6 +1108,26 @@ impl StudioClientState {
         out
     }
 
+    fn rebuild_style_token_refs(&mut self) {
+        self.style_token_refs.clear();
+        if self.source_code.trim().is_empty() {
+            return;
+        }
+        let Ok(app) = refinel_core::parse_app(&self.source_code) else {
+            return;
+        };
+        for style in &app.styles {
+            for prop in &style.props {
+                if let PropValue::TokenRef { category, name, .. } = &prop.value {
+                    self.style_token_refs.insert(
+                        (style.name.clone(), prop.name.clone()),
+                        (*category, name.clone()),
+                    );
+                }
+            }
+        }
+    }
+
     pub fn has_animation_trigger(&self, event: &str, source_id: &str) -> bool {
         fn matches_trigger(
             node: &RenderNode,
@@ -1125,6 +1163,7 @@ impl StudioClientState {
             } => {
                 self.connection_state = ConnectionState::Connected;
                 self.source_code = source;
+                self.rebuild_style_token_refs();
                 self.can_undo = can_undo;
                 self.can_redo = can_redo;
                 self.clear_all_live_overrides();
@@ -1148,6 +1187,7 @@ impl StudioClientState {
                 self.can_redo = can_redo;
                 if let Some(source) = source {
                     self.source_code = source;
+                    self.rebuild_style_token_refs();
                 }
                 let should_clear = !diff.node_patches.is_empty()
                     || diff.tokens_changed
@@ -2520,6 +2560,79 @@ mod tests {
             can_redo: false,
         });
         assert_eq!(client.source_code, "(app Updated)");
+    }
+
+    #[test]
+    fn style_token_refs_follow_live_theme_overrides() {
+        let src = r##"(app StyleTokenLive
+  (tokens
+    (color :ink :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8))
+  (styles
+    (style :panel
+      :gap :space/sm
+      :padding :space/sm
+      :bg :color/ink))
+  (screen Home
+    (view
+      (vstack :id "panel" :style :style/panel
+        (box :id "child" :width 20 :height 20)))))
+"##;
+        let app = refinel_core::parse_app(src).expect("parse");
+        let runtime = Runtime::new(app).expect("runtime");
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client.apply_server_message(ServerMessage::Snapshot {
+            snapshot: runtime.snapshot(),
+            source: src.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+        let panel = client
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .tree
+            .find_by_id("panel")
+            .cloned()
+            .expect("panel");
+        assert_eq!(
+            client.effective_props(&panel).get("gap"),
+            Some(&ResolvedPropValue::Number { value: 8.0 })
+        );
+        assert_eq!(
+            client.effective_props(&panel).get("padding"),
+            Some(&ResolvedPropValue::Number { value: 8.0 })
+        );
+        assert_eq!(
+            client.effective_props(&panel).get("bg"),
+            Some(&ResolvedPropValue::Color {
+                light: "#0F172A".to_string(),
+                dark: "#F8FAFC".to_string(),
+            })
+        );
+
+        client.set_live_number_token_override(TokenCategory::Space, "sm", 20.0);
+        client.set_live_color_token_override(
+            "ink",
+            "#111111".to_string(),
+            "#EEEEEE".to_string(),
+        );
+        let props = client.effective_props(&panel);
+        assert_eq!(
+            props.get("gap"),
+            Some(&ResolvedPropValue::Number { value: 20.0 })
+        );
+        assert_eq!(
+            props.get("padding"),
+            Some(&ResolvedPropValue::Number { value: 20.0 })
+        );
+        assert_eq!(
+            props.get("bg"),
+            Some(&ResolvedPropValue::Color {
+                light: "#111111".to_string(),
+                dark: "#EEEEEE".to_string(),
+            })
+        );
     }
 
     #[test]

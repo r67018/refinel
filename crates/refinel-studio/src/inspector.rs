@@ -360,6 +360,7 @@ pub struct InspectorUiState {
     pub active_category: InspectorCategory,
     pub edit_pane: EditPane,
     pub selected_style: Option<String>,
+    pub theme_color_is_dark: Option<bool>,
     pub weight_menu_open_key: Option<String>,
     pub weight_custom_keys: HashSet<String>,
     /// Last opened category tab for each editable element, so selecting an element without a
@@ -586,6 +587,7 @@ pub struct InspectorCallbacks {
     pub on_select_category: Rc<dyn Fn(InspectorCategory, &mut Window, &mut gpui::App)>,
     pub on_edit_style: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_select_style: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_select_theme_color_mode: Rc<dyn Fn(bool, &mut Window, &mut gpui::App)>,
     pub on_toggle_weight_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_set_weight_custom: Rc<dyn Fn(String, bool, &mut Window, &mut gpui::App)>,
     pub on_toggle_font_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
@@ -734,6 +736,7 @@ pub fn render_inspector(
                 &snapshot.tokens,
                 ui_state,
                 theme,
+                preview_is_dark,
                 fonts,
                 motion,
                 card_outer_w,
@@ -5106,23 +5109,6 @@ fn resolve_style_prop(
     }
 }
 
-fn style_usage_count(node: &RenderNode, style_name: &str) -> usize {
-    fn walk(node: &RenderNode, style_name: &str, count: &mut usize) {
-        if node.props.iter().any(|prop| {
-            prop.name == "style"
-                && matches!(&prop.value, ResolvedPropValue::String { value } if value == style_name)
-        }) {
-            *count += 1;
-        }
-        for child in &node.children {
-            walk(child, style_name, count);
-        }
-    }
-    let mut count = 0;
-    walk(node, style_name, &mut count);
-    count
-}
-
 fn editor_section_title(title: &'static str, theme: &ResolvedTheme) -> gpui::Div {
     div()
         .flex()
@@ -5178,40 +5164,149 @@ fn render_style_editor(
         ui_state.selected_style = Some(tokens.styles[0].clone());
     }
     let selected = ui_state.selected_style.clone().unwrap_or_default();
-    let row_w = (card_inner_w - 12.0).max(120.0);
-    let mut list = div()
-        .flex()
-        .flex_col()
-        .gap(px(3.0))
-        .w_full()
-        .p(px(6.0))
-        .rounded(px(10.0))
-        .bg(theme.recessed_fill);
-    for style_name in &tokens.styles {
-        let count = client
-            .snapshot
-            .as_ref()
-            .map(|snap| style_usage_count(&snap.tree, style_name))
-            .unwrap_or(0);
-        let label = if count > 0 {
-            format!("{style_name} · {count}箇所")
+    const STYLE_EDITOR_MENU_KEY: &str = "@style_editor";
+    let menu_open = ui_state.style_menu_open_key.as_deref() == Some(STYLE_EDITOR_MENU_KEY);
+    let on_toggle = Rc::clone(&callbacks.on_toggle_style_menu);
+    let trigger_key = STYLE_EDITOR_MENU_KEY.to_string();
+    let mut picker = div().flex().flex_col().gap(px(6.0)).w_full();
+    if menu_open {
+        let on_close = Rc::clone(&callbacks.on_toggle_style_menu);
+        let close_key = STYLE_EDITOR_MENU_KEY.to_string();
+        picker = picker.child(
+            div()
+                .id("style_editor_search_trigger")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .h(px(34.0))
+                .px(px(10.0))
+                .rounded(px(9.0))
+                .bg(theme.recessed_fill)
+                .child(lucide_icon(Icon::Search, 13.0, theme.text_tertiary))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(inputs.style_search_input.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_close(close_key.clone(), window, cx);
+                        })
+                        .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
+                ),
+        );
+    } else {
+        let trigger_fg = theme.text_primary;
+        let hover_bg = theme.control_hover;
+        picker = picker.child(
+            div()
+                .id("style_editor_trigger")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .w_full()
+                .h(px(34.0))
+                .px(px(10.0))
+                .rounded(px(9.0))
+                .bg(theme.recessed_fill)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle(trigger_key.clone(), window, cx);
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(trigger_fg)
+                        .child(selected.clone()),
+                )
+                .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
+        );
+    }
+    if menu_open {
+        let query = inputs.style_search_query.trim();
+        let query_lower = query.to_ascii_lowercase();
+        let row_w = (card_inner_w - 12.0).max(120.0);
+        let mut list = div()
+            .id("style_editor_drawer")
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(3.0))
+            .w_full()
+            .max_h(px(180.0))
+            .overflow_y_scroll()
+            .track_scroll(&ui_state.style_drawer_scroll)
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+        let matching: Vec<&String> = tokens
+            .styles
+            .iter()
+            .filter(|name| {
+                query.is_empty() || name.to_ascii_lowercase().contains(query_lower.as_str())
+            })
+            .collect();
+        if matching.is_empty() {
+            list = list.child(
+                div()
+                    .w(px(row_w))
+                    .py(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_tertiary)
+                    .child("一致するスタイルなし"),
+            );
         } else {
-            style_name.clone()
-        };
-        let on_select = Rc::clone(&callbacks.on_select_style);
-        let picked = style_name.clone();
-        list = list.child(render_style_option_row(
-            format!("style_editor_pick:{style_name}"),
-            label,
-            selected == *style_name,
-            theme,
-            row_w,
-            move |window, cx| on_select(picked.clone(), window, cx),
-        ));
+            for style_name in matching {
+                let on_select = Rc::clone(&callbacks.on_select_style);
+                let on_close = Rc::clone(&callbacks.on_toggle_style_menu);
+                let picked = style_name.clone();
+                let close_key = STYLE_EDITOR_MENU_KEY.to_string();
+                list = list.child(render_style_option_row(
+                    format!("style_editor_pick:{style_name}"),
+                    style_name.clone(),
+                    selected == *style_name,
+                    theme,
+                    row_w,
+                    move |window, cx| {
+                        on_select(picked.clone(), window, cx);
+                        on_close(close_key.clone(), window, cx);
+                    },
+                ));
+            }
+        }
+        picker = picker.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .w_full()
+                .p(px(6.0))
+                .rounded(px(10.0))
+                .bg(theme.recessed_fill)
+                .child(list),
+        );
     }
     column = column.child(inspector_card(theme, card_outer_w, false, |card| {
-        card.child(editor_section_title("スタイル一覧", theme))
-            .child(list)
+        card.child(editor_section_title("スタイル", theme))
+            .child(picker)
     }));
 
     let defs = parse_style_defs(client);
@@ -5439,6 +5534,7 @@ fn render_theme_editor(
     tokens: &TokensSnapshot,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     card_outer_w: f32,
@@ -5446,7 +5542,6 @@ fn render_theme_editor(
     inputs: &InspectorInputs<'_>,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
-    let _ = motion;
     let mut column = div()
         .flex()
         .flex_col()
@@ -5467,7 +5562,26 @@ fn render_theme_editor(
     }
 
     if !tokens.colors.is_empty() {
-        let mut body = div().flex().flex_col().gap(px(10.0)).w_full();
+        let selected_is_dark = ui_state.theme_color_is_dark.unwrap_or(preview_is_dark);
+        let mode_labels = ["ライト", "ダーク"];
+        let on_mode = Rc::clone(&callbacks.on_select_theme_color_mode);
+        let mode_control = widgets::segmented_control(
+            "theme_color_mode",
+            "theme_color_mode_seg",
+            &mode_labels,
+            usize::from(selected_is_dark),
+            card_inner_w,
+            29.0,
+            11.5,
+            false,
+            SegmentStyle::Accent,
+            theme,
+            motion,
+            move |idx, window, cx| {
+                on_mode(idx == 1, window, cx);
+            },
+        );
+        let mut body = div().flex().flex_col().gap(px(8.0)).w_full();
         for tok in &tokens.colors {
             let pair = client
                 .effective_color_token(&tok.name)
@@ -5475,60 +5589,36 @@ fn render_theme_editor(
                     light: tok.light.clone(),
                     dark: tok.dark.clone(),
                 });
-            let count = client.token_usage_count("color", &tok.name);
-            let label = if count > 0 {
-                format!("{} · {}箇所", tok.name, count)
+            let (mode_key, hex, other_hex) = if selected_is_dark {
+                ("dark", pair.dark.clone(), pair.light.clone())
             } else {
-                tok.name.clone()
+                ("light", pair.light.clone(), pair.dark.clone())
             };
-            let mut token_col = div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .w_full()
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_primary)
-                        .child(label),
-                );
-            for (mode_label, mode_key, is_dark, hex, other_hex) in [
-                (
-                    "Light",
-                    "light",
-                    false,
-                    pair.light.clone(),
-                    pair.dark.clone(),
-                ),
-                ("Dark", "dark", true, pair.dark.clone(), pair.light.clone()),
-            ] {
-                let picker_key = format!("tok_color:theme:{mode_key}:{}", tok.name);
-                let target = ColorTarget::TokenColor {
-                    picker_key: picker_key.clone(),
-                    token_name: tok.name.clone(),
-                    is_dark,
-                    other_hex,
-                };
-                token_col = token_col.child(render_inline_color_picker(
-                    &picker_key,
-                    mode_label,
-                    &hex,
-                    true,
-                    false,
-                    target,
-                    ui_state,
-                    theme,
-                    fonts,
-                    card_inner_w,
-                    inputs,
-                    callbacks,
-                ));
-            }
-            body = body.child(token_col);
+            let picker_key = format!("tok_color:theme:{mode_key}:{}", tok.name);
+            let target = ColorTarget::TokenColor {
+                picker_key: picker_key.clone(),
+                token_name: tok.name.clone(),
+                is_dark: selected_is_dark,
+                other_hex,
+            };
+            body = body.child(render_inline_color_picker(
+                &picker_key,
+                &tok.name,
+                &hex,
+                true,
+                false,
+                target,
+                ui_state,
+                theme,
+                fonts,
+                card_inner_w,
+                inputs,
+                callbacks,
+            ));
         }
         column = column.child(inspector_card(theme, card_outer_w, false, |card| {
             card.child(editor_section_title("カラー", theme))
+                .child(mode_control)
                 .child(body)
         }));
     }
@@ -5551,12 +5641,6 @@ fn render_theme_editor(
                 .effective_number_token(category, &tok.name)
                 .unwrap_or(tok.value)
                 .clamp(min_v, max_v);
-            let count = client.token_usage_count(category.as_str(), &tok.name);
-            let label = if count > 0 {
-                format!("{} · {}箇所", tok.name, count)
-            } else {
-                tok.name.clone()
-            };
             let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
             let target = SliderTarget::TokenNumber {
                 category,
@@ -5583,7 +5667,7 @@ fn render_theme_editor(
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_primary)
-                                    .child(label),
+                                    .child(tok.name.clone()),
                             )
                             .child(
                                 div()
@@ -6217,7 +6301,7 @@ pub fn collect_inspector_input_specs(
             return specs;
         }
         EditPane::Theme => {
-            collect_theme_input_specs(client, &snapshot.tokens, ui_state, &mut specs);
+            collect_theme_input_specs(client, &snapshot.tokens, ui_state, is_dark, &mut specs);
             return specs;
         }
         EditPane::Element => {}
@@ -6516,33 +6600,38 @@ fn collect_theme_input_specs(
     client: &StudioClientState,
     tokens: &TokensSnapshot,
     ui_state: &InspectorUiState,
+    preview_is_dark: bool,
     specs: &mut Vec<InspectorInputSpec>,
 ) {
+    let selected_is_dark = ui_state.theme_color_is_dark.unwrap_or(preview_is_dark);
+    let (mode, is_dark) = if selected_is_dark {
+        ("dark", true)
+    } else {
+        ("light", false)
+    };
     for tok in &tokens.colors {
-        for (mode, is_dark) in [("light", false), ("dark", true)] {
-            let pk = format!("tok_color:theme:{mode}:{}", tok.name);
-            if ui_state.expanded_color_pickers.contains(&pk) {
-                let hex = client
-                    .effective_color_token(&tok.name)
-                    .map(|pair| if is_dark { pair.dark } else { pair.light })
-                    .unwrap_or_else(|| {
-                        if is_dark {
-                            tok.dark.clone()
-                        } else {
-                            tok.light.clone()
-                        }
-                    });
-                specs.push(InspectorInputSpec {
-                    key: format!("hex:{pk}"),
-                    initial_value: hex,
-                    placeholder: "#2563EB".to_string(),
-                    monospace: true,
-                    align_right: false,
-                    sync_from_external: true,
-                    multiline: false,
-                    max_lines: 1,
+        let pk = format!("tok_color:theme:{mode}:{}", tok.name);
+        if ui_state.expanded_color_pickers.contains(&pk) {
+            let hex = client
+                .effective_color_token(&tok.name)
+                .map(|pair| if is_dark { pair.dark } else { pair.light })
+                .unwrap_or_else(|| {
+                    if is_dark {
+                        tok.dark.clone()
+                    } else {
+                        tok.light.clone()
+                    }
                 });
-            }
+            specs.push(InspectorInputSpec {
+                key: format!("hex:{pk}"),
+                initial_value: hex,
+                placeholder: "#2563EB".to_string(),
+                monospace: true,
+                align_right: false,
+                sync_from_external: true,
+                multiline: false,
+                max_lines: 1,
+            });
         }
     }
 }
@@ -8015,13 +8104,30 @@ mod tests {
         }));
         assert!(!specs.iter().any(|s| s.key.contains(":sub1:size")));
 
-        // Theme pane exposes explicit Light / Dark color picker inputs.
+        // Theme pane exposes explicit Light / Dark color inputs for the active mode only.
         ui.edit_pane = EditPane::Theme;
+        ui.theme_color_is_dark = Some(false);
         ui.expand_color_picker("tok_color:theme:light:ink");
         let specs = collect_inspector_input_specs(&client, &ui, true);
         assert!(specs.iter().any(|s| {
             s.key == "hex:tok_color:theme:light:ink" && s.initial_value == "#0F172A"
         }));
+        assert!(
+            !specs
+                .iter()
+                .any(|s| s.key == "hex:tok_color:theme:dark:ink")
+        );
+        ui.theme_color_is_dark = Some(true);
+        ui.expand_color_picker("tok_color:theme:dark:ink");
+        let specs = collect_inspector_input_specs(&client, &ui, true);
+        assert!(specs.iter().any(|s| {
+            s.key == "hex:tok_color:theme:dark:ink" && s.initial_value == "#F8FAFC"
+        }));
+        assert!(
+            !specs
+                .iter()
+                .any(|s| s.key == "hex:tok_color:theme:light:ink")
+        );
     }
 
     #[test]
