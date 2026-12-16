@@ -21,10 +21,13 @@ use tokio::sync::watch;
 use tracing::warn;
 
 const MAX_AGENT_TURNS: usize = 8;
+const MAX_EDIT_REPAIR_TURNS: usize = 4;
 const MAX_CONVERSATION_ITEMS: usize = 28;
-const MAX_VERIFY_CALLS_WITHOUT_EDIT: usize = 1;
-const VERIFY_SCREEN_GUIDANCE: &str = "verify は画面を変更しません。変更を反映するには update_node または replace_screen を呼び出してください。検証だけを繰り返さないでください。";
-const VERIFY_NODE_GUIDANCE: &str = "verify は画面を変更しません。変更を反映するには update_node で対象コンポーネントを更新してください。検証だけを繰り返さないでください。";
+const MAX_VERIFY_ONLY_TURNS: usize = 4;
+const VERIFY_SCREEN_GUIDANCE: &str = "同じ検証をこれ以上繰り返しても画面は変わりません。検証結果を確認して update_node または replace_screen で変更を適用してください。";
+const VERIFY_NODE_GUIDANCE: &str = "同じ検証をこれ以上繰り返しても画面は変わりません。検証結果を確認して update_node で対象コンポーネントを更新してください。";
+const REPAIR_SCREEN_GUIDANCE: &str = "直前の変更は適用されていません。返されたエラーの行と内容を確認し、失敗した候補の関係のない部分は書き換えずに update_node または replace_screen で再適用してください。";
+const REPAIR_NODE_GUIDANCE: &str = "直前の変更は適用されていません。返されたエラーの行と内容を確認し、update_node で再適用してください。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -740,9 +743,14 @@ impl AiChatEngine {
         let mut edited_since_last_verify = false;
         let mut applied_edit = false;
         let mut proposed_variants = false;
-        let mut verify_calls_without_edit = 0usize;
+        let mut verify_only_turns = 0usize;
+        let mut last_verify_signature: Option<String> = None;
+        let mut turn_limit = MAX_AGENT_TURNS;
 
-        for turn in 0..MAX_AGENT_TURNS {
+        for turn in 0..(MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS) {
+            if turn >= turn_limit {
+                break;
+            }
             if cancel.is_cancelled() {
                 was_cancelled = true;
                 break;
@@ -831,7 +839,7 @@ impl AiChatEngine {
                     tool_calls: Vec::new(),
                 });
                 if edited_since_last_verify
-                    && turn + 1 < MAX_AGENT_TURNS
+                    && turn + 1 < turn_limit
                     && let Ok(report) = self.session.verify(None, None).await
                 {
                     edited_since_last_verify = false;
@@ -888,10 +896,21 @@ impl AiChatEngine {
             });
 
             let mut tool_results: Vec<ToolResultItem> = Vec::with_capacity(turn_out.tool_calls.len());
+            let mut turn_had_edit_attempt = false;
+            let mut turn_had_verify = false;
             for call in &turn_out.tool_calls {
                 if cancel.is_cancelled() {
                     was_cancelled = true;
                     break;
+                }
+                if matches!(
+                    call.name.as_str(),
+                    "update_node" | "replace_screen" | "propose_variants"
+                ) {
+                    turn_had_edit_attempt = true;
+                }
+                if call.name == "verify" {
+                    turn_had_verify = true;
                 }
                 if !is_known_refinel_tool(&call.name) {
                     let err_json =
@@ -905,8 +924,12 @@ impl AiChatEngine {
                     continue;
                 }
                 if call.name == "verify"
-                    && !explicit_verify_request
-                    && verify_calls_without_edit >= MAX_VERIFY_CALLS_WITHOUT_EDIT
+                    && verify_probe_blocked(
+                        explicit_verify_request,
+                        verify_only_turns,
+                        last_verify_signature.as_deref(),
+                        &call.arguments,
+                    )
                 {
                     tool_results.push(ToolResultItem {
                         tool_call_id: call.id.clone(),
@@ -917,18 +940,33 @@ impl AiChatEngine {
                     continue;
                 }
 
-                let detail = format_tool_detail(&call.name, &call.arguments);
-                let rec = ToolExecutionRecord {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    detail: detail.clone(),
-                    status: ToolRunStatus::Running,
-                };
-                executed_tools.push(rec.clone());
+                let record_id = if call.name == "verify"
+                    && let Some(last) = executed_tools.last_mut()
+                    && last.name == "verify"
+                    && last.status == ToolRunStatus::Success
                 {
+                    last.status = ToolRunStatus::Running;
+                    let id = last.id.clone();
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.active_tools.push(rec);
-                }
+                    if let Some(active) = st.active_tools.iter_mut().find(|item| item.id == id) {
+                        active.status = ToolRunStatus::Running;
+                    }
+                    id
+                } else {
+                    let detail = format_tool_detail(&call.name, &call.arguments);
+                    let rec = ToolExecutionRecord {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        detail,
+                        status: ToolRunStatus::Running,
+                    };
+                    executed_tools.push(rec.clone());
+                    {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.active_tools.push(rec);
+                    }
+                    call.id.clone()
+                };
                 self.publish_snapshot();
 
                 if matches!(call.name.as_str(), "update_node" | "replace_screen") {
@@ -945,17 +983,22 @@ impl AiChatEngine {
                     }
                     if !unlocked {
                         let err_msg = "ドラッグ操作中のため編集を待機できませんでした".to_string();
+                        turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
                         update_tool_status(
                             &mut executed_tools,
                             &self.state,
-                            &call.id,
+                            &record_id,
                             ToolRunStatus::Error,
                         );
                         self.publish_snapshot();
                         tool_results.push(ToolResultItem {
                             tool_call_id: call.id.clone(),
                             tool_name: call.name.clone(),
-                            output_json: json!({ "error": err_msg }).to_string(),
+                            output_json: json!({
+                                "error": err_msg,
+                                "hint": REPAIR_SCREEN_GUIDANCE
+                            })
+                            .to_string(),
                             is_error: true,
                         });
                         continue;
@@ -971,21 +1014,15 @@ impl AiChatEngine {
                     )
                     .await
                 {
-                    Ok(mut val) => {
+                    Ok(val) => {
                         if call.name == "verify" {
-                            verify_calls_without_edit += 1;
-                            if !explicit_verify_request
-                                && !applied_edit
-                                && call.arguments.get("source").is_some()
-                                && let Some(obj) = val.as_object_mut()
-                            {
-                                obj.insert("note".to_string(), json!(VERIFY_SCREEN_GUIDANCE));
-                            }
+                            last_verify_signature = Some(verify_call_signature(&call.arguments));
                         }
                         if matches!(call.name.as_str(), "update_node" | "replace_screen") {
                             applied_edit = true;
                             edited_since_last_verify = true;
-                            verify_calls_without_edit = 0;
+                            verify_only_turns = 0;
+                            last_verify_signature = None;
                         } else if call.name == "verify"
                             && call.arguments.get("source").is_none()
                         {
@@ -997,7 +1034,7 @@ impl AiChatEngine {
                         update_tool_status(
                             &mut executed_tools,
                             &self.state,
-                            &call.id,
+                            &record_id,
                             ToolRunStatus::Success,
                         );
                         self.publish_snapshot();
@@ -1012,19 +1049,34 @@ impl AiChatEngine {
                     }
                     Err(err_msg) => {
                         if call.name == "verify" {
-                            verify_calls_without_edit += 1;
+                            last_verify_signature = Some(verify_call_signature(&call.arguments));
+                        }
+                        if matches!(
+                            call.name.as_str(),
+                            "update_node" | "replace_screen" | "propose_variants"
+                        ) {
+                            turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
                         }
                         update_tool_status(
                             &mut executed_tools,
                             &self.state,
-                            &call.id,
+                            &record_id,
                             ToolRunStatus::Error,
                         );
                         self.publish_snapshot();
+                        let output_json = if matches!(
+                            call.name.as_str(),
+                            "update_node" | "replace_screen" | "propose_variants"
+                        ) {
+                            json!({ "error": err_msg, "hint": REPAIR_SCREEN_GUIDANCE })
+                                .to_string()
+                        } else {
+                            json!({ "error": err_msg }).to_string()
+                        };
                         tool_results.push(ToolResultItem {
                             tool_call_id: call.id.clone(),
                             tool_name: call.name.clone(),
-                            output_json: json!({ "error": err_msg }).to_string(),
+                            output_json,
                             is_error: true,
                         });
                     }
@@ -1035,6 +1087,11 @@ impl AiChatEngine {
                 break;
             }
 
+            if turn_had_edit_attempt {
+                verify_only_turns = 0;
+            } else if turn_had_verify {
+                verify_only_turns += 1;
+            }
             conversation.push(ConversationItem::ToolResults(tool_results));
         }
 
@@ -1174,9 +1231,14 @@ impl AiChatEngine {
         let mut was_cancelled = false;
         let mut edited_since_last_verify = false;
         let mut applied_edit = false;
-        let mut verify_calls_without_edit = 0usize;
+        let mut verify_only_turns = 0usize;
+        let mut last_verify_signature: Option<String> = None;
+        let mut turn_limit = MAX_AGENT_TURNS;
 
-        for turn in 0..MAX_AGENT_TURNS {
+        for turn in 0..(MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS) {
+            if turn >= turn_limit {
+                break;
+            }
             if cancel.is_cancelled() {
                 was_cancelled = true;
                 break;
@@ -1253,7 +1315,7 @@ impl AiChatEngine {
                     tool_calls: Vec::new(),
                 });
                 if edited_since_last_verify
-                    && turn + 1 < MAX_AGENT_TURNS
+                    && turn + 1 < turn_limit
                     && let Ok(report) = self.session.verify(None, None).await
                 {
                     edited_since_last_verify = false;
@@ -1288,10 +1350,18 @@ impl AiChatEngine {
 
             let mut tool_results: Vec<ToolResultItem> =
                 Vec::with_capacity(turn_out.tool_calls.len());
+            let mut turn_had_edit_attempt = false;
+            let mut turn_had_verify = false;
             for call in &turn_out.tool_calls {
                 if cancel.is_cancelled() {
                     was_cancelled = true;
                     break;
+                }
+                if call.name == "update_node" {
+                    turn_had_edit_attempt = true;
+                }
+                if call.name == "verify" {
+                    turn_had_verify = true;
                 }
                 if !is_known_refinel_tool(&call.name) {
                     let err_json =
@@ -1317,8 +1387,12 @@ impl AiChatEngine {
                     continue;
                 }
                 if call.name == "verify"
-                    && !explicit_verify_request
-                    && verify_calls_without_edit >= MAX_VERIFY_CALLS_WITHOUT_EDIT
+                    && verify_probe_blocked(
+                        explicit_verify_request,
+                        verify_only_turns,
+                        last_verify_signature.as_deref(),
+                        &call.arguments,
+                    )
                 {
                     tool_results.push(ToolResultItem {
                         tool_call_id: call.id.clone(),
@@ -1329,18 +1403,33 @@ impl AiChatEngine {
                     continue;
                 }
 
-                let detail = format_tool_detail(&call.name, &call.arguments);
-                let rec = ToolExecutionRecord {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    detail,
-                    status: ToolRunStatus::Running,
-                };
-                executed_tools.push(rec.clone());
+                let record_id = if call.name == "verify"
+                    && let Some(last) = executed_tools.last_mut()
+                    && last.name == "verify"
+                    && last.status == ToolRunStatus::Success
                 {
+                    last.status = ToolRunStatus::Running;
+                    let id = last.id.clone();
                     let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.active_tools.push(rec);
-                }
+                    if let Some(active) = st.active_tools.iter_mut().find(|item| item.id == id) {
+                        active.status = ToolRunStatus::Running;
+                    }
+                    id
+                } else {
+                    let detail = format_tool_detail(&call.name, &call.arguments);
+                    let rec = ToolExecutionRecord {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        detail,
+                        status: ToolRunStatus::Running,
+                    };
+                    executed_tools.push(rec.clone());
+                    {
+                        let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.active_tools.push(rec);
+                    }
+                    call.id.clone()
+                };
                 self.publish_node_snapshot();
 
                 if call.name == "update_node" {
@@ -1357,17 +1446,22 @@ impl AiChatEngine {
                     }
                     if !unlocked {
                         let err_msg = "ドラッグ操作中のため編集を待機できませんでした".to_string();
+                        turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
                         update_node_tool_status(
                             &mut executed_tools,
                             &self.node_state,
-                            &call.id,
+                            &record_id,
                             ToolRunStatus::Error,
                         );
                         self.publish_node_snapshot();
                         tool_results.push(ToolResultItem {
                             tool_call_id: call.id.clone(),
                             tool_name: call.name.clone(),
-                            output_json: json!({ "error": err_msg }).to_string(),
+                            output_json: json!({
+                                "error": err_msg,
+                                "hint": REPAIR_NODE_GUIDANCE
+                            })
+                            .to_string(),
                             is_error: true,
                         });
                         continue;
@@ -1383,21 +1477,15 @@ impl AiChatEngine {
                     )
                     .await
                 {
-                    Ok(mut val) => {
+                    Ok(val) => {
                         if call.name == "verify" {
-                            verify_calls_without_edit += 1;
-                            if !explicit_verify_request
-                                && !applied_edit
-                                && call.arguments.get("source").is_some()
-                                && let Some(obj) = val.as_object_mut()
-                            {
-                                obj.insert("note".to_string(), json!(VERIFY_NODE_GUIDANCE));
-                            }
+                            last_verify_signature = Some(verify_call_signature(&call.arguments));
                         }
                         if call.name == "update_node" {
                             applied_edit = true;
                             edited_since_last_verify = true;
-                            verify_calls_without_edit = 0;
+                            verify_only_turns = 0;
+                            last_verify_signature = None;
                         } else if call.name == "verify"
                             && call.arguments.get("source").is_none()
                         {
@@ -1406,7 +1494,7 @@ impl AiChatEngine {
                         update_node_tool_status(
                             &mut executed_tools,
                             &self.node_state,
-                            &call.id,
+                            &record_id,
                             ToolRunStatus::Success,
                         );
                         self.publish_node_snapshot();
@@ -1421,19 +1509,28 @@ impl AiChatEngine {
                     }
                     Err(err_msg) => {
                         if call.name == "verify" {
-                            verify_calls_without_edit += 1;
+                            last_verify_signature = Some(verify_call_signature(&call.arguments));
+                        }
+                        if call.name == "update_node" {
+                            turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
                         }
                         update_node_tool_status(
                             &mut executed_tools,
                             &self.node_state,
-                            &call.id,
+                            &record_id,
                             ToolRunStatus::Error,
                         );
                         self.publish_node_snapshot();
+                        let output_json = if call.name == "update_node" {
+                            json!({ "error": err_msg, "hint": REPAIR_NODE_GUIDANCE })
+                                .to_string()
+                        } else {
+                            json!({ "error": err_msg }).to_string()
+                        };
                         tool_results.push(ToolResultItem {
                             tool_call_id: call.id.clone(),
                             tool_name: call.name.clone(),
-                            output_json: json!({ "error": err_msg }).to_string(),
+                            output_json,
                             is_error: true,
                         });
                     }
@@ -1444,6 +1541,11 @@ impl AiChatEngine {
                 break;
             }
 
+            if turn_had_edit_attempt {
+                verify_only_turns = 0;
+            } else if turn_had_verify {
+                verify_only_turns += 1;
+            }
             conversation.push(ConversationItem::ToolResults(tool_results));
         }
 
@@ -1563,6 +1665,32 @@ fn update_tool_status(
     if let Some(rec) = st.active_tools.iter_mut().find(|r| r.id == call_id) {
         rec.status = status;
     }
+}
+
+fn verify_call_signature(arguments: &Value) -> String {
+    let source = arguments
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let target = arguments
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    format!("{target}\u{1f}{source}")
+}
+
+fn verify_probe_blocked(
+    explicit_verify_request: bool,
+    verify_only_turns: usize,
+    last_verify_signature: Option<&str>,
+    arguments: &Value,
+) -> bool {
+    if explicit_verify_request {
+        return false;
+    }
+    let signature = verify_call_signature(arguments);
+    verify_only_turns >= MAX_VERIFY_ONLY_TURNS
+        || last_verify_signature == Some(signature.as_str())
 }
 
 fn format_tool_detail(name: &str, args: &Value) -> String {
@@ -3328,4 +3456,55 @@ fn find_parent_stack<'a>(node: &'a RenderNode, child_id: &str) -> Option<&'a Ren
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_probe_guard_allows_changed_candidates_but_blocks_duplicates() {
+        let first = json!({
+            "source": "(app A (screen Home (view (text :id \"t\" :value \"a\"))))",
+            "target": "web"
+        });
+        let second = json!({
+            "source": "(app B (screen Home (view (text :id \"t\" :value \"b\"))))",
+            "target": "web"
+        });
+        let first_signature = verify_call_signature(&first);
+
+        assert!(!verify_probe_blocked(false, 0, None, &first));
+        assert!(verify_probe_blocked(
+            false,
+            1,
+            Some(first_signature.as_str()),
+            &first
+        ));
+        assert!(!verify_probe_blocked(
+            false,
+            1,
+            Some(first_signature.as_str()),
+            &second
+        ));
+        assert!(verify_probe_blocked(
+            false,
+            MAX_VERIFY_ONLY_TURNS,
+            None,
+            &second
+        ));
+    }
+
+    #[test]
+    fn explicit_verify_request_is_never_blocked() {
+        let probe = json!({ "source": "(app A)", "target": "web" });
+        let signature = verify_call_signature(&probe);
+
+        assert!(!verify_probe_blocked(
+            true,
+            MAX_VERIFY_ONLY_TURNS,
+            Some(signature.as_str()),
+            &probe
+        ));
+    }
 }

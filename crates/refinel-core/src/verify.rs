@@ -21,6 +21,52 @@ pub enum Severity {
     Warning,
 }
 
+fn source_line_excerpt(source: &str, line: usize, column: usize) -> String {
+    let Some(text) = source.lines().nth(line.saturating_sub(1)) else {
+        return String::new();
+    };
+    let raw: Vec<char> = text.chars().collect();
+    let leading = raw.iter().take_while(|ch| ch.is_whitespace()).count();
+    let trimmed: Vec<char> = text.trim().chars().collect();
+    let max_chars = 160;
+    if trimmed.len() <= max_chars {
+        return trimmed.into_iter().collect();
+    }
+    let focus = column
+        .saturating_sub(1)
+        .saturating_sub(leading)
+        .min(trimmed.len());
+    let start = focus.saturating_sub(max_chars / 2);
+    let end = (start + max_chars).min(trimmed.len());
+    let start = end.saturating_sub(max_chars);
+    let mut excerpt = String::new();
+    if start > 0 {
+        excerpt.push('…');
+    }
+    excerpt.extend(trimmed[start..end].iter());
+    if end < trimmed.len() {
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+fn animation_preset_choices() -> String {
+    let mut names: Vec<String> = AnimationPreset::ALL
+        .into_iter()
+        .map(|preset| format!(":{}", preset.keyword()))
+        .collect();
+    names.push(":custom".to_string());
+    names.join(", ")
+}
+
+fn animation_easing_choices() -> String {
+    AnimationEasing::ALL
+        .into_iter()
+        .map(|easing| format!(":{}", easing.keyword()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub severity: Severity,
@@ -29,6 +75,8 @@ pub struct Diagnostic {
     pub span: Span,
     pub line: usize,
     pub column: usize,
+    #[serde(default)]
+    pub line_text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +281,7 @@ pub fn verify_source_for_target(source: &str, target: Option<TargetId>) -> Verif
                     span,
                     line: loc.line,
                     column: loc.column,
+                    line_text: source_line_excerpt(source, loc.line, loc.column),
                 }],
             }
         }
@@ -576,6 +625,7 @@ impl<'a> Verifier<'a> {
             span,
             line: loc.line,
             column: loc.column,
+            line_text: source_line_excerpt(self.source, loc.line, loc.column),
         });
     }
 
@@ -588,6 +638,7 @@ impl<'a> Verifier<'a> {
             span,
             line: loc.line,
             column: loc.column,
+            line_text: source_line_excerpt(self.source, loc.line, loc.column),
         });
     }
 
@@ -2129,13 +2180,14 @@ impl<'a> Verifier<'a> {
             return InferredType::Known(fn_decl.ret_ty.clone());
         }
 
-        self.error(
-            "unknown_function",
+        let message = if name == "call" {
+            "function 'call' is not allowed in expressions; action bodies call declared pure functions or capabilities directly, and event properties use :on-tap (call action-name ...)".to_string()
+        } else {
             format!(
                 "function '{name}' is not allowed; only built-in pure functions, declared (fn ...) pure functions, and declared capabilities may be called"
-            ),
-            span,
-        );
+            )
+        };
+        self.error("unknown_function", message, span);
         for arg in args {
             self.check_expr(arg, env, ctx, None);
         }
@@ -3958,12 +4010,18 @@ impl<'a> Verifier<'a> {
         pure_ctx: &CheckCtx<'_, 'a>,
     ) {
         if !is_prop_allowed(kind, &prop.name) {
+            let hint = match prop.name.as_str() {
+                "on-tap" => " (only button nodes support :on-tap)",
+                "on-submit" | "bind" => " (only text-field nodes support this property)",
+                _ => "",
+            };
             self.error(
                 "invalid_prop",
                 format!(
-                    "property ':{}' is not valid on '{}' nodes",
+                    "property ':{}' is not valid on '{}' nodes{}",
                     prop.name,
-                    kind.as_str()
+                    kind.as_str(),
+                    hint
                 ),
                 prop.key_span,
             );
@@ -4031,7 +4089,8 @@ impl<'a> Verifier<'a> {
                         self.error(
                             "invalid_prop_value",
                             format!(
-                                "invalid ':animate' value '{kw}' (use a preset name or ':custom')"
+                                "invalid ':animate' value '{kw}' (valid: {})",
+                                animation_preset_choices()
                             ),
                             prop.value_span,
                         );
@@ -4040,7 +4099,10 @@ impl<'a> Verifier<'a> {
                 _ => {
                     self.error(
                         "invalid_prop_value",
-                        "property ':animate' must be a keyword",
+                        format!(
+                            "property ':animate' must be a static keyword; valid values are {}. Expressions are not supported, so use (if ...) to render different nodes when the animation depends on state",
+                            animation_preset_choices()
+                        ),
                         prop.value_span,
                     );
                 }
@@ -4071,7 +4133,8 @@ impl<'a> Verifier<'a> {
                         self.error(
                             "invalid_prop_value",
                             format!(
-                                "invalid ':easing' value '{kw}' (use a named easing or a custom curve like \"0.33 1 0.68 1\")"
+                                "invalid ':easing' value '{kw}' (valid keywords: {}; or a custom curve like \"0.33 1 0.68 1\")",
+                                animation_easing_choices()
                             ),
                             prop.value_span,
                         );
@@ -4089,7 +4152,10 @@ impl<'a> Verifier<'a> {
                 _ => {
                     self.error(
                         "invalid_prop_value",
-                        "property ':easing' must be a keyword or four curve numbers like \"0.33 1 0.68 1\"",
+                        format!(
+                            "property ':easing' must be a keyword ({}) or four curve numbers like \"0.33 1 0.68 1\"",
+                            animation_easing_choices()
+                        ),
                         prop.value_span,
                     );
                 }
@@ -4154,8 +4220,8 @@ impl<'a> Verifier<'a> {
                     self.error(
                         "invalid_prop_value",
                         format!(
-                            "property ':{}' must be a :color/* token or hex color string",
-                            prop.name
+                            "property ':{}' must be a :color/* token or hex color string; expressions are not supported. Use (if ...) to render different nodes when the color depends on state",
+                            prop.name,
                         ),
                         prop.value_span,
                     );
@@ -4196,7 +4262,11 @@ impl<'a> Verifier<'a> {
                 _ => {
                     self.error(
                         "invalid_prop_value",
-                        format!("invalid ':align' value for '{}' node", kind.as_str()),
+                        format!(
+                            "invalid ':align' value for '{}' node (valid: {})",
+                            kind.as_str(),
+                            align_choices(kind)
+                        ),
                         prop.value_span,
                     );
                 }
@@ -4907,5 +4977,18 @@ fn is_valid_align(kind: ViewKind, kw: &str) -> bool {
                 | "bottom-trailing"
         ),
         _ => false,
+    }
+}
+
+fn align_choices(kind: ViewKind) -> &'static str {
+    match kind {
+        ViewKind::VStack | ViewKind::Text | ViewKind::TextField => {
+            ":leading, :center, :trailing"
+        }
+        ViewKind::HStack => ":top, :center, :bottom",
+        ViewKind::Box => {
+            ":center, :leading, :trailing, :top, :bottom, :top-leading, :top-trailing, :bottom-leading, :bottom-trailing"
+        }
+        ViewKind::Button | ViewKind::If | ViewKind::For => "",
     }
 }

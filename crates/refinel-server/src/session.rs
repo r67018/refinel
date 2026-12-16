@@ -64,7 +64,13 @@ fn format_diagnostics(report: &VerifyReport) -> String {
     report
         .diagnostics
         .iter()
-        .map(|d| format!("[{}] {}:{} {}", d.code, d.line, d.column, d.message))
+        .map(|d| {
+            let mut msg = format!("[{}] {}:{} {}", d.code, d.line, d.column, d.message);
+            if !d.line_text.is_empty() {
+                msg.push_str(&format!(" | {}", d.line_text));
+            }
+            msg
+        })
         .collect::<Vec<_>>()
         .join("; ")
 }

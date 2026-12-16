@@ -150,7 +150,7 @@ fn parse_one(source: &str, tokens: &[Token], pos: &mut usize) -> Result<SExpr, S
                 let next = tokens.get(*pos).ok_or_else(|| {
                     SExprParseError::new(
                         source,
-                        "unclosed '('",
+                        "unclosed '('; add a matching ')' before the end of the source",
                         Span::new(start, source.len()),
                     )
                 })?;
@@ -179,7 +179,7 @@ fn parse_one(source: &str, tokens: &[Token], pos: &mut usize) -> Result<SExpr, S
                 let next = tokens.get(*pos).ok_or_else(|| {
                     SExprParseError::new(
                         source,
-                        "unclosed '['",
+                        "unclosed '['; add a matching ']' before the end of the source",
                         Span::new(start, source.len()),
                     )
                 })?;

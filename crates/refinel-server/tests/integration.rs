@@ -2572,21 +2572,16 @@ async fn direct_openai_sse_streaming_executes_multi_turn_tool_loop() {
 }
 
 #[tokio::test]
-async fn openai_verify_loop_is_redirected_to_applying_screen_changes() {
-    let tmp = TempDirGuard::new("openai-verify-loop");
+async fn openai_verify_probes_are_allowed_and_collapsed_in_work_log() {
+    let tmp = TempDirGuard::new("openai-verify-probes");
     let rfl_path = tmp.file("counter.rfl");
     std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let verify_arguments = json!({
-        "source": "(app Candidate (screen Home (view (text :id \"candidate\" :value \"x\"))))",
-        "target": "web"
-    })
-    .to_string();
-
+    let successful_verifies = Arc::new(AtomicU64::new(0));
+    let observe = Arc::clone(&successful_verifies);
     let mock_server = tokio::spawn(async move {
-        let mut sent_update = false;
         let mut sent_final = false;
         for turn in 0..8 {
             let Ok((mut socket, _)) = listener.accept().await else {
@@ -2594,30 +2589,42 @@ async fn openai_verify_loop_is_redirected_to_applying_screen_changes() {
             };
             let request = read_http_request(&mut socket).await;
             let body = http_json_body(&request);
-            let blocked_verify = body["messages"].as_array().is_some_and(|messages| {
-                messages.iter().any(|message| {
-                    message["role"] == "tool"
-                        && message["content"].as_str().is_some_and(|content| {
-                            content.contains("\"error\"")
-                                && content.contains("検証だけを繰り返さないでください")
-                        })
-                })
-            });
+            if turn >= 2 {
+                let count = body["messages"]
+                    .as_array()
+                    .map(|messages| {
+                        messages
+                            .iter()
+                            .filter(|message| {
+                                message["role"] == "tool"
+                                    && message["content"].as_str().is_some_and(|content| {
+                                        content.contains("\"valid\"")
+                                    })
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                observe.store(count as u64, Ordering::SeqCst);
+            }
 
-            let response_body = if sent_update {
-                sent_final = true;
-                sse_text("適用しました。")
-            } else if blocked_verify {
-                sent_update = true;
-                let arguments =
-                    json!({ "node_id": "title", "prop": "size", "value": 42 }).to_string();
-                sse_tool_call(&format!("call_update_{turn}"), "update_node", &arguments)
-            } else {
+            let response_body = if turn < 2 {
+                let arguments = json!({
+                    "source": format!("(app Candidate{turn} (screen Home (view (text :id \"candidate\" :value \"x\"))))"),
+                    "target": "web"
+                })
+                .to_string();
                 sse_tool_call(
                     &format!("call_verify_{turn}"),
                     "verify",
-                    &verify_arguments,
+                    &arguments,
                 )
+            } else if turn == 2 {
+                let arguments =
+                    json!({ "node_id": "title", "prop": "size", "value": 42 }).to_string();
+                sse_tool_call("call_update_0", "update_node", &arguments)
+            } else {
+                sent_final = true;
+                sse_text("適用しました。")
             };
             write_sse_response(&mut socket, &response_body).await;
             if sent_final {
@@ -2641,13 +2648,18 @@ async fn openai_verify_loop_is_redirected_to_applying_screen_changes() {
     let reply = chat.send_user_message("画面を大きく更新して").await;
 
     assert_eq!(
+        successful_verifies.load(Ordering::SeqCst),
+        2,
+        "both verification probes must run instead of being blocked"
+    );
+    assert_eq!(
         reply
             .tool_calls
             .iter()
             .filter(|record| record.name == "verify")
             .count(),
         1,
-        "repeated verify probes must not pile up in the work log: {:?}",
+        "consecutive verification records must be collapsed: {:?}",
         reply.tool_calls
     );
     assert!(
@@ -2666,6 +2678,178 @@ async fn openai_verify_loop_is_redirected_to_applying_screen_changes() {
     let (_, source) = session.snapshot().await;
     assert!(source.contains(":size 42"), "source:\n{source}");
     let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn openai_repeated_verify_turns_are_stopped_with_guidance() {
+    let tmp = TempDirGuard::new("openai-verify-guard");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mock_server = tokio::spawn(async move {
+        let mut sent_update = false;
+        let mut sent_final = false;
+        for turn in 0..10 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let request = read_http_request(&mut socket).await;
+            let body = http_json_body(&request);
+            let saw_guard = body["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["role"] == "tool"
+                        && message["content"].as_str().is_some_and(|content| {
+                            content.contains("同じ検証をこれ以上繰り返しても画面は変わりません")
+                        })
+                })
+            });
+
+            let response_body = if sent_update {
+                sent_final = true;
+                sse_text("適用しました。")
+            } else if saw_guard {
+                sent_update = true;
+                let arguments =
+                    json!({ "node_id": "title", "prop": "size", "value": 33 }).to_string();
+                sse_tool_call(&format!("call_update_{turn}"), "update_node", &arguments)
+            } else {
+                let arguments = json!({
+                    "source": format!("(app Probe{turn} (screen Home (view (text :id \"p{turn}\" :value \"x\"))))"),
+                    "target": "web"
+                })
+                .to_string();
+                sse_tool_call(
+                    &format!("call_verify_{turn}"),
+                    "verify",
+                    &arguments,
+                )
+            };
+            write_sse_response(&mut socket, &response_body).await;
+            if sent_final {
+                break;
+            }
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("画面を更新して").await;
+
+    assert!(
+        reply
+            .tool_calls
+            .iter()
+            .any(|record| record.name == "update_node" && record.status == ToolRunStatus::Success),
+        "the verify guard must redirect the model to applying the edit: {:?}",
+        reply.tool_calls
+    );
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 33"), "source:\n{source}");
+    tokio::time::timeout(Duration::from_secs(5), mock_server)
+        .await
+        .expect("mock server should finish")
+        .expect("mock server join");
+}
+
+#[tokio::test]
+async fn openai_failed_edit_attempts_get_separate_repair_turns() {
+    let tmp = TempDirGuard::new("openai-edit-repair");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+    let valid_source = COUNTER_RFL.replace(":size 28", ":size 36");
+    let invalid_source =
+        "(app Broken (screen Home (view (text :value \"no id\"))))";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let saw_line_context = Arc::new(AtomicU64::new(0));
+    let observe = Arc::clone(&saw_line_context);
+    let mock_server = tokio::spawn(async move {
+        let mut sent_final = false;
+        for turn in 0..12 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let request = read_http_request(&mut socket).await;
+            let body = http_json_body(&request);
+            if turn >= 1
+                && body["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        message["role"] == "tool"
+                            && message["content"].as_str().is_some_and(|content| {
+                                content.contains("verification failed") && content.contains(" | ")
+                            })
+                    })
+                })
+            {
+                observe.store(1, Ordering::SeqCst);
+            }
+
+            let response_body = if turn < 8 {
+                let arguments = json!({
+                    "screen_name": "Home",
+                    "sexpr": invalid_source
+                })
+                .to_string();
+                sse_tool_call(
+                    &format!("call_bad_{turn}"),
+                    "replace_screen",
+                    &arguments,
+                )
+            } else if turn == 8 {
+                let arguments = json!({ "sexpr": valid_source }).to_string();
+                sse_tool_call("call_good_0", "replace_screen", &arguments)
+            } else {
+                sent_final = true;
+                sse_text("適用しました。")
+            };
+            write_sse_response(&mut socket, &response_body).await;
+            if sent_final {
+                break;
+            }
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("新しい画面にして").await;
+
+    assert!(
+        reply.tool_calls.iter().any(|record| {
+            record.name == "replace_screen" && record.status == ToolRunStatus::Success
+        }),
+        "failed edit attempts should receive extra repair turns: {:?}",
+        reply.tool_calls
+    );
+    assert_eq!(saw_line_context.load(Ordering::SeqCst), 1);
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 36"), "source:\n{source}");
+    tokio::time::timeout(Duration::from_secs(5), mock_server)
+        .await
+        .expect("mock server should finish")
+        .expect("mock server join");
 }
 
 #[tokio::test]
