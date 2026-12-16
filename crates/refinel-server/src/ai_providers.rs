@@ -151,6 +151,8 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
              - 文は {{\"kind\":\"set\",\"target\":\"...\",\"value\":...}}、{{\"kind\":\"await\",\"expr\":...}}、{{\"kind\":\"do\",\"statements\":[...]}}、{{\"kind\":\"if\",\"cond\":...,\"then\":...,\"else\":...}}、{{\"kind\":\"let\",\"bindings\":[{{\"name\":\"...\",\"value\":...}}],\"body\":...}}、{{\"kind\":\"match\",\"scrutinee\":...,\"arms\":[...]}}、{{\"kind\":\"expr\",\"expr\":...}} を使います。\n\
              - 型は \"int\", \"float\", \"bool\", \"string\", \"unit\"、宣言済みの型名、{{\"list\":T}}、{{\"option\":T}}、{{\"result\":{{\"ok\":T,\"err\":E}}}} で指定します。\n\
              - 変更前に get_document の現在のドキュメントを確認し、既存の書き方に合わせてください。\n\
+             - プロパティには外枠の :border と :border-color、影の強さの :shadow、テキスト折り返しの :wrap、アニメーションの :animate / :animate-on / :duration / :delay / :loop / :easing / :keyframes も使えます。:shadow は 0 から 100 の数値で指定します。\n\
+             - アクションから :animate 付きノードのアニメーションを再生し直すときは、文に {{\"kind\":\"animate\",\"node\":\"ノードid\"}} を入れます。ボタン押下や入力欄の Enter 送信で自動再生するときは、:animate 付きノードに :animate-on を付け、:animate-on の値は :tap/<button-id> または :submit/<text-field-id> にします。\n\
              現在の画面: {}\n\
              実行中の状態: {}\n\
              現在のドキュメント:\n{}\n",
@@ -183,6 +185,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                  - 変更を求められたら update_node で適用してください。適用時に検証され、失敗した場合はエラー内容が返ります。verify は画面を変更せず、候補の確認や必要な検証に使えます。\n\
                  - 検証エラーが返ったら、返されたエラー内容を確認し、失敗した部分だけを直して再適用してください。エラーに書かれていない制約を推測で決めつけたり、機能を省略したりしないでください。\n\
                  プロパティ値は文字列、数値、真偽値、\":bold\" などのキーワード、\":color/primary\" などのトークン参照、\":style/title\" などのスタイル参照、{{\"action\":\"名前\",\"args\":[...]}} のアクション呼び出し、{{\"bind\":\"状態名\"}}、式オブジェクトで指定します。\n\
+                 - プロパティには :border、:border-color、:shadow、:wrap、:animate、:animate-on も使えます。\n\
                  現在の画面: {}\n\
                  対象コンポーネント: {}\n\
                  実行中の状態: {}\n\

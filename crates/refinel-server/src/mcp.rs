@@ -209,7 +209,7 @@ fn expr_schema() -> Value {
 fn stmt_schema() -> Value {
     json!({
         "type": ["object", "array"],
-        "description": "Structured statement or statement sequence with 'kind': set, await, do, if, let, match, expr. An expression object or array of statements is also accepted."
+        "description": "Structured statement or statement sequence with 'kind': set, await, animate, do, if, let, match, expr. An expression object or array of statements is also accepted."
     })
 }
 
@@ -371,7 +371,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     },
                     "prop": {
                         "type": "string",
-                        "description": "Node property name (e.g. 'size', 'weight', 'color', 'bg', 'padding', 'margin', 'gap', 'radius', 'value', 'label', 'placeholder', 'width', 'height', 'font', 'align', 'icon', 'style', 'bind', 'on-tap', 'on-submit')."
+                        "description": "Node property name (e.g. 'size', 'weight', 'color', 'bg', 'border', 'border-color', 'padding', 'margin', 'gap', 'radius', 'shadow', 'value', 'label', 'placeholder', 'width', 'height', 'font', 'align', 'wrap', 'icon', 'style', 'bind', 'on-tap', 'on-submit', 'animate', 'animate-on', 'duration', 'delay', 'loop', 'easing', 'keyframes'). ':shadow' takes a number from 0 to 100 controlling shadow strength; 0 removes the shadow."
                     },
                     "value": {
                         "description": "Structured property value, e.g. \"Hello\", 24, true, \":bold\", \":color/primary\", \":icon/copy\", \":style/title\", {\"action\":\"increment\",\"args\":[]}, {\"bind\":\"memo\"}, or an expression object like {\"kind\":\"var\",\"name\":\"count\"}."
@@ -1449,7 +1449,7 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
                     prop,
                     value: LiteralValue::Keyword(kw.to_string()),
                 })
-            } else if matches!(prop.as_str(), "weight" | "align")
+            } else if matches!(prop.as_str(), "weight" | "align" | "wrap")
                 || (matches!(prop.as_str(), "width" | "height") && s.eq_ignore_ascii_case("fill"))
                 || (prop == "font"
                     && matches!(

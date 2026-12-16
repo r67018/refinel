@@ -1100,6 +1100,9 @@ pub enum StmtSpec {
     Await {
         expr: ExprSpec,
     },
+    Animate {
+        node_id: String,
+    },
     If {
         cond: ExprSpec,
         then_branch: Box<StmtSpec>,
@@ -1128,6 +1131,9 @@ impl StmtSpec {
             },
             Stmt::Await { expr, .. } => StmtSpec::Await {
                 expr: ExprSpec::from_ast(expr),
+            },
+            Stmt::Animate { node_id, .. } => StmtSpec::Animate {
+                node_id: node_id.clone(),
             },
             Stmt::If {
                 cond,
@@ -1189,6 +1195,12 @@ impl StmtSpec {
                 let mut map = Map::new();
                 map.insert("kind".to_string(), Value::String("await".to_string()));
                 map.insert("expr".to_string(), expr.to_json_value());
+                Value::Object(map)
+            }
+            StmtSpec::Animate { node_id } => {
+                let mut map = Map::new();
+                map.insert("kind".to_string(), Value::String("animate".to_string()));
+                map.insert("node".to_string(), Value::String(node_id.clone()));
                 Value::Object(map)
             }
             StmtSpec::If {
@@ -1287,6 +1299,16 @@ impl StmtSpec {
                             map.get("expr")
                                 .ok_or_else(|| "'await' requires 'expr'".to_string())?,
                         )?,
+                    });
+                }
+                "animate" => {
+                    let node_id = map
+                        .get("node")
+                        .or_else(|| map.get("node_id"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "'animate' statement requires string 'node'".to_string())?;
+                    return Ok(StmtSpec::Animate {
+                        node_id: node_id.to_string(),
                     });
                 }
                 "if" => {

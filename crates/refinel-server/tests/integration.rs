@@ -5243,3 +5243,72 @@ async fn openai_screen_tools_advertise_structured_editing_only() {
     );
     assert!(req_text.contains("現在のドキュメント"));
 }
+
+#[tokio::test]
+async fn websocket_invoke_event_dispatches_declarative_animation_triggers() {
+    let source = r##"
+(app TriggerWsApp
+  (screen Home
+    (state memo :string "")
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :tap/press_btn)
+        (box :id "second" :animate :bounce :animate-on :tap/press_btn)
+        (text :id "result" :value "Done" :animate :fade-in :animate-on :submit/memo_input)
+        (button :id "press_btn" :label "Press")
+        (text-field :id "memo_input" :bind memo)))))
+"##;
+    let msg = ClientMessage::InvokeEvent {
+        event: "tap".to_string(),
+        source_id: "press_btn".to_string(),
+    };
+    assert_eq!(
+        serde_json::to_value(&msg).unwrap(),
+        json!({"type": "invoke_event", "event": "tap", "source_id": "press_btn"})
+    );
+    let decoded: ClientMessage = serde_json::from_value(json!({
+        "type": "invoke_event",
+        "event": "submit",
+        "source_id": "memo_input"
+    }))
+    .unwrap();
+    assert!(matches!(
+        decoded,
+        ClientMessage::InvokeEvent { event, source_id }
+            if event == "submit" && source_id == "memo_input"
+    ));
+
+    let session = DevSession::from_source(source.to_string(), None).expect("from_source");
+    let (host_port, _server_handle) = spawn_test_server(Arc::clone(&session)).await;
+    let ws_url = format!("ws://{host_port}/ws");
+    let (mut ws, _) = connect_async(&ws_url).await.expect("connect websocket");
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Snapshot { .. } => {}
+        other => panic!("expected Snapshot, got {other:?}"),
+    }
+
+    send_client_msg(&mut ws, &msg).await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Diff { diff, .. } => {
+            assert_eq!(diff.animations, vec!["card", "second"]);
+            assert!(diff.state_changes.is_empty());
+            assert!(diff.node_patches.is_empty());
+        }
+        other => panic!("expected Diff for invoke_event, got {other:?}"),
+    }
+
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::InvokeEvent {
+            event: "submit".to_string(),
+            source_id: "memo_input".to_string(),
+        },
+    )
+    .await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Diff { diff, .. } => {
+            assert_eq!(diff.animations, vec!["result"]);
+        }
+        other => panic!("expected Diff for submit event, got {other:?}"),
+    }
+}

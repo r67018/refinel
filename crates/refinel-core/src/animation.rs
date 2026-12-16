@@ -637,6 +637,15 @@ impl AnimationSpec {
         frame
     }
 
+    /// Visual frame shown when a triggered animation is idle before its first playback.
+    pub fn resting_frame(&self) -> AnimationFrame {
+        let keyframes = self.timeline();
+        match keyframes.last() {
+            Some(last) => AnimationFrame::from_keyframe(*last),
+            None => AnimationFrame::default(),
+        }
+    }
+
     fn frame_at_progress(&self, keyframes: &[AnimationKeyframe], progress: f32) -> AnimationFrame {
         let percent = progress.clamp(0.0, 1.0) * 100.0;
         let first = keyframes[0];

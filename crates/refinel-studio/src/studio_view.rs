@@ -217,6 +217,7 @@ enum ActivePointerDrag {
 #[derive(Debug, Clone)]
 struct CanvasTextInputMeta {
     state_name: Option<String>,
+    source_id: String,
     on_submit: Option<(String, Vec<RuntimeValue>)>,
     variant_id: Option<String>,
 }
@@ -250,6 +251,7 @@ pub struct StudioView {
     _node_ai_input_sub: Subscription,
     _icon_search_sub: Subscription,
     _style_search_sub: Subscription,
+    _trigger_target_search_sub: Subscription,
     ai_cli_cmd_input: Entity<StudioTextInput>,
     _ai_cli_cmd_sub: Subscription,
     ai_cli_resume_input: Entity<StudioTextInput>,
@@ -305,6 +307,9 @@ pub struct StudioView {
     style_search_input: Entity<StudioTextInput>,
     style_search_draft: String,
     style_search_query: String,
+    trigger_target_search_input: Entity<StudioTextInput>,
+    trigger_target_search_draft: String,
+    trigger_target_search_query: String,
     ui_test: Option<UiTestDriver>,
     ui_test_option_held: bool,
     dev_studio_build_watch: Option<Instant>,
@@ -338,7 +343,6 @@ impl StudioView {
         client.color_scheme_pref = studio_settings.color_scheme_pref;
         client.presentation = studio_settings.inspector_presentation;
         client.chat_presentation = studio_settings.chat_presentation;
-        client.chat_open = studio_settings.chat_open;
         if client.chat_is_docked() {
             // Docked chat and inspector share the right-hand tabs.
             client.presentation = InspectorPresentation::SidePanel;
@@ -441,6 +445,29 @@ impl StudioView {
                 TextInputEvent::Blurred(_) => {}
             }
         });
+
+        let trigger_target_search_input = cx.new(|cx| {
+            StudioTextInput::new(cx, "", "ターゲットを検索", TextInputStyle::default())
+        });
+        let trigger_target_search_sub = cx.subscribe(
+            &trigger_target_search_input,
+            |this, _entity, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed(val) => {
+                    this.trigger_target_search_draft = val.clone();
+                    this.trigger_target_search_query = val.trim().to_string();
+                    this.inspector_ui
+                        .trigger_target_drawer_scroll
+                        .set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(val) => {
+                    this.trigger_target_search_draft = val.clone();
+                    this.trigger_target_search_query = val.trim().to_string();
+                    cx.notify();
+                }
+                TextInputEvent::Blurred(_) => {}
+            },
+        );
 
         let init_cli_cmd = ai_config_draft.cli_command.clone();
         let ai_cli_cmd_input = cx.new(|cx| {
@@ -696,6 +723,7 @@ impl StudioView {
             _node_ai_input_sub: node_ai_input_sub,
             _icon_search_sub: icon_search_sub,
             _style_search_sub: style_search_sub,
+            _trigger_target_search_sub: trigger_target_search_sub,
             ai_cli_cmd_input,
             _ai_cli_cmd_sub: ai_cli_cmd_sub,
             ai_cli_resume_input,
@@ -751,11 +779,29 @@ impl StudioView {
             style_search_input,
             style_search_draft: String::new(),
             style_search_query: String::new(),
+            trigger_target_search_input,
+            trigger_target_search_draft: String::new(),
+            trigger_target_search_query: String::new(),
             ui_test,
             ui_test_option_held: false,
             dev_studio_build_watch: None,
             next_local_chat_id: 1000,
         }
+    }
+
+    fn clear_trigger_target_search(&mut self, cx: &mut Context<Self>) {
+        self.trigger_target_search_draft.clear();
+        self.trigger_target_search_query.clear();
+        self.trigger_target_search_input
+            .update(cx, |inp, cx| inp.set_text("", cx));
+    }
+
+    fn close_trigger_target_menu(&mut self, cx: &mut Context<Self>) {
+        self.inspector_ui.trigger_target_menu_open_key = None;
+        self.inspector_ui
+            .trigger_target_drawer_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        self.clear_trigger_target_search(cx);
     }
 
     fn drain_backend_events(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
@@ -773,6 +819,10 @@ impl StudioView {
                     let is_chat_sync = matches!(&*msg, refinel_server::ServerMessage::AiChatState { .. });
                     let is_error = matches!(&*msg, refinel_server::ServerMessage::Error { .. });
                     let stick_chat_bottom = is_chat_sync && self.is_chat_scrolled_near_bottom();
+                    let animation_triggers: Vec<String> = match &*msg {
+                        refinel_server::ServerMessage::Diff { diff, .. } => diff.animations.clone(),
+                        _ => Vec::new(),
+                    };
 
                     // Extract ordered per-message string state transitions before folding into
                     // `self.client.snapshot` so same-frame `SetState` -> `InvokeAction` resets
@@ -819,6 +869,9 @@ impl StudioView {
 
                     if let Some(reply) = self.client.apply_server_message(*msg) {
                         self.backend.send(reply);
+                    }
+                    for target in animation_triggers {
+                        self.trigger_node_animations(&target);
                     }
                     if self.inline_text_edit.is_some() {
                         self.reapply_inline_text_override(cx);
@@ -994,7 +1047,6 @@ impl StudioView {
             color_scheme_pref: self.client.color_scheme_pref,
             inspector_presentation: self.client.presentation,
             chat_presentation: self.client.chat_presentation,
-            chat_open: self.client.chat_open,
             mock_mode: self.client.mock_mode,
             ai_advanced_settings_open: self.ai_advanced_settings_open,
         };
@@ -1111,6 +1163,7 @@ impl StudioView {
             self.style_search_draft.clear();
             self.style_search_query.clear();
             self.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+            self.close_trigger_target_menu(cx);
             self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
         } else if self.last_selected_property != self.client.selected_property {
             self.last_selected_property = self.client.selected_property.clone();
@@ -1331,10 +1384,9 @@ impl StudioView {
         }
     }
 
-    /// Opens the chat inside the right-hand dock and makes the inspector share that dock so
-    /// both panels remain reachable through the tab bar.
+    /// Shows the always-open chat inside the right-hand dock and makes the inspector share that
+    /// dock so both panels remain reachable through the tab bar.
     fn open_chat_docked(&mut self) {
-        self.client.chat_open = true;
         self.client.chat_presentation = InspectorPresentation::SidePanel;
         if self.client.presentation != InspectorPresentation::SidePanel {
             self.client.presentation = InspectorPresentation::SidePanel;
@@ -1367,6 +1419,7 @@ impl StudioView {
     fn send_commit_ops(&mut self, ops: Vec<RewriteOp>) {
         let normalized = self.client.prepare_rewrite_ops(ops);
         let mut motion_nodes: Vec<String> = Vec::new();
+        let mut trigger_nodes: Vec<String> = Vec::new();
         for op in &normalized {
             if let RewriteOp::SetNodePropLiteral { node_id, prop, .. }
             | RewriteOp::RemoveNodeProp { node_id, prop } = op
@@ -1378,9 +1431,19 @@ impl StudioView {
             {
                 motion_nodes.push(node_id.clone());
             }
+            if let RewriteOp::SetNodePropLiteral { node_id, prop, .. }
+            | RewriteOp::RemoveNodeProp { node_id, prop } = op
+                && prop == "animate-on"
+                && !trigger_nodes.contains(node_id)
+            {
+                trigger_nodes.push(node_id.clone());
+            }
         }
         for nid in motion_nodes {
             self.reset_node_animation(&nid);
+        }
+        for nid in trigger_nodes {
+            self.animation_node_starts.remove(&nid);
         }
         if !normalized.is_empty() {
             self.backend
@@ -1629,7 +1692,10 @@ impl StudioView {
             inp.update_style_and_placeholder("アイコンを検索", search_style.clone());
         });
         self.style_search_input.update(cx, |inp, _| {
-            inp.update_style_and_placeholder("スタイルを検索", search_style);
+            inp.update_style_and_placeholder("スタイルを検索", search_style.clone());
+        });
+        self.trigger_target_search_input.update(cx, |inp, _| {
+            inp.update_style_and_placeholder("ターゲットを検索", search_style);
         });
 
         let ai_mono_style = TextInputStyle {
@@ -1733,6 +1799,7 @@ impl StudioView {
                 key.clone(),
                 CanvasTextInputMeta {
                     state_name: spec.state_name,
+                    source_id: spec.source_id,
                     on_submit: spec.on_submit,
                     variant_id,
                 },
@@ -1773,17 +1840,25 @@ impl StudioView {
                         TextInputEvent::Submitted(_) => {
                             let allow_submit =
                                 meta.variant_id.is_some() || !this.client.is_edit_mode();
-                            if allow_submit
-                                && let Some((action, args)) = meta.on_submit
-                            {
-                                if let Some(vid) = meta.variant_id {
-                                    this.backend.send(ClientMessage::InvokeVariantAction {
-                                        variant_id: vid,
-                                        action,
-                                        args,
+                            if allow_submit {
+                                let has_submit_trigger = meta.variant_id.is_none()
+                                    && this.client.has_animation_trigger("submit", &meta.source_id);
+                                if let Some((action, args)) = meta.on_submit.clone() {
+                                    if let Some(vid) = meta.variant_id.clone() {
+                                        this.backend.send(ClientMessage::InvokeVariantAction {
+                                            variant_id: vid,
+                                            action,
+                                            args,
+                                        });
+                                    } else {
+                                        this.backend.send(ClientMessage::InvokeAction { action, args });
+                                    }
+                                }
+                                if has_submit_trigger {
+                                    this.backend.send(ClientMessage::InvokeEvent {
+                                        event: "submit".to_string(),
+                                        source_id: meta.source_id.clone(),
                                     });
-                                } else {
-                                    this.backend.send(ClientMessage::InvokeAction { action, args });
                                 }
                             }
                         }
@@ -1959,6 +2034,7 @@ impl StudioView {
             "size" => (1.0, 240.0),
             "duration" => (50.0, 5000.0),
             "delay" => (0.0, 3000.0),
+            "shadow" => (0.0, 100.0),
             _ => (0.0, 1200.0),
         };
         let clamped = parsed.clamp(lo, hi);
@@ -2957,16 +3033,13 @@ impl StudioView {
             self.style_search_query.clear();
             self.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
             window.focus(&self.focus_handle);
+        } else if self.inspector_ui.trigger_target_menu_open_key.is_some() {
+            self.close_trigger_target_menu(cx);
+            window.focus(&self.focus_handle);
         } else if self.client.ai_settings_open {
             self.flush_pending_ai_settings_save(cx);
             self.clear_api_key_draft_input(cx);
             self.client.ai_settings_open = false;
-        } else if self.client.chat_open {
-            self.client.chat_open = false;
-            if self.client.right_dock_tab == RightDockTab::Chat {
-                self.client.right_dock_tab = RightDockTab::Edit;
-            }
-            self.persist_studio_settings_now();
         } else if self.client.selected_node_id.is_some() {
             self.select_node(None, None, None);
         }
@@ -3615,6 +3688,7 @@ impl StudioView {
                     self.style_search_draft.clear();
                     self.style_search_query.clear();
                     self.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                    self.close_trigger_target_menu(cx);
                     self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
                     driver.advance();
                 }
@@ -3883,25 +3957,9 @@ impl StudioView {
                     self.context_menu = None;
                     driver.advance();
                 }
-                TestStep::SetChatOpen { open } => {
-                    if open {
-                        if self.client.chat_presentation == InspectorPresentation::SidePanel {
-                            self.open_chat_docked();
-                        } else {
-                            self.client.chat_open = true;
-                        }
-                    } else {
-                        self.client.chat_open = false;
-                        if self.client.right_dock_tab == RightDockTab::Chat {
-                            self.client.right_dock_tab = RightDockTab::Edit;
-                        }
-                    }
-                    driver.advance();
-                }
                 TestStep::SetChatPresentation { presentation } => {
                     if self.client.chat_presentation != presentation {
-                        if presentation == InspectorPresentation::SidePanel && self.client.chat_open
-                        {
+                        if presentation == InspectorPresentation::SidePanel {
                             self.open_chat_docked();
                         } else {
                             self.client.chat_presentation = presentation;
@@ -3932,8 +3990,6 @@ impl StudioView {
                     if open {
                         if self.client.chat_presentation == InspectorPresentation::SidePanel {
                             self.open_chat_docked();
-                        } else {
-                            self.client.chat_open = true;
                         }
                         self.client.right_dock_tab = RightDockTab::Chat;
                         self.ai_config_draft = self.client.ai_config.clone();
@@ -3957,6 +4013,9 @@ impl StudioView {
                         "ai_api_key" => Some(self.ai_api_key_input.clone()),
                         "ai_base_url" => Some(self.ai_base_url_input.clone()),
                         "style_search" => Some(self.style_search_input.clone()),
+                        "trigger_target_search" => {
+                            Some(self.trigger_target_search_input.clone())
+                        }
                         "inline" => self.inline_text_edit.as_ref().map(|edit| edit.input.clone()),
                         other if other.starts_with("tf:") => {
                             self.canvas_text_inputs.get(other).cloned()
@@ -4169,12 +4228,21 @@ impl StudioView {
         while let Some(node) = stack.pop() {
             let props = self.client.effective_props(node);
             if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
-                let start = *self
-                    .animation_node_starts
-                    .entry(node.id.clone())
-                    .or_insert(now_ms);
+                let triggered = props.contains_key("animate-on");
+                let start = if triggered && !self.animation_node_starts.contains_key(&node.id) {
+                    None
+                } else {
+                    Some(
+                        *self
+                            .animation_node_starts
+                            .entry(node.id.clone())
+                            .or_insert(now_ms),
+                    )
+                };
                 seen.push(node.id.clone());
-                if !self.animation_paused {
+                if !self.animation_paused
+                    && let Some(start) = start
+                {
                     let elapsed = (now_ms - start).max(0.0) as f32;
                     if !spec.evaluate(elapsed).finished {
                         animated_active = true;
@@ -4195,6 +4263,16 @@ impl StudioView {
         let now_ms = self.animation_now_ms;
         self.animation_node_starts
             .insert(node_id.to_string(), now_ms);
+    }
+
+    fn trigger_node_animations(&mut self, target: &str) {
+        let mut node_ids = Vec::new();
+        if let Some(snapshot) = self.client.snapshot.as_ref() {
+            collect_animation_targets(&snapshot.tree, target, &self.client, &mut node_ids);
+        }
+        for node_id in node_ids {
+            self.reset_node_animation(&node_id);
+        }
     }
 
     fn effective_motion_props_for_node(
@@ -4335,6 +4413,23 @@ fn find_render_node_by_source<'a>(
     None
 }
 
+fn collect_animation_targets(
+    node: &refinel_core::RenderNode,
+    target: &str,
+    client: &StudioClientState,
+    out: &mut Vec<String>,
+) {
+    if node.id == target || node.source_id.as_deref() == Some(target) {
+        let props = client.effective_props(node);
+        if canvas_view::animation_spec_from_props(&props).is_some() {
+            out.push(node.id.clone());
+        }
+    }
+    for child in &node.children {
+        collect_animation_targets(child, target, client, out);
+    }
+}
+
 fn inline_text_edit_target_is_valid(
     comparing_variants: bool,
     selected_node_id: Option<&str>,
@@ -4377,7 +4472,7 @@ impl Render for StudioView {
         let right_dock_has_tabs = self.client.right_dock_has_tabs(is_comparing);
         let active_right_dock_tab = self.client.active_right_dock_tab(is_comparing);
         let chat_popover_visible =
-            self.client.chat_open && self.client.chat_presentation == InspectorPresentation::Popover;
+            self.client.chat_presentation == InspectorPresentation::Popover;
 
         let vp = window.viewport_size();
         let total_w = f32::from(vp.width).max(320.0);
@@ -4465,6 +4560,14 @@ impl Render for StudioView {
                         this.backend.send(ClientMessage::InvokeAction { action, args });
                     });
                 }),
+                on_invoke_event: {
+                    let vh_evt = view_handle.clone();
+                    Rc::new(move |event, source_id, _w, cx| {
+                        vh_evt.update(cx, |this, _| {
+                            this.backend.send(ClientMessage::InvokeEvent { event, source_id });
+                        });
+                    })
+                },
                 on_select_node: Rc::new(move |nid, window, cx| {
                     vh_sel.update(cx, |this, cx| {
                         this.context_menu = None;
@@ -4635,32 +4738,6 @@ impl Render for StudioView {
                     });
                 })
             },
-            on_toggle_chat: {
-                let vh = view_handle.clone();
-                Rc::new(move |_w, cx| {
-                    vh.update(cx, |this, cx| {
-                        if !this.client.chat_open {
-                            if this.client.chat_presentation == InspectorPresentation::SidePanel {
-                                this.open_chat_docked();
-                            } else {
-                                this.client.chat_open = true;
-                                this.persist_studio_settings_now();
-                            }
-                        } else if this.client.chat_is_docked()
-                            && this.client.active_right_dock_tab(
-                                this.client.is_comparing_variants(),
-                            ) != Some(RightDockTab::Chat)
-                        {
-                            // The chat is open behind the edit tab: bring it forward first.
-                            this.client.right_dock_tab = RightDockTab::Chat;
-                        } else {
-                            this.client.chat_open = false;
-                            this.persist_studio_settings_now();
-                        }
-                        cx.notify();
-                    });
-                })
-            },
         };
 
         let hud_el = hud::render_floating_hud(&self.client, &theme, &mut self.motion, canvas_w, &hud_cbs);
@@ -4679,16 +4756,6 @@ impl Render for StudioView {
                         }
                         this.persist_studio_settings_now();
                         this.schedule_studio_state_save(200);
-                        cx.notify();
-                    });
-                })
-            },
-            on_close: {
-                let vh = view_handle.clone();
-                Rc::new(move |window, cx| {
-                    vh.update(cx, |this, cx| {
-                        window.focus(&this.focus_handle);
-                        this.select_node(None, None, None);
                         cx.notify();
                     });
                 })
@@ -4713,6 +4780,7 @@ impl Render for StudioView {
                         this.style_search_draft.clear();
                         this.style_search_query.clear();
                         this.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                        this.close_trigger_target_menu(cx);
                         this.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
                         cx.notify();
                     });
@@ -4777,6 +4845,24 @@ impl Render for StudioView {
                             this.style_search_draft.clear();
                             this.style_search_query.clear();
                             this.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_trigger_target_menu: {
+                let vh = view_handle.clone();
+                Rc::new(move |key, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.inspector_ui.toggle_trigger_target_menu(&key);
+                        if this.inspector_ui.trigger_target_menu_open_key.as_deref()
+                            == Some(key.as_str())
+                        {
+                            let handle =
+                                this.trigger_target_search_input.read(cx).focus_handle(cx);
+                            window.focus(&handle);
+                        } else {
+                            this.clear_trigger_target_search(cx);
                         }
                         cx.notify();
                     });
@@ -5072,8 +5158,6 @@ impl Render for StudioView {
                     vh.update(cx, |this, cx| {
                         if this.client.chat_presentation == InspectorPresentation::SidePanel {
                             this.open_chat_docked();
-                        } else {
-                            this.client.chat_open = true;
                         }
                         this.client.ai_settings_open = true;
                         this.client.right_dock_tab = RightDockTab::Chat;
@@ -5098,6 +5182,8 @@ impl Render for StudioView {
             icon_search_query: &self.icon_search_query,
             style_search_input: &self.style_search_input,
             style_search_query: &self.style_search_query,
+            trigger_target_search_input: &self.trigger_target_search_input,
+            trigger_target_search_query: &self.trigger_target_search_query,
         };
 
         // Build Canvas Column (inset inside fixed window size alongside any docked side panels)
@@ -5117,6 +5203,7 @@ impl Render for StudioView {
                     this.style_search_draft.clear();
                     this.style_search_query.clear();
                     this.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                    this.close_trigger_target_menu(cx);
                     this.finish_inline_text_edit(cx);
                     window.focus(&this.focus_handle);
                     cx.notify();
@@ -5193,9 +5280,7 @@ impl Render for StudioView {
 
         // In-App AI Chat Panel: draggable floating Popover OR right-docked tabbed Side Panel
         let mut chat_dock_el: Option<gpui::AnyElement> = None;
-        if self.client.chat_open
-            && (chat_popover_visible || active_right_dock_tab == Some(RightDockTab::Chat))
-        {
+        if chat_popover_visible || active_right_dock_tab == Some(RightDockTab::Chat) {
             let chat_w = if chat_popover_visible {
                 chat_panel::CHAT_PANEL_WIDTH.min((canvas_w - 24.0).max(220.0))
             } else {
@@ -5203,22 +5288,6 @@ impl Render for StudioView {
             };
             let chat_h = (canvas_h - 66.0).clamp(280.0, 560.0);
             let chat_cbs = ChatPanelCallbacks {
-                on_close: {
-                    let vh = view_handle.clone();
-                    Rc::new(move |_w, cx| {
-                        vh.update(cx, |this, cx| {
-                            this.flush_pending_ai_settings_save(cx);
-                            this.clear_api_key_draft_input(cx);
-                            this.client.chat_open = false;
-                            this.client.ai_settings_open = false;
-                            if this.client.right_dock_tab == RightDockTab::Chat {
-                                this.client.right_dock_tab = RightDockTab::Edit;
-                            }
-                            this.persist_studio_settings_now();
-                            cx.notify();
-                        });
-                    })
-                },
                 on_toggle_presentation: {
                     let vh = view_handle.clone();
                     Rc::new(move |_w, cx| {
@@ -5618,11 +5687,17 @@ impl Render for StudioView {
                     while let Some(node) = stack.pop() {
                         let props = self.client.effective_props(node);
                         if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
-                            let start = self
-                                .animation_node_starts
-                                .get(&node.id)
-                                .copied()
-                                .unwrap_or(self.animation_now_ms);
+                            let triggered = props.contains_key("animate-on");
+                            let start = match self.animation_node_starts.get(&node.id).copied() {
+                                Some(start) => start,
+                                None if triggered => {
+                                    for child in &node.children {
+                                        stack.push(child);
+                                    }
+                                    continue;
+                                }
+                                None => self.animation_now_ms,
+                            };
                             let elapsed = (self.animation_now_ms - start).max(0.0) as f32;
                             if !spec.evaluate(elapsed).finished {
                                 active = true;
@@ -5653,7 +5728,8 @@ impl Drop for StudioView {
 
 #[cfg(test)]
 mod tests {
-    use super::inline_text_edit_target_is_valid;
+    use super::{collect_animation_targets, inline_text_edit_target_is_valid};
+    use crate::backend::StudioClientState;
 
     #[test]
     fn inline_text_edit_stays_open_after_edit_mode_ends() {
@@ -5683,5 +5759,38 @@ mod tests {
             true,
             "title"
         ));
+    }
+
+    #[test]
+    fn animation_triggers_match_static_and_loop_source_nodes() {
+        let source = r#"(app MotionTriggerTest
+  (record Row (id :int))
+  (screen Home
+    (state rows (list Row) [(Row :id 1) (Row :id 2)])
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse)
+        (for :id "list" [row rows] :key (. row id)
+          (button :id "row_btn" :label "Row" :animate :fade-in))))))"#;
+        let app = refinel_core::parse_app(source).expect("parse motion trigger app");
+        let snapshot = refinel_core::Runtime::new(app)
+            .expect("runtime init")
+            .snapshot();
+        let mut client = StudioClientState::new("ws://localhost:4190/ws".to_string(), true);
+        client.snapshot = Some(snapshot);
+        let tree = &client.snapshot.as_ref().unwrap().tree;
+
+        let mut card_targets = Vec::new();
+        collect_animation_targets(tree, "card", &client, &mut card_targets);
+        assert_eq!(card_targets, vec!["card".to_string()]);
+
+        let mut row_targets = Vec::new();
+        collect_animation_targets(tree, "row_btn", &client, &mut row_targets);
+        assert_eq!(row_targets.len(), 2);
+        assert!(row_targets.iter().all(|id| id.starts_with("row_btn#")));
+
+        let mut missing_targets = Vec::new();
+        collect_animation_targets(tree, "missing", &client, &mut missing_targets);
+        assert!(missing_targets.is_empty());
     }
 }

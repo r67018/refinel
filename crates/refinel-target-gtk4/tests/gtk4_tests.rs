@@ -1,6 +1,26 @@
 use refinel_core::{CompileError, TargetCompiler, TargetId, parse_app};
 use refinel_target_gtk4::{Gtk4Compiler, compile_gtk4};
 
+const BORDER_RFL: &str = r##"(app BorderApp
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :stroke :light "#0F172A" :dark "#F8FAFC")
+    (space :thin 2)
+    (radius :md 10))
+  (screen Home
+    (state memo :string "")
+    (state items (list :int) [1 2])
+    (view
+      (vstack :id "root" :padding 16 :border 1 :border-color :color/stroke
+        (box :id "card" :border :space/thin :border-color :color/stroke :radius :radius/md :bg :color/surface
+          (text :id "label" :value "Framed" :border 2 :radius 6 :border-color "#FF0000"))
+        (button :id "ok" :label "OK" :border 1)
+        (text-field :id "memo" :bind memo :placeholder "Memo" :border :space/thin)
+        (for :id "rows" [item items]
+          (box :id "row" :border 2
+            (text :id "row_label" :value (str item) :border 1 :border-color "#00FF00")))))))
+"##;
+
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
     (use clipboard/copy))
@@ -139,6 +159,61 @@ fn omits_capabilities_file_when_none_declared() {
     let main_rs = &bundle.files["main.rs"];
     assert!(!main_rs.contains("use crate::capabilities;"));
     assert!(main_rs.contains(".set_wrap(true);"));
+}
+
+#[test]
+fn gtk4_maps_text_wrap_modes_for_static_and_dynamic_text() {
+    let source = r##"
+(app WrapGtk
+  (record Row (id :int) (title :string))
+  (screen Home
+    (state rows (list Row) [(Row :id 1 :title "Dynamic long label")])
+    (view
+      (vstack :id "root" :width 200 :gap 8
+        (text :id "wrapped" :value "Wrap this long label" :width 120 :wrap :wrap)
+        (text :id "single" :value "No wrap" :width 120 :wrap :nowrap)
+        (text :id "clamped" :value "Truncate this label" :width 120 :wrap :ellipsis)
+        (text :id "legacy" :value "Bool alias" :width 120 :wrap false)
+        (for :id "rows_loop" [row rows] :key (. row id)
+          (text :id "row_text" :value (. row title) :width 120 :wrap :ellipsis))))))
+"##;
+    let app = parse_app(source).expect("parse");
+    let bundle = compile_gtk4(&app).expect("compile");
+    let home = &bundle.files["home.rs"];
+
+    let label_block = |name: &str| {
+        let needle = format!("let label_{name} = gtk4::Label::new");
+        let start = home
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing label {name}"));
+        let rest = &home[start..];
+        let end = rest.find(".set_widget_name").unwrap_or(rest.len());
+        &rest[..end]
+    };
+
+    assert!(label_block("wrapped").contains(".set_wrap(true);"));
+    assert!(!label_block("wrapped").contains(".set_ellipsize"));
+    assert!(label_block("single").contains(".set_wrap(false);"));
+    assert!(!label_block("single").contains(".set_ellipsize"));
+    let clamped = label_block("clamped");
+    assert!(clamped.contains(".set_wrap(false);"));
+    assert!(clamped.contains(".set_ellipsize(gtk4::pango::EllipsizeMode::End);"));
+    assert!(label_block("legacy").contains(".set_wrap(false);"));
+
+    // For-loop text goes through the dynamic builder and keeps the same wrap behavior.
+    assert!(home.contains("let label_row_text = gtk4::Label::new"));
+    let row_start = home
+        .find("let label_row_text = gtk4::Label::new")
+        .expect("row label");
+    let row_block = &home[row_start..];
+    let row_end = row_block
+        .find(".set_widget_name")
+        .unwrap_or(row_block.len());
+    let row_block = &row_block[..row_end];
+    assert!(row_block.contains(".set_wrap(false);"));
+    assert!(row_block.contains(".set_ellipsize(gtk4::pango::EllipsizeMode::End);"));
+
+    assert_gtk4_bundle_compiles_with_rustc("text_wrap", &bundle, &["home"]);
 }
 
 #[test]
@@ -759,6 +834,7 @@ pub mod prelude {
     pub trait WidgetExt {
         fn set_widget_name(&self, _: &str) {}
         fn add_css_class(&self, _: &str) {}
+        fn remove_css_class(&self, _: &str) {}
         fn set_hexpand(&self, _: bool) {}
         fn set_vexpand(&self, _: bool) {}
         fn set_halign(&self, _: Align) {}
@@ -794,6 +870,7 @@ impl Label {
     pub fn new(_: Option<&str>) -> Self { Self }
     pub fn set_text(&self, _: &str) {}
     pub fn set_wrap(&self, _: bool) {}
+    pub fn set_ellipsize(&self, _: pango::EllipsizeMode) {}
     pub fn set_xalign(&self, _: f32) {}
     pub fn set_justify(&self, _: Justification) {}
 }
@@ -829,12 +906,16 @@ pub mod gdk {
         pub fn beep(&self) {}
     }
 }
+pub mod pango {
+    pub enum EllipsizeMode { End }
+}
 pub mod glib {
     pub struct MainContext;
     impl MainContext {
         pub fn default() -> Self { Self }
         pub fn spawn_local<F: std::future::Future<Output = ()> + 'static>(&self, _: F) {}
     }
+    pub fn idle_add_local_once<F: FnOnce() + 'static>(_f: F) {}
 }
 "##;
 
@@ -998,6 +1079,7 @@ pub mod prelude {
     pub trait WidgetExt {
         fn set_widget_name(&self, _: &str) {}
         fn add_css_class(&self, _: &str) {}
+        fn remove_css_class(&self, _: &str) {}
         fn set_hexpand(&self, _: bool) {}
         fn set_vexpand(&self, _: bool) {}
         fn set_halign(&self, _: Align) {}
@@ -1042,6 +1124,7 @@ impl Label {
     pub fn new(_: Option<&str>) -> Self { Self }
     pub fn set_text(&self, _: &str) {}
     pub fn set_wrap(&self, _: bool) {}
+    pub fn set_ellipsize(&self, _: pango::EllipsizeMode) {}
     pub fn set_xalign(&self, _: f32) {}
     pub fn set_justify(&self, _: Justification) {}
 }
@@ -1084,6 +1167,9 @@ pub mod gdk {
         pub fn from_bytes(_: &super::glib::Bytes) -> Result<Self, ()> { Ok(Self) }
     }
 }
+pub mod pango {
+    pub enum EllipsizeMode { End }
+}
 pub mod glib {
     pub struct Bytes;
     impl Bytes {
@@ -1094,6 +1180,7 @@ pub mod glib {
         pub fn default() -> Self { Self }
         pub fn spawn_local<F: std::future::Future<Output = ()> + 'static>(&self, _: F) {}
     }
+    pub fn idle_add_local_once<F: FnOnce() + 'static>(_f: F) {}
 }
 "##;
 
@@ -1701,4 +1788,176 @@ fn named_styles_apply_to_gtk4_views() {
     assert!(css.contains("font-size: 12px"));
     assert!(css.contains("font-size: 18px"));
     assert!(css.contains("font-family: \"Georgia\", sans-serif"));
+}
+
+#[test]
+fn compiles_borders_and_border_colors() {
+    let app = parse_app(BORDER_RFL).expect("parse");
+    let bundle = compile_gtk4(&app).expect("compile");
+    let css = &bundle.files["style.css"];
+
+    assert!(css.contains("@define-color refinel_default_border #0F172A;"));
+    assert!(css.contains("@define-color refinel_default_border #F8FAFC;"));
+    assert!(css.contains(".refinel-node-root {"));
+    assert!(css.contains("border: 1px solid @refinel_color_stroke;"));
+    assert!(css.contains(".refinel-node-card {"));
+    assert!(css.contains("border: 2px solid @refinel_color_stroke;"));
+    assert!(css.contains(".refinel-node-label {"));
+    assert!(css.contains("border: 2px solid #FF0000;"));
+    assert!(css.contains(".refinel-node-ok {"));
+    assert!(css.contains("border: 1px solid @refinel_default_border;"));
+    assert!(css.contains(".refinel-node-memo {"));
+    let memo_rule = gtk_css_rule(css, ".refinel-node-memo");
+    assert!(memo_rule.contains("border: 2px solid @refinel_default_border;"));
+    assert!(css.contains(".refinel-node-row {"));
+    assert!(css.contains("border: 2px solid @refinel_default_border;"));
+    assert!(css.contains(".refinel-node-row-label {"));
+    assert!(css.contains("border: 1px solid #00FF00;"));
+}
+
+#[test]
+fn compiles_actions_that_replay_gtk4_animations() {
+    let source = r##"(app AnimateActionGtk
+  (screen Home
+    (state count :int 0)
+    (action bump []
+      (do
+        (set! count (+ count 1))
+        (animate "card")))
+    (view
+      (vstack :id "root"
+        (text :id "label" :value (str count))
+        (box :id "card" :animate :pulse)
+        (button :id "cta" :label (str "Go " count) :animate :fade-in
+                :on-tap (call bump))))))
+"##;
+    let app = parse_app(source).expect("parse animate action app");
+    let bundle = compile_gtk4(&app).expect("compile gtk4 animate action app");
+    let home = &bundle.files["home.rs"];
+
+    assert!(
+        home.contains("type RefinelMotionTarget = (&'static str, gtk4::Widget, &'static str);")
+    );
+    assert!(home.contains("fn refinel_restart_animation(widget: &gtk4::Widget, css_class: &str)"));
+    assert!(home.contains("fn refinel_flush_animations("));
+    assert!(home.contains(
+        "let motion_targets: Rc<RefCell<Vec<RefinelMotionTarget>>> = Rc::new(RefCell::new(Vec::new()));"
+    ));
+    assert!(home.contains(
+        "let pending_animations: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));"
+    ));
+    assert!(home.contains(
+        "fn action_bump(state: &Rc<RefCell<HomeState>>, sync_ui: &Rc<dyn Fn()>, animations: &Rc<RefCell<Vec<String>>>)"
+    ));
+    assert!(home.contains("animations.borrow_mut().push(String::from(\"card\"));"));
+    assert!(home.contains("motion_targets.borrow_mut().push((\"card\","));
+    assert!(home.contains("\"refinel-node-card\"));"));
+    assert!(home.contains("motion_targets.borrow_mut().push((\"cta\","));
+    assert!(home.contains("refinel_flush_animations(&motion_targets, &pending_animations);"));
+    assert!(home.contains("action_bump(&state, &sync_ui, &animations);"));
+    assert!(home.contains("gtk4::glib::idle_add_local_once"));
+
+    assert_gtk4_bundle_compiles_with_rustc("animate_actions", &bundle, &["home"]);
+}
+
+const SHADOW_RFL: &str = r##"(app ShadowApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (state depth :int 20)
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md
+        (box :id "card" :padding :space/md :bg :color/surface :radius :radius/md :shadow 35
+          (text :id "label" :value "Hello" :shadow 0))
+        (button :id "btn" :label "Go" :bg :color/surface :shadow (+ depth 10))))))
+"##;
+
+#[test]
+fn compiles_shadow_strength_to_gtk_css() {
+    let app = parse_app(SHADOW_RFL).unwrap();
+    let bundle = compile_gtk4(&app).expect("compile gtk4 with shadow");
+    let css = &bundle.files["style.css"];
+    assert!(
+        css.contains("box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);"),
+        "gtk css missing shadow:\n{css}"
+    );
+    let flat_rule = css
+        .split(".refinel-node-label {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .unwrap_or("");
+    assert!(!flat_rule.contains("box-shadow"), "zero shadow must not emit box-shadow");
+}
+
+#[test]
+fn compiles_declarative_animation_triggers_in_gtk4() {
+    let source = r##"
+(app GtkTriggerApp
+  (screen Home
+    (state memo :string "")
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :tap/press_btn)
+        (text :id "result" :value "Done" :animate :fade-in :animate-on :submit/memo_input)
+        (button :id "press_btn" :label "Press")
+        (text-field :id "memo_input" :placeholder "Memo" :bind memo)))))
+"##;
+    let app = parse_app(source).expect("parse gtk trigger app");
+    let bundle = compile_gtk4(&app).expect("compile gtk trigger app");
+
+    let css = &bundle.files["style.css"];
+    let base_card = css
+        .split(".refinel-node-card {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("card base rule");
+    assert!(
+        !base_card.contains("animation-name"),
+        "triggered node base rule must not start animation:\n{css}"
+    );
+    let active_card = css
+        .split(".refinel-node-card.refinel-animation-active {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("card active animation rule");
+    assert!(active_card.contains("animation-name: refinel-pulse;"), "active rule:\n{css}");
+
+    let home = &bundle.files["home.rs"];
+    assert!(home.contains("motion_targets.borrow_mut().push((\"card\","));
+    assert!(home.contains("\"refinel-animation-active\"));"));
+    assert!(home.contains(".connect_clicked(move |_| {"), "trigger-only button handler missing:\n{home}");
+    assert!(home.contains("animations.borrow_mut().push(\"card\".to_string());"));
+    assert!(home.contains(".connect_activate(move |_| {"), "trigger-only entry handler missing:\n{home}");
+    assert!(home.contains("animations.borrow_mut().push(\"result\".to_string());"));
+
+    assert_gtk4_bundle_compiles_with_rustc("declarative_animation_triggers", &bundle, &["home"]);
+}
+
+#[test]
+fn compiles_dynamic_loop_declarative_animation_triggers_in_gtk4() {
+    let source = r##"
+(app GtkDynamicTriggerApp
+  (record Item
+    (id :int)
+    (lbl :string))
+  (screen Home
+    (state items (list Item) [(Item :id 1 :lbl "Alpha") (Item :id 2 :lbl "Beta")])
+    (view
+      (vstack :id "root"
+        (for :id "rows" [item items] :key (. item id)
+          (hstack :id "row"
+            (box :id "row_card" :animate :fade-in :animate-on :tap/press_row
+              (text :id "row_label" :value (. item lbl)))
+            (button :id "press_row" :label "Press")))))))
+"##;
+    let app = parse_app(source).expect("parse gtk dynamic trigger app");
+    let bundle = compile_gtk4(&app).expect("compile gtk dynamic trigger app");
+    let home = &bundle.files["home.rs"];
+    assert!(home.contains("animations.borrow_mut().push(\"row_card\".to_string());"));
+    assert!(home.contains("motion_targets.borrow_mut().push((\"row_card\","));
+    assert!(home.contains("\"refinel-animation-active\"));"));
+    assert_gtk4_bundle_compiles_with_rustc("dynamic_triggers", &bundle, &["home"]);
 }

@@ -446,6 +446,12 @@ pub fn render_stmt(stmt: &StmtSpec, indent: usize) -> Result<String, String> {
             render_expr(value)?
         )),
         StmtSpec::Await { expr } => Ok(format!("(await {})", render_expr(expr)?)),
+        StmtSpec::Animate { node_id } => {
+            if node_id.trim().is_empty() {
+                return Err("animate statement requires a non-empty node id".to_string());
+            }
+            Ok(format!("(animate {})", escape_string(node_id)))
+        }
         StmtSpec::If {
             cond,
             then_branch,

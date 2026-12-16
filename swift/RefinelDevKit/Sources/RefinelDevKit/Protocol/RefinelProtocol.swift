@@ -628,6 +628,7 @@ public struct RenderDiff: Codable, Sendable, Equatable {
     public let tokens: TokensSnapshot?
     public let nodePatches: [NodePatch]
     public let fullTree: RenderNode?
+    public let animations: [String]
 
     private enum CodingKeys: String, CodingKey {
         case revision
@@ -636,6 +637,18 @@ public struct RenderDiff: Codable, Sendable, Equatable {
         case tokens
         case nodePatches = "node_patches"
         case fullTree = "full_tree"
+        case animations
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try container.decode(UInt64.self, forKey: .revision)
+        stateChanges = try container.decode([String: RuntimeValue].self, forKey: .stateChanges)
+        tokensChanged = try container.decode(Bool.self, forKey: .tokensChanged)
+        tokens = try container.decodeIfPresent(TokensSnapshot.self, forKey: .tokens)
+        nodePatches = try container.decode([NodePatch].self, forKey: .nodePatches)
+        fullTree = try container.decodeIfPresent(RenderNode.self, forKey: .fullTree)
+        animations = try container.decodeIfPresent([String].self, forKey: .animations) ?? []
     }
 
     public init(
@@ -644,7 +657,8 @@ public struct RenderDiff: Codable, Sendable, Equatable {
         tokensChanged: Bool = false,
         tokens: TokensSnapshot? = nil,
         nodePatches: [NodePatch] = [],
-        fullTree: RenderNode? = nil
+        fullTree: RenderNode? = nil,
+        animations: [String] = []
     ) {
         self.revision = revision
         self.stateChanges = stateChanges
@@ -652,6 +666,7 @@ public struct RenderDiff: Codable, Sendable, Equatable {
         self.tokens = tokens
         self.nodePatches = nodePatches
         self.fullTree = fullTree
+        self.animations = animations
     }
 }
 
@@ -1121,6 +1136,7 @@ public enum ServerMessage: Codable, Sendable, Equatable {
 
 public enum ClientMessage: Codable, Sendable, Equatable {
     case invokeAction(action: String, args: [RuntimeValue])
+    case invokeEvent(event: String, sourceId: String)
     case setState(name: String, value: RuntimeValue)
     case selectNode(nodeId: String?, property: String?, aiRequest: String?)
     case commitEdit(ops: [RewriteOp])
@@ -1140,6 +1156,8 @@ public enum ClientMessage: Codable, Sendable, Equatable {
         case type
         case action
         case args
+        case event
+        case sourceId = "source_id"
         case name
         case nodeId = "node_id"
         case property
@@ -1165,6 +1183,11 @@ public enum ClientMessage: Codable, Sendable, Equatable {
             self = .invokeAction(
                 action: try container.decode(String.self, forKey: .action),
                 args: try container.decodeIfPresent([RuntimeValue].self, forKey: .args) ?? []
+            )
+        case "invoke_event":
+            self = .invokeEvent(
+                event: try container.decode(String.self, forKey: .event),
+                sourceId: try container.decode(String.self, forKey: .sourceId)
             )
         case "set_state":
             self = .setState(
@@ -1235,6 +1258,10 @@ public enum ClientMessage: Codable, Sendable, Equatable {
             try container.encode("invoke_action", forKey: .type)
             try container.encode(action, forKey: .action)
             try container.encode(args, forKey: .args)
+        case .invokeEvent(let event, let sourceId):
+            try container.encode("invoke_event", forKey: .type)
+            try container.encode(event, forKey: .event)
+            try container.encode(sourceId, forKey: .sourceId)
         case .setState(let name, let value):
             try container.encode("set_state", forKey: .type)
             try container.encode(name, forKey: .name)

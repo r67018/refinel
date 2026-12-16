@@ -5,6 +5,26 @@ use refinel_target_winui3::{WinUi3Compiler, compile_winui3};
 
 const TASKS_EXAMPLE_RFL: &str = include_str!("../../../examples/tasks.rfl");
 
+const BORDER_RFL: &str = r##"(app BorderApp
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :stroke :light "#0F172A" :dark "#F8FAFC")
+    (space :thin 2)
+    (radius :md 10))
+  (screen Home
+    (state memo :string "")
+    (state items (list :int) [1 2])
+    (view
+      (vstack :id "root" :padding 16 :border 1 :border-color :color/stroke
+        (box :id "card" :border :space/thin :border-color :color/stroke :radius :radius/md :bg :color/surface
+          (text :id "label" :value "Framed" :border 2 :radius 6 :border-color "#FF0000"))
+        (button :id "ok" :label "OK" :border 1)
+        (text-field :id "memo" :bind memo :placeholder "Memo" :border :space/thin)
+        (for :id "rows" [item items]
+          (box :id "row" :border 2
+            (text :id "row_label" :value (str item) :border 1 :border-color "#00FF00")))))))
+"##;
+
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
     (use clipboard/copy))
@@ -95,7 +115,8 @@ fn compiles_counter_example_to_unstyled_winui3() {
     assert!(xaml.contains("<ControlTemplate TargetType=\"Button\">"));
     assert!(xaml.contains("<ControlTemplate TargetType=\"TextBox\">"));
     assert!(xaml.contains("PlaceholderTextContentPresenter"));
-    assert!(xaml.contains("BorderThickness=\"0\""));
+    assert!(xaml.contains("Property=\"BorderThickness\" Value=\"0\""));
+    assert!(xaml.contains("BorderThickness=\"{TemplateBinding BorderThickness}\""));
 
     // Theme dictionaries for light & dark colors
     assert!(xaml.contains("<ResourceDictionary x:Key=\"Light\">"));
@@ -1273,4 +1294,240 @@ fn named_styles_apply_to_winui3_views() {
     assert!(xaml.contains("FontSize=\"12\""));
     assert!(xaml.contains("FontSize=\"18\""));
     assert!(xaml.contains("FontFamily=\"Georgia\""));
+}
+
+#[test]
+fn winui3_maps_text_wrap_modes_for_static_and_dynamic_text() {
+    let src = r##"(app WrapWinUi
+  (record Row (id :int) (title :string))
+  (screen Home
+    (state rows (list Row) [(Row :id 1 :title "Dynamic long label")])
+    (view
+      (vstack :id "root"
+        (text :id "wrapped" :value "Wrap this long label" :wrap :wrap)
+        (text :id "single" :value "No wrap" :wrap :nowrap)
+        (text :id "clamped" :value "Truncate this label" :wrap :ellipsis)
+        (text :id "legacy" :value "Bool alias" :wrap false)
+        (for :id "rows_loop" [row rows] :key (. row id)
+          (text :id "row_text" :value (. row title) :wrap :ellipsis))))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_winui3(&app).expect("compile");
+    let xaml = &bundle.files["HomePage.xaml"];
+    let cs = &bundle.files["HomePage.xaml.cs"];
+
+    let xaml_block = |id: &str| {
+        let needle = format!("<TextBlock x:Name=\"{id}\"");
+        let start = xaml
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing static TextBlock {id}"));
+        let end = xaml[start..].find("/>").expect("self closing TextBlock") + start;
+        &xaml[start..=end]
+    };
+
+    let wrapped = xaml_block("wrapped");
+    assert!(wrapped.contains("TextWrapping=\"Wrap\""));
+    assert!(!wrapped.contains("TextTrimming"));
+
+    let single = xaml_block("single");
+    assert!(single.contains("TextWrapping=\"NoWrap\""));
+    assert!(!single.contains("TextTrimming"));
+
+    let clamped = xaml_block("clamped");
+    assert!(clamped.contains("TextWrapping=\"NoWrap\""));
+    assert!(clamped.contains("TextTrimming=\"CharacterEllipsis\""));
+
+    let legacy = xaml_block("legacy");
+    assert!(legacy.contains("TextWrapping=\"NoWrap\""));
+
+    assert!(cs.contains("TextWrapping = TextWrapping.NoWrap,"));
+    assert!(cs.contains("TextTrimming = TextTrimming.CharacterEllipsis,"));
+}
+
+#[test]
+fn compiles_borders_and_border_colors() {
+    let app = parse_app(BORDER_RFL).expect("parse");
+    let bundle = compile_winui3(&app).expect("compile");
+    let xaml = &bundle.files["HomePage.xaml"];
+    let cs = &bundle.files["HomePage.xaml.cs"];
+
+    assert!(xaml.contains(
+        "x:Key=\"RefinelDefaultBorderBrush\" Color=\"#0F172A\""
+    ));
+    assert!(xaml.contains(
+        "x:Key=\"RefinelDefaultBorderBrush\" Color=\"#F8FAFC\""
+    ));
+    assert_eq!(
+        xaml.matches("BorderThickness=\"{TemplateBinding BorderThickness}\"")
+            .count(),
+        2
+    );
+
+    let root_line = xaml
+        .lines()
+        .find(|line| line.contains("x:Name=\"root\""))
+        .expect("root line");
+    assert!(root_line.contains("BorderThickness=\"1\""));
+    assert!(root_line.contains("BorderBrush=\"{ThemeResource RefinelColorStrokeBrush}\""));
+
+    let card_line = xaml
+        .lines()
+        .find(|line| line.contains("x:Name=\"card\""))
+        .expect("card line");
+    assert!(card_line.contains("BorderThickness=\"2\""));
+    assert!(card_line.contains("BorderBrush=\"{ThemeResource RefinelColorStrokeBrush}\""));
+
+    let label_line = xaml
+        .lines()
+        .find(|line| line.contains("x:Name=\"label_container\""))
+        .expect("label wrapper line");
+    assert!(label_line.contains("BorderThickness=\"2\""));
+    assert!(label_line.contains("BorderBrush=\"#FF0000\""));
+
+    let ok_line = xaml
+        .lines()
+        .find(|line| line.contains("x:Name=\"ok\""))
+        .expect("button line");
+    assert!(ok_line.contains("BorderThickness=\"1\""));
+    assert!(ok_line.contains("BorderBrush=\"{ThemeResource RefinelDefaultBorderBrush}\""));
+
+    let memo_line = xaml
+        .lines()
+        .find(|line| line.contains("x:Name=\"memo\""))
+        .expect("text field line");
+    assert!(memo_line.contains("BorderThickness=\"2\""));
+    assert!(memo_line.contains("BorderBrush=\"{ThemeResource RefinelDefaultBorderBrush}\""));
+
+    assert!(cs.contains("BorderThickness = new Thickness(2)"));
+    assert!(cs.contains("BorderBrush = RefinelTokens.DynamicBrush(\"#0F172A\", \"#F8FAFC\")"));
+    assert!(cs.contains("BorderBrush = RefinelTokens.HexBrush(\"#00FF00\")"));
+}
+
+#[test]
+fn compiles_actions_that_replay_static_and_dynamic_animations() {
+    let source = r##"
+(app AnimateActionWinUi
+  (record Row (id :int) (label :string))
+  (screen Home
+    (state count :int 0)
+    (state rows (list Row) [(Row :id 1 :label "A")])
+    (action bump []
+      (do
+        (set! count (+ count 1))
+        (animate "card")
+        (animate "row_btn")))
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse)
+        (for :id "row_list" [row rows] :key (. row id)
+          (button :id "row_btn" :label (. row label) :animate :fade-in
+                  :on-tap (call bump)))
+        (button :id "cta" :label (str "Go " count) :animate :fade-in
+                :on-tap (call bump))))))
+"##;
+    let app = parse_app(source).expect("parse animate action app");
+    let bundle = compile_winui3(&app).expect("compile winui animate action app");
+
+    let helper = &bundle.files["RefinelAnimation.cs"];
+    assert!(helper.contains(
+        "public static void Replay(FrameworkElement element, RefinelAnimationSpec spec)"
+    ));
+    assert!(helper.contains("PlayInternal(element, spec, true);"));
+    assert!(helper.contains("PlayInternal(element, spec, false);"));
+
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    assert!(cs.contains("using System.Collections.Generic;"));
+    assert!(cs.contains(
+        "private readonly Dictionary<string, RefinelAnimationSpec> __refinelMotionSpecs = new();"
+    ));
+    assert!(cs.contains("private void RegisterRefinelMotion(string nodeId, FrameworkElement element, RefinelAnimationSpec spec, bool playOnAppear)"));
+    assert!(cs.contains("private void ReplayRefinelMotion(string nodeId)"));
+    assert!(cs.contains("private void FlushRefinelAnimations()"));
+    assert!(cs.contains("RegisterRefinelMotion(\"card\", card, _animCard, true);"));
+    assert!(cs.contains("RegisterRefinelMotion(\"cta\", cta, _animCta, true);"));
+    assert!(cs.contains("RegisterRefinelMotion(\"row_btn\","));
+    assert!(cs.contains("__refinelPendingAnimations.Add(\"card\");"));
+    assert!(cs.contains("__refinelPendingAnimations.Add(\"row_btn\");"));
+    assert!(cs.contains("RefinelAnimation.Replay(element, spec);"));
+    let action_start = cs
+        .find("private void Bump()")
+        .expect("bump action method emitted");
+    let action_body = &cs[action_start..];
+    let update_idx = action_body.find("UpdateUi();").expect("UpdateUi call");
+    let flush_idx = action_body
+        .find("FlushRefinelAnimations();")
+        .expect("FlushRefinelAnimations call");
+    assert!(update_idx < flush_idx);
+}
+
+const SHADOW_RFL: &str = r##"(app ShadowApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (state depth :int 20)
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md
+        (box :id "card" :padding :space/md :bg :color/surface :radius :radius/md :shadow 35
+          (text :id "label" :value "Hello" :shadow 0))
+        (button :id "btn" :label "Go" :bg :color/surface :shadow (+ depth 10))))))
+"##;
+
+#[test]
+fn compiles_shadow_strength_with_refinel_shadow_helper() {
+    let app = parse_app(SHADOW_RFL).unwrap();
+    let bundle = compile_winui3(&app).expect("compile winui3 with shadow");
+    let shadow = bundle
+        .files
+        .get("RefinelShadow.cs")
+        .expect("RefinelShadow.cs emitted when shadow used");
+    assert!(shadow.contains("CreateDropShadow"));
+    assert!(shadow.contains("shadow.Opacity = (float)alpha;"));
+    assert!(shadow.contains("shadow.BlurRadius = 12f;"));
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    assert!(
+        cs.contains("RefinelShadow.Apply(card, 35);"),
+        "winui3 missing static shadow call:\n{cs}"
+    );
+    assert!(
+        cs.contains("RefinelShadow.Apply(btn,"),
+        "winui3 missing dynamic shadow call:\n{cs}"
+    );
+}
+
+#[test]
+fn compiles_declarative_animation_triggers_in_winui3() {
+    let source = r##"
+(app WinUiTriggerApp
+  (screen Home
+    (state memo :string "")
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :tap/press_btn)
+        (text :id "result" :value "Done" :animate :fade-in :animate-on :submit/memo_input)
+        (button :id "press_btn" :label "Press")
+        (text-field :id "memo_input" :placeholder "Memo" :bind memo)))))
+"##;
+    let app = parse_app(source).expect("parse winui trigger app");
+    let bundle = compile_winui3(&app).expect("compile winui trigger app");
+
+    let helper = &bundle.files["RefinelAnimation.cs"];
+    assert!(helper.contains("public static void Rest(FrameworkElement element, RefinelAnimationSpec spec)"));
+    assert!(helper.contains("element.Opacity = Math.Max(0.0, Math.Min(1.0, last.Opacity));"));
+
+    let xaml = &bundle.files["HomePage.xaml"];
+    assert!(xaml.contains("Click=\"OnPressBtnClick\""), "trigger-only button should have Click:\n{xaml}");
+    assert!(xaml.contains("KeyDown=\"OnMemoInputKeyDown\""), "trigger-only textbox should have KeyDown:\n{xaml}");
+
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    assert!(cs.contains("RegisterRefinelMotion(string nodeId, FrameworkElement element, RefinelAnimationSpec spec, bool playOnAppear)"));
+    assert!(cs.contains("if (playOnAppear) RefinelAnimation.Play(element, spec); else RefinelAnimation.Rest(element, spec);"));
+    assert!(cs.contains("RegisterRefinelMotion(\"card\", card, _animCard, false);"));
+    assert!(cs.contains("RegisterRefinelMotion(\"result\", result, _animResult, false);"));
+    assert!(cs.contains("private void OnPressBtnClick(object sender, RoutedEventArgs e)"));
+    assert!(cs.contains("ReplayRefinelMotion(\"card\");"));
+    assert!(cs.contains("private void OnMemoInputKeyDown(object sender, KeyRoutedEventArgs e)"));
+    assert!(cs.contains("ReplayRefinelMotion(\"result\");"));
 }

@@ -167,6 +167,13 @@ pub fn icon_segmented_control(
         (font_size + 1.5).clamp(11.0, 14.0)
     };
     let item_gap = if compact { 2.5 } else { 4.5 };
+    let max_label_chars = items
+        .iter()
+        .map(|(_, label)| label.chars().count())
+        .max()
+        .unwrap_or(0) as f32;
+    let show_icons =
+        icon_only || seg_w >= max_label_chars * effective_font + icon_size + item_gap + 2.0;
 
     let mut row = div()
         .relative()
@@ -234,8 +241,10 @@ pub fn icon_segmented_control(
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 cb_clone(idx, window, cx);
-            })
-            .child(lucide_icon(icon, icon_size, fg));
+            });
+        if show_icons {
+            seg = seg.child(lucide_icon(icon, icon_size, fg));
+        }
         if !icon_only {
             seg = seg.child(div().whitespace_nowrap().child(label));
         }

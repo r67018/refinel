@@ -1,6 +1,7 @@
 use crate::ast::{
     App, BinaryOp, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue, Screen, Stmt,
-    StyleDef, TokenCategory, Tokens, UnaryOp, ValueType, ViewKind, ViewNode, is_builtin_pure_fn,
+    StyleDef, TextWrap, TokenCategory, Tokens, UnaryOp, ValueType, ViewKind, ViewNode,
+    is_builtin_pure_fn,
 };
 use crate::sexpr::{escape_string, format_number};
 use serde::{Deserialize, Serialize};
@@ -441,6 +442,20 @@ pub enum ResolvedPropValue {
     StateBind { state_name: String, value: String },
 }
 
+impl TextWrap {
+    pub fn from_resolved(value: Option<&ResolvedPropValue>) -> Self {
+        match value {
+            Some(ResolvedPropValue::Keyword { value })
+            | Some(ResolvedPropValue::String { value }) => {
+                Self::from_keyword(value).unwrap_or(Self::Wrap)
+            }
+            Some(ResolvedPropValue::Bool { value: true }) => Self::Wrap,
+            Some(ResolvedPropValue::Bool { value: false }) => Self::NoWrap,
+            _ => Self::Wrap,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PropProvenance {
@@ -515,6 +530,8 @@ pub struct RenderDiff {
     pub tokens: Option<TokensSnapshot>,
     pub node_patches: Vec<NodePatch>,
     pub full_tree: Option<RenderNode>,
+    #[serde(default)]
+    pub animations: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -822,6 +839,7 @@ impl Runtime {
             tokens: tokens_changed.then(|| self.tokens.clone()),
             node_patches,
             full_tree,
+            animations: Vec::new(),
         })
     }
 
@@ -862,6 +880,7 @@ impl Runtime {
         }
 
         let mut working_state = self.state.clone();
+        let mut animations = Vec::new();
         eval_stmt_async(
             &action.body,
             &self.app,
@@ -869,6 +888,7 @@ impl Runtime {
             &mut working_state,
             &locals,
             host,
+            &mut animations,
         )
         .await?;
 
@@ -895,6 +915,36 @@ impl Runtime {
             tokens: None,
             node_patches,
             full_tree,
+            animations,
+        })
+    }
+
+    /// Replays node animations declared with `:animate-on :<event>/<source-id>`.
+    pub fn dispatch_animation_event(
+        &mut self,
+        event: &str,
+        source_id: &str,
+    ) -> Result<RenderDiff, RuntimeError> {
+        let screen = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == self.active_screen)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(self.active_screen.clone()))?;
+        let animations = crate::ast::collect_animation_trigger_targets(
+            &screen.view,
+            event,
+            source_id,
+        );
+        self.revision += 1;
+        Ok(RenderDiff {
+            revision: self.revision,
+            state_changes: BTreeMap::new(),
+            tokens_changed: false,
+            tokens: None,
+            node_patches: Vec::new(),
+            full_tree: None,
+            animations,
         })
     }
 
@@ -945,6 +995,7 @@ impl Runtime {
             tokens: None,
             node_patches,
             full_tree,
+            animations: Vec::new(),
         })
     }
 
@@ -979,6 +1030,7 @@ impl Runtime {
                 tokens: None,
                 node_patches: Vec::new(),
                 full_tree: None,
+                animations: Vec::new(),
             });
         }
 
@@ -1003,6 +1055,7 @@ impl Runtime {
             tokens: None,
             node_patches,
             full_tree,
+            animations: Vec::new(),
         })
     }
 }
@@ -1196,7 +1249,7 @@ fn resolve_prop(
     env: &BTreeMap<String, RuntimeValue>,
     state: &BTreeMap<String, RuntimeValue>,
 ) -> Result<ResolvedProp, RuntimeError> {
-    let is_color_prop = matches!(prop.name.as_str(), "bg" | "color");
+    let is_color_prop = matches!(prop.name.as_str(), "bg" | "color" | "border-color");
 
     let (value, provenance) = match &prop.value {
         PropValue::Literal(lit) => {
@@ -1441,12 +1494,13 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
     state: &'a mut BTreeMap<String, RuntimeValue>,
     locals: &'a BTreeMap<String, RuntimeValue>,
     host: &'a H,
+    animations: &'a mut Vec<String>,
 ) -> Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send + 'a>> {
     Box::pin(async move {
         match stmt {
             Stmt::Do { stmts, .. } => {
                 for s in stmts {
-                    eval_stmt_async(s, app, screen, state, locals, host).await?;
+                    eval_stmt_async(s, app, screen, state, locals, host, &mut *animations).await?;
                 }
                 Ok(())
             }
@@ -1465,6 +1519,10 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
                 let _ = eval_expr_async(expr, app, screen, state, locals, host).await?;
                 Ok(())
             }
+            Stmt::Animate { node_id, .. } => {
+                animations.push(node_id.clone());
+                Ok(())
+            }
             Stmt::If {
                 cond,
                 then_branch,
@@ -1478,9 +1536,18 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
                         RuntimeError::TypeError("if condition must evaluate to :bool".to_string())
                     })?;
                 if c {
-                    eval_stmt_async(then_branch, app, screen, state, locals, host).await
+                    eval_stmt_async(
+                        then_branch,
+                        app,
+                        screen,
+                        state,
+                        locals,
+                        host,
+                        &mut *animations,
+                    )
+                    .await
                 } else if let Some(eb) = else_branch {
-                    eval_stmt_async(eb, app, screen, state, locals, host).await
+                    eval_stmt_async(eb, app, screen, state, locals, host, &mut *animations).await
                 } else {
                     Ok(())
                 }
@@ -1493,7 +1560,16 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
                             .await?;
                     inner_locals.insert(binding.name.clone(), val);
                 }
-                eval_stmt_async(body, app, screen, state, &inner_locals, host).await
+                eval_stmt_async(
+                    body,
+                    app,
+                    screen,
+                    state,
+                    &inner_locals,
+                    host,
+                    &mut *animations,
+                )
+                .await
             }
             Stmt::Match {
                 scrutinee, arms, ..
@@ -1506,8 +1582,16 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
                         if let Some((name, val)) = binding {
                             arm_locals.insert(name, val);
                         }
-                        return eval_stmt_async(&arm.body, app, screen, state, &arm_locals, host)
-                            .await;
+                        return eval_stmt_async(
+                            &arm.body,
+                            app,
+                            screen,
+                            state,
+                            &arm_locals,
+                            host,
+                            &mut *animations,
+                        )
+                        .await;
                     }
                 }
                 Err(RuntimeError::MatchFailure)

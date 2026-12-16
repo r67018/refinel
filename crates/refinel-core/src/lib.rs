@@ -6,6 +6,7 @@ pub mod printer;
 pub mod rewrite;
 pub mod runtime;
 pub mod sexpr;
+pub mod shadow;
 pub mod span;
 pub mod target;
 pub mod verify;
@@ -17,7 +18,10 @@ pub use animation::{
 };
 pub use ast::{
     AlignAnchor, App, AxisAlign, BUILTIN_PURE_FUNCTIONS, EnumDecl, EnumVariant, FnDecl, FnParam,
-    ForLoop, FunctionScope, ParseError, RecordDecl, RecordField, is_builtin_pure_fn, parse_app,
+    ForLoop, FunctionScope, ParseError, RecordDecl, RecordField, TextWrap,
+    collect_animation_trigger_targets, is_builtin_pure_fn, parse_animation_trigger_keyword,
+    parse_app, screen_has_animation_trigger, view_has_animation_trigger,
+    view_has_animation_trigger_event,
 };
 pub use icons::{
     IconEntry, IconShape, canonical_icon_name, expand_icon_path, is_known_icon, known_icons,
@@ -32,6 +36,9 @@ pub use runtime::{
     http_request_failed_result,
 };
 pub use sexpr::{SExpr, SExprKind, parse_sexpr};
+pub use shadow::{
+    SHADOW_BLUR_RADIUS, SHADOW_MAX_STRENGTH, SHADOW_OFFSET_Y, shadow_alpha, shadow_strength,
+};
 pub use span::{LineCol, Span, span_to_line_col};
 pub use target::{CompileError, CompiledBundle, CompilerRegistry, TargetCompiler, TargetId};
 pub use verify::{
