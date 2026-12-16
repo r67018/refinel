@@ -966,6 +966,7 @@ fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
         out.push_str("import android.graphics.Typeface\n");
     }
     out.push_str("import androidx.compose.foundation.background\n");
+    out.push_str("import androidx.compose.foundation.border\n");
     if usage.has_clickable {
         out.push_str("import androidx.compose.foundation.clickable\n");
     }
@@ -1482,6 +1483,7 @@ fn emit_view_node(
                 let bg_val = emit_color_prop(ctx.app, &bg.value)?;
                 let _ = write!(modifier, ".background({bg_val})");
             }
+            append_border_modifier(&mut modifier, &ctx.emit, node, env, &radius)?;
             if click_body.is_empty() {
                 modifier.push_str(".clickable {}");
             } else {
@@ -1849,14 +1851,18 @@ fn build_container_modifier(
     let mut modifier = String::from("Modifier");
     append_size_modifiers(&mut modifier, ctx, node, env, is_root, parent_stack)?;
     append_shadow_modifier(&mut modifier, ctx, node, env)?;
-    if let Some(rad) = node.prop("radius") {
-        let rad_val = emit_dp_prop(ctx, &rad.value, env)?;
+    let rad_val = match node.prop("radius") {
+        Some(rad) => emit_dp_prop(ctx, &rad.value, env)?,
+        None => "0.dp".to_string(),
+    };
+    if node.prop("radius").is_some() {
         let _ = write!(modifier, ".clip(RoundedCornerShape({rad_val}))");
     }
     if let Some(bg) = node.prop("bg") {
         let bg_val = emit_color_prop(ctx.app, &bg.value)?;
         let _ = write!(modifier, ".background({bg_val})");
     }
+    append_border_modifier(&mut modifier, ctx, node, env, &rad_val)?;
     let padding = match node.prop("padding") {
         Some(p) => emit_dp_prop(ctx, &p.value, env)?,
         None => "0.dp".to_string(),
@@ -1887,8 +1893,11 @@ fn build_leaf_modifier(
     let mut modifier = String::from("Modifier");
     append_size_modifiers(&mut modifier, ctx, node, env, is_root, parent_stack)?;
     append_shadow_modifier(&mut modifier, ctx, node, env)?;
-    if let Some(rad) = node.prop("radius") {
-        let rad_val = emit_dp_prop(ctx, &rad.value, env)?;
+    let rad_val = match node.prop("radius") {
+        Some(rad) => emit_dp_prop(ctx, &rad.value, env)?,
+        None => "0.dp".to_string(),
+    };
+    if node.prop("radius").is_some() {
         let _ = write!(modifier, ".clip(RoundedCornerShape({rad_val}))");
     } else if always_clip {
         modifier.push_str(".clip(RoundedCornerShape(0.dp))");
@@ -1897,6 +1906,7 @@ fn build_leaf_modifier(
         let bg_val = emit_color_prop(ctx.app, &bg.value)?;
         let _ = write!(modifier, ".background({bg_val})");
     }
+    append_border_modifier(&mut modifier, ctx, node, env, &rad_val)?;
     if let Some(p) = node.prop("padding") {
         let p_val = emit_dp_prop(ctx, &p.value, env)?;
         let _ = write!(modifier, ".padding({p_val})");
@@ -1912,6 +1922,28 @@ fn build_leaf_modifier(
     }
     let _ = write!(modifier, ".testTag({test_tag})");
     Ok(modifier)
+}
+
+fn append_border_modifier(
+    modifier: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    radius_expr: &str,
+) -> Result<(), CompileError> {
+    let Some(border) = node.prop("border") else {
+        return Ok(());
+    };
+    let width = emit_dp_prop(ctx, &border.value, env)?;
+    let color = match node.prop("border-color") {
+        Some(c) => emit_color_prop(ctx.app, &c.value)?,
+        None => "RefinelTokens.defaultForeground".to_string(),
+    };
+    let _ = write!(
+        modifier,
+        ".border({width}, {color}, RoundedCornerShape({radius_expr}))"
+    );
+    Ok(())
 }
 
 fn append_shadow_modifier(

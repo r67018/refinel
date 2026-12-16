@@ -1978,6 +1978,16 @@ async fn run_deterministic_node_assistant(
         || norm.contains("ギャップ")
         || lower.contains("gap")
         || lower.contains("spacing");
+    let mentions_border = norm.contains("外枠")
+        || norm.contains("枠線")
+        || norm.contains("枠")
+        || lower.contains("border")
+        || lower.contains("outline");
+    let mentions_border_color = norm.contains("枠の色")
+        || norm.contains("枠線の色")
+        || norm.contains("外枠の色")
+        || lower.contains("border color")
+        || lower.contains("border-color");
     let mentions_size_word = norm.contains("サイズ")
         || norm.contains("文字の大きさ")
         || norm.contains("フォントサイズ")
@@ -2160,6 +2170,63 @@ async fn run_deterministic_node_assistant(
         descriptions.push(format!("{} の間隔を {} に変更しました", node.id, next));
     }
 
+    let border_color_intent = mentions_border && detect_color(prompt, &norm, &lower).is_some();
+    let border_width_words = norm.contains("太さ")
+        || norm.contains("幅")
+        || norm.contains("太く")
+        || norm.contains("細く")
+        || norm.contains("消して")
+        || norm.contains("なくして")
+        || lower.contains("border-width")
+        || lower.contains("thick");
+    if mentions_border
+        && !mentions_border_color
+        && (!border_color_intent || border_width_words)
+    {
+        let current = current_number_prop(node, "border").unwrap_or(0.0);
+        let has_border = node.props.iter().any(|p| p.name == "border") || current > 0.0;
+        let next = extract_number_near(
+            &norm,
+            &["外枠", "枠線", "枠", "border", "outline", "太さ", "幅"],
+        )
+        .or_else(|| {
+            border_width_words
+                .then(|| extract_first_number(&norm))
+                .flatten()
+        })
+        .unwrap_or_else(|| {
+            if norm.contains("消して")
+                || norm.contains("なくして")
+                || lower.contains("remove")
+            {
+                0.0
+            } else if (norm.contains("つけて")
+                || norm.contains("付けて")
+                || norm.contains("追加")
+                || lower.contains("add"))
+                && !has_border
+            {
+                1.0
+            } else if norm.contains("太く") || lower.contains("thick") {
+                (current + 1.0).min(24.0)
+            } else if norm.contains("細く") || lower.contains("thin") {
+                (current - 1.0).max(0.0)
+            } else {
+                current
+            }
+        })
+        .clamp(0.0, 24.0)
+        .round() as i64;
+        if next != current as i64 || (!has_border && next > 0) {
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: node.id.clone(),
+                prop: "border".to_string(),
+                value: LiteralValue::Int(next),
+            });
+            descriptions.push(format!("{} の外枠の太さを {} に変更しました", node.id, next));
+        }
+    }
+
     let size_relative_up = norm.contains("大きく")
         || norm.contains("でかく")
         || norm.contains("拡大")
@@ -2210,7 +2277,11 @@ async fn run_deterministic_node_assistant(
             norm.contains("背景") || lower.contains("background") || lower.contains(" bg");
         let explicit_fg =
             norm.contains("文字色") || norm.contains("テキスト色") || lower.contains("text color");
-        let prop = if explicit_bg {
+        let explicit_border =
+            mentions_border_color || (!explicit_bg && !explicit_fg && mentions_border);
+        let prop = if explicit_border {
+            "border-color"
+        } else if explicit_bg {
             "bg"
         } else if explicit_fg {
             "color"
@@ -2219,12 +2290,31 @@ async fn run_deterministic_node_assistant(
         } else {
             "color"
         };
+        if prop == "border-color"
+            && !ops.iter().any(|op| {
+                matches!(
+                    op,
+                    RewriteOp::SetNodePropLiteral { prop, .. } if prop == "border"
+                )
+            })
+            && current_number_prop(node, "border").unwrap_or(0.0) <= 0.0
+        {
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: node.id.clone(),
+                prop: "border".to_string(),
+                value: LiteralValue::Int(1),
+            });
+        }
         ops.push(RewriteOp::SetNodePropLiteral {
             node_id: node.id.clone(),
             prop: prop.to_string(),
             value: LiteralValue::Str(hex),
         });
-        let prop_label = if prop == "bg" { "背景色" } else { "文字色" };
+        let prop_label = match prop {
+            "bg" => "背景色",
+            "border-color" => "外枠の色",
+            _ => "文字色",
+        };
         descriptions.push(format!("{} の{}を {} に変更しました", node.id, prop_label, color_name));
     }
 
@@ -2749,6 +2839,16 @@ async fn handle_property_edits(
         || norm.contains("ギャップ")
         || lower.contains("gap")
         || lower.contains("spacing");
+    let mentions_border = norm.contains("外枠")
+        || norm.contains("枠線")
+        || norm.contains("枠")
+        || lower.contains("border")
+        || lower.contains("outline");
+    let mentions_border_color = norm.contains("枠の色")
+        || norm.contains("枠線の色")
+        || norm.contains("外枠の色")
+        || lower.contains("border color")
+        || lower.contains("border-color");
     let mentions_size_word = norm.contains("サイズ")
         || norm.contains("文字の大きさ")
         || norm.contains("フォントサイズ")
@@ -2956,6 +3056,71 @@ async fn handle_property_edits(
         summary_parts.push(format!("{} :gap {}", node.id, next_i));
     }
 
+    // Border width detection
+    let border_color_intent = mentions_border && detect_color(original, norm, lower).is_some();
+    let border_width_words = norm.contains("太さ")
+        || norm.contains("幅")
+        || norm.contains("太く")
+        || norm.contains("細く")
+        || norm.contains("消して")
+        || norm.contains("なくして")
+        || lower.contains("border-width")
+        || lower.contains("thick");
+    if mentions_border
+        && !mentions_border_color
+        && (!border_color_intent || border_width_words)
+        && let Some(node) = pick_target_node(
+            ctx,
+            norm,
+            lower,
+            &["vstack", "hstack", "box", "button", "text", "text-field"],
+        )
+    {
+        let current = current_number_prop(node, "border").unwrap_or(0.0);
+        let has_border = node.props.iter().any(|p| p.name == "border") || current > 0.0;
+        let next = extract_number_near(
+            norm,
+            &["外枠", "枠線", "枠", "border", "outline", "太さ", "幅"],
+        )
+        .or_else(|| {
+            border_width_words
+                .then(|| extract_first_number(norm))
+                .flatten()
+        })
+        .unwrap_or_else(|| {
+            if norm.contains("消して")
+                || norm.contains("なくして")
+                || lower.contains("remove")
+            {
+                0.0
+            } else if (norm.contains("つけて")
+                || norm.contains("付けて")
+                || norm.contains("追加")
+                || lower.contains("add"))
+                && !has_border
+            {
+                1.0
+            } else if norm.contains("太く") || lower.contains("thick") {
+                (current + 1.0).min(24.0)
+            } else if norm.contains("細く") || lower.contains("thin") {
+                (current - 1.0).max(0.0)
+            } else {
+                current
+            }
+        })
+        .clamp(0.0, 24.0)
+        .round() as i64;
+        if next != current as i64 || (!has_border && next > 0) {
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: node.id.clone(),
+                prop: "border".to_string(),
+                value: LiteralValue::Int(next),
+            });
+            descriptions.push(format!("{} の外枠の太さを {} に変更しました", node.id, next));
+            summary_parts.push(format!("{} :border {}", node.id, next));
+        }
+    }
+
     // Size detection
     let size_relative_up = norm.contains("大きく")
         || norm.contains("でかく")
@@ -3037,7 +3202,11 @@ async fn handle_property_edits(
                 norm.contains("背景") || lower.contains("background") || lower.contains(" bg");
             let explicit_fg =
                 norm.contains("文字色") || norm.contains("テキスト色") || lower.contains("text color");
-            let prop = if explicit_bg {
+            let explicit_border =
+                mentions_border_color || (!explicit_bg && !explicit_fg && mentions_border);
+            let prop = if explicit_border {
+                "border-color"
+            } else if explicit_bg {
                 "bg"
             } else if explicit_fg {
                 "color"
@@ -3046,12 +3215,31 @@ async fn handle_property_edits(
             } else {
                 "color"
             };
+            if prop == "border-color"
+                && !ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        RewriteOp::SetNodePropLiteral { prop, .. } if prop == "border"
+                    )
+                })
+                && current_number_prop(node, "border").unwrap_or(0.0) <= 0.0
+            {
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: node.id.clone(),
+                    prop: "border".to_string(),
+                    value: LiteralValue::Int(1),
+                });
+            }
             ops.push(RewriteOp::SetNodePropLiteral {
                 node_id: node.id.clone(),
                 prop: prop.to_string(),
                 value: LiteralValue::Str(hex.clone()),
             });
-            let prop_label = if prop == "bg" { "背景色" } else { "文字色" };
+            let prop_label = match prop {
+                "bg" => "背景色",
+                "border-color" => "外枠の色",
+                _ => "文字色",
+            };
             descriptions.push(format!(
                 "{} の{}を {} に変更しました",
                 node.id, prop_label, color_name

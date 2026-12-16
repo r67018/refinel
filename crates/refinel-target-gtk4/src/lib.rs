@@ -181,6 +181,11 @@ fn emit_stylesheet(app: &App) -> Result<String, CompileError> {
     out.push_str("    background-image: none;\n");
     out.push_str("}\n");
 
+    out.push_str("\n@define-color refinel_default_border #0F172A;\n");
+    out.push_str("@media (prefers-color-scheme: dark) {\n");
+    out.push_str("    @define-color refinel_default_border #F8FAFC;\n");
+    out.push_str("}\n");
+
     if !app.tokens.colors.is_empty() {
         out.push_str("\n/* Refinel Color Tokens (Light) */\n");
         for color in &app.tokens.colors {
@@ -421,6 +426,16 @@ fn emit_node_css(
             }
         }
         ViewKind::If | ViewKind::For => {}
+    }
+
+    if !matches!(node.kind, ViewKind::If | ViewKind::For)
+        && let Some(width) = resolve_css_dimension(app, node.prop("border"))?
+    {
+        let color = match node.prop("border-color") {
+            Some(c) => emit_css_color(app, &c.value)?,
+            None => "@refinel_default_border".to_string(),
+        };
+        decls.push(format!("border: {width} solid {color};"));
     }
 
     if let Some(spec) = AnimationSpec::from_view_node(node) {

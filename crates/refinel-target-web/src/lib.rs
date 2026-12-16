@@ -1006,6 +1006,13 @@ fn emit_css_dimensions_and_bg(
     if let Some(bg) = emit_css_color_prop(app, node.prop("bg"))? {
         let _ = writeln!(out, "  background: {bg};");
     }
+    if node.prop("border").is_some() {
+        let width = emit_css_dimension_prop(app, node.prop("border"))?
+            .unwrap_or_else(|| "0px".to_string());
+        let color = emit_css_color_prop(app, node.prop("border-color"))?
+            .unwrap_or_else(|| "var(--refinel-default-text)".to_string());
+        let _ = writeln!(out, "  border: {width} solid {color};");
+    }
     Ok(())
 }
 
@@ -1436,6 +1443,7 @@ fn collect_view_analysis<'a>(
         ("margin", "margin"),
         ("gap", "gap"),
         ("radius", "borderRadius"),
+        ("border", "borderWidth"),
         ("size", "fontSize"),
     ] {
         if is_root && matches!(prop_name, "width" | "height") {
@@ -2363,6 +2371,7 @@ fn emit_js_dynamic_style_props(
         ("margin", "margin"),
         ("gap", "gap"),
         ("radius", "borderRadius"),
+        ("border", "borderWidth"),
         ("size", "fontSize"),
     ] {
         if let Some(p) = node.prop(prop_name)
