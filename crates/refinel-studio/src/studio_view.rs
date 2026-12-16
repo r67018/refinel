@@ -23,7 +23,7 @@ use crate::storage::{self, StudioSettings, StudioState, StudioStorage};
 use crate::text_input::{
     StudioTextInput, TextHorizontalAlign, TextInputEvent, TextInputStyle, bind_text_input_keys,
 };
-use crate::theme::{self, ColorSchemePreference, ResolvedTheme};
+use crate::theme::{self, ResolvedTheme};
 use crate::ui_test::{TestStep, UiTestDriver};
 use crate::widgets;
 use refinel_core::ast::LiteralValue;
@@ -287,7 +287,6 @@ pub struct StudioView {
     chat_popover_offset: (f32, f32),
     last_selected_node: Option<String>,
     last_selected_property: Option<String>,
-    last_synced_theme_pref: Option<ColorSchemePreference>,
     hovered_canvas_node: Option<String>,
     hovered_spacing_handle: Option<SpacingHandleKind>,
     active_drag: Option<ActivePointerDrag>,
@@ -578,7 +577,7 @@ impl StudioView {
         });
 
         // Re-render immediately whenever the OS or native window updates effective appearance
-        // (e.g., returning to System mode after Light/Dark override, or live OS theme changes).
+        // (e.g., live OS theme changes for Studio chrome or the preview's System mode).
         let appearance_sub = cx.observe_window_appearance(window, |_this, _window, cx| {
             cx.notify();
         });
@@ -733,7 +732,6 @@ impl StudioView {
             chat_popover_offset: restored_chat_popover_offset,
             last_selected_node: None,
             last_selected_property: None,
-            last_synced_theme_pref: None,
             hovered_canvas_node: None,
             hovered_spacing_handle: None,
             active_drag: None,
@@ -942,25 +940,12 @@ impl StudioView {
         }
     }
 
-    fn resolve_theme(&self, window: &Window) -> ResolvedTheme {
+    fn resolve_themes(&self, window: &Window) -> (ResolvedTheme, ResolvedTheme) {
         let os_dark = matches!(
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        let is_dark = self.client.color_scheme_pref.is_dark(os_dark);
-        ResolvedTheme::for_dark(is_dark)
-    }
-
-    fn sync_window_appearance(&mut self, cx: &mut Context<Self>) {
-        if self.last_synced_theme_pref != Some(self.client.color_scheme_pref) {
-            let pref = self.client.color_scheme_pref;
-            self.last_synced_theme_pref = Some(pref);
-            cx.foreground_executor()
-                .spawn(async move {
-                    theme::sync_native_window_appearance(pref);
-                })
-                .detach();
-        }
+        theme::resolve_studio_themes(self.client.color_scheme_pref, os_dark)
     }
 
     fn on_window_bounds_changed(&mut self, window: &Window) {
@@ -1167,9 +1152,9 @@ impl StudioView {
         if !matches!(prop_resolved.provenance, PropProvenance::Literal { .. }) {
             return;
         }
-        let theme = self.resolve_theme(window);
+        let (_, preview_theme) = self.resolve_themes(window);
         let Some(style) =
-            canvas_view::inline_text_edit_style(&node, &self.client, &theme, &self.fonts)
+            canvas_view::inline_text_edit_style(&node, &self.client, &preview_theme, &self.fonts)
         else {
             return;
         };
@@ -1588,7 +1573,13 @@ impl StudioView {
         }
     }
 
-    fn sync_text_inputs(&mut self, theme: &ResolvedTheme, window: &Window, cx: &mut Context<Self>) {
+    fn sync_text_inputs(
+        &mut self,
+        theme: &ResolvedTheme,
+        preview_theme: &ResolvedTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         // 1) Sync chat input styling
         let chat_style = TextInputStyle {
             font_family: ui_font_family(),
@@ -1702,7 +1693,7 @@ impl StudioView {
                 &snap.tree,
                 "main",
                 &self.client,
-                theme,
+                preview_theme,
                 &self.fonts,
                 true,
                 &mut specs,
@@ -1715,7 +1706,7 @@ impl StudioView {
                     &variant.snapshot.tree,
                     &scope,
                     &self.client,
-                    theme,
+                    preview_theme,
                     &self.fonts,
                     false,
                     &mut specs,
@@ -1807,7 +1798,12 @@ impl StudioView {
                 .and_then(|snap| snap.tree.find_by_id(&node_id))
                 .cloned()
             && let Some(style) =
-                canvas_view::inline_text_edit_style(&node, &self.client, theme, &self.fonts)
+                canvas_view::inline_text_edit_style(
+                    &node,
+                    &self.client,
+                    preview_theme,
+                    &self.fonts,
+                )
         {
             input.update(cx, |inp, _| {
                 inp.update_style_and_placeholder("", style);
@@ -1818,7 +1814,7 @@ impl StudioView {
         let insp_specs = inspector::collect_inspector_input_specs(
             &self.client,
             &self.inspector_ui,
-            theme.is_dark,
+            preview_theme.is_dark,
         );
         for spec in insp_specs {
             let style = TextInputStyle {
@@ -3590,7 +3586,6 @@ impl StudioView {
                 }
                 TestStep::SetTheme { pref } => {
                     self.client.color_scheme_pref = pref;
-                    self.sync_window_appearance(cx);
                     driver.advance();
                 }
                 TestStep::SetPresentation { presentation } => {
@@ -4355,7 +4350,6 @@ impl Render for StudioView {
         self.motion.begin_frame(dt);
 
         self.drain_backend_events(window, cx);
-        self.sync_window_appearance(cx);
         self.sync_selection_transitions(cx);
         self.update_animation_clock(cx);
         let held = self.resolve_option_held(window);
@@ -4363,9 +4357,9 @@ impl Render for StudioView {
         self.sync_inline_text_edit_state(cx);
         self.step_ui_test(window, cx);
 
-        let theme = self.resolve_theme(window);
-        self.last_resolved_is_dark = theme.is_dark;
-        self.sync_text_inputs(&theme, window, cx);
+        let (chrome_theme, preview_theme) = self.resolve_themes(window);
+        self.last_resolved_is_dark = preview_theme.is_dark;
+        self.sync_text_inputs(&chrome_theme, &preview_theme, window, cx);
 
         let is_comparing = self.client.is_comparing_variants();
         let inspector_visible = !is_comparing && self.client.selected_node_id.is_some();
@@ -4424,7 +4418,8 @@ impl Render for StudioView {
             };
             comparison::render_comparison_workspace(
                 &self.client,
-                &theme,
+                &chrome_theme,
+                &preview_theme,
                 &self.fonts,
                 &self.canvas_text_inputs,
                 &comp_cbs,
@@ -4538,7 +4533,8 @@ impl Render for StudioView {
             canvas_view::render_canvas_tree(
                 &snap.tree,
                 &self.client,
-                &theme,
+                &preview_theme,
+                &chrome_theme,
                 &self.fonts,
                 &self.canvas_text_inputs,
                 Rc::clone(&self.bounds_reg),
@@ -4549,17 +4545,17 @@ impl Render for StudioView {
             div()
                 .w_full()
                 .h_full()
-                .bg(theme.canvas_bg)
+                .bg(chrome_theme.canvas_bg)
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
                 .gap(px(10.0))
-                .child(lucide_icon(Icon::Wifi, 28.0, theme.text_secondary))
+                .child(lucide_icon(Icon::Wifi, 28.0, chrome_theme.text_secondary))
                 .child(
                     div()
                         .text_size(px(14.0))
-                        .text_color(theme.text_secondary)
+                        .text_color(chrome_theme.text_secondary)
                         .child(self.client.connection_state.label()),
                 )
                 .into_any_element()
@@ -4616,7 +4612,6 @@ impl Render for StudioView {
                 Rc::new(move |_w, cx| {
                     vh.update(cx, |this, cx| {
                         this.client.color_scheme_pref = this.client.color_scheme_pref.next();
-                        this.sync_window_appearance(cx);
                         this.persist_studio_settings_now();
                         cx.notify();
                     });
@@ -4663,7 +4658,13 @@ impl Render for StudioView {
             },
         };
 
-        let hud_el = hud::render_floating_hud(&self.client, &theme, &mut self.motion, canvas_w, &hud_cbs);
+        let hud_el = hud::render_floating_hud(
+            &self.client,
+            &chrome_theme,
+            &mut self.motion,
+            canvas_w,
+            &hud_cbs,
+        );
 
         // Inspector callbacks (shared between Floating Popover and Outward Side Panel)
         let insp_cbs = InspectorCallbacks {
@@ -5106,7 +5107,7 @@ impl Render for StudioView {
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(theme.canvas_bg)
+            .bg(chrome_theme.canvas_bg)
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
@@ -5170,7 +5171,8 @@ impl Render for StudioView {
             let popover_el = inspector::render_inspector(
                 &self.client,
                 &mut self.inspector_ui,
-                &theme,
+                &chrome_theme,
+                preview_theme.is_dark,
                 &self.fonts,
                 &mut self.motion,
                 self.animation_paused,
@@ -5429,7 +5431,7 @@ impl Render for StudioView {
                 !self.ai_api_key_draft.trim().is_empty(),
                 self.ai_key_visible,
                 self.ai_advanced_settings_open,
-                &theme,
+                &chrome_theme,
                 &self.fonts,
                 &mut self.motion,
                 self.client.chat_presentation,
@@ -5474,7 +5476,7 @@ impl Render for StudioView {
                 .unwrap_or(0.0);
             canvas_col = canvas_col.child(self.render_context_menu(
                 menu,
-                &theme,
+                &chrome_theme,
                 canvas_origin_x,
                 canvas_w,
                 canvas_h,
@@ -5497,11 +5499,11 @@ impl Render for StudioView {
                             .px(px(14.0))
                             .py(px(7.0))
                             .rounded_full()
-                            .bg(theme.hud_surface)
-                            .shadow(theme.hud_shadows())
+                            .bg(chrome_theme.hud_surface)
+                            .shadow(chrome_theme.hud_shadows())
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_primary)
+                            .text_color(chrome_theme.text_primary)
                             .child(toast.message.clone()),
                     ),
             );
@@ -5517,7 +5519,7 @@ impl Render for StudioView {
             .w_full()
             .h_full()
             .font_family(ui_font_family())
-            .bg(theme.canvas_bg)
+            .bg(chrome_theme.canvas_bg)
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
@@ -5539,8 +5541,8 @@ impl Render for StudioView {
                 .w(px(right_side_w))
                 .h_full()
                 .flex_shrink_0()
-                .bg(theme.side_panel_surface)
-                .shadow(theme.side_panel_shadows())
+                .bg(chrome_theme.side_panel_surface)
+                .shadow(chrome_theme.side_panel_shadows())
                 .overflow_hidden();
             if right_dock_has_tabs {
                 let vh_tab = view_handle.clone();
@@ -5562,7 +5564,7 @@ impl Render for StudioView {
                             34.0,
                             11.0,
                             widgets::SegmentStyle::Accent,
-                            &theme,
+                            &chrome_theme,
                             &mut self.motion,
                             move |idx, window, cx| {
                                 let tab = if idx == 0 {
@@ -5584,7 +5586,8 @@ impl Render for StudioView {
                     let side_el = inspector::render_inspector(
                         &self.client,
                         &mut self.inspector_ui,
-                        &theme,
+                        &chrome_theme,
+                        preview_theme.is_dark,
                         &self.fonts,
                         &mut self.motion,
                         self.animation_paused,
