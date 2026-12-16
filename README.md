@@ -62,7 +62,7 @@ Key GPUI Studio capabilities:
 - Edit typography and colors live at 60fps across preset and custom OS fonts, weights, sizes, abstract `:icon/*` icons, and theme tokens showing active `Light`/`Dark` mode and affected usage count
 - Edit layouts visually: drag on-canvas container `:padding` and `:gap` handles, toggle `vstack` and `hstack` axes, and drag-and-drop nodes to reorder or move across stacks with safety checks
 - Stream live `PreviewPatch` updates at 60fps to connected iOS and Android devices while holding a drag lock that defers concurrent AI edits until release
-- Open the In-App AI Chat panel in the right-hand sidebar, where Inspector editing and chat share tabs, or switch it to a floating popover; apply natural-language design edits, generate comparison variants, verify, or compile directly on the shared `DevSession` and unified `Cmd+Z` / `Cmd+Shift+Z` Undo/Redo stack
+- Keep the In-App AI Chat panel open in the right-hand sidebar, where Inspector editing and chat share tabs, or switch it to a floating popover; apply natural-language design edits, generate comparison variants, verify, or compile directly on the shared `DevSession` and unified `Cmd+Z` / `Cmd+Shift+Z` Undo/Redo stack
 - Interact with AI-proposed variants side-by-side in Comparison Mode with synced shared state and one-click adoption
 - When launched through `scripts/dev-studio.sh`, press `Cmd+R` or `Ctrl+R` to rebuild `refinel-cli` and restart Studio; a failed build keeps the current Studio running and shows a failure notice in Studio
 
