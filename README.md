@@ -63,7 +63,7 @@ Key GPUI Studio capabilities:
 - Set text wrapping per text element from the Inspector or with `:wrap` (`:wrap`, `:nowrap`, or `:ellipsis`); Studio, live runtimes, and all compiled targets honor the setting
 - Edit layouts visually: drag on-canvas container `:padding` and `:gap` handles, toggle `vstack` and `hstack` axes, and drag-and-drop nodes to reorder or move across stacks with safety checks
 - Stream live `PreviewPatch` updates at 60fps to connected iOS and Android devices while holding a drag lock that defers concurrent AI edits until release
-- Open the In-App AI Chat panel in the right-hand sidebar, where Inspector editing and chat share tabs, or switch it to a floating popover; apply natural-language design edits, generate comparison variants, verify, or compile directly on the shared `DevSession` and unified `Cmd+Z` / `Cmd+Shift+Z` Undo/Redo stack
+- Keep the In-App AI Chat panel open in the right-hand sidebar, where Inspector editing and chat share tabs, or switch it to a floating popover; apply natural-language design edits, generate comparison variants, verify, or compile directly on the shared `DevSession` and unified `Cmd+Z` / `Cmd+Shift+Z` Undo/Redo stack
 - Interact with AI-proposed variants side-by-side in Comparison Mode with synced shared state and one-click adoption
 - When launched through `scripts/dev-studio.sh`, press `Cmd+R` or `Ctrl+R` to rebuild `refinel-cli` and restart Studio; a failed build keeps the current Studio running and shows a failure notice in Studio
 
@@ -166,6 +166,17 @@ For custom motion, use `:animate :custom` with up to eight keyframes and an opti
 ```
 
 Keyframe times are percentages (`0%` to `100%`), opacity is `0`–`100`, and `x`/`y` are pixel offsets. Easing applies between each pair of keyframes. Studio's 動き tab converts the selected preset into editable keyframes when choosing カスタム, previews changes live, and exposes replay and pause controls; the same evaluation is used by the SwiftUI and Android live runtime previews and all five compiled targets.
+
+Actions can replay the `:animate` timeline of any animated node with `(animate "<node-id>")`. The statement replays all currently rendered instances of that node, including items inside `for` loops, after state updates are applied. This works in live preview on Studio and connected mobile runtimes and in all five compiled targets:
+
+```lisp
+(action press []
+  (do
+    (set! count (+ count 1))
+    (animate "card")))
+```
+
+The target node must define `:animate`; referencing an unknown node or a node without an animation fails verification.
 
 ## MCP Tools
 

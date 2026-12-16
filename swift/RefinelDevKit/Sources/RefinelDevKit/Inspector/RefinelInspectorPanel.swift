@@ -620,8 +620,11 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "placeholder", label: "プレースホルダ", symbol: "text.cursor", defaultValue: .str("Type here")),
                 AddablePropertySpec(name: "align", label: "テキスト揃え", symbol: "text.alignleft", defaultValue: .keyword("leading")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#FFFFFF")),
+                AddablePropertySpec(name: "border-color", label: "外枠の色", symbol: "square", defaultValue: .str("#2563EB")),
+                AddablePropertySpec(name: "border", label: "外枠", symbol: "square", defaultValue: .int(1)),
                 AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(12)),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(12)),
+                AddablePropertySpec(name: "shadow", label: "影の濃さ", symbol: "square.on.square", defaultValue: .int(30)),
                 AddablePropertySpec(name: "width", label: "幅", symbol: "arrow.left.and.right", defaultValue: .int(240)),
                 AddablePropertySpec(name: "height", label: "高さ", symbol: "arrow.up.and.down", defaultValue: .int(44))
             ]
@@ -635,8 +638,11 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "align", label: "テキスト揃え", symbol: "text.alignleft", defaultValue: .keyword("center")),
                 AddablePropertySpec(name: "wrap", label: "折り返し", symbol: "text.justify", defaultValue: .keyword("wrap")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#E2E8F0")),
+                AddablePropertySpec(name: "border-color", label: "外枠の色", symbol: "square", defaultValue: .str("#2563EB")),
+                AddablePropertySpec(name: "border", label: "外枠", symbol: "square", defaultValue: .int(1)),
                 AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(8)),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(8)),
+                AddablePropertySpec(name: "shadow", label: "影の濃さ", symbol: "square.on.square", defaultValue: .int(30)),
                 AddablePropertySpec(name: "width", label: "幅", symbol: "arrow.left.and.right", defaultValue: .int(160)),
                 AddablePropertySpec(name: "height", label: "高さ", symbol: "arrow.up.and.down", defaultValue: .int(40))
             ]
@@ -648,8 +654,11 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "color", label: "文字色", symbol: "paintpalette", defaultValue: .str("#FFFFFF")),
                 AddablePropertySpec(name: "icon", label: "アイコン", symbol: "doc.on.doc", defaultIconRef: ":icon/copy"),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#2563EB")),
+                AddablePropertySpec(name: "border-color", label: "外枠の色", symbol: "square", defaultValue: .str("#0F172A")),
+                AddablePropertySpec(name: "border", label: "外枠", symbol: "square", defaultValue: .int(1)),
                 AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(12)),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(12)),
+                AddablePropertySpec(name: "shadow", label: "影の濃さ", symbol: "square.on.square", defaultValue: .int(30)),
                 AddablePropertySpec(name: "width", label: "幅", symbol: "arrow.left.and.right", defaultValue: .int(120)),
                 AddablePropertySpec(name: "height", label: "高さ", symbol: "arrow.up.and.down", defaultValue: .int(44))
             ]
@@ -659,7 +668,10 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(16)),
                 AddablePropertySpec(name: "align", label: "整列", symbol: "align.horizontal.center", defaultValue: .keyword("center")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#F1F5F9")),
+                AddablePropertySpec(name: "border-color", label: "外枠の色", symbol: "square", defaultValue: .str("#2563EB")),
+                AddablePropertySpec(name: "border", label: "外枠", symbol: "square", defaultValue: .int(1)),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(12)),
+                AddablePropertySpec(name: "shadow", label: "影の濃さ", symbol: "square.on.square", defaultValue: .int(30)),
                 AddablePropertySpec(name: "width", label: "幅", symbol: "arrow.left.and.right", defaultValue: .int(240)),
                 AddablePropertySpec(name: "height", label: "高さ", symbol: "arrow.up.and.down", defaultValue: .int(120))
             ]
@@ -668,7 +680,10 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(12)),
                 AddablePropertySpec(name: "align", label: "整列", symbol: "align.horizontal.center", defaultValue: .keyword("center")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#F1F5F9")),
+                AddablePropertySpec(name: "border-color", label: "外枠の色", symbol: "square", defaultValue: .str("#2563EB")),
+                AddablePropertySpec(name: "border", label: "外枠", symbol: "square", defaultValue: .int(1)),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(12)),
+                AddablePropertySpec(name: "shadow", label: "影の濃さ", symbol: "square.on.square", defaultValue: .int(30)),
                 AddablePropertySpec(name: "width", label: "幅", symbol: "arrow.left.and.right", defaultValue: .int(120)),
                 AddablePropertySpec(name: "height", label: "高さ", symbol: "arrow.up.and.down", defaultValue: .int(48))
             ]
@@ -735,10 +750,13 @@ private struct PropertyEditorCard: View {
         case "size": return "サイズ"
         case "color": return "文字色"
         case "bg": return "背景色"
+        case "border": return "外枠"
+        case "border-color": return "外枠の色"
         case "padding": return "パディング"
         case "margin": return "マージン"
         case "gap": return "要素間隔"
         case "radius": return "角丸"
+        case "shadow": return "影の濃さ"
         case "width": return "幅"
         case "height": return "高さ"
         case "align": return "整列"
@@ -1425,7 +1443,7 @@ private struct PropertyEditorCard: View {
                     Text("\(Int(currentVal.rounded()))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.primary)
-                    Text("pt")
+                    Text(prop.name == "shadow" ? "%" : "pt")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -1694,17 +1712,17 @@ private struct PropertyEditorCard: View {
     }
 
     private func isColorProperty(_ name: String) -> Bool {
-        name == "bg" || name == "color"
+        name == "bg" || name == "color" || name == "border-color"
     }
 
     private func isNumericProperty(_ name: String) -> Bool {
-        ["size", "padding", "gap", "radius", "width", "height"].contains(name)
+        ["size", "padding", "gap", "radius", "shadow", "border", "width", "height"].contains(name)
     }
 
     private func suggestedTokenCategory(for propName: String) -> TokenCategory? {
         switch propName {
-        case "bg", "color": return .color
-        case "padding", "gap": return tokens.spaces.isEmpty ? nil : .space
+        case "bg", "color", "border-color": return .color
+        case "padding", "gap", "border": return tokens.spaces.isEmpty ? nil : .space
         case "radius": return tokens.radii.isEmpty ? nil : .radius
         default: return nil
         }
@@ -1715,6 +1733,8 @@ private struct PropertyEditorCard: View {
         case "size": return 8...72
         case "padding", "gap": return 0...64
         case "radius": return 0...40
+        case "border": return 0...24
+        case "shadow": return 0...100
         case "width", "height": return 0...400
         default: return 0...100
         }
@@ -2141,7 +2161,7 @@ private struct NumericPropertyEditor: View {
                                 return
                             }
                             let minAllowed: Double = prop.name == "size" ? 1 : 0
-                            let maxAllowed: Double = prop.name == "size" ? 240 : 1200
+                            let maxAllowed: Double = prop.name == "size" ? 240 : (prop.name == "shadow" ? 100 : 1200)
                             let clamped = min(max(parsed, minAllowed), maxAllowed)
                             client.setLiveNodePropOverride(
                                 nodeID: nodeID,
@@ -2173,7 +2193,7 @@ private struct NumericPropertyEditor: View {
                             }
                         }
 
-                    Text("pt")
+                    Text(prop.name == "shadow" ? "%" : "pt")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -2248,7 +2268,7 @@ private struct NumericPropertyEditor: View {
             return
         }
         let minAllowed: Double = prop.name == "size" ? 1 : 0
-        let maxAllowed: Double = prop.name == "size" ? 240 : 1200
+        let maxAllowed: Double = prop.name == "size" ? 240 : (prop.name == "shadow" ? 100 : 1200)
         let clamped = min(max(parsed, minAllowed), maxAllowed)
         guard abs(clamped - currentNumber) > 0.001 else {
             numericDraft = formatNumber(currentNumber)

@@ -300,12 +300,13 @@ fun refinelAnimated(
     durationMs: Int,
     delayMs: Int,
     loop: String,
-    curve: RefinelCubicBezier
+    curve: RefinelCubicBezier,
+    replayKey: Int = 0
 ): Modifier {
     val duration = durationMs.coerceAtLeast(1).toDouble()
     val delay = delayMs.coerceAtLeast(0).toDouble()
-    val elapsedMs = remember(keyframes, durationMs, delayMs, loop, curve) { mutableStateOf(0.0) }
-    LaunchedEffect(keyframes, durationMs, delayMs, loop, curve) {
+    val elapsedMs = remember(keyframes, durationMs, delayMs, loop, curve, replayKey) { mutableStateOf(0.0) }
+    LaunchedEffect(keyframes, durationMs, delayMs, loop, curve, replayKey) {
         elapsedMs.value = 0.0
         val startNanos = withFrameNanos { it }
         while (true) {
@@ -787,10 +788,12 @@ struct ScreenUsage {
     has_clickable: bool,
     has_if: bool,
     has_for: bool,
+    has_animation_trigger: bool,
     has_custom_font: bool,
     has_text_align: bool,
     has_async_action: bool,
     has_capabilities: bool,
+    has_shadow: bool,
     used_icons: BTreeSet<&'static str>,
     used_vector_icons: BTreeSet<String>,
 }
@@ -850,6 +853,9 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
     {
         usage.has_custom_font = true;
     }
+    if node.prop("shadow").is_some() {
+        usage.has_shadow = true;
+    }
     for child in &node.children {
         collect_usage(child, usage);
     }
@@ -880,6 +886,7 @@ fn emit_screen_file(
     let mut usage = ScreenUsage {
         has_async_action: screen.actions.iter().any(action_is_async),
         has_capabilities: !app.capabilities.is_empty(),
+        has_animation_trigger: screen.actions.iter().any(|a| a.body.contains_animate()),
         ..ScreenUsage::default()
     };
     collect_usage(&screen.view, &mut usage);
@@ -910,6 +917,11 @@ fn emit_screen_file(
     if usage.has_async_action {
         out.push_str("    val coroutineScope = rememberCoroutineScope()\n");
     }
+    if usage.has_animation_trigger {
+        out.push_str(
+            "    val __refinelAnimTicks = remember { mutableStateMapOf<String, Int>() }\n",
+        );
+    }
 
     for st in &screen.states {
         let ident = kotlin_ident(&st.name);
@@ -921,7 +933,11 @@ fn emit_screen_file(
         );
     }
 
-    if usage.has_capabilities || usage.has_async_action || !screen.states.is_empty() {
+    if usage.has_capabilities
+        || usage.has_async_action
+        || !screen.states.is_empty()
+        || usage.has_animation_trigger
+    {
         out.push('\n');
     }
 
@@ -950,6 +966,7 @@ fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
         out.push_str("import android.graphics.Typeface\n");
     }
     out.push_str("import androidx.compose.foundation.background\n");
+    out.push_str("import androidx.compose.foundation.border\n");
     if usage.has_clickable {
         out.push_str("import androidx.compose.foundation.clickable\n");
     }
@@ -1003,6 +1020,12 @@ fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
         out.push_str("import androidx.compose.runtime.mutableStateOf\n");
         out.push_str("import androidx.compose.runtime.remember\n");
     }
+    if usage.has_animation_trigger {
+        out.push_str("import androidx.compose.runtime.mutableStateMapOf\n");
+        if screen.states.is_empty() {
+            out.push_str("import androidx.compose.runtime.remember\n");
+        }
+    }
     if usage.has_async_action {
         out.push_str("import androidx.compose.runtime.rememberCoroutineScope\n");
     }
@@ -1012,6 +1035,10 @@ fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
     out.push_str("import androidx.compose.ui.Alignment\n");
     out.push_str("import androidx.compose.ui.Modifier\n");
     out.push_str("import androidx.compose.ui.draw.clip\n");
+    if usage.has_shadow {
+        out.push_str("import androidx.compose.ui.draw.shadow\n");
+        out.push_str("import androidx.compose.ui.graphics.Color\n");
+    }
     if usage.has_capabilities {
         out.push_str("import androidx.compose.ui.platform.LocalContext\n");
     }
@@ -1087,6 +1114,14 @@ fn emit_stmt(
         Stmt::Await { expr, .. } => {
             let code = emit_expr(expr, env, None, true, ctx)?;
             let _ = writeln!(out, "{pad}{code}");
+            Ok(())
+        }
+        Stmt::Animate { node_id, .. } => {
+            let key = kotlin_string_literal(node_id);
+            let _ = writeln!(
+                out,
+                "{pad}__refinelAnimTicks[{key}] = (__refinelAnimTicks[{key}] ?: 0) + 1"
+            );
             Ok(())
         }
         Stmt::If {
@@ -1441,6 +1476,7 @@ fn emit_view_node(
                 is_root,
                 parent_stack,
             )?;
+            append_shadow_modifier(&mut modifier, &ctx.emit, node, env)?;
             let radius = match node.prop("radius") {
                 Some(r) => emit_dp_prop(&ctx.emit, &r.value, env)?,
                 None => "0.dp".to_string(),
@@ -1450,6 +1486,7 @@ fn emit_view_node(
                 let bg_val = emit_color_prop(ctx.app, &bg.value)?;
                 let _ = write!(modifier, ".background({bg_val})");
             }
+            append_border_modifier(&mut modifier, &ctx.emit, node, env, &radius)?;
             if click_body.is_empty() {
                 modifier.push_str(".clickable {}");
             } else {
@@ -1473,7 +1510,7 @@ fn emit_view_node(
                 let m_val = emit_dp_prop(&ctx.emit, &margin.value, env)?;
                 let _ = write!(modifier, ".padding({m_val})");
             }
-            if let Some(anim) = compose_animation_modifier(node) {
+            if let Some(anim) = compose_animation_modifier(node, &ctx.emit) {
                 modifier.push_str(&anim);
             }
             let _ = write!(modifier, ".testTag({test_tag})");
@@ -1766,7 +1803,7 @@ fn emit_view_node(
     Ok(())
 }
 
-fn compose_animation_modifier(node: &ViewNode) -> Option<String> {
+fn compose_animation_modifier(node: &ViewNode, ctx: &EmitCtx<'_>) -> Option<String> {
     let spec = refinel_core::AnimationSpec::from_view_node(node)?;
     let keyframes = spec
         .timeline()
@@ -1783,8 +1820,19 @@ fn compose_animation_modifier(node: &ViewNode) -> Option<String> {
         .collect::<Vec<_>>()
         .join(", ");
     let curve = spec.easing_curve();
+    let replay = ctx
+        .screen
+        .is_some_and(|screen| screen.actions.iter().any(|a| a.body.contains_animate()));
+    let replay_arg = if replay {
+        format!(
+            ", replayKey = __refinelAnimTicks[{}] ?: 0",
+            kotlin_string_literal(node.id.as_deref().unwrap_or(""))
+        )
+    } else {
+        String::new()
+    };
     Some(format!(
-        ".then(refinelAnimated(keyframes = listOf({keyframes}), durationMs = {}, delayMs = {}, loop = \"{}\", curve = RefinelCubicBezier({}f, {}f, {}f, {}f)))",
+        ".then(refinelAnimated(keyframes = listOf({keyframes}), durationMs = {}, delayMs = {}, loop = \"{}\", curve = RefinelCubicBezier({}f, {}f, {}f, {}f){replay_arg}))",
         spec.duration_ms.round() as i64,
         spec.delay_ms.round() as i64,
         spec.loop_mode.keyword(),
@@ -1805,14 +1853,19 @@ fn build_container_modifier(
 ) -> Result<String, CompileError> {
     let mut modifier = String::from("Modifier");
     append_size_modifiers(&mut modifier, ctx, node, env, is_root, parent_stack)?;
-    if let Some(rad) = node.prop("radius") {
-        let rad_val = emit_dp_prop(ctx, &rad.value, env)?;
+    append_shadow_modifier(&mut modifier, ctx, node, env)?;
+    let rad_val = match node.prop("radius") {
+        Some(rad) => emit_dp_prop(ctx, &rad.value, env)?,
+        None => "0.dp".to_string(),
+    };
+    if node.prop("radius").is_some() {
         let _ = write!(modifier, ".clip(RoundedCornerShape({rad_val}))");
     }
     if let Some(bg) = node.prop("bg") {
         let bg_val = emit_color_prop(ctx.app, &bg.value)?;
         let _ = write!(modifier, ".background({bg_val})");
     }
+    append_border_modifier(&mut modifier, ctx, node, env, &rad_val)?;
     let padding = match node.prop("padding") {
         Some(p) => emit_dp_prop(ctx, &p.value, env)?,
         None => "0.dp".to_string(),
@@ -1822,7 +1875,7 @@ fn build_container_modifier(
         let m_val = emit_dp_prop(ctx, &margin.value, env)?;
         let _ = write!(modifier, ".padding({m_val})");
     }
-    if let Some(anim) = compose_animation_modifier(node) {
+    if let Some(anim) = compose_animation_modifier(node, ctx) {
         modifier.push_str(&anim);
     }
     let _ = write!(modifier, ".testTag({test_tag})");
@@ -1842,8 +1895,12 @@ fn build_leaf_modifier(
 ) -> Result<String, CompileError> {
     let mut modifier = String::from("Modifier");
     append_size_modifiers(&mut modifier, ctx, node, env, is_root, parent_stack)?;
-    if let Some(rad) = node.prop("radius") {
-        let rad_val = emit_dp_prop(ctx, &rad.value, env)?;
+    append_shadow_modifier(&mut modifier, ctx, node, env)?;
+    let rad_val = match node.prop("radius") {
+        Some(rad) => emit_dp_prop(ctx, &rad.value, env)?,
+        None => "0.dp".to_string(),
+    };
+    if node.prop("radius").is_some() {
         let _ = write!(modifier, ".clip(RoundedCornerShape({rad_val}))");
     } else if always_clip {
         modifier.push_str(".clip(RoundedCornerShape(0.dp))");
@@ -1852,6 +1909,7 @@ fn build_leaf_modifier(
         let bg_val = emit_color_prop(ctx.app, &bg.value)?;
         let _ = write!(modifier, ".background({bg_val})");
     }
+    append_border_modifier(&mut modifier, ctx, node, env, &rad_val)?;
     if let Some(p) = node.prop("padding") {
         let p_val = emit_dp_prop(ctx, &p.value, env)?;
         let _ = write!(modifier, ".padding({p_val})");
@@ -1862,11 +1920,87 @@ fn build_leaf_modifier(
         let m_val = emit_dp_prop(ctx, &margin.value, env)?;
         let _ = write!(modifier, ".padding({m_val})");
     }
-    if let Some(anim) = compose_animation_modifier(node) {
+    if let Some(anim) = compose_animation_modifier(node, ctx) {
         modifier.push_str(&anim);
     }
     let _ = write!(modifier, ".testTag({test_tag})");
     Ok(modifier)
+}
+
+fn append_border_modifier(
+    modifier: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    radius_expr: &str,
+) -> Result<(), CompileError> {
+    let Some(border) = node.prop("border") else {
+        return Ok(());
+    };
+    let width = emit_dp_prop(ctx, &border.value, env)?;
+    let color = match node.prop("border-color") {
+        Some(c) => emit_color_prop(ctx.app, &c.value)?,
+        None => "RefinelTokens.defaultForeground".to_string(),
+    };
+    let _ = write!(
+        modifier,
+        ".border({width}, {color}, RoundedCornerShape({radius_expr}))"
+    );
+    Ok(())
+}
+
+fn append_shadow_modifier(
+    modifier: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+) -> Result<(), CompileError> {
+    let Some(prop) = node.prop("shadow") else {
+        return Ok(());
+    };
+    let (alpha_code, elevation_code) = match &prop.value {
+        PropValue::Literal(LiteralValue::Int(i)) => {
+            let alpha = refinel_core::shadow_alpha(*i as f64);
+            if alpha <= 0.0 {
+                return Ok(());
+            }
+            (
+                format!("{}f", format_number(alpha)),
+                format!("{}.dp", format_number(4.0 + alpha * 12.0)),
+            )
+        }
+        PropValue::Literal(LiteralValue::Float(f)) => {
+            let alpha = refinel_core::shadow_alpha(*f);
+            if alpha <= 0.0 {
+                return Ok(());
+            }
+            (
+                format!("{}f", format_number(alpha)),
+                format!("{}.dp", format_number(4.0 + alpha * 12.0)),
+            )
+        }
+        PropValue::Expr { expr, .. } => {
+            let code = emit_expr(expr, env, None, true, ctx)?;
+            (
+                format!("(({code}) / 100f).coerceIn(0f, 1f)"),
+                format!("(4f + (({code}) / 100f).coerceIn(0f, 1f) * 12f).dp"),
+            )
+        }
+        _ => {
+            return Err(CompileError::Internal(
+                "invalid shadow property value".to_string(),
+            ));
+        }
+    };
+    let radius = match node.prop("radius") {
+        Some(r) => emit_dp_prop(ctx, &r.value, env)?,
+        None => "0.dp".to_string(),
+    };
+    let _ = write!(
+        modifier,
+        ".shadow(elevation = {elevation_code}, shape = RoundedCornerShape({radius}), clip = false, ambientColor = Color.Black.copy(alpha = {alpha_code}), spotColor = Color.Black.copy(alpha = {alpha_code}))"
+    );
+    Ok(())
 }
 
 fn append_size_modifiers(

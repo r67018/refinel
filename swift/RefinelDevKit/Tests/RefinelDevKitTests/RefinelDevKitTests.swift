@@ -267,7 +267,8 @@ final class RefinelDevKitTests: XCTestCase {
                     activeBranch: nil
                 )
             ],
-            fullTree: nil
+            fullTree: nil,
+            animations: ["card", "row_btn"]
         )
 
         let messages: [ServerMessage] = [
@@ -304,6 +305,40 @@ final class RefinelDevKitTests: XCTestCase {
         )
         XCTAssertEqual(capJSON["type"] as? String, "capability_request")
         XCTAssertEqual(capJSON["request_id"] as? String, "r1")
+    }
+
+    @MainActor
+    func testDiffAnimationsDecodeAndAdvanceReplayTokens() async throws {
+        let decoder = JSONDecoder()
+        let legacy = try decoder.decode(
+            RenderDiff.self,
+            from: Data(
+                #"{"revision":1,"state_changes":{},"tokens_changed":false,"tokens":null,"node_patches":[],"full_tree":null}"#.utf8
+            )
+        )
+        XCTAssertEqual(legacy.animations, [])
+
+        let client = RefinelDevClient()
+        let snap = makeSampleSnapshot(count: 1)
+        await client.handleServerMessage(.snapshot(snapshot: snap, source: "(app ...)"))
+        await client.handleServerMessage(
+            .diff(diff: RenderDiff(revision: 2, animations: ["card", "card", "row_btn"]))
+        )
+        XCTAssertEqual(client.animationReplayTokens["card"], 2)
+        XCTAssertEqual(client.animationReplayTokens["row_btn"], 1)
+        XCTAssertEqual(
+            client.animationReplayToken(for: RenderNode(id: "card", kind: "box")),
+            2
+        )
+        XCTAssertEqual(
+            client.animationReplayToken(
+                for: RenderNode(id: "row_btn#1", kind: "button", sourceId: "row_btn")
+            ),
+            1
+        )
+
+        await client.handleServerMessage(.snapshot(snapshot: snap, source: "(app ...)"))
+        XCTAssertTrue(client.animationReplayTokens.isEmpty)
     }
 
     func testClientMessagesUseTypeTagAndRewriteOpsUseOpTag() throws {

@@ -91,7 +91,15 @@ pub fn compile_winui3(app: &App) -> Result<CompiledBundle, CompileError> {
         );
     }
 
-    // 5. <Screen>Page.xaml and <Screen>Page.xaml.cs for every screen
+    // 5. RefinelShadow.cs (ONLY emitted when a screen uses shadow props)
+    if app_uses_shadow(app) {
+        files.insert(
+            "RefinelShadow.cs".to_string(),
+            emit_shadow_file(&app_namespace),
+        );
+    }
+
+    // 6. <Screen>Page.xaml and <Screen>Page.xaml.cs for every screen
     for screen in &app.screens {
         let page_name = screen_page_name(&screen.name)?;
         let (xaml, cs) = emit_screen_files(app, screen, &app_namespace, &page_name)?;
@@ -115,6 +123,49 @@ fn app_uses_animation(app: &App) -> bool {
 
 fn view_uses_animation(node: &ViewNode) -> bool {
     AnimationSpec::from_view_node(node).is_some() || node.children.iter().any(view_uses_animation)
+}
+
+/// The runtime shadow helper is only emitted when some view node uses `:shadow`.
+fn app_uses_shadow(app: &App) -> bool {
+    app.screens
+        .iter()
+        .any(|screen| view_uses_shadow(&screen.view))
+}
+
+fn view_uses_shadow(node: &ViewNode) -> bool {
+    node.prop("shadow").is_some() || node.children.iter().any(view_uses_shadow)
+}
+
+fn emit_shadow_file(namespace: &str) -> String {
+    let mut out = String::new();
+    out.push_str("using System;\n");
+    out.push_str("using System.Numerics;\n");
+    out.push_str("using Microsoft.UI.Xaml;\n");
+    out.push_str("using Microsoft.UI.Xaml.Hosting;\n");
+    out.push_str("using Windows.UI;\n\n");
+    let _ = writeln!(out, "namespace {namespace}");
+    out.push_str("{\n");
+    out.push_str("    public static class RefinelShadow\n");
+    out.push_str("    {\n");
+    out.push_str("        public static void Apply(UIElement element, double strength)\n");
+    out.push_str("        {\n");
+    out.push_str("            double alpha = Math.Clamp(strength / 100.0, 0.0, 1.0);\n");
+    out.push_str("            if (alpha <= 0.0)\n");
+    out.push_str("            {\n");
+    out.push_str("                return;\n");
+    out.push_str("            }\n");
+    out.push_str("            var visual = ElementCompositionPreview.GetElementVisual(element);\n");
+    out.push_str("            var compositor = visual.Compositor;\n");
+    out.push_str("            var shadow = compositor.CreateDropShadow();\n");
+    out.push_str("            shadow.Color = Color.FromArgb((byte)Math.Round(alpha * 255.0), 0, 0, 0);\n");
+    out.push_str("            shadow.Opacity = (float)alpha;\n");
+    out.push_str("            shadow.BlurRadius = 12f;\n");
+    out.push_str("            shadow.Offset = new Vector3(0f, 4f, 0f);\n");
+    out.push_str("            visual.Shadow = shadow;\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
+    out
 }
 
 fn reserve_view_names(node: &ViewNode, names: &mut HashSet<String>) {
@@ -553,8 +604,21 @@ fn emit_animation_file(namespace: &str) -> String {
     out.push_str("    }\n\n");
     out.push_str("    public static class RefinelAnimation\n");
     out.push_str("    {\n");
+    out.push_str("        private static readonly System.Collections.Generic.Dictionary<FrameworkElement, Storyboard> ActiveStoryboards = new System.Collections.Generic.Dictionary<FrameworkElement, Storyboard>();\n\n");
     out.push_str(
         "        public static void Play(FrameworkElement element, RefinelAnimationSpec spec)\n",
+    );
+    out.push_str("        {\n");
+    out.push_str("            PlayInternal(element, spec, true);\n");
+    out.push_str("        }\n\n");
+    out.push_str(
+        "        public static void Replay(FrameworkElement element, RefinelAnimationSpec spec)\n",
+    );
+    out.push_str("        {\n");
+    out.push_str("            PlayInternal(element, spec, false);\n");
+    out.push_str("        }\n\n");
+    out.push_str(
+        "        private static void PlayInternal(FrameworkElement element, RefinelAnimationSpec spec, bool manageLifecycle)\n",
     );
     out.push_str("        {\n");
     out.push_str("            if (spec.Keyframes.Length == 0)\n");
@@ -616,6 +680,11 @@ fn emit_animation_file(namespace: &str) -> String {
     out.push_str("                storyboard.AutoReverse = true;\n");
     out.push_str("                storyboard.RepeatBehavior = new RepeatBehavior { Type = RepeatBehaviorType.Forever };\n");
     out.push_str("            }\n\n");
+    out.push_str("            if (ActiveStoryboards.TryGetValue(element, out var previous))\n");
+    out.push_str("            {\n");
+    out.push_str("                previous.Stop();\n");
+    out.push_str("            }\n");
+    out.push_str("            ActiveStoryboards[element] = storyboard;\n\n");
     out.push_str("            if (animateOpacity)\n");
     out.push_str("            {\n");
     out.push_str(
@@ -665,6 +734,15 @@ fn emit_animation_file(namespace: &str) -> String {
     out.push_str("                    started = false;\n");
     out.push_str("                    storyboard.Stop();\n");
     out.push_str("                }\n");
+    out.push_str("                if (ActiveStoryboards.TryGetValue(element, out var active) && ReferenceEquals(active, storyboard))\n");
+    out.push_str("                {\n");
+    out.push_str("                    ActiveStoryboards.Remove(element);\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
+    out.push_str("            if (!manageLifecycle)\n");
+    out.push_str("            {\n");
+    out.push_str("                storyboard.Begin();\n");
+    out.push_str("                return;\n");
     out.push_str("            }\n");
     out.push_str("            element.Loaded += OnLoaded;\n");
     out.push_str("            element.Unloaded += OnUnloaded;\n");
@@ -1109,6 +1187,7 @@ fn format_motion_spec_initializer(spec: &AnimationSpec) -> String {
 }
 
 struct MotionCall {
+    node_id: String,
     target: String,
     spec: String,
 }
@@ -1125,6 +1204,8 @@ struct ScreenCodegen<'a> {
     for_rebuilds: Vec<ForRebuildHelper>,
     motions: MotionRegistry,
     static_motion_calls: Vec<MotionCall>,
+    uses_animation_triggers: bool,
+    static_shadow_calls: Vec<String>,
     uses_xaml_media: bool,
     uses_xaml_input: bool,
     uses_ui_text: bool,
@@ -1136,6 +1217,7 @@ struct DynamicCodegen<'a> {
     screen: &'a Screen,
     actions: &'a HashMap<&'a str, &'a ActionDecl>,
     motions: &'a mut MotionRegistry,
+    uses_animation_triggers: bool,
     var_counter: usize,
     uses_xaml_media: bool,
     uses_xaml_input: bool,
@@ -1185,6 +1267,8 @@ fn emit_screen_files(
         for_rebuilds: Vec::new(),
         motions,
         static_motion_calls: Vec::new(),
+        uses_animation_triggers: screen.actions.iter().any(|a| a.body.contains_animate()),
+        static_shadow_calls: Vec::new(),
         uses_xaml_media: false,
         uses_xaml_input: false,
         uses_ui_text: false,
@@ -1217,30 +1301,38 @@ fn emit_screen_files(
 fn emit_page_resources(xaml: &mut String, app: &App) {
     xaml.push_str("    <Page.Resources>\n");
     xaml.push_str("        <ResourceDictionary>\n");
-    if !app.tokens.colors.is_empty() {
-        xaml.push_str("            <ResourceDictionary.ThemeDictionaries>\n");
-        xaml.push_str("                <ResourceDictionary x:Key=\"Light\">\n");
-        for color in &app.tokens.colors {
-            let key = xaml_brush_key(&color.name);
-            let hex = xaml_hex_color(&color.light);
-            let _ = writeln!(
-                xaml,
-                "                    <SolidColorBrush x:Key=\"{key}\" Color=\"{hex}\" />"
-            );
-        }
-        xaml.push_str("                </ResourceDictionary>\n");
-        xaml.push_str("                <ResourceDictionary x:Key=\"Dark\">\n");
-        for color in &app.tokens.colors {
-            let key = xaml_brush_key(&color.name);
-            let hex = xaml_hex_color(&color.dark);
-            let _ = writeln!(
-                xaml,
-                "                    <SolidColorBrush x:Key=\"{key}\" Color=\"{hex}\" />"
-            );
-        }
-        xaml.push_str("                </ResourceDictionary>\n");
-        xaml.push_str("            </ResourceDictionary.ThemeDictionaries>\n");
+    xaml.push_str("            <ResourceDictionary.ThemeDictionaries>\n");
+    xaml.push_str("                <ResourceDictionary x:Key=\"Light\">\n");
+    let light_border = xaml_hex_color("#0F172A");
+    let _ = writeln!(
+        xaml,
+        "                    <SolidColorBrush x:Key=\"RefinelDefaultBorderBrush\" Color=\"{light_border}\" />"
+    );
+    for color in &app.tokens.colors {
+        let key = xaml_brush_key(&color.name);
+        let hex = xaml_hex_color(&color.light);
+        let _ = writeln!(
+            xaml,
+            "                    <SolidColorBrush x:Key=\"{key}\" Color=\"{hex}\" />"
+        );
     }
+    xaml.push_str("                </ResourceDictionary>\n");
+    xaml.push_str("                <ResourceDictionary x:Key=\"Dark\">\n");
+    let dark_border = xaml_hex_color("#F8FAFC");
+    let _ = writeln!(
+        xaml,
+        "                    <SolidColorBrush x:Key=\"RefinelDefaultBorderBrush\" Color=\"{dark_border}\" />"
+    );
+    for color in &app.tokens.colors {
+        let key = xaml_brush_key(&color.name);
+        let hex = xaml_hex_color(&color.dark);
+        let _ = writeln!(
+            xaml,
+            "                    <SolidColorBrush x:Key=\"{key}\" Color=\"{hex}\" />"
+        );
+    }
+    xaml.push_str("                </ResourceDictionary>\n");
+    xaml.push_str("            </ResourceDictionary.ThemeDictionaries>\n");
 
     // Minimal unstyled Button template (zero default WinUI chrome)
     xaml.push_str("            <Style x:Key=\"RefinelPlainButtonStyle\" TargetType=\"Button\">\n");
@@ -1259,7 +1351,7 @@ fn emit_page_resources(xaml: &mut String, app: &App) {
     xaml.push_str(
         "                                    BorderBrush=\"{TemplateBinding BorderBrush}\"\n",
     );
-    xaml.push_str("                                    BorderThickness=\"0\"\n");
+    xaml.push_str("                                    BorderThickness=\"{TemplateBinding BorderThickness}\"\n");
     xaml.push_str(
         "                                    CornerRadius=\"{TemplateBinding CornerRadius}\"\n",
     );
@@ -1299,7 +1391,7 @@ fn emit_page_resources(xaml: &mut String, app: &App) {
     xaml.push_str(
         "                                    BorderBrush=\"{TemplateBinding BorderBrush}\"\n",
     );
-    xaml.push_str("                                    BorderThickness=\"0\"\n");
+    xaml.push_str("                                    BorderThickness=\"{TemplateBinding BorderThickness}\"\n");
     xaml.push_str(
         "                                    CornerRadius=\"{TemplateBinding CornerRadius}\"\n",
     );
@@ -1333,6 +1425,7 @@ fn visibility_target_name(node: &ViewNode) -> String {
     if node.kind == ViewKind::Text
         && (node.prop("bg").is_some()
             || node.prop("radius").is_some()
+            || node.prop("border").is_some()
             || node.prop("icon").is_some())
     {
         format!("{name}_container")
@@ -1417,6 +1510,7 @@ fn emit_xaml_node(
                 }
                 let _ = writeln!(xaml, "{pad}</StackPanel>");
             }
+            record_static_shadow(ctx, node, &x_name, &state_set)?;
         }
         ViewKind::HStack => {
             let mut attrs = vec![
@@ -1476,6 +1570,7 @@ fn emit_xaml_node(
                 }
                 let _ = writeln!(xaml, "{pad}</StackPanel>");
             }
+            record_static_shadow(ctx, node, &x_name, &state_set)?;
         }
         ViewKind::Box => {
             let mut attrs = vec![format!("x:Name=\"{x_name}\"")];
@@ -1510,6 +1605,7 @@ fn emit_xaml_node(
                 }
                 let _ = writeln!(xaml, "{pad}</Grid>");
             }
+            record_static_shadow(ctx, node, &x_name, &state_set)?;
         }
         ViewKind::Text => {
             let icon_opt = prop_icon(node);
@@ -1543,7 +1639,9 @@ fn emit_xaml_node(
             };
 
             let is_empty_static_text = static_text.as_deref() == Some("");
-            let needs_border = node.prop("bg").is_some() || node.prop("radius").is_some();
+            let needs_border = node.prop("bg").is_some()
+                || node.prop("radius").is_some()
+                || node.prop("border").is_some();
             let mut text_attrs = vec![format!("x:Name=\"{x_name}\"")];
             if let Some(s) = static_text {
                 text_attrs.push(format!("Text=\"{}\"", xml_escape_attr(&s)));
@@ -1633,6 +1731,7 @@ fn emit_xaml_node(
                     let _ = writeln!(xaml, "{pad}    <TextBlock {} />", text_attrs.join(" "));
                 }
                 let _ = writeln!(xaml, "{pad}</Border>");
+                record_static_shadow(ctx, node, &format!("{x_name}_container"), &state_set)?;
             } else if let Some(icon_name) = icon_opt {
                 let glyph = winui_fluent_glyph(icon_name).unwrap_or("&#xE946;");
                 let container_name = format!("{x_name}_container");
@@ -1678,6 +1777,7 @@ fn emit_xaml_node(
                     let _ = writeln!(xaml, "{pad}    <TextBlock {} />", text_attrs.join(" "));
                 }
                 let _ = writeln!(xaml, "{pad}</StackPanel>");
+                record_static_shadow(ctx, node, &container_name, &state_set)?;
             } else {
                 if let Some(p) = resolve_static_dimension(ctx.app, node.prop("padding"))? {
                     text_attrs.push(format!("Padding=\"{p}\""));
@@ -1687,6 +1787,7 @@ fn emit_xaml_node(
                 }
                 append_size_xaml_attrs(&mut text_attrs, ctx, node, &x_name, is_root, &state_set)?;
                 let _ = writeln!(xaml, "{pad}<TextBlock {} />", text_attrs.join(" "));
+                record_static_shadow(ctx, node, &x_name, &state_set)?;
             }
         }
         ViewKind::Button => {
@@ -1765,6 +1866,7 @@ fn emit_xaml_node(
             let radius = resolve_static_dimension(ctx.app, node.prop("radius"))?
                 .unwrap_or_else(|| "0".to_string());
             attrs.push(format!("CornerRadius=\"{radius}\""));
+            append_static_border_attrs(&mut attrs, ctx, node, &x_name, &state_set)?;
             append_size_xaml_attrs(&mut attrs, ctx, node, &x_name, is_root, &state_set)?;
 
             if let Some(tap) = node.prop("on-tap")
@@ -1825,6 +1927,7 @@ fn emit_xaml_node(
             } else {
                 let _ = writeln!(xaml, "{pad}<Button {} />", attrs.join(" "));
             }
+            record_static_shadow(ctx, node, &x_name, &state_set)?;
         }
         ViewKind::TextField => {
             let bind_prop = node.prop("bind").ok_or_else(|| {
@@ -1895,6 +1998,7 @@ fn emit_xaml_node(
             let radius = resolve_static_dimension(ctx.app, node.prop("radius"))?
                 .unwrap_or_else(|| "0".to_string());
             attrs.push(format!("CornerRadius=\"{radius}\""));
+            append_static_border_attrs(&mut attrs, ctx, node, &x_name, &state_set)?;
             append_size_xaml_attrs(&mut attrs, ctx, node, &x_name, is_root, &state_set)?;
 
             let handler_name = format!("On{}TextChanged", pascal_case(&x_name));
@@ -1937,6 +2041,7 @@ fn emit_xaml_node(
             ));
 
             let _ = writeln!(xaml, "{pad}<TextBox {} />", attrs.join(" "));
+            record_static_shadow(ctx, node, &x_name, &state_set)?;
         }
         ViewKind::If => {
             let cond = node.condition.as_ref().ok_or_else(|| {
@@ -2017,6 +2122,7 @@ fn emit_xaml_node(
                 screen: ctx.screen,
                 actions: &ctx.actions,
                 motions: &mut ctx.motions,
+                uses_animation_triggers: ctx.uses_animation_triggers,
                 var_counter: 0,
                 uses_xaml_media: false,
                 uses_xaml_input: false,
@@ -2050,11 +2156,59 @@ fn emit_xaml_node(
         let target = visibility_target_name(node);
         let spec_name = ctx.motions.register(node, &spec);
         ctx.static_motion_calls.push(MotionCall {
+            node_id: node.id.as_deref().unwrap_or("").to_string(),
             target,
             spec: spec_name,
         });
     }
 
+    Ok(())
+}
+
+fn record_static_shadow(
+    ctx: &mut ScreenCodegen<'_>,
+    node: &ViewNode,
+    target: &str,
+    state_set: &HashSet<&str>,
+) -> Result<(), CompileError> {
+    let Some(prop) = node.prop("shadow") else {
+        return Ok(());
+    };
+    match &prop.value {
+        PropValue::Literal(LiteralValue::Int(i)) => {
+            let strength = refinel_core::shadow_strength(*i as f64);
+            if strength > 0.0 {
+                ctx.static_shadow_calls.push(format!(
+                    "RefinelShadow.Apply({target}, {});",
+                    format_number(strength)
+                ));
+            }
+        }
+        PropValue::Literal(LiteralValue::Float(f)) => {
+            let strength = refinel_core::shadow_strength(*f);
+            if strength > 0.0 {
+                ctx.static_shadow_calls.push(format!(
+                    "RefinelShadow.Apply({target}, {});",
+                    format_number(strength)
+                ));
+            }
+        }
+        PropValue::Expr { expr, .. } => {
+            let emit_ctx = EmitCtx {
+                app: ctx.app,
+                screen: Some(ctx.screen),
+                auto_await: false,
+            };
+            let code = emit_expr(expr, &ctx.state_types, state_set, None, true, &emit_ctx)?;
+            ctx.ui_updates
+                .push(format!("RefinelShadow.Apply({target}, {code});"));
+        }
+        _ => {
+            return Err(CompileError::Internal(
+                "invalid shadow property value".to_string(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -2073,7 +2227,38 @@ fn append_common_xaml_attrs(
     if let Some(rad) = resolve_static_dimension(ctx.app, node.prop("radius"))? {
         attrs.push(format!("CornerRadius=\"{rad}\""));
     }
+    append_static_border_attrs(attrs, ctx, node, x_name, state_set)?;
     append_size_xaml_attrs(attrs, ctx, node, x_name, is_root, state_set)
+}
+
+fn append_static_border_attrs(
+    attrs: &mut Vec<String>,
+    ctx: &mut ScreenCodegen<'_>,
+    node: &ViewNode,
+    x_name: &str,
+    state_set: &HashSet<&str>,
+) -> Result<(), CompileError> {
+    let Some(border) = node.prop("border") else {
+        return Ok(());
+    };
+    if let Some(width) = resolve_static_dimension(ctx.app, Some(border))? {
+        attrs.push(format!("BorderThickness=\"{width}\""));
+    } else if let PropValue::Expr { expr, .. } = &border.value {
+        let emit_ctx = EmitCtx {
+            app: ctx.app,
+            screen: Some(ctx.screen),
+            auto_await: false,
+        };
+        let code = emit_expr(expr, &ctx.state_types, state_set, None, true, &emit_ctx)?;
+        ctx.ui_updates
+            .push(format!("{x_name}.BorderThickness = new Thickness({code});"));
+    }
+    let brush = match node.prop("border-color") {
+        Some(c) => emit_xaml_brush(ctx.app, &c.value)?,
+        None => "{ThemeResource RefinelDefaultBorderBrush}".to_string(),
+    };
+    attrs.push(format!("BorderBrush=\"{brush}\""));
+    Ok(())
 }
 
 fn append_size_xaml_attrs(
@@ -2156,6 +2341,8 @@ fn emit_page_codebehind(
         out.push_str("using System;\n");
         out.push_str("using System.Collections.Generic;\n");
         out.push_str("using System.Linq;\n");
+    } else if ctx.uses_animation_triggers {
+        out.push_str("using System.Collections.Generic;\n");
     }
     if has_async && !csharp_shadows_task(ctx.app) {
         out.push_str("using System.Threading.Tasks;\n");
@@ -2215,17 +2402,74 @@ fn emit_page_codebehind(
         }
     }
 
+    if ctx.uses_animation_triggers {
+        out.push('\n');
+        out.push_str("        private readonly Dictionary<string, RefinelAnimationSpec> __refinelMotionSpecs = new();\n");
+        out.push_str("        private readonly Dictionary<string, List<FrameworkElement>> __refinelMotionTargets = new();\n");
+        out.push_str(
+            "        private readonly List<string> __refinelPendingAnimations = new();\n\n",
+        );
+        out.push_str("        private void RegisterRefinelMotion(string nodeId, FrameworkElement element, RefinelAnimationSpec spec)\n");
+        out.push_str("        {\n");
+        out.push_str("            __refinelMotionSpecs[nodeId] = spec;\n");
+        out.push_str(
+            "            if (!__refinelMotionTargets.TryGetValue(nodeId, out var targets))\n",
+        );
+        out.push_str("            {\n");
+        out.push_str("                targets = new List<FrameworkElement>();\n");
+        out.push_str("                __refinelMotionTargets[nodeId] = targets;\n");
+        out.push_str("            }\n");
+        out.push_str("            targets.Add(element);\n");
+        out.push_str("            RefinelAnimation.Play(element, spec);\n");
+        out.push_str("        }\n\n");
+        out.push_str("        private void ReplayRefinelMotion(string nodeId)\n");
+        out.push_str("        {\n");
+        out.push_str(
+            "            if (!__refinelMotionSpecs.TryGetValue(nodeId, out var spec)) return;\n",
+        );
+        out.push_str("            if (!__refinelMotionTargets.TryGetValue(nodeId, out var targets)) return;\n");
+        out.push_str("            targets.RemoveAll(element => !element.IsLoaded);\n");
+        out.push_str("            foreach (var element in targets)\n");
+        out.push_str("            {\n");
+        out.push_str("                RefinelAnimation.Replay(element, spec);\n");
+        out.push_str("            }\n");
+        out.push_str("        }\n\n");
+        out.push_str("        private void FlushRefinelAnimations()\n");
+        out.push_str("        {\n");
+        out.push_str("            if (__refinelPendingAnimations.Count == 0) return;\n");
+        out.push_str("            var pending = new List<string>(__refinelPendingAnimations);\n");
+        out.push_str("            __refinelPendingAnimations.Clear();\n");
+        out.push_str("            foreach (var nodeId in pending)\n");
+        out.push_str("            {\n");
+        out.push_str("                ReplayRefinelMotion(nodeId);\n");
+        out.push_str("            }\n");
+        out.push_str("        }\n");
+    }
+
     out.push('\n');
     let _ = writeln!(out, "        public {page_name}()");
     out.push_str("        {\n");
     out.push_str("            this.InitializeComponent();\n");
     out.push_str("            UpdateUi();\n");
     for call in &ctx.static_motion_calls {
-        let _ = writeln!(
-            out,
-            "            RefinelAnimation.Play({}, {});",
-            call.target, call.spec
-        );
+        if ctx.uses_animation_triggers {
+            let _ = writeln!(
+                out,
+                "            RegisterRefinelMotion({}, {}, {});",
+                csharp_string_literal(&call.node_id),
+                call.target,
+                call.spec
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "            RefinelAnimation.Play({}, {});",
+                call.target, call.spec
+            );
+        }
+    }
+    for call in &ctx.static_shadow_calls {
+        let _ = writeln!(out, "            {call}");
     }
     out.push_str("        }\n\n");
 
@@ -2390,6 +2634,9 @@ fn emit_action_method(
         3,
     )?;
     out.push_str("            UpdateUi();\n");
+    if action.body.contains_animate() {
+        out.push_str("            FlushRefinelAnimations();\n");
+    }
     out.push_str("        }\n");
     Ok(())
 }
@@ -2425,6 +2672,14 @@ fn emit_stmt(
             };
             let code = emit_expr(expr, env, state_set, None, true, &no_auto)?;
             let _ = writeln!(out, "{pad}await {code};");
+            Ok(())
+        }
+        Stmt::Animate { node_id, .. } => {
+            let _ = writeln!(
+                out,
+                "{pad}__refinelPendingAnimations.Add({});",
+                csharp_string_literal(node_id)
+            );
             Ok(())
         }
         Stmt::If {
@@ -2704,6 +2959,7 @@ fn emit_dynamic_node_into(
                 emit_dynamic_node_into(out, dctx, child, &children_expr, &child_scope, indent)?;
             }
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({var});");
+            emit_dynamic_shadow(out, dctx, node, &var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &var, &pad)?;
         }
         ViewKind::HStack => {
@@ -2771,6 +3027,7 @@ fn emit_dynamic_node_into(
                 emit_dynamic_node_into(out, dctx, child, &children_expr, &child_scope, indent)?;
             }
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({var});");
+            emit_dynamic_shadow(out, dctx, node, &var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &var, &pad)?;
         }
         ViewKind::Box => {
@@ -2825,6 +3082,7 @@ fn emit_dynamic_node_into(
                 emit_dynamic_node_into(out, dctx, child, &children_expr, &child_scope, indent)?;
             }
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({var});");
+            emit_dynamic_shadow(out, dctx, node, &var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &var, &pad)?;
         }
         ViewKind::Text => {
@@ -2851,7 +3109,9 @@ fn emit_dynamic_node_into(
             } else {
                 None
             };
-            let needs_border = node.prop("bg").is_some() || node.prop("radius").is_some();
+            let needs_border = node.prop("bg").is_some()
+                || node.prop("radius").is_some()
+                || node.prop("border").is_some();
             let icon_opt = prop_icon(node);
             let is_empty_static_text =
                 matches!(&val_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty());
@@ -2996,6 +3256,7 @@ fn emit_dynamic_node_into(
                 let _ = writeln!(out, "{pad}    Child = {child_var},");
                 let _ = writeln!(out, "{pad}}};");
                 let _ = writeln!(out, "{pad}{parent_children_expr}.Add({border_var});");
+                emit_dynamic_shadow(out, dctx, node, &border_var, scope, &emit_ctx, &pad)?;
                 emit_dynamic_animation(out, dctx, node, &border_var, &pad)?;
             } else if let Some(icon_name) = icon_opt {
                 let row_var = dctx.next_var("textRow");
@@ -3050,10 +3311,12 @@ fn emit_dynamic_node_into(
                     let _ = writeln!(out, "{pad}{row_var}.Children.Add({text_var});");
                 }
                 let _ = writeln!(out, "{pad}{parent_children_expr}.Add({row_var});");
+                emit_dynamic_shadow(out, dctx, node, &row_var, scope, &emit_ctx, &pad)?;
                 emit_dynamic_animation(out, dctx, node, &row_var, &pad)?;
             } else {
                 let text_var = text_var.expect("text_var emitted when icon is absent");
                 let _ = writeln!(out, "{pad}{parent_children_expr}.Add({text_var});");
+                emit_dynamic_shadow(out, dctx, node, &text_var, scope, &emit_ctx, &pad)?;
                 emit_dynamic_animation(out, dctx, node, &text_var, &pad)?;
             }
         }
@@ -3200,6 +3463,28 @@ fn emit_dynamic_node_into(
                 out,
                 "{pad}    CornerRadius = new CornerRadius({radius_expr}),"
             );
+            if let Some(border) = node.prop("border") {
+                let width = emit_csharp_dimension(
+                    dctx.app,
+                    Some(border),
+                    scope.env,
+                    scope.state_set,
+                    &emit_ctx,
+                )?
+                .unwrap_or_else(|| "0".to_string());
+                let brush = match node.prop("border-color") {
+                    Some(c) => {
+                        dctx.uses_xaml_media = true;
+                        emit_csharp_brush(dctx.app, &c.value)?
+                    }
+                    None => "RefinelTokens.DynamicBrush(\"#0F172A\", \"#F8FAFC\")".to_string(),
+                };
+                let _ = writeln!(
+                    out,
+                    "{pad}    BorderThickness = new Thickness({width}),"
+                );
+                let _ = writeln!(out, "{pad}    BorderBrush = {brush},");
+            }
             emit_dynamic_size_props(out, dctx.app, node, scope, &emit_ctx, indent + 1)?;
             let _ = writeln!(out, "{pad}}};");
 
@@ -3235,6 +3520,7 @@ fn emit_dynamic_node_into(
             }
 
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({btn_var});");
+            emit_dynamic_shadow(out, dctx, node, &btn_var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &btn_var, &pad)?;
         }
         ViewKind::TextField => {
@@ -3333,6 +3619,28 @@ fn emit_dynamic_node_into(
                 out,
                 "{pad}    CornerRadius = new CornerRadius({radius_expr}),"
             );
+            if let Some(border) = node.prop("border") {
+                let width = emit_csharp_dimension(
+                    dctx.app,
+                    Some(border),
+                    scope.env,
+                    scope.state_set,
+                    &emit_ctx,
+                )?
+                .unwrap_or_else(|| "0".to_string());
+                let brush = match node.prop("border-color") {
+                    Some(c) => {
+                        dctx.uses_xaml_media = true;
+                        emit_csharp_brush(dctx.app, &c.value)?
+                    }
+                    None => "RefinelTokens.DynamicBrush(\"#0F172A\", \"#F8FAFC\")".to_string(),
+                };
+                let _ = writeln!(
+                    out,
+                    "{pad}    BorderThickness = new Thickness({width}),"
+                );
+                let _ = writeln!(out, "{pad}    BorderBrush = {brush},");
+            }
             emit_dynamic_size_props(out, dctx.app, node, scope, &emit_ctx, indent + 1)?;
             let _ = writeln!(out, "{pad}}};");
             let _ = writeln!(out, "{pad}{tb_var}.TextChanged += (s, e) =>");
@@ -3387,6 +3695,7 @@ fn emit_dynamic_node_into(
                 }
             }
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({tb_var});");
+            emit_dynamic_shadow(out, dctx, node, &tb_var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &tb_var, &pad)?;
         }
         ViewKind::If => {
@@ -3531,10 +3840,41 @@ fn emit_dynamic_animation(
         return Ok(());
     };
     let spec_name = dctx.motions.register(node, &spec);
-    let _ = writeln!(
-        out,
-        "{pad}RefinelAnimation.Play({target_var}, {spec_name});"
-    );
+    if dctx.uses_animation_triggers {
+        let _ = writeln!(
+            out,
+            "{pad}RegisterRefinelMotion({}, {target_var}, {spec_name});",
+            csharp_string_literal(node.id.as_deref().unwrap_or(""))
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{pad}RefinelAnimation.Play({target_var}, {spec_name});"
+        );
+    }
+    Ok(())
+}
+
+fn emit_dynamic_shadow(
+    out: &mut String,
+    dctx: &mut DynamicCodegen<'_>,
+    node: &ViewNode,
+    target_var: &str,
+    scope: &DynamicScope<'_>,
+    emit_ctx: &EmitCtx<'_>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    let Some(prop) = node.prop("shadow") else {
+        return Ok(());
+    };
+    match &prop.value {
+        PropValue::Literal(LiteralValue::Int(i)) if *i <= 0 => return Ok(()),
+        PropValue::Literal(LiteralValue::Float(f)) if *f <= 0.0 => return Ok(()),
+        _ => {}
+    }
+    let strength = emit_csharp_dimension(dctx.app, Some(prop), scope.env, scope.state_set, emit_ctx)?
+        .unwrap_or_else(|| "0".to_string());
+    let _ = writeln!(out, "{pad}RefinelShadow.Apply({target_var}, {strength});");
     Ok(())
 }
 
@@ -3560,6 +3900,25 @@ fn emit_dynamic_common_props(
         emit_ctx,
     )? {
         let _ = writeln!(out, "{pad}CornerRadius = new CornerRadius({rad}),");
+    }
+    if let Some(border) = node.prop("border") {
+        let width = emit_csharp_dimension(
+            dctx.app,
+            Some(border),
+            scope.env,
+            scope.state_set,
+            emit_ctx,
+        )?
+        .unwrap_or_else(|| "0".to_string());
+        let brush = match node.prop("border-color") {
+            Some(c) => {
+                dctx.uses_xaml_media = true;
+                emit_csharp_brush(dctx.app, &c.value)?
+            }
+            None => "RefinelTokens.DynamicBrush(\"#0F172A\", \"#F8FAFC\")".to_string(),
+        };
+        let _ = writeln!(out, "{pad}BorderThickness = new Thickness({width}),");
+        let _ = writeln!(out, "{pad}BorderBrush = {brush},");
     }
     emit_dynamic_size_props(out, dctx.app, node, scope, emit_ctx, indent)
 }

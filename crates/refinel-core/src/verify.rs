@@ -422,6 +422,7 @@ pub fn stmt_contains_async_capability(stmt: &Stmt) -> bool {
         Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
             expr_contains_async_capability(value)
         }
+        Stmt::Animate { .. } => false,
         Stmt::If {
             cond,
             then_branch,
@@ -514,6 +515,7 @@ pub fn stmt_contains_any_capability(stmt: &Stmt) -> bool {
         Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
             expr_contains_any_capability(value)
         }
+        Stmt::Animate { .. } => false,
         Stmt::If {
             cond,
             then_branch,
@@ -834,7 +836,7 @@ impl<'a> Verifier<'a> {
             return;
         }
         match prop.name.as_str() {
-            "color" | "bg" => match &prop.value {
+            "color" | "bg" | "border-color" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
                         self.error(
@@ -878,7 +880,7 @@ impl<'a> Verifier<'a> {
                     prop.value_span,
                 ),
             },
-            "gap" | "padding" | "margin" | "width" | "height" | "radius" | "size" => {
+            "gap" | "padding" | "margin" | "width" | "height" | "radius" | "border" | "size" => {
                 let is_radius = prop.name == "radius";
                 let strictly_positive = prop.name == "size";
                 let expected_name = if is_radius { "radius" } else { "space" };
@@ -957,6 +959,19 @@ impl<'a> Verifier<'a> {
                     ),
                 }
             }
+            "shadow" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if (0..=100).contains(i) => {}
+                PropValue::Literal(LiteralValue::Float(f))
+                    if f.is_finite() && *f >= 0.0 && *f <= 100.0 => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':shadow' in style ':style/{}' must be a number from 0 to 100",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
             "font" => match &prop.value {
                 PropValue::Literal(LiteralValue::Keyword(kw)) if is_valid_font_preset(kw) => {}
                 PropValue::Literal(LiteralValue::Str(name)) if !name.trim().is_empty() => {}
@@ -1524,6 +1539,8 @@ impl<'a> Verifier<'a> {
             .iter()
             .map(|(k, v)| (*k, InferredType::Known(v.clone())))
             .collect();
+        let mut animation_targets: HashMap<&'a str, bool> = HashMap::new();
+        collect_view_animation_targets(&screen.view, &mut animation_targets);
         let action_ctx = CheckCtx {
             screen_fns: &screen_fns,
             allow_capabilities: true,
@@ -1559,7 +1576,13 @@ impl<'a> Verifier<'a> {
                 };
                 action_env.insert(param.name.as_str(), param_ty);
             }
-            self.check_stmt(&action.body, &state_types, &action_env, &action_ctx);
+            self.check_stmt(
+                &action.body,
+                &state_types,
+                &action_env,
+                &action_ctx,
+                &animation_targets,
+            );
         }
 
         // 6. Validate view tree
@@ -1587,11 +1610,12 @@ impl<'a> Verifier<'a> {
         state_types: &HashMap<&'a str, ValueType>,
         env: &HashMap<&'a str, InferredType>,
         ctx: &CheckCtx<'_, 'a>,
+        animation_targets: &HashMap<&'a str, bool>,
     ) {
         match stmt {
             Stmt::Do { stmts, .. } => {
                 for s in stmts {
-                    self.check_stmt(s, state_types, env, ctx);
+                    self.check_stmt(s, state_types, env, ctx, animation_targets);
                 }
             }
             Stmt::Set {
@@ -1628,6 +1652,29 @@ impl<'a> Verifier<'a> {
                 }
                 self.check_expr(expr, env, ctx, None);
             }
+            Stmt::Animate {
+                node_id,
+                node_id_span,
+                ..
+            } => match animation_targets.get(node_id.as_str()) {
+                Some(true) => {}
+                Some(false) => {
+                    self.error(
+                        "node_not_animated",
+                        format!(
+                            "animate target '{node_id}' has no ':animate' property; add ':animate' to the node"
+                        ),
+                        *node_id_span,
+                    );
+                }
+                None => {
+                    self.error(
+                        "unknown_animation_node",
+                        format!("animate target '{node_id}' is not a view node in this screen"),
+                        *node_id_span,
+                    );
+                }
+            },
             Stmt::If {
                 cond,
                 then_branch,
@@ -1636,9 +1683,9 @@ impl<'a> Verifier<'a> {
             } => {
                 let cond_ty = self.check_expr(cond, env, ctx, Some(&ValueType::Bool));
                 self.expect_assignable(&cond_ty, &ValueType::Bool, cond.span(), "if condition");
-                self.check_stmt(then_branch, state_types, env, ctx);
+                self.check_stmt(then_branch, state_types, env, ctx, animation_targets);
                 if let Some(eb) = else_branch {
-                    self.check_stmt(eb, state_types, env, ctx);
+                    self.check_stmt(eb, state_types, env, ctx, animation_targets);
                 }
             }
             Stmt::Let { bindings, body, .. } => {
@@ -1647,7 +1694,7 @@ impl<'a> Verifier<'a> {
                     let val_ty = self.check_expr(&binding.value, &local_env, ctx, None);
                     local_env.insert(binding.name.as_str(), val_ty);
                 }
-                self.check_stmt(body, state_types, &local_env, ctx);
+                self.check_stmt(body, state_types, &local_env, ctx, animation_targets);
             }
             Stmt::Match {
                 scrutinee,
@@ -1659,7 +1706,7 @@ impl<'a> Verifier<'a> {
                 for arm in arms {
                     let mut arm_env = env.clone();
                     self.check_pattern(&arm.pattern, &scrut_ty, &mut arm_env, &mut tracker);
-                    self.check_stmt(&arm.body, state_types, &arm_env, ctx);
+                    self.check_stmt(&arm.body, state_types, &arm_env, ctx, animation_targets);
                 }
                 self.finish_exhaustiveness(&scrut_ty, &tracker, *span);
             }
@@ -4469,7 +4516,7 @@ impl<'a> Verifier<'a> {
             "duration" | "delay" => {
                 self.verify_animation_number_prop(prop, env, pure_ctx);
             }
-            "color" | "bg" => match &prop.value {
+            "color" | "bg" | "border-color" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
                         self.error(
@@ -4515,7 +4562,7 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "gap" | "padding" | "margin" => {
+            "gap" | "padding" | "margin" | "border" => {
                 self.verify_dimension_prop(
                     prop,
                     TokenCategory::Space,
@@ -4555,6 +4602,7 @@ impl<'a> Verifier<'a> {
                     pure_ctx,
                 );
             }
+            "shadow" => self.verify_shadow_prop(prop, env, pure_ctx),
             "weight" => match &prop.value {
                 PropValue::Literal(LiteralValue::Keyword(kw)) if is_valid_weight(kw) => {}
                 _ => {
@@ -4733,6 +4781,44 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    fn verify_shadow_prop(
+        &mut self,
+        prop: &'a PropEntry,
+        env: &HashMap<&'a str, InferredType>,
+        pure_ctx: &CheckCtx<'_, 'a>,
+    ) {
+        match &prop.value {
+            PropValue::Literal(LiteralValue::Int(i)) if (0..=100).contains(i) => {}
+            PropValue::Literal(LiteralValue::Float(f))
+                if f.is_finite() && *f >= 0.0 && *f <= 100.0 => {}
+            PropValue::Expr { expr, .. } => {
+                let ty = self.check_expr(expr, env, pure_ctx, None);
+                match ty {
+                    InferredType::Known(ValueType::Int | ValueType::Float)
+                    | InferredType::Any
+                    | InferredType::Error => {}
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "property ':shadow' expects a numeric value, got {}",
+                                other.display()
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+            }
+            _ => {
+                self.error(
+                    "invalid_prop_value",
+                    "property ':shadow' must be a number from 0 to 100 (shadow strength percentage)",
+                    prop.value_span,
+                );
+            }
+        }
+    }
+
     fn verify_dimension_prop(
         &mut self,
         prop: &'a PropEntry,
@@ -4888,6 +4974,15 @@ fn is_valid_type_name(name: &str) -> bool {
     !name.trim().is_empty()
         && !name.contains('/')
         && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+}
+
+fn collect_view_animation_targets<'a>(node: &'a ViewNode, targets: &mut HashMap<&'a str, bool>) {
+    if let Some(id) = node.id.as_deref() {
+        targets.insert(id, node.prop("animate").is_some());
+    }
+    for child in &node.children {
+        collect_view_animation_targets(child, targets);
+    }
 }
 
 fn collect_direct_type_deps<'a>(ty: &'a ValueType, span: Span, out: &mut Vec<(&'a str, Span)>) {
@@ -5185,7 +5280,10 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "padding"
                     | "margin"
                     | "bg"
+                    | "border"
+                    | "border-color"
                     | "radius"
+                    | "shadow"
                     | "align"
                     | "width"
                     | "height"
@@ -5204,7 +5302,10 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                 "padding"
                     | "margin"
                     | "bg"
+                    | "border"
+                    | "border-color"
                     | "radius"
+                    | "shadow"
                     | "align"
                     | "width"
                     | "height"
@@ -5227,9 +5328,12 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "font"
                     | "color"
                     | "bg"
+                    | "border"
+                    | "border-color"
                     | "padding"
                     | "margin"
                     | "radius"
+                    | "shadow"
                     | "width"
                     | "height"
                     | "align"
@@ -5254,9 +5358,12 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "font"
                     | "color"
                     | "bg"
+                    | "border"
+                    | "border-color"
                     | "padding"
                     | "margin"
                     | "radius"
+                    | "shadow"
                     | "width"
                     | "height"
                     | "animate"
@@ -5279,9 +5386,12 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "size"
                     | "color"
                     | "bg"
+                    | "border"
+                    | "border-color"
                     | "padding"
                     | "margin"
                     | "radius"
+                    | "shadow"
                     | "width"
                     | "height"
                     | "align"
@@ -5305,7 +5415,10 @@ fn is_styleable_prop(prop: &str) -> bool {
             | "padding"
             | "margin"
             | "bg"
+            | "border"
+            | "border-color"
             | "radius"
+            | "shadow"
             | "align"
             | "wrap"
             | "width"

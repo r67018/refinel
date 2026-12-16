@@ -4,11 +4,11 @@ use crate::icons::{Icon, catalog_icon};
 use crate::text_input::{StudioTextInput, TextHorizontalAlign, TextInputStyle};
 use crate::theme::{self, ResolvedTheme};
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, ContentMask, Corners, CursorStyle, DispatchPhase,
-    Element, ElementId, Entity, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    AnyElement, App, AvailableSpace, Bounds, BoxShadow, ContentMask, Corners, CursorStyle,
+    DispatchPhase, Element, ElementId, Entity, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
+    Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     PathBuilder, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, Window,
-    WrappedLine, canvas, div, fill, font, point, prelude::*, px, relative, size,
+    WrappedLine, canvas, div, fill, font, hsla, point, prelude::*, px, relative, size,
 };
 use refinel_core::{
     AlignAnchor, AxisAlign, PropProvenance, RenderNode, ResolvedPropValue, RuntimeValue, TextWrap,
@@ -1798,6 +1798,7 @@ fn render_node_inner(
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1845,6 +1846,7 @@ fn render_node_inner(
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1889,6 +1891,7 @@ fn render_node_inner(
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1958,6 +1961,7 @@ fn render_node_inner(
             }
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             if inline_edit.is_some() && !is_root && number_val(props.get("width")).is_none() {
                 d = d.min_w(px((size_pt * 2.5).max(64.0)));
             }
@@ -2086,6 +2090,8 @@ fn render_node_inner(
                 };
                 d = d.bg(base_bg).hover(move |s| s.bg(hover_bg));
             }
+            d = apply_border(d, &props, theme);
+            d = apply_element_shadow(d, &props);
             if is_root {
                 d = d.w_full().min_h_full().flex_shrink_0();
             } else {
@@ -2249,6 +2255,8 @@ fn render_node_inner(
             if let Some(fill_bg) = bg {
                 d = d.bg(fill_bg);
             }
+            d = apply_border(d, &props, theme);
+            d = apply_element_shadow(d, &props);
 
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
@@ -2629,6 +2637,42 @@ fn apply_size_and_bg(
     }
     if let Some(bg) = color_val(props.get("bg"), theme) {
         d = d.bg(bg);
+    }
+    apply_element_shadow(d, props)
+}
+
+fn apply_element_shadow(
+    mut d: gpui::Stateful<gpui::Div>,
+    props: &HashMap<String, ResolvedPropValue>,
+) -> gpui::Stateful<gpui::Div> {
+    let Some(strength) = number_val(props.get("shadow")) else {
+        return d;
+    };
+    let alpha = refinel_core::shadow_alpha(f64::from(strength)) as f32;
+    if alpha <= 0.0 {
+        return d;
+    }
+    d = d.shadow(vec![BoxShadow {
+        color: hsla(0.0, 0.0, 0.0, alpha),
+        offset: point(
+            px(0.0),
+            px(refinel_core::SHADOW_OFFSET_Y as f32),
+        ),
+        blur_radius: px(refinel_core::SHADOW_BLUR_RADIUS as f32),
+        spread_radius: px(0.0),
+    }]);
+    d
+}
+
+fn apply_border(
+    mut d: gpui::Stateful<gpui::Div>,
+    props: &HashMap<String, ResolvedPropValue>,
+    theme: &ResolvedTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let width = number_val(props.get("border")).unwrap_or(0.0);
+    if width > 0.0 {
+        let color = color_val(props.get("border-color"), theme).unwrap_or(theme.text_primary);
+        d = d.border(px(width)).border_color(color);
     }
     d
 }

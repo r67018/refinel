@@ -9,6 +9,26 @@ use std::process::{Command, Stdio};
 
 const TASKS_EXAMPLE_RFL: &str = include_str!("../../../examples/tasks.rfl");
 
+const BORDER_RFL: &str = r##"(app BorderApp
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :stroke :light "#0F172A" :dark "#F8FAFC")
+    (space :thin 2)
+    (radius :md 10))
+  (screen Home
+    (state memo :string "")
+    (state items (list :int) [1 2])
+    (view
+      (vstack :id "root" :padding 16 :border 1 :border-color :color/stroke
+        (box :id "card" :border :space/thin :border-color :color/stroke :radius :radius/md :bg :color/surface
+          (text :id "label" :value "Framed" :border 2 :radius 6 :border-color "#FF0000"))
+        (button :id "ok" :label "OK" :border 1)
+        (text-field :id "memo" :bind memo :placeholder "Memo" :border :space/thin)
+        (for :id "rows" [item items]
+          (box :id "row" :border 2
+            (text :id "row_label" :value (str item) :border 1 :border-color "#00FF00")))))))
+"##;
+
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
     (use clipboard/copy))
@@ -1680,4 +1700,126 @@ fn stacks_map_two_dimensional_align_keywords_to_axes() {
     let panel = web_css_rule(css, "[data-refinel-id=\"panel\"]");
     assert_eq!(web_css_value(panel, "align-items"), "flex-end");
     assert_eq!(web_css_value(panel, "justify-content"), "flex-end");
+}
+
+#[test]
+fn compiles_borders_and_border_colors() {
+    let app = parse_app(BORDER_RFL).expect("parse");
+    let bundle = compile_web(&app).expect("compile");
+    let css = &bundle.files["styles.css"];
+
+    let root = web_css_rule(css, "[data-refinel-id=\"root\"]");
+    assert_eq!(
+        web_css_value(root, "border"),
+        "1px solid var(--refinel-color-stroke)"
+    );
+
+    let card = web_css_rule(css, "[data-refinel-id=\"card\"]");
+    assert_eq!(
+        web_css_value(card, "border"),
+        "var(--refinel-space-thin) solid var(--refinel-color-stroke)"
+    );
+
+    let label = web_css_rule(css, "[data-refinel-id=\"label\"]");
+    assert_eq!(web_css_value(label, "border"), "2px solid #FF0000");
+
+    let ok = web_css_rule(css, "[data-refinel-id=\"ok\"]");
+    assert_eq!(
+        web_css_value(ok, "border"),
+        "1px solid var(--refinel-default-text)"
+    );
+
+    let memo = web_css_rule(css, "[data-refinel-id=\"memo\"]");
+    assert_eq!(
+        web_css_value(memo, "border"),
+        "var(--refinel-space-thin) solid var(--refinel-default-text)"
+    );
+
+    let row = web_css_rule(css, ".refinel-node-row");
+    assert_eq!(
+        web_css_value(row, "border"),
+        "2px solid var(--refinel-default-text)"
+    );
+    let row_label = web_css_rule(css, ".refinel-node-row_label");
+    assert_eq!(web_css_value(row_label, "border"), "1px solid #00FF00");
+}
+
+#[test]
+fn compile_web_actions_can_replay_node_animations() {
+    let src = r##"(app AnimateActionWeb
+  (tokens (color :bg :light "#FFFFFF" :dark "#0F172A"))
+  (record Row (id :int) (label :string))
+  (screen Home
+    (state count :int 0)
+    (state rows (list Row) [(Row :id 1 :label "A")])
+    (action bump []
+      (do
+        (set! count (+ count 1))
+        (animate "card")
+        (animate "row_btn")))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (box :id "card" :animate :pulse)
+        (for :id "row_list" [row rows] :key (. row id)
+          (button :id "row_btn" :label (. row label) :animate :fade-in
+                  :on-tap (call bump)))
+        (button :id "cta" :label (str "Go " count) :on-tap (call bump))))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_web(&app).expect("compile web animate action app");
+    let js = &bundle.files["app.js"];
+
+    assert!(js.contains("const __refinelPendingAnimations = [];"));
+    assert!(js.contains("function __refinelFlushAnimations()"));
+    assert!(js.contains("data-refinel-source-id"));
+    assert!(js.contains("el.style.animation = \"none\";"));
+    assert!(js.contains("__refinelPendingAnimations.push(\"card\");"));
+    assert!(js.contains("__refinelPendingAnimations.push(\"row_btn\");"));
+
+    let bump_start = js
+        .find("function action_bump()")
+        .expect("action_bump emitted");
+    let bump_tail = &js[bump_start..];
+    let bump_end = bump_tail.find("\n  }\n").expect("action_bump ends");
+    let bump_body = &bump_tail[..bump_end];
+    assert!(bump_body.contains("state.count = state.count + 1;"));
+    assert!(bump_body.contains("__refinelPendingAnimations.push(\"card\");"));
+    assert!(bump_body.contains("__refinelPendingAnimations.push(\"row_btn\");"));
+    assert!(bump_body.contains("__refinelFlushAnimations();"));
+    assert_valid_js_if_node_available(js);
+
+    let counter = compile_web(&parse_app(COUNTER_RFL).expect("counter")).expect("counter web");
+    assert!(!counter.files["app.js"].contains("__refinelPendingAnimations"));
+}
+
+const SHADOW_RFL: &str = r##"(app ShadowApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (state depth :int 20)
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md
+        (box :id "card" :padding :space/md :bg :color/surface :radius :radius/md :shadow 35
+          (text :id "label" :value "Hello" :shadow 0))
+        (button :id "btn" :label "Go" :bg :color/surface :shadow (+ depth 10))))))
+"##;
+
+#[test]
+fn compiles_shadow_strength_to_css_and_dynamic_js() {
+    let app = parse_app(SHADOW_RFL).unwrap();
+    let bundle = compile_web(&app).expect("compile web with shadow");
+    let css = &bundle.files["styles.css"];
+    assert!(
+        css.contains("box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);"),
+        "css missing static shadow:\n{css}"
+    );
+    let js = &bundle.files["app.js"];
+    assert!(
+        js.contains("boxShadow") && js.contains("__shadowStrength"),
+        "js missing dynamic shadow update:\n{js}"
+    );
+    assert_valid_js_if_node_available(js);
 }

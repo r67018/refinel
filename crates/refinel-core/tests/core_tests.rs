@@ -4037,6 +4037,118 @@ fn insert_node_rewrite_creates_valid_icon_text() {
 }
 
 #[test]
+fn action_animate_rejects_unknown_or_unanimated_targets_and_bad_syntax() {
+    let valid = r##"
+(app AnimateActionApp
+  (screen Home
+    (state pressed :bool false)
+    (action press []
+      (do (set! pressed true)
+          (animate "card")))
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse)
+        (button :id "go" :label "Go" :on-tap (call press))))))
+"##;
+    let report = verify_source(valid);
+    assert!(
+        report.valid,
+        "animate statement should verify: {:?}",
+        report.diagnostics
+    );
+
+    let unknown = r##"
+(app UnknownAnimateTarget
+  (screen Home
+    (action press [] (animate "missing"))
+    (view (box :id "card" :animate :pulse))))
+"##;
+    let report = verify_source(unknown);
+    assert!(!report.valid);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "unknown_animation_node")
+    );
+
+    let unanimated = r##"
+(app UnanimatedTarget
+  (screen Home
+    (action press [] (animate "card"))
+    (view (box :id "card"))))
+"##;
+    let report = verify_source(unanimated);
+    assert!(!report.valid);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "node_not_animated")
+    );
+
+    for bad in [
+        r#"(app BadAnimateSyntax
+  (screen Home
+    (action press [] (animate card))
+    (view (box :id "card" :animate :pulse))))"#,
+        r#"(app BadAnimateArity
+  (screen Home
+    (action press [] (animate "card" "extra"))
+    (view (box :id "card" :animate :pulse))))"#,
+        r#"(app EmptyAnimateId
+  (screen Home
+    (action press [] (animate ""))
+    (view (box :id "card" :animate :pulse))))"#,
+    ] {
+        assert!(parse_app(bad).is_err(), "expected parse error for {bad}");
+    }
+}
+
+#[tokio::test]
+async fn runtime_actions_record_animation_triggers_in_statement_order() {
+    let source = r##"
+(app AnimateActionRuntime
+  (screen Home
+    (state pressed :bool false)
+    (action press []
+      (do
+        (set! pressed true)
+        (animate "card")
+        (animate "pulse_btn")
+        (if pressed (animate "card"))))
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse)
+        (button :id "pulse_btn" :label "Go" :animate :bounce :on-tap (call press))))))
+"##;
+    let app = parse_app(source).expect("parse animate action app");
+    let mut runtime = Runtime::new(app).expect("runtime init");
+    let host = MockCapabilityHost::new();
+
+    let diff = runtime
+        .dispatch_action("press", &[], &host)
+        .await
+        .expect("action succeeds");
+    assert_eq!(
+        diff.state_changes.get("pressed"),
+        Some(&RuntimeValue::Bool(true))
+    );
+    assert_eq!(diff.animations, vec!["card", "pulse_btn", "card"]);
+
+    let state_diff = runtime
+        .set_state("pressed", RuntimeValue::Bool(false))
+        .expect("set state succeeds");
+    assert!(state_diff.animations.is_empty());
+
+    let serialized = serde_json::to_string(&diff).expect("serialize diff");
+    assert!(serialized.contains("\"animations\":[\"card\",\"pulse_btn\",\"card\"]"));
+    let roundtrip: refinel_core::RenderDiff =
+        serde_json::from_str(&serialized).expect("deserialize diff");
+    assert_eq!(roundtrip.animations, diff.animations);
+}
+
+#[test]
 fn verification_diagnostics_include_line_text_and_valid_animation_values() {
     let source = r##"(app HintApp
   (tokens (color :bg :light "#000000" :dark "#000000"))
@@ -4313,5 +4425,312 @@ fn named_style_rewrites_update_insert_remove_and_reject_invalid_refs() {
             .any(|d| d.code == "invalid_style_value"),
         "got: {:?}",
         report.diagnostics
+    );
+}
+
+#[test]
+fn border_and_border_color_verify_resolve_rewrite_and_reject_invalid_values() {
+    let src = r##"(app BorderApp
+  (tokens
+    (color :ink :light "#111827" :dark "#F9FAFB")
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (space :sm 4)
+    (radius :md 8))
+  (styles
+    (style :framed :border :space/sm :border-color :color/accent))
+  (screen Home
+    (state active :bool true)
+    (state memo :string "")
+    (view
+      (vstack :id "root" :border 2 :border-color :color/ink
+        (box :id "card" :border :space/sm :radius :radius/md
+          (text :id "title" :value "Hello" :border 2 :border-color :color/accent))
+        (button :id "btn" :label "Go" :border 0 :border-color "#00FF00")
+        (text-field :id "field" :bind memo :border 1)
+        (box :id "styled" :style :style/framed)))))
+"##;
+
+    let app = parse_app(src).expect("border app should parse");
+    let report = verify_source(src);
+    assert!(report.valid, "unexpected diagnostics: {:?}", report.diagnostics);
+
+    let runtime = Runtime::new(app.clone()).expect("runtime should build");
+    let tree = runtime.tree();
+    let root = tree.find_by_id("root").expect("root");
+    let root_border = root.props.iter().find(|p| p.name == "border").expect("root border");
+    assert_eq!(root_border.value, ResolvedPropValue::Number { value: 2.0 });
+    let root_color = root.props.iter().find(|p| p.name == "border-color").expect("root border-color");
+    assert_eq!(
+        root_color.value,
+        ResolvedPropValue::Color {
+            light: "#111827".to_string(),
+            dark: "#F9FAFB".to_string(),
+        }
+    );
+    assert!(matches!(
+        &root_color.provenance,
+        PropProvenance::Token { token_ref, .. } if token_ref == ":color/ink"
+    ));
+
+    let card = tree.find_by_id("card").expect("card");
+    let card_border = card.props.iter().find(|p| p.name == "border").expect("card border");
+    assert_eq!(card_border.value, ResolvedPropValue::Number { value: 4.0 });
+    assert!(matches!(
+        &card_border.provenance,
+        PropProvenance::Token { token_ref, category, token_name }
+            if token_ref == ":space/sm" && category == "space" && token_name == "sm"
+    ));
+
+    let title = tree.find_by_id("title").expect("title");
+    let title_color = title
+        .props
+        .iter()
+        .find(|p| p.name == "border-color")
+        .expect("title border-color");
+    assert_eq!(
+        title_color.value,
+        ResolvedPropValue::Color {
+            light: "#2563EB".to_string(),
+            dark: "#60A5FA".to_string(),
+        }
+    );
+
+    let styled = tree.find_by_id("styled").expect("styled");
+    let styled_border = styled
+        .props
+        .iter()
+        .find(|p| p.name == "border")
+        .expect("style border");
+    assert_eq!(styled_border.value, ResolvedPropValue::Number { value: 4.0 });
+    assert!(matches!(
+        &styled_border.provenance,
+        PropProvenance::Token { category, token_name, .. }
+            if category == "style" && token_name == "framed"
+    ));
+
+    let literal = apply_and_verify(
+        src,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "root".to_string(),
+            prop: "border".to_string(),
+            value: LiteralValue::Int(3),
+        }],
+    )
+    .expect("set literal border");
+    assert!(literal.0.contains(":border 3 :border-color :color/ink"));
+
+    let literal_color = apply_and_verify(
+        src,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "root".to_string(),
+            prop: "border-color".to_string(),
+            value: LiteralValue::Str("#123456".to_string()),
+        }],
+    )
+    .expect("set literal border-color");
+    assert!(literal_color.0.contains(":border-color \"#123456\""));
+
+    let tokens = apply_and_verify(
+        src,
+        &[
+            RewriteOp::SetNodePropToken {
+                node_id: "root".to_string(),
+                prop: "border".to_string(),
+                token_ref: ":space/sm".to_string(),
+            },
+            RewriteOp::SetNodePropToken {
+                node_id: "root".to_string(),
+                prop: "border-color".to_string(),
+                token_ref: ":color/accent".to_string(),
+            },
+        ],
+    )
+    .expect("set token border props");
+    assert!(tokens.0.contains(":border :space/sm :border-color :color/accent"));
+
+    let style_rewrite = apply_and_verify(
+        src,
+        &[
+            RewriteOp::SetStylePropLiteral {
+                style_name: "framed".to_string(),
+                prop: "border".to_string(),
+                value: LiteralValue::Int(6),
+            },
+            RewriteOp::SetStylePropToken {
+                style_name: "framed".to_string(),
+                prop: "border-color".to_string(),
+                token_ref: ":color/ink".to_string(),
+            },
+        ],
+    )
+    .expect("update style border props");
+    assert!(style_rewrite.0.contains(":border 6 :border-color :color/ink"));
+
+    let neg_border = verify_source(&src.replace(":border 2", ":border -1"));
+    assert!(
+        neg_border
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value" && d.message.contains(":border")),
+        "got: {:?}",
+        neg_border.diagnostics
+    );
+    let wrong_border_token = verify_source(&src.replace(":border 2", ":border :color/ink"));
+    assert!(
+        wrong_border_token
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "token_category_mismatch" && d.message.contains(":border")),
+        "got: {:?}",
+        wrong_border_token.diagnostics
+    );
+    let wrong_color_token =
+        verify_source(&src.replace(":border-color :color/ink", ":border-color :space/sm"));
+    assert!(
+        wrong_color_token
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "token_category_mismatch" && d.message.contains(":border-color")),
+        "got: {:?}",
+        wrong_color_token.diagnostics
+    );
+    let numeric_color =
+        verify_source(&src.replace(":border-color :color/ink", ":border-color 12"));
+    assert!(
+        numeric_color
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value" && d.message.contains(":border-color")),
+        "got: {:?}",
+        numeric_color.diagnostics
+    );
+    let bad_style_border = verify_source(&src.replace(":border :space/sm", ":border -2"));
+    assert!(
+        bad_style_border
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_style_value"),
+        "got: {:?}",
+        bad_style_border.diagnostics
+    );
+    let bad_style_color =
+        verify_source(&src.replace(":border-color :color/accent))", ":border-color :space/sm))"));
+    assert!(
+        bad_style_color
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "token_category_mismatch"),
+        "got: {:?}",
+        bad_style_color.diagnostics
+    );
+}
+
+#[test]
+fn shadow_prop_verifies_runtime_styles_and_rewrites() {
+    let source = r##"(app ShadowApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (space :md 16)
+    (radius :md 12))
+  (styles
+    (style :card
+      :bg :color/surface
+      :radius :radius/md
+      :shadow 40))
+  (screen Home
+    (state depth :int 20)
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md
+        (box :id "card" :style :style/card :padding :space/md :shadow 35
+          (text :id "label" :value "Hello" :color :color/bg))
+        (button :id "btn" :label "Go" :bg :color/surface :shadow (+ depth 10))
+        (text :id "flat" :value "Flat" :shadow 0)))))
+"##;
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    let app = parse_app(source).expect("parse shadow app");
+    let runtime = Runtime::new(app).expect("runtime");
+    let tree = runtime.tree();
+    let card = tree.find_by_id("card").expect("card");
+    assert_eq!(
+        card.props
+            .iter()
+            .find(|p| p.name == "shadow")
+            .map(|p| p.value.clone()),
+        Some(ResolvedPropValue::Number { value: 35.0 })
+    );
+    let btn = tree.find_by_id("btn").expect("btn");
+    assert_eq!(
+        btn.props
+            .iter()
+            .find(|p| p.name == "shadow")
+            .map(|p| p.value.clone()),
+        Some(ResolvedPropValue::Number { value: 30.0 })
+    );
+
+    // Style resolution carries `:shadow` onto styled nodes.
+    let resolved = parse_app(source).unwrap().with_resolved_styles();
+    let card_node = resolved.screens[0].view.find_by_id("card").expect("card");
+    assert_eq!(
+        card_node.prop("shadow").and_then(|p| match &p.value {
+            PropValue::Literal(LiteralValue::Int(v)) => Some(*v),
+            _ => None,
+        }),
+        Some(35)
+    );
+
+    // Rewrites insert, update, and remove `:shadow`.
+    let (inserted, _) = apply_and_verify(
+        source,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "flat".to_string(),
+            prop: "shadow".to_string(),
+            value: LiteralValue::Int(55),
+        }],
+    )
+    .expect("insert shadow");
+    assert!(inserted.contains(":shadow 55"));
+    let (updated, _) = apply_and_verify(
+        &inserted,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "flat".to_string(),
+            prop: "shadow".to_string(),
+            value: LiteralValue::Int(75),
+        }],
+    )
+    .expect("update shadow");
+    assert!(updated.contains(":shadow 75"));
+    let (removed, _) = apply_and_verify(
+        &updated,
+        &[RewriteOp::RemoveNodeProp {
+            node_id: "flat".to_string(),
+            prop: "shadow".to_string(),
+        }],
+    )
+    .expect("remove shadow");
+    assert!(!removed.contains(":shadow 75"));
+
+    // Invalid shadow values are rejected.
+    let negative = source.replace(":shadow 35", ":shadow -1");
+    assert!(verify_source(&negative).diagnostics.iter().any(|d| d.code == "invalid_prop_value"));
+    let too_large = source.replace(":shadow 35", ":shadow 101");
+    assert!(verify_source(&too_large).diagnostics.iter().any(|d| d.code == "invalid_prop_value"));
+    let keyword = source.replace(":shadow 35", ":shadow :strong");
+    assert!(verify_source(&keyword).diagnostics.iter().any(|d| d.code == "invalid_prop_value"));
+    let bad_type = source.replace(":shadow 35", ":shadow \"dark\"");
+    assert!(verify_source(&bad_type).diagnostics.iter().any(|d| d.code == "invalid_prop_value"));
+    let bad_expr = source.replace(":shadow (+ depth 10)", ":shadow (str depth)");
+    assert!(verify_source(&bad_expr).diagnostics.iter().any(|d| d.code == "type_mismatch"));
+    let bad_style = source.replace(":shadow 40", ":shadow 140");
+    let style_report = verify_source(&bad_style);
+    assert!(
+        style_report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_style_value"),
+        "got: {:?}",
+        style_report.diagnostics
     );
 }

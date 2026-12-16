@@ -17,7 +17,10 @@ import dev.refinel.devkit.protocol.ResolvedPropValue
  * delay, and loop semantics as the reference runtime.
  */
 @Composable
-internal fun Modifier.refinelMotion(props: Map<String, ResolvedPropValue>): Modifier {
+internal fun Modifier.refinelMotion(
+    props: Map<String, ResolvedPropValue>,
+    replayKey: Int = 0,
+): Modifier {
     val spec = remember(
         props["animate"],
         props["keyframes"],
@@ -29,13 +32,13 @@ internal fun Modifier.refinelMotion(props: Map<String, ResolvedPropValue>): Modi
         RefinelAnimationSpec.fromResolvedProps(props)
     }
     if (spec == null) return this
-    return animatedMotion(spec)
+    return animatedMotion(spec, replayKey)
 }
 
 @Composable
-private fun Modifier.animatedMotion(spec: RefinelAnimationSpec): Modifier {
-    val elapsedMs = remember(spec) { mutableDoubleStateOf(0.0) }
-    LaunchedEffect(spec) {
+private fun Modifier.animatedMotion(spec: RefinelAnimationSpec, replayKey: Int): Modifier {
+    val elapsedMs = remember(spec, replayKey) { mutableDoubleStateOf(0.0) }
+    LaunchedEffect(spec, replayKey) {
         elapsedMs.doubleValue = 0.0
         val startNanos = withFrameNanos { it }
         while (true) {

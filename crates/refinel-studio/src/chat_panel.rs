@@ -44,7 +44,6 @@ pub struct ChatPanelInputs<'a> {
 }
 
 pub struct ChatPanelCallbacks {
-    pub on_close: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_presentation: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_start_popover_drag: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut gpui::App)>,
     pub on_clear: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
@@ -106,7 +105,6 @@ pub fn render_chat_panel(
         theme.side_panel_surface
     };
 
-    let on_close = Rc::clone(&callbacks.on_close);
     let on_toggle_presentation = Rc::clone(&callbacks.on_toggle_presentation);
     let on_clear = Rc::clone(&callbacks.on_clear);
     let on_toggle_settings_btn = Rc::clone(&callbacks.on_toggle_settings);
@@ -219,16 +217,6 @@ pub fn render_chat_panel(
         true,
         theme,
         move |window, cx| on_toggle_presentation(window, cx),
-    ));
-
-    header_actions = header_actions.child(widgets::icon_circle_button(
-        "chat_close",
-        Icon::CloseX,
-        26.0,
-        false,
-        true,
-        theme,
-        move |window, cx| on_close(window, cx),
     ));
 
     let header = header_col.child(
@@ -1415,10 +1403,13 @@ fn humanize_prop_token(token: &str) -> String {
         "weight" => "ウェイト".to_string(),
         "color" => "文字色".to_string(),
         "bg" => "背景色".to_string(),
+        "border" => "外枠".to_string(),
+        "border-color" => "外枠の色".to_string(),
         "padding" => "パディング".to_string(),
         "margin" => "マージン".to_string(),
         "gap" => "要素間隔".to_string(),
         "radius" => "角丸".to_string(),
+        "shadow" => "影の濃さ".to_string(),
         "width" => "幅".to_string(),
         "height" => "高さ".to_string(),
         "align" => "揃え".to_string(),

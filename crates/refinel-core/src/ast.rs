@@ -201,6 +201,7 @@ fn stmt_needs_logic_support(stmt: &Stmt) -> bool {
         Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
             expr_needs_logic_support(value)
         }
+        Stmt::Animate { .. } => false,
         Stmt::If {
             cond,
             then_branch,
@@ -645,6 +646,11 @@ pub enum Stmt {
         expr: Expr,
         span: Span,
     },
+    Animate {
+        node_id: String,
+        node_id_span: Span,
+        span: Span,
+    },
     If {
         cond: Expr,
         then_branch: Box<Stmt>,
@@ -670,6 +676,7 @@ impl Stmt {
             Stmt::Do { span, .. }
             | Stmt::Set { span, .. }
             | Stmt::Await { span, .. }
+            | Stmt::Animate { span, .. }
             | Stmt::If { span, .. }
             | Stmt::Let { span, .. }
             | Stmt::Match { span, .. } => *span,
@@ -691,7 +698,25 @@ impl Stmt {
             }
             Stmt::Let { body, .. } => body.contains_await(),
             Stmt::Match { arms, .. } => arms.iter().any(|arm| arm.body.contains_await()),
-            Stmt::Set { .. } | Stmt::Expr(_) => false,
+            Stmt::Set { .. } | Stmt::Animate { .. } | Stmt::Expr(_) => false,
+        }
+    }
+
+    pub fn contains_animate(&self) -> bool {
+        match self {
+            Stmt::Animate { .. } => true,
+            Stmt::Do { stmts, .. } => stmts.iter().any(Stmt::contains_animate),
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                then_branch.contains_animate()
+                    || else_branch.as_deref().is_some_and(Stmt::contains_animate)
+            }
+            Stmt::Let { body, .. } => body.contains_animate(),
+            Stmt::Match { arms, .. } => arms.iter().any(|arm| arm.body.contains_animate()),
+            Stmt::Set { .. } | Stmt::Await { .. } | Stmt::Expr(_) => false,
         }
     }
 }
@@ -2332,6 +2357,34 @@ fn parse_stmt(source: &str, expr: &SExpr) -> Result<Stmt, ParseError> {
                 let inner = parse_expr(source, &items[1])?;
                 return Ok(Stmt::Await {
                     expr: inner,
+                    span: expr.span,
+                });
+            }
+            "animate" => {
+                if items.len() != 2 {
+                    return Err(ParseError::ast(
+                        source,
+                        "animate must have form (animate \"<node-id>\")",
+                        expr.span,
+                    ));
+                }
+                let node_id = items[1].as_str().ok_or_else(|| {
+                    ParseError::ast(
+                        source,
+                        "animate node id must be a string literal",
+                        items[1].span,
+                    )
+                })?;
+                if node_id.trim().is_empty() {
+                    return Err(ParseError::ast(
+                        source,
+                        "animate node id cannot be empty",
+                        items[1].span,
+                    ));
+                }
+                return Ok(Stmt::Animate {
+                    node_id: node_id.to_string(),
+                    node_id_span: items[1].span,
                     span: expr.span,
                 });
             }

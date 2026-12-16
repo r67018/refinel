@@ -873,6 +873,7 @@ fn emit_css_node(
             }
             emit_css_dimensions_and_bg(out, app, node, is_root, parent_stack)?;
             let _ = writeln!(out, "  border-radius: {radius};");
+            emit_css_shadow_props(out, app, node)?;
             emit_css_animation_declarations(out, node);
             out.push_str("}\n");
         }
@@ -906,6 +907,7 @@ fn emit_css_node(
             }
             emit_css_dimensions_and_bg(out, app, node, is_root, parent_stack)?;
             let _ = writeln!(out, "  border-radius: {radius};");
+            emit_css_shadow_props(out, app, node)?;
             emit_css_animation_declarations(out, node);
             out.push_str("}\n");
         }
@@ -1028,6 +1030,13 @@ fn emit_css_dimensions_and_bg(
     if let Some(bg) = emit_css_color_prop(app, node.prop("bg"))? {
         let _ = writeln!(out, "  background: {bg};");
     }
+    if node.prop("border").is_some() {
+        let width = emit_css_dimension_prop(app, node.prop("border"))?
+            .unwrap_or_else(|| "0px".to_string());
+        let color = emit_css_color_prop(app, node.prop("border-color"))?
+            .unwrap_or_else(|| "var(--refinel-default-text)".to_string());
+        let _ = writeln!(out, "  border: {width} solid {color};");
+    }
     Ok(())
 }
 
@@ -1042,7 +1051,48 @@ fn emit_css_box_props(
     if let Some(rad) = emit_css_dimension_prop(app, node.prop("radius"))? {
         let _ = writeln!(out, "  border-radius: {rad};");
     }
+    emit_css_shadow_props(out, app, node)?;
     Ok(())
+}
+
+fn emit_css_shadow_props(
+    out: &mut String,
+    app: &App,
+    node: &ViewNode,
+) -> Result<(), CompileError> {
+    let Some(prop) = node.prop("shadow") else {
+        return Ok(());
+    };
+    match &prop.value {
+        PropValue::Literal(LiteralValue::Int(i)) => {
+            emit_css_shadow_decl(out, *i as f64);
+        }
+        PropValue::Literal(LiteralValue::Float(f)) => {
+            emit_css_shadow_decl(out, *f);
+        }
+        PropValue::Expr { .. } => {}
+        _ => {
+            return Err(CompileError::Internal(
+                "invalid shadow property value".to_string(),
+            ));
+        }
+    }
+    let _ = app;
+    Ok(())
+}
+
+fn emit_css_shadow_decl(out: &mut String, strength: f64) {
+    let alpha = refinel_core::shadow_alpha(strength);
+    if alpha <= 0.0 {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "  box-shadow: 0 {}px {}px rgba(0, 0, 0, {});",
+        format_number(refinel_core::SHADOW_OFFSET_Y),
+        format_number(refinel_core::SHADOW_BLUR_RADIUS),
+        format_number(alpha)
+    );
 }
 
 fn is_zero_height(node: &ViewNode) -> bool {
@@ -1200,6 +1250,9 @@ enum BindingTarget<'a> {
     IfCondition(&'a Expr),
     StylePx {
         css_prop: &'static str,
+        expr: &'a Expr,
+    },
+    StyleShadow {
         expr: &'a Expr,
     },
 }
@@ -1414,6 +1467,7 @@ fn collect_view_analysis<'a>(
         ("margin", "margin"),
         ("gap", "gap"),
         ("radius", "borderRadius"),
+        ("border", "borderWidth"),
         ("size", "fontSize"),
     ] {
         if is_root && matches!(prop_name, "width" | "height") {
@@ -1430,6 +1484,18 @@ fn collect_view_analysis<'a>(
                 target: BindingTarget::StylePx { css_prop, expr },
             });
         }
+    }
+
+    if let Some(p) = node.prop("shadow")
+        && let PropValue::Expr { expr, .. } = &p.value
+    {
+        let mut deps = BTreeSet::new();
+        collect_expr_state_deps(expr, state_names, &HashSet::new(), &mut deps);
+        bindings.push(ReactiveBinding {
+            node_id,
+            deps,
+            target: BindingTarget::StyleShadow { expr },
+        });
     }
 
     match node.kind {
@@ -1634,6 +1700,42 @@ fn emit_js_pure_runtime(out: &mut String) {
     out.push_str("function refinelSplit(s, sep) {\n");
     out.push_str("  return sep === \"\" ? [\"\", ...Array.from(s), \"\"] : s.split(sep);\n");
     out.push_str("}\n\n");
+}
+
+fn emit_js_animation_trigger_runtime(out: &mut String, pad: &str) {
+    let _ = writeln!(out, "{pad}const __refinelPendingAnimations = [];");
+    let _ = writeln!(out, "{pad}function __refinelFlushAnimations() {{");
+    let _ = writeln!(
+        out,
+        "{pad}  const pending = __refinelPendingAnimations.splice(0);"
+    );
+    let _ = writeln!(out, "{pad}  for (const nodeId of pending) {{");
+    let _ = writeln!(
+        out,
+        "{pad}    for (const el of document.querySelectorAll(\"[data-refinel-id], [data-refinel-source-id]\")) {{"
+    );
+    let _ = writeln!(
+        out,
+        "{pad}      if (el.getAttribute(\"data-refinel-id\") !== nodeId && el.getAttribute(\"data-refinel-source-id\") !== nodeId) continue;"
+    );
+    let _ = writeln!(
+        out,
+        "{pad}      const keys = [\"animationName\", \"animationDuration\", \"animationDelay\", \"animationTimingFunction\", \"animationIterationCount\", \"animationDirection\", \"animationFillMode\"];"
+    );
+    let _ = writeln!(
+        out,
+        "{pad}      const saved = keys.map((key) => el.style[key]);"
+    );
+    let _ = writeln!(out, "{pad}      el.style.animation = \"none\";");
+    let _ = writeln!(out, "{pad}      void el.offsetWidth;");
+    let _ = writeln!(
+        out,
+        "{pad}      for (let i = 0; i < keys.length; i++) el.style[keys[i]] = saved[i];"
+    );
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}  }}");
+    let _ = writeln!(out, "{pad}}}");
+    let _ = writeln!(out);
 }
 
 fn pure_fn_js_name(name: &str) -> String {
@@ -1876,6 +1978,11 @@ fn emit_screen_js(
     }
     let _ = writeln!(out, "{pad}}};\n");
 
+    let has_animation_actions = screen.actions.iter().any(|a| a.body.contains_animate());
+    if has_animation_actions {
+        emit_js_animation_trigger_runtime(out, &pad);
+    }
+
     // Dynamic list renderers (ONLY emitted when screen contains `for` loops)
     let js_ctx = JsEmitCtx {
         app,
@@ -1972,6 +2079,9 @@ fn emit_screen_js(
             &params_set,
             base_indent + 1,
         )?;
+        if action.body.contains_animate() {
+            let _ = writeln!(out, "{pad}  __refinelFlushAnimations();");
+        }
         let _ = writeln!(out, "{pad}}}\n");
     }
 
@@ -2285,6 +2395,7 @@ fn emit_js_dynamic_style_props(
         ("margin", "margin"),
         ("gap", "gap"),
         ("radius", "borderRadius"),
+        ("border", "borderWidth"),
         ("size", "fontSize"),
     ] {
         if let Some(p) = node.prop(prop_name)
@@ -2293,6 +2404,20 @@ fn emit_js_dynamic_style_props(
             let js = emit_js_expr(expr, ctx.app, Some(ctx.screen), env, locals, true)?;
             let _ = writeln!(out, "{pad}{el_var}.style.{css_prop} = `${{{js}}}px`;");
         }
+    }
+    if let Some(p) = node.prop("shadow")
+        && let PropValue::Expr { expr, .. } = &p.value
+    {
+        let js = emit_js_expr(expr, ctx.app, Some(ctx.screen), env, locals, true)?;
+        let _ = writeln!(out, "{pad}{{");
+        let _ = writeln!(out, "{pad}  const __shadowStrength = Number({js});");
+        let _ = writeln!(
+            out,
+            "{pad}  {el_var}.style.boxShadow = __shadowStrength > 0 ? `0 {}px {}px rgba(0, 0, 0, ${{Math.min(Math.max(__shadowStrength / 100, 0), 1)}})` : \"none\";",
+            format_number(refinel_core::SHADOW_OFFSET_Y),
+            format_number(refinel_core::SHADOW_BLUR_RADIUS),
+        );
+        let _ = writeln!(out, "{pad}}}");
     }
     Ok(())
 }
@@ -2700,6 +2825,18 @@ fn emit_binding_mutation(
             let _ = writeln!(out, "{pad}  {var}.style.{css_prop} = `${{{js}}}px`;");
             let _ = writeln!(out, "{pad}}}");
         }
+        BindingTarget::StyleShadow { expr } => {
+            let js = emit_js_expr(expr, app, Some(screen), state_types, &empty_params, true)?;
+            let _ = writeln!(out, "{pad}if ({var}) {{");
+            let _ = writeln!(out, "{pad}  const __shadowStrength = Number({js});");
+            let _ = writeln!(
+                out,
+                "{pad}  {var}.style.boxShadow = __shadowStrength > 0 ? `0 {}px {}px rgba(0, 0, 0, ${{Math.min(Math.max(__shadowStrength / 100, 0), 1)}})` : \"none\";",
+                format_number(refinel_core::SHADOW_OFFSET_Y),
+                format_number(refinel_core::SHADOW_BLUR_RADIUS),
+            );
+            let _ = writeln!(out, "{pad}}}");
+        }
     }
 
     Ok(())
@@ -2817,6 +2954,14 @@ fn emit_js_stmt(
             } else {
                 let _ = writeln!(out, "{pad}await {code};");
             }
+            Ok(())
+        }
+        Stmt::Animate { node_id, .. } => {
+            let _ = writeln!(
+                out,
+                "{pad}__refinelPendingAnimations.push({});",
+                js_string_literal(node_id)
+            );
             Ok(())
         }
         Stmt::If {

@@ -1,6 +1,26 @@
 use refinel_core::{CompileError, TargetCompiler, TargetId, parse_app};
 use refinel_target_gtk4::{Gtk4Compiler, compile_gtk4};
 
+const BORDER_RFL: &str = r##"(app BorderApp
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :stroke :light "#0F172A" :dark "#F8FAFC")
+    (space :thin 2)
+    (radius :md 10))
+  (screen Home
+    (state memo :string "")
+    (state items (list :int) [1 2])
+    (view
+      (vstack :id "root" :padding 16 :border 1 :border-color :color/stroke
+        (box :id "card" :border :space/thin :border-color :color/stroke :radius :radius/md :bg :color/surface
+          (text :id "label" :value "Framed" :border 2 :radius 6 :border-color "#FF0000"))
+        (button :id "ok" :label "OK" :border 1)
+        (text-field :id "memo" :bind memo :placeholder "Memo" :border :space/thin)
+        (for :id "rows" [item items]
+          (box :id "row" :border 2
+            (text :id "row_label" :value (str item) :border 1 :border-color "#00FF00")))))))
+"##;
+
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
     (use clipboard/copy))
@@ -814,6 +834,7 @@ pub mod prelude {
     pub trait WidgetExt {
         fn set_widget_name(&self, _: &str) {}
         fn add_css_class(&self, _: &str) {}
+        fn remove_css_class(&self, _: &str) {}
         fn set_hexpand(&self, _: bool) {}
         fn set_vexpand(&self, _: bool) {}
         fn set_halign(&self, _: Align) {}
@@ -894,6 +915,7 @@ pub mod glib {
         pub fn default() -> Self { Self }
         pub fn spawn_local<F: std::future::Future<Output = ()> + 'static>(&self, _: F) {}
     }
+    pub fn idle_add_local_once<F: FnOnce() + 'static>(_f: F) {}
 }
 "##;
 
@@ -1057,6 +1079,7 @@ pub mod prelude {
     pub trait WidgetExt {
         fn set_widget_name(&self, _: &str) {}
         fn add_css_class(&self, _: &str) {}
+        fn remove_css_class(&self, _: &str) {}
         fn set_hexpand(&self, _: bool) {}
         fn set_vexpand(&self, _: bool) {}
         fn set_halign(&self, _: Align) {}
@@ -1157,6 +1180,7 @@ pub mod glib {
         pub fn default() -> Self { Self }
         pub fn spawn_local<F: std::future::Future<Output = ()> + 'static>(&self, _: F) {}
     }
+    pub fn idle_add_local_once<F: FnOnce() + 'static>(_f: F) {}
 }
 "##;
 
@@ -1764,4 +1788,106 @@ fn named_styles_apply_to_gtk4_views() {
     assert!(css.contains("font-size: 12px"));
     assert!(css.contains("font-size: 18px"));
     assert!(css.contains("font-family: \"Georgia\", sans-serif"));
+}
+
+#[test]
+fn compiles_borders_and_border_colors() {
+    let app = parse_app(BORDER_RFL).expect("parse");
+    let bundle = compile_gtk4(&app).expect("compile");
+    let css = &bundle.files["style.css"];
+
+    assert!(css.contains("@define-color refinel_default_border #0F172A;"));
+    assert!(css.contains("@define-color refinel_default_border #F8FAFC;"));
+    assert!(css.contains(".refinel-node-root {"));
+    assert!(css.contains("border: 1px solid @refinel_color_stroke;"));
+    assert!(css.contains(".refinel-node-card {"));
+    assert!(css.contains("border: 2px solid @refinel_color_stroke;"));
+    assert!(css.contains(".refinel-node-label {"));
+    assert!(css.contains("border: 2px solid #FF0000;"));
+    assert!(css.contains(".refinel-node-ok {"));
+    assert!(css.contains("border: 1px solid @refinel_default_border;"));
+    assert!(css.contains(".refinel-node-memo {"));
+    let memo_rule = gtk_css_rule(css, ".refinel-node-memo");
+    assert!(memo_rule.contains("border: 2px solid @refinel_default_border;"));
+    assert!(css.contains(".refinel-node-row {"));
+    assert!(css.contains("border: 2px solid @refinel_default_border;"));
+    assert!(css.contains(".refinel-node-row-label {"));
+    assert!(css.contains("border: 1px solid #00FF00;"));
+}
+
+#[test]
+fn compiles_actions_that_replay_gtk4_animations() {
+    let source = r##"(app AnimateActionGtk
+  (screen Home
+    (state count :int 0)
+    (action bump []
+      (do
+        (set! count (+ count 1))
+        (animate "card")))
+    (view
+      (vstack :id "root"
+        (text :id "label" :value (str count))
+        (box :id "card" :animate :pulse)
+        (button :id "cta" :label (str "Go " count) :animate :fade-in
+                :on-tap (call bump))))))
+"##;
+    let app = parse_app(source).expect("parse animate action app");
+    let bundle = compile_gtk4(&app).expect("compile gtk4 animate action app");
+    let home = &bundle.files["home.rs"];
+
+    assert!(
+        home.contains("type RefinelMotionTarget = (&'static str, gtk4::Widget, &'static str);")
+    );
+    assert!(home.contains("fn refinel_restart_animation(widget: &gtk4::Widget, css_class: &str)"));
+    assert!(home.contains("fn refinel_flush_animations("));
+    assert!(home.contains(
+        "let motion_targets: Rc<RefCell<Vec<RefinelMotionTarget>>> = Rc::new(RefCell::new(Vec::new()));"
+    ));
+    assert!(home.contains(
+        "let pending_animations: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));"
+    ));
+    assert!(home.contains(
+        "fn action_bump(state: &Rc<RefCell<HomeState>>, sync_ui: &Rc<dyn Fn()>, animations: &Rc<RefCell<Vec<String>>>)"
+    ));
+    assert!(home.contains("animations.borrow_mut().push(String::from(\"card\"));"));
+    assert!(home.contains("motion_targets.borrow_mut().push((\"card\","));
+    assert!(home.contains("\"refinel-node-card\"));"));
+    assert!(home.contains("motion_targets.borrow_mut().push((\"cta\","));
+    assert!(home.contains("refinel_flush_animations(&motion_targets, &pending_animations);"));
+    assert!(home.contains("action_bump(&state, &sync_ui, &animations);"));
+    assert!(home.contains("gtk4::glib::idle_add_local_once"));
+
+    assert_gtk4_bundle_compiles_with_rustc("animate_actions", &bundle, &["home"]);
+}
+
+const SHADOW_RFL: &str = r##"(app ShadowApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (state depth :int 20)
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md
+        (box :id "card" :padding :space/md :bg :color/surface :radius :radius/md :shadow 35
+          (text :id "label" :value "Hello" :shadow 0))
+        (button :id "btn" :label "Go" :bg :color/surface :shadow (+ depth 10))))))
+"##;
+
+#[test]
+fn compiles_shadow_strength_to_gtk_css() {
+    let app = parse_app(SHADOW_RFL).unwrap();
+    let bundle = compile_gtk4(&app).expect("compile gtk4 with shadow");
+    let css = &bundle.files["style.css"];
+    assert!(
+        css.contains("box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);"),
+        "gtk css missing shadow:\n{css}"
+    );
+    let flat_rule = css
+        .split(".refinel-node-label {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .unwrap_or("");
+    assert!(!flat_rule.contains("box-shadow"), "zero shadow must not emit box-shadow");
 }
