@@ -1,6 +1,8 @@
 pub mod animation;
 pub mod ast;
+pub mod document;
 pub mod icons;
+pub mod printer;
 pub mod rewrite;
 pub mod runtime;
 pub mod sexpr;
@@ -11,8 +13,8 @@ pub mod verify;
 
 pub use animation::{
     AnimationEasing, AnimationFrame, AnimationKeyframe, AnimationLoop, AnimationPreset,
-    AnimationSpec, CUSTOM_ANIMATE_KEYWORD, CubicBezier, MAX_KEYFRAMES, MAX_OFFSET_PX, format_decimal,
-    format_keyframes, parse_keyframes,
+    AnimationSpec, CUSTOM_ANIMATE_KEYWORD, CubicBezier, MAX_KEYFRAMES, MAX_OFFSET_PX,
+    format_decimal, format_keyframes, parse_keyframes,
 };
 pub use ast::{
     AlignAnchor, App, AxisAlign, BUILTIN_PURE_FUNCTIONS, EnumDecl, EnumVariant, FnDecl, FnParam,

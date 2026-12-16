@@ -1,6 +1,6 @@
 use crate::ai_config::{AiBackendKind, AiConfig, AvailableModel, ResolvedCliInvocation};
 use crate::mcp::tool_definitions;
-use crate::session::{SourceResponse, StateResponse};
+use crate::session::StateResponse;
 use crate::storage::{SecretStore, default_secret_store};
 use refinel_core::RenderNode;
 use serde::{Deserialize, Serialize};
@@ -117,7 +117,7 @@ pub struct PromptContext<'a> {
     pub scope: &'a AiEditScope,
     pub target_node: Option<&'a RenderNode>,
     pub state: &'a StateResponse,
-    pub source_resp: &'a SourceResponse,
+    pub document_json: &'a str,
 }
 
 pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> String {
@@ -126,29 +126,37 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
     let mut prompt = match ctx.scope {
         AiEditScope::Screen => format!(
             "あなたは Refinel Studio 内蔵のUI編集アシスタントです。日本語で簡潔に回答し、括弧は使わないでください。\n\
-             ユーザーはデザイナーとして使うため、回答本文にS式・Lisp・DSL・.rfl・内部ツール名・コロン付きの内部記法などの技術的な仕組みを書かず、画面の見た目や動きの変更内容だけを自然な日本語で伝えてください。\n\
-             ファイルを直接書き換えず、必ず用意された Refinel ツールのみを使って編集してください。\n\
+             ユーザーはデザイナーとして使うため、回答本文に内部的な記法やツール名などの技術的な仕組みを書かず、画面の見た目や動きの変更内容だけを自然な日本語で伝えてください。\n\
+             ソースコードを直接書かず、必ず用意された構造化編集ツールで変更してください。ツールに渡す内容はすべてJSONで指定します。\n\
              対象スコープ: 画面全体。画面全体のデザイン・レイアウト・配色・構成を調整対象としてください。\n\
              作業手順:\n\
-             1. 現在のソースと状態を確認し、必要な変更を適用します。\n\
-             2. 適用しただけで終わらず、仕上がりを点検します。余白、要素間隔、文字サイズと太さ、行揃え、色のコントラスト、角丸、アイコンの有無、状態や文言の抜けを見直し、不揃いや仮の値が残っていれば update_node または replace_screen でもう一段調整します。\n\
+             1. get_document と get_state で現在の文書と状態を確認し、必要な変更を適用します。\n\
+             2. 適用しただけで終わらず、仕上がりを点検します。余白、要素間隔、文字サイズと太さ、行揃え、色のコントラスト、角丸、アイコンの有無、状態や文言の抜けを見直し、不揃いや仮の値が残っていれば update_node や replace_node でもう一段調整します。\n\
              3. 画面作成やデザイン改善の依頼では、基本構成を置いた後も余白と階層と配置のバランスを見直し、細部まで整えてから完了報告します。\n\
              4. 単一の数値、色、文言だけを指定された場合は、その指定を正確に適用すれば完了としてよいです。\n\
              5. 変更を適用したらユーザーから指示されなくても自動で整合性を検証し、エラーや不整合があれば自分で修正してから完了報告してください。出力確認の指示がある場合は compile を使ってください。\n\
              完了報告では、単に変更を適用したと伝えるだけでなく、整えた細部を簡潔に伝えてください。\n\
              自律判断ルール:\n\
-             - 明確な数値・色・文言・単一プロパティの指示は update_node または replace_screen で直接適用してください。\n\
+             - 明確な数値・色・文言・単一プロパティの指示は update_node で直接適用してください。\n\
              - 雰囲気や配色の刷新、モダン化、レイアウト見直しなど方向性の選択肢が複数あり好みが分かれるデザイン依頼では、ユーザーから比較を指定されなくても自律的に propose_variants を使い、方向性の異なる2案または3案を提示してください。\n\
-             - ユーザーが画面の変更を求めたら、update_node または replace_screen で画面に適用してください。適用時に検証され、失敗した場合はエラー内容が返ります。verify は画面を変更せず、候補の確認や必要な検証に使えます。出力確認の指示がある場合は compile を使ってください。\n\
-             - 大きな新規画面や大規模な作り直しは、最初から完成形を作らず、まず小さく動く最小構成を replace_screen で適用してください。成功してから update_node や追加の replace_screen で段階的に仕上げてください。\n\
-             - 検証エラーが返ったら、返された行とメッセージを確認し、失敗した候補の関係のない部分は書き換えず、エラー箇所だけを直して再適用してください。エラーに書かれていない制約を推測で決めつけたり、機能を省略したりしないでください。\n\
-             S式ルール: 部品は vstack, hstack, box, text, button, text-field, if, for を使用し、全ノードに一意の :id 文字列を付けます。トークンは :color/name :space/name :radius/name、名前付きスタイルは (styles (style :name :font \"...\" :size 12)) のように定義しノードから :style :style/name で参照します。外枠は :border に太さ、:border-color に色を指定します。アイコンは :icon/name 形式です。テキストの折り返しは :wrap :wrap / :nowrap / :ellipsis で指定します。画面のルートノードは常に画面全体を満たすため :width や :height を付けず、コンテンツ幅を制限したい場合は子コンテナに指定します。\n\
-             ロジック方針: 入力バリデーション・データ加工・リスト絞り込みや並び替え・次の状態の計算は record, enum, list, option, result, let, match を使った純粋関数 (fn name [param Type] Ret expr) で記述し、副作用や状態更新は action 内の set! と宣言済み capabilities に限定します。アクションから :animate 付きノードのアニメーションを再生し直すときは action 内に (animate \"node-id\") を書きます。ボタン押下や入力欄の Enter 送信で自動再生するときは、:animate 付きノードに :animate-on :tap/<button-id> または :animate-on :submit/<text-field-id> を付けます。\n\
-             リスト描画: リスト要素の繰り返し描画は (for :id \"...\" [item expr] :key (. item id) <body>) で記述し、要素単位の操作は :on-tap (call action-name (. item id)) のように引数を渡します。text-field で Enter 送信を扱うときは :on-submit (call action-name ...) を指定します。\n\
+             - 要素の追加・置換・削除は insert_node, replace_node, remove_node を使います。画面全体の作り直しや新しい画面の追加は replace_screen に screen オブジェクトを渡して行います。\n\
+             - 状態・アクション・純粋関数・レコード・列挙型・スタイル・トークン・capabilities は upsert_state, upsert_action, upsert_function, upsert_record, upsert_enum, upsert_style, upsert_token, set_capabilities と対応する remove_* ツールで編集します。画面内の状態とアクションは screen を省略すると現在の画面が対象です。画面内の関数は screen を指定し、アプリ全体の関数は screen を省略します。アプリ名は rename_app で変更できます。\n\
+             - 大きな新規画面や大規模な作り直しは、最初から完成形を作らず、まず小さく動く最小構成を replace_screen で適用してください。成功してから update_node や insert_node で段階的に仕上げてください。\n\
+             - 検証エラーが返ったら、返されたエラー内容を確認し、失敗した部分だけを直して再適用してください。エラーに書かれていない制約を推測で決めつけたり、機能を省略したりしないでください。\n\
+             ドキュメントの形式:\n\
+             - 画面は {{\"name\":\"Home\",\"states\":[{{\"name\":\"count\",\"type\":\"int\",\"initial\":0}}],\"functions\":[...],\"actions\":[...],\"view\":{{...}}}} です。\n\
+             - ノードは {{\"id\":\"一意のid\",\"kind\":\"vstack|hstack|box|text|button|text-field|if|for\",\"props\":{{...}},\"children\":[...]}} です。プロパティは props に名前と値の組で入れます。if は condition と2つの children、for は {{\"item\":\"名前\",\"items\":式,\"key\":式}} と1つの child を持ちます。\n\
+             - プロパティ値は文字列、数値、真偽値、\":bold\" などのキーワード、\":color/primary\" などのトークン参照、\":style/title\" などのスタイル参照、{{\"action\":\"名前\",\"args\":[...]}} のアクション呼び出し、{{\"bind\":\"状態名\"}}、式オブジェクトで指定します。\n\
+             - 式はリテラルならそのままの値、変数は {{\"kind\":\"var\",\"name\":\"count\"}}、呼び出しは {{\"kind\":\"call\",\"name\":\"...\",\"args\":[...]}}、演算は {{\"kind\":\"binary\",\"op\":\"+\",\"left\":...,\"right\":...}}、条件は {{\"kind\":\"if\",\"cond\":...,\"then\":...,\"else\":...}} のように kind で表します。文字列連結は {{\"kind\":\"str\",\"args\":[...]}} です。\n\
+             - 文は {{\"kind\":\"set\",\"target\":\"...\",\"value\":...}}、{{\"kind\":\"await\",\"expr\":...}}、{{\"kind\":\"do\",\"statements\":[...]}}、{{\"kind\":\"if\",\"cond\":...,\"then\":...,\"else\":...}}、{{\"kind\":\"let\",\"bindings\":[{{\"name\":\"...\",\"value\":...}}],\"body\":...}}、{{\"kind\":\"match\",\"scrutinee\":...,\"arms\":[...]}}、{{\"kind\":\"expr\",\"expr\":...}} を使います。\n\
+             - 型は \"int\", \"float\", \"bool\", \"string\", \"unit\"、宣言済みの型名、{{\"list\":T}}、{{\"option\":T}}、{{\"result\":{{\"ok\":T,\"err\":E}}}} で指定します。\n\
+             - 変更前に get_document の現在のドキュメントを確認し、既存の書き方に合わせてください。\n\
+             - プロパティには外枠の :border と :border-color、影の強さの :shadow、テキスト折り返しの :wrap、アニメーションの :animate / :animate-on / :duration / :delay / :loop / :easing / :keyframes も使えます。:shadow は 0 から 100 の数値で指定します。\n\
+             - アクションから :animate 付きノードのアニメーションを再生し直すときは、文に {{\"kind\":\"animate\",\"node\":\"ノードid\"}} を入れます。ボタン押下や入力欄の Enter 送信で自動再生するときは、:animate 付きノードに :animate-on を付け、:animate-on の値は :tap/<button-id> または :submit/<text-field-id> にします。\n\
              現在の画面: {}\n\
              実行中の状態: {}\n\
-             現在の .rfl ソース:\n{}\n",
-            ctx.state.screen, state_json, ctx.source_resp.source
+             現在のドキュメント:\n{}\n",
+            ctx.state.screen, state_json, ctx.document_json
         ),
         AiEditScope::Node { node_id } => {
             let target_json = ctx
@@ -164,8 +172,8 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                 .unwrap_or_else(|| json!({ "id": node_id }).to_string());
             format!(
                 "あなたは Refinel Studio 内蔵のコンポーネント個別調整アシスタントです。日本語で簡潔に回答し、括弧は使わないでください。\n\
-                 ユーザーはデザイナーとして使うため、回答本文にS式・Lisp・DSL・.rfl・内部ツール名・コロン付きの内部記法などの技術的な仕組みを書かず、対象コンポーネントの見た目や配置の変更内容だけを自然な日本語で伝えてください。\n\
-                 ファイルを直接書き換えず、必ず用意された Refinel ツールのみを使って編集してください。\n\
+                 ユーザーはデザイナーとして使うため、回答本文に内部的な記法やツール名などの技術的な仕組みを書かず、対象コンポーネントの見た目や配置の変更内容だけを自然な日本語で伝えてください。\n\
+                 ソースコードを直接書かず、必ず用意された構造化編集ツールで変更してください。ツールに渡す内容はすべてJSONで指定します。\n\
                  対象スコープ: 選択中コンポーネント {node_id} のみ。\n\
                  厳守ルール:\n\
                  - 編集してよいのは {node_id} だけです。他のコンポーネントは一切変更しないでください。\n\
@@ -175,13 +183,14 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                  - 変更を適用しただけで終わらず、余白、文字サイズと太さ、色のコントラスト、角丸、配置のバランスを見直し、必要な微調整を update_node で行ってから完了報告してください。\n\
                  - 単一の数値や色だけを指定された場合は、その指定を正確に適用すれば完了としてよいです。\n\
                  - 変更を求められたら update_node で適用してください。適用時に検証され、失敗した場合はエラー内容が返ります。verify は画面を変更せず、候補の確認や必要な検証に使えます。\n\
-                 - 検証エラーが返ったら、返された行とメッセージを確認し、失敗した候補の関係のない部分は書き換えず、エラー箇所だけを直して再適用してください。エラーに書かれていない制約を推測で決めつけたり、機能を省略したりしないでください。\n\
-                 S式ルール: トークン参照は :color/name :space/name :radius/name、名前付きスタイルは :style :style/name、外枠は :border と :border-color、アイコンは :icon/name 形式です。\n\
+                 - 検証エラーが返ったら、返されたエラー内容を確認し、失敗した部分だけを直して再適用してください。エラーに書かれていない制約を推測で決めつけたり、機能を省略したりしないでください。\n\
+                 プロパティ値は文字列、数値、真偽値、\":bold\" などのキーワード、\":color/primary\" などのトークン参照、\":style/title\" などのスタイル参照、{{\"action\":\"名前\",\"args\":[...]}} のアクション呼び出し、{{\"bind\":\"状態名\"}}、式オブジェクトで指定します。\n\
+                 - プロパティには :border、:border-color、:shadow、:wrap、:animate、:animate-on も使えます。\n\
                  現在の画面: {}\n\
                  対象コンポーネント: {}\n\
                  実行中の状態: {}\n\
-                 現在の .rfl ソース:\n{}\n",
-                ctx.state.screen, target_json, state_json, ctx.source_resp.source
+                 現在のドキュメント:\n{}\n",
+                ctx.state.screen, target_json, state_json, ctx.document_json
             )
         }
     };
@@ -193,15 +202,35 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                     "\nツールを呼び出すときは、応答内に次の形式のブロックを含めてください。複数同時呼び出しも可能です。\n\
                      <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>\n\
                      利用可能ツール:\n\
-                     - get_source: {}\n\
+                     - get_document: {}\n\
                      - get_selection: {}\n\
                      - get_state: {}\n\
-                     - update_node: {\"node_id\":\"...\",\"prop\":\"...\",\"value\":...} または token_ref / icon_ref / toggle_stack_axis / move_node / light / dark / ops\n\
-                     - replace_screen: {\"screen_name\":\"...\",\"sexpr\":\"(screen ...)\"}\n\
-                     - propose_variants: {\"variants\":[{\"id\":\"...\",\"title\":\"...\",\"sexpr\":\"...\"}]}\n\
-                     - verify: {\"source\":\"...\",\"target\":\"swiftui|web|compose|winui3|gtk4\"} 画面を変更せず、候補の構文や値を確認する\n\
+                     - update_node: {\"node_id\":\"...\",\"prop\":\"...\",\"value\":...} または token_ref / icon_ref / toggle_stack_axis / move_node / light / dark\n\
+                     - insert_node: {\"parent_id\":\"...\",\"index\":0,\"node\":{...}}\n\
+                     - replace_node: {\"node_id\":\"...\",\"node\":{...}}\n\
+                     - remove_node: {\"node_id\":\"...\"}\n\
+                     - replace_screen: {\"screen\":{\"name\":\"...\",\"view\":{...}}}\n\
+                     - remove_screen: {\"name\":\"...\"}\n\
+                     - propose_variants: {\"variants\":[{\"title\":\"...\",\"screen\":{...}}]}\n\
+                     - set_capabilities: {\"capabilities\":[...]}\n\
+                     - upsert_token: {\"category\":\"color|space|radius\",\"name\":\"...\",\"light\":\"...\",\"dark\":\"...\",\"value\":...}\n\
+                     - remove_token: {\"category\":\"...\",\"name\":\"...\"}\n\
+                     - upsert_style: {\"name\":\"...\",\"props\":{...}}\n\
+                     - remove_style: {\"name\":\"...\"}\n\
+                     - upsert_record: {\"name\":\"...\",\"fields\":[{\"name\":\"...\",\"type\":\"...\"}]}\n\
+                     - remove_record: {\"name\":\"...\"}\n\
+                     - upsert_enum: {\"name\":\"...\",\"variants\":[{\"name\":\"...\",\"payload\":...}]}\n\
+                     - remove_enum: {\"name\":\"...\"}\n\
+                     - upsert_function: {\"screen\":\"...\",\"name\":\"...\",\"params\":[...],\"return_type\":\"...\",\"body\":...}\n\
+                     - remove_function: {\"screen\":\"...\",\"name\":\"...\"}\n\
+                     - upsert_state: {\"screen\":\"...\",\"name\":\"...\",\"type\":\"...\",\"initial\":...}\n\
+                     - remove_state: {\"screen\":\"...\",\"name\":\"...\"}\n\
+                     - upsert_action: {\"screen\":\"...\",\"name\":\"...\",\"params\":[...],\"body\":...}\n\
+                     - remove_action: {\"screen\":\"...\",\"name\":\"...\"}\n\
+                     - rename_app: {\"name\":\"...\"}\n\
+                     - verify: {\"target\":\"swiftui|web|compose|winui3|gtk4\"} 画面を変更せず、整合性を確認する\n\
                      - compile: {\"target\":\"swiftui|web|compose|winui3|gtk4\"}\n\
-                     ツール結果を受け取った後、エラーがあれば修正して再呼び出ししてください。画面作成やデザイン変更では基本構成を適用しただけで終えず、現在のソースを確認して細部を調整し、最後にツールタグなしで日本語の短い完了報告だけを返してください。単一の数値や色の指定だけなら適用後に短く報告してください。\n",
+                     ツール結果を受け取った後、エラーがあれば修正して再呼び出ししてください。画面作成やデザイン変更では基本構成を適用しただけで終えず、現在のドキュメントを確認して細部を調整し、最後にツールタグなしで日本語の短い完了報告だけを返してください。単一の数値や色の指定だけなら適用後に短く報告してください。\n",
                 );
             }
             AiEditScope::Node { node_id } => {
@@ -209,10 +238,11 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                     "\nツールを呼び出すときは、応答内に次の形式のブロックを含めてください。複数同時呼び出しも可能です。\n\
                      <refinel_tool>{{\"name\":\"ツール名\",\"arguments\":{{...}}}}</refinel_tool>\n\
                      利用可能ツール:\n\
-                     - get_source: {{}}\n\
+                     - get_document: {{}}\n\
                      - get_state: {{}}\n\
-                     - update_node: {{\"node_id\":\"{node_id}\",\"prop\":\"...\",\"value\":...}} または token_ref / icon_ref / toggle_stack_axis / remove / ops\n\
-                     - verify: {{\"source\":\"...\",\"target\":\"swiftui|web|compose|winui3|gtk4\"}} 画面を変更せず、候補の構文や値を確認する\n\
+                     - get_selection: {{}}\n\
+                     - update_node: {{\"node_id\":\"{node_id}\",\"prop\":\"...\",\"value\":...}} または token_ref / icon_ref / toggle_stack_axis / remove\n\
+                     - verify: {{\"target\":\"swiftui|web|compose|winui3|gtk4\"}} 画面を変更せず、整合性を確認する\n\
                      ツール結果を受け取った後、エラーがあれば修正して再呼び出ししてください。適用しただけで終えず、対象コンポーネントの細部を確認して必要な微調整を行い、完了したらツールタグなしで日本語の短い完了報告だけを返してください。\n"
                 ));
             }
@@ -292,9 +322,7 @@ pub(crate) fn conversation_window(
     if let Some(index) = latest_user
         && index < start
     {
-        start = sanitized
-            .len()
-            .saturating_sub(max_items.saturating_sub(1));
+        start = sanitized.len().saturating_sub(max_items.saturating_sub(1));
     }
     while start < sanitized.len() && matches!(sanitized[start], ConversationItem::ToolResults(_)) {
         start += 1;
@@ -774,7 +802,10 @@ pub fn parse_openai_models_json(body: &str) -> Result<Vec<AvailableModel>, Strin
         .map_err(|e| format!("モデル一覧JSONの解析に失敗しました: {e}"))?;
 
     if let Some(err_msg) = val.pointer("/error/message").and_then(Value::as_str) {
-        return Err(format!("モデル一覧エラー: {}", truncate_chars(err_msg, 200)));
+        return Err(format!(
+            "モデル一覧エラー: {}",
+            truncate_chars(err_msg, 200)
+        ));
     }
 
     let items = if let Some(arr) = val.get("data").and_then(Value::as_array) {
@@ -1020,7 +1051,10 @@ pub fn group_models_with_efforts(raw: Vec<AvailableModel>) -> Vec<AvailableModel
 
 fn normalize_model_id(raw: &str) -> String {
     let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
-    trimmed.strip_prefix("models/").unwrap_or(trimmed).to_string()
+    trimmed
+        .strip_prefix("models/")
+        .unwrap_or(trimmed)
+        .to_string()
 }
 
 fn is_cli_table_header(tok: &str) -> bool {
@@ -1231,7 +1265,9 @@ where
         } else {
             format!("終了コード {}", status.code().unwrap_or(-1))
         };
-        return Err(ProviderError::Failed(format!("CLI実行に失敗しました: {detail}")));
+        return Err(ProviderError::Failed(format!(
+            "CLI実行に失敗しました: {detail}"
+        )));
     }
 
     Ok(ProviderTurnOutput {
@@ -1491,7 +1527,8 @@ impl CliTextFilter {
                 } else {
                     let keep = CLOSE_TOOL_TAG.len().saturating_sub(1);
                     if self.pending.len() > keep {
-                        let drain_to = floor_char_boundary(&self.pending, self.pending.len() - keep);
+                        let drain_to =
+                            floor_char_boundary(&self.pending, self.pending.len() - keep);
                         self.pending.drain(..drain_to);
                     }
                     break;
@@ -1637,11 +1674,32 @@ pub fn is_known_refinel_tool(name: &str) -> bool {
     matches!(
         name,
         "get_source"
+            | "get_document"
             | "get_selection"
             | "get_state"
             | "update_node"
+            | "insert_node"
+            | "replace_node"
+            | "remove_node"
             | "replace_screen"
+            | "remove_screen"
             | "propose_variants"
+            | "set_capabilities"
+            | "upsert_token"
+            | "remove_token"
+            | "upsert_style"
+            | "remove_style"
+            | "upsert_record"
+            | "remove_record"
+            | "upsert_enum"
+            | "remove_enum"
+            | "upsert_function"
+            | "remove_function"
+            | "upsert_state"
+            | "remove_state"
+            | "upsert_action"
+            | "remove_action"
+            | "rename_app"
             | "verify"
             | "compile"
     )
@@ -1665,7 +1723,9 @@ where
 {
     let base = config.api_base_url.trim();
     if base.is_empty() {
-        return Err(ProviderError::Failed("API URLが設定されていません".to_string()));
+        return Err(ProviderError::Failed(
+            "API URLが設定されていません".to_string(),
+        ));
     }
     let model = config.api_model.trim();
     if model.is_empty() {
@@ -1677,7 +1737,9 @@ where
         .resolve_api_key(secret_store)
         .map_err(ProviderError::Failed)?;
     if config.api_requires_key() && api_key.is_none() {
-        return Err(ProviderError::Failed("APIキーが設定されていません".to_string()));
+        return Err(ProviderError::Failed(
+            "APIキーが設定されていません".to_string(),
+        ));
     }
 
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
@@ -1948,7 +2010,9 @@ where
         } else {
             format!("curl 終了コード {}", status.code().unwrap_or(-1))
         };
-        return Err(ProviderError::Failed(format!("API通信に失敗しました: {detail}")));
+        return Err(ProviderError::Failed(format!(
+            "API通信に失敗しました: {detail}"
+        )));
     }
 
     Ok(CurlStreamResult {
@@ -2024,10 +2088,10 @@ fn build_openai_tools(scope: &AiEditScope) -> Vec<Value> {
     tool_definitions()
         .into_iter()
         .filter(|def| match scope {
-            AiEditScope::Screen => true,
+            AiEditScope::Screen => !matches!(def["name"].as_str(), Some("get_source")),
             AiEditScope::Node { .. } => matches!(
                 def["name"].as_str(),
-                Some("get_source" | "get_state" | "update_node" | "verify")
+                Some("get_document" | "get_selection" | "get_state" | "update_node" | "verify")
             ),
         })
         .map(|def| {
@@ -2063,21 +2127,18 @@ struct TempPathGuard {
 impl TempPathGuard {
     fn dir(prefix: &str) -> Result<Self, ProviderError> {
         let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "refinel-{prefix}-{}-{seq}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path)
-            .map_err(|e| ProviderError::Failed(format!("一時ディレクトリ作成に失敗しました: {e}")))?;
+        let path =
+            std::env::temp_dir().join(format!("refinel-{prefix}-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&path).map_err(|e| {
+            ProviderError::Failed(format!("一時ディレクトリ作成に失敗しました: {e}"))
+        })?;
         Ok(Self { path, is_dir: true })
     }
 
     fn file(prefix: &str) -> Result<Self, ProviderError> {
         let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "refinel-{prefix}-{}-{seq}.tmp",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("refinel-{prefix}-{}-{seq}.tmp", std::process::id()));
         Ok(Self {
             path,
             is_dir: false,
@@ -2242,9 +2303,11 @@ mod tests {
     #[test]
     fn cli_stream_parser_handles_claude_codex_gemini_and_agy_events() {
         let mut claude = CliStreamParser::default();
-        assert!(claude
-            .feed_line(r#"{"type":"system","subtype":"init","session_id":"cl-123"}"#)
-            .is_none());
+        assert!(
+            claude
+                .feed_line(r#"{"type":"system","subtype":"init","session_id":"cl-123"}"#)
+                .is_none()
+        );
         assert_eq!(
             claude.feed_line(
                 r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"変更します"}}}"#
@@ -2254,19 +2317,27 @@ mod tests {
         assert_eq!(claude.session_id.as_deref(), Some("cl-123"));
 
         let mut codex = CliStreamParser::default();
-        assert!(codex
-            .feed_line(r#"{"type":"thread.started","thread_id":"th-99"}"#)
-            .is_none());
+        assert!(
+            codex
+                .feed_line(r#"{"type":"thread.started","thread_id":"th-99"}"#)
+                .is_none()
+        );
         assert!(codex
             .feed_line(r#"{"type":"item.completed","item":{"type":"agent_message","text":"Codex応答"}}"#)
             .is_none());
         assert_eq!(codex.session_id.as_deref(), Some("th-99"));
-        assert_eq!(codex.take_fallback_if_unused().as_deref(), Some("Codex応答"));
+        assert_eq!(
+            codex.take_fallback_if_unused().as_deref(),
+            Some("Codex応答")
+        );
 
         let mut agy = CliStreamParser::default();
-        assert!(agy
-            .feed_line(r#"{"event":"init","conversation_id":"conv-agy-1","init":{"model":"model-x"}}"#)
-            .is_none());
+        assert!(
+            agy.feed_line(
+                r#"{"event":"init","conversation_id":"conv-agy-1","init":{"model":"model-x"}}"#
+            )
+            .is_none()
+        );
         assert!(agy
             .feed_line(r#"{"event":"step_update","step_update":{"conversation_id":"conv-agy-1","step_type":"tool","state":"ACTIVE"}}"#)
             .is_none());
@@ -2295,7 +2366,12 @@ mod tests {
         let ids: Vec<&str> = sorted.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["newest-model", "mid-model", "standalone-medium", "older-model"]
+            vec![
+                "newest-model",
+                "mid-model",
+                "standalone-medium",
+                "older-model"
+            ]
         );
 
         let gemini_json = r#"{
@@ -2322,7 +2398,10 @@ mod tests {
         assert_eq!(
             parse_cli_models_output(agy_raw),
             vec![
-                AvailableModel::new("model-a", vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+                AvailableModel::new(
+                    "model-a",
+                    vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]
+                ),
                 AvailableModel::new("model-b-solo", Vec::new()),
                 AvailableModel::new("mistral-medium", Vec::new()),
             ]
@@ -2336,7 +2415,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_codex_app_server_model_list_promoting_default_filtering_hidden_and_extracting_efforts() {
+    fn parses_codex_app_server_model_list_promoting_default_filtering_hidden_and_extracting_efforts()
+     {
         let data_res = json!({
             "data": [
                 {
@@ -2360,7 +2440,10 @@ mod tests {
         assert_eq!(
             parse_codex_model_list_result(&data_res).expect("data payload"),
             vec![
-                AvailableModel::new("primary-model", vec!["medium".into(), "high".into(), "xhigh".into()]),
+                AvailableModel::new(
+                    "primary-model",
+                    vec!["medium".into(), "high".into(), "xhigh".into()]
+                ),
                 AvailableModel::new("secondary-model", vec!["low".into(), "high".into()]),
             ]
         );

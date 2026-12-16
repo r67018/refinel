@@ -2,6 +2,7 @@ use crate::protocol::{
     PreviewOverlay, SelectionState, ServerMessage, VariantProposalInput, VariantSnapshot,
 };
 use refinel_core::ast::{Screen, ValueType, ViewNode};
+use refinel_core::document::DocumentSpec;
 use refinel_core::{
     CapabilityCallRecord, CapabilityHost, CompileError, CompilerRegistry, MockCapabilityHost,
     ParseError, RenderDiff, RewriteError, RewriteOp, Runtime, RuntimeError, RuntimeSnapshot,
@@ -82,6 +83,14 @@ pub struct SourceResponse {
     pub tokens: TokensSnapshot,
     pub capabilities: Vec<String>,
     pub revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentResponse {
+    pub path: Option<String>,
+    pub revision: u64,
+    pub active_screen: String,
+    pub document: DocumentSpec,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -472,7 +481,13 @@ impl DevSession {
 
     pub async fn resync_state(
         &self,
-    ) -> (RuntimeSnapshot, String, bool, bool, Option<Vec<VariantSnapshot>>) {
+    ) -> (
+        RuntimeSnapshot,
+        String,
+        bool,
+        bool,
+        Option<Vec<VariantSnapshot>>,
+    ) {
         let doc = self.doc.lock().await;
         (
             doc.runtime.snapshot(),
@@ -517,6 +532,20 @@ impl DevSession {
             tokens: snapshot.tokens,
             capabilities: snapshot.capabilities,
             revision: snapshot.revision,
+        }
+    }
+
+    pub async fn get_document(&self) -> DocumentResponse {
+        let doc = self.doc.lock().await;
+        let revision = doc.runtime.revision();
+        DocumentResponse {
+            path: doc
+                .source_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            revision,
+            active_screen: doc.runtime.active_screen().to_string(),
+            document: DocumentSpec::from_app(doc.runtime.app()),
         }
     }
 
@@ -1310,8 +1339,7 @@ impl DevSession {
     ) -> Result<VerifyReport, SessionError> {
         let target_id = match target {
             Some(ref raw) => Some(
-                TargetId::parse(raw)
-                    .ok_or_else(|| SessionError::UnsupportedTarget(raw.clone()))?,
+                TargetId::parse(raw).ok_or_else(|| SessionError::UnsupportedTarget(raw.clone()))?,
             ),
             None => None,
         };
@@ -1565,7 +1593,9 @@ pub struct ClientGuard {
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
-        self.session.connected_clients.fetch_sub(1, Ordering::SeqCst);
+        self.session
+            .connected_clients
+            .fetch_sub(1, Ordering::SeqCst);
     }
 }
 

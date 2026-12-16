@@ -1,6 +1,6 @@
 # refinel
 
-Direct-editable app development platform built around a single OS-agnostic S-expression intermediate representation. One `.rfl` file serves as the AI editing target via MCP, the direct-edit writeback target from desktop developer tools, and the AOT compilation source for zero-dependency native and Web apps.
+Direct-editable app development platform built around a single OS-agnostic S-expression intermediate representation. One `.rfl` file serves as the canonical source written by structured AI editing tools and desktop developer tools, and as the AOT compilation source for zero-dependency native and Web apps.
 
 ## Repository Layout
 
@@ -190,16 +190,32 @@ Declarative triggers replay an animated node from a button press or text-field s
 
 ## MCP Tools
 
+AI editing tools read and write a structured JSON document instead of raw `.rfl` source. The server validates every edit and renders canonical S-expressions for only the changed nodes or declarations, so brackets, escaping, and indentation are never authored by the model. Legacy `sexpr` fields on `replace_screen` and `propose_variants` remain accepted for older MCP clients.
+
 | Tool | Purpose |
 | --- | --- |
+| `get_document` | Read the semantic app document: capabilities, tokens, styles, records, enums, functions, screens, states, actions, and structured view trees |
 | `get_source` | Read current `.rfl` source, file path, tokens with usage counts, capabilities, and revision |
 | `get_selection` | Read selected node ID, resolved props, provenance, and user AI note |
 | `get_state` | Read live runtime state, active screen, mock mode, connected clients, undo/redo availability, and capability history |
-| `update_node` | Update literals, preset or custom fonts, `:icon/*` refs, token bindings, token definitions, `toggle_stack_axis`, `move_node`, or batch rewrite ops with optional `expected_revision` and drag-lock coordination |
-| `replace_screen` | Replace a screen or full app definition after verification while preserving compatible state and respecting drag lock |
+| `update_node` | Update node properties with structured values, expressions, action calls, token bindings, token definitions, `toggle_stack_axis`, or `move_node` |
+| `insert_node` | Insert a structured node tree into a container at an index |
+| `replace_node` | Replace an existing node in place with a structured node tree |
+| `remove_node` | Remove a view node from a container |
+| `replace_screen` | Create or replace a screen from a structured screen object containing its states, functions, actions, and view tree |
+| `remove_screen` | Remove a screen while keeping at least one screen |
+| `set_capabilities` | Replace the app capability declarations |
+| `upsert_token` / `remove_token` | Create, update, or remove color, space, and radius tokens |
+| `upsert_style` / `remove_style` | Create, replace, or remove named styles |
+| `upsert_record` / `remove_record` | Create, replace, or remove record type declarations |
+| `upsert_enum` / `remove_enum` | Create, replace, or remove enum declarations |
+| `upsert_function` / `remove_function` | Create, replace, or remove app-level or screen-level pure functions |
+| `upsert_state` / `remove_state` | Create, replace, or remove screen state declarations |
+| `upsert_action` / `remove_action` | Create, replace, or remove screen actions with structured statement bodies |
+| `rename_app` | Rename the app identifier |
 | `verify` | Run syntax, unique node ID, abstract icon, token, capability, optional target capability compatibility, and type checks |
 | `compile` | Emit zero-dependency source files for `swiftui`, `web`, `compose`, `winui3`, or `gtk4` with no dev runtime or interpreter dependency |
-| `propose_variants` | Propose verified UI variants for live side-by-side comparison with shared state sync |
+| `propose_variants` | Propose verified structured screen variants for live side-by-side comparison with shared state sync |
 
 ## Verification Commands
 

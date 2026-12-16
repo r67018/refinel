@@ -4195,7 +4195,8 @@ fn verification_messages_explain_unsupported_expressions_and_call_syntax() {
     assert!(
         report.diagnostics.iter().any(|d| {
             d.code == "unknown_function"
-                && d.message.contains("action bodies call declared pure functions")
+                && d.message
+                    .contains("action bodies call declared pure functions")
         }),
         "got: {:?}",
         report.diagnostics
@@ -4380,7 +4381,11 @@ fn named_style_rewrites_update_insert_remove_and_reject_invalid_refs() {
         ],
     )
     .expect("assign and remove named style");
-    assert!(restyled.0.contains("(text :id \"plain\" :value \"PLAIN\" :style :style/subtitle)"));
+    assert!(
+        restyled
+            .0
+            .contains("(text :id \"plain\" :value \"PLAIN\" :style :style/subtitle)")
+    );
     let runtime = Runtime::new(restyled.1).expect("runtime");
     assert_eq!(
         runtime
@@ -4428,6 +4433,590 @@ fn named_style_rewrites_update_insert_remove_and_reject_invalid_refs() {
     );
 }
 
+mod structured_editing_tests {
+    use super::*;
+    use refinel_core::document::{
+        ActionSpec, EnumSpec, EnumVariantSpec, ExprSpec, FnSpec, ForSpec, NodeSpec, ParamSpec,
+        PatternSpec, PropValueSpec, RecordFieldSpec, RecordSpec, ScreenSpec, StateSpec,
+        StmtMatchArmSpec, StmtSpec, StyleSpec, TypeSpec,
+    };
+    use refinel_core::printer::{render_expr, render_node_document, render_screen_document};
+
+    fn prop_str(value: &str) -> PropValueSpec {
+        PropValueSpec::Literal(LiteralValue::Str(value.to_string()))
+    }
+
+    fn prop_keyword(value: &str) -> PropValueSpec {
+        PropValueSpec::Literal(LiteralValue::Keyword(value.to_string()))
+    }
+
+    fn simple_text(id: &str, value: &str) -> NodeSpec {
+        NodeSpec {
+            id: Some(id.to_string()),
+            kind: "text".to_string(),
+            props: BTreeMap::from([("value".to_string(), prop_str(value))]),
+            condition: None,
+            for_loop: None,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn structured_document_roundtrips_examples() {
+        for source in [COUNTER_EXAMPLE_RFL, TASKS_EXAMPLE_RFL] {
+            let app = parse_app(source).expect("parse example");
+            let document = refinel_core::document::DocumentSpec::from_app(&app);
+            let json = serde_json::to_value(&document).expect("serialize document");
+            assert!(json.get("app").is_some());
+            assert!(json.get("screens").is_some());
+            assert!(
+                !json.to_string().contains("sexpr"),
+                "document must not contain S-expression source fields: {json}"
+            );
+
+            let screen = document.screens[0].clone();
+            let rendered = render_screen_document(&screen).expect("render screen");
+            let updated = apply_and_verify(
+                source,
+                &[RewriteOp::UpsertScreen {
+                    screen_name: Some(screen.name.clone()),
+                    screen,
+                }],
+            )
+            .expect("structured screen replacement must verify");
+            let reparsed = parse_app(&updated.0).expect("parse updated source");
+            let roundtripped = refinel_core::document::DocumentSpec::from_app(&reparsed);
+            assert_eq!(
+                document, roundtripped,
+                "document should round-trip through canonical rendering:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn structured_node_and_logic_edits_cover_language() {
+        let source = COUNTER_EXAMPLE_RFL;
+        let insert = NodeSpec {
+            id: Some("extra_btn".to_string()),
+            kind: "button".to_string(),
+            props: BTreeMap::from([
+                ("label".to_string(), prop_str("+10")),
+                (
+                    "on-tap".to_string(),
+                    PropValueSpec::ActionCall {
+                        name: "increment-five".to_string(),
+                        args: vec![],
+                    },
+                ),
+                (
+                    "color".to_string(),
+                    PropValueSpec::TokenRef {
+                        category: TokenCategory::Color,
+                        name: "primary".to_string(),
+                    },
+                ),
+            ]),
+            condition: None,
+            for_loop: None,
+            children: Vec::new(),
+        };
+        let (after_insert, app) = apply_and_verify(
+            source,
+            &[RewriteOp::InsertNodeTree {
+                target_parent_id: "buttons".to_string(),
+                index: 0,
+                node: insert,
+            }],
+        )
+        .expect("insert node");
+        assert!(after_insert.contains("(call increment-five)"));
+        assert!(app.screens[0].view.find_by_id("extra_btn").is_some());
+
+        let (after_remove, app) = apply_and_verify(
+            &after_insert,
+            &[RewriteOp::RemoveNode {
+                node_id: "extra_btn".to_string(),
+            }],
+        )
+        .expect("remove node");
+        assert!(app.screens[0].view.find_by_id("extra_btn").is_none());
+
+        let replacement = NodeSpec {
+            id: Some("title".to_string()),
+            kind: "text".to_string(),
+            props: BTreeMap::from([
+                (
+                    "value".to_string(),
+                    PropValueSpec::Expr(ExprSpec::StrConcat {
+                        args: vec![
+                            ExprSpec::Str("Total: ".to_string()),
+                            ExprSpec::Var("count".to_string()),
+                        ],
+                    }),
+                ),
+                (
+                    "size".to_string(),
+                    PropValueSpec::Literal(LiteralValue::Int(40)),
+                ),
+                (
+                    "weight".to_string(),
+                    PropValueSpec::Literal(LiteralValue::Keyword("bold".to_string())),
+                ),
+                (
+                    "color".to_string(),
+                    PropValueSpec::TokenRef {
+                        category: TokenCategory::Color,
+                        name: "primary".to_string(),
+                    },
+                ),
+            ]),
+            condition: None,
+            for_loop: None,
+            children: Vec::new(),
+        };
+        let (after_replace, _) = apply_and_verify(
+            &after_remove,
+            &[RewriteOp::ReplaceNodeTree {
+                node_id: "title".to_string(),
+                node: replacement,
+            }],
+        )
+        .expect("replace node");
+        assert!(after_replace.contains(":value (str \"Total: \" count)"));
+        assert!(after_replace.contains(":size 40"));
+
+        let (after_props, app) = apply_and_verify(
+            &after_replace,
+            &[
+                RewriteOp::SetNodePropValue {
+                    node_id: "memo_input".to_string(),
+                    prop: "bind".to_string(),
+                    value: PropValueSpec::StateBind("memo".to_string()),
+                },
+                RewriteOp::SetNodePropValue {
+                    node_id: "inc_btn".to_string(),
+                    prop: "on-tap".to_string(),
+                    value: PropValueSpec::ActionCall {
+                        name: "increment".to_string(),
+                        args: vec![],
+                    },
+                },
+                RewriteOp::SetNodePropValue {
+                    node_id: "title".to_string(),
+                    prop: "value".to_string(),
+                    value: PropValueSpec::Expr(ExprSpec::If {
+                        cond: Box::new(ExprSpec::Binary {
+                            op: ">".to_string(),
+                            left: Box::new(ExprSpec::Var("count".to_string())),
+                            right: Box::new(ExprSpec::Int(10)),
+                        }),
+                        then_expr: Box::new(ExprSpec::Str("many".to_string())),
+                        else_expr: Box::new(ExprSpec::Str("few".to_string())),
+                    }),
+                },
+            ],
+        )
+        .expect("update node props");
+        assert!(app.screens[0].view.find_by_id("memo_input").is_some());
+        assert!(after_props.contains("(call increment)"));
+        assert!(after_props.contains(":value (if (> count 10) \"many\" \"few\")"));
+
+        let for_node = NodeSpec {
+            id: Some("rows".to_string()),
+            kind: "for".to_string(),
+            props: BTreeMap::new(),
+            condition: None,
+            for_loop: Some(ForSpec {
+                item: "row".to_string(),
+                items: ExprSpec::List {
+                    items: vec![
+                        ExprSpec::Str("a".to_string()),
+                        ExprSpec::Str("b".to_string()),
+                    ],
+                    elem_type: None,
+                },
+                key: Some(ExprSpec::Var("row".to_string())),
+            }),
+            children: vec![simple_text("row_label", "row")],
+        };
+        let rendered_for = render_node_document(&for_node).expect("render for node");
+        assert!(rendered_for.contains("[row [\"a\" \"b\"]]"));
+        assert!(rendered_for.contains(":key row"));
+        let (after_for, app) = apply_and_verify(
+            &after_props,
+            &[RewriteOp::InsertNodeTree {
+                target_parent_id: "buttons".to_string(),
+                index: 0,
+                node: for_node,
+            }],
+        )
+        .expect("insert for node");
+        assert!(app.screens[0].view.find_by_id("rows").is_some());
+
+        let (after_caps, app) = apply_and_verify(
+            &after_for,
+            &[RewriteOp::SetCapabilities {
+                capabilities: vec!["clipboard/copy".to_string(), "http/get".to_string()],
+            }],
+        )
+        .expect("add capability");
+        assert_eq!(app.capabilities.len(), 2);
+        let (after_caps, app) = apply_and_verify(
+            &after_caps,
+            &[RewriteOp::SetCapabilities {
+                capabilities: vec!["clipboard/copy".to_string()],
+            }],
+        )
+        .expect("restore capabilities");
+        assert_eq!(app.capabilities.len(), 1);
+
+        let (after_tokens, app) = apply_and_verify(
+            &after_caps,
+            &[
+                RewriteOp::UpsertColorToken {
+                    name: "accent".to_string(),
+                    light: Some("#FF0000".to_string()),
+                    dark: Some("#00FF00".to_string()),
+                },
+                RewriteOp::UpsertColorToken {
+                    name: "primary".to_string(),
+                    light: Some("#111111".to_string()),
+                    dark: None,
+                },
+                RewriteOp::UpsertNumberToken {
+                    category: TokenCategory::Space,
+                    name: "xl".to_string(),
+                    value: 32.0,
+                },
+                RewriteOp::UpsertNumberToken {
+                    category: TokenCategory::Radius,
+                    name: "md".to_string(),
+                    value: 14.0,
+                },
+            ],
+        )
+        .expect("upsert tokens");
+        assert_eq!(app.tokens.find_color("accent").unwrap().dark, "#00FF00");
+        assert_eq!(app.tokens.find_color("primary").unwrap().dark, "#60A5FA");
+        assert_eq!(app.tokens.find_space("xl").unwrap().value, 32.0);
+        assert_eq!(app.tokens.find_radius("md").unwrap().value, 14.0);
+
+        let (after_remove_tokens, app) = apply_and_verify(
+            &after_tokens,
+            &[
+                RewriteOp::RemoveToken {
+                    category: TokenCategory::Color,
+                    name: "accent".to_string(),
+                },
+                RewriteOp::RemoveToken {
+                    category: TokenCategory::Space,
+                    name: "xl".to_string(),
+                },
+            ],
+        )
+        .expect("remove tokens");
+        assert!(app.tokens.find_color("accent").is_none());
+        assert!(app.tokens.find_space("xl").is_none());
+
+        let style = StyleSpec {
+            name: "label".to_string(),
+            props: BTreeMap::from([
+                (
+                    "size".to_string(),
+                    PropValueSpec::Literal(LiteralValue::Int(14)),
+                ),
+                ("weight".to_string(), prop_keyword("bold")),
+            ]),
+        };
+        let (after_style, app) = apply_and_verify(
+            &after_remove_tokens,
+            &[RewriteOp::UpsertStyle {
+                style: style.clone(),
+            }],
+        )
+        .expect("insert style");
+        assert_eq!(app.styles.len(), 1);
+        let updated_style = StyleSpec {
+            name: "label".to_string(),
+            props: BTreeMap::from([(
+                "size".to_string(),
+                PropValueSpec::Literal(LiteralValue::Int(18)),
+            )]),
+        };
+        let (after_style, app) = apply_and_verify(
+            &after_style,
+            &[RewriteOp::UpsertStyle {
+                style: updated_style,
+            }],
+        )
+        .expect("update style");
+        assert_eq!(app.styles.len(), 1);
+        assert_eq!(
+            app.styles[0].prop("size").unwrap().value,
+            PropValue::Literal(LiteralValue::Int(18))
+        );
+        let (after_style, app) = apply_and_verify(
+            &after_style,
+            &[RewriteOp::RemoveStyle {
+                name: "label".to_string(),
+            }],
+        )
+        .expect("remove style");
+        assert!(app.styles.is_empty());
+
+        let record = RecordSpec {
+            name: "Point".to_string(),
+            fields: vec![
+                RecordFieldSpec {
+                    name: "x".to_string(),
+                    ty: TypeSpec::Int,
+                },
+                RecordFieldSpec {
+                    name: "y".to_string(),
+                    ty: TypeSpec::Int,
+                },
+            ],
+        };
+        let (after_types, app) = apply_and_verify(
+            &after_style,
+            &[
+                RewriteOp::UpsertRecord { record },
+                RewriteOp::UpsertEnum {
+                    enumeration: EnumSpec {
+                        name: "Mode".to_string(),
+                        variants: vec![
+                            EnumVariantSpec {
+                                name: "Idle".to_string(),
+                                payload: None,
+                            },
+                            EnumVariantSpec {
+                                name: "Busy".to_string(),
+                                payload: Some(TypeSpec::String),
+                            },
+                        ],
+                    },
+                },
+                RewriteOp::UpsertFunction {
+                    screen_name: None,
+                    function: FnSpec {
+                        name: "double".to_string(),
+                        params: vec![ParamSpec {
+                            name: "value".to_string(),
+                            ty: Some(TypeSpec::Int),
+                        }],
+                        return_type: TypeSpec::Int,
+                        body: ExprSpec::Binary {
+                            op: "*".to_string(),
+                            left: Box::new(ExprSpec::Var("value".to_string())),
+                            right: Box::new(ExprSpec::Int(2)),
+                        },
+                    },
+                },
+                RewriteOp::UpsertState {
+                    screen_name: Some("Home".to_string()),
+                    state: StateSpec {
+                        name: "total".to_string(),
+                        ty: TypeSpec::Int,
+                        initial: ExprSpec::Int(0),
+                    },
+                },
+                RewriteOp::UpsertAction {
+                    screen_name: Some("Home".to_string()),
+                    action: ActionSpec {
+                        name: "set-total".to_string(),
+                        params: vec![ParamSpec {
+                            name: "next".to_string(),
+                            ty: Some(TypeSpec::Int),
+                        }],
+                        body: StmtSpec::Match {
+                            scrutinee: ExprSpec::Var("next".to_string()),
+                            arms: vec![
+                                StmtMatchArmSpec {
+                                    pattern: PatternSpec::Int(0),
+                                    body: StmtSpec::Set {
+                                        target: "count".to_string(),
+                                        value: ExprSpec::Int(0),
+                                    },
+                                },
+                                StmtMatchArmSpec {
+                                    pattern: PatternSpec::Wildcard,
+                                    body: StmtSpec::Do {
+                                        statements: vec![
+                                            StmtSpec::Set {
+                                                target: "count".to_string(),
+                                                value: ExprSpec::Var("next".to_string()),
+                                            },
+                                            StmtSpec::Expr(ExprSpec::Call {
+                                                name: "double".to_string(),
+                                                args: vec![ExprSpec::Var("total".to_string())],
+                                            }),
+                                        ],
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                },
+                RewriteOp::UpsertFunction {
+                    screen_name: Some("Home".to_string()),
+                    function: FnSpec {
+                        name: "local-inc".to_string(),
+                        params: vec![ParamSpec {
+                            name: "value".to_string(),
+                            ty: Some(TypeSpec::Int),
+                        }],
+                        return_type: TypeSpec::Int,
+                        body: ExprSpec::If {
+                            cond: Box::new(ExprSpec::Bool(true)),
+                            then_expr: Box::new(ExprSpec::Binary {
+                                op: "+".to_string(),
+                                left: Box::new(ExprSpec::Var("value".to_string())),
+                                right: Box::new(ExprSpec::Int(1)),
+                            }),
+                            else_expr: Box::new(ExprSpec::Var("value".to_string())),
+                        },
+                    },
+                },
+            ],
+        )
+        .expect("upsert declarations");
+        assert!(app.find_record("Point").is_some());
+        assert!(app.find_enum("Mode").is_some());
+        assert!(app.find_function("double").is_some());
+        assert_eq!(app.screens[0].states.len(), 4);
+        assert_eq!(app.screens[0].actions.len(), 4);
+        assert_eq!(app.screens[0].functions.len(), 1);
+
+        let (after_removals, app) = apply_and_verify(
+            &after_types,
+            &[
+                RewriteOp::RemoveAction {
+                    screen_name: Some("Home".to_string()),
+                    name: "set-total".to_string(),
+                },
+                RewriteOp::RemoveState {
+                    screen_name: Some("Home".to_string()),
+                    name: "total".to_string(),
+                },
+                RewriteOp::RemoveFunction {
+                    screen_name: Some("Home".to_string()),
+                    name: "local-inc".to_string(),
+                },
+                RewriteOp::RemoveFunction {
+                    screen_name: None,
+                    name: "double".to_string(),
+                },
+                RewriteOp::RemoveRecord {
+                    name: "Point".to_string(),
+                },
+                RewriteOp::RemoveEnum {
+                    name: "Mode".to_string(),
+                },
+            ],
+        )
+        .expect("remove declarations");
+        assert!(app.find_record("Point").is_none());
+        assert!(app.find_enum("Mode").is_none());
+        assert_eq!(app.screens[0].states.len(), 3);
+        assert_eq!(app.screens[0].actions.len(), 3);
+        assert_eq!(app.screens[0].functions.len(), 0);
+
+        // New screen creation and removal.
+        let second_screen = ScreenSpec {
+            name: "Second".to_string(),
+            states: vec![StateSpec {
+                name: "flag".to_string(),
+                ty: TypeSpec::Bool,
+                initial: ExprSpec::Bool(false),
+            }],
+            functions: Vec::new(),
+            actions: Vec::new(),
+            view: NodeSpec {
+                id: Some("second_root".to_string()),
+                kind: "vstack".to_string(),
+                props: BTreeMap::new(),
+                condition: None,
+                for_loop: None,
+                children: vec![simple_text("second_title", "Second")],
+            },
+        };
+        let rendered_second = render_screen_document(&second_screen).expect("render second screen");
+        assert!(rendered_second.starts_with("(screen Second"));
+        let (after_screen_add, app) = apply_and_verify(
+            &after_removals,
+            &[RewriteOp::UpsertScreen {
+                screen_name: None,
+                screen: second_screen,
+            }],
+        )
+        .expect("add screen");
+        assert_eq!(app.screens.len(), 2);
+        let (_, app) = apply_and_verify(
+            &after_screen_add,
+            &[RewriteOp::RemoveScreen {
+                name: "Second".to_string(),
+            }],
+        )
+        .expect("remove screen");
+        assert_eq!(app.screens.len(), 1);
+
+        // Rendering expressions directly remains stable.
+        assert_eq!(
+            render_expr(&ExprSpec::Binary {
+                op: "+".to_string(),
+                left: Box::new(ExprSpec::Int(1)),
+                right: Box::new(ExprSpec::Float(2.5)),
+            })
+            .unwrap(),
+            "(+ 1 2.5)"
+        );
+    }
+
+    #[test]
+    fn structured_document_hides_http_builtins_and_roundtrips_styles() {
+        let source = r##"(app Styled
+  (capabilities
+    (use http/get))
+  (tokens
+    (color :primary :light "#2563EB" :dark "#60A5FA"))
+  (styles
+    (style :heading :size 20 :weight :bold :color :color/primary))
+  (screen Home
+    (view
+      (vstack :id "home" :padding 16 :bg :color/primary
+        (text :id "title" :value "Hi" :style :style/heading)))))
+"##;
+        let app = parse_app(source).expect("parse styled app");
+        assert!(
+            app.records
+                .iter()
+                .any(|record| record.name == "HttpResponse"),
+            "parser adds built-in HTTP records"
+        );
+        let document = refinel_core::document::DocumentSpec::from_app(&app);
+        assert!(
+            document.records.is_empty() && document.enums.is_empty(),
+            "built-in HTTP declarations must not leak into the editable document"
+        );
+        assert_eq!(document.styles.len(), 1);
+        assert_eq!(document.styles[0].name, "heading");
+        let style_json = serde_json::to_value(&document.styles[0]).expect("style json");
+        assert_eq!(style_json["props"]["size"], json!(20));
+        assert_eq!(style_json["props"]["weight"], json!(":bold"));
+        assert_eq!(style_json["props"]["color"], json!(":color/primary"));
+
+        let style: StyleSpec = serde_json::from_value(style_json).expect("style roundtrip");
+        let (updated, _) = apply_and_verify(source, &[RewriteOp::UpsertStyle { style }])
+            .expect("structured style upsert");
+        assert!(updated.contains("(style :heading"));
+        assert!(updated.contains(":weight :bold"));
+        let reparsed = parse_app(&updated).expect("parse updated styled app");
+        assert_eq!(
+            refinel_core::document::DocumentSpec::from_app(&reparsed),
+            document
+        );
+    }
+}
 #[test]
 fn border_and_border_color_verify_resolve_rewrite_and_reject_invalid_values() {
     let src = r##"(app BorderApp
@@ -4452,14 +5041,26 @@ fn border_and_border_color_verify_resolve_rewrite_and_reject_invalid_values() {
 
     let app = parse_app(src).expect("border app should parse");
     let report = verify_source(src);
-    assert!(report.valid, "unexpected diagnostics: {:?}", report.diagnostics);
+    assert!(
+        report.valid,
+        "unexpected diagnostics: {:?}",
+        report.diagnostics
+    );
 
     let runtime = Runtime::new(app.clone()).expect("runtime should build");
     let tree = runtime.tree();
     let root = tree.find_by_id("root").expect("root");
-    let root_border = root.props.iter().find(|p| p.name == "border").expect("root border");
+    let root_border = root
+        .props
+        .iter()
+        .find(|p| p.name == "border")
+        .expect("root border");
     assert_eq!(root_border.value, ResolvedPropValue::Number { value: 2.0 });
-    let root_color = root.props.iter().find(|p| p.name == "border-color").expect("root border-color");
+    let root_color = root
+        .props
+        .iter()
+        .find(|p| p.name == "border-color")
+        .expect("root border-color");
     assert_eq!(
         root_color.value,
         ResolvedPropValue::Color {
@@ -4473,7 +5074,11 @@ fn border_and_border_color_verify_resolve_rewrite_and_reject_invalid_values() {
     ));
 
     let card = tree.find_by_id("card").expect("card");
-    let card_border = card.props.iter().find(|p| p.name == "border").expect("card border");
+    let card_border = card
+        .props
+        .iter()
+        .find(|p| p.name == "border")
+        .expect("card border");
     assert_eq!(card_border.value, ResolvedPropValue::Number { value: 4.0 });
     assert!(matches!(
         &card_border.provenance,
@@ -4501,7 +5106,10 @@ fn border_and_border_color_verify_resolve_rewrite_and_reject_invalid_values() {
         .iter()
         .find(|p| p.name == "border")
         .expect("style border");
-    assert_eq!(styled_border.value, ResolvedPropValue::Number { value: 4.0 });
+    assert_eq!(
+        styled_border.value,
+        ResolvedPropValue::Number { value: 4.0 }
+    );
     assert!(matches!(
         &styled_border.provenance,
         PropProvenance::Token { category, token_name, .. }
@@ -4546,7 +5154,11 @@ fn border_and_border_color_verify_resolve_rewrite_and_reject_invalid_values() {
         ],
     )
     .expect("set token border props");
-    assert!(tokens.0.contains(":border :space/sm :border-color :color/accent"));
+    assert!(
+        tokens
+            .0
+            .contains(":border :space/sm :border-color :color/accent")
+    );
 
     let style_rewrite = apply_and_verify(
         src,
@@ -4564,7 +5176,11 @@ fn border_and_border_color_verify_resolve_rewrite_and_reject_invalid_values() {
         ],
     )
     .expect("update style border props");
-    assert!(style_rewrite.0.contains(":border 6 :border-color :color/ink"));
+    assert!(
+        style_rewrite
+            .0
+            .contains(":border 6 :border-color :color/ink")
+    );
 
     let neg_border = verify_source(&src.replace(":border 2", ":border -1"));
     assert!(
@@ -4594,8 +5210,7 @@ fn border_and_border_color_verify_resolve_rewrite_and_reject_invalid_values() {
         "got: {:?}",
         wrong_color_token.diagnostics
     );
-    let numeric_color =
-        verify_source(&src.replace(":border-color :color/ink", ":border-color 12"));
+    let numeric_color = verify_source(&src.replace(":border-color :color/ink", ":border-color 12"));
     assert!(
         numeric_color
             .diagnostics
@@ -4714,15 +5329,40 @@ fn shadow_prop_verifies_runtime_styles_and_rewrites() {
 
     // Invalid shadow values are rejected.
     let negative = source.replace(":shadow 35", ":shadow -1");
-    assert!(verify_source(&negative).diagnostics.iter().any(|d| d.code == "invalid_prop_value"));
+    assert!(
+        verify_source(&negative)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value")
+    );
     let too_large = source.replace(":shadow 35", ":shadow 101");
-    assert!(verify_source(&too_large).diagnostics.iter().any(|d| d.code == "invalid_prop_value"));
+    assert!(
+        verify_source(&too_large)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value")
+    );
     let keyword = source.replace(":shadow 35", ":shadow :strong");
-    assert!(verify_source(&keyword).diagnostics.iter().any(|d| d.code == "invalid_prop_value"));
+    assert!(
+        verify_source(&keyword)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value")
+    );
     let bad_type = source.replace(":shadow 35", ":shadow \"dark\"");
-    assert!(verify_source(&bad_type).diagnostics.iter().any(|d| d.code == "invalid_prop_value"));
+    assert!(
+        verify_source(&bad_type)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value")
+    );
     let bad_expr = source.replace(":shadow (+ depth 10)", ":shadow (str depth)");
-    assert!(verify_source(&bad_expr).diagnostics.iter().any(|d| d.code == "type_mismatch"));
+    assert!(
+        verify_source(&bad_expr)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "type_mismatch")
+    );
     let bad_style = source.replace(":shadow 40", ":shadow 140");
     let style_report = verify_source(&bad_style);
     assert!(
@@ -4753,7 +5393,10 @@ fn animation_trigger_props_verify_and_collect_targets() {
     assert!(report.valid, "valid trigger app: {:?}", report.diagnostics);
     let app = parse_app(source).expect("parse trigger app");
     let screen = &app.screens[0];
-    fn find<'a>(node: &'a refinel_core::ast::ViewNode, id: &str) -> Option<&'a refinel_core::ast::ViewNode> {
+    fn find<'a>(
+        node: &'a refinel_core::ast::ViewNode,
+        id: &str,
+    ) -> Option<&'a refinel_core::ast::ViewNode> {
         if node.id.as_deref() == Some(id) {
             return Some(node);
         }
@@ -4771,10 +5414,18 @@ fn animation_trigger_props_verify_and_collect_targets() {
         refinel_core::collect_animation_trigger_targets(&screen.view, "submit", "memo_input"),
         vec!["result".to_string()]
     );
-    assert!(refinel_core::collect_animation_trigger_targets(&screen.view, "tap", "missing").is_empty());
+    assert!(
+        refinel_core::collect_animation_trigger_targets(&screen.view, "tap", "missing").is_empty()
+    );
     assert!(refinel_core::view_has_animation_trigger(&screen.view));
-    assert!(refinel_core::view_has_animation_trigger_event(&screen.view, "submit"));
-    assert!(refinel_core::view_has_animation_trigger_event(&screen.view, "tap"));
+    assert!(refinel_core::view_has_animation_trigger_event(
+        &screen.view,
+        "submit"
+    ));
+    assert!(refinel_core::view_has_animation_trigger_event(
+        &screen.view,
+        "tap"
+    ));
     assert!(refinel_core::screen_has_animation_trigger(screen));
     assert_eq!(
         refinel_core::parse_animation_trigger_keyword(":tap/press_btn"),
@@ -4920,4 +5571,54 @@ fn runtime_declarative_animation_event_returns_targets_without_state_changes() {
         .expect("unknown source yields empty diff");
     assert!(unknown_diff.animations.is_empty());
     assert_eq!(unknown_diff.revision, submit_diff.revision + 1);
+}
+
+#[test]
+fn structured_document_supports_animate_statement_and_new_props() {
+    use refinel_core::document::DocumentSpec;
+    use refinel_core::printer::render_screen_document;
+
+    let source = r##"(app AnimDemo
+  (screen Home
+    (action press []
+      (animate "card"))
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :tap/press_btn
+             :border 1 :border-color "#000000" :shadow 30)
+        (text :id "title" :value "Hello" :wrap :ellipsis)
+        (button :id "press_btn" :label "Press" :on-tap (call press))))))
+"##;
+    let app = parse_app(source).expect("parse animation app");
+    let document = DocumentSpec::from_app(&app);
+    let screen_json = serde_json::to_value(&document.screens[0]).expect("screen json");
+    assert_eq!(screen_json["actions"][0]["body"]["kind"], json!("animate"));
+    assert_eq!(screen_json["actions"][0]["body"]["node"], json!("card"));
+    assert_eq!(
+        screen_json["view"]["children"][0]["props"]["shadow"],
+        json!(30)
+    );
+    assert_eq!(
+        screen_json["view"]["children"][0]["props"]["animate-on"],
+        json!(":tap/press_btn")
+    );
+    assert_eq!(
+        screen_json["view"]["children"][1]["props"]["wrap"],
+        json!(":ellipsis")
+    );
+
+    let rendered = render_screen_document(&document.screens[0]).expect("render screen");
+    assert!(rendered.contains("(animate \"card\")"));
+    assert!(rendered.contains(":animate :pulse"));
+    assert!(rendered.contains(":wrap :ellipsis"));
+    let (updated, _) = apply_and_verify(
+        source,
+        &[RewriteOp::UpsertScreen {
+            screen_name: Some("Home".to_string()),
+            screen: document.screens[0].clone(),
+        }],
+    )
+    .expect("structured screen replacement with animation features");
+    let reparsed = parse_app(&updated).expect("parse updated animation app");
+    assert_eq!(DocumentSpec::from_app(&reparsed), document);
 }

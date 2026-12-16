@@ -2,6 +2,11 @@ use crate::protocol::VariantProposalInput;
 use crate::session::{DEFAULT_DRAG_LOCK_TIMEOUT, DevSession};
 use refinel_core::RewriteOp;
 use refinel_core::ast::{LiteralValue, TokenCategory};
+use refinel_core::document::{
+    ActionSpec, EnumSpec, FnSpec, NodeSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec,
+    StyleSpec,
+};
+use refinel_core::printer::render_screen_document;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -40,9 +45,7 @@ impl McpBackend {
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
         match self {
             McpBackend::Local(session) => execute_local_tool(session, name, arguments).await,
-            McpBackend::Remote { base_url } => {
-                execute_remote_tool(base_url, name, arguments).await
-            }
+            McpBackend::Remote { base_url } => execute_remote_tool(base_url, name, arguments).await,
         }
     }
 }
@@ -188,11 +191,150 @@ pub async fn run_stdio_mcp(server: McpServer) -> std::io::Result<()> {
     Ok(())
 }
 
+fn expected_revision_schema() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 0,
+        "description": "Optional monotonic revision guard; rejects with a revision conflict error if current revision differs."
+    })
+}
+
+fn expr_schema() -> Value {
+    json!({
+        "type": ["string", "number", "boolean", "object"],
+        "description": "Structured expression: a literal scalar or an object with 'kind' such as var, call, binary, if, str, let, match, enum, record, field, list, some, ok, err, none, capability_call, record_update, lambda, unary."
+    })
+}
+
+fn stmt_schema() -> Value {
+    json!({
+        "type": ["object", "array"],
+        "description": "Structured statement or statement sequence with 'kind': set, await, animate, do, if, let, match, expr. An expression object or array of statements is also accepted."
+    })
+}
+
+fn node_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Structured view node {id, kind, props?, condition?, for?, children?}. Property values are literals, keyword/token/icon/style strings like \":bold\" or \":color/primary\", {\"action\":\"name\",\"args\":[...]}, {\"bind\":\"state\"}, or expression objects. if requires condition and two children; for requires {item, items, key?} and one child.",
+        "properties": {
+            "id": { "type": "string", "description": "Unique node id." },
+            "kind": {
+                "type": "string",
+                "enum": ["vstack", "hstack", "box", "text", "button", "text-field", "if", "for"]
+            },
+            "props": {
+                "type": "object",
+                "description": "Map of property name to structured value.",
+                "additionalProperties": true
+            },
+            "condition": expr_schema(),
+            "for": {
+                "type": "object",
+                "description": "Loop metadata for kind 'for': {item, items, key?}.",
+                "properties": {
+                    "item": { "type": "string" },
+                    "items": expr_schema(),
+                    "key": expr_schema()
+                },
+                "required": ["item", "items"]
+            },
+            "children": {
+                "type": "array",
+                "description": "Child nodes. if expects [then, else]; for expects [body].",
+                "items": { "type": "object" }
+            }
+        },
+        "required": ["kind"]
+    })
+}
+
+fn screen_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Structured screen {name, states?, functions?, actions?, view}. Types: \"int\",\"float\",\"bool\",\"string\",\"unit\", a declared type name, {\"list\":T}, {\"option\":T}, {\"result\":{\"ok\":T,\"err\":E}}.",
+        "properties": {
+            "name": { "type": "string" },
+            "states": {
+                "type": "array",
+                "description": "State declarations: {name, type, initial}.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "type": { "description": "Value type." },
+                        "initial": expr_schema()
+                    },
+                    "required": ["name", "type", "initial"]
+                }
+            },
+            "functions": {
+                "type": "array",
+                "description": "Pure functions: {name, params:[{name,type}], return_type, body}.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "params": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "type": { "description": "Parameter type." }
+                                },
+                                "required": ["name", "type"]
+                            }
+                        },
+                        "return_type": { "description": "Return type." },
+                        "body": expr_schema()
+                    },
+                    "required": ["name", "return_type", "body"]
+                }
+            },
+            "actions": {
+                "type": "array",
+                "description": "Actions: {name, params?:[{name,type?}], body}.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "params": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "type": { "description": "Optional parameter type." }
+                                },
+                                "required": ["name"]
+                            }
+                        },
+                        "body": stmt_schema()
+                    },
+                    "required": ["name", "body"]
+                }
+            },
+            "view": node_schema()
+        },
+        "required": ["name", "view"]
+    })
+}
+
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "get_source",
-            "description": "Read the current Refinel S-expression source, file path, tokens, declared capabilities, and revision.",
+            "description": "Read the current Refinel S-expression source, file path, tokens, declared capabilities, and revision. Prefer get_document for structured editing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_document",
+            "description": "Read the current semantic app document as JSON: app name, capabilities, tokens, styles, records, enums, functions, and screens with states, functions, actions, and structured view trees. Use this instead of the raw source for editing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -219,7 +361,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "update_node",
-            "description": "Surgically update a node property (literal, token ref, icon ref, or removal), toggle stack axis, move a node across/within containers, update a design token definition (color/space/radius), or apply a batch of RewriteOp operations. Preserves live runtime state, respects active user drag lock, and writes back to the source file.",
+            "description": "Update a node property with a structured value, or set a token definition, toggle stack axis, move a node, or remove a property. Property values accept JSON literals, keyword/token/icon/style strings like \":bold\" or \":color/primary\", {\"action\":\"name\",\"args\":[...]} for on-tap/on-submit, {\"bind\":\"state\"} for bind, and expression objects. Writes back to the source through the structured renderer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -229,10 +371,10 @@ pub fn tool_definitions() -> Vec<Value> {
                     },
                     "prop": {
                         "type": "string",
-                        "description": "Node property name (e.g. 'size', 'weight', 'color', 'bg', 'border', 'border-color', 'padding', 'margin', 'gap', 'radius', 'shadow', 'value', 'label', 'placeholder', 'width', 'height', 'font', 'align', 'wrap', 'icon'). ':shadow' takes a number from 0 to 100 controlling shadow strength; 0 removes the shadow."
+                        "description": "Node property name (e.g. 'size', 'weight', 'color', 'bg', 'border', 'border-color', 'padding', 'margin', 'gap', 'radius', 'shadow', 'value', 'label', 'placeholder', 'width', 'height', 'font', 'align', 'wrap', 'icon', 'style', 'bind', 'on-tap', 'on-submit', 'animate', 'animate-on', 'duration', 'delay', 'loop', 'easing', 'keyframes'). ':shadow' takes a number from 0 to 100 controlling shadow strength; 0 removes the shadow."
                     },
                     "value": {
-                        "description": "Literal property value (string, custom font name, number, boolean, ':keyword', ':icon/<name>', or tagged LiteralValue object), or numeric value when updating a space/radius token."
+                        "description": "Structured property value, e.g. \"Hello\", 24, true, \":bold\", \":color/primary\", \":icon/copy\", \":style/title\", {\"action\":\"increment\",\"args\":[]}, {\"bind\":\"memo\"}, or an expression object like {\"kind\":\"var\",\"name\":\"count\"}."
                     },
                     "token_ref": {
                         "type": "string",
@@ -278,52 +420,368 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "description": "Dark-mode hex color (e.g. '#60A5FA') when updating a color token definition."
                     },
-                    "expected_revision": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Optional monotonic revision guard; rejects with a revision conflict error if current revision differs."
-                    },
-                    "ops": {
-                        "type": "array",
-                        "description": "Optional list of structured RewriteOp objects to apply atomically.",
-                        "items": { "type": "object" }
-                    }
+                    "expected_revision": expected_revision_schema()
                 }
             }
         }),
         json!({
+            "name": "insert_node",
+            "description": "Insert a structured view node into a container node at the given child index. The node is rendered canonically by the server, so no source syntax is required.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "parent_id": { "type": "string", "description": "Destination container node id (vstack, hstack, or box)." },
+                    "index": { "type": "integer", "minimum": 0, "description": "Child index to insert at. Omit to append at the end." },
+                    "node": node_schema(),
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["parent_id", "node"]
+            }
+        }),
+        json!({
+            "name": "replace_node",
+            "description": "Replace an existing view node with a structured node definition, keeping its position in the tree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "View node id to replace." },
+                    "node": node_schema(),
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["node_id", "node"]
+            }
+        }),
+        json!({
+            "name": "remove_node",
+            "description": "Remove a view node from its container. The root view node cannot be removed, and children of if/for nodes must be changed by replacing their parent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "View node id to remove." },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["node_id"]
+            }
+        }),
+        json!({
             "name": "replace_screen",
-            "description": "Replace a screen definition (or entire app if sexpr starts with '(app ') using verified S-expression source, preserving compatible live runtime state and respecting active user drag lock.",
+            "description": "Create or replace a screen using a structured screen object containing its states, functions, actions, and view tree. If a screen named like the new screen exists it is replaced; otherwise a new screen is appended. For an existing screen targeted by screen_name, that screen is replaced.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "screen_name": {
                         "type": "string",
-                        "description": "Optional screen name to replace. Defaults to the first/active screen."
+                        "description": "Optional existing screen name to replace. Defaults to the name inside the screen object."
                     },
-                    "sexpr": {
-                        "type": "string",
-                        "description": "Replacement (screen ...) or (app ...) S-expression source."
-                    },
-                    "expected_revision": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Optional monotonic revision guard; rejects with a revision conflict error if current revision differs."
+                    "screen": screen_schema(),
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["screen"]
+            }
+        }),
+        json!({
+            "name": "remove_screen",
+            "description": "Remove a screen by name. The last remaining screen cannot be removed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Screen name to remove." },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "propose_variants",
+            "description": "Propose one or more verified UI design variants for side-by-side interactive comparison in the live dev app. Each variant supplies a structured screen object; shared state syncs live across variants while variant-only state stays isolated.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "variants": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Candidate UI variants to compare side-by-side.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Optional unique variant identifier." },
+                                "title": { "type": "string", "description": "Display title for the variant." },
+                                "screen": screen_schema()
+                            },
+                            "required": ["title", "screen"]
+                        }
                     }
                 },
-                "required": ["sexpr"]
+                "required": ["variants"]
+            }
+        }),
+        json!({
+            "name": "set_capabilities",
+            "description": "Replace the app's declared capability list, for example [\"clipboard/copy\", \"http/get\"].",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "capabilities": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Capability names such as 'clipboard/copy'."
+                    },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["capabilities"]
+            }
+        }),
+        json!({
+            "name": "upsert_token",
+            "description": "Create or update a design token. Color tokens use light/dark hex strings; space and radius tokens use a numeric value.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": { "type": "string", "enum": ["color", "space", "radius"] },
+                    "name": { "type": "string", "description": "Token name without category prefix, e.g. 'primary'." },
+                    "light": { "type": "string", "description": "Color token light hex value." },
+                    "dark": { "type": "string", "description": "Color token dark hex value." },
+                    "value": { "type": "number", "description": "Numeric value for space or radius tokens." },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["category", "name"]
+            }
+        }),
+        json!({
+            "name": "remove_token",
+            "description": "Remove a design token by category and name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": { "type": "string", "enum": ["color", "space", "radius"] },
+                    "name": { "type": "string", "description": "Token name without category prefix." },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["category", "name"]
+            }
+        }),
+        json!({
+            "name": "upsert_style",
+            "description": "Create or replace a named style with a map of style properties to structured values.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Style name without the style/ prefix." },
+                    "props": {
+                        "type": "object",
+                        "description": "Map of style property names to structured values.",
+                        "additionalProperties": true
+                    },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name", "props"]
+            }
+        }),
+        json!({
+            "name": "remove_style",
+            "description": "Remove a named style by name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "upsert_record",
+            "description": "Create or replace a record type declaration with typed fields.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "fields": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "type": { "description": "Field type string or compound type object." }
+                            },
+                            "required": ["name", "type"]
+                        }
+                    },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name", "fields"]
+            }
+        }),
+        json!({
+            "name": "remove_record",
+            "description": "Remove a record type declaration by name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "upsert_enum",
+            "description": "Create or replace an enum type declaration. Each variant has a name and an optional payload type.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Enum name starting with an uppercase letter." },
+                    "variants": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "payload": { "description": "Optional payload type." }
+                            },
+                            "required": ["name"]
+                        }
+                    },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name", "variants"]
+            }
+        }),
+        json!({
+            "name": "remove_enum",
+            "description": "Remove an enum type declaration by name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "upsert_function",
+            "description": "Create or replace a pure function. Omit screen for an app-level function; provide screen to edit a screen-level function.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "screen": { "type": "string", "description": "Optional screen name for a screen-level function." },
+                    "name": { "type": "string" },
+                    "params": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "type": { "description": "Parameter type." }
+                            },
+                            "required": ["name", "type"]
+                        }
+                    },
+                    "return_type": { "description": "Return type string or compound type object." },
+                    "body": expr_schema(),
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name", "return_type", "body"]
+            }
+        }),
+        json!({
+            "name": "remove_function",
+            "description": "Remove a pure function. Omit screen for an app-level function; provide screen for a screen-level function.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "screen": { "type": "string" },
+                    "name": { "type": "string" },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "upsert_state",
+            "description": "Create or replace a screen state declaration. Omit screen to target the active screen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "screen": { "type": "string", "description": "Target screen name. Defaults to the active screen." },
+                    "name": { "type": "string" },
+                    "type": { "description": "State type string or compound type object." },
+                    "initial": expr_schema(),
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name", "type", "initial"]
+            }
+        }),
+        json!({
+            "name": "remove_state",
+            "description": "Remove a screen state declaration. Omit screen to target the active screen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "screen": { "type": "string" },
+                    "name": { "type": "string" },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "upsert_action",
+            "description": "Create or replace a screen action with optional typed parameters and a structured statement body. Omit screen to target the active screen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "screen": { "type": "string", "description": "Target screen name. Defaults to the active screen." },
+                    "name": { "type": "string" },
+                    "params": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "type": { "description": "Optional parameter type." }
+                            },
+                            "required": ["name"]
+                        }
+                    },
+                    "body": stmt_schema(),
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name", "body"]
+            }
+        }),
+        json!({
+            "name": "remove_action",
+            "description": "Remove a screen action. Omit screen to target the active screen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "screen": { "type": "string" },
+                    "name": { "type": "string" },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "rename_app",
+            "description": "Rename the app to a new identifier.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "New app name." },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name"]
             }
         }),
         json!({
             "name": "verify",
-            "description": "Verify Refinel S-expression syntax, node IDs, design tokens, capability declarations, target capability compatibility, and static types. This is a read-only check and never changes the screen; apply edits with update_node or replace_screen.",
+            "description": "Verify Refinel document syntax, node IDs, design tokens, capability declarations, target capability compatibility, and static types. This is a read-only check and never changes the screen. Use update_node, insert_node, replace_node, or replace_screen to apply edits.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "source": {
-                        "type": "string",
-                        "description": "Optional candidate S-expression source to verify. If omitted, verifies the current live source."
-                    },
                     "target": {
                         "type": "string",
                         "enum": ["swiftui", "web", "compose", "winui3", "gtk4"],
@@ -347,45 +805,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "output_dir": {
                         "type": "string",
                         "description": "Optional directory path to write the compiled source files."
-                    },
-                    "source": {
-                        "type": "string",
-                        "description": "Optional candidate S-expression source to compile. If omitted, compiles the current live source."
                     }
                 }
-            }
-        }),
-        json!({
-            "name": "propose_variants",
-            "description": "Propose one or more verified UI design variants for side-by-side interactive comparison in the live dev app. Shared state syncs live across variants while variant-only state stays isolated.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "variants": {
-                        "type": "array",
-                        "minItems": 1,
-                        "description": "Candidate UI variants to compare side-by-side.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": {
-                                    "type": "string",
-                                    "description": "Optional unique variant identifier."
-                                },
-                                "title": {
-                                    "type": "string",
-                                    "description": "Display title for the variant."
-                                },
-                                "sexpr": {
-                                    "type": "string",
-                                    "description": "Candidate (screen ...) or full (app ...) S-expression source."
-                                }
-                            },
-                            "required": ["title", "sexpr"]
-                        }
-                    }
-                },
-                "required": ["variants"]
             }
         }),
     ]
@@ -410,6 +831,10 @@ pub(crate) async fn execute_local_tool_with_undo_group(
             let res = session.get_source().await;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
+        "get_document" => {
+            let res = session.get_document().await;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
         "get_selection" => {
             let res = session.get_selection().await;
             serde_json::to_value(res).map_err(|e| e.to_string())
@@ -420,50 +845,211 @@ pub(crate) async fn execute_local_tool_with_undo_group(
         }
         "update_node" => {
             let ops = parse_update_node_ops(&arguments)?;
-            let expected_revision = parse_expected_revision(&arguments)?;
-            if !session
-                .wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT)
-                .await
-            {
-                return Err(
-                    "timed out waiting for active user drag lock to release".to_string(),
-                );
-            }
-            let res = session
-                .commit_ops_checked_with_group(ops, expected_revision, undo_group_id)
-                .await
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(res).map_err(|e| e.to_string())
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "insert_node" => {
+            let parent_id = arguments
+                .get("parent_id")
+                .or_else(|| arguments.get("target_parent_id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| "insert_node requires string 'parent_id'".to_string())?
+                .to_string();
+            let index = match arguments.get("index") {
+                None | Some(Value::Null) => usize::MAX,
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|idx| usize::try_from(idx).ok())
+                    .ok_or_else(|| "'index' must be a non-negative integer".to_string())?,
+            };
+            let node = parse_node_arg(&arguments, "node")?;
+            let ops = vec![RewriteOp::InsertNodeTree {
+                target_parent_id: parent_id,
+                index,
+                node,
+            }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "replace_node" => {
+            let node_id = require_string_arg(&arguments, "node_id")?;
+            let node = parse_node_arg(&arguments, "node")?;
+            let ops = vec![RewriteOp::ReplaceNodeTree { node_id, node }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "remove_node" => {
+            let node_id = require_string_arg(&arguments, "node_id")?;
+            let ops = vec![RewriteOp::RemoveNode { node_id }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
         }
         "replace_screen" => {
             let screen_name = arguments
                 .get("screen_name")
                 .and_then(Value::as_str)
                 .map(String::from);
-            let sexpr = arguments
+            let ops = if arguments.get("screen").is_some_and(|v| !v.is_null()) {
+                let screen = parse_screen_arg(&arguments, "screen")?;
+                vec![RewriteOp::UpsertScreen {
+                    screen_name,
+                    screen,
+                }]
+            } else if let Some(sexpr) = arguments
                 .get("sexpr")
                 .or_else(|| arguments.get("new_sexpr"))
                 .and_then(Value::as_str)
-                .ok_or_else(|| "replace_screen requires a string 'sexpr' argument".to_string())?
-                .to_string();
-            let expected_revision = parse_expected_revision(&arguments)?;
-            if !session
-                .wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT)
-                .await
             {
-                return Err(
-                    "timed out waiting for active user drag lock to release".to_string(),
-                );
-            }
-            let ops = vec![RewriteOp::ReplaceScreen {
+                vec![RewriteOp::ReplaceScreen {
+                    screen_name,
+                    new_sexpr: sexpr.to_string(),
+                }]
+            } else {
+                return Err("replace_screen requires a structured 'screen' object".to_string());
+            };
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "remove_screen" => {
+            let name = require_string_arg(&arguments, "name")?;
+            let ops = vec![RewriteOp::RemoveScreen { name }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "set_capabilities" => {
+            let capabilities = arguments
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "set_capabilities requires a 'capabilities' array".to_string())?
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(String::from)
+                        .ok_or_else(|| "capability names must be strings".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let ops = vec![RewriteOp::SetCapabilities { capabilities }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "upsert_token" => {
+            let category = require_string_arg(&arguments, "category")?;
+            let name = require_string_arg(&arguments, "name")?;
+            let op = match category.as_str() {
+                "color" => RewriteOp::UpsertColorToken {
+                    name,
+                    light: optional_string_arg(&arguments, "light")?,
+                    dark: optional_string_arg(&arguments, "dark")?,
+                },
+                "space" | "radius" => {
+                    let value =
+                        arguments
+                            .get("value")
+                            .and_then(Value::as_f64)
+                            .ok_or_else(|| {
+                                format!("upsert_token '{category}' requires numeric 'value'")
+                            })?;
+                    let category = if category == "space" {
+                        TokenCategory::Space
+                    } else {
+                        TokenCategory::Radius
+                    };
+                    RewriteOp::UpsertNumberToken {
+                        category,
+                        name,
+                        value,
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unknown token category '{other}' (expected color, space, or radius)"
+                    ));
+                }
+            };
+            commit_tool_ops(session, vec![op], &arguments, undo_group_id).await
+        }
+        "remove_token" => {
+            let category = parse_token_category(&require_string_arg(&arguments, "category")?)?;
+            let name = require_string_arg(&arguments, "name")?;
+            let ops = vec![RewriteOp::RemoveToken { category, name }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "upsert_style" => {
+            let style: StyleSpec = serde_json::from_value(arguments.clone())
+                .map_err(|e| format!("invalid style: {e}"))?;
+            let ops = vec![RewriteOp::UpsertStyle { style }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "remove_style" => {
+            let name = require_string_arg(&arguments, "name")?;
+            let ops = vec![RewriteOp::RemoveStyle { name }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "upsert_record" => {
+            let record: RecordSpec = serde_json::from_value(arguments.clone())
+                .map_err(|e| format!("invalid record: {e}"))?;
+            let ops = vec![RewriteOp::UpsertRecord { record }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "remove_record" => {
+            let name = require_string_arg(&arguments, "name")?;
+            let ops = vec![RewriteOp::RemoveRecord { name }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "upsert_enum" => {
+            let enumeration: EnumSpec = serde_json::from_value(arguments.clone())
+                .map_err(|e| format!("invalid enum: {e}"))?;
+            let ops = vec![RewriteOp::UpsertEnum { enumeration }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "remove_enum" => {
+            let name = require_string_arg(&arguments, "name")?;
+            let ops = vec![RewriteOp::RemoveEnum { name }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "upsert_function" => {
+            let screen_name = optional_screen_name(&arguments)?;
+            let function: FnSpec = serde_json::from_value(arguments.clone())
+                .map_err(|e| format!("invalid function: {e}"))?;
+            let ops = vec![RewriteOp::UpsertFunction {
                 screen_name,
-                new_sexpr: sexpr,
+                function,
             }];
-            let res = session
-                .commit_ops_checked_with_group(ops, expected_revision, undo_group_id)
-                .await
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(res).map_err(|e| e.to_string())
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "remove_function" => {
+            let screen_name = optional_screen_name(&arguments)?;
+            let name = require_string_arg(&arguments, "name")?;
+            let ops = vec![RewriteOp::RemoveFunction { screen_name, name }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "upsert_state" => {
+            let screen_name = Some(active_or_arg_screen(session, &arguments).await?);
+            let state: StateSpec = serde_json::from_value(arguments.clone())
+                .map_err(|e| format!("invalid state: {e}"))?;
+            let ops = vec![RewriteOp::UpsertState { screen_name, state }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "remove_state" => {
+            let screen_name = Some(active_or_arg_screen(session, &arguments).await?);
+            let name = require_string_arg(&arguments, "name")?;
+            let ops = vec![RewriteOp::RemoveState { screen_name, name }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "upsert_action" => {
+            let screen_name = Some(active_or_arg_screen(session, &arguments).await?);
+            let action: ActionSpec = serde_json::from_value(arguments.clone())
+                .map_err(|e| format!("invalid action: {e}"))?;
+            let ops = vec![RewriteOp::UpsertAction {
+                screen_name,
+                action,
+            }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "remove_action" => {
+            let screen_name = Some(active_or_arg_screen(session, &arguments).await?);
+            let name = require_string_arg(&arguments, "name")?;
+            let ops = vec![RewriteOp::RemoveAction { screen_name, name }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+        }
+        "rename_app" => {
+            let name = require_string_arg(&arguments, "name")?;
+            let ops = vec![RewriteOp::SetAppName { name }];
+            commit_tool_ops(session, ops, &arguments, undo_group_id).await
         }
         "verify" => {
             let candidate = arguments
@@ -503,9 +1089,32 @@ pub(crate) async fn execute_local_tool_with_undo_group(
         "propose_variants" => {
             let variants_val = arguments
                 .get("variants")
-                .ok_or_else(|| "propose_variants requires a 'variants' array argument".to_string())?;
-            let proposals: Vec<VariantProposalInput> = serde_json::from_value(variants_val.clone())
-                .map_err(|e| format!("invalid 'variants' array: {e}"))?;
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    "propose_variants requires a 'variants' array argument".to_string()
+                })?;
+            let mut proposals = Vec::with_capacity(variants_val.len());
+            for (idx, variant) in variants_val.iter().enumerate() {
+                let id = variant.get("id").and_then(Value::as_str).map(String::from);
+                let title = variant
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("variant[{idx}] requires string 'title'"))?
+                    .to_string();
+                let sexpr = if let Some(sexpr) = variant.get("sexpr").and_then(Value::as_str) {
+                    sexpr.to_string()
+                } else if let Some(screen_val) =
+                    variant.get("screen").filter(|value| !value.is_null())
+                {
+                    let screen: ScreenSpec = serde_json::from_value(screen_val.clone())
+                        .map_err(|e| format!("invalid variant[{idx}] screen: {e}"))?;
+                    render_screen_document(&screen)
+                        .map_err(|e| format!("invalid variant[{idx}] screen: {e}"))?
+                } else {
+                    return Err(format!("variant[{idx}] requires a 'screen' object"));
+                };
+                proposals.push(VariantProposalInput { id, title, sexpr });
+            }
             let result = session
                 .propose_variants(proposals)
                 .await
@@ -513,6 +1122,83 @@ pub(crate) async fn execute_local_tool_with_undo_group(
             serde_json::to_value(result).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown MCP tool '{other}'")),
+    }
+}
+
+async fn commit_tool_ops(
+    session: &Arc<DevSession>,
+    ops: Vec<RewriteOp>,
+    arguments: &Value,
+    undo_group_id: Option<u64>,
+) -> Result<Value, String> {
+    let expected_revision = parse_expected_revision(arguments)?;
+    if !session
+        .wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT)
+        .await
+    {
+        return Err("timed out waiting for active user drag lock to release".to_string());
+    }
+    let res = session
+        .commit_ops_checked_with_group(ops, expected_revision, undo_group_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(res).map_err(|e| e.to_string())
+}
+
+fn require_string_arg(arguments: &Value, field: &str) -> Result<String, String> {
+    arguments
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(String::from)
+        .ok_or_else(|| format!("'{field}' must be a non-empty string"))
+}
+
+fn optional_string_arg(arguments: &Value, field: &str) -> Result<Option<String>, String> {
+    match arguments.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("'{field}' must be a string")),
+    }
+}
+
+fn optional_screen_name(arguments: &Value) -> Result<Option<String>, String> {
+    optional_string_arg(arguments, "screen")
+}
+
+async fn active_or_arg_screen(session: &DevSession, arguments: &Value) -> Result<String, String> {
+    if let Some(screen) = optional_screen_name(arguments)? {
+        return Ok(screen);
+    }
+    Ok(session.get_state().await.screen)
+}
+
+fn parse_node_arg(arguments: &Value, field: &str) -> Result<NodeSpec, String> {
+    let value = arguments
+        .get(field)
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| format!("'{field}' must be a structured node object"))?;
+    serde_json::from_value(value.clone()).map_err(|e| format!("invalid '{field}' node: {e}"))
+}
+
+fn parse_screen_arg(arguments: &Value, field: &str) -> Result<ScreenSpec, String> {
+    let value = arguments
+        .get(field)
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| format!("'{field}' must be a structured screen object"))?;
+    serde_json::from_value(value.clone()).map_err(|e| format!("invalid '{field}' screen: {e}"))
+}
+
+fn parse_token_category(raw: &str) -> Result<TokenCategory, String> {
+    match raw {
+        "color" => Ok(TokenCategory::Color),
+        "space" => Ok(TokenCategory::Space),
+        "radius" => Ok(TokenCategory::Radius),
+        other => Err(format!(
+            "unknown token category '{other}' (expected color, space, or radius)"
+        )),
     }
 }
 
@@ -553,20 +1239,17 @@ pub(crate) fn parse_update_node_ops(arguments: &Value) -> Result<Vec<RewriteOp>,
         .and_then(Value::as_str)
         .map(normalize_icon_ref);
 
-    if arguments
-        .get("toggle_stack_axis")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        let node_id = node_id
-            .ok_or_else(|| "update_node with 'toggle_stack_axis: true' requires 'node_id'".to_string())?;
+    if arguments.get("toggle_stack_axis").and_then(Value::as_bool) == Some(true) {
+        let node_id = node_id.ok_or_else(|| {
+            "update_node with 'toggle_stack_axis: true' requires 'node_id'".to_string()
+        })?;
         return Ok(vec![RewriteOp::ToggleStackAxis { node_id }]);
     }
 
     if let Some(move_val) = arguments.get("move_node").filter(|v| !v.is_null()) {
-        let move_obj = move_val
-            .as_object()
-            .ok_or_else(|| "'move_node' must be an object with target_parent_id and index".to_string())?;
+        let move_obj = move_val.as_object().ok_or_else(|| {
+            "'move_node' must be an object with target_parent_id and index".to_string()
+        })?;
         let target_node_id = move_obj
             .get("node_id")
             .and_then(Value::as_str)
@@ -684,13 +1367,26 @@ pub(crate) fn parse_update_node_ops(arguments: &Value) -> Result<Vec<RewriteOp>,
 }
 
 fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<RewriteOp, String> {
-    if val.is_object() {
-        let lit: LiteralValue = serde_json::from_value(val.clone())
-            .map_err(|e| format!("invalid LiteralValue object: {e}"))?;
-        return Ok(RewriteOp::SetNodePropLiteral {
+    if let Some(obj) = val.as_object() {
+        let is_legacy_literal = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| matches!(kind, "str" | "int" | "float" | "bool" | "keyword"));
+        if is_legacy_literal {
+            let lit: LiteralValue = serde_json::from_value(val.clone())
+                .map_err(|e| format!("invalid LiteralValue object: {e}"))?;
+            return Ok(RewriteOp::SetNodePropLiteral {
+                node_id,
+                prop,
+                value: lit,
+            });
+        }
+        let value: PropValueSpec = serde_json::from_value(val.clone())
+            .map_err(|e| format!("invalid property value: {e}"))?;
+        return Ok(RewriteOp::SetNodePropValue {
             node_id,
             prop,
-            value: lit,
+            value,
         });
     }
 
@@ -715,6 +1411,23 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
             })
         }
         Value::String(s) => {
+            if prop == "bind" {
+                return Ok(RewriteOp::SetNodePropValue {
+                    node_id,
+                    prop,
+                    value: PropValueSpec::StateBind(s.trim().to_string()),
+                });
+            }
+            if matches!(prop.as_str(), "on-tap" | "on-submit") {
+                return Ok(RewriteOp::SetNodePropValue {
+                    node_id,
+                    prop,
+                    value: PropValueSpec::ActionCall {
+                        name: s.trim().to_string(),
+                        args: Vec::new(),
+                    },
+                });
+            }
             if s.starts_with(":icon/") || prop == "icon" {
                 Ok(RewriteOp::SetNodePropIcon {
                     node_id,
@@ -737,8 +1450,7 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
                     value: LiteralValue::Keyword(kw.to_string()),
                 })
             } else if matches!(prop.as_str(), "weight" | "align" | "wrap")
-                || (matches!(prop.as_str(), "width" | "height")
-                    && s.eq_ignore_ascii_case("fill"))
+                || (matches!(prop.as_str(), "width" | "height") && s.eq_ignore_ascii_case("fill"))
                 || (prop == "font"
                     && matches!(
                         s.as_str(),
@@ -841,7 +1553,9 @@ fn parse_http_url(base_url: &str) -> Result<(String, u16, String), String> {
     let without_scheme = if let Some(rest) = trimmed.strip_prefix("http://") {
         rest
     } else if trimmed.starts_with("https://") {
-        return Err("https:// is not supported for local refinel dev proxy; use http://".to_string());
+        return Err(
+            "https:// is not supported for local refinel dev proxy; use http://".to_string(),
+        );
     } else {
         trimmed
     };
