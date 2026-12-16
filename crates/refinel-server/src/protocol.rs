@@ -55,6 +55,8 @@ pub enum ServerMessage {
     },
     Diff {
         diff: RenderDiff,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
         #[serde(default)]
         can_undo: bool,
         #[serde(default)]
@@ -114,6 +116,10 @@ pub enum ClientMessage {
         action: String,
         #[serde(default)]
         args: Vec<RuntimeValue>,
+    },
+    InvokeEvent {
+        event: String,
+        source_id: String,
     },
     SetState {
         name: String,

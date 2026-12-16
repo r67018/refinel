@@ -565,6 +565,16 @@ public struct RefinelAnimationSpec: Sendable, Equatable {
         return frame(atProgress: cycleT, keyframes: frames, finished: finished)
     }
 
+    public var restingFrame: RefinelAnimationFrame {
+        guard let last = timeline().last else { return .identity }
+        return RefinelAnimationFrame(
+            opacity: min(max(last.opacity, 0), 1),
+            translateX: last.x,
+            translateY: last.y,
+            finished: true
+        )
+    }
+
     private func frame(
         atProgress progress: Double,
         keyframes frames: [RefinelAnimationKeyframe],

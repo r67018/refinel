@@ -1,5 +1,5 @@
-use crate::backend::{ConnectionState, StudioClientState};
-use crate::icons::{Icon, lucide_icon};
+use crate::backend::{ConnectionState, InspectorPresentation, RightDockTab, StudioClientState};
+use crate::icons::Icon;
 use crate::motion::{MotionStore, SpringSpec};
 use crate::theme::ResolvedTheme;
 use crate::widgets::{self, SegmentStyle};
@@ -13,7 +13,7 @@ pub struct HudCallbacks {
     pub on_redo: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_cycle_theme: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_mock: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
-    pub on_toggle_chat: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_toggle_edit_panel: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
 /// Renders the floating translucent corner HUD pill (ZERO borders, soft multi-layer shadow).
@@ -26,7 +26,6 @@ pub fn render_floating_hud(
 ) -> AnyElement {
     let is_comparing = client.is_comparing_variants();
     let compact = available_width < 332.0;
-    let ultra_compact = available_width < 268.0;
     let item_gap = if compact { 4.5 } else { 7.0 };
     let pad_x = if compact { 7.0 } else { 10.0 };
     let pad_y = if compact { 5.0 } else { 6.0 };
@@ -182,57 +181,21 @@ pub fn render_floating_hud(
         move |window, cx| on_mock(window, cx),
     ));
 
-    // In-App AI Chat toggle pill (`AI` + sparkles icon)
-    let on_chat = Rc::clone(&callbacks.on_toggle_chat);
-    let chat_active = client.chat_open;
-    let chat_bg = if chat_active {
-        theme.accent
-    } else {
-        theme.control_fill
-    };
-    let chat_hover = if chat_active {
-        theme.accent_hover
-    } else {
-        theme.control_hover
-    };
-    let chat_fg = if chat_active {
-        theme.on_accent
-    } else {
-        theme.text_primary
-    };
-    let mut ai_btn = div()
-        .id("hud_ai_chat")
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .gap(px(if compact { 3.0 } else { 4.0 }))
-        .h(px(icon_btn_size))
-        .rounded_full()
-        .bg(chat_bg)
-        .when(chat_active, |el| el.shadow(theme.pill_shadows()))
-        .cursor_pointer()
-        .hover(move |s| s.bg(chat_hover))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            cx.stop_propagation();
-            on_chat(window, cx);
-        })
-        .child(lucide_icon(Icon::Sparkles, if compact { 11.5 } else { 12.0 }, chat_fg));
-    if ultra_compact {
-        ai_btn = ai_btn.w(px(icon_btn_size));
-    } else {
-        ai_btn = ai_btn
-            .px(px(if compact { 7.0 } else { 9.0 }))
-            .child(
-                div()
-                    .text_size(px(if compact { 10.5 } else { 11.0 }))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(chat_fg)
-                    .child("AI"),
-            );
-    }
-    pill = pill.child(ai_btn);
+    // Edit panel toggle: opens the docked `要素 / スタイル / テーマ` editor even without a selection.
+    let edit_panel_active = !is_comparing
+        && client.presentation == InspectorPresentation::SidePanel
+        && client.right_dock_tab == RightDockTab::Edit
+        && client.inspector_is_docked(false);
+    let on_edit_panel = Rc::clone(&callbacks.on_toggle_edit_panel);
+    pill = pill.child(widgets::icon_circle_button(
+        "hud_edit_panel",
+        Icon::Edit,
+        icon_btn_size,
+        edit_panel_active,
+        !is_comparing,
+        theme,
+        move |window, cx| on_edit_panel(window, cx),
+    ));
 
     pill.into_any_element()
 }

@@ -302,6 +302,12 @@ data class RefinelAnimationSpec(
         return frameAtProgress(frames, cycleT, finished)
     }
 
+    fun restingFrame(): RefinelAnimationFrame {
+        val frames = timeline()
+        val last = frames.lastOrNull() ?: return RefinelAnimationFrame.IDENTITY
+        return frameFromKeyframe(last, finished = true)
+    }
+
     private fun frameAtProgress(
         frames: List<RefinelAnimationKeyframe>,
         progress: Double,

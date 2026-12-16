@@ -14,42 +14,59 @@ use gpui::{
     AnyElement, Bounds, Entity, FontWeight, MouseButton, MouseDownEvent, Pixels, Point,
     ScrollHandle, SharedString, Window, div, prelude::*, px,
 };
-use refinel_core::ast::{AlignAnchor, AxisAlign, LiteralValue, TokenCategory};
+use refinel_core::ast::{
+    AlignAnchor, AxisAlign, LiteralValue, PropEntry, PropValue, StyleDef, TokenCategory,
+};
 use refinel_core::{
     AnimationEasing, AnimationKeyframe, AnimationLoop, AnimationPreset, AnimationSpec, ColorPair,
     CubicBezier, MAX_KEYFRAMES, MAX_OFFSET_PX, PropProvenance, RenderNode, ResolvedProp,
-    ResolvedPropValue, RewriteOp, TokensSnapshot, format_keyframes, parse_keyframes,
+    ResolvedPropValue, RewriteOp, TextWrap, TokensSnapshot, format_keyframes, parse_keyframes,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TokenEditMode {
+/// Top-level editing panes inside the right-hand 編集 panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EditPane {
     #[default]
-    DetachNode,
-    EditToken,
+    Element,
+    Style,
+    Theme,
 }
 
-impl TokenEditMode {
+impl EditPane {
+    pub const ALL: [Self; 3] = [Self::Element, Self::Style, Self::Theme];
+
     pub fn index(self) -> usize {
         match self {
-            Self::DetachNode => 0,
-            Self::EditToken => 1,
+            Self::Element => 0,
+            Self::Style => 1,
+            Self::Theme => 2,
         }
     }
 
     pub fn from_index(idx: usize) -> Self {
         match idx {
-            0 => Self::DetachNode,
-            _ => Self::EditToken,
+            0 => Self::Element,
+            1 => Self::Style,
+            _ => Self::Theme,
         }
     }
 
-    pub fn labels(is_color: bool) -> [&'static str; 2] {
-        if is_color {
-            ["この要素だけ変更", "テーマ色を変更"]
-        } else {
-            ["この要素だけ変更", "共通設定を変更"]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Element => "要素",
+            Self::Style => "スタイル",
+            Self::Theme => "テーマ",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "element" | "node" | "要素" | "個別編集" => Some(Self::Element),
+            "style" | "styles" | "スタイル" => Some(Self::Style),
+            "theme" | "tokens" | "テーマ" => Some(Self::Theme),
+            _ => None,
         }
     }
 }
@@ -257,20 +274,20 @@ pub fn parse_keyframe_input_key(key: &str) -> Option<(String, usize, KeyframeCha
 pub enum InspectorCategory {
     #[default]
     Text,
-    Color,
     Layout,
+    Appearance,
     Motion,
 }
 
 impl InspectorCategory {
     /// Canonical tab order shared across all editable element kinds.
-    pub const ALL: [Self; 4] = [Self::Text, Self::Color, Self::Layout, Self::Motion];
+    pub const ALL: [Self; 4] = [Self::Text, Self::Appearance, Self::Layout, Self::Motion];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Text => "テキスト",
-            Self::Color => "色",
             Self::Layout => "レイアウト",
+            Self::Appearance => "見た目",
             Self::Motion => "動き",
         }
     }
@@ -278,8 +295,8 @@ impl InspectorCategory {
     pub fn icon(self) -> Icon {
         match self {
             Self::Text => Icon::NodeText,
-            Self::Color => Icon::Palette,
             Self::Layout => Icon::Spacing,
+            Self::Appearance => Icon::Appearance,
             Self::Motion => Icon::Sparkles,
         }
     }
@@ -287,9 +304,11 @@ impl InspectorCategory {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "text" | "テキスト" => Some(Self::Text),
-            "color" | "色" => Some(Self::Color),
             "layout" | "spacing" | "size" | "margin" | "レイアウト" | "余白" | "サイズ" => {
                 Some(Self::Layout)
+            }
+            "appearance" | "look" | "visual" | "color" | "色" | "見た目" | "外観" => {
+                Some(Self::Appearance)
             }
             "motion" | "animation" | "animate" | "動き" | "アニメーション" => {
                 Some(Self::Motion)
@@ -301,7 +320,7 @@ impl InspectorCategory {
     pub fn for_kind(kind: &str) -> &'static [Self] {
         match kind {
             "text" | "button" | "text-field" => &Self::ALL,
-            "vstack" | "hstack" | "box" => &[Self::Color, Self::Layout, Self::Motion],
+            "vstack" | "hstack" | "box" => &[Self::Appearance, Self::Layout, Self::Motion],
             _ => &[],
         }
     }
@@ -317,9 +336,10 @@ impl InspectorCategory {
 
     pub fn for_prop(kind: &str, prop_name: &str) -> Self {
         match prop_name {
-            "color" | "bg" => Self::Color,
-            "radius" | "width" | "height" | "padding" | "margin" | "gap" => Self::Layout,
-            "animate" | "duration" | "delay" | "loop" | "easing" | "keyframes" => Self::Motion,
+            "color" | "bg" | "border-color" | "radius" | "shadow" | "border" => Self::Appearance,
+            "width" | "height" | "padding" | "margin" | "gap" => Self::Layout,
+            "animate" | "animate-on" | "duration" | "delay" | "loop" | "easing"
+            | "keyframes" => Self::Motion,
             "align" => {
                 if matches!(kind, "text" | "text-field") {
                     Self::Text
@@ -338,11 +358,14 @@ impl InspectorCategory {
 #[derive(Debug, Default)]
 pub struct InspectorUiState {
     pub active_category: InspectorCategory,
+    pub edit_pane: EditPane,
+    pub selected_style: Option<String>,
+    pub weight_menu_open_key: Option<String>,
+    pub weight_custom_keys: HashSet<String>,
     /// Last opened category tab for each editable element, so selecting an element without a
     /// category (such as Text on containers) never discards what the previous element had open.
     category_by_node: HashMap<String, InspectorCategory>,
     selected_node_key: Option<String>,
-    pub token_modes: HashMap<String, TokenEditMode>,
     pub expanded_color_pickers: HashSet<String>,
     pub hsv_cache: HashMap<String, (f32, f32, f32)>,
     pub color_last_synced_hex: HashMap<String, String>,
@@ -352,6 +375,8 @@ pub struct InspectorUiState {
     pub icon_drawer_scroll: ScrollHandle,
     pub style_menu_open_key: Option<String>,
     pub style_drawer_scroll: ScrollHandle,
+    pub trigger_target_menu_open_key: Option<String>,
+    pub trigger_target_drawer_scroll: ScrollHandle,
     /// Selected keyframe index for each node's custom motion timeline.
     pub selected_keyframe: HashMap<String, usize>,
 }
@@ -363,6 +388,7 @@ impl InspectorUiState {
         selected_property: Option<&str>,
     ) {
         self.font_menu_open_key = None;
+        self.weight_menu_open_key = None;
         self.font_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.icon_menu_open_key = None;
@@ -370,6 +396,9 @@ impl InspectorUiState {
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.style_menu_open_key = None;
         self.style_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.trigger_target_menu_open_key = None;
+        self.trigger_target_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.selected_keyframe.clear();
         self.expanded_color_pickers.clear();
@@ -405,10 +434,14 @@ impl InspectorUiState {
             self.category_by_node.insert(node_key.clone(), category);
         }
         self.font_menu_open_key = None;
+        self.weight_menu_open_key = None;
         self.font_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.style_menu_open_key = None;
         self.style_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.trigger_target_menu_open_key = None;
+        self.trigger_target_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.expanded_color_pickers.clear();
     }
@@ -430,6 +463,16 @@ impl InspectorUiState {
             self.icon_menu_open_key = Some(key.to_string());
         }
         self.icon_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+    }
+
+    pub fn toggle_trigger_target_menu(&mut self, key: &str) {
+        if self.trigger_target_menu_open_key.as_deref() == Some(key) {
+            self.trigger_target_menu_open_key = None;
+        } else {
+            self.trigger_target_menu_open_key = Some(key.to_string());
+        }
+        self.trigger_target_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
     }
 
@@ -538,17 +581,21 @@ pub enum ColorTarget {
 
 pub struct InspectorCallbacks {
     pub on_toggle_presentation: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
-    pub on_close: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_start_popover_drag: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut gpui::App)>,
+    pub on_select_edit_pane: Rc<dyn Fn(EditPane, &mut Window, &mut gpui::App)>,
     pub on_select_category: Rc<dyn Fn(InspectorCategory, &mut Window, &mut gpui::App)>,
+    pub on_edit_style: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_select_style: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_toggle_weight_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_set_weight_custom: Rc<dyn Fn(String, bool, &mut Window, &mut gpui::App)>,
     pub on_toggle_font_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_toggle_icon_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_toggle_style_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_toggle_trigger_target_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_pick_icon: Rc<dyn Fn(String, String, String, String, &mut Window, &mut gpui::App)>,
     pub on_open_font_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_pick_custom_font:
         Rc<dyn Fn(String, String, String, String, &mut Window, &mut gpui::App)>,
-    pub on_set_token_mode: Rc<dyn Fn(String, TokenEditMode, &mut Window, &mut gpui::App)>,
     pub on_toggle_color_picker: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_commit_ops: Rc<dyn Fn(Vec<RewriteOp>, &mut Window, &mut gpui::App)>,
     pub on_start_slider_drag:
@@ -581,6 +628,8 @@ pub struct InspectorInputs<'a> {
     pub icon_search_query: &'a str,
     pub style_search_input: &'a Entity<StudioTextInput>,
     pub style_search_query: &'a str,
+    pub trigger_target_search_input: &'a Entity<StudioTextInput>,
+    pub trigger_target_search_query: &'a str,
 }
 
 /// Renders the full Inspector body inside either the draggable floating Popover (`336px`)
@@ -590,6 +639,7 @@ pub fn render_inspector(
     client: &StudioClientState,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     animation_paused: bool,
@@ -624,8 +674,14 @@ pub fn render_inspector(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
 
-    // Header (drag grabber in Popover mode + node icon/name + presentation toggle + close)
-    root = root.child(render_header(client, theme, is_popover, callbacks));
+    // Header (drag grabber in Popover mode + node/pane title + presentation toggle)
+    root = root.child(render_header(
+        client,
+        ui_state.edit_pane,
+        theme,
+        is_popover,
+        callbacks,
+    ));
 
     let Some(snapshot) = client.snapshot.as_ref() else {
         return root
@@ -647,6 +703,65 @@ pub fn render_inspector(
             )
             .into_any_element();
     };
+
+    // Shared editing pane switcher (`要素` / `スタイル` / `テーマ`) stays available without a
+    // selected element so shared styles and theme tokens can be edited directly.
+    root = root.child(render_edit_pane_bar(
+        ui_state.edit_pane,
+        card_outer_w,
+        theme,
+        motion,
+        callbacks,
+    ));
+
+    if ui_state.edit_pane != EditPane::Element {
+        let content = match ui_state.edit_pane {
+            EditPane::Style => render_style_editor(
+                client,
+                &snapshot.tokens,
+                ui_state,
+                theme,
+                preview_is_dark,
+                fonts,
+                motion,
+                card_outer_w,
+                card_inner_w,
+                inputs,
+                callbacks,
+            ),
+            EditPane::Theme => render_theme_editor(
+                client,
+                &snapshot.tokens,
+                ui_state,
+                theme,
+                fonts,
+                motion,
+                card_outer_w,
+                card_inner_w,
+                inputs,
+                callbacks,
+            ),
+            EditPane::Element => unreachable!(),
+        };
+        let cards_inner = div()
+            .flex()
+            .flex_col()
+            .w(px(panel_width))
+            .px(px(12.0))
+            .pt(px(4.0))
+            .pb(px(16.0))
+            .gap(px(10.0))
+            .child(content);
+        let cards_col = div()
+            .id("refinel_inspector_scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(scroll_handle)
+            .child(cards_inner);
+        return root.child(cards_col).into_any_element();
+    }
 
     let Some(node) = client.selected_node() else {
         return root
@@ -696,7 +811,7 @@ pub fn render_inspector(
         );
     }
 
-    // Photoshop-style category tab bar (`テキスト` / `色` / `レイアウト`)
+    // Photoshop-style category tab bar (`テキスト` / `見た目` / `レイアウト` / `動き`)
     let active_category = ui_state.active_category.resolve_for_kind(&node.kind);
     let tabs = InspectorCategory::for_kind(&node.kind);
     if !tabs.is_empty() {
@@ -776,6 +891,7 @@ pub fn render_inspector(
                     client,
                     ui_state,
                     theme,
+                    preview_is_dark,
                     fonts,
                     motion,
                     card_outer_w,
@@ -804,6 +920,43 @@ pub fn render_inspector(
     ));
 
     root.into_any_element()
+}
+
+fn render_edit_pane_bar(
+    active: EditPane,
+    card_outer_w: f32,
+    theme: &ResolvedTheme,
+    motion: &mut MotionStore,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let labels = [
+        EditPane::Element.label(),
+        EditPane::Style.label(),
+        EditPane::Theme.label(),
+    ];
+    let on_pane = Rc::clone(&callbacks.on_select_edit_pane);
+    div()
+        .w_full()
+        .px(px(12.0))
+        .pb(px(8.0))
+        .flex_shrink_0()
+        .child(widgets::segmented_control(
+            "edit_pane",
+            "edit_pane_seg",
+            &labels,
+            active.index(),
+            card_outer_w,
+            30.0,
+            11.2,
+            false,
+            SegmentStyle::Elevated,
+            theme,
+            motion,
+            move |idx, window, cx| {
+                on_pane(EditPane::from_index(idx), window, cx);
+            },
+        ))
+        .into_any_element()
 }
 
 fn render_node_ai_footer(
@@ -1027,6 +1180,7 @@ fn render_node_ai_footer(
 
 fn render_header(
     client: &StudioClientState,
+    edit_pane: EditPane,
     theme: &ResolvedTheme,
     is_popover: bool,
     callbacks: &InspectorCallbacks,
@@ -1080,7 +1234,16 @@ fn render_header(
                 });
     }
 
-    if let Some(node) = client.selected_node() {
+    if edit_pane != EditPane::Element {
+        title_area = title_area.child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .whitespace_nowrap()
+                .child(edit_pane.label()),
+        );
+    } else if let Some(node) = client.selected_node() {
         let raw_label = display_node_label(&node.id, node.source_id.as_deref());
         let label = if raw_label.is_empty() {
             node_kind_display_name(&node.kind).to_string()
@@ -1112,7 +1275,6 @@ fn render_header(
     }
 
     let on_toggle = Rc::clone(&callbacks.on_toggle_presentation);
-    let on_close = Rc::clone(&callbacks.on_close);
     let toggle_icon = if is_popover {
         Icon::SidebarRight
     } else {
@@ -1146,15 +1308,6 @@ fn render_header(
                         true,
                         theme,
                         move |window, cx| on_toggle(window, cx),
-                    ))
-                    .child(widgets::icon_circle_button(
-                        "insp_close",
-                        Icon::CloseX,
-                        26.0,
-                        false,
-                        true,
-                        theme,
-                        move |window, cx| on_close(window, cx),
                     )),
             ),
     )
@@ -1356,25 +1509,43 @@ fn render_style_picker_card(
     let is_open = ui_state.style_menu_open_key.as_deref() == Some(menu_key.as_str());
 
     inspector_card(theme, card_outer_w, false, |mut card| {
-        card = card.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .w_full()
-                .min_h(px(24.0))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if current.is_some() {
-                            theme.text_primary
-                        } else {
-                            theme.text_secondary
-                        })
-                        .child("スタイル"),
-                ),
-        );
+        let mut style_header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .min_h(px(24.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if current.is_some() {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    })
+                    .child("スタイル"),
+            );
+        if let Some(style_name) = current.clone() {
+            let on_edit = Rc::clone(&callbacks.on_edit_style);
+            style_header = style_header.child(widgets::pill_button(
+                format!("style_edit:{}", node.id),
+                "編集",
+                Some(Icon::Edit),
+                false,
+                true,
+                true,
+                None,
+                24.0,
+                10.5,
+                theme,
+                move |window, cx| {
+                    on_edit(style_name.clone(), window, cx);
+                },
+            ));
+        }
+        card = card.child(style_header);
 
         let on_toggle = Rc::clone(&callbacks.on_toggle_style_menu);
         if is_open {
@@ -1572,53 +1743,8 @@ fn render_style_picker_card(
     })
 }
 
-fn style_name_for_prop(prop: &ResolvedProp) -> Option<&str> {
-    if let PropProvenance::Token {
-        category,
-        token_name,
-        ..
-    } = &prop.provenance
-        && category == "style"
-    {
-        Some(token_name.as_str())
-    } else {
-        None
-    }
-}
-
-fn style_edit_mode_key(node: &RenderNode, prop_name: &str) -> String {
-    format!("style_mode:{}:{}", node.id, prop_name)
-}
-
-fn style_edit_mode(
-    ui_state: &InspectorUiState,
-    node: &RenderNode,
-    prop_name: &str,
-) -> TokenEditMode {
-    ui_state
-        .token_modes
-        .get(&style_edit_mode_key(node, prop_name))
-        .copied()
-        .unwrap_or(TokenEditMode::EditToken)
-}
-
-fn style_display_node(node: &RenderNode, style_name: &str, prop_name: &str) -> RenderNode {
-    RenderNode {
-        id: style_target_node_id(style_name),
-        source_id: None,
-        kind: node.kind.clone(),
-        props: vec![ResolvedProp {
-            name: prop_name.to_string(),
-            value: ResolvedPropValue::Keyword {
-                value: String::new(),
-            },
-            provenance: PropProvenance::Literal {
-                source: String::new(),
-            },
-        }],
-        active_branch: None,
-        children: Vec::new(),
-    }
+fn prop_is_inherited_style(prop: &ResolvedProp) -> bool {
+    matches!(&prop.provenance, PropProvenance::Token { category, .. } if category == "style")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1629,6 +1755,7 @@ fn render_property_card(
     client: &StudioClientState,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     card_outer_w: f32,
@@ -1637,27 +1764,16 @@ fn render_property_card(
     inputs: &InspectorInputs<'_>,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
-    let style_name = slot.prop.as_ref().and_then(style_name_for_prop);
-    let style_mode = style_name.map(|_| style_edit_mode(ui_state, node, &slot.name));
-    let shared_style = matches!(style_mode, Some(TokenEditMode::EditToken));
-    let style_node_storage;
-    let edit_node = if shared_style {
-        style_node_storage = style_display_node(
-            node,
-            style_name.expect("style name exists when shared style mode is active"),
-            &slot.name,
-        );
-        &style_node_storage
-    } else {
-        node
-    };
+    let inherited_style = slot
+        .prop
+        .as_ref()
+        .is_some_and(prop_is_inherited_style);
     let has_live_override = live_override_value(client, node, &slot.name).is_some();
-    let is_set = slot.prop.is_some();
-    let is_set_or_live = is_set || has_live_override;
-    let effective = effective_slot_value(client, node, slot, theme.is_dark);
+    let is_local_set = slot.prop.is_some() && !inherited_style;
+    let is_set_or_live = slot.prop.is_some() || has_live_override;
+    let effective = effective_slot_value(client, node, slot, preview_is_dark);
 
     inspector_card(theme, card_outer_w, focused, |mut card| {
-        // Minimal header: title emphasis distinguishes set vs unset, reset button only when set.
         let mut header = div()
             .flex()
             .flex_row()
@@ -1683,12 +1799,9 @@ fn render_property_card(
                     .child(prop_display_title(&node.kind, &slot.name).to_string()),
             );
 
-        if is_set
-            && can_remove_prop(&node.kind, &slot.name)
-            && !(style_name.is_some() && !shared_style)
-        {
+        if is_local_set && can_remove_prop(&node.kind, &slot.name) {
             let on_commit = Rc::clone(&callbacks.on_commit_ops);
-            let nid = editable_node_id(edit_node).to_string();
+            let nid = editable_node_id(node).to_string();
             let pname = slot.name.clone();
             header = header.child(widgets::icon_circle_button(
                 format!("del:{}:{}", node.id, slot.name),
@@ -1712,87 +1825,89 @@ fn render_property_card(
 
         card = card.child(header);
 
-        // Card body
-        let body = match slot.prop.as_ref().map(|p| &p.provenance) {
-            None | Some(PropProvenance::Literal { .. }) => render_literal_editor(
-                edit_node,
+        let body = match slot.prop.as_ref() {
+            None => render_literal_editor(
+                node,
                 &slot.name,
                 &effective,
                 is_set_or_live,
                 tokens,
                 ui_state,
                 theme,
+                preview_is_dark,
                 fonts,
                 motion,
                 card_inner_w,
                 inputs,
                 callbacks,
             ),
-            Some(PropProvenance::Token { category, .. }) if category == "style" => {
-                let labels = ["この要素だけ変更", "共通スタイルを変更"];
-                let mode = style_mode.unwrap_or(TokenEditMode::EditToken);
-                let mode_key = style_edit_mode_key(node, &slot.name);
-                let on_mode = Rc::clone(&callbacks.on_set_token_mode);
-                let col = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(9.0))
-                    .w_full()
-                    .child(widgets::segmented_control(
-                        "style_seg",
-                        &format!("style_seg:{mode_key}"),
-                        &labels,
-                        mode.index(),
-                        card_inner_w,
-                        29.0,
-                        10.2,
-                        false,
-                        SegmentStyle::Elevated,
-                        theme,
-                        motion,
-                        move |idx, window, cx| {
-                            on_mode(mode_key.clone(), TokenEditMode::from_index(idx), window, cx);
-                        },
-                    ))
-                    .child(render_literal_editor(
-                        edit_node,
-                        &slot.name,
-                        &effective,
-                        is_set_or_live,
-                        tokens,
-                        ui_state,
-                        theme,
-                        fonts,
-                        motion,
-                        card_inner_w,
-                        inputs,
-                        callbacks,
-                    ));
-                col.into_any_element()
-            }
-            Some(PropProvenance::Token {
-                category,
-                token_name,
+            Some(ResolvedProp {
+                provenance: PropProvenance::Literal { .. },
+                ..
+            }) => render_literal_editor(
+                node,
+                &slot.name,
+                &effective,
+                is_set_or_live,
+                tokens,
+                ui_state,
+                theme,
+                preview_is_dark,
+                fonts,
+                motion,
+                card_inner_w,
+                inputs,
+                callbacks,
+            ),
+            Some(ResolvedProp {
+                provenance:
+                    PropProvenance::Token {
+                        category,
+                        ..
+                    },
+                ..
+            }) if category == "style" => render_literal_editor(
+                node,
+                &slot.name,
+                &effective,
+                is_set_or_live,
+                tokens,
+                ui_state,
+                theme,
+                preview_is_dark,
+                fonts,
+                motion,
+                card_inner_w,
+                inputs,
+                callbacks,
+            ),
+            Some(ResolvedProp {
+                provenance:
+                    PropProvenance::Token {
+                        category,
+                        token_name,
+                        ..
+                    },
                 ..
             }) => render_token_editor(
                 node,
-                slot.prop.as_ref().expect("token prop"),
+                &slot.name,
                 &effective,
                 category,
                 token_name,
                 tokens,
-                client,
                 ui_state,
                 theme,
+                preview_is_dark,
                 fonts,
-                motion,
                 card_inner_w,
                 inputs,
                 callbacks,
             ),
-            Some(PropProvenance::Expression { .. }) => {
-                render_expression_editor(&effective, theme, fonts)
-            }
+            Some(ResolvedProp {
+                provenance: PropProvenance::Expression { .. },
+                ..
+            }) => render_expression_editor(&effective, theme, preview_is_dark, fonts),
         };
         card.child(body)
     })
@@ -1807,6 +1922,7 @@ fn render_literal_editor(
     tokens: &TokensSnapshot,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     card_inner_w: f32,
@@ -1832,18 +1948,21 @@ fn render_literal_editor(
             prop_name,
             effective,
             is_set_or_live,
+            ui_state,
             theme,
             card_inner_w,
             callbacks,
         ),
-        "bg" | "color" => render_literal_color_editor(
+        "bg" | "color" | "border-color" => render_literal_color_editor(
             node,
             prop_name,
             effective,
             is_set_or_live,
             tokens,
+            None,
             ui_state,
             theme,
+            preview_is_dark,
             fonts,
             card_inner_w,
             inputs,
@@ -1875,7 +1994,9 @@ fn render_literal_editor(
             effective,
             is_set_or_live,
             tokens,
+            None,
             theme,
+            preview_is_dark,
             fonts,
             card_inner_w,
             inputs,
@@ -1906,20 +2027,23 @@ fn render_literal_editor(
             is_set_or_live,
             tokens,
             theme,
+            preview_is_dark,
             fonts,
             motion,
             card_inner_w,
             inputs,
             callbacks,
         ),
-        "size" | "padding" | "margin" | "gap" | "radius" => {
+        "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" => {
             render_numeric_editor(
                 node,
                 prop_name,
                 effective,
                 is_set_or_live,
                 tokens,
+                None,
                 theme,
+                preview_is_dark,
                 fonts,
                 card_inner_w,
                 inputs,
@@ -1946,6 +2070,15 @@ fn render_literal_editor(
             theme,
             callbacks,
         ),
+        "wrap" => render_wrap_editor(
+            node,
+            prop_name,
+            effective,
+            theme,
+            motion,
+            card_inner_w,
+            callbacks,
+        ),
         _ => match effective {
             ResolvedPropValue::String { .. } => {
                 render_literal_string_editor(&node.id, prop_name, theme, inputs)
@@ -1956,7 +2089,9 @@ fn render_literal_editor(
                 effective,
                 is_set_or_live,
                 tokens,
+                None,
                 theme,
+                preview_is_dark,
                 fonts,
                 card_inner_w,
                 inputs,
@@ -1999,8 +2134,10 @@ fn render_literal_editor(
                 effective,
                 is_set_or_live,
                 tokens,
+                None,
                 ui_state,
                 theme,
+                preview_is_dark,
                 fonts,
                 card_inner_w,
                 inputs,
@@ -2030,7 +2167,7 @@ fn render_literal_editor(
                 )
             }
             ResolvedPropValue::Action { .. } | ResolvedPropValue::StateBind { .. } => {
-                render_expression_editor(effective, theme, fonts)
+                render_expression_editor(effective, theme, preview_is_dark, fonts)
             }
         },
     }
@@ -2350,6 +2487,7 @@ fn render_weight_editor(
     prop_name: &str,
     effective: &ResolvedPropValue,
     is_set_or_live: bool,
+    ui_state: &InspectorUiState,
     theme: &ResolvedTheme,
     card_inner_w: f32,
     callbacks: &InspectorCallbacks,
@@ -2362,77 +2500,169 @@ fn render_weight_editor(
         }
         _ => RefinelWeight::Regular,
     };
+    let key = format!("{ui_id}:{prop_name}");
+    let is_custom_active = ui_state.weight_custom_keys.contains(&key)
+        || !RefinelWeight::PRIMARY_SIX.contains(&current);
+    let menu_open = ui_state.weight_menu_open_key.as_deref() == Some(key.as_str());
 
-    let mut steps: Vec<RefinelWeight> = RefinelWeight::PRIMARY_SIX.to_vec();
-    if !steps.contains(&current) {
-        steps.push(current);
-    }
-    let current_idx = steps.iter().position(|w| *w == current).unwrap_or(1);
-
-    let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
-    let target = SliderTarget::Weight {
-        node_id: edit_id.to_string(),
-        prop: prop_name.to_string(),
-        steps: steps.clone(),
+    let mut col = div().flex().flex_col().gap(px(6.0)).w_full();
+    let on_toggle = Rc::clone(&callbacks.on_toggle_weight_menu);
+    let key_toggle = key.clone();
+    let trigger_label = if is_custom_active {
+        "カスタム".to_string()
+    } else {
+        current.label().to_string()
     };
+    let hover_bg = theme.control_hover;
+    col = col.child(
+        div()
+            .id(SharedString::from(format!("weight_trigger:{key}")))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .w_full()
+            .h(px(32.0))
+            .px(px(10.0))
+            .rounded(px(9.0))
+            .bg(theme.recessed_fill)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_toggle(key_toggle.clone(), window, cx);
+            })
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(if is_set_or_live {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_set_or_live {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    })
+                    .whitespace_nowrap()
+                    .child(trigger_label),
+            )
+            .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
+    );
 
-    let mut col = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .w_full()
-        .child(widgets::swiftui_slider(
-            format!("weight_slider:{ui_id}:{prop_name}"),
-            card_inner_w,
-            current_idx as f64,
-            0.0,
-            (steps.len() - 1) as f64,
-            Some(steps.len()),
-            is_set_or_live,
-            theme,
-            move |ev, bounds, window, cx| {
-                on_drag(target.clone(), bounds, ev, window, cx);
-            },
-        ));
-
-    // Compact 3x2 (or 2x3 when narrow) grid of instant weight pills
-    let cols = if card_inner_w < 190.0 { 2 } else { 3 };
-    let gap = 6.0_f32;
-    let cell_w = ((card_inner_w - gap * (cols - 1) as f32) / cols as f32)
-        .floor()
-        .max(40.0);
-    for row_weights in steps.chunks(cols) {
-        let mut row = div().flex().flex_row().gap(px(gap)).w_full();
-        for &w in row_weights {
-            let is_sel = is_set_or_live && w == current;
+    if menu_open {
+        let cell_gap = 4.0_f32;
+        let row_w = ((card_inner_w - 12.0 - cell_gap) / 2.0)
+            .floor()
+            .max(96.0);
+        let mut list = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(cell_gap))
+            .w_full()
+            .p(px(6.0))
+            .rounded(px(10.0))
+            .bg(theme.recessed_fill);
+        let options: Vec<Option<RefinelWeight>> = RefinelWeight::PRIMARY_SIX
+            .iter()
+            .copied()
+            .map(Some)
+            .chain(std::iter::once(None))
+            .collect();
+        for option in options {
+            let (label, selected, value_kw) = match option {
+                Some(weight) => (
+                    weight.label().to_string(),
+                    !is_custom_active && weight == current,
+                    Some(weight.keyword()),
+                ),
+                None => ("カスタム".to_string(), is_custom_active, None),
+            };
+            let option_id = match option {
+                Some(weight) => format!("weight_pick:{key}:{}", weight.keyword()),
+                None => format!("weight_pick:{key}:custom"),
+            };
+            let on_toggle_close = Rc::clone(&callbacks.on_toggle_weight_menu);
+            let on_custom = Rc::clone(&callbacks.on_set_weight_custom);
             let on_commit = Rc::clone(&callbacks.on_commit_ops);
+            let key_close = key.clone();
             let nid = edit_id.to_string();
             let pname = prop_name.to_string();
-            row = row.child(widgets::pill_button(
-                format!("w_pill:{ui_id}:{}", w.keyword()),
-                w.label(),
-                None,
-                is_sel,
-                true,
-                false,
-                Some(cell_w),
-                27.0,
-                11.5,
+            list = list.child(render_style_option_row(
+                option_id,
+                label,
+                selected,
                 theme,
+                row_w,
                 move |window, cx| {
-                    on_commit(
-                        vec![RewriteOp::SetNodePropLiteral {
-                            node_id: nid.clone(),
-                            prop: pname.clone(),
-                            value: LiteralValue::Keyword(w.keyword().to_string()),
-                        }],
-                        window,
-                        cx,
-                    );
+                    on_toggle_close(key_close.clone(), window, cx);
+                    match value_kw {
+                        Some(kw) => {
+                            on_custom(key_close.clone(), false, window, cx);
+                            on_commit(
+                                vec![RewriteOp::SetNodePropLiteral {
+                                    node_id: nid.clone(),
+                                    prop: pname.clone(),
+                                    value: LiteralValue::Keyword(kw.to_string()),
+                                }],
+                                window,
+                                cx,
+                            );
+                        }
+                        None => on_custom(key_close.clone(), true, window, cx),
+                    }
                 },
             ));
         }
-        col = col.child(row);
+        col = col.child(list);
+    }
+
+    if is_custom_active {
+        let steps: Vec<RefinelWeight> = RefinelWeight::ALL.to_vec();
+        let current_idx = steps.iter().position(|w| *w == current).unwrap_or(3);
+        let target = SliderTarget::Weight {
+            node_id: edit_id.to_string(),
+            prop: prop_name.to_string(),
+            steps: steps.clone(),
+        };
+        let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
+        let value_w = 64.0_f32;
+        let gap = 8.0_f32;
+        let slider_w = (card_inner_w - value_w - gap).max(70.0);
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(gap))
+                .w_full()
+                .child(widgets::swiftui_slider(
+                    format!("weight_slider:{ui_id}:{prop_name}"),
+                    slider_w,
+                    current_idx as f64,
+                    0.0,
+                    (steps.len() - 1) as f64,
+                    Some(steps.len()),
+                    is_set_or_live,
+                    theme,
+                    move |ev, bounds, window, cx| {
+                        on_drag(target.clone(), bounds, ev, window, cx);
+                    },
+                ))
+                .child(
+                    div()
+                        .w(px(value_w))
+                        .flex()
+                        .justify_end()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child(current.label()),
+                ),
+        );
     }
 
     col.into_any_element()
@@ -2445,7 +2675,9 @@ fn render_numeric_editor(
     effective: &ResolvedPropValue,
     is_set_or_live: bool,
     tokens: &TokensSnapshot,
+    active_token: Option<&str>,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     card_inner_w: f32,
     inputs: &InspectorInputs<'_>,
@@ -2498,7 +2730,7 @@ fn render_numeric_editor(
             div()
                 .text_size(px(11.0))
                 .text_color(theme.text_tertiary)
-                .child("自動"),
+                .child(if prop_name == "shadow" { "0" } else { "自動" }),
         );
     } else {
         num_box = num_box.child(
@@ -2509,9 +2741,11 @@ fn render_numeric_editor(
                 .child(format_number(current)),
         );
     }
-    if !is_auto {
+    if !is_auto || prop_name == "shadow" {
         let unit = if matches!(prop_name, "duration" | "delay") {
             "ms"
+        } else if prop_name == "shadow" {
+            "%"
         } else {
             "pt"
         };
@@ -2548,7 +2782,14 @@ fn render_numeric_editor(
 
     if let Some(cat) = suggested_token_category(prop_name, tokens) {
         col = col.child(render_token_picker_strip(
-            node, prop_name, cat, None, tokens, theme, callbacks,
+            node,
+            prop_name,
+            cat,
+            active_token,
+            tokens,
+            theme,
+            preview_is_dark,
+            callbacks,
         ));
     }
 
@@ -2617,6 +2858,7 @@ fn render_size_editor(
     is_set_or_live: bool,
     tokens: &TokensSnapshot,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     card_inner_w: f32,
@@ -2666,7 +2908,9 @@ fn render_size_editor(
             effective,
             true,
             tokens,
+            None,
             theme,
+            preview_is_dark,
             fonts,
             card_inner_w,
             inputs,
@@ -2999,6 +3243,25 @@ fn render_motion_editor(
             card_inner_w,
             callbacks,
         ));
+        let current_trigger = props.get("animate-on").and_then(|value| match value {
+            ResolvedPropValue::Keyword { value } => {
+                Some(value.trim().trim_start_matches(':').to_string())
+            }
+            _ => None,
+        });
+        panel = panel.child(render_motion_trigger_card(
+            node,
+            client,
+            &edit_id,
+            &ui_id,
+            current_trigger.as_deref(),
+            ui_state,
+            theme,
+            card_outer_w,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ));
         if is_custom {
             panel = panel.child(render_motion_keyframes_card(
                 &edit_id,
@@ -3177,6 +3440,7 @@ fn render_motion_preset_card(
     let ui_id = node.id.clone();
     let has_animate_prop = node.props.iter().any(|p| p.name == "animate");
     let has_keyframes_prop = node.props.iter().any(|p| p.name == "keyframes");
+    let has_animate_on_prop = node.props.iter().any(|p| p.name == "animate-on");
     let options: [(&str, &str, Icon); 10] = [
         ("none", "なし", Icon::CloseX),
         ("fade-in", "フェードイン", Icon::Sparkles),
@@ -3204,12 +3468,18 @@ fn render_motion_preset_card(
         } else {
             AnimationPreset::from_keyword(value)
         };
-        let ops = motion_preset_selection_ops(
+        let mut ops = motion_preset_selection_ops(
             &edit_id,
             preset_choice,
             has_animate_prop,
             has_keyframes_prop,
         );
+        if preset_choice.is_none() && has_animate_on_prop {
+            ops.push(RewriteOp::RemoveNodeProp {
+                node_id: edit_id.clone(),
+                prop: "animate-on".to_string(),
+            });
+        }
         grid = grid.child(widgets::pill_button(
             format!("anim_preset:{ui_id}:{value}"),
             *label,
@@ -3263,6 +3533,386 @@ fn render_motion_preset_card(
             .child(grid)
             .child(custom_button)
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnimationTriggerSource {
+    event: &'static str,
+    source_id: String,
+}
+
+fn collect_animation_trigger_sources(
+    node: &RenderNode,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<AnimationTriggerSource>,
+) {
+    if node.kind == "button" || node.kind == "text-field" {
+        let source_id = node
+            .source_id
+            .clone()
+            .unwrap_or_else(|| node.id.clone());
+        if seen.insert(source_id.clone()) {
+            let event = if node.kind == "button" { "tap" } else { "submit" };
+            out.push(AnimationTriggerSource { event, source_id });
+        }
+    }
+    for child in &node.children {
+        collect_animation_trigger_sources(child, seen, out);
+    }
+}
+
+fn matching_animation_trigger_targets<'a>(
+    sources: &'a [AnimationTriggerSource],
+    event: &str,
+    query: &str,
+) -> Vec<&'a AnimationTriggerSource> {
+    let query_lower = query.trim().to_ascii_lowercase();
+    sources
+        .iter()
+        .filter(|source| {
+            source.event == event
+                && (query_lower.is_empty()
+                    || source
+                        .source_id
+                        .to_ascii_lowercase()
+                        .contains(query_lower.as_str()))
+        })
+        .collect()
+}
+
+fn parse_animation_trigger_keyword(current: Option<&str>) -> (Option<&str>, Option<&str>) {
+    let Some(trigger) = current else {
+        return (None, None);
+    };
+    let Some((event, source_id)) = trigger.trim().trim_start_matches(':').split_once('/') else {
+        return (None, None);
+    };
+    let event = if event
+        .trim()
+        .trim_start_matches(':')
+        .eq_ignore_ascii_case("tap")
+    {
+        "tap"
+    } else if event
+        .trim()
+        .trim_start_matches(':')
+        .eq_ignore_ascii_case("submit")
+    {
+        "submit"
+    } else {
+        return (None, None);
+    };
+    (Some(event), Some(source_id.trim()))
+}
+
+fn motion_trigger_target_selection_ops(
+    edit_id: &str,
+    event: &str,
+    source_id: &str,
+) -> Vec<RewriteOp> {
+    vec![RewriteOp::SetNodePropLiteral {
+        node_id: edit_id.to_string(),
+        prop: "animate-on".to_string(),
+        value: LiteralValue::Keyword(format!("{event}/{source_id}")),
+    }]
+}
+
+fn motion_trigger_event_selection_ops(
+    edit_id: &str,
+    event: Option<&str>,
+    current_target: Option<&str>,
+    sources: &[AnimationTriggerSource],
+    has_trigger_prop: bool,
+) -> Vec<RewriteOp> {
+    let Some(event) = event else {
+        return motion_trigger_selection_ops(edit_id, None, has_trigger_prop);
+    };
+    let target = current_target
+        .and_then(|target| {
+            sources
+                .iter()
+                .find(|source| source.event == event && source.source_id == target)
+        })
+        .or_else(|| sources.iter().find(|source| source.event == event));
+    let Some(target) = target else {
+        return Vec::new();
+    };
+    motion_trigger_target_selection_ops(edit_id, event, &target.source_id)
+}
+
+fn trigger_field_label(label: &'static str, theme: &ResolvedTheme) -> gpui::Div {
+    div()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.text_secondary)
+        .child(label)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_motion_trigger_card(
+    node: &RenderNode,
+    client: &StudioClientState,
+    edit_id: &str,
+    ui_id: &str,
+    current_trigger: Option<&str>,
+    ui_state: &InspectorUiState,
+    theme: &ResolvedTheme,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let mut sources = Vec::new();
+    if let Some(snapshot) = client.snapshot.as_ref() {
+        let mut seen = std::collections::HashSet::new();
+        collect_animation_trigger_sources(&snapshot.tree, &mut seen, &mut sources);
+    }
+    let (current_event, current_target) = parse_animation_trigger_keyword(current_trigger);
+    let has_trigger_prop = node.props.iter().any(|p| p.name == "animate-on")
+        || current_trigger.is_some();
+    let has_tap = sources.iter().any(|source| source.event == "tap");
+    let has_submit = sources.iter().any(|source| source.event == "submit");
+    let events: [(&str, &str, bool); 3] = [
+        ("appear", "表示したとき", true),
+        ("tap", "押したとき", has_tap),
+        ("submit", "送信したとき", has_submit),
+    ];
+    let menu_key = format!("{ui_id}:trigger_target");
+    let target_menu_open = ui_state.trigger_target_menu_open_key.as_deref()
+        == Some(menu_key.as_str());
+
+    let cols = 3usize;
+    let gap = 5.0_f32;
+    let mut event_row = div().flex().flex_row().gap(px(gap)).w_full();
+    for (idx, (event_key, label, enabled)) in events.iter().enumerate() {
+        let selected = match current_event {
+            Some(event) => *event_key == event,
+            None => *event_key == "appear",
+        };
+        let event_choice = if *event_key == "appear" {
+            None
+        } else {
+            Some(*event_key)
+        };
+        let ops = motion_trigger_event_selection_ops(
+            edit_id,
+            event_choice,
+            current_target,
+            &sources,
+            has_trigger_prop,
+        );
+        let on_commit = Rc::clone(&callbacks.on_commit_ops);
+        let on_close_menu = Rc::clone(&callbacks.on_toggle_trigger_target_menu);
+        let close_key = menu_key.clone();
+        let close_on_commit = target_menu_open;
+        event_row = event_row.child(widgets::pill_button(
+            format!("anim_trigger_event:{ui_id}:{event_key}"),
+            *label,
+            None,
+            selected,
+            *enabled,
+            false,
+            Some(cell_inner_width(card_inner_w, cols, gap, idx)),
+            27.0,
+            11.0,
+            theme,
+            move |window, cx| {
+                if !ops.is_empty() {
+                    on_commit(ops.clone(), window, cx);
+                }
+                if close_on_commit {
+                    on_close_menu(close_key.clone(), window, cx);
+                }
+            },
+        ));
+    }
+
+    let mut fields = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .w_full()
+        .child(trigger_field_label("イベント", theme))
+        .child(event_row);
+
+    if let Some(event) = current_event {
+        let display_target = current_target.unwrap_or("なし").to_string();
+        let has_target = current_target.is_some();
+        let mut target_col = div().flex().flex_col().gap(px(6.0)).w_full();
+        if target_menu_open {
+            let on_close = Rc::clone(&callbacks.on_toggle_trigger_target_menu);
+            let close_key = menu_key.clone();
+            target_col = target_col.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "trigger_target_trigger:{ui_id}"
+                    )))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .rounded(px(9.0))
+                    .bg(theme.recessed_fill)
+                    .child(lucide_icon(Icon::Search, 13.0, theme.text_tertiary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(inputs.trigger_target_search_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_close(close_key.clone(), window, cx);
+                            })
+                            .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
+                    ),
+            );
+        } else {
+            let on_open = Rc::clone(&callbacks.on_toggle_trigger_target_menu);
+            let open_key = menu_key.clone();
+            target_col = target_col.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "trigger_target_trigger:{ui_id}"
+                    )))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .rounded(px(9.0))
+                    .bg(theme.recessed_fill)
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_open(open_key.clone(), window, cx);
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(if has_target {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if has_target {
+                                theme.text_primary
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(display_target),
+                    )
+                    .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
+            );
+        }
+
+        if target_menu_open {
+            let row_w = (card_inner_w - 12.0).max(120.0);
+            let matching =
+                matching_animation_trigger_targets(&sources, event, inputs.trigger_target_search_query);
+            let mut list = div()
+                .id(SharedString::from(format!(
+                    "trigger_target_drawer:{ui_id}"
+                )))
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(3.0))
+                .w_full()
+                .max_h(px(180.0))
+                .overflow_y_scroll()
+                .track_scroll(&ui_state.trigger_target_drawer_scroll)
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+            if matching.is_empty() {
+                list = list.child(
+                    div()
+                        .w(px(row_w))
+                        .py(px(10.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_tertiary)
+                        .child("一致するターゲットなし"),
+                );
+            } else {
+                for source in matching {
+                    let selected = current_target == Some(source.source_id.as_str());
+                    let ops = motion_trigger_target_selection_ops(edit_id, event, &source.source_id);
+                    let on_commit = Rc::clone(&callbacks.on_commit_ops);
+                    let on_close = Rc::clone(&callbacks.on_toggle_trigger_target_menu);
+                    let close_key = menu_key.clone();
+                    list = list.child(render_style_option_row(
+                        format!("trigger_target_pick:{ui_id}:{}", source.source_id),
+                        source.source_id.clone(),
+                        selected,
+                        theme,
+                        row_w,
+                        move |window, cx| {
+                            if !ops.is_empty() && !selected {
+                                on_commit(ops.clone(), window, cx);
+                            }
+                            on_close(close_key.clone(), window, cx);
+                        },
+                    ));
+                }
+            }
+            target_col = target_col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .w_full()
+                    .p(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(theme.recessed_fill)
+                    .child(list),
+            );
+        }
+
+        fields = fields
+            .child(trigger_field_label("ターゲット", theme))
+            .child(target_col);
+    }
+
+    inspector_card(theme, card_outer_w, false, |card| {
+        card.child(motion_card_title("トリガー", theme))
+            .child(fields)
+    })
+}
+
+pub fn motion_trigger_selection_ops(
+    edit_id: &str,
+    keyword: Option<&str>,
+    has_trigger_prop: bool,
+) -> Vec<RewriteOp> {
+    match keyword {
+        Some(keyword) => vec![RewriteOp::SetNodePropLiteral {
+            node_id: edit_id.to_string(),
+            prop: "animate-on".to_string(),
+            value: LiteralValue::Keyword(keyword.to_string()),
+        }],
+        None if has_trigger_prop => vec![RewriteOp::RemoveNodeProp {
+            node_id: edit_id.to_string(),
+            prop: "animate-on".to_string(),
+        }],
+        None => Vec::new(),
+    }
 }
 
 fn render_motion_preview_card(
@@ -4058,8 +4708,10 @@ fn render_literal_color_editor(
     effective: &ResolvedPropValue,
     is_set_or_live: bool,
     tokens: &TokensSnapshot,
+    active_token: Option<&str>,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     card_inner_w: f32,
     inputs: &InspectorInputs<'_>,
@@ -4073,13 +4725,14 @@ fn render_literal_color_editor(
             node,
             prop_name,
             TokenCategory::Color,
-            None,
+            active_token,
             tokens,
             theme,
+            preview_is_dark,
             callbacks,
         ));
     }
-    let current_hex = extract_hex(effective, theme.is_dark)
+    let current_hex = extract_hex(effective, preview_is_dark)
         .unwrap_or("#2563EB")
         .to_string();
     let picker_key = format!("lit_color:{ui_id}:{prop_name}");
@@ -4273,201 +4926,594 @@ fn render_inline_color_picker(
 #[allow(clippy::too_many_arguments)]
 fn render_token_editor(
     node: &RenderNode,
-    prop: &ResolvedProp,
+    prop_name: &str,
     effective: &ResolvedPropValue,
     category: &str,
     token_name: &str,
     tokens: &TokensSnapshot,
-    client: &StudioClientState,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
-    motion: &mut MotionStore,
     card_inner_w: f32,
     inputs: &InspectorInputs<'_>,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
-    let is_color = category == "color";
-    let mode_key = format!("tok_mode:{}:{}", node.id, prop.name);
-    let current_mode = ui_state
-        .token_modes
-        .get(&mode_key)
-        .copied()
-        .unwrap_or_default();
-
-    let labels = TokenEditMode::labels(is_color);
-
-    let on_mode = Rc::clone(&callbacks.on_set_token_mode);
-    let mk = mode_key.clone();
-
-    let mut col = div()
-        .flex()
-        .flex_col()
-        .gap(px(9.0))
-        .w_full()
-        .child(widgets::segmented_control(
-            "tok_seg",
-            &format!("tok_seg:{mode_key}"),
-            &labels,
-            current_mode.index(),
-            card_inner_w,
-            29.0,
-            10.2,
-            false,
-            SegmentStyle::Elevated,
+    let edit_id = editable_node_id(node);
+    let mut col = div().flex().flex_col().gap(px(8.0)).w_full();
+    if let Some(cat) = parse_token_category(category) {
+        col = col.child(render_token_picker_strip(
+            node,
+            prop_name,
+            cat,
+            Some(token_name),
+            tokens,
             theme,
-            motion,
-            move |idx, window, cx| {
-                on_mode(mk.clone(), TokenEditMode::from_index(idx), window, cx);
-            },
+            preview_is_dark,
+            callbacks,
         ));
+    }
+    if category == "color" {
+        let current_hex = extract_hex(effective, preview_is_dark)
+            .unwrap_or("#2563EB")
+            .to_string();
+        let picker_key = format!("detach_color:{}:{}", node.id, prop_name);
+        let target = ColorTarget::LiteralNodeProp {
+            picker_key: picker_key.clone(),
+            node_id: edit_id.to_string(),
+            prop: prop_name.to_string(),
+        };
+        col = col.child(render_inline_color_picker(
+            &picker_key,
+            "カスタム",
+            &current_hex,
+            true,
+            false,
+            target,
+            ui_state,
+            theme,
+            fonts,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ));
+    } else {
+        let (min_v, max_v) = slider_range(prop_name);
+        let current_val = match effective {
+            ResolvedPropValue::Number { value } => *value,
+            _ => 12.0,
+        }
+        .clamp(min_v, max_v);
+        let label_w = 46.0_f32;
+        let gap = 8.0_f32;
+        let slider_w = (card_inner_w - label_w - gap).max(70.0);
+        let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
+        let target = SliderTarget::NodeNumber {
+            node_id: edit_id.to_string(),
+            prop: prop_name.to_string(),
+            min: min_v,
+            max: max_v,
+        };
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(gap))
+                .w_full()
+                .child(widgets::swiftui_slider(
+                    format!("detach_num:{}:{}", node.id, prop_name),
+                    slider_w,
+                    current_val,
+                    min_v,
+                    max_v,
+                    None,
+                    true,
+                    theme,
+                    move |ev, bounds, window, cx| {
+                        on_drag(target.clone(), bounds, ev, window, cx);
+                    },
+                ))
+                .child(
+                    div()
+                        .w(px(label_w))
+                        .flex()
+                        .justify_end()
+                        .font_family(fonts.mono())
+                        .text_size(px(11.5))
+                        .text_color(theme.text_secondary)
+                        .child(format!("{} pt", current_val.round() as i64)),
+                ),
+        );
+    }
+    col.into_any_element()
+}
 
-    match current_mode {
-        TokenEditMode::EditToken => {
-            let count = client.token_usage_count(category, token_name);
-            let shared_label = if count > 0 {
-                format!("{token_name} · {count}箇所")
-            } else {
-                token_name.to_string()
-            };
-            if is_color {
-                let pair = client
-                    .effective_color_token(token_name)
-                    .unwrap_or(ColorPair {
+fn parse_style_defs(client: &StudioClientState) -> Vec<StyleDef> {
+    if client.source_code.trim().is_empty() {
+        return Vec::new();
+    }
+    refinel_core::parse_app(&client.source_code)
+        .map(|app| app.styles)
+        .unwrap_or_default()
+}
+
+fn resolve_style_prop(
+    client: &StudioClientState,
+    tokens: &TokensSnapshot,
+    style_name: &str,
+    prop: &PropEntry,
+) -> ResolvedPropValue {
+    if let Some(value) = client
+        .live_style_overrides
+        .get(style_name)
+        .and_then(|props| props.get(&prop.name))
+    {
+        return value.clone();
+    }
+    let is_color_prop = matches!(prop.name.as_str(), "bg" | "color" | "border-color");
+    match &prop.value {
+        PropValue::Literal(lit) => match lit {
+            LiteralValue::Str(s) if is_color_prop => ResolvedPropValue::Color {
+                light: s.clone(),
+                dark: s.clone(),
+            },
+            LiteralValue::Str(s) => ResolvedPropValue::String { value: s.clone() },
+            LiteralValue::Int(i) => ResolvedPropValue::Number { value: *i as f64 },
+            LiteralValue::Float(f) => ResolvedPropValue::Number { value: *f },
+            LiteralValue::Bool(b) => ResolvedPropValue::Bool { value: *b },
+            LiteralValue::Keyword(kw) => ResolvedPropValue::Keyword { value: kw.clone() },
+        },
+        PropValue::TokenRef { category, name, .. } => match category {
+            TokenCategory::Color => {
+                if let Some(pair) = client.effective_color_token(name) {
+                    ResolvedPropValue::Color {
+                        light: pair.light,
+                        dark: pair.dark,
+                    }
+                } else if let Some(tok) = tokens.colors.iter().find(|c| c.name == *name) {
+                    ResolvedPropValue::Color {
+                        light: tok.light.clone(),
+                        dark: tok.dark.clone(),
+                    }
+                } else {
+                    ResolvedPropValue::Color {
                         light: "#2563EB".to_string(),
                         dark: "#60A5FA".to_string(),
-                    });
-                let is_dark = theme.is_dark;
-                let active_hex = if is_dark { &pair.dark } else { &pair.light };
-                let other_hex = if is_dark { &pair.light } else { &pair.dark };
-                let picker_key = format!("tok_color:{}:{}:{}", node.id, prop.name, token_name);
+                    }
+                }
+            }
+            TokenCategory::Space | TokenCategory::Radius => {
+                let value = client
+                    .effective_number_token(*category, name)
+                    .or_else(|| match category {
+                        TokenCategory::Space => {
+                            tokens.spaces.iter().find(|s| s.name == *name).map(|s| s.value)
+                        }
+                        TokenCategory::Radius => {
+                            tokens.radii.iter().find(|r| r.name == *name).map(|r| r.value)
+                        }
+                        TokenCategory::Color => None,
+                    })
+                    .unwrap_or(0.0);
+                ResolvedPropValue::Number { value }
+            }
+        },
+        PropValue::IconRef { name, .. } => ResolvedPropValue::Icon { name: name.clone() },
+        _ => ResolvedPropValue::String {
+            value: String::new(),
+        },
+    }
+}
+
+fn style_usage_count(node: &RenderNode, style_name: &str) -> usize {
+    fn walk(node: &RenderNode, style_name: &str, count: &mut usize) {
+        if node.props.iter().any(|prop| {
+            prop.name == "style"
+                && matches!(&prop.value, ResolvedPropValue::String { value } if value == style_name)
+        }) {
+            *count += 1;
+        }
+        for child in &node.children {
+            walk(child, style_name, count);
+        }
+    }
+    let mut count = 0;
+    walk(node, style_name, &mut count);
+    count
+}
+
+fn editor_section_title(title: &'static str, theme: &ResolvedTheme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child(title),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_style_editor(
+    client: &StudioClientState,
+    tokens: &TokensSnapshot,
+    ui_state: &mut InspectorUiState,
+    theme: &ResolvedTheme,
+    preview_is_dark: bool,
+    fonts: &FontCatalog,
+    motion: &mut MotionStore,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .w(px(card_outer_w))
+        .flex_shrink_0();
+    if tokens.styles.is_empty() {
+        return column
+            .child(inspector_card(theme, card_outer_w, false, |card| {
+                card.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_secondary)
+                        .child("スタイルなし"),
+                )
+            }))
+            .into_any_element();
+    }
+    if !ui_state
+        .selected_style
+        .as_ref()
+        .is_some_and(|selected| tokens.styles.iter().any(|name| name == selected))
+    {
+        ui_state.selected_style = Some(tokens.styles[0].clone());
+    }
+    let selected = ui_state.selected_style.clone().unwrap_or_default();
+    let row_w = (card_inner_w - 12.0).max(120.0);
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .w_full()
+        .p(px(6.0))
+        .rounded(px(10.0))
+        .bg(theme.recessed_fill);
+    for style_name in &tokens.styles {
+        let count = client
+            .snapshot
+            .as_ref()
+            .map(|snap| style_usage_count(&snap.tree, style_name))
+            .unwrap_or(0);
+        let label = if count > 0 {
+            format!("{style_name} · {count}箇所")
+        } else {
+            style_name.clone()
+        };
+        let on_select = Rc::clone(&callbacks.on_select_style);
+        let picked = style_name.clone();
+        list = list.child(render_style_option_row(
+            format!("style_editor_pick:{style_name}"),
+            label,
+            selected == *style_name,
+            theme,
+            row_w,
+            move |window, cx| on_select(picked.clone(), window, cx),
+        ));
+    }
+    column = column.child(inspector_card(theme, card_outer_w, false, |card| {
+        card.child(editor_section_title("スタイル一覧", theme))
+            .child(list)
+    }));
+
+    let defs = parse_style_defs(client);
+    let Some(def) = defs.iter().find(|style| style.name == selected) else {
+        return column
+            .child(inspector_card(theme, card_outer_w, false, |card| {
+                card.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_secondary)
+                        .child("スタイル定義を読み込めません"),
+                )
+            }))
+            .into_any_element();
+    };
+    if def.props.is_empty() {
+        column = column.child(inspector_card(theme, card_outer_w, false, |card| {
+            card.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_secondary)
+                    .child("編集項目なし"),
+            )
+        }));
+        return column.into_any_element();
+    }
+    let style_node = RenderNode {
+        id: style_target_node_id(&selected),
+        source_id: None,
+        kind: "box".to_string(),
+        props: Vec::new(),
+        active_branch: None,
+        children: Vec::new(),
+    };
+    for prop in &def.props {
+        let effective = resolve_style_prop(client, tokens, &selected, prop);
+        let active_token = match &prop.value {
+            PropValue::TokenRef { name, .. } => Some(name.as_str()),
+            _ => None,
+        };
+        column = column.child(render_style_property_card(
+            &style_node,
+            &selected,
+            prop,
+            &effective,
+            active_token,
+            tokens,
+            ui_state,
+            theme,
+            preview_is_dark,
+            fonts,
+            motion,
+            card_outer_w,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ));
+    }
+    column.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_style_property_card(
+    style_node: &RenderNode,
+    style_name: &str,
+    prop: &PropEntry,
+    effective: &ResolvedPropValue,
+    active_token: Option<&str>,
+    tokens: &TokensSnapshot,
+    ui_state: &mut InspectorUiState,
+    theme: &ResolvedTheme,
+    preview_is_dark: bool,
+    fonts: &FontCatalog,
+    motion: &mut MotionStore,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let prop_name = prop.name.as_str();
+    let on_commit = Rc::clone(&callbacks.on_commit_ops);
+    let style_for_delete = style_name.to_string();
+    let prop_for_delete = prop_name.to_string();
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .w_full()
+        .min_h(px(24.0))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .whitespace_nowrap()
+                .child(prop_display_title("box", prop_name).to_string()),
+        )
+        .child(widgets::icon_circle_button(
+            format!("style_del:{style_name}:{prop_name}"),
+            Icon::Trash,
+            24.0,
+            false,
+            true,
+            theme,
+            move |window, cx| {
+                on_commit(
+                    vec![RewriteOp::RemoveStyleProp {
+                        style_name: style_for_delete.clone(),
+                        prop: prop_for_delete.clone(),
+                    }],
+                    window,
+                    cx,
+                );
+            },
+        ));
+    let body = match prop_name {
+        "font" => render_font_editor(
+            style_node,
+            prop_name,
+            effective,
+            true,
+            ui_state,
+            theme,
+            fonts,
+            motion,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        "weight" => render_weight_editor(
+            style_node,
+            prop_name,
+            effective,
+            true,
+            ui_state,
+            theme,
+            card_inner_w,
+            callbacks,
+        ),
+        "bg" | "color" | "border-color" => render_literal_color_editor(
+            style_node,
+            prop_name,
+            effective,
+            true,
+            tokens,
+            active_token,
+            ui_state,
+            theme,
+            preview_is_dark,
+            fonts,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        "icon" => render_icon_editor(
+            style_node,
+            prop_name,
+            effective,
+            true,
+            ui_state,
+            theme,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        "align" => render_align_editor(
+            style_node,
+            prop_name,
+            effective,
+            theme,
+            motion,
+            card_inner_w,
+            callbacks,
+        ),
+        "wrap" => render_wrap_editor(
+            style_node,
+            prop_name,
+            effective,
+            theme,
+            motion,
+            card_inner_w,
+            callbacks,
+        ),
+        "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" | "width"
+        | "height" => render_numeric_editor(
+            style_node,
+            prop_name,
+            effective,
+            true,
+            tokens,
+            active_token,
+            theme,
+            preview_is_dark,
+            fonts,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        _ => render_literal_editor(
+            style_node,
+            prop_name,
+            effective,
+            true,
+            tokens,
+            ui_state,
+            theme,
+            preview_is_dark,
+            fonts,
+            motion,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+    };
+    inspector_card(theme, card_outer_w, false, |card| {
+        card.child(header).child(body)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_theme_editor(
+    client: &StudioClientState,
+    tokens: &TokensSnapshot,
+    ui_state: &mut InspectorUiState,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    motion: &mut MotionStore,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let _ = motion;
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .w(px(card_outer_w))
+        .flex_shrink_0();
+    if tokens.colors.is_empty() && tokens.spaces.is_empty() && tokens.radii.is_empty() {
+        return column
+            .child(inspector_card(theme, card_outer_w, false, |card| {
+                card.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_secondary)
+                        .child("テーマ項目なし"),
+                )
+            }))
+            .into_any_element();
+    }
+
+    if !tokens.colors.is_empty() {
+        let mut body = div().flex().flex_col().gap(px(10.0)).w_full();
+        for tok in &tokens.colors {
+            let pair = client
+                .effective_color_token(&tok.name)
+                .unwrap_or(ColorPair {
+                    light: tok.light.clone(),
+                    dark: tok.dark.clone(),
+                });
+            let count = client.token_usage_count("color", &tok.name);
+            let label = if count > 0 {
+                format!("{} · {}箇所", tok.name, count)
+            } else {
+                tok.name.clone()
+            };
+            let mut token_col = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_primary)
+                        .child(label),
+                );
+            for (mode_label, mode_key, is_dark, hex, other_hex) in [
+                (
+                    "Light",
+                    "light",
+                    false,
+                    pair.light.clone(),
+                    pair.dark.clone(),
+                ),
+                ("Dark", "dark", true, pair.dark.clone(), pair.light.clone()),
+            ] {
+                let picker_key = format!("tok_color:theme:{mode_key}:{}", tok.name);
                 let target = ColorTarget::TokenColor {
                     picker_key: picker_key.clone(),
-                    token_name: token_name.to_string(),
+                    token_name: tok.name.clone(),
                     is_dark,
-                    other_hex: other_hex.clone(),
+                    other_hex,
                 };
-                col = col
-                    .child(render_inline_color_picker(
-                        &picker_key,
-                        &shared_label,
-                        active_hex,
-                        true,
-                        false,
-                        target,
-                        ui_state,
-                        theme,
-                        fonts,
-                        card_inner_w,
-                        inputs,
-                        callbacks,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(color_pair_preview_pill(
-                                "Light",
-                                &pair.light,
-                                !is_dark,
-                                fonts,
-                                theme,
-                            ))
-                            .child(color_pair_preview_pill(
-                                "Dark", &pair.dark, is_dark, fonts, theme,
-                            )),
-                    );
-            } else if let Some(cat) = parse_token_category(category) {
-                let (min_v, max_v) = match cat {
-                    TokenCategory::Space => (0.0, 64.0),
-                    TokenCategory::Radius => (0.0, 40.0),
-                    TokenCategory::Color => (0.0, 64.0),
-                };
-                let current_val = client
-                    .effective_number_token(cat, token_name)
-                    .or(match effective {
-                        ResolvedPropValue::Number { value } => Some(*value),
-                        _ => None,
-                    })
-                    .unwrap_or(12.0)
-                    .clamp(min_v, max_v);
-
-                let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
-                let target = SliderTarget::TokenNumber {
-                    category: cat,
-                    token_name: token_name.to_string(),
-                    min: min_v,
-                    max: max_v,
-                };
-
-                col = col
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .w_full()
-                            .px(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.text_secondary)
-                                    .child(shared_label),
-                            )
-                            .child(
-                                div()
-                                    .font_family(fonts.mono())
-                                    .text_size(px(11.5))
-                                    .text_color(theme.text_primary)
-                                    .child(format!("{} pt", current_val.round() as i64)),
-                            ),
-                    )
-                    .child(widgets::swiftui_slider(
-                        format!("tok_num:{}:{}:{}", node.id, prop.name, token_name),
-                        card_inner_w,
-                        current_val,
-                        min_v,
-                        max_v,
-                        None,
-                        true,
-                        theme,
-                        move |ev, bounds, window, cx| {
-                            on_drag(target.clone(), bounds, ev, window, cx);
-                        },
-                    ));
-            }
-        }
-        TokenEditMode::DetachNode => {
-            let edit_id = editable_node_id(node);
-            if let Some(cat) = parse_token_category(category) {
-                col = col.child(render_token_picker_strip(
-                    node,
-                    &prop.name,
-                    cat,
-                    Some(token_name),
-                    tokens,
-                    theme,
-                    callbacks,
-                ));
-            }
-            if is_color {
-                let current_hex = extract_hex(effective, theme.is_dark)
-                    .unwrap_or("#2563EB")
-                    .to_string();
-                let picker_key = format!("detach_color:{}:{}", node.id, prop.name);
-                let target = ColorTarget::LiteralNodeProp {
-                    picker_key: picker_key.clone(),
-                    node_id: edit_id.to_string(),
-                    prop: prop.name.clone(),
-                };
-                col = col.child(render_inline_color_picker(
+                token_col = token_col.child(render_inline_color_picker(
                     &picker_key,
-                    "カスタム",
-                    &current_hex,
+                    mode_label,
+                    &hex,
                     true,
                     false,
                     target,
@@ -4478,67 +5524,107 @@ fn render_token_editor(
                     inputs,
                     callbacks,
                 ));
-            } else {
-                let (min_v, max_v) = slider_range(&prop.name);
-                let current_val = match effective {
-                    ResolvedPropValue::Number { value } => *value,
-                    _ => 12.0,
-                }
-                .clamp(min_v, max_v);
-                let label_w = 46.0_f32;
-                let gap = 8.0_f32;
-                let slider_w = (card_inner_w - label_w - gap).max(70.0);
-                let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
-                let target = SliderTarget::NodeNumber {
-                    node_id: edit_id.to_string(),
-                    prop: prop.name.clone(),
-                    min: min_v,
-                    max: max_v,
-                };
-                col = col.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(gap))
-                        .w_full()
-                        .child(widgets::swiftui_slider(
-                            format!("detach_num:{}:{}", node.id, prop.name),
-                            slider_w,
-                            current_val,
-                            min_v,
-                            max_v,
-                            None,
-                            true,
-                            theme,
-                            move |ev, bounds, window, cx| {
-                                on_drag(target.clone(), bounds, ev, window, cx);
-                            },
-                        ))
-                        .child(
-                            div()
-                                .w(px(label_w))
-                                .flex()
-                                .justify_end()
-                                .font_family(fonts.mono())
-                                .text_size(px(11.5))
-                                .text_color(theme.text_secondary)
-                                .child(format!("{} pt", current_val.round() as i64)),
-                        ),
-                );
             }
+            body = body.child(token_col);
         }
+        column = column.child(inspector_card(theme, card_outer_w, false, |card| {
+            card.child(editor_section_title("カラー", theme))
+                .child(body)
+        }));
     }
 
-    col.into_any_element()
+    for (title, category, items) in [
+        ("余白", TokenCategory::Space, tokens.spaces.as_slice()),
+        ("角丸", TokenCategory::Radius, tokens.radii.as_slice()),
+    ] {
+        if items.is_empty() {
+            continue;
+        }
+        let (min_v, max_v) = match category {
+            TokenCategory::Space => (0.0, 64.0),
+            TokenCategory::Radius => (0.0, 40.0),
+            TokenCategory::Color => (0.0, 64.0),
+        };
+        let mut body = div().flex().flex_col().gap(px(10.0)).w_full();
+        for tok in items {
+            let value = client
+                .effective_number_token(category, &tok.name)
+                .unwrap_or(tok.value)
+                .clamp(min_v, max_v);
+            let count = client.token_usage_count(category.as_str(), &tok.name);
+            let label = if count > 0 {
+                format!("{} · {}箇所", tok.name, count)
+            } else {
+                tok.name.clone()
+            };
+            let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
+            let target = SliderTarget::TokenNumber {
+                category,
+                token_name: tok.name.clone(),
+                min: min_v,
+                max: max_v,
+            };
+            let id_category = category.as_str();
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .w_full()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_primary)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .font_family(fonts.mono())
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .child(format!("{} pt", value.round() as i64)),
+                            ),
+                    )
+                    .child(widgets::swiftui_slider(
+                        format!("theme_num:{id_category}:{}", tok.name),
+                        card_inner_w,
+                        value,
+                        min_v,
+                        max_v,
+                        None,
+                        true,
+                        theme,
+                        move |ev, bounds, window, cx| {
+                            on_drag(target.clone(), bounds, ev, window, cx);
+                        },
+                    )),
+            );
+        }
+        column = column.child(inspector_card(theme, card_outer_w, false, |card| {
+            card.child(editor_section_title(title, theme))
+                .child(body)
+        }));
+    }
+
+    column.into_any_element()
 }
 
 fn render_expression_editor(
     effective: &ResolvedPropValue,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
 ) -> AnyElement {
-    if let Some(preview_row) = render_dynamic_value_preview(effective, theme, fonts) {
+    if let Some(preview_row) = render_dynamic_value_preview(effective, theme, preview_is_dark, fonts)
+    {
         preview_row
     } else {
         let (left_label, right_label) = match effective {
@@ -4574,6 +5660,7 @@ fn render_expression_editor(
 fn render_dynamic_value_preview(
     effective: &ResolvedPropValue,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
 ) -> Option<AnyElement> {
     let value_el: AnyElement = match effective {
@@ -4613,7 +5700,7 @@ fn render_dynamic_value_preview(
             .child(if *value { "オン" } else { "オフ" })
             .into_any_element(),
         ResolvedPropValue::Color { light, dark } => {
-            let hex = if theme.is_dark { dark } else { light };
+            let hex = if preview_is_dark { dark } else { light };
             let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.accent);
             div()
                 .flex()
@@ -4741,6 +5828,56 @@ fn render_keyword_pills(
         ));
     }
     wrap.into_any_element()
+}
+
+fn render_wrap_editor(
+    node: &RenderNode,
+    prop_name: &str,
+    effective: &ResolvedPropValue,
+    theme: &ResolvedTheme,
+    motion: &mut MotionStore,
+    card_inner_w: f32,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let current = match TextWrap::from_resolved(Some(effective)) {
+        TextWrap::Wrap => 0,
+        TextWrap::NoWrap => 1,
+        TextWrap::Ellipsis => 2,
+    };
+    let font_size = (((card_inner_w - 6.0) / 3.0 - 6.0) / 6.0).clamp(9.5, 11.5);
+    let on_commit = Rc::clone(&callbacks.on_commit_ops);
+    let nid = editable_node_id(node).to_string();
+    let pname = prop_name.to_string();
+    widgets::segmented_control(
+        "wrap_mode",
+        &format!("wrap_mode:{}:{}", node.id, prop_name),
+        &["折り返す", "折り返さない", "省略"],
+        current,
+        card_inner_w,
+        29.0,
+        font_size,
+        false,
+        SegmentStyle::Accent,
+        theme,
+        motion,
+        move |idx, window, cx| {
+            let keyword = match idx {
+                1 => "nowrap",
+                2 => "ellipsis",
+                _ => "wrap",
+            };
+            on_commit(
+                vec![RewriteOp::SetNodePropLiteral {
+                    node_id: nid.clone(),
+                    prop: pname.clone(),
+                    value: LiteralValue::Keyword(keyword.to_string()),
+                }],
+                window,
+                cx,
+            );
+        },
+    )
+    .into_any_element()
 }
 
 fn render_align_editor(
@@ -4895,6 +6032,7 @@ fn render_token_picker_strip(
     active_token: Option<&str>,
     tokens: &TokensSnapshot,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
     let ui_id = node.id.as_str();
@@ -4912,7 +6050,7 @@ fn render_token_picker_strip(
         TokenCategory::Color => {
             for tok in &tokens.colors {
                 let is_cur = active_token == Some(tok.name.as_str());
-                let hex = if theme.is_dark { &tok.dark } else { &tok.light };
+                let hex = if preview_is_dark { &tok.dark } else { &tok.light };
                 let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.text_secondary);
                 let fill = if is_cur {
                     theme.accent
@@ -5050,50 +6188,6 @@ fn render_token_picker_strip(
     row.into_any_element()
 }
 
-fn color_pair_preview_pill(
-    label: &str,
-    hex: &str,
-    active: bool,
-    fonts: &FontCatalog,
-    theme: &ResolvedTheme,
-) -> impl IntoElement {
-    let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.text_secondary);
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .flex_shrink_0()
-        .gap(px(5.0))
-        .h(px(21.0))
-        .px(px(8.0))
-        .rounded_full()
-        .bg(if active {
-            theme.control_hover
-        } else {
-            theme.badge_fill
-        })
-        .child(
-            div()
-                .w(px(9.0))
-                .h(px(9.0))
-                .rounded_full()
-                .bg(swatch)
-                .shadow(theme.pill_shadows()),
-        )
-        .child(
-            div()
-                .font_family(fonts.mono())
-                .text_size(px(10.5))
-                .text_color(if active {
-                    theme.text_primary
-                } else {
-                    theme.text_badge
-                })
-                .whitespace_nowrap()
-                .child(format!("{label} {hex}")),
-        )
-}
-
 /// Collects desired text-input descriptors needed by the currently selected node in the Inspector,
 /// so `StudioView` can keep GPUI `Entity<StudioTextInput>` instances up to date.
 #[derive(Debug, Clone)]
@@ -5114,6 +6208,20 @@ pub fn collect_inspector_input_specs(
     is_dark: bool,
 ) -> Vec<InspectorInputSpec> {
     let mut specs = Vec::new();
+    let Some(snapshot) = client.snapshot.as_ref() else {
+        return specs;
+    };
+    match ui_state.edit_pane {
+        EditPane::Style => {
+            collect_style_input_specs(client, &snapshot.tokens, ui_state, is_dark, &mut specs);
+            return specs;
+        }
+        EditPane::Theme => {
+            collect_theme_input_specs(client, &snapshot.tokens, ui_state, &mut specs);
+            return specs;
+        }
+        EditPane::Element => {}
+    }
     let Some(node) = client.selected_node() else {
         return specs;
     };
@@ -5128,22 +6236,15 @@ pub fn collect_inspector_input_specs(
         let has_live = live_override_value(client, node, &slot.name).is_some();
         let is_set_or_live = slot.prop.is_some() || has_live;
         let effective = effective_slot_value(client, node, &slot, is_dark);
-        let style_name = slot.prop.as_ref().and_then(style_name_for_prop);
-        let shared_style = style_name.is_some()
-            && style_edit_mode(ui_state, node, &slot.name) == TokenEditMode::EditToken;
-        let spec_node_id = if shared_style {
-            style_target_node_id(style_name.expect("style name exists"))
-        } else {
-            node.id.clone()
-        };
+        let spec_node_id = node.id.clone();
         let is_literal_like = match slot.prop.as_ref().map(|p| &p.provenance) {
             None | Some(PropProvenance::Literal { .. }) => true,
             Some(PropProvenance::Token { category, .. }) => category == "style",
             _ => false,
         };
 
-        match (is_literal_like, slot.prop.as_ref().map(|p| &p.provenance)) {
-            (true, _) => match slot.name.as_str() {
+        if is_literal_like {
+            match slot.name.as_str() {
                 "font" => {
                     let custom = match &effective {
                         ResolvedPropValue::String { value } => value.trim().to_string(),
@@ -5216,13 +6317,15 @@ pub fn collect_inspector_input_specs(
                         });
                     }
                 }
-                "size" | "padding" | "margin" | "gap" | "radius" => {
+                "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" => {
                     let val_str = match &effective {
                         ResolvedPropValue::Number { value } => format_number(*value),
                         _ => "0".to_string(),
                     };
                     let (initial_value, placeholder) = if is_set_or_live {
                         (val_str, "0".to_string())
+                    } else if slot.name == "shadow" {
+                        (String::new(), "0".to_string())
                     } else {
                         (String::new(), "自動".to_string())
                     };
@@ -5237,7 +6340,7 @@ pub fn collect_inspector_input_specs(
                         max_lines: 1,
                     });
                 }
-                "bg" | "color" => {
+                "bg" | "color" | "border-color" => {
                     let pk = format!("lit_color:{}:{}", spec_node_id, slot.name);
                     if ui_state.expanded_color_pickers.contains(&pk) {
                         let hex = extract_hex(&effective, is_dark)
@@ -5283,64 +6386,165 @@ pub fn collect_inspector_input_specs(
                         });
                     }
                 }
-            },
-            (false, Some(PropProvenance::Token {
-                category,
-                token_name,
-                ..
-            })) => {
-                let mode_key = format!("tok_mode:{}:{}", node.id, slot.name);
-                let mode = ui_state
-                    .token_modes
-                    .get(&mode_key)
-                    .copied()
-                    .unwrap_or_default();
-                match mode {
-                    TokenEditMode::EditToken if category == "color" => {
-                        let pk = format!("tok_color:{}:{}:{}", node.id, slot.name, token_name);
-                        if ui_state.expanded_color_pickers.contains(&pk) {
-                            let hex = client
-                                .effective_color_token(token_name)
-                                .map(|p| if is_dark { p.dark } else { p.light })
-                                .unwrap_or_else(|| "#2563EB".to_string());
-                            specs.push(InspectorInputSpec {
-                                key: format!("hex:{pk}"),
-                                initial_value: hex,
-                                placeholder: "#2563EB".to_string(),
-                                monospace: true,
-                                align_right: false,
-                                sync_from_external: true,
-                                multiline: false,
-                                max_lines: 1,
-                            });
-                        }
-                    }
-                    TokenEditMode::DetachNode if category == "color" => {
-                        let pk = format!("detach_color:{}:{}", node.id, slot.name);
-                        if ui_state.expanded_color_pickers.contains(&pk) {
-                            let hex = extract_hex(&effective, is_dark)
-                                .unwrap_or("#2563EB")
-                                .to_string();
-                            specs.push(InspectorInputSpec {
-                                key: format!("hex:{pk}"),
-                                initial_value: hex,
-                                placeholder: "#2563EB".to_string(),
-                                monospace: true,
-                                align_right: false,
-                                sync_from_external: true,
-                                multiline: false,
-                                max_lines: 1,
-                            });
-                        }
-                    }
-                    _ => {}
+            }
+        } else if let Some(PropProvenance::Token { category, .. }) =
+            slot.prop.as_ref().map(|p| &p.provenance)
+            && category == "color"
+        {
+            let pk = format!("detach_color:{}:{}", node.id, slot.name);
+            if ui_state.expanded_color_pickers.contains(&pk) {
+                let hex = extract_hex(&effective, is_dark)
+                    .unwrap_or("#2563EB")
+                    .to_string();
+                specs.push(InspectorInputSpec {
+                    key: format!("hex:{pk}"),
+                    initial_value: hex,
+                    placeholder: "#2563EB".to_string(),
+                    monospace: true,
+                    align_right: false,
+                    sync_from_external: true,
+                    multiline: false,
+                    max_lines: 1,
+                });
+            }
+        }
+    }
+
+    specs
+}
+
+fn collect_style_input_specs(
+    client: &StudioClientState,
+    tokens: &TokensSnapshot,
+    ui_state: &InspectorUiState,
+    is_dark: bool,
+    specs: &mut Vec<InspectorInputSpec>,
+) {
+    if tokens.styles.is_empty() {
+        return;
+    }
+    let style_name = ui_state
+        .selected_style
+        .as_deref()
+        .filter(|name| tokens.styles.iter().any(|s| s == name))
+        .or_else(|| tokens.styles.first().map(String::as_str))
+        .unwrap_or("");
+    if style_name.is_empty() {
+        return;
+    }
+    let defs = parse_style_defs(client);
+    let Some(def) = defs.iter().find(|style| style.name == style_name) else {
+        return;
+    };
+    let style_node_id = style_target_node_id(style_name);
+    for prop in &def.props {
+        let effective = resolve_style_prop(client, tokens, style_name, prop);
+        match prop.name.as_str() {
+            "font" => {
+                let custom = match &effective {
+                    ResolvedPropValue::String { value } => value.trim().to_string(),
+                    _ => String::new(),
+                };
+                specs.push(InspectorInputSpec {
+                    key: format!("font_custom:{style_node_id}:font"),
+                    initial_value: custom,
+                    placeholder: "フォントを検索".to_string(),
+                    monospace: false,
+                    align_right: false,
+                    sync_from_external: true,
+                    multiline: false,
+                    max_lines: 1,
+                });
+            }
+            "icon" => {
+                if ui_state.icon_menu_open_key.as_deref()
+                    == Some(format!("{style_node_id}:icon").as_str())
+                {
+                    specs.push(InspectorInputSpec {
+                        key: format!("icon_search:{style_node_id}:icon"),
+                        initial_value: String::new(),
+                        placeholder: "アイコンを検索".to_string(),
+                        monospace: false,
+                        align_right: false,
+                        sync_from_external: false,
+                        multiline: false,
+                        max_lines: 1,
+                    });
+                }
+            }
+            "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" | "width"
+            | "height" => {
+                let initial_value = match &effective {
+                    ResolvedPropValue::Number { value } => format_number(*value),
+                    _ => "0".to_string(),
+                };
+                specs.push(InspectorInputSpec {
+                    key: format!("num:{style_node_id}:{}", prop.name),
+                    initial_value,
+                    placeholder: "0".to_string(),
+                    monospace: true,
+                    align_right: true,
+                    sync_from_external: true,
+                    multiline: false,
+                    max_lines: 1,
+                });
+            }
+            "bg" | "color" | "border-color" => {
+                let pk = format!("lit_color:{style_node_id}:{}", prop.name);
+                if ui_state.expanded_color_pickers.contains(&pk) {
+                    let hex = extract_hex(&effective, is_dark)
+                        .unwrap_or("#2563EB")
+                        .to_string();
+                    specs.push(InspectorInputSpec {
+                        key: format!("hex:{pk}"),
+                        initial_value: hex,
+                        placeholder: "#2563EB".to_string(),
+                        monospace: true,
+                        align_right: false,
+                        sync_from_external: true,
+                        multiline: false,
+                        max_lines: 1,
+                    });
                 }
             }
             _ => {}
         }
     }
+}
 
-    specs
+fn collect_theme_input_specs(
+    client: &StudioClientState,
+    tokens: &TokensSnapshot,
+    ui_state: &InspectorUiState,
+    specs: &mut Vec<InspectorInputSpec>,
+) {
+    for tok in &tokens.colors {
+        for (mode, is_dark) in [("light", false), ("dark", true)] {
+            let pk = format!("tok_color:theme:{mode}:{}", tok.name);
+            if ui_state.expanded_color_pickers.contains(&pk) {
+                let hex = client
+                    .effective_color_token(&tok.name)
+                    .map(|pair| if is_dark { pair.dark } else { pair.light })
+                    .unwrap_or_else(|| {
+                        if is_dark {
+                            tok.dark.clone()
+                        } else {
+                            tok.light.clone()
+                        }
+                    });
+                specs.push(InspectorInputSpec {
+                    key: format!("hex:{pk}"),
+                    initial_value: hex,
+                    placeholder: "#2563EB".to_string(),
+                    monospace: true,
+                    align_right: false,
+                    sync_from_external: true,
+                    multiline: false,
+                    max_lines: 1,
+                });
+            }
+        }
+    }
 }
 
 // MARK: - Metadata & Ordering Helpers
@@ -5396,7 +6600,7 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
                 0.0
             },
         },
-        "margin" | "gap" | "radius" | "width" | "height" => {
+        "margin" | "gap" | "radius" | "shadow" | "border" | "width" | "height" => {
             ResolvedPropValue::Number { value: 0.0 }
         }
         "align" => ResolvedPropValue::Keyword {
@@ -5405,6 +6609,9 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
             } else {
                 "center".to_string()
             },
+        },
+        "wrap" => ResolvedPropValue::Keyword {
+            value: "wrap".to_string(),
         },
         "icon" => ResolvedPropValue::Icon {
             name: String::new(),
@@ -5428,6 +6635,10 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
             light: "#F1F5F9".to_string(),
             dark: "#1E293B".to_string(),
         },
+        "border-color" => ResolvedPropValue::Color {
+            light: "#0F172A".to_string(),
+            dark: "#F8FAFC".to_string(),
+        },
         _ => ResolvedPropValue::String {
             value: String::new(),
         },
@@ -5436,21 +6647,25 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
 
 fn standard_category_props(kind: &str, category: InspectorCategory) -> &'static [&'static str] {
     match (kind, category) {
-        ("text", InspectorCategory::Text) => &["value", "font", "weight", "size", "align", "icon"],
+        ("text", InspectorCategory::Text) => {
+            &["value", "font", "weight", "size", "align", "wrap", "icon"]
+        }
         ("button", InspectorCategory::Text) => &["label", "font", "weight", "size", "icon"],
         ("text-field", InspectorCategory::Text) => {
             &["placeholder", "font", "weight", "size", "align"]
         }
-        ("text" | "button" | "text-field", InspectorCategory::Color) => &["color", "bg"],
-        ("vstack" | "hstack" | "box", InspectorCategory::Color) => &["bg"],
-        ("vstack" | "hstack", InspectorCategory::Layout) => &[
-            "gap", "padding", "margin", "align", "radius", "width", "height",
-        ],
-        ("box", InspectorCategory::Layout) => {
-            &["padding", "margin", "align", "radius", "width", "height"]
+        ("vstack" | "hstack", InspectorCategory::Layout) => {
+            &["gap", "padding", "margin", "align", "width", "height"]
         }
+        ("box", InspectorCategory::Layout) => &["padding", "margin", "align", "width", "height"],
         ("text" | "button" | "text-field", InspectorCategory::Layout) => {
-            &["padding", "margin", "radius", "width", "height"]
+            &["padding", "margin", "width", "height"]
+        }
+        ("text" | "button" | "text-field", InspectorCategory::Appearance) => {
+            &["color", "bg", "border-color", "radius", "shadow", "border"]
+        }
+        ("vstack" | "hstack" | "box", InspectorCategory::Appearance) => {
+            &["bg", "border-color", "radius", "shadow", "border"]
         }
         (
             "vstack" | "hstack" | "box" | "text" | "button" | "text-field",
@@ -5500,7 +6715,10 @@ pub fn category_prop_slots_for_node(
     }
 
     for p in &node.props {
-        if matches!(p.name.as_str(), "bind" | "on-tap" | "on-submit" | "style") {
+        if matches!(
+            p.name.as_str(),
+            "bind" | "on-tap" | "on-submit" | "style" | "animate-on"
+        ) {
             continue;
         }
         if inline_text_prop == Some(p.name.as_str()) {
@@ -5569,11 +6787,14 @@ fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "size" => "文字サイズ",
         "color" => "文字色",
         "bg" => "背景色",
+        "border" => "外枠",
+        "border-color" => "外枠の色",
         "icon" => "アイコン",
         "padding" => "パディング",
         "margin" => "マージン",
         "gap" => "要素間隔",
         "radius" => "角丸",
+        "shadow" => "影の濃さ",
         "width" => "幅",
         "height" => "高さ",
         "align" => {
@@ -5583,6 +6804,7 @@ fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
                 "整列"
             }
         }
+        "wrap" => "折り返し",
         "placeholder" => "プレースホルダ",
         "bind" => "入力データ",
         "label" => "ラベル",
@@ -5628,6 +6850,9 @@ fn keyword_display_label(keyword: &str) -> &str {
         "top-trailing" => "右上",
         "bottom-leading" => "左下",
         "bottom-trailing" => "右下",
+        "wrap" => "折り返す",
+        "nowrap" => "折り返さない",
+        "ellipsis" => "省略",
         _ => keyword,
     }
 }
@@ -5637,6 +6862,8 @@ fn slider_range(prop_name: &str) -> (f64, f64) {
         "size" => (8.0, 72.0),
         "padding" | "margin" | "gap" => (0.0, 64.0),
         "radius" => (0.0, 40.0),
+        "border" => (0.0, 24.0),
+        "shadow" => (0.0, 100.0),
         "width" | "height" => (0.0, 400.0),
         "duration" => (50.0, 5000.0),
         "delay" => (0.0, 3000.0),
@@ -5646,8 +6873,10 @@ fn slider_range(prop_name: &str) -> (f64, f64) {
 
 fn suggested_token_category(prop_name: &str, tokens: &TokensSnapshot) -> Option<TokenCategory> {
     match prop_name {
-        "bg" | "color" if !tokens.colors.is_empty() => Some(TokenCategory::Color),
-        "padding" | "margin" | "gap" if !tokens.spaces.is_empty() => Some(TokenCategory::Space),
+        "bg" | "color" | "border-color" if !tokens.colors.is_empty() => Some(TokenCategory::Color),
+        "padding" | "margin" | "gap" | "border" if !tokens.spaces.is_empty() => {
+            Some(TokenCategory::Space)
+        }
         "radius" if !tokens.radii.is_empty() => Some(TokenCategory::Radius),
         _ => None,
     }
@@ -5723,18 +6952,8 @@ mod tests {
             .collect();
         assert_eq!(
             text_slots,
-            vec!["font", "weight", "size", "align", "icon"]
+            vec!["font", "weight", "size", "align", "wrap", "icon"]
         );
-
-        let color_slots = category_prop_slots(&node, InspectorCategory::Color);
-        assert_eq!(
-            color_slots
-                .iter()
-                .map(|s| s.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["color", "bg"]
-        );
-        assert!(color_slots.iter().all(|s| s.prop.is_none()));
 
         let layout_slots = category_prop_slots(&node, InspectorCategory::Layout);
         assert_eq!(
@@ -5742,18 +6961,127 @@ mod tests {
                 .iter()
                 .map(|s| s.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["padding", "margin", "radius", "width", "height"]
+            vec!["padding", "margin", "width", "height"]
         );
+
+        let appearance_slots = category_prop_slots(&node, InspectorCategory::Appearance);
+        assert_eq!(
+            appearance_slots
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["color", "bg", "border-color", "radius", "shadow", "border"]
+        );
+        assert!(appearance_slots.iter().all(|s| s.prop.is_none()));
+    }
+
+    #[test]
+    fn border_properties_expose_numeric_and_color_editors() {
+        assert_eq!(
+            InspectorCategory::for_prop("box", "border"),
+            InspectorCategory::Appearance
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "shadow"),
+            InspectorCategory::Appearance
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "radius"),
+            InspectorCategory::Appearance
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "border-color"),
+            InspectorCategory::Appearance
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "bg"),
+            InspectorCategory::Appearance
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("text", "color"),
+            InspectorCategory::Appearance
+        );
+
+        let node = sample_node(
+            "box",
+            vec![
+                ResolvedProp {
+                    name: "border".to_string(),
+                    value: ResolvedPropValue::Number { value: 2.0 },
+                    provenance: PropProvenance::Literal {
+                        source: "2".to_string(),
+                    },
+                },
+                ResolvedProp {
+                    name: "border-color".to_string(),
+                    value: ResolvedPropValue::Color {
+                        light: "#EF4444".to_string(),
+                        dark: "#F87171".to_string(),
+                    },
+                    provenance: PropProvenance::Literal {
+                        source: "\"#EF4444\"".to_string(),
+                    },
+                },
+            ],
+        );
+        let mut client = StudioClientState::new("ws://localhost:0/ws".to_string(), true);
+        client.snapshot = Some(refinel_core::RuntimeSnapshot {
+            app_name: "Test".to_string(),
+            screen: "Home".to_string(),
+            tokens: TokensSnapshot {
+                colors: Vec::new(),
+                spaces: Vec::new(),
+                radii: Vec::new(),
+                styles: Vec::new(),
+                usage_counts: std::collections::BTreeMap::new(),
+            },
+            capabilities: Vec::new(),
+            state: std::collections::BTreeMap::new(),
+            tree: node,
+            revision: 1,
+        });
+        client.selected_node_id = Some("sample_box".to_string());
+
+        let mut ui = InspectorUiState::default();
+        ui.set_category(InspectorCategory::Appearance);
+        let appearance_specs = collect_inspector_input_specs(&client, &ui, false);
+        let border_spec = appearance_specs
+            .iter()
+            .find(|s| s.key == "num:sample_box:border")
+            .expect("border numeric input spec");
+        assert_eq!(border_spec.initial_value, "2");
+        assert!(border_spec.monospace);
+
+        ui.expand_color_picker("lit_color:sample_box:border-color");
+        let appearance_specs = collect_inspector_input_specs(&client, &ui, false);
+        let color_spec = appearance_specs
+            .iter()
+            .find(|s| s.key == "hex:lit_color:sample_box:border-color")
+            .expect("border color hex input spec");
+        assert_eq!(color_spec.initial_value, "#EF4444");
     }
 
     #[test]
     fn all_element_kinds_share_canonical_category_tab_order() {
         let canonical = InspectorCategory::ALL;
+        assert_eq!(InspectorCategory::Appearance.label(), "見た目");
+        assert_eq!(
+            InspectorCategory::parse("appearance"),
+            Some(InspectorCategory::Appearance)
+        );
+        assert_eq!(
+            InspectorCategory::parse("見た目"),
+            Some(InspectorCategory::Appearance)
+        );
+        assert_eq!(
+            InspectorCategory::parse("color"),
+            Some(InspectorCategory::Appearance)
+        );
         assert_eq!(
             canonical,
             [
                 InspectorCategory::Text,
-                InspectorCategory::Color,
+                InspectorCategory::Appearance,
                 InspectorCategory::Layout,
                 InspectorCategory::Motion,
             ]
@@ -5766,7 +7094,7 @@ mod tests {
             assert_eq!(
                 InspectorCategory::for_kind(kind),
                 &[
-                    InspectorCategory::Color,
+                    InspectorCategory::Appearance,
                     InspectorCategory::Layout,
                     InspectorCategory::Motion,
                 ]
@@ -5794,7 +7122,7 @@ mod tests {
         let mut state = InspectorUiState::default();
         let vstack = sample_node("vstack", Vec::new());
         state.on_selection_changed(Some(&vstack), None);
-        assert_eq!(state.active_category, InspectorCategory::Color);
+        assert_eq!(state.active_category, InspectorCategory::Appearance);
     }
 
     #[test]
@@ -5811,7 +7139,7 @@ mod tests {
         state.on_selection_changed(Some(&text_a), None);
         assert_eq!(state.active_category, InspectorCategory::Text);
         state.on_selection_changed(Some(&vstack), None);
-        assert_eq!(state.active_category, InspectorCategory::Color);
+        assert_eq!(state.active_category, InspectorCategory::Appearance);
         state.on_selection_changed(Some(&text_a), None);
         assert_eq!(state.active_category, InspectorCategory::Text);
 
@@ -5826,10 +7154,10 @@ mod tests {
 
         // A property-driven tab selection is remembered for its element as well.
         state.on_selection_changed(Some(&text_b), Some("bg"));
-        assert_eq!(state.active_category, InspectorCategory::Color);
+        assert_eq!(state.active_category, InspectorCategory::Appearance);
         state.on_selection_changed(Some(&vstack), None);
         state.on_selection_changed(Some(&text_b), None);
-        assert_eq!(state.active_category, InspectorCategory::Color);
+        assert_eq!(state.active_category, InspectorCategory::Appearance);
     }
 
     #[test]
@@ -5899,6 +7227,10 @@ mod tests {
         );
         assert_eq!(keyword_display_label("leading"), "左揃え");
         assert_eq!(keyword_display_label("top-trailing"), "右上");
+        assert_eq!(keyword_display_label("wrap"), "折り返す");
+        assert_eq!(keyword_display_label("nowrap"), "折り返さない");
+        assert_eq!(keyword_display_label("ellipsis"), "省略");
+        assert_eq!(prop_display_title("text", "wrap"), "折り返し");
     }
 
     #[test]
@@ -5957,7 +7289,7 @@ mod tests {
                 .collect();
         assert_eq!(
             icon_text_slots,
-            vec!["value", "font", "weight", "size", "align", "icon"]
+            vec!["value", "font", "weight", "size", "align", "wrap", "icon"]
         );
 
         let dynamic_button = sample_node(
@@ -6017,7 +7349,7 @@ mod tests {
         client.selected_node_id = Some("sample_box".to_string());
 
         let mut ui = InspectorUiState::default();
-        ui.set_category(InspectorCategory::Layout);
+        ui.set_category(InspectorCategory::Appearance);
         let specs = collect_inspector_input_specs(&client, &ui, true);
 
         let radius = specs
@@ -6026,6 +7358,9 @@ mod tests {
             .expect("explicit zero radius spec");
         assert_eq!(radius.initial_value, "0");
         assert!(radius.monospace);
+
+        ui.set_category(InspectorCategory::Layout);
+        let specs = collect_inspector_input_specs(&client, &ui, true);
 
         assert!(
             specs.iter().all(|s| s.key != "num:sample_box:width"),
@@ -6074,7 +7409,7 @@ mod tests {
 
         assert!(category_prop_slots(&for_node, InspectorCategory::Text).is_empty());
         assert!(category_prop_slots(&for_node, InspectorCategory::Layout).is_empty());
-        assert!(category_prop_slots(&for_node, InspectorCategory::Color).is_empty());
+        assert!(category_prop_slots(&for_node, InspectorCategory::Appearance).is_empty());
 
         let mut flat = Vec::new();
         flatten_nodes(&for_node, &mut flat);
@@ -6141,7 +7476,7 @@ mod tests {
         client.selected_node_id = Some("task_row#2".to_string());
 
         let mut ui = InspectorUiState::default();
-        ui.set_category(InspectorCategory::Layout);
+        ui.set_category(InspectorCategory::Appearance);
         let specs = collect_inspector_input_specs(&client, &ui, false);
         let radius = specs
             .iter()
@@ -6210,7 +7545,7 @@ mod tests {
         let mut ui = InspectorUiState::default();
         ui.set_category(InspectorCategory::Layout);
 
-        // Selecting root hides width and height while keeping layout spacing and radius.
+        // Selecting root hides width and height while keeping layout spacing.
         client.selected_node_id = Some("home".to_string());
         let root_node = client.selected_node().expect("root selected");
         assert!(client.is_root_node(&root_node.id));
@@ -6221,11 +7556,10 @@ mod tests {
                 .collect();
         assert_eq!(
             root_slot_names,
-            vec!["gap", "padding", "margin", "align", "radius"]
+            vec!["gap", "padding", "margin", "align"]
         );
 
         let root_specs = collect_inspector_input_specs(&client, &ui, false);
-        assert!(root_specs.iter().any(|s| s.key == "num:home:radius"));
         assert!(!root_specs.iter().any(|s| s.key == "num:home:width"));
         assert!(!root_specs.iter().any(|s| s.key == "num:home:height"));
 
@@ -6236,24 +7570,51 @@ mod tests {
         let child_specs = collect_inspector_input_specs(&client, &ui, false);
         assert!(child_specs.iter().any(|s| s.key == "num:card:width"));
         assert!(!child_specs.iter().any(|s| s.key == "num:card:height"));
+
+        // Appearance properties remain available on the root node.
+        client.selected_node_id = Some("home".to_string());
+        ui.set_category(InspectorCategory::Appearance);
+        let root_node = client.selected_node().expect("root selected");
+        let root_appearance_names: Vec<String> =
+            category_prop_slots_for_node(root_node, InspectorCategory::Appearance, true)
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+        assert_eq!(
+            root_appearance_names,
+            vec!["bg", "border-color", "radius", "shadow", "border"]
+        );
+        let root_appearance_specs = collect_inspector_input_specs(&client, &ui, false);
+        assert!(
+            root_appearance_specs
+                .iter()
+                .any(|s| s.key == "num:home:radius")
+        );
+        assert!(
+            root_appearance_specs
+                .iter()
+                .any(|s| s.key == "num:home:shadow")
+        );
     }
 
     #[test]
-    fn token_edit_mode_defaults_to_detach_node_on_the_left() {
-        assert_eq!(TokenEditMode::default(), TokenEditMode::DetachNode);
-        assert_eq!(TokenEditMode::DetachNode.index(), 0);
-        assert_eq!(TokenEditMode::EditToken.index(), 1);
-        assert_eq!(TokenEditMode::from_index(0), TokenEditMode::DetachNode);
-        assert_eq!(TokenEditMode::from_index(1), TokenEditMode::EditToken);
+    fn edit_pane_labels_and_parse_roundtrip() {
         assert_eq!(
-            TokenEditMode::labels(false),
-            ["この要素だけ変更", "共通設定を変更"]
+            EditPane::ALL.map(EditPane::label),
+            ["要素", "スタイル", "テーマ"]
         );
-        assert_eq!(
-            TokenEditMode::labels(true),
-            ["この要素だけ変更", "テーマ色を変更"]
-        );
+        for pane in EditPane::ALL {
+            assert_eq!(EditPane::from_index(pane.index()), pane);
+            assert_eq!(EditPane::parse(pane.label()), Some(pane));
+        }
+        assert_eq!(EditPane::parse("element"), Some(EditPane::Element));
+        assert_eq!(EditPane::parse("style"), Some(EditPane::Style));
+        assert_eq!(EditPane::parse("theme"), Some(EditPane::Theme));
+        assert_eq!(EditPane::parse("unknown"), None);
+    }
 
+    #[test]
+    fn element_color_token_slot_uses_detach_picker_input() {
         let mut client = StudioClientState::new("ws://localhost:0/ws".to_string(), true);
         let btn = sample_node(
             "button",
@@ -6292,36 +7653,20 @@ mod tests {
         client.selected_node_id = Some("sample_button".to_string());
 
         let mut ui = InspectorUiState::default();
-        ui.set_category(InspectorCategory::Color);
+        ui.set_category(InspectorCategory::Appearance);
         ui.expand_color_picker("detach_color:sample_button:bg");
         ui.expand_color_picker("tok_color:sample_button:bg:primary");
 
-        let default_specs = collect_inspector_input_specs(&client, &ui, false);
+        let specs = collect_inspector_input_specs(&client, &ui, false);
         assert!(
-            default_specs
+            specs
                 .iter()
                 .any(|s| s.key == "hex:detach_color:sample_button:bg")
         );
         assert!(
-            !default_specs
+            !specs
                 .iter()
                 .any(|s| s.key == "hex:tok_color:sample_button:bg:primary")
-        );
-
-        ui.token_modes.insert(
-            "tok_mode:sample_button:bg".to_string(),
-            TokenEditMode::EditToken,
-        );
-        let shared_specs = collect_inspector_input_specs(&client, &ui, false);
-        assert!(
-            shared_specs
-                .iter()
-                .any(|s| s.key == "hex:tok_color:sample_button:bg:primary")
-        );
-        assert!(
-            !shared_specs
-                .iter()
-                .any(|s| s.key == "hex:detach_color:sample_button:bg")
         );
     }
 
@@ -6611,15 +7956,24 @@ mod tests {
             InspectorCategory::for_prop("box", "keyframes"),
             InspectorCategory::Motion
         );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "animate-on"),
+            InspectorCategory::Motion
+        );
     }
     #[test]
-    fn named_style_slots_use_style_input_keys_and_can_detach_per_node() {
+    fn named_style_editor_has_dedicated_input_keys() {
         let src = r##"(app StyleInspector
+  (tokens
+    (color :ink :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8)
+    (radius :md 10))
   (styles
     (style :subtitle
       :font "Georgia"
       :size 12
-      :weight :bold))
+      :weight :bold
+      :color :color/ink))
   (screen Home
     (view
       (vstack :id "root"
@@ -6639,6 +7993,19 @@ mod tests {
         let mut ui = InspectorUiState::default();
         ui.set_category(InspectorCategory::Text);
 
+        // Element pane always edits the selected element, using its own input keys.
+        let specs = collect_inspector_input_specs(&client, &ui, true);
+        assert!(specs.iter().any(|s| {
+            s.key == "num:sub1:size" && s.initial_value == "12"
+        }));
+        assert!(specs.iter().any(|s| {
+            s.key == "font_custom:sub1:font" && s.initial_value == "Georgia"
+        }));
+        assert!(!specs.iter().any(|s| s.key.contains("@style/")));
+
+        // Style pane edits the selected shared style definition directly.
+        ui.edit_pane = EditPane::Style;
+        ui.selected_style = Some("subtitle".to_string());
         let specs = collect_inspector_input_specs(&client, &ui, true);
         assert!(specs.iter().any(|s| {
             s.key == "num:@style/subtitle:size" && s.initial_value == "12"
@@ -6648,15 +8015,66 @@ mod tests {
         }));
         assert!(!specs.iter().any(|s| s.key.contains(":sub1:size")));
 
-        ui.token_modes.insert(
-            style_edit_mode_key(client.selected_node().expect("selected"), "size"),
-            TokenEditMode::DetachNode,
-        );
+        // Theme pane exposes explicit Light / Dark color picker inputs.
+        ui.edit_pane = EditPane::Theme;
+        ui.expand_color_picker("tok_color:theme:light:ink");
         let specs = collect_inspector_input_specs(&client, &ui, true);
         assert!(specs.iter().any(|s| {
-            s.key == "num:sub1:size" && s.initial_value == "12"
+            s.key == "hex:tok_color:theme:light:ink" && s.initial_value == "#0F172A"
         }));
-        assert!(!specs.iter().any(|s| s.key == "num:@style/subtitle:size"));
+    }
+
+    #[test]
+    fn style_prop_resolution_uses_tokens_and_live_style_overrides() {
+        let src = r##"(app StyleResolve
+  (tokens
+    (color :ink :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8))
+  (styles
+    (style :subtitle
+      :color :color/ink
+      :size :space/sm
+      :weight :bold))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "sub1" :value "Hello" :style :style/subtitle)))))
+"##;
+        let app = refinel_core::parse_app(src).expect("parse");
+        let runtime = refinel_core::Runtime::new(app).expect("runtime");
+        let snap = runtime.snapshot();
+        let mut client = StudioClientState::new("ws://127.0.0.1:0/ws".to_string(), true);
+        client.apply_server_message(refinel_server::ServerMessage::Snapshot {
+            snapshot: snap.clone(),
+            source: src.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+        let style = &parse_style_defs(&client)[0];
+        let color_prop = style.prop("color").expect("color prop");
+        assert_eq!(
+            resolve_style_prop(&client, &snap.tokens, "subtitle", color_prop),
+            ResolvedPropValue::Color {
+                light: "#0F172A".to_string(),
+                dark: "#F8FAFC".to_string(),
+            }
+        );
+        let size_prop = style.prop("size").expect("size prop");
+        assert_eq!(
+            resolve_style_prop(&client, &snap.tokens, "subtitle", size_prop),
+            ResolvedPropValue::Number { value: 8.0 }
+        );
+        client.set_live_node_override(
+            "@style/subtitle",
+            "size",
+            ResolvedPropValue::Number { value: 14.0 },
+        );
+        let style = &parse_style_defs(&client)[0];
+        let size_prop = style.prop("size").expect("size prop");
+        assert_eq!(
+            resolve_style_prop(&client, &snap.tokens, "subtitle", size_prop),
+            ResolvedPropValue::Number { value: 14.0 }
+        );
     }
 
     #[test]
@@ -6745,4 +8163,220 @@ mod tests {
         assert_eq!(height.initial_value, "388");
         assert!(height.monospace);
     }
+    #[test]
+    fn motion_trigger_selection_ops_set_remove_and_noop() {
+        let set_ops = motion_trigger_selection_ops("card", Some("tap/press_btn"), false);
+        assert_eq!(set_ops.len(), 1);
+        assert!(matches!(
+            &set_ops[0],
+            RewriteOp::SetNodePropLiteral { node_id, prop, value: LiteralValue::Keyword(value) }
+                if node_id == "card" && prop == "animate-on" && value == "tap/press_btn"
+        ));
+        let submit_ops = motion_trigger_selection_ops("result", Some("submit/search_input"), false);
+        assert!(matches!(
+            &submit_ops[0],
+            RewriteOp::SetNodePropLiteral { node_id, prop, value: LiteralValue::Keyword(value) }
+                if node_id == "result" && prop == "animate-on" && value == "submit/search_input"
+        ));
+        let remove_ops = motion_trigger_selection_ops("card", None, true);
+        assert_eq!(remove_ops.len(), 1);
+        assert!(matches!(
+            &remove_ops[0],
+            RewriteOp::RemoveNodeProp { node_id, prop }
+                if node_id == "card" && prop == "animate-on"
+        ));
+        assert!(motion_trigger_selection_ops("card", None, false).is_empty());
+    }
+
+    fn trigger_test_node(
+        id: &str,
+        kind: &str,
+        props: Vec<(&str, &str)>,
+        children: Vec<RenderNode>,
+    ) -> RenderNode {
+        RenderNode {
+            id: id.to_string(),
+            source_id: None,
+            kind: kind.to_string(),
+            props: props
+                .into_iter()
+                .map(|(name, value)| ResolvedProp {
+                    name: name.to_string(),
+                    value: ResolvedPropValue::String {
+                        value: value.to_string(),
+                    },
+                    provenance: PropProvenance::Literal {
+                        source: format!("\"{value}\""),
+                    },
+                })
+                .collect(),
+            active_branch: None,
+            children,
+        }
+    }
+
+    #[test]
+    fn animation_trigger_sources_collect_target_ids_for_events() {
+        let tree = trigger_test_node(
+            "root",
+            "vstack",
+            vec![],
+            vec![
+                trigger_test_node("press_btn", "button", vec![("label", "Press")], vec![]),
+                trigger_test_node(
+                    "search_input",
+                    "text-field",
+                    vec![("placeholder", "Search")],
+                    vec![],
+                ),
+                trigger_test_node("reset_btn", "button", vec![("label", "Reset")], vec![]),
+                trigger_test_node("plain_input", "text-field", vec![], vec![]),
+            ],
+        );
+        let mut client = StudioClientState::new("ws://localhost:0/ws".to_string(), true);
+        client.snapshot = Some(refinel_core::RuntimeSnapshot {
+            app_name: "Test".to_string(),
+            screen: "Home".to_string(),
+            tokens: TokensSnapshot {
+                colors: Vec::new(),
+                spaces: Vec::new(),
+                radii: Vec::new(),
+                styles: Vec::new(),
+                usage_counts: std::collections::BTreeMap::new(),
+            },
+            capabilities: Vec::new(),
+            state: std::collections::BTreeMap::new(),
+            tree,
+            revision: 1,
+        });
+        let mut sources = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        collect_animation_trigger_sources(
+            &client.snapshot.as_ref().unwrap().tree,
+            &mut seen,
+            &mut sources,
+        );
+        let rows: Vec<(&str, &str)> = sources
+            .iter()
+            .map(|source| (source.event, source.source_id.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("tap", "press_btn"),
+                ("submit", "search_input"),
+                ("tap", "reset_btn"),
+                ("submit", "plain_input"),
+            ]
+        );
+
+        let tap_ids = |query: &str| -> Vec<String> {
+            matching_animation_trigger_targets(&sources, "tap", query)
+                .into_iter()
+                .map(|source| source.source_id.clone())
+                .collect()
+        };
+        let submit_ids = |query: &str| -> Vec<String> {
+            matching_animation_trigger_targets(&sources, "submit", query)
+                .into_iter()
+                .map(|source| source.source_id.clone())
+                .collect()
+        };
+        assert_eq!(tap_ids(""), vec!["press_btn", "reset_btn"]);
+        assert_eq!(tap_ids("set_"), vec!["reset_btn"]);
+        assert_eq!(tap_ids("PRESS"), vec!["press_btn"]);
+        assert!(tap_ids("search").is_empty());
+        assert_eq!(submit_ids(""), vec!["search_input", "plain_input"]);
+        assert_eq!(submit_ids("inp"), vec!["search_input", "plain_input"]);
+        assert_eq!(
+            parse_animation_trigger_keyword(Some("tap/press_btn")),
+            (Some("tap"), Some("press_btn"))
+        );
+        assert_eq!(
+            parse_animation_trigger_keyword(Some(":submit/search_input")),
+            (Some("submit"), Some("search_input"))
+        );
+        assert_eq!(
+            parse_animation_trigger_keyword(Some("hold/press_btn")),
+            (None, None)
+        );
+        assert_eq!(parse_animation_trigger_keyword(None), (None, None));
+    }
+
+    #[test]
+    fn motion_trigger_event_and_target_ops_choose_event_and_target_separately() {
+        let sources = vec![
+            AnimationTriggerSource {
+                event: "tap",
+                source_id: "press_btn".to_string(),
+            },
+            AnimationTriggerSource {
+                event: "tap",
+                source_id: "reset_btn".to_string(),
+            },
+            AnimationTriggerSource {
+                event: "submit",
+                source_id: "search_input".to_string(),
+            },
+        ];
+        let assert_keyword = |ops: Vec<RewriteOp>, expected: &str| {
+            assert_eq!(ops.len(), 1);
+            assert!(
+                matches!(
+                    &ops[0],
+                    RewriteOp::SetNodePropLiteral { node_id, prop, value: LiteralValue::Keyword(value) }
+                        if node_id == "card" && prop == "animate-on" && value == expected
+                ),
+                "unexpected ops: {ops:?}"
+            );
+        };
+
+        let appear =
+            motion_trigger_event_selection_ops("card", None, Some("press_btn"), &sources, true);
+        assert_eq!(appear.len(), 1);
+        assert!(matches!(
+            &appear[0],
+            RewriteOp::RemoveNodeProp { node_id, prop }
+                if node_id == "card" && prop == "animate-on"
+        ));
+        assert!(motion_trigger_event_selection_ops("card", None, None, &sources, false).is_empty());
+
+        assert_keyword(
+            motion_trigger_event_selection_ops("card", Some("tap"), None, &sources, false),
+            "tap/press_btn",
+        );
+        assert_keyword(
+            motion_trigger_event_selection_ops(
+                "card",
+                Some("tap"),
+                Some("reset_btn"),
+                &sources,
+                true,
+            ),
+            "tap/reset_btn",
+        );
+        assert_keyword(
+            motion_trigger_event_selection_ops(
+                "card",
+                Some("tap"),
+                Some("search_input"),
+                &sources,
+                true,
+            ),
+            "tap/press_btn",
+        );
+        assert_keyword(
+            motion_trigger_event_selection_ops("card", Some("submit"), None, &sources, true),
+            "submit/search_input",
+        );
+        assert_keyword(
+            motion_trigger_target_selection_ops("card", "tap", "reset_btn"),
+            "tap/reset_btn",
+        );
+        assert!(
+            motion_trigger_event_selection_ops("card", Some("submit"), None, &sources[..2], true)
+                .is_empty()
+        );
+    }
+
 }

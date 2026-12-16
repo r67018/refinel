@@ -3,6 +3,26 @@ use refinel_target_compose::{ComposeCompiler, compile_compose};
 
 const TASKS_EXAMPLE_RFL: &str = include_str!("../../../examples/tasks.rfl");
 
+const BORDER_RFL: &str = r##"(app BorderApp
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :stroke :light "#0F172A" :dark "#F8FAFC")
+    (space :thin 2)
+    (radius :md 10))
+  (screen Home
+    (state memo :string "")
+    (state items (list :int) [1 2])
+    (view
+      (vstack :id "root" :padding 16 :border 1 :border-color :color/stroke
+        (box :id "card" :border :space/thin :border-color :color/stroke :radius :radius/md :bg :color/surface
+          (text :id "label" :value "Framed" :border 2 :radius 6 :border-color "#FF0000"))
+        (button :id "ok" :label "OK" :border 1)
+        (text-field :id "memo" :bind memo :placeholder "Memo" :border :space/thin)
+        (for :id "rows" [item items]
+          (box :id "row" :border 2
+            (text :id "row_label" :value (str item) :border 1 :border-color "#00FF00")))))))
+"##;
+
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
     (use clipboard/copy))
@@ -719,7 +739,9 @@ fn compiles_animations_to_unified_keyframe_helper_and_checks_structure() {
     assert!(runtime.contains("delayMs: Int,"));
     assert!(runtime.contains("loop: String,"));
     assert!(runtime.contains("curve: RefinelCubicBezier"));
-    assert!(runtime.contains("LaunchedEffect(keyframes, durationMs, delayMs, loop, curve)"));
+    assert!(
+        runtime.contains("LaunchedEffect(keyframes, durationMs, delayMs, loop, curve, replayKey, playOnAppear)")
+    );
     assert!(runtime.contains("withFrameNanos"));
     assert!(runtime.contains("\"infinite\" -> raw - floor(raw)"));
     assert!(runtime.contains("\"alternate\" ->"));
@@ -807,4 +829,195 @@ fn stacks_map_two_dimensional_align_keywords_to_axes() {
         "horizontalArrangement = Arrangement.spacedBy(0.dp, alignment = Alignment.Start)"
     ));
     assert!(kotlin.contains("verticalAlignment = Alignment.CenterVertically"));
+}
+
+#[test]
+fn compose_maps_text_wrap_modes() {
+    let src = r##"(app WrapCompose
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :ink :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg :width 200
+        (text :id "wrapped" :value "Wrap this long label" :width 120 :wrap :wrap)
+        (text :id "single" :value "Keep on one line" :width 120 :wrap :nowrap)
+        (text :id "clamped" :value "Truncate this label" :width 120 :wrap :ellipsis)
+        (text :id "legacy" :value "Bool alias" :width 120 :wrap false)))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_compose(&app).expect("compile_compose succeeds");
+    let kotlin = &bundle.files["HomeScreen.kt"];
+
+    let block_for = |value: &str| {
+        let needle = format!("text = \"{value}\"");
+        let start = kotlin
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing text block for {value}"));
+        let rest = &kotlin[start + needle.len()..];
+        let end = rest.find("BasicText(").unwrap_or(rest.len());
+        &kotlin[start..start + needle.len() + end]
+    };
+
+    let wrapped = block_for("Wrap this long label");
+    assert!(!wrapped.contains("softWrap = false"));
+    assert!(!wrapped.contains("TextOverflow.Ellipsis"));
+
+    let single = block_for("Keep on one line");
+    assert!(single.contains("softWrap = false,"));
+    assert!(single.contains("maxLines = 1,"));
+    assert!(!single.contains("TextOverflow.Ellipsis"));
+
+    let clamped = block_for("Truncate this label");
+    assert!(clamped.contains("softWrap = false,"));
+    assert!(clamped.contains("maxLines = 1,"));
+    assert!(clamped.contains("overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,"));
+
+    let legacy = block_for("Bool alias");
+    assert!(legacy.contains("softWrap = false,"));
+    assert!(legacy.contains("maxLines = 1,"));
+}
+
+#[test]
+fn compiles_borders_and_border_colors() {
+    let app = parse_app(BORDER_RFL).expect("parse");
+    let bundle = compile_compose(&app).expect("compile_compose succeeds");
+    let kotlin = &bundle.files["HomeScreen.kt"];
+
+    assert!(kotlin.contains("import androidx.compose.foundation.border"));
+    assert!(kotlin.contains(
+        ".border(1.dp, RefinelTokens.colorStroke, RoundedCornerShape(0.dp))"
+    ));
+    assert!(kotlin.contains(
+        ".border(RefinelTokens.spaceThin, RefinelTokens.colorStroke, RoundedCornerShape(RefinelTokens.radiusMd))"
+    ));
+    assert!(kotlin.contains(
+        ".border(2.dp, RefinelTokens.hexColor(\"#FF0000\"), RoundedCornerShape(6.dp))"
+    ));
+    assert!(kotlin.contains(
+        ".border(1.dp, RefinelTokens.defaultForeground, RoundedCornerShape(0.dp))"
+    ));
+    assert!(kotlin.contains(
+        ".border(RefinelTokens.spaceThin, RefinelTokens.defaultForeground, RoundedCornerShape(0.dp))"
+    ));
+    assert!(kotlin.contains(
+        ".border(2.dp, RefinelTokens.defaultForeground, RoundedCornerShape(0.dp))"
+    ));
+    assert!(kotlin.contains(
+        ".border(1.dp, RefinelTokens.hexColor(\"#00FF00\"), RoundedCornerShape(0.dp))"
+    ));
+}
+
+#[test]
+fn compiles_actions_that_replay_node_animations() {
+    let source = r##"(app AnimateActionCompose
+  (screen Home
+    (state count :int 0)
+    (action bump []
+      (do
+        (set! count (+ count 1))
+        (animate "card")))
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse)
+        (button :id "cta" :label (str "Go " count) :animate :fade-in
+                :on-tap (call bump))))))
+"##;
+    let app = parse_app(source).expect("parse animate action app");
+    let bundle = compile_compose(&app).expect("compile compose animate action app");
+
+    let runtime = &bundle.files["RefinelAnimation.kt"];
+    assert!(runtime.contains("replayKey: Int = 0"));
+    assert!(
+        runtime.contains("LaunchedEffect(keyframes, durationMs, delayMs, loop, curve, replayKey, playOnAppear)")
+    );
+    assert!(runtime.contains("remember(keyframes, durationMs, delayMs, loop, curve, replayKey)"));
+
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(screen.contains("import androidx.compose.runtime.mutableStateMapOf"));
+    assert!(
+        screen.contains("val __refinelAnimTicks = remember { mutableStateMapOf<String, Int>() }")
+    );
+    assert!(
+        screen.contains("__refinelAnimTicks[\"card\"] = (__refinelAnimTicks[\"card\"] ?: 0) + 1")
+    );
+    assert!(screen.contains(
+        "loop = \"infinite\", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f), replayKey = __refinelAnimTicks[\"card\"] ?: 0)).testTag(\"card\")"
+    ));
+    assert!(screen.contains(
+        "loop = \"once\", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f), replayKey = __refinelAnimTicks[\"cta\"] ?: 0)).testTag(\"cta\")"
+    ));
+}
+
+const SHADOW_RFL: &str = r##"(app ShadowApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (state depth :int 20)
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md
+        (box :id "card" :padding :space/md :bg :color/surface :radius :radius/md :shadow 35
+          (text :id "label" :value "Hello" :shadow 0))
+        (button :id "btn" :label "Go" :bg :color/surface :shadow (+ depth 10))))))
+"##;
+
+#[test]
+fn compiles_shadow_strength_to_compose_shadow_modifier() {
+    let app = parse_app(SHADOW_RFL).unwrap();
+    let bundle = compile_compose(&app).expect("compile compose with shadow");
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(screen.contains("import androidx.compose.ui.draw.shadow"));
+    assert!(
+        screen.contains("Color.Black.copy(alpha = 0.35f)"),
+        "compose missing shadow alpha:\n{screen}"
+    );
+    assert!(
+        screen.contains(".shadow(elevation =") && screen.contains("shape = RoundedCornerShape(RefinelTokens.radiusMd)"),
+        "compose missing shadow modifier:\n{screen}"
+    );
+    assert!(
+        screen.contains("((depth + 10) / 100f).coerceIn(0f, 1f)")
+            || screen.contains("coerceIn(0f, 1f)"),
+        "compose missing dynamic shadow alpha:\n{screen}"
+    );
+    let label_start = screen.find("testTag(\"label\")").unwrap_or(0);
+    let _ = label_start;
+}
+
+#[test]
+fn compiles_declarative_animation_triggers_in_compose() {
+    let source = r##"
+(app ComposeTriggerApp
+  (screen Home
+    (state memo :string "")
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :tap/press_btn)
+        (text :id "result" :value "Done" :animate :fade-in :animate-on :submit/memo_input)
+        (button :id "press_btn" :label "Press")
+        (text-field :id "memo_input" :placeholder "Memo" :bind memo)))))
+"##;
+    let app = parse_app(source).expect("parse compose trigger app");
+    let bundle = compile_compose(&app).expect("compile compose trigger app");
+
+    let runtime = &bundle.files["RefinelAnimation.kt"];
+    assert!(runtime.contains("playOnAppear: Boolean = true"));
+    assert!(runtime.contains("if (!playOnAppear && replayKey == 0) return@LaunchedEffect"));
+    assert!(runtime.contains("refinelFrameAtProgress(keyframes, curve, 1f)"));
+
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(screen.contains("import androidx.compose.runtime.mutableStateMapOf"));
+    assert!(screen.contains("import androidx.compose.foundation.text.KeyboardActions"));
+    assert!(screen.contains(
+        "loop = \"infinite\", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f), replayKey = __refinelAnimTicks[\"card\"] ?: 0, playOnAppear = false"
+    ));
+    assert!(screen.contains(
+        "loop = \"once\", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f), replayKey = __refinelAnimTicks[\"result\"] ?: 0, playOnAppear = false"
+    ));
+    assert!(screen.contains("__refinelAnimTicks[\"card\"] = (__refinelAnimTicks[\"card\"] ?: 0) + 1"));
+    assert!(screen.contains("__refinelAnimTicks[\"result\"] = (__refinelAnimTicks[\"result\"] ?: 0) + 1"));
+    assert!(screen.contains("KeyboardActions(onDone ="));
 }

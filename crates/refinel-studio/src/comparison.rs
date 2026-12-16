@@ -23,6 +23,7 @@ pub struct ComparisonCallbacks {
 pub fn render_comparison_workspace(
     client: &StudioClientState,
     theme: &ResolvedTheme,
+    preview_theme: &ResolvedTheme,
     fonts: &FontCatalog,
     text_inputs: &HashMap<String, Entity<StudioTextInput>>,
     callbacks: &ComparisonCallbacks,
@@ -50,6 +51,7 @@ pub fn render_comparison_workspace(
             on_invoke_action: Rc::new(move |action, args, window, cx| {
                 on_act(vid_act.clone(), action, args, window, cx);
             }),
+            on_invoke_event: Rc::new(|_, _, _, _| {}),
             on_select_node: Rc::new(|_, _, _| {}),
             on_edit_text_node: Rc::new(|_, _, _| {}),
             on_right_click_node: Rc::new(|_, _, _, _| {}),
@@ -76,6 +78,7 @@ pub fn render_comparison_workspace(
         let body_tree = canvas_view::render_canvas_tree(
             &variant.snapshot.tree,
             client,
+            preview_theme,
             theme,
             fonts,
             text_inputs,
@@ -140,7 +143,7 @@ pub fn render_comparison_workspace(
                             .w_full()
                             .h_full()
                             .rounded(px(12.0))
-                            .bg(theme.canvas_bg)
+                            .bg(preview_theme.canvas_bg)
                             .overflow_hidden()
                             .child(body_tree),
                     ),

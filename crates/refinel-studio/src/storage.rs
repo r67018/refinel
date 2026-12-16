@@ -39,8 +39,6 @@ pub struct StudioSettings {
     #[serde(default)]
     pub chat_presentation: InspectorPresentation,
     #[serde(default)]
-    pub chat_open: bool,
-    #[serde(default)]
     pub mock_mode: bool,
     #[serde(default)]
     pub ai_advanced_settings_open: bool,
@@ -53,7 +51,6 @@ impl Default for StudioSettings {
             color_scheme_pref: ColorSchemePreference::System,
             inspector_presentation: InspectorPresentation::Popover,
             chat_presentation: InspectorPresentation::SidePanel,
-            chat_open: false,
             mock_mode: false,
             ai_advanced_settings_open: false,
         }
@@ -342,7 +339,6 @@ mod tests {
             color_scheme_pref: ColorSchemePreference::Dark,
             inspector_presentation: InspectorPresentation::SidePanel,
             chat_presentation: InspectorPresentation::SidePanel,
-            chat_open: true,
             mock_mode: true,
             ai_advanced_settings_open: true,
         };
@@ -424,7 +420,6 @@ mod tests {
 
         let custom_settings = StudioSettings {
             color_scheme_pref: ColorSchemePreference::Dark,
-            chat_open: true,
             mock_mode: true,
             ..Default::default()
         };

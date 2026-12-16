@@ -755,4 +755,19 @@ class RefinelAnimationTest {
         )!!
         assertEquals(340.0, nonNumericDuration.durationMs, 1e-9)
     }
+    @Test
+    fun restingFrameMatchesFinalKeyframe() {
+        val slideUp = RefinelAnimationSpec.fromResolvedProps(
+            props("animate" to ResolvedPropValue.Keyword("slide-up")),
+        )!!
+        assertFrame(slideUp.restingFrame(), opacity = 1.0, x = 0.0, y = 0.0, finished = true)
+        val custom = RefinelAnimationSpec.fromResolvedProps(
+            props(
+                "animate" to ResolvedPropValue.Keyword("custom"),
+                "keyframes" to ResolvedPropValue.Str("0% opacity=0 y=24; 100% opacity=80 y=-4"),
+            ),
+        )!!
+        assertFrame(custom.restingFrame(), opacity = 0.8, x = 0.0, y = -4.0, finished = true)
+    }
+
 }
