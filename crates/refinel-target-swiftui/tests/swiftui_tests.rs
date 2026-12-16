@@ -344,6 +344,24 @@ fn swiftc_typecheck_bundle(files: &std::collections::BTreeMap<String, String>, l
     if sdk_path.is_empty() {
         return;
     }
+    let plugin_path = Command::new("/usr/bin/xcrun")
+        .args(["--find", "swiftc"])
+        .env_remove("DEVELOPER_DIR")
+        .env_remove("SDKROOT")
+        .env_remove("MACOSX_DEPLOYMENT_TARGET")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .and_then(|swiftc| {
+            std::path::Path::new(&swiftc)
+                .ancestors()
+                .nth(5)
+                .map(|developer| {
+                    developer.join("Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins")
+                })
+        })
+        .filter(|path| path.is_dir());
 
     let tmp_dir: PathBuf = std::env::temp_dir().join(format!(
         "refinel_swiftui_typecheck_{}_{}",
@@ -367,6 +385,13 @@ fn swiftc_typecheck_bundle(files: &std::collections::BTreeMap<String, String>, l
         .arg("-parse-as-library")
         .arg("-sdk")
         .arg(&sdk_path)
+        .args({
+            // Newer Xcode releases place SwiftUI macro plugins inside the platform directory.
+            match &plugin_path {
+                Some(path) => vec!["-plugin-path".to_string(), path.display().to_string()],
+                None => Vec::new(),
+            }
+        })
         .args(&swift_paths)
         .env_remove("DEVELOPER_DIR")
         .env_remove("SDKROOT")
@@ -649,9 +674,11 @@ fn compile_swiftui_maps_stack_main_and_cross_axis_alignment() {
     let home = &bundle.files["HomeView.swift"];
 
     assert!(home.contains("VStack(alignment: .trailing, spacing: 0)"));
-    assert!(home.contains(
-        ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)"
-    ));
+    assert!(
+        home.contains(
+            ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)"
+        )
+    );
     assert!(home.contains("HStack(alignment: .center, spacing: 0)"));
     assert!(home.contains(".frame(maxWidth: .infinity, alignment: .leading)"));
     assert!(home.contains(
@@ -661,6 +688,56 @@ fn compile_swiftui_maps_stack_main_and_cross_axis_alignment() {
     assert!(home.contains(".frame(width: 120, height: 80, alignment: .leading)"));
 
     swiftc_typecheck_bundle(&bundle.files, "stack_alignment");
+}
+
+#[test]
+fn compile_swiftui_maps_text_wrap_modes() {
+    let source = r##"
+(app WrapApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :ink :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg :width 200 :gap 8
+        (text :id "wrapped" :value "Wrap this long label across lines" :width 120 :wrap :wrap)
+        (text :id "single" :value "Do not wrap this long label" :width 120 :wrap :nowrap)
+        (text :id "clamped" :value "Truncate this long label" :width 120 :wrap :ellipsis)
+        (text :id "legacy" :value "Bool alias" :width 120 :wrap false)))))
+"##;
+    let app = parse_app(source).unwrap();
+    let bundle = compile_swiftui(&app).expect("compile_swiftui should succeed");
+    let home = &bundle.files["HomeView.swift"];
+
+    let block_for = |id: &str, needle: &str| {
+        let idx = home
+            .find(&format!(".id(\"{id}\")"))
+            .unwrap_or_else(|| panic!("missing id {id}"));
+        let before = &home[..idx];
+        let start = before
+            .rfind(needle)
+            .unwrap_or_else(|| panic!("missing text needle {needle}"));
+        &home[start..idx]
+    };
+
+    let single = block_for("single", "Text(\"Do not wrap this long label\")");
+    assert!(single.contains(".lineLimit(1)"));
+    assert!(single.contains(".fixedSize(horizontal: true, vertical: false)"));
+
+    let clamped = block_for("clamped", "Text(\"Truncate this long label\")");
+    assert!(clamped.contains(".lineLimit(1)"));
+    assert!(clamped.contains(".truncationMode(.tail)"));
+    assert!(!clamped.contains(".fixedSize("));
+
+    let wrapped = block_for("wrapped", "Text(\"Wrap this long label across lines\")");
+    assert!(!wrapped.contains(".lineLimit(1)"));
+    assert!(!wrapped.contains(".fixedSize("));
+
+    let legacy = block_for("legacy", "Text(\"Bool alias\")");
+    assert!(legacy.contains(".lineLimit(1)"));
+    assert!(legacy.contains(".fixedSize(horizontal: true, vertical: false)"));
+
+    swiftc_typecheck_bundle(&bundle.files, "text_wrap");
 }
 
 #[test]

@@ -1940,6 +1940,80 @@ fn verify_stacks_accept_two_dimensional_align_keywords() {
 }
 
 #[test]
+fn verify_text_wrap_accepts_modes_and_rejects_invalid_values() {
+    let valid = r#"
+(app WrapApp
+  (styles
+    (style :clamped :wrap :ellipsis))
+  (screen Home
+    (view
+      (vstack :id "root" :width 200
+        (text :id "a" :value "Long label" :wrap :wrap)
+        (text :id "b" :value "Long label" :wrap :nowrap)
+        (text :id "c" :value "Long label" :wrap :ellipsis :style :style/clamped)
+        (text :id "d" :value "Long label" :wrap false)))))
+"#;
+    let report = verify_source(valid);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    // TextWrap parsing and runtime resolution agree on canonical modes and bool aliases.
+    let app = parse_app(valid).expect("parse wrap app");
+    let node = app.screens[0].view.find_by_id("b").unwrap();
+    assert_eq!(
+        refinel_core::TextWrap::from_node(node),
+        refinel_core::TextWrap::NoWrap
+    );
+    let rt = Runtime::new(app).expect("runtime");
+    let tree = rt.tree();
+    let node = tree.find_by_id("c").expect("styled wrap node");
+    let wrap = node.props.iter().find(|p| p.name == "wrap").expect("wrap");
+    assert_eq!(
+        wrap.value,
+        ResolvedPropValue::Keyword {
+            value: "ellipsis".to_string()
+        }
+    );
+    let node = tree.find_by_id("d").expect("bool wrap node");
+    let wrap = node.props.iter().find(|p| p.name == "wrap").expect("wrap");
+    assert_eq!(
+        refinel_core::TextWrap::from_resolved(Some(&wrap.value)),
+        refinel_core::TextWrap::NoWrap
+    );
+
+    let invalid_value = r#"
+(app BadWrapApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "a" :value "A" :wrap :middle)))))
+"#;
+    let report = verify_source(invalid_value);
+    assert!(!report.valid);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value" && d.message.contains(":wrap"))
+    );
+
+    let invalid_kind = r#"
+(app BadWrapTargetApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (button :id "b" :label "B" :wrap :nowrap)))))
+"#;
+    let report = verify_source(invalid_kind);
+    assert!(!report.valid);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop" && d.message.contains(":wrap"))
+    );
+}
+
+#[test]
 fn rewrite_move_node_reorders_cross_moves_and_enforces_safety_guards() {
     let move_op = RewriteOp::MoveNode {
         node_id: "copy_btn".to_string(),

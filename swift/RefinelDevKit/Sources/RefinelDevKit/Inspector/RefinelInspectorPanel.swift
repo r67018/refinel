@@ -633,6 +633,7 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "color", label: "文字色", symbol: "paintpalette", defaultValue: .str("#2563EB")),
                 AddablePropertySpec(name: "icon", label: "アイコン", symbol: "sparkles", defaultIconRef: ":icon/sparkles"),
                 AddablePropertySpec(name: "align", label: "テキスト揃え", symbol: "text.alignleft", defaultValue: .keyword("center")),
+                AddablePropertySpec(name: "wrap", label: "折り返し", symbol: "text.justify", defaultValue: .keyword("wrap")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#E2E8F0")),
                 AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(8)),
                 AddablePropertySpec(name: "radius", label: "角丸", symbol: "app", defaultValue: .int(8)),
@@ -741,6 +742,7 @@ private struct PropertyEditorCard: View {
         case "width": return "幅"
         case "height": return "高さ"
         case "align": return "整列"
+        case "wrap": return "折り返し"
         case "placeholder": return "プレースホルダ"
         case "bind": return "バインド"
         case "label": return "ラベル"
@@ -894,6 +896,8 @@ private struct PropertyEditorCard: View {
             } else {
                 keywordPillEditor(options: alignOptions(for: node.kind))
             }
+        } else if prop.name == "wrap" {
+            wrapEditor
         } else if prop.name == "icon" {
             iconPickerEditor(current: extractIconName(from: effectiveValue))
         } else {
@@ -1245,6 +1249,37 @@ private struct PropertyEditorCard: View {
                 }
                 .animation(RefinelMotion.selectionSnappy, value: currentKeyword)
             }
+        }
+    }
+
+    private var wrapEditor: some View {
+        let options: [RefinelSegmentedOption<RefinelTextWrap>] = [
+            RefinelSegmentedOption(value: .wrap, title: "折り返す"),
+            RefinelSegmentedOption(value: .nowrap, title: "折り返さない"),
+            RefinelSegmentedOption(value: .ellipsis, title: "省略")
+        ]
+        return RefinelSegmentedControl(
+            options: options,
+            selection: RefinelTextWrap.resolve(effectiveValue),
+            style: .rounded(cornerRadius: 9),
+            fontSize: 11.5,
+            horizontalPadding: 5,
+            verticalPadding: 6,
+            minimumScaleFactor: 0.72,
+            expandsEqually: true
+        ) { option in
+            client.setLiveNodePropOverride(
+                nodeID: targetNodeID,
+                prop: prop.name,
+                value: .keyword(value: option.rawValue)
+            )
+            client.commitEdit(ops: [
+                .setNodePropLiteral(
+                    nodeId: targetNodeID,
+                    prop: prop.name,
+                    value: .keyword(option.rawValue)
+                )
+            ])
         }
     }
 

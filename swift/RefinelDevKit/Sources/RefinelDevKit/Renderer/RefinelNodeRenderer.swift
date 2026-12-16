@@ -110,6 +110,32 @@ public enum RefinelTypography {
     }
 }
 
+/// Text wrapping mode shared by the renderer and inspector editors.
+public enum RefinelTextWrap: String, Sendable {
+    case wrap
+    case nowrap
+    case ellipsis
+
+    public static func resolve(_ value: ResolvedPropValue?) -> RefinelTextWrap {
+        switch value {
+        case .keyword(let raw), .string(let raw):
+            return resolveKeyword(raw)
+        case .bool(let enabled):
+            return enabled ? .wrap : .nowrap
+        default:
+            return .wrap
+        }
+    }
+
+    public static func resolveKeyword(_ raw: String?) -> RefinelTextWrap {
+        switch RefinelTypography.normalizeKeyword(raw)?.lowercased() {
+        case "nowrap": return .nowrap
+        case "ellipsis": return .ellipsis
+        default: return .wrap
+        }
+    }
+}
+
 /// Abstract `:icon/<name>` to native SF Symbols mapper (zero bundled icon asset files).
 public enum RefinelIcons {
     public static let knownNames: [String] = [
@@ -354,6 +380,7 @@ public struct RefinelNodeRenderer: View {
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"])
+            let wrap = RefinelTextWrap.resolve(props["wrap"])
 
             let baseText = Group {
                 if let iconName {
@@ -389,7 +416,7 @@ public struct RefinelNodeRenderer: View {
             }
 
             optionalLeafBox(
-                baseText,
+                wrappedText(baseText, wrap: wrap),
                 padding: paddingVal,
                 margin: marginVal,
                 width: widthVal,
@@ -522,6 +549,25 @@ public struct RefinelNodeRenderer: View {
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
                 .id(node.id)
+        }
+    }
+
+    @ViewBuilder
+    private func wrappedText<Content: View>(
+        _ content: Content,
+        wrap: RefinelTextWrap
+    ) -> some View {
+        switch wrap {
+        case .wrap:
+            content
+        case .nowrap:
+            content
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        case .ellipsis:
+            content
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
     }
 

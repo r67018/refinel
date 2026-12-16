@@ -1274,3 +1274,51 @@ fn named_styles_apply_to_winui3_views() {
     assert!(xaml.contains("FontSize=\"18\""));
     assert!(xaml.contains("FontFamily=\"Georgia\""));
 }
+
+#[test]
+fn winui3_maps_text_wrap_modes_for_static_and_dynamic_text() {
+    let src = r##"(app WrapWinUi
+  (record Row (id :int) (title :string))
+  (screen Home
+    (state rows (list Row) [(Row :id 1 :title "Dynamic long label")])
+    (view
+      (vstack :id "root"
+        (text :id "wrapped" :value "Wrap this long label" :wrap :wrap)
+        (text :id "single" :value "No wrap" :wrap :nowrap)
+        (text :id "clamped" :value "Truncate this label" :wrap :ellipsis)
+        (text :id "legacy" :value "Bool alias" :wrap false)
+        (for :id "rows_loop" [row rows] :key (. row id)
+          (text :id "row_text" :value (. row title) :wrap :ellipsis))))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_winui3(&app).expect("compile");
+    let xaml = &bundle.files["HomePage.xaml"];
+    let cs = &bundle.files["HomePage.xaml.cs"];
+
+    let xaml_block = |id: &str| {
+        let needle = format!("<TextBlock x:Name=\"{id}\"");
+        let start = xaml
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing static TextBlock {id}"));
+        let end = xaml[start..].find("/>").expect("self closing TextBlock") + start;
+        &xaml[start..=end]
+    };
+
+    let wrapped = xaml_block("wrapped");
+    assert!(wrapped.contains("TextWrapping=\"Wrap\""));
+    assert!(!wrapped.contains("TextTrimming"));
+
+    let single = xaml_block("single");
+    assert!(single.contains("TextWrapping=\"NoWrap\""));
+    assert!(!single.contains("TextTrimming"));
+
+    let clamped = xaml_block("clamped");
+    assert!(clamped.contains("TextWrapping=\"NoWrap\""));
+    assert!(clamped.contains("TextTrimming=\"CharacterEllipsis\""));
+
+    let legacy = xaml_block("legacy");
+    assert!(legacy.contains("TextWrapping=\"NoWrap\""));
+
+    assert!(cs.contains("TextWrapping = TextWrapping.NoWrap,"));
+    assert!(cs.contains("TextTrimming = TextTrimming.CharacterEllipsis,"));
+}

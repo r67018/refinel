@@ -2016,6 +2016,21 @@ async fn run_deterministic_node_assistant(
         ));
     }
 
+    if let Some(wrap_intent) = detect_wrap_intent(&norm, &lower)
+        && node.kind == "text"
+    {
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "wrap".to_string(),
+            value: LiteralValue::Keyword(wrap_intent.keyword().to_string()),
+        });
+        descriptions.push(format!(
+            "{} の折り返しを{}に変更しました",
+            node.id,
+            wrap_display_name(wrap_intent)
+        ));
+    }
+
     if mentions_radius {
         let current = current_number_prop(node, "radius").unwrap_or(12.0);
         let next = extract_number_near(&norm, &["角丸", "丸み", "radius", "corner"])
@@ -2744,6 +2759,23 @@ async fn handle_property_edits(
         summary_parts.push(format!("{} :weight :{}", node.id, next_weight));
     }
 
+    // Text wrap detection
+    if let Some(wrap_intent) = detect_wrap_intent(norm, lower)
+        && let Some(node) = pick_target_node(ctx, norm, lower, &["text"])
+    {
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "wrap".to_string(),
+            value: LiteralValue::Keyword(wrap_intent.keyword().to_string()),
+        });
+        descriptions.push(format!(
+            "{} の折り返しを{}に変更しました",
+            node.id,
+            wrap_display_name(wrap_intent)
+        ));
+        summary_parts.push(format!("{} :wrap :{}", node.id, wrap_intent.keyword()));
+    }
+
     // Radius detection
     if mentions_radius
         && let Some(node) = pick_target_node(
@@ -3221,6 +3253,61 @@ fn detect_weight(norm: &str, lower: &str) -> Option<WeightIntent> {
     None
 }
 
+fn detect_wrap_intent(norm: &str, lower: &str) -> Option<refinel_core::TextWrap> {
+    use refinel_core::TextWrap;
+
+    let mentions_wrap = norm.contains("折り返")
+        || norm.contains("改行")
+        || norm.contains("1行")
+        || norm.contains("一行")
+        || norm.contains("省略")
+        || lower.contains("wrap")
+        || lower.contains("ellipsis")
+        || lower.contains("truncate");
+    if !mentions_wrap {
+        return None;
+    }
+    if norm.contains("省略")
+        || norm.contains("三点")
+        || lower.contains("ellipsis")
+        || lower.contains("truncate")
+    {
+        return Some(TextWrap::Ellipsis);
+    }
+    if norm.contains("折り返さない")
+        || norm.contains("折り返さず")
+        || norm.contains("折り返しなし")
+        || norm.contains("折り返し無し")
+        || norm.contains("改行しない")
+        || norm.contains("改行なし")
+        || norm.contains("1行")
+        || norm.contains("一行")
+        || lower.contains("nowrap")
+        || lower.contains("no wrap")
+        || lower.contains("no-wrap")
+        || lower.contains("single line")
+        || ((norm.contains("折り返し") || lower.contains("wrap"))
+            && (norm.contains("オフ") || lower.contains("off")))
+    {
+        return Some(TextWrap::NoWrap);
+    }
+    if norm.contains("折り返す")
+        || norm.contains("改行する")
+        || lower.contains("wrap")
+    {
+        return Some(TextWrap::Wrap);
+    }
+    None
+}
+
+fn wrap_display_name(wrap: refinel_core::TextWrap) -> &'static str {
+    match wrap {
+        refinel_core::TextWrap::Wrap => "折り返す",
+        refinel_core::TextWrap::NoWrap => "折り返さない",
+        refinel_core::TextWrap::Ellipsis => "省略",
+    }
+}
+
 fn step_weight(current: Option<&str>, delta: i32) -> &'static str {
     const WEIGHTS: &[&str] = &[
         "light", "regular", "medium", "semibold", "bold", "heavy", "black",
@@ -3641,5 +3728,36 @@ mod tests {
         assert!(node.contains("仕上げ確認"));
         assert!(node.contains("title"));
         assert!(node.contains("微調整"));
+    }
+
+    #[test]
+    fn wrap_intent_detection_handles_japanese_and_english() {
+        use refinel_core::TextWrap;
+
+        assert_eq!(
+            detect_wrap_intent("折り返さないで", "折り返さないで"),
+            Some(TextWrap::NoWrap)
+        );
+        assert_eq!(
+            detect_wrap_intent("折り返しをオフにして", "折り返しをオフにして"),
+            Some(TextWrap::NoWrap)
+        );
+        assert_eq!(
+            detect_wrap_intent("省略して表示して", "省略して表示して"),
+            Some(TextWrap::Ellipsis)
+        );
+        assert_eq!(
+            detect_wrap_intent("truncate with ellipsis", "truncate with ellipsis"),
+            Some(TextWrap::Ellipsis)
+        );
+        assert_eq!(
+            detect_wrap_intent("折り返す設定にして", "折り返す設定にして"),
+            Some(TextWrap::Wrap)
+        );
+        assert_eq!(
+            detect_wrap_intent("Wrap text", "wrap text"),
+            Some(TextWrap::Wrap)
+        );
+        assert_eq!(detect_wrap_intent("角丸を16に", "角丸を16に"), None);
     }
 }

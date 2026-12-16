@@ -7,7 +7,7 @@ use refinel_core::ast::{
 use refinel_core::sexpr::format_number;
 use refinel_core::{
     AlignAnchor, AxisAlign, CompileError, CompiledBundle, TargetCompiler, TargetId,
-    capability_supported_on, format_decimal, infer_expr_type, is_builtin_pure_fn,
+    TextWrap, capability_supported_on, format_decimal, infer_expr_type, is_builtin_pure_fn,
     stmt_contains_async_capability, verify_app_for_target,
 };
 use std::cell::Cell;
@@ -1354,6 +1354,7 @@ fn emit_view_node(
                             let _ = writeln!(out, "{pad}                textAlign = {text_align},");
                         }
                         let _ = writeln!(out, "{pad}            ),");
+                        emit_compose_text_wrap(out, node, &format!("{pad}            "));
                         let _ = writeln!(out, "{pad}        )");
                         let _ = writeln!(out, "{pad}    }}");
                     } else {
@@ -1369,6 +1370,7 @@ fn emit_view_node(
                             let _ = writeln!(out, "{pad}            textAlign = {text_align},");
                         }
                         let _ = writeln!(out, "{pad}        ),");
+                        emit_compose_text_wrap(out, node, &format!("{pad}        "));
                         let _ = writeln!(out, "{pad}    )");
                     }
                     let _ = writeln!(out, "{pad}}}");
@@ -1386,6 +1388,7 @@ fn emit_view_node(
                     let _ = writeln!(out, "{pad}        textAlign = {text_align},");
                 }
                 let _ = writeln!(out, "{pad}    ),");
+                emit_compose_text_wrap(out, node, &format!("{pad}    "));
                 let _ = writeln!(out, "{pad}    modifier = {modifier},");
                 let _ = writeln!(out, "{pad})");
             }
@@ -3108,6 +3111,24 @@ fn kotlin_text_align(kw: &str) -> &'static str {
         "leading" => "TextAlign.Start",
         "trailing" => "TextAlign.End",
         _ => "TextAlign.Center",
+    }
+}
+
+fn emit_compose_text_wrap(out: &mut String, node: &ViewNode, pad: &str) {
+    match TextWrap::from_node(node) {
+        TextWrap::Wrap => {}
+        TextWrap::NoWrap => {
+            let _ = writeln!(out, "{pad}softWrap = false,");
+            let _ = writeln!(out, "{pad}maxLines = 1,");
+        }
+        TextWrap::Ellipsis => {
+            let _ = writeln!(out, "{pad}softWrap = false,");
+            let _ = writeln!(out, "{pad}maxLines = 1,");
+            let _ = writeln!(
+                out,
+                "{pad}overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,"
+            );
+        }
     }
 }
 

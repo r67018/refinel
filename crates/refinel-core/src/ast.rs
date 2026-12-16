@@ -920,6 +920,63 @@ impl AlignAnchor {
     }
 }
 
+/// Text wrapping mode for `text` nodes.
+///
+/// `:wrap` is the default. `:nowrap` keeps the text on one line without
+/// truncation, and `:ellipsis` keeps it on one line and truncates with an
+/// ellipsis when constrained. Boolean values are accepted as a short form:
+/// `true` maps to `Wrap` and `false` maps to `NoWrap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextWrap {
+    Wrap,
+    NoWrap,
+    Ellipsis,
+}
+
+impl TextWrap {
+    pub const KEYWORDS: [&'static str; 3] = ["wrap", "nowrap", "ellipsis"];
+
+    pub fn from_keyword(raw: &str) -> Option<Self> {
+        match raw
+            .trim()
+            .trim_start_matches(':')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "wrap" => Some(Self::Wrap),
+            "nowrap" => Some(Self::NoWrap),
+            "ellipsis" => Some(Self::Ellipsis),
+            _ => None,
+        }
+    }
+
+    pub fn from_prop_value(value: &PropValue) -> Self {
+        match value {
+            PropValue::Literal(LiteralValue::Keyword(kw)) => {
+                Self::from_keyword(kw).unwrap_or(Self::Wrap)
+            }
+            PropValue::Literal(LiteralValue::Bool(true)) => Self::Wrap,
+            PropValue::Literal(LiteralValue::Bool(false)) => Self::NoWrap,
+            _ => Self::Wrap,
+        }
+    }
+
+    pub fn from_node(node: &ViewNode) -> Self {
+        node.prop("wrap")
+            .map(|prop| Self::from_prop_value(&prop.value))
+            .unwrap_or(Self::Wrap)
+    }
+
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Wrap => "wrap",
+            Self::NoWrap => "nowrap",
+            Self::Ellipsis => "ellipsis",
+        }
+    }
+}
+
 impl ViewKind {
     pub fn as_str(&self) -> &'static str {
         match self {

@@ -7,8 +7,8 @@ use refinel_core::ast::{
 use refinel_core::sexpr::format_number;
 use refinel_core::{
     AlignAnchor, AnimationLoop, AnimationSpec, AxisAlign, CompileError, CompiledBundle,
-    TargetCompiler, TargetId, capability_supported_on, infer_expr_type, is_builtin_pure_fn,
-    stmt_contains_async_capability, verify_app_for_target,
+    TargetCompiler, TargetId, TextWrap, capability_supported_on, infer_expr_type,
+    is_builtin_pure_fn, stmt_contains_async_capability, verify_app_for_target,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -1572,7 +1572,18 @@ fn emit_xaml_node(
                 let text_align = winui_text_align(align_kw);
                 text_attrs.push(format!("TextAlignment=\"{text_align}\""));
             }
-            text_attrs.push("TextWrapping=\"Wrap\"".to_string());
+            match TextWrap::from_node(node) {
+                TextWrap::Wrap => {
+                    text_attrs.push("TextWrapping=\"Wrap\"".to_string());
+                }
+                TextWrap::NoWrap => {
+                    text_attrs.push("TextWrapping=\"NoWrap\"".to_string());
+                }
+                TextWrap::Ellipsis => {
+                    text_attrs.push("TextWrapping=\"NoWrap\"".to_string());
+                    text_attrs.push("TextTrimming=\"CharacterEllipsis\"".to_string());
+                }
+            }
 
             if needs_border {
                 let container_name = format!("{x_name}_container");
@@ -2865,7 +2876,21 @@ fn emit_dynamic_node_into(
                     let text_align = winui_text_align(align_kw);
                     let _ = writeln!(out, "{pad}    TextAlignment = TextAlignment.{text_align},");
                 }
-                let _ = writeln!(out, "{pad}    TextWrapping = TextWrapping.Wrap,");
+                match TextWrap::from_node(node) {
+                    TextWrap::Wrap => {
+                        let _ = writeln!(out, "{pad}    TextWrapping = TextWrapping.Wrap,");
+                    }
+                    TextWrap::NoWrap => {
+                        let _ = writeln!(out, "{pad}    TextWrapping = TextWrapping.NoWrap,");
+                    }
+                    TextWrap::Ellipsis => {
+                        let _ = writeln!(out, "{pad}    TextWrapping = TextWrapping.NoWrap,");
+                        let _ = writeln!(
+                            out,
+                            "{pad}    TextTrimming = TextTrimming.CharacterEllipsis,"
+                        );
+                    }
+                }
                 if !needs_border && icon_opt.is_none() {
                     if let Some(p) = emit_csharp_dimension(
                         dctx.app,

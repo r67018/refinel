@@ -92,6 +92,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -385,6 +386,7 @@ fun RefinelNodeRenderer(
             val fontFamily = RefinelTypography.fontFamily(props["font"])
             val fg = colorValue(props["color"], isDark) ?: defaultForeground
             val alignKw = keywordValue(props["align"])
+            val wrap = textWrapSpec(props["wrap"])
             val style = TextStyle(
                 fontSize = sizeNum.sp,
                 fontWeight = fontWeight,
@@ -426,7 +428,13 @@ fun RefinelNodeRenderer(
                             tint = fg,
                             modifier = Modifier.size(sizeNum.dp),
                         )
-                        BasicText(text = textValue, style = style)
+                        BasicText(
+                            text = textValue,
+                            style = style,
+                            softWrap = wrap.softWrap,
+                            maxLines = wrap.maxLines,
+                            overflow = wrap.overflow,
+                        )
                     }
                 }
             } else {
@@ -434,6 +442,9 @@ fun RefinelNodeRenderer(
                     text = textValue,
                     style = style,
                     modifier = modifier,
+                    softWrap = wrap.softWrap,
+                    maxLines = wrap.maxLines,
+                    overflow = wrap.overflow,
                 )
             }
         }
@@ -771,6 +782,26 @@ private fun keywordValue(value: ResolvedPropValue?): String? = when (value) {
     is ResolvedPropValue.Keyword -> RefinelTypography.normalizeKeyword(value.value)
     is ResolvedPropValue.Str -> RefinelTypography.normalizeKeyword(value.value)
     else -> null
+}
+
+private data class RefinelTextWrapSpec(
+    val softWrap: Boolean,
+    val maxLines: Int,
+    val overflow: TextOverflow,
+)
+
+private fun textWrapSpec(value: ResolvedPropValue?): RefinelTextWrapSpec {
+    val keyword = when (value) {
+        is ResolvedPropValue.Keyword -> RefinelTypography.normalizeKeyword(value.value)
+        is ResolvedPropValue.Str -> RefinelTypography.normalizeKeyword(value.value)
+        is ResolvedPropValue.Bool -> if (value.value) "wrap" else "nowrap"
+        else -> null
+    }?.lowercase()
+    return when (keyword) {
+        "nowrap" -> RefinelTextWrapSpec(false, 1, TextOverflow.Clip)
+        "ellipsis" -> RefinelTextWrapSpec(false, 1, TextOverflow.Ellipsis)
+        else -> RefinelTextWrapSpec(true, Int.MAX_VALUE, TextOverflow.Clip)
+    }
 }
 
 private data class AlignAnchor(val horizontal: Int, val vertical: Int)

@@ -18,7 +18,7 @@ use refinel_core::ast::{AlignAnchor, AxisAlign, LiteralValue, TokenCategory};
 use refinel_core::{
     AnimationEasing, AnimationKeyframe, AnimationLoop, AnimationPreset, AnimationSpec, ColorPair,
     CubicBezier, MAX_KEYFRAMES, MAX_OFFSET_PX, PropProvenance, RenderNode, ResolvedProp,
-    ResolvedPropValue, RewriteOp, TokensSnapshot, format_keyframes, parse_keyframes,
+    ResolvedPropValue, RewriteOp, TextWrap, TokensSnapshot, format_keyframes, parse_keyframes,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1944,6 +1944,15 @@ fn render_literal_editor(
             is_set_or_live,
             &["leading", "center", "trailing"],
             theme,
+            callbacks,
+        ),
+        "wrap" => render_wrap_editor(
+            node,
+            prop_name,
+            effective,
+            theme,
+            motion,
+            card_inner_w,
             callbacks,
         ),
         _ => match effective {
@@ -4743,6 +4752,56 @@ fn render_keyword_pills(
     wrap.into_any_element()
 }
 
+fn render_wrap_editor(
+    node: &RenderNode,
+    prop_name: &str,
+    effective: &ResolvedPropValue,
+    theme: &ResolvedTheme,
+    motion: &mut MotionStore,
+    card_inner_w: f32,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let current = match TextWrap::from_resolved(Some(effective)) {
+        TextWrap::Wrap => 0,
+        TextWrap::NoWrap => 1,
+        TextWrap::Ellipsis => 2,
+    };
+    let font_size = (((card_inner_w - 6.0) / 3.0 - 6.0) / 6.0).clamp(9.5, 11.5);
+    let on_commit = Rc::clone(&callbacks.on_commit_ops);
+    let nid = editable_node_id(node).to_string();
+    let pname = prop_name.to_string();
+    widgets::segmented_control(
+        "wrap_mode",
+        &format!("wrap_mode:{}:{}", node.id, prop_name),
+        &["折り返す", "折り返さない", "省略"],
+        current,
+        card_inner_w,
+        29.0,
+        font_size,
+        false,
+        SegmentStyle::Accent,
+        theme,
+        motion,
+        move |idx, window, cx| {
+            let keyword = match idx {
+                1 => "nowrap",
+                2 => "ellipsis",
+                _ => "wrap",
+            };
+            on_commit(
+                vec![RewriteOp::SetNodePropLiteral {
+                    node_id: nid.clone(),
+                    prop: pname.clone(),
+                    value: LiteralValue::Keyword(keyword.to_string()),
+                }],
+                window,
+                cx,
+            );
+        },
+    )
+    .into_any_element()
+}
+
 fn render_align_editor(
     node: &RenderNode,
     prop_name: &str,
@@ -5406,6 +5465,9 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
                 "center".to_string()
             },
         },
+        "wrap" => ResolvedPropValue::Keyword {
+            value: "wrap".to_string(),
+        },
         "icon" => ResolvedPropValue::Icon {
             name: String::new(),
         },
@@ -5436,7 +5498,9 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
 
 fn standard_category_props(kind: &str, category: InspectorCategory) -> &'static [&'static str] {
     match (kind, category) {
-        ("text", InspectorCategory::Text) => &["value", "font", "weight", "size", "align", "icon"],
+        ("text", InspectorCategory::Text) => {
+            &["value", "font", "weight", "size", "align", "wrap", "icon"]
+        }
         ("button", InspectorCategory::Text) => &["label", "font", "weight", "size", "icon"],
         ("text-field", InspectorCategory::Text) => {
             &["placeholder", "font", "weight", "size", "align"]
@@ -5583,6 +5647,7 @@ fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
                 "整列"
             }
         }
+        "wrap" => "折り返し",
         "placeholder" => "プレースホルダ",
         "bind" => "入力データ",
         "label" => "ラベル",
@@ -5628,6 +5693,9 @@ fn keyword_display_label(keyword: &str) -> &str {
         "top-trailing" => "右上",
         "bottom-leading" => "左下",
         "bottom-trailing" => "右下",
+        "wrap" => "折り返す",
+        "nowrap" => "折り返さない",
+        "ellipsis" => "省略",
         _ => keyword,
     }
 }
@@ -5723,7 +5791,7 @@ mod tests {
             .collect();
         assert_eq!(
             text_slots,
-            vec!["font", "weight", "size", "align", "icon"]
+            vec!["font", "weight", "size", "align", "wrap", "icon"]
         );
 
         let color_slots = category_prop_slots(&node, InspectorCategory::Color);
@@ -5899,6 +5967,10 @@ mod tests {
         );
         assert_eq!(keyword_display_label("leading"), "左揃え");
         assert_eq!(keyword_display_label("top-trailing"), "右上");
+        assert_eq!(keyword_display_label("wrap"), "折り返す");
+        assert_eq!(keyword_display_label("nowrap"), "折り返さない");
+        assert_eq!(keyword_display_label("ellipsis"), "省略");
+        assert_eq!(prop_display_title("text", "wrap"), "折り返し");
     }
 
     #[test]
@@ -5957,7 +6029,7 @@ mod tests {
                 .collect();
         assert_eq!(
             icon_text_slots,
-            vec!["value", "font", "weight", "size", "align", "icon"]
+            vec!["value", "font", "weight", "size", "align", "wrap", "icon"]
         );
 
         let dynamic_button = sample_node(

@@ -583,6 +583,17 @@ final class RefinelDevKitTests: XCTestCase {
         XCTAssertEqual(resolvedFont, .custom(name: "Avenir Next", size: 22, weight: "bold"))
     }
 
+    func testTextWrapResolution() {
+        XCTAssertEqual(RefinelTextWrap.resolve(.keyword(value: "wrap")), .wrap)
+        XCTAssertEqual(RefinelTextWrap.resolve(.keyword(value: ":nowrap")), .nowrap)
+        XCTAssertEqual(RefinelTextWrap.resolve(.keyword(value: "ELLIPSIS")), .ellipsis)
+        XCTAssertEqual(RefinelTextWrap.resolve(.string(value: "nowrap")), .nowrap)
+        XCTAssertEqual(RefinelTextWrap.resolve(.bool(value: false)), .nowrap)
+        XCTAssertEqual(RefinelTextWrap.resolve(.bool(value: true)), .wrap)
+        XCTAssertEqual(RefinelTextWrap.resolve(.number(value: 1)), .wrap)
+        XCTAssertEqual(RefinelTextWrap.resolve(nil), .wrap)
+    }
+
     @MainActor
     func testClientUndoRedoAndComparisonModeActions() async {
         let client = RefinelDevClient()
