@@ -1,6 +1,10 @@
 use crate::protocol::{
     PreviewOverlay, SelectionState, ServerMessage, VariantProposalInput, VariantSnapshot,
 };
+use crate::storage::{
+    PersistedUndoHistory, StoragePaths, UNDO_HISTORY_SCHEMA_VERSION, UndoHistoryStore,
+    canonical_project_path, current_unix_ms,
+};
 use refinel_core::ast::{Screen, ValueType, ViewNode};
 use refinel_core::{
     CapabilityCallRecord, CapabilityHost, CompileError, CompilerRegistry, MockCapabilityHost,
@@ -23,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, oneshot};
+use tracing::warn;
 
 const BROADCAST_CAPACITY: usize = 256;
 const CAPABILITY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -252,20 +257,48 @@ pub struct DevSession {
     pending_capabilities: Mutex<HashMap<String, PendingCapability>>,
     next_request_id: AtomicU64,
     next_undo_group_id: AtomicU64,
+    history_store: Option<UndoHistoryStore>,
 }
 
 static TMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl DevSession {
     pub fn load_file(path: impl AsRef<Path>) -> Result<Arc<Self>, SessionError> {
+        Self::load_file_with_store(path, UndoHistoryStore::from_env())
+    }
+
+    pub fn load_file_with_storage(
+        path: impl AsRef<Path>,
+        storage_paths: &StoragePaths,
+    ) -> Result<Arc<Self>, SessionError> {
+        Self::load_file_with_store(path, Some(UndoHistoryStore::from_paths(storage_paths)))
+    }
+
+    fn load_file_with_store(
+        path: impl AsRef<Path>,
+        history_store: Option<UndoHistoryStore>,
+    ) -> Result<Arc<Self>, SessionError> {
         let path_buf = path.as_ref().to_path_buf();
         let source = std::fs::read_to_string(&path_buf)?;
-        Self::from_source(source, Some(path_buf))
+        Self::from_source_with_history_store(source, Some(path_buf), history_store)
     }
 
     pub fn from_source(
         source: String,
         source_path: Option<PathBuf>,
+    ) -> Result<Arc<Self>, SessionError> {
+        let history_store = if source_path.is_some() {
+            UndoHistoryStore::from_env()
+        } else {
+            None
+        };
+        Self::from_source_with_history_store(source, source_path, history_store)
+    }
+
+    fn from_source_with_history_store(
+        source: String,
+        source_path: Option<PathBuf>,
+        history_store: Option<UndoHistoryStore>,
     ) -> Result<Arc<Self>, SessionError> {
         let report = verify_source(&source);
         if !report.valid {
@@ -275,6 +308,11 @@ impl DevSession {
         let runtime = Runtime::new(app)?;
         let initial_cached = build_cached_view(&runtime);
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let history_store = history_store.filter(|_| source_path.is_some());
+        let (undo_stack, redo_stack) = match (&history_store, &source_path) {
+            (Some(store), Some(path)) => restore_undo_history(store, path, &source),
+            _ => (Vec::new(), Vec::new()),
+        };
 
         Ok(Arc::new(Self {
             source_path: source_path.clone(),
@@ -282,8 +320,8 @@ impl DevSession {
                 source_path,
                 source,
                 runtime,
-                undo_stack: Vec::new(),
-                redo_stack: Vec::new(),
+                undo_stack,
+                redo_stack,
                 comparison: None,
             }),
             registry: default_compiler_registry(),
@@ -300,6 +338,7 @@ impl DevSession {
             pending_capabilities: Mutex::new(HashMap::new()),
             next_request_id: AtomicU64::new(0),
             next_undo_group_id: AtomicU64::new(1),
+            history_store,
         }))
     }
 
@@ -468,6 +507,13 @@ impl DevSession {
         undo_group_id: Option<u64>,
     ) -> Result<Value, String> {
         crate::mcp::execute_local_tool_with_undo_group(self, name, arguments, undo_group_id).await
+    }
+
+    fn persist_history(&self, doc: &SessionDoc) {
+        let (Some(store), Some(path)) = (&self.history_store, &doc.source_path) else {
+            return;
+        };
+        save_undo_history(store, path, &doc.source, &doc.undo_stack, &doc.redo_stack);
     }
 
     pub async fn resync_state(
@@ -649,6 +695,7 @@ impl DevSession {
         }
         let prev_source = std::mem::replace(&mut doc.source, new_source);
         doc.record_undo(prev_source, undo_group_id);
+        self.persist_history(&doc);
         self.refresh_cached_view(&doc.runtime);
 
         let revision = diff.revision;
@@ -708,6 +755,7 @@ impl DevSession {
 
         let prev_source = std::mem::replace(&mut doc.source, disk_source);
         doc.record_undo(prev_source, None);
+        self.persist_history(&doc);
         self.refresh_cached_view(&doc.runtime);
 
         let snapshot = doc.runtime.snapshot();
@@ -787,6 +835,7 @@ impl DevSession {
         doc.undo_stack.pop();
         let prev_source = std::mem::replace(&mut doc.source, target_source);
         doc.redo_stack.push(prev_source);
+        self.persist_history(&doc);
         self.refresh_cached_view(&doc.runtime);
 
         let snapshot = doc.runtime.snapshot();
@@ -827,6 +876,7 @@ impl DevSession {
             source: prev_source,
             group_id: None,
         });
+        self.persist_history(&doc);
         self.refresh_cached_view(&doc.runtime);
 
         let snapshot = doc.runtime.snapshot();
@@ -1240,6 +1290,7 @@ impl DevSession {
         let prev_source = std::mem::replace(&mut doc.source, adopted_source);
         doc.record_undo(prev_source, None);
         doc.comparison = None;
+        self.persist_history(&doc);
         self.refresh_cached_view(&doc.runtime);
 
         let snapshot = doc.runtime.snapshot();
@@ -1722,6 +1773,124 @@ impl CapabilityHost for SessionCapabilityHost<'_> {
         args: &[RuntimeValue],
     ) -> Result<RuntimeValue, RuntimeError> {
         self.session.execute_capability(capability, args).await
+    }
+}
+
+fn restore_undo_history(
+    store: &UndoHistoryStore,
+    project_path: &Path,
+    current_source: &str,
+) -> (Vec<UndoEntry>, Vec<String>) {
+    let persisted = match store.load(project_path) {
+        Ok(Some(persisted)) => persisted,
+        Ok(None) => return (Vec::new(), Vec::new()),
+        Err(err) => {
+            warn!(
+                path = %project_path.display(),
+                error = %err,
+                "failed to restore undo history"
+            );
+            return (Vec::new(), Vec::new());
+        }
+    };
+    if persisted.current_source != current_source {
+        warn!(
+            path = %project_path.display(),
+            "discarding stale undo history because the project source changed"
+        );
+        if let Err(err) = store.delete(project_path) {
+            warn!(
+                path = %project_path.display(),
+                error = %err,
+                "failed to remove stale undo history"
+            );
+        }
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut had_invalid = false;
+    let undo_stack = persisted
+        .undo_stack
+        .into_iter()
+        .filter_map(|source| {
+            if verify_source(&source).valid {
+                Some(UndoEntry {
+                    source,
+                    group_id: None,
+                })
+            } else {
+                had_invalid = true;
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let redo_stack = persisted
+        .redo_stack
+        .into_iter()
+        .filter_map(|source| {
+            if verify_source(&source).valid {
+                Some(source)
+            } else {
+                had_invalid = true;
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+
+    if had_invalid {
+        warn!(
+            path = %project_path.display(),
+            "discarded invalid undo history entries"
+        );
+    }
+    if had_invalid || (undo_stack.is_empty() && redo_stack.is_empty()) {
+        save_undo_history(
+            store,
+            project_path,
+            current_source,
+            &undo_stack,
+            &redo_stack,
+        );
+    }
+    (undo_stack, redo_stack)
+}
+
+fn save_undo_history(
+    store: &UndoHistoryStore,
+    project_path: &Path,
+    current_source: &str,
+    undo_stack: &[UndoEntry],
+    redo_stack: &[String],
+) {
+    if undo_stack.is_empty() && redo_stack.is_empty() {
+        if let Err(err) = store.delete(project_path) {
+            warn!(
+                path = %project_path.display(),
+                error = %err,
+                "failed to remove empty undo history"
+            );
+        }
+        return;
+    }
+    let persisted = PersistedUndoHistory {
+        schema_version: UNDO_HISTORY_SCHEMA_VERSION,
+        project_path: canonical_project_path(project_path)
+            .to_string_lossy()
+            .into_owned(),
+        updated_at_unix_ms: current_unix_ms(),
+        current_source: current_source.to_string(),
+        undo_stack: undo_stack
+            .iter()
+            .map(|entry| entry.source.clone())
+            .collect(),
+        redo_stack: redo_stack.to_vec(),
+    };
+    if let Err(err) = store.save(project_path, &persisted) {
+        warn!(
+            path = %project_path.display(),
+            error = %err,
+            "failed to persist undo history"
+        );
     }
 }
 
