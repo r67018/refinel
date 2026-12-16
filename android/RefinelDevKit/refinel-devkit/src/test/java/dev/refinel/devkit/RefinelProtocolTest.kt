@@ -435,6 +435,7 @@ class RefinelProtocolTest {
 
         val clientMessages: List<ClientMessage> = listOf(
             ClientMessage.InvokeAction("increment"),
+            ClientMessage.InvokeEvent("tap", "press_btn"),
             ClientMessage.SetState("input-text", RuntimeValue.StringVal("hello")),
             ClientMessage.SelectNode("copy_btn", "bg", null),
             ClientMessage.CommitEdit(listOf(RewriteOp.ToggleStackAxis("home"))),
@@ -455,6 +456,13 @@ class RefinelProtocolTest {
             val decoded = RefinelJson.decodeFromString<ClientMessage>(encoded)
             assertEquals(msg, decoded)
         }
+
+        val invokeEventObj: JsonObject = RefinelJson.parseToJsonElement(
+            RefinelJson.encodeToString<ClientMessage>(ClientMessage.InvokeEvent("tap", "press_btn"))
+        ).jsonObject
+        assertEquals("invoke_event", invokeEventObj["type"]?.jsonPrimitive?.content)
+        assertEquals("tap", invokeEventObj["event"]?.jsonPrimitive?.content)
+        assertEquals("press_btn", invokeEventObj["source_id"]?.jsonPrimitive?.content)
 
         val commitObj: JsonObject = RefinelJson.parseToJsonElement(
             RefinelJson.encodeToString<ClientMessage>(ClientMessage.CommitEdit(listOf(RewriteOp.ToggleStackAxis("home"))))
@@ -787,6 +795,40 @@ class RefinelProtocolTest {
         )
     }
 
+    @Test
+    fun diffAnimationsAdvanceReplayTokensAndResetOnSnapshot() = runTest {
+        val legacyDiff = RefinelJson.decodeFromString<RenderDiff>(
+            """{"revision":1,"state_changes":{},"tokens_changed":false,"tokens":null,"node_patches":[],"full_tree":null}"""
+        )
+        assertTrue(legacyDiff.animations.isEmpty())
+
+        val sent = mutableListOf<ClientMessage>()
+        val client = RefinelDevClient(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            outgoingMessageHandler = { sent.add(it) },
+        )
+        val snap = sampleSnapshot(count = 1)
+        client.handleServerMessage(ServerMessage.Snapshot(snap, "(app ...)"))
+        client.handleServerMessage(
+            ServerMessage.Diff(RenderDiff(revision = 2, animations = listOf("card", "card", "row_btn")))
+        )
+        assertEquals(2, client.state.value.animationReplayTokens["card"])
+        assertEquals(1, client.state.value.animationReplayTokens["row_btn"])
+        assertEquals(
+            2,
+            client.state.value.animationReplayToken(RenderNode(id = "card", kind = "box")),
+        )
+        assertEquals(
+            1,
+            client.state.value.animationReplayToken(
+                RenderNode(id = "row_btn#1", kind = "button", sourceId = "row_btn")
+            ),
+        )
+
+        client.handleServerMessage(ServerMessage.Snapshot(snap, "(app ...)"))
+        assertTrue(client.state.value.animationReplayTokens.isEmpty())
+    }
+
     private fun sampleSnapshot(count: Long): RuntimeSnapshot {
         val tokens = TokensSnapshot(
             colors = listOf(
@@ -840,4 +882,44 @@ class RefinelProtocolTest {
             revision = 1,
         )
     }
+    @Test
+    fun invokeEventAndDeclarativeTriggerLookupRespectPreviewOverrides() = runTest {
+        val sent = mutableListOf<ClientMessage>()
+        val client = RefinelDevClient(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            outgoingMessageHandler = { sent.add(it) },
+        )
+        val tree = RenderNode(
+            id = "home",
+            kind = "vstack",
+            children = listOf(
+                RenderNode(
+                    id = "card",
+                    kind = "box",
+                    props = listOf(
+                        ResolvedProp(
+                            name = "animate-on",
+                            value = ResolvedPropValue.Keyword("tap/press_btn"),
+                            provenance = PropProvenance.Literal(":tap/press_btn"),
+                        )
+                    ),
+                )
+            ),
+        )
+        val snapshot = RuntimeSnapshot(
+            appName = "TriggerApp",
+            screen = "Home",
+            tokens = TokensSnapshot(),
+            capabilities = emptyList(),
+            state = emptyMap(),
+            tree = tree,
+            revision = 1,
+        )
+        client.handleServerMessage(ServerMessage.Snapshot(snapshot, "(app TriggerApp ...)"))
+        assertTrue(client.state.value.hasAnimationTrigger("tap", "press_btn"))
+        assertFalse(client.state.value.hasAnimationTrigger("submit", "press_btn"))
+        client.invokeEvent("tap", "press_btn")
+        assertEquals(ClientMessage.InvokeEvent("tap", "press_btn"), sent.last())
+    }
+
 }

@@ -201,6 +201,7 @@ fn stmt_needs_logic_support(stmt: &Stmt) -> bool {
         Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
             expr_needs_logic_support(value)
         }
+        Stmt::Animate { .. } => false,
         Stmt::If {
             cond,
             then_branch,
@@ -645,6 +646,11 @@ pub enum Stmt {
         expr: Expr,
         span: Span,
     },
+    Animate {
+        node_id: String,
+        node_id_span: Span,
+        span: Span,
+    },
     If {
         cond: Expr,
         then_branch: Box<Stmt>,
@@ -670,6 +676,7 @@ impl Stmt {
             Stmt::Do { span, .. }
             | Stmt::Set { span, .. }
             | Stmt::Await { span, .. }
+            | Stmt::Animate { span, .. }
             | Stmt::If { span, .. }
             | Stmt::Let { span, .. }
             | Stmt::Match { span, .. } => *span,
@@ -691,7 +698,25 @@ impl Stmt {
             }
             Stmt::Let { body, .. } => body.contains_await(),
             Stmt::Match { arms, .. } => arms.iter().any(|arm| arm.body.contains_await()),
-            Stmt::Set { .. } | Stmt::Expr(_) => false,
+            Stmt::Set { .. } | Stmt::Animate { .. } | Stmt::Expr(_) => false,
+        }
+    }
+
+    pub fn contains_animate(&self) -> bool {
+        match self {
+            Stmt::Animate { .. } => true,
+            Stmt::Do { stmts, .. } => stmts.iter().any(Stmt::contains_animate),
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                then_branch.contains_animate()
+                    || else_branch.as_deref().is_some_and(Stmt::contains_animate)
+            }
+            Stmt::Let { body, .. } => body.contains_animate(),
+            Stmt::Match { arms, .. } => arms.iter().any(|arm| arm.body.contains_animate()),
+            Stmt::Set { .. } | Stmt::Await { .. } | Stmt::Expr(_) => false,
         }
     }
 }
@@ -920,6 +945,63 @@ impl AlignAnchor {
     }
 }
 
+/// Text wrapping mode for `text` nodes.
+///
+/// `:wrap` is the default. `:nowrap` keeps the text on one line without
+/// truncation, and `:ellipsis` keeps it on one line and truncates with an
+/// ellipsis when constrained. Boolean values are accepted as a short form:
+/// `true` maps to `Wrap` and `false` maps to `NoWrap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextWrap {
+    Wrap,
+    NoWrap,
+    Ellipsis,
+}
+
+impl TextWrap {
+    pub const KEYWORDS: [&'static str; 3] = ["wrap", "nowrap", "ellipsis"];
+
+    pub fn from_keyword(raw: &str) -> Option<Self> {
+        match raw
+            .trim()
+            .trim_start_matches(':')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "wrap" => Some(Self::Wrap),
+            "nowrap" => Some(Self::NoWrap),
+            "ellipsis" => Some(Self::Ellipsis),
+            _ => None,
+        }
+    }
+
+    pub fn from_prop_value(value: &PropValue) -> Self {
+        match value {
+            PropValue::Literal(LiteralValue::Keyword(kw)) => {
+                Self::from_keyword(kw).unwrap_or(Self::Wrap)
+            }
+            PropValue::Literal(LiteralValue::Bool(true)) => Self::Wrap,
+            PropValue::Literal(LiteralValue::Bool(false)) => Self::NoWrap,
+            _ => Self::Wrap,
+        }
+    }
+
+    pub fn from_node(node: &ViewNode) -> Self {
+        node.prop("wrap")
+            .map(|prop| Self::from_prop_value(&prop.value))
+            .unwrap_or(Self::Wrap)
+    }
+
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Wrap => "wrap",
+            Self::NoWrap => "nowrap",
+            Self::Ellipsis => "ellipsis",
+        }
+    }
+}
+
 impl ViewKind {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -1085,6 +1167,70 @@ impl ViewNode {
     pub fn prop(&self, name: &str) -> Option<&PropEntry> {
         self.props.iter().find(|p| p.name == name)
     }
+
+    pub fn animate_on(&self) -> Option<(&str, &str)> {
+        let prop = self.prop("animate-on")?;
+        match &prop.value {
+            PropValue::Literal(LiteralValue::Keyword(raw)) => {
+                parse_animation_trigger_keyword(raw)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn parse_animation_trigger_keyword(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim().trim_start_matches(':');
+    let (event, source_id) = trimmed.split_once('/')?;
+    let event = event.trim();
+    let source_id = source_id.trim();
+    if event.is_empty() || source_id.is_empty() {
+        return None;
+    }
+    Some((event, source_id))
+}
+
+pub fn collect_animation_trigger_targets(
+    node: &ViewNode,
+    event: &str,
+    source_id: &str,
+) -> Vec<String> {
+    fn visit(
+        node: &ViewNode,
+        event: &str,
+        source_id: &str,
+        out: &mut Vec<String>,
+    ) {
+        if let Some(id) = node.id.as_deref()
+            && node.animate_on() == Some((event, source_id))
+        {
+            out.push(id.to_string());
+        }
+        for child in &node.children {
+            visit(child, event, source_id, out);
+        }
+    }
+    let mut out = Vec::new();
+    visit(node, event, source_id, &mut out);
+    out
+}
+
+pub fn view_has_animation_trigger(node: &ViewNode) -> bool {
+    node.animate_on().is_some()
+        || node.children.iter().any(view_has_animation_trigger)
+}
+
+pub fn view_has_animation_trigger_event(node: &ViewNode, event: &str) -> bool {
+    node.animate_on()
+        .is_some_and(|(trigger_event, _)| trigger_event == event)
+        || node
+            .children
+            .iter()
+            .any(|child| view_has_animation_trigger_event(child, event))
+}
+
+pub fn screen_has_animation_trigger(screen: &Screen) -> bool {
+    view_has_animation_trigger(&screen.view)
 }
 
 pub fn parse_app(source: &str) -> Result<App, ParseError> {
@@ -2275,6 +2421,34 @@ fn parse_stmt(source: &str, expr: &SExpr) -> Result<Stmt, ParseError> {
                 let inner = parse_expr(source, &items[1])?;
                 return Ok(Stmt::Await {
                     expr: inner,
+                    span: expr.span,
+                });
+            }
+            "animate" => {
+                if items.len() != 2 {
+                    return Err(ParseError::ast(
+                        source,
+                        "animate must have form (animate \"<node-id>\")",
+                        expr.span,
+                    ));
+                }
+                let node_id = items[1].as_str().ok_or_else(|| {
+                    ParseError::ast(
+                        source,
+                        "animate node id must be a string literal",
+                        items[1].span,
+                    )
+                })?;
+                if node_id.trim().is_empty() {
+                    return Err(ParseError::ast(
+                        source,
+                        "animate node id cannot be empty",
+                        items[1].span,
+                    ));
+                }
+                return Ok(Stmt::Animate {
+                    node_id: node_id.to_string(),
+                    node_id_span: items[1].span,
                     span: expr.span,
                 });
             }

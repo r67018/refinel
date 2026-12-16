@@ -1,6 +1,6 @@
 # refinel
 
-Direct-editable app development platform built around a single OS-agnostic S-expression intermediate representation. One `.rfl` file serves as the AI editing target via MCP, the direct-edit writeback target from desktop developer tools, and the AOT compilation source for zero-dependency native and Web apps.
+Direct-editable app development platform built around a single OS-agnostic S-expression intermediate representation. One `.rfl` file serves as the canonical source written by structured AI editing tools and desktop developer tools, and as the AOT compilation source for zero-dependency native and Web apps.
 
 ## Repository Layout
 
@@ -60,9 +60,10 @@ Key GPUI Studio capabilities:
 - Inspect via a draggable floating popover beside the selected element, switchable to an inset side panel docked inside the window without changing the window size
 - Search and place from the bundled Lucide icon catalog (1,848 icons with Japanese keyword search) and design motion in the 動き tab: start from a preset, convert it into editable keyframes, drag the easing curve, tune timing and loop, and replay or pause the live preview
 - Edit typography and colors live at 60fps across preset and custom OS fonts, weights, sizes, abstract `:icon/*` icons, and theme tokens showing active `Light`/`Dark` mode and affected usage count
+- Set text wrapping per text element from the Inspector or with `:wrap` (`:wrap`, `:nowrap`, or `:ellipsis`); Studio, live runtimes, and all compiled targets honor the setting
 - Edit layouts visually: drag on-canvas container `:padding` and `:gap` handles, toggle `vstack` and `hstack` axes, and drag-and-drop nodes to reorder or move across stacks with safety checks
 - Stream live `PreviewPatch` updates at 60fps to connected iOS and Android devices while holding a drag lock that defers concurrent AI edits until release
-- Open the In-App AI Chat panel in the right-hand sidebar, where Inspector editing and chat share tabs, or switch it to a floating popover; apply natural-language design edits, generate comparison variants, verify, or compile directly on the shared `DevSession` and unified `Cmd+Z` / `Cmd+Shift+Z` Undo/Redo stack
+- Keep the In-App AI Chat panel open in the right-hand sidebar, where Inspector editing and chat share tabs, or switch it to a floating popover; apply natural-language design edits, generate comparison variants, verify, or compile directly on the shared `DevSession` and unified `Cmd+Z` / `Cmd+Shift+Z` Undo/Redo stack
 - Interact with AI-proposed variants side-by-side in Comparison Mode with synced shared state and one-click adoption
 - When launched through `scripts/dev-studio.sh`, press `Cmd+R` or `Ctrl+R` to rebuild `refinel-cli` and restart Studio; a failed build keeps the current Studio running and shows a failure notice in Studio
 
@@ -166,18 +167,55 @@ For custom motion, use `:animate :custom` with up to eight keyframes and an opti
 
 Keyframe times are percentages (`0%` to `100%`), opacity is `0`–`100`, and `x`/`y` are pixel offsets. Easing applies between each pair of keyframes. Studio's 動き tab converts the selected preset into editable keyframes when choosing カスタム, previews changes live, and exposes replay and pause controls; the same evaluation is used by the SwiftUI and Android live runtime previews and all five compiled targets.
 
+Actions can replay the `:animate` timeline of any animated node with `(animate "<node-id>")`. The statement replays all currently rendered instances of that node, including items inside `for` loops, after state updates are applied. This works in live preview on Studio and connected mobile runtimes and in all five compiled targets:
+
+```lisp
+(action press []
+  (do
+    (set! count (+ count 1))
+    (animate "card")))
+```
+
+The target node must define `:animate`; referencing an unknown node or a node without an animation fails verification.
+
+Declarative triggers replay an animated node from a button press or text-field submission. Put `:animate-on` on the animated node with `:tap/<button-id>` or `:submit/<text-field-id>` matching the source control's `:id`. A triggered animation stays at its final resting frame on appearance and replays each time the event fires; the source control can still have its own `:on-tap` or `:on-submit` action. Studio's 動き tab exposes them under トリガー with a separate event selector and a searchable target dropdown that selects the target control's node ID.
+
+```lisp
+(box :id "card"
+  :animate :pulse
+  :animate-on :tap/press_btn)
+
+(button :id "press_btn" :label "Press")
+```
+
 ## MCP Tools
+
+AI editing tools read and write a structured JSON document instead of raw `.rfl` source. The server validates every edit and renders canonical S-expressions for only the changed nodes or declarations, so brackets, escaping, and indentation are never authored by the model. Legacy `sexpr` fields on `replace_screen` and `propose_variants` remain accepted for older MCP clients.
 
 | Tool | Purpose |
 | --- | --- |
+| `get_document` | Read the semantic app document: capabilities, tokens, styles, records, enums, functions, screens, states, actions, and structured view trees |
 | `get_source` | Read current `.rfl` source, file path, tokens with usage counts, capabilities, and revision |
 | `get_selection` | Read selected node ID, resolved props, provenance, and user AI note |
 | `get_state` | Read live runtime state, active screen, mock mode, connected clients, undo/redo availability, and capability history |
-| `update_node` | Update literals, preset or custom fonts, `:icon/*` refs, token bindings, token definitions, `toggle_stack_axis`, `move_node`, or batch rewrite ops with optional `expected_revision` and drag-lock coordination |
-| `replace_screen` | Replace a screen or full app definition after verification while preserving compatible state and respecting drag lock |
+| `update_node` | Update node properties with structured values, expressions, action calls, token bindings, token definitions, `toggle_stack_axis`, or `move_node` |
+| `insert_node` | Insert a structured node tree into a container at an index |
+| `replace_node` | Replace an existing node in place with a structured node tree |
+| `remove_node` | Remove a view node from a container |
+| `replace_screen` | Create or replace a screen from a structured screen object containing its states, functions, actions, and view tree |
+| `remove_screen` | Remove a screen while keeping at least one screen |
+| `set_capabilities` | Replace the app capability declarations |
+| `upsert_token` / `remove_token` | Create, update, or remove color, space, and radius tokens |
+| `upsert_style` / `remove_style` | Create, replace, or remove named styles |
+| `upsert_record` / `remove_record` | Create, replace, or remove record type declarations |
+| `upsert_enum` / `remove_enum` | Create, replace, or remove enum declarations |
+| `upsert_function` / `remove_function` | Create, replace, or remove app-level or screen-level pure functions |
+| `upsert_state` / `remove_state` | Create, replace, or remove screen state declarations |
+| `upsert_action` / `remove_action` | Create, replace, or remove screen actions with structured statement bodies |
+| `rename_app` | Rename the app identifier |
 | `verify` | Run syntax, unique node ID, abstract icon, token, capability, optional target capability compatibility, and type checks |
 | `compile` | Emit zero-dependency source files for `swiftui`, `web`, `compose`, `winui3`, or `gtk4` with no dev runtime or interpreter dependency |
-| `propose_variants` | Propose verified UI variants for live side-by-side comparison with shared state sync |
+| `propose_variants` | Propose verified structured screen variants for live side-by-side comparison with shared state sync |
 
 ## Verification Commands
 

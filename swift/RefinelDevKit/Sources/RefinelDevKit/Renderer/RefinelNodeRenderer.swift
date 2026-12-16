@@ -110,6 +110,52 @@ public enum RefinelTypography {
     }
 }
 
+/// Text wrapping mode shared by the renderer and inspector editors.
+public enum RefinelTextWrap: String, Sendable {
+    case wrap
+    case nowrap
+    case ellipsis
+
+    public static func resolve(_ value: ResolvedPropValue?) -> RefinelTextWrap {
+        switch value {
+        case .keyword(let raw), .string(let raw):
+            return resolveKeyword(raw)
+        case .bool(let enabled):
+            return enabled ? .wrap : .nowrap
+        default:
+            return .wrap
+        }
+    }
+
+    public static func resolveKeyword(_ raw: String?) -> RefinelTextWrap {
+        switch RefinelTypography.normalizeKeyword(raw)?.lowercased() {
+        case "nowrap": return .nowrap
+        case "ellipsis": return .ellipsis
+        default: return .wrap
+        }
+    }
+}
+
+private struct RefinelTextWrapModifier: ViewModifier {
+    let wrap: RefinelTextWrap
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        switch wrap {
+        case .wrap:
+            content
+        case .nowrap:
+            content
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        case .ellipsis:
+            content
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+}
+
 /// Abstract `:icon/<name>` to native SF Symbols mapper (zero bundled icon asset files).
 public enum RefinelIcons {
     public static let knownNames: [String] = [
@@ -278,9 +324,19 @@ public struct RefinelNodeRenderer: View {
             }
         } else {
             #if os(iOS)
-            renderedBody(props: resolvedProps).modifier(RefinelNodeMotion(props: resolvedProps))
+            renderedBody(props: resolvedProps).modifier(
+                RefinelNodeMotion(
+                    props: resolvedProps,
+                    replayToken: client.animationReplayToken(for: node)
+                )
+            )
             #else
-            renderedBody(props: resolvedProps).modifier(RefinelNodeMotion(props: resolvedProps))
+            renderedBody(props: resolvedProps).modifier(
+                RefinelNodeMotion(
+                    props: resolvedProps,
+                    replayToken: client.animationReplayToken(for: node)
+                )
+            )
                 .background {
                     if allowEditing {
                         GeometryReader { proxy in
@@ -354,6 +410,10 @@ public struct RefinelNodeRenderer: View {
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"])
+            let borderVal = numberValue(props["border"])
+            let borderColor = colorValue(props["border-color"])
+            let shadowVal = numberValue(props["shadow"])
+            let wrap = RefinelTextWrap.resolve(props["wrap"])
 
             let baseText = Group {
                 if let iconName {
@@ -389,13 +449,16 @@ public struct RefinelNodeRenderer: View {
             }
 
             optionalLeafBox(
-                baseText,
+                baseText.modifier(RefinelTextWrapModifier(wrap: wrap)),
                 padding: paddingVal,
                 margin: marginVal,
                 width: widthVal,
                 height: heightVal,
                 bg: bgColor,
                 radius: radiusVal,
+                borderWidth: borderVal,
+                borderColor: borderColor,
+                shadow: shadowVal,
                 isRoot: isRoot
             )
             .refinelEditSelection(
@@ -410,6 +473,7 @@ public struct RefinelNodeRenderer: View {
             .id(node.id)
 
         case "button":
+            let sourceID = node.sourceId ?? node.id
             let labelText = stringValue(props["label"]) ?? ""
             let iconName = iconValue(props["icon"])
             let size = numberValue(props["size"]) ?? 16
@@ -426,6 +490,9 @@ public struct RefinelNodeRenderer: View {
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"]) ?? 0
+            let borderVal = numberValue(props["border"])
+            let borderColor = colorValue(props["border-color"])
+            let shadowVal = numberValue(props["shadow"])
             let action = actionValue(props["on-tap"])
 
             Button {
@@ -438,6 +505,9 @@ public struct RefinelNodeRenderer: View {
                 if let action {
                     triggerAction(action.name, args: action.args)
                 }
+                if client.hasAnimationTrigger(event: "tap", sourceId: sourceID) {
+                    triggerAnimationEvent(event: "tap", sourceId: sourceID)
+                }
             } label: {
                 buttonLabelView(
                     labelText: labelText,
@@ -449,13 +519,17 @@ public struct RefinelNodeRenderer: View {
                     width: widthVal,
                     height: heightVal,
                     bgColor: bgColor,
-                    radius: radiusVal
+                    radius: radiusVal,
+                    borderWidth: borderVal,
+                    borderColor: borderColor,
+                    shadow: shadowVal
                 )
             }
             .buttonStyle(.plain)
             .id(node.id)
 
         case "text-field":
+            let sourceID = node.sourceId ?? node.id
             let placeholder = stringValue(props["placeholder"]) ?? ""
             let bound = stateBindValue(props["bind"])
             let size = numberValue(props["size"]) ?? 16
@@ -473,7 +547,21 @@ public struct RefinelNodeRenderer: View {
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"])
+            let borderVal = numberValue(props["border"])
+            let borderColor = colorValue(props["border-color"])
+            let shadowVal = numberValue(props["shadow"])
             let submitAction = actionValue(props["on-submit"])
+            let hasSubmitTrigger = client.hasAnimationTrigger(event: "submit", sourceId: sourceID)
+            let submitHandler: (() -> Void)? = (submitAction != nil || hasSubmitTrigger)
+                ? {
+                    if let action = submitAction {
+                        triggerAction(action.name, args: action.args)
+                    }
+                    if hasSubmitTrigger {
+                        triggerAnimationEvent(event: "submit", sourceId: sourceID)
+                    }
+                }
+                : nil
 
             RefinelTextFieldView(
                 nodeID: node.id,
@@ -489,6 +577,9 @@ public struct RefinelNodeRenderer: View {
                 height: heightVal,
                 bgColor: bgColor,
                 radius: radiusVal,
+                borderWidth: borderVal,
+                borderColor: borderColor,
+                shadow: shadowVal,
                 isRoot: isRoot,
                 isEditMode: isEditModeActive,
                 isSelected: isSelected,
@@ -496,11 +587,7 @@ public struct RefinelNodeRenderer: View {
                 onSetState: { name, value in
                     triggerSetState(name: name, value: value)
                 },
-                onSubmit: submitAction.map { action in
-                    {
-                        triggerAction(action.name, args: action.args)
-                    }
-                }
+                onSubmit: submitHandler
             )
             .id(node.id)
 
@@ -545,6 +632,10 @@ public struct RefinelNodeRenderer: View {
         }
     }
 
+    private func triggerAnimationEvent(event: String, sourceId: String) {
+        client.invokeEvent(event, sourceId: sourceId)
+    }
+
     private func triggerSetState(name: String, value: RuntimeValue) {
         if let onSetState {
             onSetState(name, value)
@@ -565,6 +656,9 @@ public struct RefinelNodeRenderer: View {
         let heightVal = numberValue(props["height"])
         let bgColor = colorValue(props["bg"])
         let radiusVal = numberValue(props["radius"]) ?? 0
+        let borderWidth = numberValue(props["border"]) ?? 0
+        let borderColor = colorValue(props["border-color"]) ?? Color.primary
+        let shadowVal = numberValue(props["shadow"])
 
         let padded = content.padding(paddingVal)
         let framed = applyContainerFrame(
@@ -582,11 +676,34 @@ public struct RefinelNodeRenderer: View {
                 backgrounded
             }
         }
-        let spaced = Group {
-            if marginVal > 0 {
-                decorated.padding(marginVal)
+        let shadowed = Group {
+            if let shadowVal, shadowVal > 0 {
+                decorated
+                    .shadow(
+                        color: Color.black.opacity(Double(min(max(shadowVal / 100, 0), 1))),
+                        radius: 12,
+                        x: 0,
+                        y: 4
+                    )
             } else {
                 decorated
+            }
+        }
+        let bordered = Group {
+            if borderWidth > 0 {
+                shadowed.overlay(
+                    RoundedRectangle(cornerRadius: radiusVal, style: .continuous)
+                        .strokeBorder(borderColor, lineWidth: borderWidth)
+                )
+            } else {
+                shadowed
+            }
+        }
+        let spaced = Group {
+            if marginVal > 0 {
+                bordered.padding(marginVal)
+            } else {
+                bordered
             }
         }
 
@@ -629,6 +746,9 @@ public struct RefinelNodeRenderer: View {
         height: CGFloat?,
         bg: Color?,
         radius: CGFloat?,
+        borderWidth: CGFloat?,
+        borderColor: Color?,
+        shadow: CGFloat?,
         isRoot: Bool
     ) -> some View {
         let step1 = Group {
@@ -661,10 +781,21 @@ public struct RefinelNodeRenderer: View {
                 step3
             }
         }
+        let shadowed = clipped.refinelElementShadow(shadow)
+        let bordered = Group {
+            if let borderWidth, borderWidth > 0 {
+                shadowed.overlay(
+                    RoundedRectangle(cornerRadius: radius ?? 0, style: .continuous)
+                        .strokeBorder(borderColor ?? Color.primary, lineWidth: borderWidth)
+                )
+            } else {
+                shadowed
+            }
+        }
         if let margin, margin > 0 {
-            clipped.padding(margin)
+            bordered.padding(margin)
         } else {
-            clipped
+            bordered
         }
     }
 
@@ -679,7 +810,10 @@ public struct RefinelNodeRenderer: View {
         width: CGFloat?,
         height: CGFloat?,
         bgColor: Color?,
-        radius: CGFloat
+        radius: CGFloat,
+        borderWidth: CGFloat?,
+        borderColor: Color?,
+        shadow: CGFloat?
     ) -> some View {
         let base = Group {
             if let iconName {
@@ -727,9 +861,21 @@ public struct RefinelNodeRenderer: View {
             }
         }
 
-        framed
+        let styled = framed
             .background(bgColor ?? Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .refinelElementShadow(shadow)
+        let bordered = Group {
+            if let borderWidth, borderWidth > 0 {
+                styled.overlay(
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .strokeBorder(borderColor ?? Color.primary, lineWidth: borderWidth)
+                )
+            } else {
+                styled
+            }
+        }
+        bordered
             .padding(margin ?? 0)
             .refinelEditSelection(
                 nodeID: node.id,
@@ -865,6 +1011,9 @@ private struct RefinelTextFieldView: View {
     let height: CGFloat?
     let bgColor: Color?
     let radius: CGFloat?
+    let borderWidth: CGFloat?
+    let borderColor: Color?
+    let shadow: CGFloat?
     let isRoot: Bool
     let isEditMode: Bool
     let isSelected: Bool
@@ -890,6 +1039,9 @@ private struct RefinelTextFieldView: View {
         height: CGFloat?,
         bgColor: Color?,
         radius: CGFloat?,
+        borderWidth: CGFloat?,
+        borderColor: Color?,
+        shadow: CGFloat?,
         isRoot: Bool,
         isEditMode: Bool,
         isSelected: Bool,
@@ -910,6 +1062,9 @@ private struct RefinelTextFieldView: View {
         self.height = height
         self.bgColor = bgColor
         self.radius = radius
+        self.borderWidth = borderWidth
+        self.borderColor = borderColor
+        self.shadow = shadow
         self.isRoot = isRoot
         self.isEditMode = isEditMode
         self.isSelected = isSelected
@@ -988,11 +1143,22 @@ private struct RefinelTextFieldView: View {
                 backgrounded
             }
         }
+        let shadowed = clipped.refinelElementShadow(shadow)
+        let bordered = Group {
+            if let borderWidth, borderWidth > 0 {
+                shadowed.overlay(
+                    RoundedRectangle(cornerRadius: radius ?? 0, style: .continuous)
+                        .strokeBorder(borderColor ?? Color.primary, lineWidth: borderWidth)
+                )
+            } else {
+                shadowed
+            }
+        }
         let spaced = Group {
             if let margin, margin > 0 {
-                clipped.padding(margin)
+                bordered.padding(margin)
             } else {
-                clipped
+                bordered
             }
         }
 
@@ -1038,6 +1204,20 @@ private struct RefinelTextFieldView: View {
                 }
             }
             #endif
+    }
+}
+
+// MARK: - Element Shadow
+
+private extension View {
+    @ViewBuilder
+    func refinelElementShadow(_ strength: CGFloat?) -> some View {
+        if let strength, strength > 0 {
+            let alpha = Double(min(max(strength / 100, 0), 1))
+            self.shadow(color: Color.black.opacity(alpha), radius: 12, x: 0, y: 4)
+        } else {
+            self
+        }
     }
 }
 
@@ -1173,19 +1353,24 @@ private struct EditSelectionModifier: ViewModifier {
 /// delay, and loop semantics as the reference runtime.
 struct RefinelNodeMotion: ViewModifier {
     let spec: RefinelAnimationSpec?
+    let replayToken: Int
+    let triggered: Bool
     @State private var startDate = Date()
     @State private var startedSpec: RefinelAnimationSpec?
     @State private var isFinished = false
     @State private var finishTask: Task<Void, Never>?
 
-    init(props: [String: ResolvedPropValue]) {
+    init(props: [String: ResolvedPropValue], replayToken: Int = 0) {
         self.spec = RefinelAnimationSpec(resolvedProps: props)
+        self.replayToken = replayToken
+        self.triggered = props["animate-on"] != nil
     }
 
     func body(content: Content) -> some View {
+        let idleTriggered = triggered && startedSpec != spec
         Group {
             if let spec {
-                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isFinished)) { context in
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isFinished || idleTriggered)) { context in
                     let frame = frame(for: spec, at: context.date)
                     content
                         .opacity(frame.opacity)
@@ -1195,8 +1380,13 @@ struct RefinelNodeMotion: ViewModifier {
                 content
             }
         }
-        .onAppear { restart(for: spec) }
+        .onAppear {
+            if !triggered || replayToken > 0 {
+                restart(for: spec)
+            }
+        }
         .onChange(of: spec) { _, newSpec in restart(for: newSpec) }
+        .onChange(of: replayToken) { _, _ in restart(for: spec) }
         .onDisappear {
             finishTask?.cancel()
             finishTask = nil
@@ -1210,6 +1400,9 @@ struct RefinelNodeMotion: ViewModifier {
                 ? spec.delayMs + max(spec.durationMs, 1.0)
                 : max(0.0, date.timeIntervalSince(startDate) * 1000.0)
         } else {
+            if triggered {
+                return spec.restingFrame
+            }
             elapsedMs = 0.0
         }
         return spec.evaluate(elapsedMs: elapsedMs)

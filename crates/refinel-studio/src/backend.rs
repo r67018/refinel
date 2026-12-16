@@ -1,4 +1,5 @@
 use crate::theme::ColorSchemePreference;
+use futures_util::{SinkExt, StreamExt};
 use refinel_core::ast::TokenCategory;
 use refinel_core::{
     ColorPair, PropProvenance, RenderDiff, RenderNode, ResolvedProp, ResolvedPropValue, RewriteOp,
@@ -10,7 +11,6 @@ use refinel_server::{
     NodeAiSnapshot, PreviewOverlay, SecretUpdate, ServerMessage, ToolExecutionRecord,
     VariantSnapshot,
 };
-use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -136,7 +136,6 @@ pub struct StudioClientState {
     pub ai_request_note: String,
     pub color_scheme_pref: ColorSchemePreference,
     pub mock_mode: bool,
-    pub chat_open: bool,
     pub chat_busy: bool,
     pub chat_messages: Vec<ChatMessage>,
     pub chat_streaming_text: String,
@@ -191,13 +190,12 @@ impl StudioClientState {
             is_option_held: false,
             presentation: InspectorPresentation::Popover,
             chat_presentation: InspectorPresentation::SidePanel,
-            right_dock_tab: RightDockTab::Edit,
+            right_dock_tab: RightDockTab::Chat,
             selected_node_id: None,
             selected_property: None,
             ai_request_note: String::new(),
             color_scheme_pref: ColorSchemePreference::System,
             mock_mode: false,
-            chat_open: false,
             chat_busy: false,
             chat_messages: Vec::new(),
             chat_streaming_text: String::new(),
@@ -243,9 +241,9 @@ impl StudioClientState {
         self.is_pinned_edit_mode = !self.is_pinned_edit_mode;
     }
 
-    /// True when the chat is open in the integrated right-hand dock.
+    /// True when the always-open chat occupies the integrated right-hand dock.
     pub fn chat_is_docked(&self) -> bool {
-        self.chat_open && self.chat_presentation == InspectorPresentation::SidePanel
+        self.chat_presentation == InspectorPresentation::SidePanel
     }
 
     /// True when the inspector occupies the integrated right-hand dock. While the chat is
@@ -392,18 +390,64 @@ impl StudioClientState {
                 index,
                 new_sexpr,
             },
+            RewriteOp::SetNodePropValue {
+                node_id,
+                prop,
+                value,
+            } => RewriteOp::SetNodePropValue {
+                node_id: self.resolve_editable_node_id(&node_id),
+                prop,
+                value,
+            },
+            RewriteOp::InsertNodeTree {
+                target_parent_id,
+                index,
+                node,
+            } => RewriteOp::InsertNodeTree {
+                target_parent_id: self.resolve_editable_node_id(&target_parent_id),
+                index,
+                node,
+            },
+            RewriteOp::ReplaceNodeTree { node_id, node } => RewriteOp::ReplaceNodeTree {
+                node_id: self.resolve_editable_node_id(&node_id),
+                node,
+            },
+            RewriteOp::RemoveNode { node_id } => RewriteOp::RemoveNode {
+                node_id: self.resolve_editable_node_id(&node_id),
+            },
             other @ (RewriteOp::UpdateColorToken { .. }
             | RewriteOp::UpdateNumberToken { .. }
             | RewriteOp::SetStylePropLiteral { .. }
             | RewriteOp::SetStylePropToken { .. }
             | RewriteOp::SetStylePropIcon { .. }
             | RewriteOp::RemoveStyleProp { .. }
-            | RewriteOp::ReplaceScreen { .. }) => other,
+            | RewriteOp::ReplaceScreen { .. }
+            | RewriteOp::UpsertScreen { .. }
+            | RewriteOp::RemoveScreen { .. }
+            | RewriteOp::SetCapabilities { .. }
+            | RewriteOp::UpsertColorToken { .. }
+            | RewriteOp::UpsertNumberToken { .. }
+            | RewriteOp::RemoveToken { .. }
+            | RewriteOp::UpsertStyle { .. }
+            | RewriteOp::RemoveStyle { .. }
+            | RewriteOp::UpsertRecord { .. }
+            | RewriteOp::RemoveRecord { .. }
+            | RewriteOp::UpsertEnum { .. }
+            | RewriteOp::RemoveEnum { .. }
+            | RewriteOp::UpsertFunction { .. }
+            | RewriteOp::RemoveFunction { .. }
+            | RewriteOp::UpsertState { .. }
+            | RewriteOp::RemoveState { .. }
+            | RewriteOp::UpsertAction { .. }
+            | RewriteOp::RemoveAction { .. }
+            | RewriteOp::SetAppName { .. }) => other,
         }
     }
 
     pub fn normalize_rewrite_ops(&self, ops: Vec<RewriteOp>) -> Vec<RewriteOp> {
-        ops.into_iter().map(|op| self.normalize_rewrite_op(op)).collect()
+        ops.into_iter()
+            .map(|op| self.normalize_rewrite_op(op))
+            .collect()
     }
 
     /// Returns the editable node IDs that should receive edits to `prop` on `node_id`.
@@ -667,12 +711,7 @@ impl StudioClientState {
         false
     }
 
-    pub fn set_live_node_override(
-        &mut self,
-        node_id: &str,
-        prop: &str,
-        value: ResolvedPropValue,
-    ) {
+    pub fn set_live_node_override(&mut self, node_id: &str, prop: &str, value: ResolvedPropValue) {
         if let Some(style_name) = style_target_name(node_id) {
             self.live_style_overrides
                 .entry(style_name.to_string())
@@ -863,8 +902,16 @@ impl StudioClientState {
         }
         let tokens = &self.snapshot.as_ref()?.tokens;
         match category {
-            TokenCategory::Space => tokens.spaces.iter().find(|s| s.name == name).map(|s| s.value),
-            TokenCategory::Radius => tokens.radii.iter().find(|r| r.name == name).map(|r| r.value),
+            TokenCategory::Space => tokens
+                .spaces
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.value),
+            TokenCategory::Radius => tokens
+                .radii
+                .iter()
+                .find(|r| r.name == name)
+                .map(|r| r.value),
             TokenCategory::Color => None,
         }
     }
@@ -1041,6 +1088,30 @@ impl StudioClientState {
         out
     }
 
+    pub fn has_animation_trigger(&self, event: &str, source_id: &str) -> bool {
+        fn matches_trigger(
+            node: &RenderNode,
+            expected: &str,
+            client: &StudioClientState,
+        ) -> bool {
+            let props = client.effective_props(node);
+            if let Some(ResolvedPropValue::Keyword { value }) = props.get("animate-on")
+                && value.trim().trim_start_matches(':') == expected
+            {
+                return true;
+            }
+            node.children
+                .iter()
+                .any(|child| matches_trigger(child, expected, client))
+        }
+
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return false;
+        };
+        let expected = format!("{event}/{source_id}");
+        matches_trigger(&snapshot.tree, &expected, self)
+    }
+
     /// Applies an incoming `ServerMessage`. Returns an optional immediate reply (`CapabilityResult`).
     pub fn apply_server_message(&mut self, msg: ServerMessage) -> Option<ClientMessage> {
         match msg {
@@ -1072,8 +1143,9 @@ impl StudioClientState {
             } => {
                 self.can_undo = can_undo;
                 self.can_redo = can_redo;
-                let should_clear =
-                    !diff.node_patches.is_empty() || diff.tokens_changed || diff.full_tree.is_some();
+                let should_clear = !diff.node_patches.is_empty()
+                    || diff.tokens_changed
+                    || diff.full_tree.is_some();
                 if let Some(ref mut current) = self.snapshot {
                     apply_diff_to_snapshot(current, diff);
                     if let Some(ref sel) = self.selected_node_id
@@ -1349,7 +1421,7 @@ fn is_boxed_list_item(node: &RenderNode) -> bool {
     node.props.iter().any(|prop| {
         matches!(
             prop.name.as_str(),
-            "bg" | "radius" | "width" | "height" | "padding"
+            "bg" | "border" | "border-color" | "radius" | "width" | "height" | "padding"
         )
     })
 }
@@ -1413,10 +1485,7 @@ fn apply_diff_to_snapshot(snapshot: &mut RuntimeSnapshot, diff: RenderDiff) {
     }
 }
 
-fn apply_node_patches(
-    node: &mut RenderNode,
-    patches: &HashMap<&str, &refinel_core::NodePatch>,
-) {
+fn apply_node_patches(node: &mut RenderNode, patches: &HashMap<&str, &refinel_core::NodePatch>) {
     if let Some(patch) = patches.get(node.id.as_str()) {
         node.props = patch.props.clone();
         node.active_branch = patch.active_branch;
@@ -1585,7 +1654,8 @@ impl StudioBackend {
 
                 rt.block_on(async move {
                     let _guard = session.register_client();
-                    let _ = event_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Connected));
+                    let _ =
+                        event_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Connected));
                     let _ = event_tx.send(BackendEvent::AiConfigUpdated(chat_engine.config()));
                     let _ = event_tx.send(BackendEvent::ChatStateUpdated(
                         chat_engine.current_snapshot(),
@@ -1607,7 +1677,10 @@ impl StudioBackend {
                                 break;
                             }
                             let cfg = cfg_rx.borrow().clone();
-                            if cfg_event_tx.send(BackendEvent::AiConfigUpdated(cfg)).is_err() {
+                            if cfg_event_tx
+                                .send(BackendEvent::AiConfigUpdated(cfg))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -1623,7 +1696,10 @@ impl StudioBackend {
                                 break;
                             }
                             let snap = chat_rx.borrow().clone();
-                            if chat_event_tx.send(BackendEvent::ChatStateUpdated(snap)).is_err() {
+                            if chat_event_tx
+                                .send(BackendEvent::ChatStateUpdated(snap))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -1638,7 +1714,10 @@ impl StudioBackend {
                                 break;
                             }
                             let snap = node_ai_rx.borrow().clone();
-                            if node_ai_event_tx.send(BackendEvent::NodeAiUpdated(snap)).is_err() {
+                            if node_ai_event_tx
+                                .send(BackendEvent::NodeAiUpdated(snap))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -1646,7 +1725,8 @@ impl StudioBackend {
 
                     // Deliver initial snapshot + variants + selection + active preview directly.
                     let mut broadcast_rx = session.subscribe();
-                    let (snapshot, source, can_undo, can_redo) = session.snapshot_with_history().await;
+                    let (snapshot, source, can_undo, can_redo) =
+                        session.snapshot_with_history().await;
                     let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
                         ServerMessage::Snapshot {
                             snapshot,
@@ -1688,14 +1768,14 @@ impl StudioBackend {
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                     let (snap, src, cu, cr) =
                                         session_sub.snapshot_with_history().await;
-                                    let _ = event_tx_sub.send(BackendEvent::ServerMessage(Box::new(
-                                        ServerMessage::Snapshot {
+                                    let _ = event_tx_sub.send(BackendEvent::ServerMessage(
+                                        Box::new(ServerMessage::Snapshot {
                                             snapshot: snap,
                                             source: src,
                                             can_undo: cu,
                                             can_redo: cr,
-                                        },
-                                    )));
+                                        }),
+                                    ));
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                             }
@@ -1705,7 +1785,8 @@ impl StudioBackend {
                     // Serialize state/edit operations on a single FIFO worker so `SetState`
                     // followed immediately by `InvokeAction` (e.g. typing then pressing Enter)
                     // always executes in strict send order without blocking `CapabilityResult`.
-                    let (work_tx, mut work_rx) = tokio_mpsc::unbounded_channel::<InProcessWorkItem>();
+                    let (work_tx, mut work_rx) =
+                        tokio_mpsc::unbounded_channel::<InProcessWorkItem>();
                     let worker_session = Arc::clone(&session);
                     let worker_event_tx = event_tx.clone();
                     let worker_shutdown = Arc::clone(&thread_shutdown);
@@ -1785,13 +1866,14 @@ impl StudioBackend {
                                     .save_and_set_config_with_secret(config, secret_update)
                                 {
                                     Ok(updated) => {
-                                        let _ = event_tx
-                                            .send(BackendEvent::AiConfigUpdated(updated));
+                                        let _ =
+                                            event_tx.send(BackendEvent::AiConfigUpdated(updated));
                                     }
                                     Err(err) => {
                                         let _ = event_tx.send(BackendEvent::Toast(err));
-                                        let _ = event_tx
-                                            .send(BackendEvent::AiConfigUpdated(chat_engine.config()));
+                                        let _ = event_tx.send(BackendEvent::AiConfigUpdated(
+                                            chat_engine.config(),
+                                        ));
                                     }
                                 }
                                 if let Some(tx) = ack {
@@ -2187,6 +2269,15 @@ async fn dispatch_in_process_message(
                 )));
             }
         }
+        ClientMessage::InvokeEvent { event, source_id } => {
+            if let Err(err) = session.invoke_event(&event, &source_id).await {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        }
         ClientMessage::SetState { name, value } => {
             if let Err(err) = session.set_state(&name, value).await {
                 let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
@@ -2256,7 +2347,10 @@ async fn dispatch_in_process_message(
             action,
             args,
         } => {
-            if let Err(err) = session.invoke_variant_action(&variant_id, &action, args).await {
+            if let Err(err) = session
+                .invoke_variant_action(&variant_id, &action, args)
+                .await
+            {
                 let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
                     ServerMessage::Error {
                         message: err.to_string(),
@@ -2337,28 +2431,23 @@ mod tests {
     #[test]
     fn right_dock_tabs_follow_integrated_panels() {
         let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
-        assert_eq!(client.active_right_dock_tab(false), None);
-
-        client.presentation = InspectorPresentation::SidePanel;
-        assert_eq!(client.active_right_dock_tab(false), None);
-        client.selected_node_id = Some("title".to_string());
-        assert_eq!(
-            client.active_right_dock_tab(false),
-            Some(RightDockTab::Edit)
-        );
-        assert!(!client.right_dock_has_tabs(false));
-
-        client.chat_open = true;
-        client.chat_presentation = InspectorPresentation::SidePanel;
-        assert!(client.right_dock_has_tabs(false));
-        assert_eq!(
-            client.active_right_dock_tab(false),
-            Some(RightDockTab::Edit)
-        );
-        client.right_dock_tab = RightDockTab::Chat;
         assert_eq!(
             client.active_right_dock_tab(false),
             Some(RightDockTab::Chat)
+        );
+        assert!(!client.right_dock_has_tabs(false));
+
+        client.presentation = InspectorPresentation::SidePanel;
+        assert_eq!(
+            client.active_right_dock_tab(false),
+            Some(RightDockTab::Chat)
+        );
+        assert!(client.right_dock_has_tabs(false));
+        assert!(client.inspector_is_docked(false));
+        client.right_dock_tab = RightDockTab::Edit;
+        assert_eq!(
+            client.active_right_dock_tab(false),
+            Some(RightDockTab::Edit)
         );
 
         // Clearing the selection keeps the edit tab available while the chat is docked.
@@ -2367,14 +2456,10 @@ mod tests {
         assert!(client.right_dock_has_tabs(false));
 
         // Variant comparison hides the inspector but keeps the chat dock usable.
-        assert_eq!(
-            client.active_right_dock_tab(true),
-            Some(RightDockTab::Chat)
-        );
+        assert_eq!(client.active_right_dock_tab(true), Some(RightDockTab::Chat));
         assert!(!client.right_dock_has_tabs(true));
 
         // A floating chat leaves only the docked inspector behind.
-        client.chat_open = false;
         client.chat_presentation = InspectorPresentation::Popover;
         client.selected_node_id = Some("title".to_string());
         client.right_dock_tab = RightDockTab::Chat;
@@ -2383,6 +2468,8 @@ mod tests {
             Some(RightDockTab::Edit)
         );
         assert!(!client.right_dock_has_tabs(false));
+        client.selected_node_id = None;
+        assert_eq!(client.active_right_dock_tab(false), None);
     }
 
     #[test]
@@ -2575,7 +2662,10 @@ mod tests {
 
         // Persist fetched models via StudioClientState #1 at t0.
         let t0 = 1_700_000_000_000_u64;
-        let initial_models = vec![AvailableModel::new("gpt-5", vec!["low".into(), "high".into()])];
+        let initial_models = vec![AvailableModel::new(
+            "gpt-5",
+            vec!["low".into(), "high".into()],
+        )];
         let mut client1 = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
         client1.attach_model_cache_store(ModelCacheStore::from_paths(&paths));
         let fetch_key = client1
@@ -2888,7 +2978,11 @@ mod tests {
         );
 
         // Committed prop lookup resolves both instance and template IDs.
-        assert!(client.committed_node_prop("item_row#20", "padding").is_some());
+        assert!(
+            client
+                .committed_node_prop("item_row#20", "padding")
+                .is_some()
+        );
         assert!(client.committed_node_prop("item_row", "padding").is_some());
 
         // RewriteOp normalization maps rendered instance IDs to template IDs.
@@ -2996,15 +3090,9 @@ mod tests {
         // Non-size properties stay scoped to the selected sibling.
         assert_eq!(client.sibling_edit_targets("card_1", "bg"), vec!["card_1"]);
         // Internal text siblings inside a card are not boxed list items.
-        assert_eq!(
-            client.sibling_edit_targets("c1_a", "size"),
-            vec!["c1_a"]
-        );
+        assert_eq!(client.sibling_edit_targets("c1_a", "size"), vec!["c1_a"]);
         // Mixed containers are not treated as a list.
-        assert_eq!(
-            client.sibling_edit_targets("m_btn", "width"),
-            vec!["m_btn"]
-        );
+        assert_eq!(client.sibling_edit_targets("m_btn", "width"), vec!["m_btn"]);
         // Unknown / non-size properties stay scoped to the selected sibling.
         assert_eq!(
             client.sibling_edit_targets("card_1", "unknown_prop"),
@@ -3050,9 +3138,9 @@ mod tests {
         let width_targets: Vec<&str> = prepared
             .iter()
             .filter_map(|op| match op {
-                RewriteOp::SetNodePropLiteral {
-                    node_id, prop, ..
-                } if prop == "width" => Some(node_id.as_str()),
+                RewriteOp::SetNodePropLiteral { node_id, prop, .. } if prop == "width" => {
+                    Some(node_id.as_str())
+                }
                 _ => None,
             })
             .collect();
@@ -3070,9 +3158,9 @@ mod tests {
         let bg_targets: Vec<&str> = prepared
             .iter()
             .filter_map(|op| match op {
-                RewriteOp::SetNodePropLiteral {
-                    node_id, prop, ..
-                } if prop == "bg" => Some(node_id.as_str()),
+                RewriteOp::SetNodePropLiteral { node_id, prop, .. } if prop == "bg" => {
+                    Some(node_id.as_str())
+                }
                 _ => None,
             })
             .collect();
@@ -3171,7 +3259,11 @@ mod tests {
             Some(RuntimeValue::List(xs)) => xs,
             other => panic!("expected tasks list, got {other:?}"),
         };
-        assert_eq!(tasks.len(), 7, "all 5 rapid Enter submissions should append in order");
+        assert_eq!(
+            tasks.len(),
+            7,
+            "all 5 rapid Enter submissions should append in order"
+        );
         assert_eq!(
             snap.state.get("draft-title"),
             Some(&RuntimeValue::Str(String::new()))

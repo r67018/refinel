@@ -51,6 +51,7 @@ pub fn render_comparison_workspace(
             on_invoke_action: Rc::new(move |action, args, window, cx| {
                 on_act(vid_act.clone(), action, args, window, cx);
             }),
+            on_invoke_event: Rc::new(|_, _, _, _| {}),
             on_select_node: Rc::new(|_, _, _| {}),
             on_edit_text_node: Rc::new(|_, _, _| {}),
             on_right_click_node: Rc::new(|_, _, _, _| {}),

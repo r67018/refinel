@@ -25,9 +25,9 @@ const MAX_EDIT_REPAIR_TURNS: usize = 4;
 const MAX_REFINEMENT_ROUNDS: usize = 1;
 const MAX_CONVERSATION_ITEMS: usize = 28;
 const MAX_VERIFY_ONLY_TURNS: usize = 4;
-const VERIFY_SCREEN_GUIDANCE: &str = "同じ検証をこれ以上繰り返しても画面は変わりません。検証結果を確認して update_node または replace_screen で変更を適用してください。";
+const VERIFY_SCREEN_GUIDANCE: &str = "同じ検証をこれ以上繰り返しても画面は変わりません。検証結果を確認して update_node や insert_node、replace_node、replace_screen で変更を適用してください。";
 const VERIFY_NODE_GUIDANCE: &str = "同じ検証をこれ以上繰り返しても画面は変わりません。検証結果を確認して update_node で対象コンポーネントを更新してください。";
-const REPAIR_SCREEN_GUIDANCE: &str = "直前の変更は適用されていません。返されたエラーの行と内容を確認し、失敗した候補の関係のない部分は書き換えずに update_node または replace_screen で再適用してください。";
+const REPAIR_SCREEN_GUIDANCE: &str = "直前の変更は適用されていません。返されたエラー内容を確認し、失敗した部分だけを update_node、insert_node、replace_node、replace_screen などの構造化編集ツールで再適用してください。";
 const REPAIR_NODE_GUIDANCE: &str = "直前の変更は適用されていません。返されたエラーの行と内容を確認し、update_node で再適用してください。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -700,13 +700,24 @@ impl AiChatEngine {
             .map(|s| {
                 vec![ToolExecutionRecord {
                     id: "local-1".to_string(),
-                    name: s.split(':').next().unwrap_or("update_node").trim().to_string(),
+                    name: s
+                        .split(':')
+                        .next()
+                        .unwrap_or("update_node")
+                        .trim()
+                        .to_string(),
                     detail: s.clone(),
                     status: ToolRunStatus::Success,
                 }]
             })
             .unwrap_or_default();
-        self.push_message(ChatRole::Assistant, sanitize_reply(&reply), summary, tools, true)
+        self.push_message(
+            ChatRole::Assistant,
+            sanitize_reply(&reply),
+            summary,
+            tools,
+            true,
+        )
     }
 
     async fn run_live_ai_agent(
@@ -760,12 +771,14 @@ impl AiChatEngine {
             }
 
             let state = self.session.get_state().await;
-            let source_resp = self.session.get_source().await;
+            let document_resp = self.session.get_document().await;
+            let document_json =
+                serde_json::to_string(&document_resp).unwrap_or_else(|_| "{}".into());
             let prompt_ctx = PromptContext {
                 scope: &scope,
                 target_node: None,
                 state: &state,
-                source_resp: &source_resp,
+                document_json: &document_json,
             };
             let system_prompt = build_system_prompt(&prompt_ctx, cli_tool_protocol);
 
@@ -847,8 +860,8 @@ impl AiChatEngine {
                 {
                     edited_since_last_verify = false;
                     if !report.valid {
-                        let diag_json =
-                            serde_json::to_string(&report).unwrap_or_else(|_| "verify failed".into());
+                        let diag_json = serde_json::to_string(&report)
+                            .unwrap_or_else(|_| "verify failed".into());
                         let rec = ToolExecutionRecord {
                             id: format!("auto-verify-{turn}"),
                             name: "verify".to_string(),
@@ -908,7 +921,8 @@ impl AiChatEngine {
                 tool_calls: turn_out.tool_calls.clone(),
             });
 
-            let mut tool_results: Vec<ToolResultItem> = Vec::with_capacity(turn_out.tool_calls.len());
+            let mut tool_results: Vec<ToolResultItem> =
+                Vec::with_capacity(turn_out.tool_calls.len());
             let mut turn_had_edit_attempt = false;
             let mut turn_had_verify = false;
             for call in &turn_out.tool_calls {
@@ -916,18 +930,15 @@ impl AiChatEngine {
                     was_cancelled = true;
                     break;
                 }
-                if matches!(
-                    call.name.as_str(),
-                    "update_node" | "replace_screen" | "propose_variants"
-                ) {
+                if is_mutating_tool(&call.name) || call.name == "propose_variants" {
                     turn_had_edit_attempt = true;
                 }
                 if call.name == "verify" {
                     turn_had_verify = true;
                 }
                 if !is_known_refinel_tool(&call.name) {
-                    let err_json =
-                        json!({ "error": format!("未対応のツールです: {}", call.name) }).to_string();
+                    let err_json = json!({ "error": format!("未対応のツールです: {}", call.name) })
+                        .to_string();
                     tool_results.push(ToolResultItem {
                         tool_call_id: call.id.clone(),
                         tool_name: call.name.clone(),
@@ -982,7 +993,7 @@ impl AiChatEngine {
                 };
                 self.publish_snapshot();
 
-                if matches!(call.name.as_str(), "update_node" | "replace_screen") {
+                if is_mutating_tool(&call.name) {
                     let unlocked = tokio::select! {
                         biased;
                         _ = cancel.wait_cancelled() => {
@@ -1031,7 +1042,7 @@ impl AiChatEngine {
                         if call.name == "verify" {
                             last_verify_signature = Some(verify_call_signature(&call.arguments));
                         }
-                        if matches!(call.name.as_str(), "update_node" | "replace_screen") {
+                        if is_mutating_tool(&call.name) {
                             applied_edit = true;
                             edited_since_last_verify = true;
                             verify_only_turns = 0;
@@ -1039,9 +1050,7 @@ impl AiChatEngine {
                             if call.name == "replace_screen" {
                                 polish_requested = true;
                             }
-                        } else if call.name == "verify"
-                            && call.arguments.get("source").is_none()
-                        {
+                        } else if call.name == "verify" && call.arguments.get("source").is_none() {
                             edited_since_last_verify = false;
                         }
                         if call.name == "propose_variants" {
@@ -1067,10 +1076,7 @@ impl AiChatEngine {
                         if call.name == "verify" {
                             last_verify_signature = Some(verify_call_signature(&call.arguments));
                         }
-                        if matches!(
-                            call.name.as_str(),
-                            "update_node" | "replace_screen" | "propose_variants"
-                        ) {
+                        if is_mutating_tool(&call.name) || call.name == "propose_variants" {
                             turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
                         }
                         update_tool_status(
@@ -1080,12 +1086,10 @@ impl AiChatEngine {
                             ToolRunStatus::Error,
                         );
                         self.publish_snapshot();
-                        let output_json = if matches!(
-                            call.name.as_str(),
-                            "update_node" | "replace_screen" | "propose_variants"
-                        ) {
-                            json!({ "error": err_msg, "hint": REPAIR_SCREEN_GUIDANCE })
-                                .to_string()
+                        let output_json = if is_mutating_tool(&call.name)
+                            || call.name == "propose_variants"
+                        {
+                            json!({ "error": err_msg, "hint": REPAIR_SCREEN_GUIDANCE }).to_string()
                         } else {
                             json!({ "error": err_msg }).to_string()
                         };
@@ -1203,7 +1207,10 @@ impl AiChatEngine {
             return self.finish_node_ai(
                 target_id,
                 None,
-                Some("ドラッグ操作の完了待機が時間切れになりました。操作後に再度お試しください。".to_string()),
+                Some(
+                    "ドラッグ操作の完了待機が時間切れになりました。操作後に再度お試しください。"
+                        .to_string(),
+                ),
             );
         }
 
@@ -1267,7 +1274,9 @@ impl AiChatEngine {
             }
 
             let state = self.session.get_state().await;
-            let source_resp = self.session.get_source().await;
+            let document_resp = self.session.get_document().await;
+            let document_json =
+                serde_json::to_string(&document_resp).unwrap_or_else(|_| "{}".into());
             let (snapshot, _) = self.session.snapshot().await;
             let target_node = snapshot.tree.find_by_id(node_id);
             if target_node.is_none() {
@@ -1281,7 +1290,7 @@ impl AiChatEngine {
                 scope: &scope,
                 target_node,
                 state: &state,
-                source_resp: &source_resp,
+                document_json: &document_json,
             };
             let system_prompt = build_system_prompt(&prompt_ctx, cli_tool_protocol);
 
@@ -1396,8 +1405,8 @@ impl AiChatEngine {
                     turn_had_verify = true;
                 }
                 if !is_known_refinel_tool(&call.name) {
-                    let err_json =
-                        json!({ "error": format!("未対応のツールです: {}", call.name) }).to_string();
+                    let err_json = json!({ "error": format!("未対応のツールです: {}", call.name) })
+                        .to_string();
                     tool_results.push(ToolResultItem {
                         tool_call_id: call.id.clone(),
                         tool_name: call.name.clone(),
@@ -1518,9 +1527,7 @@ impl AiChatEngine {
                             edited_since_last_verify = true;
                             verify_only_turns = 0;
                             last_verify_signature = None;
-                        } else if call.name == "verify"
-                            && call.arguments.get("source").is_none()
-                        {
+                        } else if call.name == "verify" && call.arguments.get("source").is_none() {
                             edited_since_last_verify = false;
                         }
                         update_node_tool_status(
@@ -1554,8 +1561,7 @@ impl AiChatEngine {
                         );
                         self.publish_node_snapshot();
                         let output_json = if call.name == "update_node" {
-                            json!({ "error": err_msg, "hint": REPAIR_NODE_GUIDANCE })
-                                .to_string()
+                            json!({ "error": err_msg, "hint": REPAIR_NODE_GUIDANCE }).to_string()
                         } else {
                             json!({ "error": err_msg }).to_string()
                         };
@@ -1667,9 +1673,37 @@ fn prompt_requests_design_polish(prompt: &str) -> bool {
     false
 }
 
+pub(crate) fn is_mutating_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "update_node"
+            | "insert_node"
+            | "replace_node"
+            | "remove_node"
+            | "replace_screen"
+            | "remove_screen"
+            | "set_capabilities"
+            | "upsert_token"
+            | "remove_token"
+            | "upsert_style"
+            | "remove_style"
+            | "upsert_record"
+            | "remove_record"
+            | "upsert_enum"
+            | "remove_enum"
+            | "upsert_function"
+            | "remove_function"
+            | "upsert_state"
+            | "remove_state"
+            | "upsert_action"
+            | "remove_action"
+            | "rename_app"
+    )
+}
+
 fn build_refinement_prompt(scope: &AiEditScope) -> String {
     match scope {
-        AiEditScope::Screen => "仕上げ確認に進んでください。変更を適用しただけで終わらせず、現在のソースと状態を確認し、余白、要素間隔、文字サイズと太さ、行揃え、色のコントラスト、角丸、アイコンの有無、状態や文言の抜けを見直してください。不揃いや仮の値があれば update_node または replace_screen で調整し、必要な修正が終わったら日本語で簡潔に完了報告してください。".to_string(),
+        AiEditScope::Screen => "仕上げ確認に進んでください。変更を適用しただけで終わらせず、現在のドキュメントと状態を確認し、余白、要素間隔、文字サイズと太さ、行揃え、色のコントラスト、角丸、アイコンの有無、状態や文言の抜けを見直してください。不揃いや仮の値があれば update_node や replace_node または replace_screen で調整し、必要な修正が終わったら日本語で簡潔に完了報告してください。".to_string(),
         AiEditScope::Node { node_id } => format!(
             "仕上げ確認に進んでください。対象コンポーネント {node_id} を変更しただけで終わらせず、余白、文字サイズと太さ、色のコントラスト、角丸、配置のバランスを見直し、不揃いがあれば update_node で {node_id} だけを微調整してください。必要な修正が終わったら日本語で簡潔に完了報告してください。"
         ),
@@ -1682,7 +1716,9 @@ pub(crate) fn validate_node_scoped_tool_call(
     arguments: &Value,
 ) -> Result<(), String> {
     match tool_name {
-        "get_source" | "get_selection" | "get_state" | "verify" | "compile" => Ok(()),
+        "get_source" | "get_document" | "get_selection" | "get_state" | "verify" | "compile" => {
+            Ok(())
+        }
         "replace_screen" => Err(format!(
             "個別調整モードのため画面全体は置き換えられません。update_node で対象コンポーネント {target_node_id} のプロパティのみ編集してください"
         )),
@@ -1696,6 +1732,7 @@ pub(crate) fn validate_node_scoped_tool_call(
                     RewriteOp::SetNodePropLiteral { node_id, .. }
                     | RewriteOp::SetNodePropToken { node_id, .. }
                     | RewriteOp::SetNodePropIcon { node_id, .. }
+                    | RewriteOp::SetNodePropValue { node_id, .. }
                     | RewriteOp::RemoveNodeProp { node_id, .. }
                     | RewriteOp::ToggleStackAxis { node_id } => {
                         if node_id != target_node_id {
@@ -1704,12 +1741,20 @@ pub(crate) fn validate_node_scoped_tool_call(
                             ));
                         }
                     }
-                    RewriteOp::InsertNode { .. } | RewriteOp::MoveNode { .. } => {
+                    RewriteOp::InsertNode { .. }
+                    | RewriteOp::MoveNode { .. }
+                    | RewriteOp::InsertNodeTree { .. }
+                    | RewriteOp::ReplaceNodeTree { .. }
+                    | RewriteOp::RemoveNode { .. } => {
                         return Err(format!(
-                            "個別調整モードのため要素の移動はできません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
+                            "個別調整モードのため要素の移動や追加はできません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
                         ));
                     }
-                    RewriteOp::UpdateColorToken { .. } | RewriteOp::UpdateNumberToken { .. } => {
+                    RewriteOp::UpdateColorToken { .. }
+                    | RewriteOp::UpdateNumberToken { .. }
+                    | RewriteOp::UpsertColorToken { .. }
+                    | RewriteOp::UpsertNumberToken { .. }
+                    | RewriteOp::RemoveToken { .. } => {
                         return Err(format!(
                             "個別調整モードのため共有トークンは変更できません。対象コンポーネント {target_node_id} へ直接プロパティを設定してください"
                         ));
@@ -1717,20 +1762,43 @@ pub(crate) fn validate_node_scoped_tool_call(
                     RewriteOp::SetStylePropLiteral { .. }
                     | RewriteOp::SetStylePropToken { .. }
                     | RewriteOp::SetStylePropIcon { .. }
-                    | RewriteOp::RemoveStyleProp { .. } => {
+                    | RewriteOp::RemoveStyleProp { .. }
+                    | RewriteOp::UpsertStyle { .. }
+                    | RewriteOp::RemoveStyle { .. } => {
                         return Err(format!(
                             "個別調整モードのため共有スタイルは変更できません。対象コンポーネント {target_node_id} へ直接プロパティを設定してください"
                         ));
                     }
-                    RewriteOp::ReplaceScreen { .. } => {
+                    RewriteOp::ReplaceScreen { .. }
+                    | RewriteOp::UpsertScreen { .. }
+                    | RewriteOp::RemoveScreen { .. } => {
                         return Err(format!(
                             "個別調整モードのため画面全体は置き換えられません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
+                        ));
+                    }
+                    RewriteOp::SetCapabilities { .. }
+                    | RewriteOp::UpsertRecord { .. }
+                    | RewriteOp::RemoveRecord { .. }
+                    | RewriteOp::UpsertEnum { .. }
+                    | RewriteOp::RemoveEnum { .. }
+                    | RewriteOp::UpsertFunction { .. }
+                    | RewriteOp::RemoveFunction { .. }
+                    | RewriteOp::UpsertState { .. }
+                    | RewriteOp::RemoveState { .. }
+                    | RewriteOp::UpsertAction { .. }
+                    | RewriteOp::RemoveAction { .. }
+                    | RewriteOp::SetAppName { .. } => {
+                        return Err(format!(
+                            "個別調整モードのため画面構成やロジックは変更できません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
                         ));
                     }
                 }
             }
             Ok(())
         }
+        name if is_mutating_tool(name) => Err(format!(
+            "個別調整モードのため画面全体や他の要素は変更できません。update_node で対象コンポーネント {target_node_id} のプロパティのみ編集してください"
+        )),
         _ => Ok(()),
     }
 }
@@ -1793,8 +1861,7 @@ fn verify_probe_blocked(
         return false;
     }
     let signature = verify_call_signature(arguments);
-    verify_only_turns >= MAX_VERIFY_ONLY_TURNS
-        || last_verify_signature == Some(signature.as_str())
+    verify_only_turns >= MAX_VERIFY_ONLY_TURNS || last_verify_signature == Some(signature.as_str())
 }
 
 fn format_tool_detail(name: &str, args: &Value) -> String {
@@ -1822,11 +1889,37 @@ fn format_tool_detail(name: &str, args: &Value) -> String {
             }
             "update_node".to_string()
         }
+        "insert_node" => args
+            .get("node")
+            .and_then(|node| node.get("id"))
+            .and_then(Value::as_str)
+            .map(|id| format!("{id} · 追加"))
+            .unwrap_or_else(|| "要素を追加".to_string()),
+        "replace_node" => args
+            .get("node_id")
+            .and_then(Value::as_str)
+            .map(|id| format!("{id} · 更新"))
+            .unwrap_or_else(|| "要素を更新".to_string()),
+        "remove_node" => args
+            .get("node_id")
+            .and_then(Value::as_str)
+            .map(|id| format!("{id} · 削除"))
+            .unwrap_or_else(|| "要素を削除".to_string()),
         "replace_screen" => args
             .get("screen_name")
             .and_then(Value::as_str)
+            .or_else(|| {
+                args.get("screen")
+                    .and_then(|screen| screen.get("name"))
+                    .and_then(Value::as_str)
+            })
             .map(|s| format!("画面更新 · {s}"))
             .unwrap_or_else(|| "画面更新".to_string()),
+        "remove_screen" => args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| format!("画面削除 · {name}"))
+            .unwrap_or_else(|| "画面を削除".to_string()),
         "propose_variants" => {
             let count = args
                 .get("variants")
@@ -1839,6 +1932,54 @@ fn format_tool_detail(name: &str, args: &Value) -> String {
                 "比較案".to_string()
             }
         }
+        "set_capabilities" => "権限を更新".to_string(),
+        "upsert_token" | "remove_token" => {
+            let category = args
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let name = args.get("name").and_then(Value::as_str).unwrap_or_default();
+            if category.is_empty() && name.is_empty() {
+                name.to_string()
+            } else {
+                format!("{category} · {name}")
+            }
+        }
+        "upsert_style" | "remove_style" => args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| "スタイル".to_string()),
+        "upsert_record" | "remove_record" => args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| "型".to_string()),
+        "upsert_enum" | "remove_enum" => args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| "列挙型".to_string()),
+        "upsert_function" | "remove_function" => args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| "関数".to_string()),
+        "upsert_state" | "remove_state" => args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| "状態".to_string()),
+        "upsert_action" | "remove_action" => args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| "アクション".to_string()),
+        "rename_app" => args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| format!("アプリ名 · {name}"))
+            .unwrap_or_else(|| "アプリ名を変更".to_string()),
         "verify" => args
             .get("target")
             .and_then(Value::as_str)
@@ -1970,19 +2111,51 @@ async fn run_deterministic_node_assistant(
         || norm.contains("丸く")
         || lower.contains("radius")
         || lower.contains("corner");
-    let mentions_padding = norm.contains("余白")
-        || norm.contains("パディング")
-        || lower.contains("padding");
+    let mentions_padding =
+        norm.contains("余白") || norm.contains("パディング") || lower.contains("padding");
     let mentions_margin = norm.contains("マージン") || lower.contains("margin");
     let mentions_gap = norm.contains("間隔")
         || norm.contains("ギャップ")
         || lower.contains("gap")
         || lower.contains("spacing");
+    let mentions_border = norm.contains("外枠")
+        || norm.contains("枠線")
+        || norm.contains("枠")
+        || lower.contains("border")
+        || lower.contains("outline");
+    let mentions_border_color = norm.contains("枠の色")
+        || norm.contains("枠線の色")
+        || norm.contains("外枠の色")
+        || lower.contains("border color")
+        || lower.contains("border-color");
     let mentions_size_word = norm.contains("サイズ")
         || norm.contains("文字の大きさ")
         || norm.contains("フォントサイズ")
         || lower.contains("size")
         || lower.contains("pt");
+    let mentions_shadow = norm.contains("影") || lower.contains("shadow");
+
+    if mentions_shadow
+        && matches!(
+            node.kind.as_str(),
+            "button" | "text-field" | "box" | "vstack" | "hstack" | "text"
+        )
+    {
+        let current = current_number_prop(node, "shadow").unwrap_or(0.0);
+        let next = shadow_next_strength(&norm, &lower, current)
+            .round()
+            .clamp(0.0, 100.0) as i64;
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "shadow".to_string(),
+            value: LiteralValue::Int(next),
+        });
+        descriptions.push(if next <= 0 {
+            format!("{} の影を外しました", node.id)
+        } else {
+            format!("{} の影の濃さを {}% に変更しました", node.id, next)
+        });
+    }
 
     if let Some((font_lit, font_label)) = detect_font(prompt, &norm, &lower)
         && matches!(node.kind.as_str(), "text" | "text-field" | "button")
@@ -1992,7 +2165,10 @@ async fn run_deterministic_node_assistant(
             prop: "font".to_string(),
             value: font_lit,
         });
-        descriptions.push(format!("{} のフォントを {} に変更しました", node.id, font_label));
+        descriptions.push(format!(
+            "{} のフォントを {} に変更しました",
+            node.id, font_label
+        ));
     }
 
     if let Some(weight_intent) = detect_weight(&norm, &lower)
@@ -2016,6 +2192,21 @@ async fn run_deterministic_node_assistant(
         ));
     }
 
+    if let Some(wrap_intent) = detect_wrap_intent(&norm, &lower)
+        && node.kind == "text"
+    {
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "wrap".to_string(),
+            value: LiteralValue::Keyword(wrap_intent.keyword().to_string()),
+        });
+        descriptions.push(format!(
+            "{} の折り返しを{}に変更しました",
+            node.id,
+            wrap_display_name(wrap_intent)
+        ));
+    }
+
     if mentions_radius {
         let current = current_number_prop(node, "radius").unwrap_or(12.0);
         let next = extract_number_near(&norm, &["角丸", "丸み", "radius", "corner"])
@@ -2027,7 +2218,8 @@ async fn run_deterministic_node_assistant(
                 }
             })
             .unwrap_or_else(|| {
-                if norm.contains("小さく") || norm.contains("減ら") || norm.contains("四角") {
+                if norm.contains("小さく") || norm.contains("減ら") || norm.contains("四角")
+                {
                     (current - 4.0).max(0.0)
                 } else {
                     (current + 4.0).min(64.0)
@@ -2111,7 +2303,8 @@ async fn run_deterministic_node_assistant(
         let current = current_number_prop(node, "gap").unwrap_or(12.0);
         let next = extract_number_near(&norm, &["間隔", "ギャップ", "gap", "spacing"])
             .or_else(|| {
-                if !mentions_size_word && !mentions_radius && !mentions_padding && !mentions_margin {
+                if !mentions_size_word && !mentions_radius && !mentions_padding && !mentions_margin
+                {
                     extract_first_number(&norm)
                 } else {
                     None
@@ -2137,6 +2330,61 @@ async fn run_deterministic_node_assistant(
             value: LiteralValue::Int(next),
         });
         descriptions.push(format!("{} の間隔を {} に変更しました", node.id, next));
+    }
+
+    let border_color_intent = mentions_border && detect_color(prompt, &norm, &lower).is_some();
+    let border_width_words = norm.contains("太さ")
+        || norm.contains("幅")
+        || norm.contains("太く")
+        || norm.contains("細く")
+        || norm.contains("消して")
+        || norm.contains("なくして")
+        || lower.contains("border-width")
+        || lower.contains("thick");
+    if mentions_border && !mentions_border_color && (!border_color_intent || border_width_words) {
+        let current = current_number_prop(node, "border").unwrap_or(0.0);
+        let has_border = node.props.iter().any(|p| p.name == "border") || current > 0.0;
+        let next = extract_number_near(
+            &norm,
+            &["外枠", "枠線", "枠", "border", "outline", "太さ", "幅"],
+        )
+        .or_else(|| {
+            border_width_words
+                .then(|| extract_first_number(&norm))
+                .flatten()
+        })
+        .unwrap_or_else(|| {
+            if norm.contains("消して") || norm.contains("なくして") || lower.contains("remove")
+            {
+                0.0
+            } else if (norm.contains("つけて")
+                || norm.contains("付けて")
+                || norm.contains("追加")
+                || lower.contains("add"))
+                && !has_border
+            {
+                1.0
+            } else if norm.contains("太く") || lower.contains("thick") {
+                (current + 1.0).min(24.0)
+            } else if norm.contains("細く") || lower.contains("thin") {
+                (current - 1.0).max(0.0)
+            } else {
+                current
+            }
+        })
+        .clamp(0.0, 24.0)
+        .round() as i64;
+        if next != current as i64 || (!has_border && next > 0) {
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: node.id.clone(),
+                prop: "border".to_string(),
+                value: LiteralValue::Int(next),
+            });
+            descriptions.push(format!(
+                "{} の外枠の太さを {} に変更しました",
+                node.id, next
+            ));
+        }
     }
 
     let size_relative_up = norm.contains("大きく")
@@ -2189,7 +2437,11 @@ async fn run_deterministic_node_assistant(
             norm.contains("背景") || lower.contains("background") || lower.contains(" bg");
         let explicit_fg =
             norm.contains("文字色") || norm.contains("テキスト色") || lower.contains("text color");
-        let prop = if explicit_bg {
+        let explicit_border =
+            mentions_border_color || (!explicit_bg && !explicit_fg && mentions_border);
+        let prop = if explicit_border {
+            "border-color"
+        } else if explicit_bg {
             "bg"
         } else if explicit_fg {
             "color"
@@ -2198,13 +2450,35 @@ async fn run_deterministic_node_assistant(
         } else {
             "color"
         };
+        if prop == "border-color"
+            && !ops.iter().any(|op| {
+                matches!(
+                    op,
+                    RewriteOp::SetNodePropLiteral { prop, .. } if prop == "border"
+                )
+            })
+            && current_number_prop(node, "border").unwrap_or(0.0) <= 0.0
+        {
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: node.id.clone(),
+                prop: "border".to_string(),
+                value: LiteralValue::Int(1),
+            });
+        }
         ops.push(RewriteOp::SetNodePropLiteral {
             node_id: node.id.clone(),
             prop: prop.to_string(),
             value: LiteralValue::Str(hex),
         });
-        let prop_label = if prop == "bg" { "背景色" } else { "文字色" };
-        descriptions.push(format!("{} の{}を {} に変更しました", node.id, prop_label, color_name));
+        let prop_label = match prop {
+            "bg" => "背景色",
+            "border-color" => "外枠の色",
+            _ => "文字色",
+        };
+        descriptions.push(format!(
+            "{} の{}を {} に変更しました",
+            node.id, prop_label, color_name
+        ));
     }
 
     // Open-ended aesthetic styling scoped strictly to this single component.
@@ -2221,7 +2495,10 @@ async fn run_deterministic_node_assistant(
                     prop: "color".to_string(),
                     value: LiteralValue::Str("#38BDF8".to_string()),
                 });
-                descriptions.push(format!("{} をメリハリのある配色と太字に調整しました", node.id));
+                descriptions.push(format!(
+                    "{} をメリハリのある配色と太字に調整しました",
+                    node.id
+                ));
             }
             "button" => {
                 ops.push(RewriteOp::SetNodePropLiteral {
@@ -2383,12 +2660,7 @@ async fn handle_propose_variants(
         .colors
         .iter()
         .any(|c| c.name == "primary");
-    let first_radius_name = ctx
-        .source_resp
-        .tokens
-        .radii
-        .first()
-        .map(|r| r.name.clone());
+    let first_radius_name = ctx.source_resp.tokens.radii.first().map(|r| r.name.clone());
 
     let (variant_a_ops, variant_b_ops) = if has_primary {
         let mut ops_a = vec![RewriteOp::UpdateColorToken {
@@ -2428,9 +2700,14 @@ async fn handle_propose_variants(
             }],
         )
     } else {
-        let target_id = pick_target_node(ctx, "", "", &["button", "text", "text-field", "box", "vstack", "hstack"])
-            .map(|n| n.id.clone())
-            .unwrap_or_else(|| ctx.root.id.clone());
+        let target_id = pick_target_node(
+            ctx,
+            "",
+            "",
+            &["button", "text", "text-field", "box", "vstack", "hstack"],
+        )
+        .map(|n| n.id.clone())
+        .unwrap_or_else(|| ctx.root.id.clone());
         let prop = if ctx
             .root
             .find_by_id(&target_id)
@@ -2455,23 +2732,14 @@ async fn handle_propose_variants(
     };
 
     let Ok(src_a) = apply_rewrites(source, &variant_a_ops) else {
-        return (
-            "比較案の生成に失敗しました。".to_string(),
-            None,
-        );
+        return ("比較案の生成に失敗しました。".to_string(), None);
     };
     let Ok(src_b) = apply_rewrites(source, &variant_b_ops) else {
-        return (
-            "比較案の生成に失敗しました。".to_string(),
-            None,
-        );
+        return ("比較案の生成に失敗しました。".to_string(), None);
     };
 
     if !verify_source(&src_a).valid || !verify_source(&src_b).valid {
-        return (
-            "比較案の検証に失敗しました。".to_string(),
-            None,
-        );
+        return ("比較案の検証に失敗しました。".to_string(), None);
     }
 
     let proposals = vec![
@@ -2577,16 +2845,10 @@ async fn handle_axis_toggle(
 
     match (intent, node.kind.as_str()) {
         (AxisIntent::Horizontal, "hstack") => {
-            return (
-                format!("{} はすでに横並びです。", node.id),
-                None,
-            );
+            return (format!("{} はすでに横並びです。", node.id), None);
         }
         (AxisIntent::Vertical, "vstack") => {
-            return (
-                format!("{} はすでに縦並びです。", node.id),
-                None,
-            );
+            return (format!("{} はすでに縦並びです。", node.id), None);
         }
         _ => {}
     }
@@ -2652,7 +2914,8 @@ async fn handle_icon_addition(
         let lower_id = node.id.to_ascii_lowercase();
         if lower_id.contains("copy") {
             "copy"
-        } else if lower_id.contains("inc") || lower_id.contains("add") || lower_id.contains("plus") {
+        } else if lower_id.contains("inc") || lower_id.contains("add") || lower_id.contains("plus")
+        {
             "plus"
         } else {
             "sparkles"
@@ -2678,6 +2941,37 @@ async fn handle_icon_addition(
     }
 }
 
+fn shadow_next_strength(norm: &str, lower: &str, current: f64) -> f64 {
+    if let Some(explicit) = extract_number_near(norm, &["影の濃さ", "影", "濃さ", "shadow"])
+    {
+        return explicit.clamp(0.0, 100.0);
+    }
+    if norm.contains("消")
+        || norm.contains("なし")
+        || lower.contains("remove")
+        || lower.contains("off")
+    {
+        return 0.0;
+    }
+    if norm.contains("薄く")
+        || norm.contains("弱く")
+        || norm.contains("軽く")
+        || lower.contains("lighter")
+        || lower.contains("less")
+    {
+        return if current <= 0.0 {
+            0.0
+        } else {
+            (current - 10.0).max(0.0)
+        };
+    }
+    if current <= 0.0 {
+        30.0
+    } else {
+        (current + 10.0).min(100.0)
+    }
+}
+
 async fn handle_property_edits(
     session: &Arc<DevSession>,
     original: &str,
@@ -2694,14 +2988,23 @@ async fn handle_property_edits(
         || norm.contains("丸く")
         || lower.contains("radius")
         || lower.contains("corner");
-    let mentions_padding = norm.contains("余白")
-        || norm.contains("パディング")
-        || lower.contains("padding");
+    let mentions_padding =
+        norm.contains("余白") || norm.contains("パディング") || lower.contains("padding");
     let mentions_margin = norm.contains("マージン") || lower.contains("margin");
     let mentions_gap = norm.contains("間隔")
         || norm.contains("ギャップ")
         || lower.contains("gap")
         || lower.contains("spacing");
+    let mentions_border = norm.contains("外枠")
+        || norm.contains("枠線")
+        || norm.contains("枠")
+        || lower.contains("border")
+        || lower.contains("outline");
+    let mentions_border_color = norm.contains("枠の色")
+        || norm.contains("枠線の色")
+        || norm.contains("外枠の色")
+        || lower.contains("border color")
+        || lower.contains("border-color");
     let mentions_size_word = norm.contains("サイズ")
         || norm.contains("文字の大きさ")
         || norm.contains("フォントサイズ")
@@ -2717,7 +3020,10 @@ async fn handle_property_edits(
             prop: "font".to_string(),
             value: font_lit,
         });
-        descriptions.push(format!("{} のフォントを {} に変更しました", node.id, font_label));
+        descriptions.push(format!(
+            "{} のフォントを {} に変更しました",
+            node.id, font_label
+        ));
         summary_parts.push(format!("{} :font {}", node.id, font_label));
     }
 
@@ -2744,6 +3050,51 @@ async fn handle_property_edits(
         summary_parts.push(format!("{} :weight :{}", node.id, next_weight));
     }
 
+    // Text wrap detection
+    if let Some(wrap_intent) = detect_wrap_intent(norm, lower)
+        && let Some(node) = pick_target_node(ctx, norm, lower, &["text"])
+    {
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "wrap".to_string(),
+            value: LiteralValue::Keyword(wrap_intent.keyword().to_string()),
+        });
+        descriptions.push(format!(
+            "{} の折り返しを{}に変更しました",
+            node.id,
+            wrap_display_name(wrap_intent)
+        ));
+        summary_parts.push(format!("{} :wrap :{}", node.id, wrap_intent.keyword()));
+    }
+
+    let mentions_shadow = norm.contains("影") || lower.contains("shadow");
+
+    // Shadow detection
+    if mentions_shadow
+        && let Some(node) = pick_target_node(
+            ctx,
+            norm,
+            lower,
+            &["button", "text-field", "box", "vstack", "hstack", "text"],
+        )
+    {
+        let current = current_number_prop(node, "shadow").unwrap_or(0.0);
+        let next = shadow_next_strength(norm, lower, current)
+            .round()
+            .clamp(0.0, 100.0) as i64;
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "shadow".to_string(),
+            value: LiteralValue::Int(next),
+        });
+        descriptions.push(if next <= 0 {
+            format!("{} の影を外しました", node.id)
+        } else {
+            format!("{} の影の濃さを {}% に変更しました", node.id, next)
+        });
+        summary_parts.push(format!("{} :shadow {}", node.id, next));
+    }
+
     // Radius detection
     if mentions_radius
         && let Some(node) = pick_target_node(
@@ -2763,7 +3114,8 @@ async fn handle_property_edits(
                 }
             })
             .unwrap_or_else(|| {
-                if norm.contains("小さく") || norm.contains("減ら") || norm.contains("四角") {
+                if norm.contains("小さく") || norm.contains("減ら") || norm.contains("四角")
+                {
                     (current - 4.0).max(0.0)
                 } else {
                     (current + 4.0).min(64.0)
@@ -2799,7 +3151,12 @@ async fn handle_property_edits(
                 }
             })
             .unwrap_or_else(|| {
-                if norm.contains("減ら") || norm.contains("狭く") || norm.contains("小さく") || lower.contains("less") || lower.contains("decrease") {
+                if norm.contains("減ら")
+                    || norm.contains("狭く")
+                    || norm.contains("小さく")
+                    || lower.contains("less")
+                    || lower.contains("decrease")
+                {
                     (current - 4.0).max(0.0)
                 } else {
                     (current + 4.0).min(96.0)
@@ -2835,7 +3192,12 @@ async fn handle_property_edits(
                 }
             })
             .unwrap_or_else(|| {
-                if norm.contains("減ら") || norm.contains("狭く") || norm.contains("小さく") || lower.contains("less") || lower.contains("decrease") {
+                if norm.contains("減ら")
+                    || norm.contains("狭く")
+                    || norm.contains("小さく")
+                    || lower.contains("less")
+                    || lower.contains("decrease")
+                {
                     (current - 4.0).max(0.0)
                 } else {
                     (current + 4.0).min(96.0)
@@ -2848,25 +3210,32 @@ async fn handle_property_edits(
             prop: "margin".to_string(),
             value: LiteralValue::Int(next_i),
         });
-        descriptions.push(format!("{} のマージンを {} に変更しました", node.id, next_i));
+        descriptions.push(format!(
+            "{} のマージンを {} に変更しました",
+            node.id, next_i
+        ));
         summary_parts.push(format!("{} :margin {}", node.id, next_i));
     }
 
     // Gap detection
-    if mentions_gap
-        && let Some(node) = pick_gap_target(ctx, norm, lower)
-    {
+    if mentions_gap && let Some(node) = pick_gap_target(ctx, norm, lower) {
         let current = current_number_prop(node, "gap").unwrap_or(12.0);
         let next = extract_number_near(norm, &["間隔", "ギャップ", "gap", "spacing"])
             .or_else(|| {
-                if !mentions_size_word && !mentions_radius && !mentions_padding && !mentions_margin {
+                if !mentions_size_word && !mentions_radius && !mentions_padding && !mentions_margin
+                {
                     extract_first_number(norm)
                 } else {
                     None
                 }
             })
             .unwrap_or_else(|| {
-                if norm.contains("狭く") || norm.contains("減ら") || norm.contains("小さく") || lower.contains("less") || lower.contains("tighter") {
+                if norm.contains("狭く")
+                    || norm.contains("減ら")
+                    || norm.contains("小さく")
+                    || lower.contains("less")
+                    || lower.contains("tighter")
+                {
                     (current - 4.0).max(0.0)
                 } else {
                     (current + 4.0).min(96.0)
@@ -2881,6 +3250,72 @@ async fn handle_property_edits(
         });
         descriptions.push(format!("{} の間隔を {} に変更しました", node.id, next_i));
         summary_parts.push(format!("{} :gap {}", node.id, next_i));
+    }
+
+    // Border width detection
+    let border_color_intent = mentions_border && detect_color(original, norm, lower).is_some();
+    let border_width_words = norm.contains("太さ")
+        || norm.contains("幅")
+        || norm.contains("太く")
+        || norm.contains("細く")
+        || norm.contains("消して")
+        || norm.contains("なくして")
+        || lower.contains("border-width")
+        || lower.contains("thick");
+    if mentions_border
+        && !mentions_border_color
+        && (!border_color_intent || border_width_words)
+        && let Some(node) = pick_target_node(
+            ctx,
+            norm,
+            lower,
+            &["vstack", "hstack", "box", "button", "text", "text-field"],
+        )
+    {
+        let current = current_number_prop(node, "border").unwrap_or(0.0);
+        let has_border = node.props.iter().any(|p| p.name == "border") || current > 0.0;
+        let next = extract_number_near(
+            norm,
+            &["外枠", "枠線", "枠", "border", "outline", "太さ", "幅"],
+        )
+        .or_else(|| {
+            border_width_words
+                .then(|| extract_first_number(norm))
+                .flatten()
+        })
+        .unwrap_or_else(|| {
+            if norm.contains("消して") || norm.contains("なくして") || lower.contains("remove")
+            {
+                0.0
+            } else if (norm.contains("つけて")
+                || norm.contains("付けて")
+                || norm.contains("追加")
+                || lower.contains("add"))
+                && !has_border
+            {
+                1.0
+            } else if norm.contains("太く") || lower.contains("thick") {
+                (current + 1.0).min(24.0)
+            } else if norm.contains("細く") || lower.contains("thin") {
+                (current - 1.0).max(0.0)
+            } else {
+                current
+            }
+        })
+        .clamp(0.0, 24.0)
+        .round() as i64;
+        if next != current as i64 || (!has_border && next > 0) {
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: node.id.clone(),
+                prop: "border".to_string(),
+                value: LiteralValue::Int(next),
+            });
+            descriptions.push(format!(
+                "{} の外枠の太さを {} に変更しました",
+                node.id, next
+            ));
+            summary_parts.push(format!("{} :border {}", node.id, next));
+        }
     }
 
     // Size detection
@@ -2905,14 +3340,13 @@ async fn handle_property_edits(
         && let Some(node) = pick_target_node(ctx, norm, lower, &["text", "text-field", "button"])
     {
         let current = current_number_prop(node, "size").unwrap_or(16.0);
-        let explicit = extract_number_near(norm, &["サイズ", "size", "pt", "px"])
-            .or_else(|| {
-                if mentions_size_word {
-                    extract_first_number(norm)
-                } else {
-                    None
-                }
-            });
+        let explicit = extract_number_near(norm, &["サイズ", "size", "pt", "px"]).or_else(|| {
+            if mentions_size_word {
+                extract_first_number(norm)
+            } else {
+                None
+            }
+        });
         let next = explicit
             .unwrap_or_else(|| {
                 let delta = if current >= 28.0 { 6.0 } else { 4.0 };
@@ -2962,9 +3396,14 @@ async fn handle_property_edits(
         ) {
             let explicit_bg =
                 norm.contains("背景") || lower.contains("background") || lower.contains(" bg");
-            let explicit_fg =
-                norm.contains("文字色") || norm.contains("テキスト色") || lower.contains("text color");
-            let prop = if explicit_bg {
+            let explicit_fg = norm.contains("文字色")
+                || norm.contains("テキスト色")
+                || lower.contains("text color");
+            let explicit_border =
+                mentions_border_color || (!explicit_bg && !explicit_fg && mentions_border);
+            let prop = if explicit_border {
+                "border-color"
+            } else if explicit_bg {
                 "bg"
             } else if explicit_fg {
                 "color"
@@ -2973,12 +3412,31 @@ async fn handle_property_edits(
             } else {
                 "color"
             };
+            if prop == "border-color"
+                && !ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        RewriteOp::SetNodePropLiteral { prop, .. } if prop == "border"
+                    )
+                })
+                && current_number_prop(node, "border").unwrap_or(0.0) <= 0.0
+            {
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: node.id.clone(),
+                    prop: "border".to_string(),
+                    value: LiteralValue::Int(1),
+                });
+            }
             ops.push(RewriteOp::SetNodePropLiteral {
                 node_id: node.id.clone(),
                 prop: prop.to_string(),
                 value: LiteralValue::Str(hex.clone()),
             });
-            let prop_label = if prop == "bg" { "背景色" } else { "文字色" };
+            let prop_label = match prop {
+                "bg" => "背景色",
+                "border-color" => "外枠の色",
+                _ => "文字色",
+            };
             descriptions.push(format!(
                 "{} の{}を {} に変更しました",
                 node.id, prop_label, color_name
@@ -3106,18 +3564,31 @@ fn detect_icon_name(norm: &str, lower: &str) -> Option<&'static str> {
 
 fn detect_font(original: &str, norm: &str, lower: &str) -> Option<(LiteralValue, String)> {
     // Check preset font keywords first
-    if contains_ascii_word(lower, "rounded") || norm.contains("丸ゴシック") || norm.contains("丸文字") {
-        return Some((LiteralValue::Keyword("rounded".to_string()), "Rounded".to_string()));
+    if contains_ascii_word(lower, "rounded")
+        || norm.contains("丸ゴシック")
+        || norm.contains("丸文字")
+    {
+        return Some((
+            LiteralValue::Keyword("rounded".to_string()),
+            "Rounded".to_string(),
+        ));
     }
-    if contains_ascii_word(lower, "serif") || norm.contains("明朝") || norm.contains("セリフ") {
-        return Some((LiteralValue::Keyword("serif".to_string()), "Serif".to_string()));
+    if contains_ascii_word(lower, "serif") || norm.contains("明朝") || norm.contains("セリフ")
+    {
+        return Some((
+            LiteralValue::Keyword("serif".to_string()),
+            "Serif".to_string(),
+        ));
     }
     if contains_ascii_word(lower, "monospaced")
         || contains_ascii_word(lower, "mono")
         || norm.contains("等幅")
         || norm.contains("モノスペース")
     {
-        return Some((LiteralValue::Keyword("mono".to_string()), "Mono".to_string()));
+        return Some((
+            LiteralValue::Keyword("mono".to_string()),
+            "Mono".to_string(),
+        ));
     }
     if lower.contains("system font")
         || norm.contains("システムフォント")
@@ -3126,7 +3597,10 @@ fn detect_font(original: &str, norm: &str, lower: &str) -> Option<(LiteralValue,
                 || norm.contains("システム")
                 || norm.contains("デフォルト")))
     {
-        return Some((LiteralValue::Keyword("system".to_string()), "System".to_string()));
+        return Some((
+            LiteralValue::Keyword("system".to_string()),
+            "System".to_string(),
+        ));
     }
 
     // Known custom fonts
@@ -3221,6 +3695,58 @@ fn detect_weight(norm: &str, lower: &str) -> Option<WeightIntent> {
     None
 }
 
+fn detect_wrap_intent(norm: &str, lower: &str) -> Option<refinel_core::TextWrap> {
+    use refinel_core::TextWrap;
+
+    let mentions_wrap = norm.contains("折り返")
+        || norm.contains("改行")
+        || norm.contains("1行")
+        || norm.contains("一行")
+        || norm.contains("省略")
+        || lower.contains("wrap")
+        || lower.contains("ellipsis")
+        || lower.contains("truncate");
+    if !mentions_wrap {
+        return None;
+    }
+    if norm.contains("省略")
+        || norm.contains("三点")
+        || lower.contains("ellipsis")
+        || lower.contains("truncate")
+    {
+        return Some(TextWrap::Ellipsis);
+    }
+    if norm.contains("折り返さない")
+        || norm.contains("折り返さず")
+        || norm.contains("折り返しなし")
+        || norm.contains("折り返し無し")
+        || norm.contains("改行しない")
+        || norm.contains("改行なし")
+        || norm.contains("1行")
+        || norm.contains("一行")
+        || lower.contains("nowrap")
+        || lower.contains("no wrap")
+        || lower.contains("no-wrap")
+        || lower.contains("single line")
+        || ((norm.contains("折り返し") || lower.contains("wrap"))
+            && (norm.contains("オフ") || lower.contains("off")))
+    {
+        return Some(TextWrap::NoWrap);
+    }
+    if norm.contains("折り返す") || norm.contains("改行する") || lower.contains("wrap") {
+        return Some(TextWrap::Wrap);
+    }
+    None
+}
+
+fn wrap_display_name(wrap: refinel_core::TextWrap) -> &'static str {
+    match wrap {
+        refinel_core::TextWrap::Wrap => "折り返す",
+        refinel_core::TextWrap::NoWrap => "折り返さない",
+        refinel_core::TextWrap::Ellipsis => "省略",
+    }
+}
+
 fn step_weight(current: Option<&str>, delta: i32) -> &'static str {
     const WEIGHTS: &[&str] = &[
         "light", "regular", "medium", "semibold", "bold", "heavy", "black",
@@ -3240,12 +3766,24 @@ fn detect_color(original: &str, norm: &str, lower: &str) -> Option<(String, Stri
     let colors: &[(&[&str], &str, &str)] = &[
         (&["青", "ブルー", "blue"], "#2563EB", "青"),
         (&["赤", "レッド", "red"], "#DC2626", "赤"),
-        (&["緑", "グリーン", "エメラルド", "green", "emerald"], "#16A34A", "緑"),
-        (&["紫", "パープル", "バイオレット", "purple", "violet"], "#7C3AED", "紫"),
+        (
+            &["緑", "グリーン", "エメラルド", "green", "emerald"],
+            "#16A34A",
+            "緑",
+        ),
+        (
+            &["紫", "パープル", "バイオレット", "purple", "violet"],
+            "#7C3AED",
+            "紫",
+        ),
         (&["オレンジ", "橙", "orange"], "#EA580C", "オレンジ"),
         (&["ピンク", "桃", "pink"], "#DB2777", "ピンク"),
         (&["黄", "イエロー", "amber", "yellow"], "#CA8A04", "黄"),
-        (&["シアン", "水色", "ティール", "cyan", "teal"], "#0891B2", "シアン"),
+        (
+            &["シアン", "水色", "ティール", "cyan", "teal"],
+            "#0891B2",
+            "シアン",
+        ),
         (&["白", "ホワイト", "white"], "#FFFFFF", "白"),
         (&["黒", "ブラック"], "#0F172A", "黒"),
         (&["グレー", "灰色", "gray", "grey"], "#64748B", "グレー"),
@@ -3263,10 +3801,7 @@ fn extract_hex_color(text: &str) -> Option<String> {
     for (idx, &b) in bytes.iter().enumerate() {
         if b == b'#' {
             let rest = &text[idx + 1..];
-            let hex: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_hexdigit())
-                .collect();
+            let hex: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
             if hex.len() == 6 || hex.len() == 8 {
                 return Some(format!("#{}", hex.to_ascii_uppercase()));
             }
@@ -3358,17 +3893,23 @@ fn extract_last_number(text: &str) -> Option<f64> {
 }
 
 fn current_number_prop(node: &RenderNode, prop: &str) -> Option<f64> {
-    node.props.iter().find(|p| p.name == prop).and_then(|p| match &p.value {
-        ResolvedPropValue::Number { value } => Some(*value),
-        _ => None,
-    })
+    node.props
+        .iter()
+        .find(|p| p.name == prop)
+        .and_then(|p| match &p.value {
+            ResolvedPropValue::Number { value } => Some(*value),
+            _ => None,
+        })
 }
 
 fn current_keyword_prop(node: &RenderNode, prop: &str) -> Option<String> {
-    node.props.iter().find(|p| p.name == prop).and_then(|p| match &p.value {
-        ResolvedPropValue::Keyword { value } => Some(value.clone()),
-        _ => None,
-    })
+    node.props
+        .iter()
+        .find(|p| p.name == prop)
+        .and_then(|p| match &p.value {
+            ResolvedPropValue::Keyword { value } => Some(value.clone()),
+            _ => None,
+        })
 }
 
 fn pick_target_node<'a>(
@@ -3431,7 +3972,9 @@ fn pick_gap_target<'a>(
     {
         return Some(btn_stack);
     }
-    find_node_by_predicate(&ctx.root, |n| matches!(n.kind.as_str(), "vstack" | "hstack"))
+    find_node_by_predicate(&ctx.root, |n| {
+        matches!(n.kind.as_str(), "vstack" | "hstack")
+    })
 }
 
 fn pick_stack_target<'a>(
@@ -3470,13 +4013,16 @@ fn pick_stack_target<'a>(
             .or_else(|| find_node_by_predicate(&ctx.root, |n| n.kind == "hstack")),
         AxisIntent::Vertical => find_node_by_predicate(&ctx.root, |n| n.kind == "hstack")
             .or_else(|| find_node_by_predicate(&ctx.root, |n| n.kind == "vstack")),
-        AxisIntent::Toggle => {
-            find_node_by_predicate(&ctx.root, |n| matches!(n.kind.as_str(), "vstack" | "hstack"))
-        }
+        AxisIntent::Toggle => find_node_by_predicate(&ctx.root, |n| {
+            matches!(n.kind.as_str(), "vstack" | "hstack")
+        }),
     }
 }
 
-fn find_explicit_node_in_prompt<'a>(node: &'a RenderNode, lower_prompt: &str) -> Option<&'a RenderNode> {
+fn find_explicit_node_in_prompt<'a>(
+    node: &'a RenderNode,
+    lower_prompt: &str,
+) -> Option<&'a RenderNode> {
     let mut best: Option<&'a RenderNode> = None;
     collect_best_explicit_node(node, lower_prompt, &mut best);
     best
@@ -3529,7 +4075,8 @@ fn find_role_hint_node<'a>(
             n.kind == "button" && n.id.to_ascii_lowercase().contains("copy")
         });
     }
-    if (norm.contains("ボタン") || lower.contains("button")) && allowed_kinds.contains(&"button") {
+    if (norm.contains("ボタン") || lower.contains("button")) && allowed_kinds.contains(&"button")
+    {
         return find_node_by_predicate(root, |n| n.kind == "button");
     }
     None
@@ -3620,7 +4167,9 @@ mod tests {
         assert!(prompt_requests_design_polish("Build a task app"));
         assert!(!prompt_requests_design_polish("サイズを24にして"));
         assert!(!prompt_requests_design_polish("タイトルサイズを36にして"));
-        assert!(!prompt_requests_design_polish("画面のタイトルサイズを36にして"));
+        assert!(!prompt_requests_design_polish(
+            "画面のタイトルサイズを36にして"
+        ));
         assert!(!prompt_requests_design_polish("全体を青くして"));
         assert!(!prompt_requests_design_polish("画面を更新して"));
         assert!(!prompt_requests_design_polish("画面を大きく更新して"));
@@ -3641,5 +4190,36 @@ mod tests {
         assert!(node.contains("仕上げ確認"));
         assert!(node.contains("title"));
         assert!(node.contains("微調整"));
+    }
+
+    #[test]
+    fn wrap_intent_detection_handles_japanese_and_english() {
+        use refinel_core::TextWrap;
+
+        assert_eq!(
+            detect_wrap_intent("折り返さないで", "折り返さないで"),
+            Some(TextWrap::NoWrap)
+        );
+        assert_eq!(
+            detect_wrap_intent("折り返しをオフにして", "折り返しをオフにして"),
+            Some(TextWrap::NoWrap)
+        );
+        assert_eq!(
+            detect_wrap_intent("省略して表示して", "省略して表示して"),
+            Some(TextWrap::Ellipsis)
+        );
+        assert_eq!(
+            detect_wrap_intent("truncate with ellipsis", "truncate with ellipsis"),
+            Some(TextWrap::Ellipsis)
+        );
+        assert_eq!(
+            detect_wrap_intent("折り返す設定にして", "折り返す設定にして"),
+            Some(TextWrap::Wrap)
+        );
+        assert_eq!(
+            detect_wrap_intent("Wrap text", "wrap text"),
+            Some(TextWrap::Wrap)
+        );
+        assert_eq!(detect_wrap_intent("角丸を16に", "角丸を16に"), None);
     }
 }
