@@ -1376,54 +1376,92 @@ fn render_style_picker_card(
         );
 
         let on_toggle = Rc::clone(&callbacks.on_toggle_style_menu);
-        let toggle_key = menu_key.clone();
-        let trigger_label = current.clone().unwrap_or_else(|| "なし".to_string());
-        let trigger_fg = if current.is_some() {
-            theme.text_primary
+        if is_open {
+            let on_close = Rc::clone(&callbacks.on_toggle_style_menu);
+            let close_key = menu_key.clone();
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "style_picker_trigger:{}",
+                        node.id
+                    )))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .rounded(px(9.0))
+                    .bg(theme.control_hover)
+                    .child(lucide_icon(Icon::Search, 13.0, theme.text_tertiary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(inputs.style_search_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_close(close_key.clone(), window, cx);
+                            })
+                            .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
+                    ),
+            );
         } else {
-            theme.text_secondary
-        };
-        let trigger_bg = if is_open {
-            theme.control_hover
-        } else {
-            theme.recessed_fill
-        };
-        let hover_bg = theme.control_hover;
-        card = card.child(
-            div()
-                .id(SharedString::from(format!("style_picker_trigger:{}", node.id)))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .w_full()
-                .h(px(34.0))
-                .px(px(10.0))
-                .rounded(px(9.0))
-                .bg(trigger_bg)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_toggle(toggle_key.clone(), window, cx);
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_weight(if current.is_some() {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(trigger_fg)
-                        .child(trigger_label),
-                )
-                .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
-        );
+            let trigger_label = current.clone().unwrap_or_else(|| "なし".to_string());
+            let trigger_fg = if current.is_some() {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            };
+            let hover_bg = theme.control_hover;
+            let open_key = menu_key.clone();
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "style_picker_trigger:{}",
+                        node.id
+                    )))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .rounded(px(9.0))
+                    .bg(theme.recessed_fill)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_toggle(open_key.clone(), window, cx);
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(if current.is_some() {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(trigger_fg)
+                            .child(trigger_label),
+                    )
+                    .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
+            );
+        }
 
         if is_open {
             let query = inputs.style_search_query.trim();
@@ -1438,25 +1476,6 @@ fn render_style_picker_card(
                 .p(px(6.0))
                 .rounded(px(10.0))
                 .bg(theme.recessed_fill);
-            dropdown = dropdown.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .w_full()
-                    .h(px(30.0))
-                    .px(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(theme.control_fill)
-                    .child(lucide_icon(Icon::Search, 13.0, theme.text_tertiary))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(inputs.style_search_input.clone()),
-                    ),
-            );
 
             let show_none = query.is_empty()
                 || "なし".contains(query)
