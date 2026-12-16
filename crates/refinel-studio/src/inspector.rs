@@ -257,20 +257,20 @@ pub fn parse_keyframe_input_key(key: &str) -> Option<(String, usize, KeyframeCha
 pub enum InspectorCategory {
     #[default]
     Text,
-    Color,
     Layout,
+    Appearance,
     Motion,
 }
 
 impl InspectorCategory {
     /// Canonical tab order shared across all editable element kinds.
-    pub const ALL: [Self; 4] = [Self::Text, Self::Color, Self::Layout, Self::Motion];
+    pub const ALL: [Self; 4] = [Self::Text, Self::Layout, Self::Appearance, Self::Motion];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Text => "テキスト",
-            Self::Color => "色",
             Self::Layout => "レイアウト",
+            Self::Appearance => "見た目",
             Self::Motion => "動き",
         }
     }
@@ -278,8 +278,8 @@ impl InspectorCategory {
     pub fn icon(self) -> Icon {
         match self {
             Self::Text => Icon::NodeText,
-            Self::Color => Icon::Palette,
             Self::Layout => Icon::Spacing,
+            Self::Appearance => Icon::Appearance,
             Self::Motion => Icon::Sparkles,
         }
     }
@@ -287,9 +287,11 @@ impl InspectorCategory {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "text" | "テキスト" => Some(Self::Text),
-            "color" | "色" => Some(Self::Color),
             "layout" | "spacing" | "size" | "margin" | "レイアウト" | "余白" | "サイズ" => {
                 Some(Self::Layout)
+            }
+            "appearance" | "look" | "visual" | "color" | "色" | "見た目" | "外観" => {
+                Some(Self::Appearance)
             }
             "motion" | "animation" | "animate" | "動き" | "アニメーション" => {
                 Some(Self::Motion)
@@ -301,7 +303,7 @@ impl InspectorCategory {
     pub fn for_kind(kind: &str) -> &'static [Self] {
         match kind {
             "text" | "button" | "text-field" => &Self::ALL,
-            "vstack" | "hstack" | "box" => &[Self::Color, Self::Layout, Self::Motion],
+            "vstack" | "hstack" | "box" => &[Self::Layout, Self::Appearance, Self::Motion],
             _ => &[],
         }
     }
@@ -317,9 +319,8 @@ impl InspectorCategory {
 
     pub fn for_prop(kind: &str, prop_name: &str) -> Self {
         match prop_name {
-            "color" | "bg" | "border-color" => Self::Color,
-            "radius" | "shadow" | "border" | "width" | "height" | "padding" | "margin"
-            | "gap" => Self::Layout,
+            "color" | "bg" | "border-color" | "radius" | "shadow" | "border" => Self::Appearance,
+            "width" | "height" | "padding" | "margin" | "gap" => Self::Layout,
             "animate" | "animate-on" | "duration" | "delay" | "loop" | "easing"
             | "keyframes" => Self::Motion,
             "align" => {
@@ -697,7 +698,7 @@ pub fn render_inspector(
         );
     }
 
-    // Photoshop-style category tab bar (`テキスト` / `色` / `レイアウト`)
+    // Photoshop-style category tab bar (`テキスト` / `レイアウト` / `見た目` / `動き`)
     let active_category = ui_state.active_category.resolve_for_kind(&node.kind);
     let tabs = InspectorCategory::for_kind(&node.kind);
     if !tabs.is_empty() {
@@ -5654,18 +5655,18 @@ fn standard_category_props(kind: &str, category: InspectorCategory) -> &'static 
         ("text-field", InspectorCategory::Text) => {
             &["placeholder", "font", "weight", "size", "align"]
         }
-        ("text" | "button" | "text-field", InspectorCategory::Color) => {
-            &["color", "bg", "border-color"]
+        ("vstack" | "hstack", InspectorCategory::Layout) => {
+            &["gap", "padding", "margin", "align", "width", "height"]
         }
-        ("vstack" | "hstack" | "box", InspectorCategory::Color) => &["bg", "border-color"],
-        ("vstack" | "hstack", InspectorCategory::Layout) => &[
-            "gap", "padding", "margin", "align", "radius", "shadow", "border", "width", "height",
-        ],
-        ("box", InspectorCategory::Layout) => {
-            &["padding", "margin", "align", "radius", "shadow", "border", "width", "height"]
-        }
+        ("box", InspectorCategory::Layout) => &["padding", "margin", "align", "width", "height"],
         ("text" | "button" | "text-field", InspectorCategory::Layout) => {
-            &["padding", "margin", "radius", "shadow", "border", "width", "height"]
+            &["padding", "margin", "width", "height"]
+        }
+        ("text" | "button" | "text-field", InspectorCategory::Appearance) => {
+            &["color", "bg", "border-color", "radius", "shadow", "border"]
+        }
+        ("vstack" | "hstack" | "box", InspectorCategory::Appearance) => {
+            &["bg", "border-color", "radius", "shadow", "border"]
         }
         (
             "vstack" | "hstack" | "box" | "text" | "button" | "text-field",
@@ -5955,35 +5956,51 @@ mod tests {
             vec!["font", "weight", "size", "align", "wrap", "icon"]
         );
 
-        let color_slots = category_prop_slots(&node, InspectorCategory::Color);
-        assert_eq!(
-            color_slots
-                .iter()
-                .map(|s| s.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["color", "bg", "border-color"]
-        );
-        assert!(color_slots.iter().all(|s| s.prop.is_none()));
-
         let layout_slots = category_prop_slots(&node, InspectorCategory::Layout);
         assert_eq!(
             layout_slots
                 .iter()
                 .map(|s| s.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["padding", "margin", "radius", "shadow", "border", "width", "height"]
+            vec!["padding", "margin", "width", "height"]
         );
+
+        let appearance_slots = category_prop_slots(&node, InspectorCategory::Appearance);
+        assert_eq!(
+            appearance_slots
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["color", "bg", "border-color", "radius", "shadow", "border"]
+        );
+        assert!(appearance_slots.iter().all(|s| s.prop.is_none()));
     }
 
     #[test]
     fn border_properties_expose_numeric_and_color_editors() {
         assert_eq!(
             InspectorCategory::for_prop("box", "border"),
-            InspectorCategory::Layout
+            InspectorCategory::Appearance
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "shadow"),
+            InspectorCategory::Appearance
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "radius"),
+            InspectorCategory::Appearance
         );
         assert_eq!(
             InspectorCategory::for_prop("box", "border-color"),
-            InspectorCategory::Color
+            InspectorCategory::Appearance
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "bg"),
+            InspectorCategory::Appearance
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("text", "color"),
+            InspectorCategory::Appearance
         );
 
         let node = sample_node(
@@ -6027,19 +6044,18 @@ mod tests {
         client.selected_node_id = Some("sample_box".to_string());
 
         let mut ui = InspectorUiState::default();
-        ui.set_category(InspectorCategory::Layout);
-        let layout_specs = collect_inspector_input_specs(&client, &ui, false);
-        let border_spec = layout_specs
+        ui.set_category(InspectorCategory::Appearance);
+        let appearance_specs = collect_inspector_input_specs(&client, &ui, false);
+        let border_spec = appearance_specs
             .iter()
             .find(|s| s.key == "num:sample_box:border")
             .expect("border numeric input spec");
         assert_eq!(border_spec.initial_value, "2");
         assert!(border_spec.monospace);
 
-        ui.set_category(InspectorCategory::Color);
         ui.expand_color_picker("lit_color:sample_box:border-color");
-        let color_specs = collect_inspector_input_specs(&client, &ui, false);
-        let color_spec = color_specs
+        let appearance_specs = collect_inspector_input_specs(&client, &ui, false);
+        let color_spec = appearance_specs
             .iter()
             .find(|s| s.key == "hex:lit_color:sample_box:border-color")
             .expect("border color hex input spec");
@@ -6049,12 +6065,25 @@ mod tests {
     #[test]
     fn all_element_kinds_share_canonical_category_tab_order() {
         let canonical = InspectorCategory::ALL;
+        assert_eq!(InspectorCategory::Appearance.label(), "見た目");
+        assert_eq!(
+            InspectorCategory::parse("appearance"),
+            Some(InspectorCategory::Appearance)
+        );
+        assert_eq!(
+            InspectorCategory::parse("見た目"),
+            Some(InspectorCategory::Appearance)
+        );
+        assert_eq!(
+            InspectorCategory::parse("color"),
+            Some(InspectorCategory::Appearance)
+        );
         assert_eq!(
             canonical,
             [
                 InspectorCategory::Text,
-                InspectorCategory::Color,
                 InspectorCategory::Layout,
+                InspectorCategory::Appearance,
                 InspectorCategory::Motion,
             ]
         );
@@ -6066,8 +6095,8 @@ mod tests {
             assert_eq!(
                 InspectorCategory::for_kind(kind),
                 &[
-                    InspectorCategory::Color,
                     InspectorCategory::Layout,
+                    InspectorCategory::Appearance,
                     InspectorCategory::Motion,
                 ]
             );
@@ -6094,7 +6123,7 @@ mod tests {
         let mut state = InspectorUiState::default();
         let vstack = sample_node("vstack", Vec::new());
         state.on_selection_changed(Some(&vstack), None);
-        assert_eq!(state.active_category, InspectorCategory::Color);
+        assert_eq!(state.active_category, InspectorCategory::Layout);
     }
 
     #[test]
@@ -6111,7 +6140,7 @@ mod tests {
         state.on_selection_changed(Some(&text_a), None);
         assert_eq!(state.active_category, InspectorCategory::Text);
         state.on_selection_changed(Some(&vstack), None);
-        assert_eq!(state.active_category, InspectorCategory::Color);
+        assert_eq!(state.active_category, InspectorCategory::Layout);
         state.on_selection_changed(Some(&text_a), None);
         assert_eq!(state.active_category, InspectorCategory::Text);
 
@@ -6126,10 +6155,10 @@ mod tests {
 
         // A property-driven tab selection is remembered for its element as well.
         state.on_selection_changed(Some(&text_b), Some("bg"));
-        assert_eq!(state.active_category, InspectorCategory::Color);
+        assert_eq!(state.active_category, InspectorCategory::Appearance);
         state.on_selection_changed(Some(&vstack), None);
         state.on_selection_changed(Some(&text_b), None);
-        assert_eq!(state.active_category, InspectorCategory::Color);
+        assert_eq!(state.active_category, InspectorCategory::Appearance);
     }
 
     #[test]
@@ -6321,7 +6350,7 @@ mod tests {
         client.selected_node_id = Some("sample_box".to_string());
 
         let mut ui = InspectorUiState::default();
-        ui.set_category(InspectorCategory::Layout);
+        ui.set_category(InspectorCategory::Appearance);
         let specs = collect_inspector_input_specs(&client, &ui, true);
 
         let radius = specs
@@ -6330,6 +6359,9 @@ mod tests {
             .expect("explicit zero radius spec");
         assert_eq!(radius.initial_value, "0");
         assert!(radius.monospace);
+
+        ui.set_category(InspectorCategory::Layout);
+        let specs = collect_inspector_input_specs(&client, &ui, true);
 
         assert!(
             specs.iter().all(|s| s.key != "num:sample_box:width"),
@@ -6378,7 +6410,7 @@ mod tests {
 
         assert!(category_prop_slots(&for_node, InspectorCategory::Text).is_empty());
         assert!(category_prop_slots(&for_node, InspectorCategory::Layout).is_empty());
-        assert!(category_prop_slots(&for_node, InspectorCategory::Color).is_empty());
+        assert!(category_prop_slots(&for_node, InspectorCategory::Appearance).is_empty());
 
         let mut flat = Vec::new();
         flatten_nodes(&for_node, &mut flat);
@@ -6445,7 +6477,7 @@ mod tests {
         client.selected_node_id = Some("task_row#2".to_string());
 
         let mut ui = InspectorUiState::default();
-        ui.set_category(InspectorCategory::Layout);
+        ui.set_category(InspectorCategory::Appearance);
         let specs = collect_inspector_input_specs(&client, &ui, false);
         let radius = specs
             .iter()
@@ -6514,7 +6546,7 @@ mod tests {
         let mut ui = InspectorUiState::default();
         ui.set_category(InspectorCategory::Layout);
 
-        // Selecting root hides width and height while keeping layout spacing and radius.
+        // Selecting root hides width and height while keeping layout spacing.
         client.selected_node_id = Some("home".to_string());
         let root_node = client.selected_node().expect("root selected");
         assert!(client.is_root_node(&root_node.id));
@@ -6525,12 +6557,10 @@ mod tests {
                 .collect();
         assert_eq!(
             root_slot_names,
-            vec!["gap", "padding", "margin", "align", "radius", "shadow", "border"]
+            vec!["gap", "padding", "margin", "align"]
         );
 
         let root_specs = collect_inspector_input_specs(&client, &ui, false);
-        assert!(root_specs.iter().any(|s| s.key == "num:home:radius"));
-        assert!(root_specs.iter().any(|s| s.key == "num:home:shadow"));
         assert!(!root_specs.iter().any(|s| s.key == "num:home:width"));
         assert!(!root_specs.iter().any(|s| s.key == "num:home:height"));
 
@@ -6541,6 +6571,31 @@ mod tests {
         let child_specs = collect_inspector_input_specs(&client, &ui, false);
         assert!(child_specs.iter().any(|s| s.key == "num:card:width"));
         assert!(!child_specs.iter().any(|s| s.key == "num:card:height"));
+
+        // Appearance properties remain available on the root node.
+        client.selected_node_id = Some("home".to_string());
+        ui.set_category(InspectorCategory::Appearance);
+        let root_node = client.selected_node().expect("root selected");
+        let root_appearance_names: Vec<String> =
+            category_prop_slots_for_node(root_node, InspectorCategory::Appearance, true)
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+        assert_eq!(
+            root_appearance_names,
+            vec!["bg", "border-color", "radius", "shadow", "border"]
+        );
+        let root_appearance_specs = collect_inspector_input_specs(&client, &ui, false);
+        assert!(
+            root_appearance_specs
+                .iter()
+                .any(|s| s.key == "num:home:radius")
+        );
+        assert!(
+            root_appearance_specs
+                .iter()
+                .any(|s| s.key == "num:home:shadow")
+        );
     }
 
     #[test]
@@ -6597,7 +6652,7 @@ mod tests {
         client.selected_node_id = Some("sample_button".to_string());
 
         let mut ui = InspectorUiState::default();
-        ui.set_category(InspectorCategory::Color);
+        ui.set_category(InspectorCategory::Appearance);
         ui.expand_color_picker("detach_color:sample_button:bg");
         ui.expand_color_picker("tok_color:sample_button:bg:primary");
 

@@ -67,6 +67,7 @@ pub enum Icon {
     Palette,
     Spacing,
     Dimensions,
+    Appearance,
     // Abstract Refinel `:icon/<name>` icons (legacy enum kept for chrome compatibility)
     Copy,
     Search,
@@ -188,6 +189,7 @@ impl Icon {
             Self::Pause => Some("pause"),
             Self::CloseX => Some("x"),
             Self::Sparkles => Some("sparkles"),
+            Self::Appearance => Some("paintbrush"),
             Self::Check => Some("check"),
             Self::Plus => Some("plus"),
             Self::Trash => Some("trash"),
@@ -854,7 +856,7 @@ fn paint_builtin_chrome_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: 
             paint_stroke(window, &[p(12.0, 11.2), p(12.0, 16.5)], false);
             paint_circle_fill(window, 12.0, 8.0, 1.0);
         }
-        Icon::Play | Icon::Pause => {}
+        Icon::Play | Icon::Pause | Icon::Appearance => {}
     }
 }
 
