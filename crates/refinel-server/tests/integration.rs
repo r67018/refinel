@@ -664,12 +664,13 @@ async fn mock_mode_and_http_mcp_endpoint_work() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 29);
+    assert_eq!(tools.len(), 30);
     assert!(tools.iter().any(|t| t["name"] == "propose_variants"));
     assert!(tools.iter().any(|t| t["name"] == "get_document"));
     assert!(tools.iter().any(|t| t["name"] == "insert_node"));
     assert!(tools.iter().any(|t| t["name"] == "upsert_action"));
     assert!(tools.iter().any(|t| t["name"] == "replace_screen"));
+    assert!(tools.iter().any(|t| t["name"] == "apply_edits"));
     let replace_screen = tools
         .iter()
         .find(|t| t["name"] == "replace_screen")
@@ -5102,8 +5103,7 @@ N=$((N + 1))
 echo "$N" > "$COUNT_FILE"
 
 if [ "$N" -eq 1 ]; then
-  echo '<refinel_tool>{{"name":"upsert_action","arguments":{{"name":"reset","params":[],"body":{{"kind":"set","target":"count","value":0}}}}}}</refinel_tool>'
-  echo '<refinel_tool>{{"name":"insert_node","arguments":{{"parent_id":"buttons","index":0,"node":{{"id":"reset_btn","kind":"button","props":{{"label":"Reset","on-tap":{{"action":"reset"}}}}}}}}}}</refinel_tool>'
+  echo '<refinel_tool>{{"name":"apply_edits","arguments":{{"edits":[{{"tool":"upsert_action","arguments":{{"name":"reset","params":[],"body":{{"kind":"set","target":"count","value":0}}}}}},{{"tool":"insert_node","arguments":{{"parent_id":"buttons","index":0,"node":{{"id":"reset_btn","kind":"button","props":{{"label":"Reset","on-tap":{{"action":"reset"}}}}}}}}}}]}}}}</refinel_tool>'
   exit 0
 fi
 
@@ -5135,15 +5135,7 @@ echo 'リセットボタンを追加しました。'
         reply
             .tool_calls
             .iter()
-            .any(|record| record.name == "upsert_action" && record.status == ToolRunStatus::Success),
-        "tool calls: {:?}",
-        reply.tool_calls
-    );
-    assert!(
-        reply
-            .tool_calls
-            .iter()
-            .any(|record| record.name == "insert_node" && record.status == ToolRunStatus::Success),
+            .any(|record| record.name == "apply_edits" && record.status == ToolRunStatus::Success),
         "tool calls: {:?}",
         reply.tool_calls
     );
@@ -5154,16 +5146,20 @@ echo 'リセットボタンを追加しました。'
 
     let logged = std::fs::read_to_string(&prompt_log).expect("read prompt log");
     assert!(
-        logged.contains("現在のドキュメント"),
-        "prompt must include semantic document"
-    );
-    assert!(
         logged.contains("get_document"),
         "prompt must list get_document"
     );
     assert!(
-        logged.contains("upsert_action"),
-        "prompt must list logic tools"
+        logged.contains("apply_edits"),
+        "prompt must list batch editing"
+    );
+    assert!(
+        !logged.contains("現在のドキュメント"),
+        "minimal prompt must not embed the document"
+    );
+    assert!(
+        !logged.contains("\"tokens\":"),
+        "minimal prompt must not embed document JSON"
     );
     assert!(
         !logged.contains("現在の .rfl ソース"),
@@ -5213,6 +5209,7 @@ async fn openai_screen_tools_advertise_structured_editing_only() {
         "insert_node",
         "replace_node",
         "remove_node",
+        "apply_edits",
         "replace_screen",
         "propose_variants",
         "upsert_token",
@@ -5241,7 +5238,11 @@ async fn openai_screen_tools_advertise_structured_editing_only() {
         !req_text.contains("(app CounterApp"),
         "system prompt must not embed raw S-expression source"
     );
-    assert!(req_text.contains("現在のドキュメント"));
+    assert!(
+        !req_text.contains("\"app\":\"CounterApp\""),
+        "system prompt must not embed the semantic document"
+    );
+    assert!(!req_text.contains("現在のドキュメント"));
 }
 
 #[tokio::test]
@@ -5311,4 +5312,208 @@ async fn websocket_invoke_event_dispatches_declarative_animation_triggers() {
         }
         other => panic!("expected Diff for submit event, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn structured_edits_are_compact_batched_and_scoped() {
+    let tmp = TempDirGuard::new("structured-opt");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+
+    // get_document can be scoped to a screen or a single node subtree.
+    let (is_err, full) = call_mcp_tool(&server, 1, "get_document", json!({})).await;
+    assert!(!is_err, "get_document failed: {full}");
+    let (is_err, screen_doc) =
+        call_mcp_tool(&server, 2, "get_document", json!({ "screen": "Home" })).await;
+    assert!(!is_err, "scoped get_document failed: {screen_doc}");
+    assert_eq!(
+        screen_doc["document"]["screens"].as_array().unwrap().len(),
+        1
+    );
+    let (is_err, node_doc) =
+        call_mcp_tool(&server, 3, "get_document", json!({ "node_id": "title" })).await;
+    assert!(!is_err, "node get_document failed: {node_doc}");
+    let screens = node_doc["document"]["screens"].as_array().unwrap();
+    assert_eq!(screens.len(), 1);
+    assert_eq!(screens[0]["view"]["id"], json!("title"));
+    assert!(screens[0]["view"].get("children").is_none());
+    assert!(
+        node_doc.to_string().len() < full.to_string().len(),
+        "node-scoped document should be smaller than the full document"
+    );
+    let (is_err, _) =
+        call_mcp_tool(&server, 4, "get_document", json!({ "screen": "Missing" })).await;
+    assert!(is_err, "unknown screen filter must fail");
+    let (is_err, _) = call_mcp_tool(
+        &server,
+        5,
+        "get_document",
+        json!({ "node_id": "missing_node" }),
+    )
+    .await;
+    assert!(is_err, "unknown node filter must fail");
+
+    // Mutation results are compact: no full render diff is returned.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        6,
+        "update_node",
+        json!({ "node_id": "title", "prop": "size", "value": 40 }),
+    )
+    .await;
+    assert!(!is_err, "update_node failed: {res}");
+    assert_eq!(res["ok"], json!(true));
+    assert_eq!(res["changed_nodes"], json!(["title"]));
+    assert!(
+        res.get("diff").is_none(),
+        "edit result must not contain full diff"
+    );
+    assert!(res.to_string().len() < 200, "edit result too large: {res}");
+
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        7,
+        "insert_node",
+        json!({
+            "parent_id": "buttons",
+            "index": 0,
+            "node": { "id": "note", "kind": "text", "props": { "value": "Note" } }
+        }),
+    )
+    .await;
+    assert!(!is_err, "insert_node failed: {res}");
+    assert_eq!(res["changed_nodes"], json!(["note"]));
+    assert!(res.get("diff").is_none());
+    assert!(res.to_string().len() < 300, "edit result too large: {res}");
+
+    // Batch edits apply atomically in one revision.
+    let revision_before = session.current_revision().await;
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        8,
+        "apply_edits",
+        json!({
+            "expected_revision": revision_before,
+            "edits": [
+                {
+                    "tool": "upsert_action",
+                    "arguments": {
+                        "name": "reset",
+                        "params": [],
+                        "body": {
+                            "kind": "do",
+                            "statements": [
+                                { "kind": "set", "target": "count", "value": 0 },
+                                { "kind": "set", "target": "copied", "value": false }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "tool": "insert_node",
+                    "arguments": {
+                        "parent_id": "buttons",
+                        "index": 2,
+                        "node": {
+                            "id": "reset_btn",
+                            "kind": "button",
+                            "props": {
+                                "label": "Reset",
+                                "on-tap": { "action": "reset", "args": [] }
+                            }
+                        }
+                    }
+                }
+            ]
+        }),
+    )
+    .await;
+    assert!(!is_err, "apply_edits failed: {res}");
+    assert_eq!(res["ok"], json!(true));
+    assert_eq!(res["revision"], json!(revision_before + 1));
+    assert_eq!(res["changed_nodes"], json!(["reset_btn"]));
+    assert!(res.get("diff").is_none());
+    let batched_source = std::fs::read_to_string(&rfl_path).unwrap();
+    assert!(batched_source.contains("(action reset []"));
+    assert!(batched_source.contains(":id \"reset_btn\""));
+    let (_, report) = call_mcp_tool(&server, 9, "verify", json!({})).await;
+    assert_eq!(report["valid"], json!(true), "verify after batch: {report}");
+
+    // Invalid batch tool names and nested revision guards are rejected.
+    let (is_err, _) = call_mcp_tool(
+        &server,
+        10,
+        "apply_edits",
+        json!({ "edits": [{ "tool": "verify", "arguments": {} }] }),
+    )
+    .await;
+    assert!(is_err);
+    let (is_err, _) = call_mcp_tool(
+        &server,
+        11,
+        "apply_edits",
+        json!({
+            "edits": [{
+                "tool": "update_node",
+                "arguments": { "node_id": "title", "prop": "size", "value": 12, "expected_revision": 0 }
+            }]
+        }),
+    )
+    .await;
+    assert!(is_err);
+
+    // A failing edit rolls back the entire batch.
+    let revision_before_fail = session.current_revision().await;
+    let source_before_fail = std::fs::read_to_string(&rfl_path).unwrap();
+    let (is_err, _) = call_mcp_tool(
+        &server,
+        12,
+        "apply_edits",
+        json!({
+            "edits": [
+                {
+                    "tool": "update_node",
+                    "arguments": { "node_id": "title", "prop": "size", "value": 99 }
+                },
+                {
+                    "tool": "insert_node",
+                    "arguments": {
+                        "parent_id": "buttons",
+                        "index": 0,
+                        "node": {
+                            "id": "home",
+                            "kind": "box",
+                            "props": { "width": 10, "height": 10 }
+                        }
+                    }
+                }
+            ]
+        }),
+    )
+    .await;
+    assert!(is_err, "duplicate node id must fail verification");
+    assert_eq!(
+        std::fs::read_to_string(&rfl_path).unwrap(),
+        source_before_fail
+    );
+    assert_eq!(session.current_revision().await, revision_before_fail);
+}
+
+#[test]
+fn mcp_tool_definitions_stay_compact() {
+    let definitions = refinel_server::mcp::tool_definitions();
+    let json = serde_json::to_string(&definitions).expect("serialize tool definitions");
+    assert!(
+        json.len() < 16000,
+        "tool definitions grew too large: {} chars",
+        json.len()
+    );
+    assert!(
+        definitions
+            .iter()
+            .any(|definition| definition["name"] == "apply_edits"),
+        "apply_edits must be advertised"
+    );
 }
