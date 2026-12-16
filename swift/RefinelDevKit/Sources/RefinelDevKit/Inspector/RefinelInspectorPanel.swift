@@ -889,7 +889,11 @@ private struct PropertyEditorCard: View {
                 client: client
             )
         } else if prop.name == "align" {
-            keywordPillEditor(options: alignOptions(for: node.kind))
+            if ["vstack", "hstack", "box"].contains(node.kind) {
+                alignAxisEditor
+            } else {
+                keywordPillEditor(options: alignOptions(for: node.kind))
+            }
         } else if prop.name == "icon" {
             iconPickerEditor(current: extractIconName(from: effectiveValue))
         } else {
@@ -1068,6 +1072,112 @@ private struct PropertyEditorCard: View {
         client.commitEdit(ops: [
             .setNodePropLiteral(nodeId: targetNodeID, prop: prop.name, value: .str(finalText))
         ])
+    }
+
+    private var currentAlignParts: (horizontal: String, vertical: String) {
+        let keyword: String
+        if case .keyword(let raw) = effectiveValue {
+            keyword = RefinelTypography.normalizeKeyword(raw) ?? raw
+        } else {
+            keyword = "center"
+        }
+        return alignParts(from: keyword)
+    }
+
+    private func alignParts(from keyword: String) -> (horizontal: String, vertical: String) {
+        switch keyword.lowercased() {
+        case "leading", "left": return ("leading", "center")
+        case "trailing", "right": return ("trailing", "center")
+        case "top": return ("center", "top")
+        case "bottom": return ("center", "bottom")
+        case "top-leading", "left-top": return ("leading", "top")
+        case "top-trailing", "right-top": return ("trailing", "top")
+        case "bottom-leading", "left-bottom": return ("leading", "bottom")
+        case "bottom-trailing", "right-bottom": return ("trailing", "bottom")
+        default: return ("center", "center")
+        }
+    }
+
+    private func alignKeyword(horizontal: String, vertical: String) -> String {
+        switch (horizontal, vertical) {
+        case ("leading", "center"): return "leading"
+        case ("trailing", "center"): return "trailing"
+        case ("center", "top"): return "top"
+        case ("center", "bottom"): return "bottom"
+        case ("leading", "top"): return "top-leading"
+        case ("trailing", "top"): return "top-trailing"
+        case ("leading", "bottom"): return "bottom-leading"
+        case ("trailing", "bottom"): return "bottom-trailing"
+        default: return "center"
+        }
+    }
+
+    private func commitAlign(horizontal: String? = nil, vertical: String? = nil) {
+        let parts = currentAlignParts
+        let keyword = alignKeyword(
+            horizontal: horizontal ?? parts.horizontal,
+            vertical: vertical ?? parts.vertical
+        )
+        client.setLiveNodePropOverride(
+            nodeID: targetNodeID,
+            prop: prop.name,
+            value: .keyword(value: keyword)
+        )
+        client.commitEdit(ops: [
+            .setNodePropLiteral(nodeId: targetNodeID, prop: prop.name, value: .keyword(keyword))
+        ])
+    }
+
+    private var alignAxisEditor: some View {
+        let parts = currentAlignParts
+        let horizontalOptions = [
+            RefinelSegmentedOption(value: "leading", title: "左揃え"),
+            RefinelSegmentedOption(value: "center", title: "中央"),
+            RefinelSegmentedOption(value: "trailing", title: "右揃え")
+        ]
+        let verticalOptions = [
+            RefinelSegmentedOption(value: "top", title: "上揃え"),
+            RefinelSegmentedOption(value: "center", title: "中央"),
+            RefinelSegmentedOption(value: "bottom", title: "下揃え")
+        ]
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("左右")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, alignment: .leading)
+                RefinelSegmentedControl(
+                    options: horizontalOptions,
+                    selection: parts.horizontal,
+                    style: .rounded(cornerRadius: 9),
+                    fontSize: 11.5,
+                    horizontalPadding: 8,
+                    verticalPadding: 6,
+                    minimumScaleFactor: 0.8,
+                    expandsEqually: true
+                ) { value in
+                    commitAlign(horizontal: value)
+                }
+            }
+            HStack(spacing: 8) {
+                Text("上下")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, alignment: .leading)
+                RefinelSegmentedControl(
+                    options: verticalOptions,
+                    selection: parts.vertical,
+                    style: .rounded(cornerRadius: 9),
+                    fontSize: 11.5,
+                    horizontalPadding: 8,
+                    verticalPadding: 6,
+                    minimumScaleFactor: 0.9,
+                    expandsEqually: true
+                ) { value in
+                    commitAlign(vertical: value)
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -1577,8 +1687,6 @@ private struct PropertyEditorCard: View {
 
     private func alignOptions(for kind: String) -> [String] {
         switch kind {
-        case "vstack", "hstack", "box":
-            return ["center", "leading", "trailing", "top", "bottom", "top-leading", "top-trailing", "bottom-leading", "bottom-trailing"]
         case "text", "text-field": return ["leading", "center", "trailing"]
         default: return ["center"]
         }

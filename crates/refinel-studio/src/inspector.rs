@@ -14,7 +14,7 @@ use gpui::{
     AnyElement, Bounds, Entity, FontWeight, MouseButton, MouseDownEvent, Pixels, Point,
     ScrollHandle, SharedString, Window, div, prelude::*, px,
 };
-use refinel_core::ast::{LiteralValue, TokenCategory};
+use refinel_core::ast::{AlignAnchor, AxisAlign, LiteralValue, TokenCategory};
 use refinel_core::{
     AnimationEasing, AnimationKeyframe, AnimationLoop, AnimationPreset, AnimationSpec, ColorPair,
     CubicBezier, MAX_KEYFRAMES, MAX_OFFSET_PX, PropProvenance, RenderNode, ResolvedProp,
@@ -1926,12 +1926,23 @@ fn render_literal_editor(
                 callbacks,
             )
         }
+        "align" if matches!(node.kind.as_str(), "vstack" | "hstack" | "box") => {
+            render_align_editor(
+                node,
+                prop_name,
+                effective,
+                theme,
+                motion,
+                card_inner_w,
+                callbacks,
+            )
+        }
         "align" => render_keyword_pills(
             node,
             prop_name,
             effective,
             is_set_or_live,
-            align_options(&node.kind),
+            &["leading", "center", "trailing"],
             theme,
             callbacks,
         ),
@@ -4732,6 +4743,150 @@ fn render_keyword_pills(
     wrap.into_any_element()
 }
 
+fn render_align_editor(
+    node: &RenderNode,
+    prop_name: &str,
+    effective: &ResolvedPropValue,
+    theme: &ResolvedTheme,
+    motion: &mut MotionStore,
+    card_inner_w: f32,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let current = match effective {
+        ResolvedPropValue::Keyword { value } => fonts::normalize_keyword(value).to_string(),
+        _ => "center".to_string(),
+    };
+    let anchor = AlignAnchor::from_keyword(Some(current.as_str()));
+    let edit_id = editable_node_id(node).to_string();
+    let label_w = 24.0;
+    let gap = 8.0;
+    let control_w = (card_inner_w - label_w - gap).max(80.0);
+
+    let make_axis_row = |label: &'static str, control: AnyElement| {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(gap))
+            .w_full()
+            .child(
+                div()
+                    .w(px(label_w))
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_secondary)
+                    .child(label),
+            )
+            .child(control)
+    };
+
+    let on_commit_h = Rc::clone(&callbacks.on_commit_ops);
+    let nid_h = edit_id.clone();
+    let pname_h = prop_name.to_string();
+    let current_for_h = current.clone();
+    let horizontal_control = widgets::segmented_control(
+        "align_h",
+        &format!("align_h:{}:{}", node.id, prop_name),
+        &["左揃え", "中央", "右揃え"],
+        axis_align_index(anchor.horizontal),
+        control_w,
+        29.0,
+        11.5,
+        false,
+        SegmentStyle::Accent,
+        theme,
+        motion,
+        move |idx, window, cx| {
+            let horizontal = match idx {
+                0 => AxisAlign::Start,
+                2 => AxisAlign::End,
+                _ => AxisAlign::Center,
+            };
+            let keyword =
+                align_axis_keyword(Some(current_for_h.as_str()), Some(horizontal), None);
+            on_commit_h(
+                vec![RewriteOp::SetNodePropLiteral {
+                    node_id: nid_h.clone(),
+                    prop: pname_h.clone(),
+                    value: LiteralValue::Keyword(keyword.to_string()),
+                }],
+                window,
+                cx,
+            );
+        },
+    )
+    .into_any_element();
+
+    let on_commit_v = Rc::clone(&callbacks.on_commit_ops);
+    let nid_v = edit_id;
+    let pname_v = prop_name.to_string();
+    let current_for_v = current;
+    let vertical_control = widgets::segmented_control(
+        "align_v",
+        &format!("align_v:{}:{}", node.id, prop_name),
+        &["上揃え", "中央", "下揃え"],
+        axis_align_index(anchor.vertical),
+        control_w,
+        29.0,
+        11.5,
+        false,
+        SegmentStyle::Accent,
+        theme,
+        motion,
+        move |idx, window, cx| {
+            let vertical = match idx {
+                0 => AxisAlign::Start,
+                2 => AxisAlign::End,
+                _ => AxisAlign::Center,
+            };
+            let keyword =
+                align_axis_keyword(Some(current_for_v.as_str()), None, Some(vertical));
+            on_commit_v(
+                vec![RewriteOp::SetNodePropLiteral {
+                    node_id: nid_v.clone(),
+                    prop: pname_v.clone(),
+                    value: LiteralValue::Keyword(keyword.to_string()),
+                }],
+                window,
+                cx,
+            );
+        },
+    )
+    .into_any_element();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .w_full()
+        .child(make_axis_row("左右", horizontal_control))
+        .child(make_axis_row("上下", vertical_control))
+        .into_any_element()
+}
+
+fn axis_align_index(align: AxisAlign) -> usize {
+    match align {
+        AxisAlign::Start => 0,
+        AxisAlign::Center => 1,
+        AxisAlign::End => 2,
+    }
+}
+
+fn align_axis_keyword(
+    current_keyword: Option<&str>,
+    horizontal: Option<AxisAlign>,
+    vertical: Option<AxisAlign>,
+) -> &'static str {
+    let mut anchor = AlignAnchor::from_keyword(current_keyword);
+    if let Some(horizontal) = horizontal {
+        anchor.horizontal = horizontal;
+    }
+    if let Some(vertical) = vertical {
+        anchor.vertical = vertical;
+    }
+    anchor.keyword()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_token_picker_strip(
     node: &RenderNode,
@@ -5489,24 +5644,6 @@ fn slider_range(prop_name: &str) -> (f64, f64) {
     }
 }
 
-fn align_options(kind: &str) -> &'static [&'static str] {
-    match kind {
-        "vstack" | "hstack" | "box" => &[
-            "center",
-            "leading",
-            "trailing",
-            "top",
-            "bottom",
-            "top-leading",
-            "top-trailing",
-            "bottom-leading",
-            "bottom-trailing",
-        ],
-        "text" | "text-field" => &["leading", "center", "trailing"],
-        _ => &["center"],
-    }
-}
-
 fn suggested_token_category(prop_name: &str, tokens: &TokensSnapshot) -> Option<TokenCategory> {
     match prop_name {
         "bg" | "color" if !tokens.colors.is_empty() => Some(TokenCategory::Color),
@@ -5765,22 +5902,28 @@ mod tests {
     }
 
     #[test]
-    fn stack_align_options_cover_main_and_cross_axes() {
-        let expected = [
-            "center",
-            "leading",
-            "trailing",
-            "top",
-            "bottom",
-            "top-leading",
-            "top-trailing",
-            "bottom-leading",
-            "bottom-trailing",
-        ];
-        assert_eq!(align_options("vstack"), expected);
-        assert_eq!(align_options("hstack"), expected);
-        assert_eq!(align_options("box"), expected);
-        assert_eq!(align_options("text"), ["leading", "center", "trailing"]);
+    fn align_axis_editing_preserves_the_other_axis() {
+        assert_eq!(
+            align_axis_keyword(Some("top-leading"), Some(AxisAlign::End), None),
+            "top-trailing"
+        );
+        assert_eq!(
+            align_axis_keyword(Some("top-leading"), None, Some(AxisAlign::End)),
+            "bottom-leading"
+        );
+        assert_eq!(align_axis_keyword(None, Some(AxisAlign::Start), None), "leading");
+        assert_eq!(align_axis_keyword(None, None, Some(AxisAlign::Start)), "top");
+        assert_eq!(
+            align_axis_keyword(Some("top"), Some(AxisAlign::Center), None),
+            "top"
+        );
+        assert_eq!(
+            align_axis_keyword(Some("top"), Some(AxisAlign::Center), Some(AxisAlign::Center)),
+            "center"
+        );
+        assert_eq!(axis_align_index(AxisAlign::Start), 0);
+        assert_eq!(axis_align_index(AxisAlign::Center), 1);
+        assert_eq!(axis_align_index(AxisAlign::End), 2);
     }
 
     #[test]
