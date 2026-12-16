@@ -267,7 +267,8 @@ final class RefinelDevKitTests: XCTestCase {
                     activeBranch: nil
                 )
             ],
-            fullTree: nil
+            fullTree: nil,
+            animations: ["card", "row_btn"]
         )
 
         let messages: [ServerMessage] = [
@@ -306,6 +307,40 @@ final class RefinelDevKitTests: XCTestCase {
         XCTAssertEqual(capJSON["request_id"] as? String, "r1")
     }
 
+    @MainActor
+    func testDiffAnimationsDecodeAndAdvanceReplayTokens() async throws {
+        let decoder = JSONDecoder()
+        let legacy = try decoder.decode(
+            RenderDiff.self,
+            from: Data(
+                #"{"revision":1,"state_changes":{},"tokens_changed":false,"tokens":null,"node_patches":[],"full_tree":null}"#.utf8
+            )
+        )
+        XCTAssertEqual(legacy.animations, [])
+
+        let client = RefinelDevClient()
+        let snap = makeSampleSnapshot(count: 1)
+        await client.handleServerMessage(.snapshot(snapshot: snap, source: "(app ...)"))
+        await client.handleServerMessage(
+            .diff(diff: RenderDiff(revision: 2, animations: ["card", "card", "row_btn"]))
+        )
+        XCTAssertEqual(client.animationReplayTokens["card"], 2)
+        XCTAssertEqual(client.animationReplayTokens["row_btn"], 1)
+        XCTAssertEqual(
+            client.animationReplayToken(for: RenderNode(id: "card", kind: "box")),
+            2
+        )
+        XCTAssertEqual(
+            client.animationReplayToken(
+                for: RenderNode(id: "row_btn#1", kind: "button", sourceId: "row_btn")
+            ),
+            1
+        )
+
+        await client.handleServerMessage(.snapshot(snapshot: snap, source: "(app ...)"))
+        XCTAssertTrue(client.animationReplayTokens.isEmpty)
+    }
+
     func testClientMessagesUseTypeTagAndRewriteOpsUseOpTag() throws {
         let ops: [RewriteOp] = [
             .setNodePropLiteral(nodeId: "title", prop: "size", value: .int(34)),
@@ -321,6 +356,7 @@ final class RefinelDevKitTests: XCTestCase {
 
         let messages: [ClientMessage] = [
             .invokeAction(action: "increment", args: []),
+            .invokeEvent(event: "tap", sourceId: "press_btn"),
             .selectNode(nodeId: "title", property: "value", aiRequest: "change label format"),
             .commitEdit(ops: ops),
             .capabilityResult(requestId: "req-9", ok: true, value: .unit, error: nil),
@@ -336,6 +372,11 @@ final class RefinelDevKitTests: XCTestCase {
         // Explicitly verify wire discriminator for EVERY ClientMessage variant is "type"
         let invokeJSON = try jsonObject(for: ClientMessage.invokeAction(action: "increment", args: []))
         XCTAssertEqual(invokeJSON["type"] as? String, "invoke_action")
+
+        let invokeEventJSON = try jsonObject(for: ClientMessage.invokeEvent(event: "tap", sourceId: "press_btn"))
+        XCTAssertEqual(invokeEventJSON["type"] as? String, "invoke_event")
+        XCTAssertEqual(invokeEventJSON["event"] as? String, "tap")
+        XCTAssertEqual(invokeEventJSON["source_id"] as? String, "press_btn")
 
         let selectJSON = try jsonObject(for: ClientMessage.selectNode(nodeId: "title", property: "value", aiRequest: "fix"))
         XCTAssertEqual(selectJSON["type"] as? String, "select_node")
@@ -583,6 +624,17 @@ final class RefinelDevKitTests: XCTestCase {
         XCTAssertEqual(resolvedFont, .custom(name: "Avenir Next", size: 22, weight: "bold"))
     }
 
+    func testTextWrapResolution() {
+        XCTAssertEqual(RefinelTextWrap.resolve(.keyword(value: "wrap")), .wrap)
+        XCTAssertEqual(RefinelTextWrap.resolve(.keyword(value: ":nowrap")), .nowrap)
+        XCTAssertEqual(RefinelTextWrap.resolve(.keyword(value: "ELLIPSIS")), .ellipsis)
+        XCTAssertEqual(RefinelTextWrap.resolve(.string(value: "nowrap")), .nowrap)
+        XCTAssertEqual(RefinelTextWrap.resolve(.bool(value: false)), .nowrap)
+        XCTAssertEqual(RefinelTextWrap.resolve(.bool(value: true)), .wrap)
+        XCTAssertEqual(RefinelTextWrap.resolve(.number(value: 1)), .wrap)
+        XCTAssertEqual(RefinelTextWrap.resolve(nil), .wrap)
+    }
+
     @MainActor
     func testClientUndoRedoAndComparisonModeActions() async {
         let client = RefinelDevClient()
@@ -636,6 +688,51 @@ final class RefinelDevKitTests: XCTestCase {
         await client.handleServerMessage(.variants(active: false, variants: [], canUndo: true, canRedo: false))
         XCTAssertFalse(client.variantsActive)
         XCTAssertTrue(client.variants.isEmpty)
+    }
+
+    @MainActor
+    func testClientInvokeEventAndDeclarativeTriggerLookup() async {
+        let client = RefinelDevClient()
+        var sent: [ClientMessage] = []
+        client.outgoingMessageHandler = { message in
+            sent.append(message)
+        }
+
+        let base = makeSampleSnapshot(count: 1)
+        let triggerTree = RenderNode(
+            id: "home",
+            kind: "vstack",
+            children: [
+                RenderNode(
+                    id: "card",
+                    kind: "box",
+                    props: [
+                        ResolvedProp(
+                            name: "animate-on",
+                            value: .keyword(value: "tap/press_btn"),
+                            provenance: .literal(source: ":tap/press_btn")
+                        )
+                    ]
+                )
+            ]
+        )
+        let snapshot = RuntimeSnapshot(
+            appName: base.appName,
+            screen: base.screen,
+            tokens: base.tokens,
+            capabilities: base.capabilities,
+            state: base.state,
+            tree: triggerTree,
+            revision: 1
+        )
+        await client.handleServerMessage(.snapshot(snapshot: snapshot, source: "(app ...)"))
+
+        XCTAssertTrue(client.hasAnimationTrigger(event: "tap", sourceId: "press_btn"))
+        XCTAssertFalse(client.hasAnimationTrigger(event: "submit", sourceId: "press_btn"))
+
+        client.invokeEvent("tap", sourceId: "press_btn")
+        await Task.yield()
+        XCTAssertEqual(sent.last, .invokeEvent(event: "tap", sourceId: "press_btn"))
     }
 
     // MARK: - Hex Color Parsing & Formatting Tests

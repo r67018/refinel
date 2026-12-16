@@ -2,6 +2,7 @@ package dev.refinel.devkit.renderer
 
 import android.graphics.Typeface
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -83,6 +84,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -92,6 +94,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -252,6 +255,7 @@ fun RefinelNodeRenderer(
     uiState: RefinelUiState,
     isRoot: Boolean = false,
     onInvokeAction: (String, List<RuntimeValue>) -> Unit = { _, _ -> },
+    onInvokeEvent: (String, String) -> Unit = { _, _ -> },
     onSetState: (String, RuntimeValue) -> Unit = { _, _ -> },
 ) {
     val isDark = isSystemInDarkTheme()
@@ -283,6 +287,7 @@ fun RefinelNodeRenderer(
                 isRoot = isRoot,
                 isDark = isDark,
                 nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
             )
             Column(
                 modifier = modifier,
@@ -296,6 +301,7 @@ fun RefinelNodeRenderer(
                             uiState = uiState,
                             isRoot = false,
                             onInvokeAction = onInvokeAction,
+                            onInvokeEvent = onInvokeEvent,
                             onSetState = onSetState,
                         )
                     }
@@ -321,6 +327,7 @@ fun RefinelNodeRenderer(
                 isRoot = isRoot,
                 isDark = isDark,
                 nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
             )
             Row(
                 modifier = modifier,
@@ -334,6 +341,7 @@ fun RefinelNodeRenderer(
                             uiState = uiState,
                             isRoot = false,
                             onInvokeAction = onInvokeAction,
+                            onInvokeEvent = onInvokeEvent,
                             onSetState = onSetState,
                         )
                     }
@@ -358,6 +366,7 @@ fun RefinelNodeRenderer(
                 isRoot = isRoot,
                 isDark = isDark,
                 nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
             )
             Box(
                 modifier = modifier,
@@ -370,6 +379,7 @@ fun RefinelNodeRenderer(
                             uiState = uiState,
                             isRoot = false,
                             onInvokeAction = onInvokeAction,
+                            onInvokeEvent = onInvokeEvent,
                             onSetState = onSetState,
                         )
                     }
@@ -385,6 +395,7 @@ fun RefinelNodeRenderer(
             val fontFamily = RefinelTypography.fontFamily(props["font"])
             val fg = colorValue(props["color"], isDark) ?: defaultForeground
             val alignKw = keywordValue(props["align"])
+            val wrap = textWrapSpec(props["wrap"])
             val style = TextStyle(
                 fontSize = sizeNum.sp,
                 fontWeight = fontWeight,
@@ -397,6 +408,7 @@ fun RefinelNodeRenderer(
                 isRoot = isRoot,
                 isDark = isDark,
                 nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
                 defaultHorizontalPadding = null,
                 defaultVerticalPadding = null,
                 alwaysClip = false,
@@ -426,7 +438,13 @@ fun RefinelNodeRenderer(
                             tint = fg,
                             modifier = Modifier.size(sizeNum.dp),
                         )
-                        BasicText(text = textValue, style = style)
+                        BasicText(
+                            text = textValue,
+                            style = style,
+                            softWrap = wrap.softWrap,
+                            maxLines = wrap.maxLines,
+                            overflow = wrap.overflow,
+                        )
                     }
                 }
             } else {
@@ -434,6 +452,9 @@ fun RefinelNodeRenderer(
                     text = textValue,
                     style = style,
                     modifier = modifier,
+                    softWrap = wrap.softWrap,
+                    maxLines = wrap.maxLines,
+                    overflow = wrap.overflow,
                 )
             }
         }
@@ -448,20 +469,31 @@ fun RefinelNodeRenderer(
             val radiusNum = numberValue(props["radius"]) ?: 0.0
             val radius = radiusNum.dp
             val bg = colorValue(props["bg"], isDark)
+            val borderWidth = numberValue(props["border"]) ?: 0.0
+            val borderColor = colorValue(props["border-color"], isDark) ?: defaultForeground
             val paddingVal = numberValue(props["padding"])
             val marginVal = numberValue(props["margin"]) ?: 0.0
             val action = actionValue(props["on-tap"])
+            val sourceId = node.editableNodeId
+            val hasTapTrigger = uiState.hasAnimationTrigger("tap", sourceId)
 
             var modifier = Modifier
-                .refinelMotion(props)
+                .refinelMotion(props, uiState.animationReplayToken(node))
                 .applySizeModifiers(props, isRoot)
+                .refinelShadow(props)
                 .clip(RoundedCornerShape(radius))
             if (bg != null) {
                 modifier = modifier.background(bg)
             }
+            if (borderWidth > 0.0) {
+                modifier = modifier.border(borderWidth.dp, borderColor, RoundedCornerShape(radius))
+            }
             modifier = modifier.clickable {
                 if (action != null) {
                     onInvokeAction(action.name, action.args)
+                }
+                if (hasTapTrigger) {
+                    onInvokeEvent("tap", sourceId)
                 }
             }
             if (isRoot) {
@@ -531,6 +563,8 @@ fun RefinelNodeRenderer(
             val fg = colorValue(props["color"], isDark) ?: defaultForeground
             val alignKw = keywordValue(props["align"])
             val submitAction = actionValue(props["on-submit"])
+            val sourceId = node.editableNodeId
+            val hasSubmitTrigger = uiState.hasAnimationTrigger("submit", sourceId)
 
             RefinelTextFieldNode(
                 nodeId = node.id,
@@ -540,6 +574,7 @@ fun RefinelNodeRenderer(
                 props = props,
                 isRoot = isRoot,
                 isDark = isDark,
+                replayKey = uiState.animationReplayToken(node),
                 textStyle = TextStyle(
                     fontSize = sizeNum.sp,
                     fontWeight = fontWeight,
@@ -554,8 +589,17 @@ fun RefinelNodeRenderer(
                     color = fg.copy(alpha = 0.5f),
                 ),
                 onSetState = onSetState,
-                onSubmit = submitAction?.let { action ->
-                    { onInvokeAction(action.name, action.args) }
+                onSubmit = if (submitAction != null || hasSubmitTrigger) {
+                    {
+                        if (submitAction != null) {
+                            onInvokeAction(submitAction.name, submitAction.args)
+                        }
+                        if (hasSubmitTrigger) {
+                            onInvokeEvent("submit", sourceId)
+                        }
+                    }
+                } else {
+                    null
                 },
             )
         }
@@ -569,6 +613,7 @@ fun RefinelNodeRenderer(
                         uiState = uiState,
                         isRoot = isRoot,
                         onInvokeAction = onInvokeAction,
+                        onInvokeEvent = onInvokeEvent,
                         onSetState = onSetState,
                     )
                 }
@@ -583,6 +628,7 @@ fun RefinelNodeRenderer(
                         uiState = uiState,
                         isRoot = false,
                         onInvokeAction = onInvokeAction,
+                        onInvokeEvent = onInvokeEvent,
                         onSetState = onSetState,
                     )
                 }
@@ -614,6 +660,7 @@ private fun RefinelTextFieldNode(
     props: Map<String, ResolvedPropValue>,
     isRoot: Boolean,
     isDark: Boolean,
+    replayKey: Int,
     textStyle: TextStyle,
     placeholderStyle: TextStyle,
     onSetState: (String, RuntimeValue) -> Unit,
@@ -639,6 +686,7 @@ private fun RefinelTextFieldNode(
         isRoot = isRoot,
         isDark = isDark,
         nodeId = nodeId,
+        replayKey = replayKey,
         defaultHorizontalPadding = 12.dp,
         defaultVerticalPadding = 10.dp,
         alwaysClip = true,
@@ -674,6 +722,21 @@ private fun RefinelTextFieldNode(
     )
 }
 
+private fun Modifier.refinelShadow(props: Map<String, ResolvedPropValue>): Modifier {
+    val strength = numberValue(props["shadow"]) ?: return this
+    val alpha = (strength / 100.0).coerceIn(0.0, 1.0)
+    if (alpha <= 0.0) return this
+    val radius = numberValue(props["radius"]) ?: 0.0
+    val elevation = (4.0 + alpha * 12.0).dp
+    return this.shadow(
+        elevation = elevation,
+        shape = RoundedCornerShape(radius.dp),
+        clip = false,
+        ambientColor = Color.Black.copy(alpha = alpha.toFloat()),
+        spotColor = Color.Black.copy(alpha = alpha.toFloat()),
+    )
+}
+
 private fun Modifier.applySizeModifiers(
     props: Map<String, ResolvedPropValue>,
     isRoot: Boolean,
@@ -695,9 +758,14 @@ private fun buildContainerModifier(
     isRoot: Boolean,
     isDark: Boolean,
     nodeId: String,
+    replayKey: Int,
 ): Modifier {
     val radius = numberValue(props["radius"])
-    var modifier = Modifier.refinelMotion(props).applySizeModifiers(props, isRoot)
+    val shapeRadius = (radius ?: 0.0).dp
+    var modifier = Modifier
+        .refinelMotion(props, replayKey)
+        .applySizeModifiers(props, isRoot)
+        .refinelShadow(props)
     if (radius != null) {
         modifier = modifier.clip(RoundedCornerShape(radius.dp))
     }
@@ -705,6 +773,7 @@ private fun buildContainerModifier(
     if (bg != null) {
         modifier = modifier.background(bg)
     }
+    modifier = modifier.refinelBorder(props, isDark, shapeRadius)
     if (isRoot) {
         modifier = modifier.safeDrawingPadding()
     }
@@ -723,12 +792,17 @@ private fun buildLeafModifier(
     isRoot: Boolean,
     isDark: Boolean,
     nodeId: String,
+    replayKey: Int,
     defaultHorizontalPadding: Dp?,
     defaultVerticalPadding: Dp?,
     alwaysClip: Boolean,
 ): Modifier {
     val radius = numberValue(props["radius"])
-    var modifier = Modifier.refinelMotion(props).applySizeModifiers(props, isRoot)
+    val shapeRadius = (radius ?: 0.0).dp
+    var modifier = Modifier
+        .refinelMotion(props, replayKey)
+        .applySizeModifiers(props, isRoot)
+        .refinelShadow(props)
     when {
         radius != null -> modifier = modifier.clip(RoundedCornerShape(radius.dp))
         alwaysClip -> modifier = modifier.clip(RoundedCornerShape(0.dp))
@@ -737,6 +811,7 @@ private fun buildLeafModifier(
     if (bg != null) {
         modifier = modifier.background(bg)
     }
+    modifier = modifier.refinelBorder(props, isDark, shapeRadius)
     if (isRoot) {
         modifier = modifier.safeDrawingPadding()
     }
@@ -773,6 +848,26 @@ private fun keywordValue(value: ResolvedPropValue?): String? = when (value) {
     else -> null
 }
 
+private data class RefinelTextWrapSpec(
+    val softWrap: Boolean,
+    val maxLines: Int,
+    val overflow: TextOverflow,
+)
+
+private fun textWrapSpec(value: ResolvedPropValue?): RefinelTextWrapSpec {
+    val keyword = when (value) {
+        is ResolvedPropValue.Keyword -> RefinelTypography.normalizeKeyword(value.value)
+        is ResolvedPropValue.Str -> RefinelTypography.normalizeKeyword(value.value)
+        is ResolvedPropValue.Bool -> if (value.value) "wrap" else "nowrap"
+        else -> null
+    }?.lowercase()
+    return when (keyword) {
+        "nowrap" -> RefinelTextWrapSpec(false, 1, TextOverflow.Clip)
+        "ellipsis" -> RefinelTextWrapSpec(false, 1, TextOverflow.Ellipsis)
+        else -> RefinelTextWrapSpec(true, Int.MAX_VALUE, TextOverflow.Clip)
+    }
+}
+
 private data class AlignAnchor(val horizontal: Int, val vertical: Int)
 
 private fun alignAnchor(keyword: String?): AlignAnchor = when (keyword?.lowercase()) {
@@ -791,6 +886,18 @@ private fun colorValue(value: ResolvedPropValue?, isDark: Boolean): Color? = whe
     is ResolvedPropValue.Color -> parseRefinelHexColor(if (isDark) value.dark else value.light)
     is ResolvedPropValue.Str -> parseRefinelHexColor(value.value)
     else -> null
+}
+
+private fun Modifier.refinelBorder(
+    props: Map<String, ResolvedPropValue>,
+    isDark: Boolean,
+    radius: Dp,
+): Modifier {
+    val width = numberValue(props["border"]) ?: return this
+    if (width <= 0.0) return this
+    val defaultColor = if (isDark) Color(0xFFF8FAFC) else Color(0xFF0F172A)
+    val color = colorValue(props["border-color"], isDark) ?: defaultColor
+    return this.border(width.dp, color, RoundedCornerShape(radius))
 }
 
 private fun actionValue(value: ResolvedPropValue?): ResolvedPropValue.Action? =

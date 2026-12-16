@@ -58,7 +58,24 @@ data class RefinelUiState(
     val connectionState: RefinelConnectionState = RefinelConnectionState.Disconnected,
     val lastError: String? = null,
     val remotePreviewOverrides: RefinelPreviewOverlay = RefinelPreviewOverlay(),
+    val animationReplayTokens: Map<String, Int> = emptyMap(),
 ) {
+    fun animationReplayToken(node: RenderNode): Int {
+        val key = node.sourceId ?: node.id
+        return animationReplayTokens[key] ?: 0
+    }
+
+    fun hasAnimationTrigger(event: String, sourceId: String): Boolean {
+        val expected = "$event/$sourceId"
+        fun nodeMatches(node: RenderNode): Boolean {
+            val value = effectiveProps(node)["animate-on"] as? ResolvedPropValue.Keyword
+            return value?.value == expected
+        }
+        fun walk(node: RenderNode): Boolean =
+            nodeMatches(node) || node.children.any(::walk)
+        return snapshot?.tree?.let(::walk) ?: false
+    }
+
     private fun remoteColorTokenOverride(name: String): RefinelColorPair? =
         remotePreviewOverrides.colorTokenOverrides[name]
             ?: remotePreviewOverrides.colorTokenOverrides[":color/$name"]
@@ -235,6 +252,10 @@ class RefinelDevClient(
         sendClientMessage(ClientMessage.InvokeAction(action = action, args = args))
     }
 
+    fun invokeEvent(event: String, sourceId: String) {
+        sendClientMessage(ClientMessage.InvokeEvent(event = event, sourceId = sourceId))
+    }
+
     fun setState(name: String, value: RuntimeValue) {
         sendClientMessage(ClientMessage.SetState(name = name, value = value))
     }
@@ -249,6 +270,7 @@ class RefinelDevClient(
                         snapshot = message.snapshot,
                         connectionState = RefinelConnectionState.Connected,
                         remotePreviewOverrides = RefinelPreviewOverlay(),
+                        animationReplayTokens = emptyMap(),
                         lastError = null,
                     )
                 }
@@ -260,6 +282,15 @@ class RefinelDevClient(
                     message.diff.fullTree != null
                 _state.update { current ->
                     val updatedSnapshot = current.snapshot?.applyingDiff(message.diff)
+                    val nextReplayTokens = if (message.diff.animations.isEmpty()) {
+                        current.animationReplayTokens
+                    } else {
+                        current.animationReplayTokens.toMutableMap().apply {
+                            for (nodeId in message.diff.animations) {
+                                this[nodeId] = (this[nodeId] ?: 0) + 1
+                            }
+                        }
+                    }
                     current.copy(
                         snapshot = updatedSnapshot,
                         remotePreviewOverrides = if (shouldClearOverrides) {
@@ -267,6 +298,7 @@ class RefinelDevClient(
                         } else {
                             current.remotePreviewOverrides
                         },
+                        animationReplayTokens = nextReplayTokens,
                     )
                 }
             }

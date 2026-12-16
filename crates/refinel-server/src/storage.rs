@@ -16,6 +16,7 @@ pub const KEYRING_SERVICE_NAME: &str = "refinel";
 pub const MODEL_CACHE_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MODEL_CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 pub const CHAT_HISTORY_SCHEMA_VERSION: u32 = 1;
+pub const UNDO_HISTORY_SCHEMA_VERSION: u32 = 1;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static PROCESS_MEMORY_SECRET_STORE: OnceLock<Arc<dyn SecretStore>> = OnceLock::new();
@@ -107,6 +108,15 @@ impl StoragePaths {
 
     pub fn chat_history_path(&self, project_path: &Path) -> PathBuf {
         self.chats_dir()
+            .join(format!("{}.json", project_path_hash(project_path)))
+    }
+
+    pub fn undo_history_dir(&self) -> PathBuf {
+        self.data_dir.join("undo_history")
+    }
+
+    pub fn undo_history_path(&self, project_path: &Path) -> PathBuf {
+        self.undo_history_dir()
             .join(format!("{}.json", project_path_hash(project_path)))
     }
 
@@ -719,6 +729,90 @@ impl ChatHistoryBackend for ChatHistoryStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// UndoHistoryStore
+// ---------------------------------------------------------------------------
+
+fn undo_history_schema_version() -> u32 {
+    UNDO_HISTORY_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedUndoHistory {
+    #[serde(default = "undo_history_schema_version")]
+    pub schema_version: u32,
+    pub project_path: String,
+    #[serde(default)]
+    pub updated_at_unix_ms: u64,
+    #[serde(default)]
+    pub current_source: String,
+    #[serde(default)]
+    pub undo_stack: Vec<String>,
+    #[serde(default)]
+    pub redo_stack: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UndoHistoryStore {
+    dir: PathBuf,
+}
+
+impl UndoHistoryStore {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    pub fn from_paths(paths: &StoragePaths) -> Self {
+        Self::new(paths.undo_history_dir())
+    }
+
+    pub fn from_env() -> Option<Self> {
+        StoragePaths::from_env().map(|paths| Self::from_paths(&paths))
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn path_for_project(&self, project_path: &Path) -> PathBuf {
+        self.dir
+            .join(format!("{}.json", project_path_hash(project_path)))
+    }
+
+    pub fn load(&self, project_path: &Path) -> Result<Option<PersistedUndoHistory>, String> {
+        let path = self.path_for_project(project_path);
+        match JsonFileStore::load::<PersistedUndoHistory>(&path)? {
+            JsonLoadOutcome::Loaded(history) => {
+                if history.schema_version == 0
+                    || history.schema_version > UNDO_HISTORY_SCHEMA_VERSION
+                {
+                    warn!(
+                        path = %path.display(),
+                        schema_version = history.schema_version,
+                        "unsupported undo history schema_version, ignoring"
+                    );
+                    Ok(None)
+                } else {
+                    Ok(Some(history))
+                }
+            }
+            JsonLoadOutcome::Missing | JsonLoadOutcome::RecoveredCorrupt { .. } => Ok(None),
+        }
+    }
+
+    pub fn save(&self, project_path: &Path, data: &PersistedUndoHistory) -> Result<(), String> {
+        let path = self.path_for_project(project_path);
+        let mut normalized = data.clone();
+        normalized.schema_version = UNDO_HISTORY_SCHEMA_VERSION;
+        JsonFileStore::write_atomic(&path, &normalized)
+    }
+
+    pub fn delete(&self, project_path: &Path) -> Result<(), String> {
+        let path = self.path_for_project(project_path);
+        JsonFileStore::remove_if_exists(&path)
+    }
+}
+
 pub fn canonical_project_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| {
         if path.is_absolute() {
@@ -898,6 +992,17 @@ mod tests {
         assert_eq!(
             paths.models_cache_path(),
             PathBuf::from("/custom/cache/models_cache.json")
+        );
+        assert_eq!(
+            paths.undo_history_dir(),
+            PathBuf::from("/custom/data/undo_history")
+        );
+        assert_eq!(
+            paths.undo_history_path(Path::new("/custom/app.rfl")),
+            PathBuf::from(format!(
+                "/custom/data/undo_history/{}.json",
+                project_path_hash(Path::new("/custom/app.rfl"))
+            ))
         );
 
         // 2. XDG_* takes priority over OS defaults
@@ -1131,6 +1236,70 @@ mod tests {
         assert!(store.load(&project_b).expect("project b").is_none());
 
         store.delete(&project_a).expect("delete chat history");
+        assert!(!file_path.exists());
+        assert!(store.load(&project_a).expect("after delete").is_none());
+    }
+
+    #[test]
+    fn undo_history_store_saves_restores_deletes_and_skips_invalid_schema() {
+        let tmp = TestTempDir::new("undo-history");
+        let paths = StoragePaths::with_base_dir(&tmp.path);
+        let store = UndoHistoryStore::from_paths(&paths);
+
+        let project_a = tmp.path.join("project_a.rfl");
+        let project_b = tmp.path.join("project_b.rfl");
+        std::fs::write(&project_a, "(app A)").expect("write a");
+        std::fs::write(&project_b, "(app B)").expect("write b");
+        assert_eq!(
+            store.path_for_project(&project_a),
+            paths.undo_history_path(&project_a)
+        );
+        assert_eq!(store.dir(), paths.undo_history_dir());
+
+        let payload = PersistedUndoHistory {
+            schema_version: UNDO_HISTORY_SCHEMA_VERSION,
+            project_path: canonical_project_path(&project_a)
+                .to_string_lossy()
+                .into_owned(),
+            updated_at_unix_ms: 1_700_000_000_000,
+            current_source: "(app A :v 2)".to_string(),
+            undo_stack: vec!["(app A)".to_string(), "(app A :v 1)".to_string()],
+            redo_stack: vec!["(app A :v 3)".to_string()],
+        };
+
+        store.save(&project_a, &payload).expect("save undo history");
+        let file_path = store.path_for_project(&project_a);
+        assert!(file_path.exists());
+        let raw = std::fs::read_to_string(&file_path).expect("read undo history json");
+        assert!(raw.contains("\"schema_version\": 1"));
+
+        let restored = store
+            .load(&project_a)
+            .expect("load undo history")
+            .expect("restored undo history");
+        assert_eq!(restored, payload);
+        assert!(store.load(&project_b).expect("project b").is_none());
+
+        // Unsupported schema and corrupt files are ignored safely.
+        let future_raw = raw.replacen(
+            &format!("\"schema_version\": {UNDO_HISTORY_SCHEMA_VERSION}"),
+            &format!("\"schema_version\": {}", UNDO_HISTORY_SCHEMA_VERSION + 1),
+            1,
+        );
+        std::fs::write(&file_path, future_raw).expect("write future schema");
+        assert!(store.load(&project_a).expect("future schema").is_none());
+
+        std::fs::write(&file_path, b"not-json").expect("corrupt undo history");
+        assert!(store.load(&project_a).expect("corrupt undo history").is_none());
+        assert!(
+            paths
+                .undo_history_dir()
+                .join(format!("{}.json.bak", project_path_hash(&project_a)))
+                .exists()
+        );
+
+        store.save(&project_a, &payload).expect("save again");
+        store.delete(&project_a).expect("delete undo history");
         assert!(!file_path.exists());
         assert!(store.load(&project_a).expect("after delete").is_none());
     }

@@ -8,7 +8,7 @@ use refinel_core::ast::{
 use refinel_core::sexpr::format_number;
 use refinel_core::{
     AlignAnchor, AnimationKeyframe, AnimationLoop, AnimationPreset, AnimationSpec, AxisAlign,
-    CompileError, CompiledBundle, TargetCompiler, TargetId, capability_supported_on,
+    CompileError, CompiledBundle, TargetCompiler, TargetId, TextWrap, capability_supported_on,
     format_decimal, format_keyframes, infer_expr_type, is_builtin_pure_fn,
     stmt_contains_async_capability, verify_app_for_target,
 };
@@ -181,6 +181,11 @@ fn emit_stylesheet(app: &App) -> Result<String, CompileError> {
     out.push_str("    background-image: none;\n");
     out.push_str("}\n");
 
+    out.push_str("\n@define-color refinel_default_border #0F172A;\n");
+    out.push_str("@media (prefers-color-scheme: dark) {\n");
+    out.push_str("    @define-color refinel_default_border #F8FAFC;\n");
+    out.push_str("}\n");
+
     if !app.tokens.colors.is_empty() {
         out.push_str("\n/* Refinel Color Tokens (Light) */\n");
         for color in &app.tokens.colors {
@@ -226,6 +231,38 @@ fn emit_stylesheet(app: &App) -> Result<String, CompileError> {
     Ok(out)
 }
 
+fn push_shadow_decl(
+    app: &App,
+    node: &ViewNode,
+    decls: &mut Vec<String>,
+) -> Result<(), CompileError> {
+    let Some(prop) = node.prop("shadow") else {
+        return Ok(());
+    };
+    let strength = match &prop.value {
+        PropValue::Literal(LiteralValue::Int(i)) => *i as f64,
+        PropValue::Literal(LiteralValue::Float(f)) => *f,
+        PropValue::Expr { .. } => return Ok(()),
+        _ => {
+            return Err(CompileError::Internal(
+                "invalid shadow property value".to_string(),
+            ));
+        }
+    };
+    let alpha = refinel_core::shadow_alpha(strength);
+    if alpha <= 0.0 {
+        return Ok(());
+    }
+    let _ = app;
+    decls.push(format!(
+        "box-shadow: 0 {}px {}px rgba(0, 0, 0, {});",
+        format_number(refinel_core::SHADOW_OFFSET_Y),
+        format_number(refinel_core::SHADOW_BLUR_RADIUS),
+        format_number(alpha)
+    ));
+    Ok(())
+}
+
 fn emit_node_css(
     out: &mut String,
     app: &App,
@@ -259,6 +296,7 @@ fn emit_node_css(
             if let Some(rad) = resolve_css_dimension(app, node.prop("radius"))? {
                 decls.push(format!("border-radius: {rad};"));
             }
+            push_shadow_decl(app, node, &mut decls)?;
             if !is_root {
                 if let Some(w) = resolve_css_dimension(app, node.prop("width"))? {
                     decls.push(format!("min-width: {w};"));
@@ -294,6 +332,7 @@ fn emit_node_css(
             if let Some(rad) = resolve_css_dimension(app, node.prop("radius"))? {
                 decls.push(format!("border-radius: {rad};"));
             }
+            push_shadow_decl(app, node, &mut decls)?;
             if !is_root {
                 if let Some(w) = resolve_css_dimension(app, node.prop("width"))? {
                     decls.push(format!("min-width: {w};"));
@@ -331,6 +370,7 @@ fn emit_node_css(
                 decls.push(format!("margin: {margin};"));
             }
             decls.push(format!("border-radius: {rad};"));
+            push_shadow_decl(app, node, &mut decls)?;
             if let Some(c) = node.prop("color") {
                 decls.push(format!("color: {};", emit_css_color(app, &c.value)?));
             }
@@ -366,6 +406,7 @@ fn emit_node_css(
                 decls.push(format!("margin: {margin};"));
             }
             decls.push(format!("border-radius: {rad};"));
+            push_shadow_decl(app, node, &mut decls)?;
             if let Some(c) = node.prop("color") {
                 decls.push(format!("color: {};", emit_css_color(app, &c.value)?));
             }
@@ -387,14 +428,50 @@ fn emit_node_css(
         ViewKind::If | ViewKind::For => {}
     }
 
+    if !matches!(node.kind, ViewKind::If | ViewKind::For)
+        && let Some(width) = resolve_css_dimension(app, node.prop("border"))?
+    {
+        let color = match node.prop("border-color") {
+            Some(c) => emit_css_color(app, &c.value)?,
+            None => "@refinel_default_border".to_string(),
+        };
+        decls.push(format!("border: {width} solid {color};"));
+    }
+
+    let mut active_animation_decls: Vec<String> = Vec::new();
     if let Some(spec) = AnimationSpec::from_view_node(node) {
-        decls.extend(animation_css_declarations(&spec));
+        if node.animate_on().is_some() {
+            let frame = spec.resting_frame();
+            if (frame.opacity - 1.0).abs() > 1e-4 {
+                decls.push(format!(
+                    "opacity: {};",
+                    format_decimal(frame.opacity, 4)
+                ));
+            }
+            if frame.translate_x.abs() > 1e-4 || frame.translate_y.abs() > 1e-4 {
+                decls.push(format!(
+                    "transform: translate({}px, {}px);",
+                    format_decimal(frame.translate_x, 3),
+                    format_decimal(frame.translate_y, 3)
+                ));
+            }
+            active_animation_decls = animation_css_declarations(&spec);
+        } else {
+            decls.extend(animation_css_declarations(&spec));
+        }
     }
 
     if !decls.is_empty() {
         out.push('\n');
         let _ = writeln!(out, "{selector} {{");
         for decl in decls {
+            let _ = writeln!(out, "    {decl}");
+        }
+        out.push_str("}\n");
+    }
+    if !active_animation_decls.is_empty() {
+        let _ = writeln!(out, "\n{selector}.refinel-animation-active {{");
+        for decl in active_animation_decls {
             let _ = writeln!(out, "    {decl}");
         }
         out.push_str("}\n");
@@ -732,6 +809,12 @@ struct EntryBinding {
     state_field: String,
 }
 
+struct TriggerBinding {
+    widget_var: String,
+    activate: bool,
+    targets: Vec<String>,
+}
+
 struct GtkScreenCtx<'a> {
     app: &'a App,
     screen: &'a Screen,
@@ -742,10 +825,12 @@ struct GtkScreenCtx<'a> {
     button_bindings: Vec<ButtonBinding>,
     entry_bindings: Vec<EntryBinding>,
     entry_activate_bindings: Vec<ButtonBinding>,
+    animation_trigger_bindings: Vec<TriggerBinding>,
     uses_icons: bool,
     used_icon_names: Vec<String>,
     has_for: bool,
     uses_sync_ui_slot: bool,
+    uses_animation_trigger: bool,
     next_id: usize,
 }
 
@@ -788,10 +873,13 @@ fn emit_screen_file(app: &App, screen: &Screen, file_stem: &str) -> Result<Strin
         button_bindings: Vec::new(),
         entry_bindings: Vec::new(),
         entry_activate_bindings: Vec::new(),
+        animation_trigger_bindings: Vec::new(),
         uses_icons: false,
         used_icon_names: Vec::new(),
         has_for: false,
         uses_sync_ui_slot: false,
+        uses_animation_trigger: screen.actions.iter().any(|a| a.body.contains_animate())
+            || refinel_core::view_has_animation_trigger(&screen.view),
         next_id: 0,
     };
 
@@ -821,6 +909,35 @@ fn emit_screen_file(app: &App, screen: &Screen, file_stem: &str) -> Result<Strin
     out.push_str("use gtk4::prelude::*;\n");
     out.push_str("use std::cell::RefCell;\n");
     out.push_str("use std::rc::Rc;\n\n");
+
+    if ctx.uses_animation_trigger {
+        out.push_str("type RefinelMotionTarget = (&'static str, gtk4::Widget, &'static str);\n\n");
+        out.push_str("fn refinel_restart_animation(widget: &gtk4::Widget, css_class: &str) {\n");
+        out.push_str("    widget.remove_css_class(css_class);\n");
+        out.push_str("    let widget = widget.clone();\n");
+        out.push_str("    let css_class = css_class.to_string();\n");
+        out.push_str("    gtk4::glib::idle_add_local_once(move || {\n");
+        out.push_str("        widget.add_css_class(&css_class);\n");
+        out.push_str("    });\n");
+        out.push_str("}\n\n");
+        out.push_str("fn refinel_flush_animations(\n");
+        out.push_str("    targets: &Rc<RefCell<Vec<RefinelMotionTarget>>>,\n");
+        out.push_str("    pending: &Rc<RefCell<Vec<String>>>,\n");
+        out.push_str(") {\n");
+        out.push_str("    let ids = std::mem::take(&mut *pending.borrow_mut());\n");
+        out.push_str("    if ids.is_empty() {\n");
+        out.push_str("        return;\n");
+        out.push_str("    }\n");
+        out.push_str("    let targets = targets.borrow();\n");
+        out.push_str("    for id in ids {\n");
+        out.push_str("        for (node_id, widget, css_class) in targets.iter() {\n");
+        out.push_str("            if *node_id == id.as_str() {\n");
+        out.push_str("                refinel_restart_animation(widget, css_class);\n");
+        out.push_str("            }\n");
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+        out.push_str("}\n\n");
+    }
 
     // CSS loader
     out.push_str("pub fn load_css() {\n");
@@ -895,6 +1012,10 @@ fn emit_screen_file(app: &App, screen: &Screen, file_stem: &str) -> Result<Strin
         out,
         "    let state = Rc::new(RefCell::new({struct_name}::default()));\n"
     );
+    if ctx.uses_animation_trigger {
+        out.push_str("    let motion_targets: Rc<RefCell<Vec<RefinelMotionTarget>>> = Rc::new(RefCell::new(Vec::new()));\n");
+        out.push_str("    let pending_animations: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));\n");
+    }
     out.push_str(&widget_code);
 
     // Sync UI closure
@@ -911,6 +1032,10 @@ fn emit_screen_file(app: &App, screen: &Screen, file_stem: &str) -> Result<Strin
     }
     if ctx.uses_sync_ui_slot {
         out.push_str("        let sync_ui_slot = Rc::clone(&sync_ui_slot);\n");
+    }
+    if ctx.uses_animation_trigger {
+        out.push_str("        let motion_targets = Rc::clone(&motion_targets);\n");
+        out.push_str("        let pending_animations = Rc::clone(&pending_animations);\n");
     }
     let mut cloned_vars = HashSet::new();
     for binding in &ctx.sync_bindings {
@@ -931,6 +1056,11 @@ fn emit_screen_file(app: &App, screen: &Screen, file_stem: &str) -> Result<Strin
                 let _ = writeln!(out, "            {}", binding.update_code);
             }
         }
+    }
+    if ctx.uses_animation_trigger {
+        out.push_str(
+            "            refinel_flush_animations(&motion_targets, &pending_animations);\n",
+        );
     }
     out.push_str("        })\n");
     out.push_str("    };\n");
@@ -972,6 +1102,9 @@ fn emit_screen_file(app: &App, screen: &Screen, file_stem: &str) -> Result<Strin
         out.push_str("    {\n");
         out.push_str("        let state = Rc::clone(&state);\n");
         out.push_str("        let sync_ui = Rc::clone(&sync_ui);\n");
+        if ctx.uses_animation_trigger {
+            out.push_str("        let animations = Rc::clone(&pending_animations);\n");
+        }
         let _ = writeln!(
             out,
             "        {}.connect_activate(move |_| {{",
@@ -994,6 +1127,9 @@ fn emit_screen_file(app: &App, screen: &Screen, file_stem: &str) -> Result<Strin
                 "Rc::clone(&state)".to_string(),
                 "Rc::clone(&sync_ui)".to_string(),
             ];
+            if ctx.uses_animation_trigger {
+                full_args.push("Rc::clone(&animations)".to_string());
+            }
             full_args.extend(call_args);
             let _ = writeln!(
                 out,
@@ -1003,6 +1139,9 @@ fn emit_screen_file(app: &App, screen: &Screen, file_stem: &str) -> Result<Strin
             );
         } else {
             let mut full_args = vec!["&state".to_string(), "&sync_ui".to_string()];
+            if ctx.uses_animation_trigger {
+                full_args.push("&animations".to_string());
+            }
             full_args.extend(call_args);
             let _ = writeln!(
                 out,
@@ -1021,6 +1160,9 @@ fn emit_screen_file(app: &App, screen: &Screen, file_stem: &str) -> Result<Strin
         out.push_str("    {\n");
         out.push_str("        let state = Rc::clone(&state);\n");
         out.push_str("        let sync_ui = Rc::clone(&sync_ui);\n");
+        if ctx.uses_animation_trigger {
+            out.push_str("        let animations = Rc::clone(&pending_animations);\n");
+        }
         let _ = writeln!(
             out,
             "        {}.connect_clicked(move |_| {{",
@@ -1043,6 +1185,9 @@ fn emit_screen_file(app: &App, screen: &Screen, file_stem: &str) -> Result<Strin
                 "Rc::clone(&state)".to_string(),
                 "Rc::clone(&sync_ui)".to_string(),
             ];
+            if ctx.uses_animation_trigger {
+                full_args.push("Rc::clone(&animations)".to_string());
+            }
             full_args.extend(call_args);
             let _ = writeln!(
                 out,
@@ -1052,6 +1197,9 @@ fn emit_screen_file(app: &App, screen: &Screen, file_stem: &str) -> Result<Strin
             );
         } else {
             let mut full_args = vec!["&state".to_string(), "&sync_ui".to_string()];
+            if ctx.uses_animation_trigger {
+                full_args.push("&animations".to_string());
+            }
             full_args.extend(call_args);
             let _ = writeln!(
                 out,
@@ -1060,6 +1208,34 @@ fn emit_screen_file(app: &App, screen: &Screen, file_stem: &str) -> Result<Strin
                 full_args.join(", ")
             );
         }
+        out.push_str("        });\n");
+        out.push_str("    }\n");
+    }
+
+    // Declarative animation trigger handlers
+    for trigger in &ctx.animation_trigger_bindings {
+        out.push('\n');
+        out.push_str("    {\n");
+        out.push_str("        let sync_ui = Rc::clone(&sync_ui);\n");
+        out.push_str("        let animations = Rc::clone(&pending_animations);\n");
+        let method = if trigger.activate {
+            "connect_activate"
+        } else {
+            "connect_clicked"
+        };
+        let _ = writeln!(
+            out,
+            "        {}.{method}(move |_| {{",
+            trigger.widget_var
+        );
+        for target in &trigger.targets {
+            let _ = writeln!(
+                out,
+                "            animations.borrow_mut().push({}.to_string());",
+                rust_string_literal(target)
+            );
+        }
+        out.push_str("            sync_ui();\n");
         out.push_str("        });\n");
         out.push_str("    }\n");
     }
@@ -1308,8 +1484,21 @@ fn emit_gtk_widget(
                         ));
                     }
                 }
-                // Mandatory per Section 6: GTK 4 labels must enable wrapping
-                let _ = writeln!(out, "    {var}.set_wrap(true);");
+                match TextWrap::from_node(node) {
+                    TextWrap::Wrap => {
+                        let _ = writeln!(out, "    {var}.set_wrap(true);");
+                    }
+                    TextWrap::NoWrap => {
+                        let _ = writeln!(out, "    {var}.set_wrap(false);");
+                    }
+                    TextWrap::Ellipsis => {
+                        let _ = writeln!(out, "    {var}.set_wrap(false);");
+                        let _ = writeln!(
+                            out,
+                            "    {var}.set_ellipsize(gtk4::pango::EllipsizeMode::End);"
+                        );
+                    }
+                }
                 if let Some(align_kw) = prop_keyword(node, "align") {
                     let (xalign, justify) = match align_kw {
                         "leading" => ("0.0", "gtk4::Justification::Left"),
@@ -1539,6 +1728,18 @@ fn emit_gtk_widget(
                     arg_exprs,
                 });
             }
+            let tap_targets = refinel_core::collect_animation_trigger_targets(
+                &ctx.screen.view,
+                "tap",
+                node_id,
+            );
+            if !tap_targets.is_empty() {
+                ctx.animation_trigger_bindings.push(TriggerBinding {
+                    widget_var: var.clone(),
+                    activate: false,
+                    targets: tap_targets,
+                });
+            }
             var
         }
         ViewKind::TextField => {
@@ -1646,6 +1847,18 @@ fn emit_gtk_widget(
                     action_fn,
                     is_async,
                     arg_exprs,
+                });
+            }
+            let submit_targets = refinel_core::collect_animation_trigger_targets(
+                &ctx.screen.view,
+                "submit",
+                node_id,
+            );
+            if !submit_targets.is_empty() {
+                ctx.animation_trigger_bindings.push(TriggerBinding {
+                    widget_var: var.clone(),
+                    activate: true,
+                    targets: submit_targets,
                 });
             }
             ctx.sync_bindings.push(SyncBinding {
@@ -1759,6 +1972,19 @@ fn emit_gtk_widget(
         }
     };
 
+    if ctx.uses_animation_trigger && AnimationSpec::from_view_node(node).is_some() {
+        let playback_class = if node.animate_on().is_some() {
+            "refinel-animation-active"
+        } else {
+            css_class.as_str()
+        };
+        let _ = writeln!(
+            out,
+            "    motion_targets.borrow_mut().push(({}, {var}.clone().upcast(), {}));",
+            rust_string_literal(node_id),
+            rust_string_literal(playback_class)
+        );
+    }
     Ok(var)
 }
 
@@ -2071,7 +2297,21 @@ fn emit_gtk_dynamic_widget(
                         ));
                     }
                 }
-                let _ = writeln!(out, "{pad}{var}.set_wrap(true);");
+                match TextWrap::from_node(node) {
+                    TextWrap::Wrap => {
+                        let _ = writeln!(out, "{pad}{var}.set_wrap(true);");
+                    }
+                    TextWrap::NoWrap => {
+                        let _ = writeln!(out, "{pad}{var}.set_wrap(false);");
+                    }
+                    TextWrap::Ellipsis => {
+                        let _ = writeln!(out, "{pad}{var}.set_wrap(false);");
+                        let _ = writeln!(
+                            out,
+                            "{pad}{var}.set_ellipsize(gtk4::pango::EllipsizeMode::End);"
+                        );
+                    }
+                }
                 if let Some(align_kw) = prop_keyword(node, "align") {
                     let (xalign, justify) = match align_kw {
                         "leading" => ("0.0", "gtk4::Justification::Left"),
@@ -2255,6 +2495,12 @@ fn emit_gtk_dynamic_widget(
                 let _ = writeln!(out, "{pad}{{");
                 let _ = writeln!(out, "{pad}    let state = Rc::clone(&state);");
                 let _ = writeln!(out, "{pad}    let sync_ui_slot = Rc::clone(&sync_ui_slot);");
+                if ctx.uses_animation_trigger {
+                    let _ = writeln!(
+                        out,
+                        "{pad}    let animations = Rc::clone(&pending_animations);"
+                    );
+                }
                 for (idx, code, _) in &pre_eval_args {
                     let _ = writeln!(out, "{pad}    let arg_{idx} = {code};");
                 }
@@ -2275,6 +2521,9 @@ fn emit_gtk_dynamic_widget(
                 if is_async {
                     let mut full_args =
                         vec!["Rc::clone(&state)".to_string(), "sync_ui".to_string()];
+                    if ctx.uses_animation_trigger {
+                        full_args.push("Rc::clone(&animations)".to_string());
+                    }
                     full_args.extend(call_args);
                     let _ = writeln!(
                         out,
@@ -2283,6 +2532,9 @@ fn emit_gtk_dynamic_widget(
                     );
                 } else {
                     let mut full_args = vec!["&state".to_string(), "&sync_ui".to_string()];
+                    if ctx.uses_animation_trigger {
+                        full_args.push("&animations".to_string());
+                    }
                     full_args.extend(call_args);
                     let _ = writeln!(
                         out,
@@ -2290,6 +2542,36 @@ fn emit_gtk_dynamic_widget(
                         full_args.join(", ")
                     );
                 }
+                let _ = writeln!(out, "{pad}        }}");
+                let _ = writeln!(out, "{pad}    }});");
+                let _ = writeln!(out, "{pad}}}");
+            }
+            let tap_targets = refinel_core::collect_animation_trigger_targets(
+                &ctx.screen.view,
+                "tap",
+                node_id,
+            );
+            if !tap_targets.is_empty() {
+                ctx.uses_sync_ui_slot = true;
+                let _ = writeln!(out, "{pad}{{");
+                let _ = writeln!(out, "{pad}    let sync_ui_slot = Rc::clone(&sync_ui_slot);");
+                let _ = writeln!(
+                    out,
+                    "{pad}    let animations = Rc::clone(&pending_animations);"
+                );
+                let _ = writeln!(out, "{pad}    {var}.connect_clicked(move |_| {{");
+                for target in &tap_targets {
+                    let _ = writeln!(
+                        out,
+                        "{pad}        animations.borrow_mut().push({}.to_string());",
+                        rust_string_literal(target)
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "{pad}        if let Some(sync_ui) = sync_ui_slot.borrow().as_ref().cloned() {{"
+                );
+                let _ = writeln!(out, "{pad}            sync_ui();");
                 let _ = writeln!(out, "{pad}        }}");
                 let _ = writeln!(out, "{pad}    }});");
                 let _ = writeln!(out, "{pad}}}");
@@ -2402,6 +2684,12 @@ fn emit_gtk_dynamic_widget(
                 let _ = writeln!(out, "{pad}{{");
                 let _ = writeln!(out, "{pad}    let state = Rc::clone(&state);");
                 let _ = writeln!(out, "{pad}    let sync_ui_slot = Rc::clone(&sync_ui_slot);");
+                if ctx.uses_animation_trigger {
+                    let _ = writeln!(
+                        out,
+                        "{pad}    let animations = Rc::clone(&pending_animations);"
+                    );
+                }
                 for (idx, code, _) in &pre_eval_args {
                     let _ = writeln!(out, "{pad}    let arg_{idx} = {code};");
                 }
@@ -2422,6 +2710,9 @@ fn emit_gtk_dynamic_widget(
                 if is_async {
                     let mut full_args =
                         vec!["Rc::clone(&state)".to_string(), "sync_ui".to_string()];
+                    if ctx.uses_animation_trigger {
+                        full_args.push("Rc::clone(&animations)".to_string());
+                    }
                     full_args.extend(call_args);
                     let _ = writeln!(
                         out,
@@ -2430,6 +2721,9 @@ fn emit_gtk_dynamic_widget(
                     );
                 } else {
                     let mut full_args = vec!["&state".to_string(), "&sync_ui".to_string()];
+                    if ctx.uses_animation_trigger {
+                        full_args.push("&animations".to_string());
+                    }
                     full_args.extend(call_args);
                     let _ = writeln!(
                         out,
@@ -2437,6 +2731,36 @@ fn emit_gtk_dynamic_widget(
                         full_args.join(", ")
                     );
                 }
+                let _ = writeln!(out, "{pad}        }}");
+                let _ = writeln!(out, "{pad}    }});");
+                let _ = writeln!(out, "{pad}}}");
+            }
+            let submit_targets = refinel_core::collect_animation_trigger_targets(
+                &ctx.screen.view,
+                "submit",
+                node_id,
+            );
+            if !submit_targets.is_empty() {
+                ctx.uses_sync_ui_slot = true;
+                let _ = writeln!(out, "{pad}{{");
+                let _ = writeln!(out, "{pad}    let sync_ui_slot = Rc::clone(&sync_ui_slot);");
+                let _ = writeln!(
+                    out,
+                    "{pad}    let animations = Rc::clone(&pending_animations);"
+                );
+                let _ = writeln!(out, "{pad}    {var}.connect_activate(move |_| {{");
+                for target in &submit_targets {
+                    let _ = writeln!(
+                        out,
+                        "{pad}        animations.borrow_mut().push({}.to_string());",
+                        rust_string_literal(target)
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "{pad}        if let Some(sync_ui) = sync_ui_slot.borrow().as_ref().cloned() {{"
+                );
+                let _ = writeln!(out, "{pad}            sync_ui();");
                 let _ = writeln!(out, "{pad}        }}");
                 let _ = writeln!(out, "{pad}    }});");
                 let _ = writeln!(out, "{pad}}}");
@@ -2521,6 +2845,19 @@ fn emit_gtk_dynamic_widget(
         }
     };
 
+    if ctx.uses_animation_trigger && AnimationSpec::from_view_node(node).is_some() {
+        let playback_class = if node.animate_on().is_some() {
+            "refinel-animation-active"
+        } else {
+            css_class.as_str()
+        };
+        let _ = writeln!(
+            out,
+            "{pad}motion_targets.borrow_mut().push(({}, {var}.clone().upcast(), {}));",
+            rust_string_literal(node_id),
+            rust_string_literal(playback_class)
+        );
+    }
     Ok(var)
 }
 
@@ -2578,6 +2915,12 @@ fn emit_rust_action_fn(
 ) -> Result<(), CompileError> {
     let is_async = action_is_async(action);
     let fn_name = format!("action_{}", snake_case(&action.name));
+    let uses_animation_trigger = ctx
+        .screen
+        .is_some_and(|screen| {
+            screen.actions.iter().any(|a| a.body.contains_animate())
+                || refinel_core::view_has_animation_trigger(&screen.view)
+        });
 
     let mut env = state_types.clone();
     let mut local_state_set = state_set.clone();
@@ -2588,6 +2931,13 @@ fn emit_rust_action_fn(
     } else {
         params_rs.push(format!("state: &Rc<RefCell<{struct_name}>>"));
         params_rs.push("sync_ui: &Rc<dyn Fn()>".to_string());
+    }
+    if uses_animation_trigger {
+        if is_async {
+            params_rs.push("animations: Rc<RefCell<Vec<String>>>".to_string());
+        } else {
+            params_rs.push("animations: &Rc<RefCell<Vec<String>>>".to_string());
+        }
     }
 
     for param in &action.params {
@@ -2662,6 +3012,14 @@ fn emit_rust_stmt(
         }
         Stmt::Await { expr, .. } => {
             emit_rust_cap_or_expr_stmt(out, expr, env, state_set, ctx, &pad)
+        }
+        Stmt::Animate { node_id, .. } => {
+            let _ = writeln!(
+                out,
+                "{pad}animations.borrow_mut().push(String::from({}));",
+                rust_string_literal(node_id)
+            );
+            Ok(())
         }
         Stmt::If {
             cond,

@@ -5,7 +5,7 @@ use refinel_core::ast::{
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
-    AlignAnchor, AxisAlign, CompileError, CompiledBundle, TargetCompiler, TargetId,
+    AlignAnchor, AxisAlign, CompileError, CompiledBundle, TargetCompiler, TargetId, TextWrap,
     capability_supported_on, format_decimal, infer_expr_type, stmt_contains_async_capability,
     verify_app_for_target,
 };
@@ -89,7 +89,7 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
 
 fn emit_icons_file() -> String {
     let mut out = String::new();
-    out.push_str("import SwiftUI\n\n");
+    out.push_str("import SwiftUI\nimport Foundation\n\n");
     out.push_str("struct RefinelVectorIcon: View {\n");
     out.push_str("    let name: String\n");
     out.push_str("    let size: CGFloat\n");
@@ -295,20 +295,27 @@ public struct RefinelAnimationModifier: ViewModifier {
     let delay: Double
     let curve: RefinelCubicBezier
     let loop: RefinelAnimationLoop
-    @State private var appeared = false
+    let replayToken: Int
+    let playOnAppear: Bool
+    @State private var appeared: Bool
 
     public init(
         keyframes: [RefinelKeyframe],
         duration: Double,
         delay: Double,
         curve: RefinelCubicBezier,
-        loop: RefinelAnimationLoop
+        loop: RefinelAnimationLoop,
+        replayToken: Int = 0,
+        playOnAppear: Bool = true
     ) {
         self.keyframes = keyframes
         self.duration = duration
         self.delay = delay
         self.curve = curve
         self.loop = loop
+        self.replayToken = replayToken
+        self.playOnAppear = playOnAppear
+        _appeared = State(initialValue: !playOnAppear)
     }
 
     private var spec: RefinelAnimationSpec {
@@ -325,7 +332,27 @@ public struct RefinelAnimationModifier: ViewModifier {
         content
             .modifier(RefinelAnimationDriver(spec: spec, progress: appeared ? 1 : 0))
             .animation(spec.animation, value: appeared)
-            .onAppear { appeared = true }
+            .onAppear {
+                if playOnAppear {
+                    appeared = true
+                } else if replayToken > 0 {
+                    replay()
+                }
+            }
+            .onChange(of: replayToken) { _, _ in replay() }
+    }
+
+    private func replay() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            appeared = false
+        }
+        DispatchQueue.main.async {
+            withAnimation(spec.animation) {
+                appeared = true
+            }
+        }
     }
 }
 "#
@@ -922,6 +949,8 @@ fn emit_screen_file(app: &App, screen: &Screen, view_name: &str) -> Result<Strin
     let mut out = String::new();
     out.push_str("import SwiftUI\n\n");
     let _ = writeln!(out, "public struct {view_name}: View {{");
+    let uses_animation_triggers = screen.actions.iter().any(|a| a.body.contains_animate())
+        || refinel_core::view_has_animation_trigger(&screen.view);
 
     for st in &screen.states {
         let ident = swift_ident(&st.name);
@@ -930,7 +959,11 @@ fn emit_screen_file(app: &App, screen: &Screen, view_name: &str) -> Result<Strin
         let _ = writeln!(out, "    @State private var {ident}: {ty} = {init_code}");
     }
 
-    if !screen.states.is_empty() {
+    if uses_animation_triggers {
+        out.push_str("    @State private var __refinelMotionReplay: [String: Int] = [:]\n");
+    }
+
+    if !screen.states.is_empty() || uses_animation_triggers {
         out.push('\n');
     }
 
@@ -1047,6 +1080,14 @@ fn emit_stmt(
             }
             Ok(())
         }
+        Stmt::Animate { node_id, .. } => {
+            let _ = writeln!(
+                out,
+                "{pad}__refinelMotionReplay[{}, default: 0] += 1",
+                swift_string_literal(node_id)
+            );
+            Ok(())
+        }
         Stmt::If {
             cond,
             then_branch,
@@ -1118,7 +1159,7 @@ fn emit_stmt(
     }
 }
 
-fn swift_animation_modifier(node: &ViewNode) -> String {
+fn swift_animation_modifier(node: &ViewNode, replay_animations: bool) -> String {
     let Some(spec) = refinel_core::AnimationSpec::from_view_node(node) else {
         return String::new();
     };
@@ -1142,8 +1183,19 @@ fn swift_animation_modifier(node: &ViewNode) -> String {
         refinel_core::AnimationLoop::Infinite => ".infinite",
         refinel_core::AnimationLoop::Alternate => ".alternate",
     };
+    let mut replay_arg = if replay_animations {
+        format!(
+            ", replayToken: __refinelMotionReplay[{}, default: 0]",
+            swift_string_literal(node.id.as_deref().unwrap_or(""))
+        )
+    } else {
+        String::new()
+    };
+    if replay_animations && node.animate_on().is_some() {
+        replay_arg.push_str(", playOnAppear: false");
+    }
     format!(
-        ".modifier(RefinelAnimationModifier(keyframes: [{keyframes}], duration: {}, delay: {}, curve: RefinelCubicBezier(x1: {}, y1: {}, x2: {}, y2: {}), loop: {loop_keyword}))",
+        ".modifier(RefinelAnimationModifier(keyframes: [{keyframes}], duration: {}, delay: {}, curve: RefinelCubicBezier(x1: {}, y1: {}, x2: {}, y2: {}), loop: {loop_keyword}{replay_arg}))",
         format_decimal(spec.duration_ms / 1000.0, 4),
         format_decimal(spec.delay_ms / 1000.0, 4),
         format_decimal(curve.x1, 4),
@@ -1169,7 +1221,11 @@ fn emit_view_node(
     let pad = "    ".repeat(indent);
     let node_id = node.id.as_deref().unwrap_or("");
     let view_id_expr = emit_swift_view_id(node_id, loop_entries);
-    let anim_suffix = swift_animation_modifier(node);
+    let replay_animations = ctx.screen.is_some_and(|screen| {
+        screen.actions.iter().any(|a| a.body.contains_animate())
+            || refinel_core::view_has_animation_trigger(&screen.view)
+    });
+    let anim_suffix = swift_animation_modifier(node, replay_animations);
     let emit_anim = |out: &mut String, pad: &str| {
         if !anim_suffix.is_empty() {
             let _ = writeln!(out, "{pad}{anim_suffix}");
@@ -1319,6 +1375,17 @@ fn emit_view_node(
                 };
                 let _ = writeln!(out, "{pad}    .multilineTextAlignment({text_align})");
             }
+            match TextWrap::from_node(node) {
+                TextWrap::Wrap => {}
+                TextWrap::NoWrap => {
+                    let _ = writeln!(out, "{pad}    .lineLimit(1)");
+                    let _ = writeln!(out, "{pad}    .fixedSize(horizontal: true, vertical: false)");
+                }
+                TextWrap::Ellipsis => {
+                    let _ = writeln!(out, "{pad}    .lineLimit(1)");
+                    let _ = writeln!(out, "{pad}    .truncationMode(.tail)");
+                }
+            }
             if let Some(p) = node.prop("padding") {
                 let p_val = emit_dimension_prop(ctx, &p.value, env)?;
                 let _ = writeln!(out, "{pad}    .padding({p_val})");
@@ -1328,13 +1395,18 @@ fn emit_view_node(
                 let bg_val = emit_color_prop(app, &bg.value)?;
                 let _ = writeln!(out, "{pad}    .background({bg_val})");
             }
-            if let Some(rad) = node.prop("radius") {
-                let rad_val = emit_dimension_prop(ctx, &rad.value, env)?;
+            let rad_val = match node.prop("radius") {
+                Some(rad) => emit_dimension_prop(ctx, &rad.value, env)?,
+                None => "0".to_string(),
+            };
+            if node.prop("radius").is_some() {
                 let _ = writeln!(
                     out,
                     "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
                 );
             }
+            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
+            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), &rad_val)?;
             if let Some(m) = node.prop("margin") {
                 let m_val = emit_dimension_prop(ctx, &m.value, env)?;
                 let _ = writeln!(out, "{pad}    .padding({m_val})");
@@ -1357,34 +1429,50 @@ fn emit_view_node(
                 None => ".primary".to_string(),
             };
 
-            if let Some(tap) = node.prop("on-tap")
-                && let PropValue::ActionCall { name, args } = &tap.value
-            {
-                let action_decl = actions.get(name.as_str()).copied();
-                let is_async = action_decl
-                    .is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
-                let method = swift_ident(name);
-                let mut call_args = Vec::with_capacity(args.len());
-                for (idx, arg) in args.iter().enumerate() {
-                    let expected = action_decl
-                        .and_then(|a| a.params.get(idx))
-                        .and_then(|p| p.ty.as_ref());
-                    call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
-                }
-                let call = format!("{method}({})", call_args.join(", "));
-
+            let tap_targets = ctx
+                .screen
+                .map(|screen| {
+                    refinel_core::collect_animation_trigger_targets(&screen.view, "tap", node_id)
+                })
+                .unwrap_or_default();
+            let tap_action = node.prop("on-tap").and_then(|tap| match &tap.value {
+                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                _ => None,
+            });
+            if tap_action.is_some() || !tap_targets.is_empty() {
                 let _ = writeln!(out, "{pad}Button(action: {{");
-                if is_async {
-                    let task_ctor = if swift_shadows_concurrency_task(app) {
-                        "_Concurrency.Task"
+                if let Some((name, args)) = tap_action {
+                    let action_decl = actions.get(name).copied();
+                    let is_async = action_decl
+                        .is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
+                    let method = swift_ident(name);
+                    let mut call_args = Vec::with_capacity(args.len());
+                    for (idx, arg) in args.iter().enumerate() {
+                        let expected = action_decl
+                            .and_then(|a| a.params.get(idx))
+                            .and_then(|p| p.ty.as_ref());
+                        call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
+                    }
+                    let call = format!("{method}({})", call_args.join(", "));
+                    if is_async {
+                        let task_ctor = if swift_shadows_concurrency_task(app) {
+                            "_Concurrency.Task"
+                        } else {
+                            "Task"
+                        };
+                        let _ = writeln!(out, "{pad}    {task_ctor} {{");
+                        let _ = writeln!(out, "{pad}        await {call}");
+                        let _ = writeln!(out, "{pad}    }}");
                     } else {
-                        "Task"
-                    };
-                    let _ = writeln!(out, "{pad}    {task_ctor} {{");
-                    let _ = writeln!(out, "{pad}        await {call}");
-                    let _ = writeln!(out, "{pad}    }}");
-                } else {
-                    let _ = writeln!(out, "{pad}    {call}");
+                        let _ = writeln!(out, "{pad}    {call}");
+                    }
+                }
+                for target in &tap_targets {
+                    let _ = writeln!(
+                        out,
+                        "{pad}    __refinelMotionReplay[{}, default: 0] += 1",
+                        swift_string_literal(target)
+                    );
                 }
                 let _ = writeln!(out, "{pad}}}) {{");
             } else {
@@ -1450,6 +1538,8 @@ fn emit_view_node(
                 out,
                 "{mod_pad}.clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
             );
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, &rad_val)?;
             if let Some(m) = node.prop("margin") {
                 let m_val = emit_dimension_prop(ctx, &m.value, env)?;
                 let _ = writeln!(out, "{mod_pad}.padding({m_val})");
@@ -1523,37 +1613,60 @@ fn emit_view_node(
                 out,
                 "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
             );
+            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
+            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), &rad_val)?;
             if let Some(m) = node.prop("margin") {
                 let m_val = emit_dimension_prop(ctx, &m.value, env)?;
                 let _ = writeln!(out, "{pad}    .padding({m_val})");
             }
-            if let Some(submit) = node.prop("on-submit")
-                && let PropValue::ActionCall { name, args } = &submit.value
-            {
-                let action_decl = actions.get(name.as_str()).copied();
-                let is_async = action_decl
-                    .is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
-                let method = swift_ident(name);
-                let mut call_args = Vec::with_capacity(args.len());
-                for (idx, arg) in args.iter().enumerate() {
-                    let expected = action_decl
-                        .and_then(|a| a.params.get(idx))
-                        .and_then(|p| p.ty.as_ref());
-                    call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
-                }
-                let call = format!("{method}({})", call_args.join(", "));
+            let submit_targets = ctx
+                .screen
+                .map(|screen| {
+                    refinel_core::collect_animation_trigger_targets(
+                        &screen.view,
+                        "submit",
+                        node_id,
+                    )
+                })
+                .unwrap_or_default();
+            let submit_action = node.prop("on-submit").and_then(|submit| match &submit.value {
+                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                _ => None,
+            });
+            if submit_action.is_some() || !submit_targets.is_empty() {
                 let _ = writeln!(out, "{pad}    .onSubmit {{");
-                if is_async {
-                    let task_ctor = if swift_shadows_concurrency_task(app) {
-                        "_Concurrency.Task"
+                if let Some((name, args)) = submit_action {
+                    let action_decl = actions.get(name).copied();
+                    let is_async = action_decl
+                        .is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
+                    let method = swift_ident(name);
+                    let mut call_args = Vec::with_capacity(args.len());
+                    for (idx, arg) in args.iter().enumerate() {
+                        let expected = action_decl
+                            .and_then(|a| a.params.get(idx))
+                            .and_then(|p| p.ty.as_ref());
+                        call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
+                    }
+                    let call = format!("{method}({})", call_args.join(", "));
+                    if is_async {
+                        let task_ctor = if swift_shadows_concurrency_task(app) {
+                            "_Concurrency.Task"
+                        } else {
+                            "Task"
+                        };
+                        let _ = writeln!(out, "{pad}        {task_ctor} {{");
+                        let _ = writeln!(out, "{pad}            await {call}");
+                        let _ = writeln!(out, "{pad}        }}");
                     } else {
-                        "Task"
-                    };
-                    let _ = writeln!(out, "{pad}        {task_ctor} {{");
-                    let _ = writeln!(out, "{pad}            await {call}");
-                    let _ = writeln!(out, "{pad}        }}");
-                } else {
-                    let _ = writeln!(out, "{pad}        {call}");
+                        let _ = writeln!(out, "{pad}        {call}");
+                    }
+                }
+                for target in &submit_targets {
+                    let _ = writeln!(
+                        out,
+                        "{pad}        __refinelMotionReplay[{}, default: 0] += 1",
+                        swift_string_literal(target)
+                    );
                 }
                 let _ = writeln!(out, "{pad}    }}");
             }
@@ -1697,18 +1810,90 @@ fn emit_container_modifiers(
         let _ = writeln!(out, "{pad}.background({bg_val})");
     }
 
-    if let Some(rad) = node.prop("radius") {
-        let rad_val = emit_dimension_prop(ctx, &rad.value, env)?;
+    let rad_val = match node.prop("radius") {
+        Some(rad) => emit_dimension_prop(ctx, &rad.value, env)?,
+        None => "0".to_string(),
+    };
+    if node.prop("radius").is_some() {
         let _ = writeln!(
             out,
             "{pad}.clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
         );
     }
+    emit_shadow_modifier(out, ctx, node, env, pad)?;
+    emit_border_overlay(out, ctx, node, env, pad, &rad_val)?;
     if let Some(m) = node.prop("margin") {
         let m_val = emit_dimension_prop(ctx, &m.value, env)?;
         let _ = writeln!(out, "{pad}.padding({m_val})");
     }
 
+    Ok(())
+}
+
+fn emit_border_overlay(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+    radius_expr: &str,
+) -> Result<(), CompileError> {
+    let Some(border) = node.prop("border") else {
+        return Ok(());
+    };
+    let width = emit_dimension_prop(ctx, &border.value, env)?;
+    let color = match node.prop("border-color") {
+        Some(c) => emit_color_prop(ctx.app, &c.value)?,
+        None => ".primary".to_string(),
+    };
+    let _ = writeln!(
+        out,
+        "{pad}.overlay(RoundedRectangle(cornerRadius: {radius_expr}, style: .continuous).strokeBorder({color}, lineWidth: {width}))"
+    );
+    Ok(())
+}
+
+fn emit_shadow_modifier(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    let Some(prop) = node.prop("shadow") else {
+        return Ok(());
+    };
+    let alpha_expr = match &prop.value {
+        PropValue::Literal(LiteralValue::Int(i)) => {
+            let alpha = refinel_core::shadow_alpha(*i as f64);
+            if alpha <= 0.0 {
+                return Ok(());
+            }
+            format_number(alpha)
+        }
+        PropValue::Literal(LiteralValue::Float(f)) => {
+            let alpha = refinel_core::shadow_alpha(*f);
+            if alpha <= 0.0 {
+                return Ok(());
+            }
+            format_number(alpha)
+        }
+        PropValue::Expr { expr, .. } => {
+            let code = emit_expr(expr, env, None, true, ctx)?;
+            format!("Swift.min(Swift.max(Double({code}) / 100.0, 0.0), 1.0)")
+        }
+        _ => {
+            return Err(CompileError::Internal(
+                "invalid shadow property value".to_string(),
+            ));
+        }
+    };
+    let _ = writeln!(
+        out,
+        "{pad}.shadow(color: Color.black.opacity({alpha_expr}), radius: {}, x: 0, y: {})",
+        format_number(refinel_core::SHADOW_BLUR_RADIUS),
+        format_number(refinel_core::SHADOW_OFFSET_Y)
+    );
     Ok(())
 }
 

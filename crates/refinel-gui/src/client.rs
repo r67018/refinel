@@ -403,6 +403,7 @@ impl GuiClientState {
                 diff,
                 can_undo,
                 can_redo,
+                ..
             } => {
                 self.can_undo = can_undo;
                 self.can_redo = can_redo;
