@@ -6,7 +6,7 @@ use refinel_core::ast::{
 use refinel_core::sexpr::format_number;
 use refinel_core::{
     CompileError, CompiledBundle, TargetCompiler, TargetId, capability_supported_on,
-    infer_expr_type, stmt_contains_async_capability, verify_app_for_target,
+    format_decimal, infer_expr_type, stmt_contains_async_capability, verify_app_for_target,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -40,6 +40,9 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
 
     // 1. RefinelTokens.swift
     files.insert("RefinelTokens.swift".to_string(), emit_tokens_file(app));
+
+    // 1b. RefinelIcons.swift vector fallback for arbitrary Lucide icons
+    files.insert("RefinelIcons.swift".to_string(), emit_icons_file());
 
     // 2. RefinelCapabilities.swift (only when app declares capabilities)
     if !app.capabilities.is_empty() {
@@ -81,6 +84,250 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
     })
 }
 
+fn emit_icons_file() -> String {
+    let mut out = String::new();
+    out.push_str("import SwiftUI\n\n");
+    out.push_str("struct RefinelVectorIcon: View {\n");
+    out.push_str("    let name: String\n");
+    out.push_str("    let size: CGFloat\n");
+    out.push_str("    let draw: (inout Path) -> Void\n");
+    out.push_str("    var body: some View {\n");
+    out.push_str("        Canvas { context, canvasSize in\n");
+    out.push_str("            let scale = min(canvasSize.width, canvasSize.height) / 24.0\n");
+    out.push_str("            var path = Path()\n");
+    out.push_str("            draw(&path)\n");
+    out.push_str("            let transform = CGAffineTransform(scaleX: scale, y: scale)\n");
+    out.push_str("            let scaled = path.applying(transform)\n");
+    out.push_str("            context.stroke(scaled, with: .color(.primary), lineWidth: max(1.0, 2.0 * scale))\n");
+    out.push_str("        }\n");
+    out.push_str("        .frame(width: size, height: size)\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    out.push_str(emit_swift_animation_runtime());
+    out
+}
+
+/// Self-contained SwiftUI animation runtime emitted with generated apps.
+///
+/// All presets and custom `:keyframes` timelines are compiled to the same
+/// keyframe list plus cubic-bezier curve, matching refinel-core timing math:
+/// delay holds the 0% frame, per-segment easing, and once/infinite/alternate loops.
+fn emit_swift_animation_runtime() -> &'static str {
+    r#"public struct RefinelKeyframe: Equatable, Sendable {
+    public let atPercent: Double
+    public let opacity: Double
+    public let x: Double
+    public let y: Double
+
+    public init(atPercent: Double, opacity: Double, x: Double, y: Double) {
+        self.atPercent = atPercent
+        self.opacity = opacity
+        self.x = x
+        self.y = y
+    }
+}
+
+public struct RefinelCubicBezier: Equatable, Sendable {
+    public let x1: Double
+    public let y1: Double
+    public let x2: Double
+    public let y2: Double
+
+    public init(x1: Double, y1: Double, x2: Double, y2: Double) {
+        self.x1 = x1
+        self.y1 = y1
+        self.x2 = x2
+        self.y2 = y2
+    }
+
+    public func evaluate(_ t: Double) -> Double {
+        if !t.isFinite || t <= 0 { return 0 }
+        if t >= 1 { return 1 }
+        let u = solveU(t)
+        let inv = 1 - u
+        return 3 * inv * inv * u * y1 + 3 * inv * u * u * y2 + u * u * u
+    }
+
+    private func sampleX(_ u: Double) -> Double {
+        let inv = 1 - u
+        return 3 * inv * inv * u * x1 + 3 * inv * u * u * x2 + u * u * u
+    }
+
+    private func sampleDX(_ u: Double) -> Double {
+        let inv = 1 - u
+        return 3 * inv * inv * x1 + 6 * inv * u * (x2 - x1) + 3 * u * u * (1 - x2)
+    }
+
+    private func solveU(_ targetX: Double) -> Double {
+        var u = targetX
+        for _ in 0..<8 {
+            let err = sampleX(u) - targetX
+            if abs(err) < 1e-5 { return min(max(u, 0), 1) }
+            let dx = sampleDX(u)
+            if abs(dx) < 1e-6 { break }
+            u -= err / dx
+            if !u.isFinite { break }
+            u = min(max(u, 0), 1)
+        }
+        var lo = 0.0
+        var hi = 1.0
+        for _ in 0..<24 {
+            let mid = 0.5 * (lo + hi)
+            if sampleX(mid) < targetX { lo = mid } else { hi = mid }
+        }
+        return 0.5 * (lo + hi)
+    }
+}
+
+public struct RefinelAnimationFrame: Equatable, Sendable {
+    public let opacity: Double
+    public let x: Double
+    public let y: Double
+
+    public init(opacity: Double, x: Double, y: Double) {
+        self.opacity = opacity
+        self.x = x
+        self.y = y
+    }
+}
+
+public enum RefinelAnimationLoop: Equatable, Sendable {
+    case once
+    case infinite
+    case alternate
+}
+
+public struct RefinelAnimationSpec: Equatable, Sendable {
+    public let keyframes: [RefinelKeyframe]
+    public let duration: Double
+    public let delay: Double
+    public let curve: RefinelCubicBezier
+    public let loop: RefinelAnimationLoop
+
+    public init(
+        keyframes: [RefinelKeyframe],
+        duration: Double,
+        delay: Double,
+        curve: RefinelCubicBezier,
+        loop: RefinelAnimationLoop
+    ) {
+        self.keyframes = keyframes
+        self.duration = duration
+        self.delay = delay
+        self.curve = curve
+        self.loop = loop
+    }
+
+    public func frame(atProgress progress: Double) -> RefinelAnimationFrame {
+        guard let first = keyframes.first, let last = keyframes.last else {
+            return RefinelAnimationFrame(opacity: 1, x: 0, y: 0)
+        }
+        let percent = min(max(progress, 0), 1) * 100
+        if percent <= first.atPercent {
+            return RefinelAnimationFrame(
+                opacity: min(max(first.opacity, 0), 1),
+                x: first.x,
+                y: first.y
+            )
+        }
+        if percent >= last.atPercent {
+            return RefinelAnimationFrame(
+                opacity: min(max(last.opacity, 0), 1),
+                x: last.x,
+                y: last.y
+            )
+        }
+        var index = 0
+        while index + 1 < keyframes.count && keyframes[index + 1].atPercent < percent {
+            index += 1
+        }
+        let from = keyframes[index]
+        let to = keyframes[min(index + 1, keyframes.count - 1)]
+        let span = max(to.atPercent - from.atPercent, 1e-6)
+        let local = min(max((percent - from.atPercent) / span, 0), 1)
+        let eased = curve.evaluate(local)
+        return RefinelAnimationFrame(
+            opacity: min(max(from.opacity + (to.opacity - from.opacity) * eased, 0), 1),
+            x: from.x + (to.x - from.x) * eased,
+            y: from.y + (to.y - from.y) * eased
+        )
+    }
+
+    public var animation: SwiftUI.Animation {
+        let base = SwiftUI.Animation.linear(duration: duration)
+        let looping: SwiftUI.Animation
+        switch loop {
+        case .once:
+            looping = base
+        case .infinite:
+            looping = base.repeatForever(autoreverses: false)
+        case .alternate:
+            looping = base.repeatForever(autoreverses: true)
+        }
+        return delay > 0 ? looping.delay(delay) : looping
+    }
+}
+
+private struct RefinelAnimationDriver: ViewModifier, Animatable {
+    let spec: RefinelAnimationSpec
+    var progress: Double
+
+    nonisolated var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let frame = spec.frame(atProgress: progress)
+        content
+            .opacity(frame.opacity)
+            .offset(x: frame.x, y: frame.y)
+    }
+}
+
+public struct RefinelAnimationModifier: ViewModifier {
+    let keyframes: [RefinelKeyframe]
+    let duration: Double
+    let delay: Double
+    let curve: RefinelCubicBezier
+    let loop: RefinelAnimationLoop
+    @State private var appeared = false
+
+    public init(
+        keyframes: [RefinelKeyframe],
+        duration: Double,
+        delay: Double,
+        curve: RefinelCubicBezier,
+        loop: RefinelAnimationLoop
+    ) {
+        self.keyframes = keyframes
+        self.duration = duration
+        self.delay = delay
+        self.curve = curve
+        self.loop = loop
+    }
+
+    private var spec: RefinelAnimationSpec {
+        RefinelAnimationSpec(
+            keyframes: keyframes,
+            duration: duration,
+            delay: delay,
+            curve: curve,
+            loop: loop
+        )
+    }
+
+    public func body(content: Content) -> some View {
+        content
+            .modifier(RefinelAnimationDriver(spec: spec, progress: appeared ? 1 : 0))
+            .animation(spec.animation, value: appeared)
+            .onAppear { appeared = true }
+    }
+}
+"#
+}
+
 fn emit_logic_file(app: &App) -> Result<String, CompileError> {
     let mut out = String::new();
     out.push_str("import Foundation\n\n");
@@ -100,13 +347,17 @@ fn emit_logic_file(app: &App) -> Result<String, CompileError> {
     out.push_str("        case .err: return defaultValue\n");
     out.push_str("        }\n");
     out.push_str("    }\n\n");
-    out.push_str("    public func mapOk<U: Equatable>(_ transform: (T) -> U) -> RefinelResult<U, E> {\n");
+    out.push_str(
+        "    public func mapOk<U: Equatable>(_ transform: (T) -> U) -> RefinelResult<U, E> {\n",
+    );
     out.push_str("        switch self {\n");
     out.push_str("        case .ok(let v): return .ok(transform(v))\n");
     out.push_str("        case .err(let e): return .err(e)\n");
     out.push_str("        }\n");
     out.push_str("    }\n\n");
-    out.push_str("    public func mapErr<F: Equatable>(_ transform: (E) -> F) -> RefinelResult<T, F> {\n");
+    out.push_str(
+        "    public func mapErr<F: Equatable>(_ transform: (E) -> F) -> RefinelResult<T, F> {\n",
+    );
     out.push_str("        switch self {\n");
     out.push_str("        case .ok(let v): return .ok(v)\n");
     out.push_str("        case .err(let e): return .err(transform(e))\n");
@@ -131,12 +382,16 @@ fn emit_logic_file(app: &App) -> Result<String, CompileError> {
 
     // Pure runtime helpers
     out.push_str("public enum RefinelRuntime {\n");
-    out.push_str("    public static func parseInt(_ raw: String) -> RefinelResult<Int, String> {\n");
+    out.push_str(
+        "    public static func parseInt(_ raw: String) -> RefinelResult<Int, String> {\n",
+    );
     out.push_str("        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)\n");
     out.push_str("        if let v = Int(trimmed) { return .ok(v) }\n");
     out.push_str("        return .err(\"invalid integer: \\(trimmed)\")\n");
     out.push_str("    }\n\n");
-    out.push_str("    public static func parseFloat(_ raw: String) -> RefinelResult<Double, String> {\n");
+    out.push_str(
+        "    public static func parseFloat(_ raw: String) -> RefinelResult<Double, String> {\n",
+    );
     out.push_str("        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)\n");
     out.push_str("        if let v = Double(trimmed), v.isFinite { return .ok(v) }\n");
     out.push_str("        return .err(\"invalid float: \\(trimmed)\")\n");
@@ -181,23 +436,33 @@ fn emit_logic_file(app: &App) -> Result<String, CompileError> {
     out.push_str("    public static func drop<T>(_ items: [T], _ count: Int) -> [T] {\n");
     out.push_str("        Array(items.dropFirst(Swift.max(0, count)))\n");
     out.push_str("    }\n\n");
-    out.push_str("    public static func clamp<T: Comparable>(_ value: T, _ low: T, _ high: T) -> T {\n");
+    out.push_str(
+        "    public static func clamp<T: Comparable>(_ value: T, _ low: T, _ high: T) -> T {\n",
+    );
     out.push_str("        Swift.min(Swift.max(value, low), high)\n");
     out.push_str("    }\n\n");
     out.push_str("    public static func optionUnwrapOr<T>(_ opt: T?, _ defaultValue: T) -> T {\n");
     out.push_str("        opt ?? defaultValue\n");
     out.push_str("    }\n\n");
-    out.push_str("    public static func optionMap<T, U>(_ opt: T?, _ transform: (T) -> U) -> U? {\n");
+    out.push_str(
+        "    public static func optionMap<T, U>(_ opt: T?, _ transform: (T) -> U) -> U? {\n",
+    );
     out.push_str("        opt.map(transform)\n");
     out.push_str("    }\n\n");
-    out.push_str("    public static func optionAndThen<T, U>(_ opt: T?, _ transform: (T) -> U?) -> U? {\n");
+    out.push_str(
+        "    public static func optionAndThen<T, U>(_ opt: T?, _ transform: (T) -> U?) -> U? {\n",
+    );
     out.push_str("        opt.flatMap(transform)\n");
     out.push_str("    }\n\n");
     out.push_str("    public static func keyedItems<T, K: Hashable>(_ xs: [T], _ keyFn: (T) -> K) -> [RefinelKeyedItem<K, T>] {\n");
     out.push_str("        xs.map { RefinelKeyedItem(id: keyFn($0), value: $0) }\n");
     out.push_str("    }\n\n");
-    out.push_str("    public static func indexedItems<T>(_ xs: [T]) -> [RefinelKeyedItem<Int, T>] {\n");
-    out.push_str("        xs.enumerated().map { RefinelKeyedItem(id: $0.offset, value: $0.element) }\n");
+    out.push_str(
+        "    public static func indexedItems<T>(_ xs: [T]) -> [RefinelKeyedItem<Int, T>] {\n",
+    );
+    out.push_str(
+        "        xs.enumerated().map { RefinelKeyedItem(id: $0.offset, value: $0.element) }\n",
+    );
     out.push_str("    }\n");
     out.push_str("}\n\n");
     out.push_str("public struct RefinelKeyedItem<K: Hashable, V>: Identifiable {\n");
@@ -320,22 +585,30 @@ fn emit_tokens_file(app: &App) -> String {
     out.push_str("        })\n");
     out.push_str("        #elseif canImport(AppKit)\n");
     out.push_str("        return Color(NSColor(name: nil) { appearance in\n");
-    out.push_str("            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua\n");
+    out.push_str(
+        "            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua\n",
+    );
     out.push_str("            let hex = isDark ? dark : light\n");
     out.push_str("            let rgba = parseHexRGBA(hex)\n");
     out.push_str("            return NSColor(srgbRed: CGFloat(rgba.r), green: CGFloat(rgba.g), blue: CGFloat(rgba.b), alpha: CGFloat(rgba.a))\n");
     out.push_str("        })\n");
     out.push_str("        #else\n");
     out.push_str("        let rgba = parseHexRGBA(light)\n");
-    out.push_str("        return Color(.sRGB, red: rgba.r, green: rgba.g, blue: rgba.b, opacity: rgba.a)\n");
+    out.push_str(
+        "        return Color(.sRGB, red: rgba.r, green: rgba.g, blue: rgba.b, opacity: rgba.a)\n",
+    );
     out.push_str("        #endif\n");
     out.push_str("    }\n\n");
     out.push_str("    public static func hexColor(_ hex: String) -> Color {\n");
     out.push_str("        let rgba = parseHexRGBA(hex)\n");
-    out.push_str("        return Color(.sRGB, red: rgba.r, green: rgba.g, blue: rgba.b, opacity: rgba.a)\n");
+    out.push_str(
+        "        return Color(.sRGB, red: rgba.r, green: rgba.g, blue: rgba.b, opacity: rgba.a)\n",
+    );
     out.push_str("    }\n\n");
     out.push_str("    private static func parseHexRGBA(_ hex: String) -> (r: Double, g: Double, b: Double, a: Double) {\n");
-    out.push_str("        let cleaned = hex.trimmingCharacters(in: CharacterSet(charactersIn: \"#\"))\n");
+    out.push_str(
+        "        let cleaned = hex.trimmingCharacters(in: CharacterSet(charactersIn: \"#\"))\n",
+    );
     out.push_str("        var value: UInt64 = 0\n");
     out.push_str("        Scanner(string: cleaned).scanHexInt64(&value)\n");
     out.push_str("        if cleaned.count == 8 {\n");
@@ -414,6 +687,9 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
         .iter()
         .any(|c| matches!(*c, "clipboard/copy" | "haptics/impact"));
     let needs_local_auth = ordered_caps.contains(&"biometrics/authenticate");
+    let mut has_http_get = false;
+    let mut has_http_post = false;
+    let mut has_http_post_json = false;
 
     let mut permissions = Vec::new();
     let mut out = String::new();
@@ -457,7 +733,9 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
                 out.push_str("    @MainActor\n");
                 out.push_str("    public static func impact(_ style: String) {\n");
                 out.push_str("        #if canImport(UIKit)\n");
-                out.push_str("        let feedbackStyle: UIImpactFeedbackGenerator.FeedbackStyle\n");
+                out.push_str(
+                    "        let feedbackStyle: UIImpactFeedbackGenerator.FeedbackStyle\n",
+                );
                 out.push_str("        switch style {\n");
                 out.push_str("        case \"light\": feedbackStyle = .light\n");
                 out.push_str("        case \"heavy\": feedbackStyle = .heavy\n");
@@ -465,7 +743,9 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
                 out.push_str("        case \"rigid\": feedbackStyle = .rigid\n");
                 out.push_str("        default: feedbackStyle = .medium\n");
                 out.push_str("        }\n");
-                out.push_str("        let generator = UIImpactFeedbackGenerator(style: feedbackStyle)\n");
+                out.push_str(
+                    "        let generator = UIImpactFeedbackGenerator(style: feedbackStyle)\n",
+                );
                 out.push_str("        generator.prepare()\n");
                 out.push_str("        generator.impactOccurred()\n");
                 out.push_str("        #elseif canImport(AppKit)\n");
@@ -480,7 +760,9 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
                 out.push_str("public enum RefinelBiometrics {\n");
                 out.push_str("    @MainActor\n");
                 out.push_str("    @discardableResult\n");
-                out.push_str("    public static func authenticate(_ reason: String) async -> Bool {\n");
+                out.push_str(
+                    "    public static func authenticate(_ reason: String) async -> Bool {\n",
+                );
                 out.push_str("        #if canImport(LocalAuthentication)\n");
                 out.push_str("        let context = LAContext()\n");
                 out.push_str("        var error: NSError?\n");
@@ -498,12 +780,108 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
                 out.push_str("    }\n");
                 out.push_str("}\n");
             }
+            "http/get" => {
+                permissions.push("http/get".to_string());
+                has_http_get = true;
+            }
+            "http/post" => {
+                permissions.push("http/post".to_string());
+                has_http_post = true;
+            }
+            "http/post-json" => {
+                permissions.push("http/post-json".to_string());
+                has_http_post_json = true;
+            }
             other => {
                 return Err(CompileError::Internal(format!(
                     "unsupported capability '{other}' on target 'swiftui'"
                 )));
             }
         }
+    }
+
+    if has_http_get || has_http_post || has_http_post_json {
+        out.push('\n');
+        out.push_str("public enum RefinelHttp {\n");
+        out.push_str("    private static func parseURL(_ text: String) -> URL? {\n");
+        out.push_str("        guard let url = URL(string: text),\n");
+        out.push_str("              let scheme = url.scheme?.lowercased(),\n");
+        out.push_str("              scheme == \"http\" || scheme == \"https\",\n");
+        out.push_str("              let host = url.host,\n");
+        out.push_str("              !host.isEmpty else {\n");
+        out.push_str("            return nil\n");
+        out.push_str("        }\n");
+        out.push_str("        return url\n");
+        out.push_str("    }\n\n");
+        out.push_str("    private static func applyHeaders(_ headers: [HttpHeader], to request: inout URLRequest) {\n");
+        out.push_str("        for header in headers {\n");
+        out.push_str(
+            "            request.setValue(header.value, forHTTPHeaderField: header.name)\n",
+        );
+        out.push_str("        }\n");
+        out.push_str("    }\n\n");
+        out.push_str(
+            "    private static func send(_ request: URLRequest) async -> RefinelResult<HttpResponse, HttpError> {\n",
+        );
+        out.push_str("        do {\n");
+        out.push_str(
+            "            let (data, response) = try await URLSession.shared.data(for: request)\n",
+        );
+        out.push_str("            guard let http = response as? HTTPURLResponse else {\n");
+        out.push_str(
+            "                return .err(.requestFailed(\"HTTP response was unavailable\"))\n",
+        );
+        out.push_str("            }\n");
+        out.push_str("            var headers: [HttpHeader] = []\n");
+        out.push_str("            for (name, value) in http.allHeaderFields {\n");
+        out.push_str("                headers.append(HttpHeader(name: String(describing: name), value: String(describing: value)))\n");
+        out.push_str("            }\n");
+        out.push_str("            return .ok(HttpResponse(status: http.statusCode, headers: headers, body: String(decoding: data, as: UTF8.self)))\n");
+        out.push_str("        } catch {\n");
+        out.push_str("            return .err(.requestFailed(error.localizedDescription))\n");
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+        if has_http_get {
+            out.push('\n');
+            out.push_str("    public static func get(_ urlText: String, headers: [HttpHeader] = []) async -> RefinelResult<HttpResponse, HttpError> {\n");
+            out.push_str("        guard let url = parseURL(urlText) else {\n");
+            out.push_str("            return .err(.invalidUrl)\n");
+            out.push_str("        }\n");
+            out.push_str("        var request = URLRequest(url: url)\n");
+            out.push_str("        request.httpMethod = \"GET\"\n");
+            out.push_str("        applyHeaders(headers, to: &request)\n");
+            out.push_str("        return await send(request)\n");
+            out.push_str("    }\n");
+        }
+        if has_http_post {
+            out.push('\n');
+            out.push_str("    public static func post(_ urlText: String, _ body: String, headers: [HttpHeader] = []) async -> RefinelResult<HttpResponse, HttpError> {\n");
+            out.push_str("        guard let url = parseURL(urlText) else {\n");
+            out.push_str("            return .err(.invalidUrl)\n");
+            out.push_str("        }\n");
+            out.push_str("        var request = URLRequest(url: url)\n");
+            out.push_str("        request.httpMethod = \"POST\"\n");
+            out.push_str("        request.setValue(\"text/plain; charset=utf-8\", forHTTPHeaderField: \"Content-Type\")\n");
+            out.push_str("        applyHeaders(headers, to: &request)\n");
+            out.push_str("        request.httpBody = Data(body.utf8)\n");
+            out.push_str("        return await send(request)\n");
+            out.push_str("    }\n");
+        }
+        if has_http_post_json {
+            out.push('\n');
+            out.push_str("    public static func postJson(_ urlText: String, _ body: String, headers: [HttpHeader] = []) async -> RefinelResult<HttpResponse, HttpError> {\n");
+            out.push_str("        guard let url = parseURL(urlText) else {\n");
+            out.push_str("            return .err(.invalidUrl)\n");
+            out.push_str("        }\n");
+            out.push_str("        var request = URLRequest(url: url)\n");
+            out.push_str("        request.httpMethod = \"POST\"\n");
+            out.push_str("        request.setValue(\"application/json\", forHTTPHeaderField: \"Content-Type\")\n");
+            out.push_str("        applyHeaders(headers, to: &request)\n");
+            out.push_str("        request.httpBody = Data(body.utf8)\n");
+            out.push_str("        return await send(request)\n");
+            out.push_str("    }\n");
+        }
+        out.push_str("}\n");
     }
 
     Ok((out, permissions))
@@ -706,7 +1084,8 @@ fn emit_stmt(
             let _ = writeln!(out, "{pad}switch {scrut_code} {{");
             for arm in arms {
                 let mut arm_env = env.clone();
-                let case_pat = emit_swift_pattern(&arm.pattern, scrut_ty.as_ref(), &mut arm_env, ctx.app);
+                let case_pat =
+                    emit_swift_pattern(&arm.pattern, scrut_ty.as_ref(), &mut arm_env, ctx.app);
                 let _ = writeln!(out, "{pad}{case_pat}");
                 emit_stmt(out, &arm.body, state_types, &arm_env, ctx, indent + 1)?;
             }
@@ -736,6 +1115,41 @@ fn emit_stmt(
     }
 }
 
+fn swift_animation_modifier(node: &ViewNode) -> String {
+    let Some(spec) = refinel_core::AnimationSpec::from_view_node(node) else {
+        return String::new();
+    };
+    let keyframes = spec
+        .timeline()
+        .iter()
+        .map(|kf| {
+            format!(
+                "RefinelKeyframe(atPercent: {}, opacity: {}, x: {}, y: {})",
+                format_decimal(kf.at_percent, 3),
+                format_decimal(kf.opacity, 4),
+                format_decimal(kf.x, 3),
+                format_decimal(kf.y, 3),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let curve = spec.easing_curve();
+    let loop_keyword = match spec.loop_mode {
+        refinel_core::AnimationLoop::Once => ".once",
+        refinel_core::AnimationLoop::Infinite => ".infinite",
+        refinel_core::AnimationLoop::Alternate => ".alternate",
+    };
+    format!(
+        ".modifier(RefinelAnimationModifier(keyframes: [{keyframes}], duration: {}, delay: {}, curve: RefinelCubicBezier(x1: {}, y1: {}, x2: {}, y2: {}), loop: {loop_keyword}))",
+        format_decimal(spec.duration_ms / 1000.0, 4),
+        format_decimal(spec.delay_ms / 1000.0, 4),
+        format_decimal(curve.x1, 4),
+        format_decimal(curve.y1, 4),
+        format_decimal(curve.x2, 4),
+        format_decimal(curve.y2, 4),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_view_node(
     out: &mut String,
@@ -752,6 +1166,12 @@ fn emit_view_node(
     let pad = "    ".repeat(indent);
     let node_id = node.id.as_deref().unwrap_or("");
     let view_id_expr = emit_swift_view_id(node_id, loop_entries);
+    let anim_suffix = swift_animation_modifier(node);
+    let emit_anim = |out: &mut String, pad: &str| {
+        if !anim_suffix.is_empty() {
+            let _ = writeln!(out, "{pad}{anim_suffix}");
+        }
+    };
 
     match node.kind {
         ViewKind::VStack => {
@@ -764,7 +1184,10 @@ fn emit_view_node(
                 Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "0".to_string(),
             };
-            let _ = writeln!(out, "{pad}VStack(alignment: {align}, spacing: {spacing}) {{");
+            let _ = writeln!(
+                out,
+                "{pad}VStack(alignment: {align}, spacing: {spacing}) {{"
+            );
             if node.children.is_empty() {
                 let _ = writeln!(out, "{pad}    EmptyView()");
             } else {
@@ -785,6 +1208,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}}}");
             emit_container_modifiers(out, ctx, node, env, &pad, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
+            emit_anim(out, &pad);
         }
         ViewKind::HStack => {
             let align = match prop_keyword(node, "align") {
@@ -796,7 +1220,10 @@ fn emit_view_node(
                 Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "0".to_string(),
             };
-            let _ = writeln!(out, "{pad}HStack(alignment: {align}, spacing: {spacing}) {{");
+            let _ = writeln!(
+                out,
+                "{pad}HStack(alignment: {align}, spacing: {spacing}) {{"
+            );
             if node.children.is_empty() {
                 let _ = writeln!(out, "{pad}    EmptyView()");
             } else {
@@ -817,6 +1244,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}}}");
             emit_container_modifiers(out, ctx, node, env, &pad, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
+            emit_anim(out, &pad);
         }
         ViewKind::Box => {
             let align = match prop_keyword(node, "align") {
@@ -851,11 +1279,12 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}}}");
             emit_container_modifiers(out, ctx, node, env, &pad, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
+            emit_anim(out, &pad);
         }
         ViewKind::Text => {
-            let val_prop = node.prop("value").ok_or_else(|| {
-                CompileError::Internal("text node missing :value".to_string())
-            })?;
+            let val_prop = node
+                .prop("value")
+                .ok_or_else(|| CompileError::Internal("text node missing :value".to_string()))?;
             let text_expr = emit_string_prop(ctx, &val_prop.value, env)?;
             let size = match node.prop("size") {
                 Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
@@ -868,33 +1297,21 @@ fn emit_view_node(
             };
 
             if let Some(icon_name) = prop_icon(node) {
-                let sf = swift_sf_symbol(icon_name);
+                let icon_expr = swift_icon_expr(icon_name, &size);
                 match &val_prop.value {
                     PropValue::Literal(LiteralValue::Str(s)) if s.is_empty() => {
-                        let _ = writeln!(
-                            out,
-                            "{pad}Image(systemName: {})",
-                            swift_string_literal(sf)
-                        );
+                        let _ = writeln!(out, "{pad}{icon_expr}");
                     }
                     PropValue::Literal(_) => {
                         let _ = writeln!(out, "{pad}HStack(spacing: 6) {{");
-                        let _ = writeln!(
-                            out,
-                            "{pad}    Image(systemName: {})",
-                            swift_string_literal(sf)
-                        );
+                        let _ = writeln!(out, "{pad}    {icon_expr}");
                         let _ = writeln!(out, "{pad}    Text({text_expr})");
                         let _ = writeln!(out, "{pad}}}");
                     }
                     _ => {
                         let _ = writeln!(out, "{pad}HStack(spacing: 6) {{");
                         let _ = writeln!(out, "{pad}    let __refinelText = {text_expr}");
-                        let _ = writeln!(
-                            out,
-                            "{pad}    Image(systemName: {})",
-                            swift_string_literal(sf)
-                        );
+                        let _ = writeln!(out, "{pad}    {icon_expr}");
                         let _ = writeln!(out, "{pad}    if !__refinelText.isEmpty {{");
                         let _ = writeln!(out, "{pad}        Text(__refinelText)");
                         let _ = writeln!(out, "{pad}    }}");
@@ -931,12 +1348,17 @@ fn emit_view_node(
                     "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
                 );
             }
+            if let Some(m) = node.prop("margin") {
+                let m_val = emit_dimension_prop(ctx, &m.value, env)?;
+                let _ = writeln!(out, "{pad}    .padding({m_val})");
+            }
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
         }
         ViewKind::Button => {
-            let label_prop = node.prop("label").ok_or_else(|| {
-                CompileError::Internal("button node missing :label".to_string())
-            })?;
+            let label_prop = node
+                .prop("label")
+                .ok_or_else(|| CompileError::Internal("button node missing :label".to_string()))?;
             let label_expr = emit_string_prop(ctx, &label_prop.value, env)?;
             let size = match node.prop("size") {
                 Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
@@ -985,33 +1407,21 @@ fn emit_view_node(
             let inner_pad = format!("{pad}    ");
             let mod_pad = format!("{pad}        ");
             if let Some(icon_name) = prop_icon(node) {
-                let sf = swift_sf_symbol(icon_name);
+                let icon_expr = swift_icon_expr(icon_name, &size);
                 match &label_prop.value {
                     PropValue::Literal(LiteralValue::Str(s)) if s.is_empty() => {
-                        let _ = writeln!(
-                            out,
-                            "{inner_pad}Image(systemName: {})",
-                            swift_string_literal(sf)
-                        );
+                        let _ = writeln!(out, "{inner_pad}{icon_expr}");
                     }
                     PropValue::Literal(_) => {
                         let _ = writeln!(out, "{inner_pad}HStack(spacing: 6) {{");
-                        let _ = writeln!(
-                            out,
-                            "{mod_pad}Image(systemName: {})",
-                            swift_string_literal(sf)
-                        );
+                        let _ = writeln!(out, "{mod_pad}{icon_expr}");
                         let _ = writeln!(out, "{mod_pad}Text({label_expr})");
                         let _ = writeln!(out, "{inner_pad}}}");
                     }
                     _ => {
                         let _ = writeln!(out, "{inner_pad}HStack(spacing: 6) {{");
                         let _ = writeln!(out, "{mod_pad}let __refinelLabel = {label_expr}");
-                        let _ = writeln!(
-                            out,
-                            "{mod_pad}Image(systemName: {})",
-                            swift_string_literal(sf)
-                        );
+                        let _ = writeln!(out, "{mod_pad}{icon_expr}");
                         let _ = writeln!(out, "{mod_pad}if !__refinelLabel.isEmpty {{");
                         let _ = writeln!(out, "{mod_pad}    Text(__refinelLabel)");
                         let _ = writeln!(out, "{mod_pad}}}");
@@ -1053,9 +1463,14 @@ fn emit_view_node(
                 out,
                 "{mod_pad}.clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
             );
+            if let Some(m) = node.prop("margin") {
+                let m_val = emit_dimension_prop(ctx, &m.value, env)?;
+                let _ = writeln!(out, "{mod_pad}.padding({m_val})");
+            }
             let _ = writeln!(out, "{pad}}}");
             let _ = writeln!(out, "{pad}.buttonStyle(.plain)");
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
+            emit_anim(out, &pad);
         }
         ViewKind::TextField => {
             let placeholder_expr = match node.prop("placeholder") {
@@ -1083,7 +1498,10 @@ fn emit_view_node(
                 None => ".primary".to_string(),
             };
 
-            let _ = writeln!(out, "{pad}TextField({placeholder_expr}, text: ${state_ident})");
+            let _ = writeln!(
+                out,
+                "{pad}TextField({placeholder_expr}, text: ${state_ident})"
+            );
             let _ = writeln!(out, "{pad}    .textFieldStyle(.plain)");
             let _ = writeln!(out, "{pad}    .font({font_expr})");
             let _ = writeln!(out, "{pad}    .foregroundStyle({fg})");
@@ -1118,7 +1536,42 @@ fn emit_view_node(
                 out,
                 "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
             );
+            if let Some(m) = node.prop("margin") {
+                let m_val = emit_dimension_prop(ctx, &m.value, env)?;
+                let _ = writeln!(out, "{pad}    .padding({m_val})");
+            }
+            if let Some(submit) = node.prop("on-submit")
+                && let PropValue::ActionCall { name, args } = &submit.value
+            {
+                let action_decl = actions.get(name.as_str()).copied();
+                let is_async = action_decl
+                    .is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
+                let method = swift_ident(name);
+                let mut call_args = Vec::with_capacity(args.len());
+                for (idx, arg) in args.iter().enumerate() {
+                    let expected = action_decl
+                        .and_then(|a| a.params.get(idx))
+                        .and_then(|p| p.ty.as_ref());
+                    call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
+                }
+                let call = format!("{method}({})", call_args.join(", "));
+                let _ = writeln!(out, "{pad}    .onSubmit {{");
+                if is_async {
+                    let task_ctor = if swift_shadows_concurrency_task(app) {
+                        "_Concurrency.Task"
+                    } else {
+                        "Task"
+                    };
+                    let _ = writeln!(out, "{pad}        {task_ctor} {{");
+                    let _ = writeln!(out, "{pad}            await {call}");
+                    let _ = writeln!(out, "{pad}        }}");
+                } else {
+                    let _ = writeln!(out, "{pad}        {call}");
+                }
+                let _ = writeln!(out, "{pad}    }}");
+            }
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
         }
         ViewKind::If => {
             let cond = node.condition.as_ref().ok_or_else(|| {
@@ -1158,6 +1611,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    }}");
             let _ = writeln!(out, "{pad}}}");
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
+            emit_anim(out, &pad);
         }
         ViewKind::For => {
             let for_loop = node.for_loop.as_ref().ok_or_else(|| {
@@ -1263,6 +1717,10 @@ fn emit_container_modifiers(
             "{pad}.clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
         );
     }
+    if let Some(m) = node.prop("margin") {
+        let m_val = emit_dimension_prop(ctx, &m.value, env)?;
+        let _ = writeln!(out, "{pad}.padding({m_val})");
+    }
 
     Ok(())
 }
@@ -1276,7 +1734,10 @@ fn emit_frame_modifier(
     is_root: bool,
 ) -> Result<(), CompileError> {
     if is_root {
-        let _ = writeln!(out, "{pad}.frame(maxWidth: .infinity, maxHeight: .infinity)");
+        let _ = writeln!(
+            out,
+            "{pad}.frame(maxWidth: .infinity, maxHeight: .infinity)"
+        );
         return Ok(());
     }
 
@@ -1312,13 +1773,19 @@ fn emit_color_prop(app: &App, val: &PropValue) -> Result<String, CompileError> {
             raw,
         } => {
             if app.tokens.find_color(name).is_none() {
-                return Err(CompileError::Internal(format!("unknown color token '{raw}'")));
+                return Err(CompileError::Internal(format!(
+                    "unknown color token '{raw}'"
+                )));
             }
-            Ok(format!("RefinelTokens.{}", token_ident(TokenCategory::Color, name)))
+            Ok(format!(
+                "RefinelTokens.{}",
+                token_ident(TokenCategory::Color, name)
+            ))
         }
-        PropValue::Literal(LiteralValue::Str(hex)) => {
-            Ok(format!("RefinelTokens.hexColor({})", swift_string_literal(hex)))
-        }
+        PropValue::Literal(LiteralValue::Str(hex)) => Ok(format!(
+            "RefinelTokens.hexColor({})",
+            swift_string_literal(hex)
+        )),
         _ => Err(CompileError::Internal(
             "invalid color property value".to_string(),
         )),
@@ -1499,13 +1966,12 @@ fn emit_expr(
         Expr::RecordConstruct {
             type_name, fields, ..
         } => {
-            let rec = ctx.app.find_record(type_name).ok_or_else(|| {
-                CompileError::Internal(format!("unknown record '{type_name}'"))
-            })?;
-            let field_map: HashMap<&str, &Expr> = fields
-                .iter()
-                .map(|f| (f.name.as_str(), &f.value))
-                .collect();
+            let rec = ctx
+                .app
+                .find_record(type_name)
+                .ok_or_else(|| CompileError::Internal(format!("unknown record '{type_name}'")))?;
+            let field_map: HashMap<&str, &Expr> =
+                fields.iter().map(|f| (f.name.as_str(), &f.value)).collect();
             let mut args = Vec::with_capacity(rec.fields.len());
             for f_decl in &rec.fields {
                 let val_expr = field_map.get(f_decl.name.as_str()).ok_or_else(|| {
@@ -1517,7 +1983,11 @@ fn emit_expr(
                 let val_code = emit_expr_coerced(val_expr, env, Some(&f_decl.ty), ctx)?;
                 args.push(format!("{}: {val_code}", swift_ident(&f_decl.name)));
             }
-            Ok(format!("{}({})", swift_type_ident(&rec.name), args.join(", ")))
+            Ok(format!(
+                "{}({})",
+                swift_type_ident(&rec.name),
+                args.join(", ")
+            ))
         }
         Expr::FieldAccess { target, field, .. } => {
             let t_code = emit_expr(target, env, None, false, ctx)?;
@@ -1549,9 +2019,10 @@ fn emit_expr(
             payload,
             ..
         } => {
-            let en = ctx.app.find_enum(enum_name).ok_or_else(|| {
-                CompileError::Internal(format!("unknown enum '{enum_name}'"))
-            })?;
+            let en = ctx
+                .app
+                .find_enum(enum_name)
+                .ok_or_else(|| CompileError::Internal(format!("unknown enum '{enum_name}'")))?;
             let v_decl = en.find_variant(variant).ok_or_else(|| {
                 CompileError::Internal(format!("unknown variant '{enum_name}/{variant}'"))
             })?;
@@ -1663,7 +2134,8 @@ fn emit_expr(
             let mut cases = Vec::with_capacity(arms.len());
             for arm in arms {
                 let mut arm_env = env.clone();
-                let pat = emit_swift_pattern(&arm.pattern, scrut_ty.as_ref(), &mut arm_env, ctx.app);
+                let pat =
+                    emit_swift_pattern(&arm.pattern, scrut_ty.as_ref(), &mut arm_env, ctx.app);
                 let body_code = emit_expr_coerced(&arm.body, &arm_env, ret_ty.as_ref(), ctx)?;
                 cases.push(format!("{pat} return {body_code}"));
             }
@@ -1781,10 +2253,111 @@ fn emit_expr(
             }
             "biometrics/authenticate" => {
                 let arg0 = args.first().ok_or_else(|| {
-                    CompileError::Internal("biometrics/authenticate requires 1 argument".to_string())
+                    CompileError::Internal(
+                        "biometrics/authenticate requires 1 argument".to_string(),
+                    )
                 })?;
                 let arg_code = emit_expr(arg0, env, Some(&ValueType::String), true, ctx)?;
                 let call = format!("RefinelBiometrics.authenticate({arg_code})");
+                Ok(if ctx.auto_await {
+                    format!("await {call}")
+                } else {
+                    call
+                })
+            }
+            "http/get" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(CompileError::Internal(
+                        "http/get expects a URL and optional headers".to_string(),
+                    ));
+                }
+                let arg0 = args.first().ok_or_else(|| {
+                    CompileError::Internal("http/get requires 1 argument".to_string())
+                })?;
+                let url_code = emit_expr(arg0, env, Some(&ValueType::String), true, ctx)?;
+                let call = if let Some(headers) = args.get(1) {
+                    let headers_code = emit_expr(
+                        headers,
+                        env,
+                        Some(&ValueType::List(Box::new(ValueType::Named(
+                            "HttpHeader".to_string(),
+                        )))),
+                        true,
+                        ctx,
+                    )?;
+                    format!("RefinelHttp.get({url_code}, headers: {headers_code})")
+                } else {
+                    format!("RefinelHttp.get({url_code})")
+                };
+                Ok(if ctx.auto_await {
+                    format!("await {call}")
+                } else {
+                    call
+                })
+            }
+            "http/post" => {
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(CompileError::Internal(
+                        "http/post expects a URL, a body, and optional headers".to_string(),
+                    ));
+                }
+                let (Some(url), Some(body)) = (args.first(), args.get(1)) else {
+                    return Err(CompileError::Internal(
+                        "http/post requires 2 arguments".to_string(),
+                    ));
+                };
+                let url_code = emit_expr(url, env, Some(&ValueType::String), true, ctx)?;
+                let body_code = emit_expr(body, env, Some(&ValueType::String), true, ctx)?;
+                let call = if let Some(headers) = args.get(2) {
+                    let headers_code = emit_expr(
+                        headers,
+                        env,
+                        Some(&ValueType::List(Box::new(ValueType::Named(
+                            "HttpHeader".to_string(),
+                        )))),
+                        true,
+                        ctx,
+                    )?;
+                    format!("RefinelHttp.post({url_code}, {body_code}, headers: {headers_code})")
+                } else {
+                    format!("RefinelHttp.post({url_code}, {body_code})")
+                };
+                Ok(if ctx.auto_await {
+                    format!("await {call}")
+                } else {
+                    call
+                })
+            }
+            "http/post-json" => {
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(CompileError::Internal(
+                        "http/post-json expects a URL, a JSON body, and optional headers"
+                            .to_string(),
+                    ));
+                }
+                let (Some(url), Some(body)) = (args.first(), args.get(1)) else {
+                    return Err(CompileError::Internal(
+                        "http/post-json requires 2 arguments".to_string(),
+                    ));
+                };
+                let url_code = emit_expr(url, env, Some(&ValueType::String), true, ctx)?;
+                let body_code = emit_expr(body, env, Some(&ValueType::String), true, ctx)?;
+                let call = if let Some(headers) = args.get(2) {
+                    let headers_code = emit_expr(
+                        headers,
+                        env,
+                        Some(&ValueType::List(Box::new(ValueType::Named(
+                            "HttpHeader".to_string(),
+                        )))),
+                        true,
+                        ctx,
+                    )?;
+                    format!(
+                        "RefinelHttp.postJson({url_code}, {body_code}, headers: {headers_code})"
+                    )
+                } else {
+                    format!("RefinelHttp.postJson({url_code}, {body_code})")
+                };
                 Ok(if ctx.auto_await {
                     format!("await {call}")
                 } else {
@@ -1968,7 +2541,9 @@ fn emit_builtin_swift(
         }
         "trim" => {
             let s = emit_expr(&args[0], env, Some(&ValueType::String), false, ctx)?;
-            Ok(format!("{s}.trimmingCharacters(in: .whitespacesAndNewlines)"))
+            Ok(format!(
+                "{s}.trimmingCharacters(in: .whitespacesAndNewlines)"
+            ))
         }
         "lower" => {
             let s = emit_expr(&args[0], env, Some(&ValueType::String), false, ctx)?;
@@ -2286,7 +2861,10 @@ fn emit_builtin_swift(
 }
 
 fn capability_is_async(capability: &str) -> bool {
-    matches!(capability, "clipboard/copy" | "biometrics/authenticate")
+    matches!(
+        capability,
+        "clipboard/copy" | "biometrics/authenticate" | "http/get" | "http/post" | "http/post-json"
+    )
 }
 
 fn prop_keyword<'a>(node: &'a ViewNode, prop_name: &str) -> Option<&'a str> {
@@ -2303,25 +2881,70 @@ fn prop_icon(node: &ViewNode) -> Option<&str> {
     })
 }
 
-fn swift_sf_symbol(icon_name: &str) -> &'static str {
+fn swift_known_sf_symbol(icon_name: &str) -> Option<&'static str> {
     match icon_name {
-        "copy" => "doc.on.doc",
-        "plus" => "plus",
-        "check" => "checkmark",
-        "trash" => "trash",
-        "edit" => "pencil",
-        "search" => "magnifyingglass",
-        "settings" => "gearshape",
-        "close" => "xmark",
-        "arrow-right" => "arrow.right",
-        "sparkles" => "sparkles",
-        "refresh" => "arrow.clockwise",
-        "share" => "square.and.arrow.up",
-        "heart" => "heart",
-        "star" => "star",
-        "info" => "info.circle",
-        _ => "questionmark.circle",
+        "copy" => Some("doc.on.doc"),
+        "plus" => Some("plus"),
+        "check" => Some("checkmark"),
+        "trash" => Some("trash"),
+        "edit" => Some("pencil"),
+        "search" => Some("magnifyingglass"),
+        "settings" => Some("gearshape"),
+        "close" => Some("xmark"),
+        "arrow-right" => Some("arrow.right"),
+        "sparkles" => Some("sparkles"),
+        "refresh" => Some("arrow.clockwise"),
+        "share" => Some("square.and.arrow.up"),
+        "heart" => Some("heart"),
+        "star" => Some("star"),
+        "info" => Some("info.circle"),
+        _ => None,
     }
+}
+
+fn swift_icon_expr(icon_name: &str, size_expr: &str) -> String {
+    if let Some(sf) = swift_known_sf_symbol(icon_name) {
+        return format!(
+            "Image(systemName: {}).font(.system(size: {size_expr}))",
+            swift_string_literal(sf)
+        );
+    }
+    let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+    if let Some(entry) = refinel_core::lookup_icon(canonical) {
+        let mut path_cmds = String::new();
+        for shape in &entry.paths {
+            let cmds = refinel_core::expand_icon_path(&shape.d);
+            for cmd in cmds {
+                match cmd[0] as u8 as char {
+                    'M' => {
+                        path_cmds.push_str(&format!(
+                            "p.move(to: CGPoint(x: {}, y: {}))\n",
+                            cmd[1], cmd[2]
+                        ));
+                    }
+                    'L' => {
+                        path_cmds.push_str(&format!(
+                            "p.addLine(to: CGPoint(x: {}, y: {}))\n",
+                            cmd[1], cmd[2]
+                        ));
+                    }
+                    'C' => {
+                        path_cmds.push_str(&format!(
+                            "p.addCurve(to: CGPoint(x: {}, y: {}), control1: CGPoint(x: {}, y: {}), control2: CGPoint(x: {}, y: {}))\n",
+                            cmd[5], cmd[6], cmd[1], cmd[2], cmd[3], cmd[4]
+                        ));
+                    }
+                    'Z' => path_cmds.push_str("p.closeSubpath()\n"),
+                    _ => {}
+                }
+            }
+        }
+        return format!(
+            "RefinelVectorIcon(name: {}, size: {size_expr}, draw: {{ p in\n{path_cmds}}})",
+            swift_string_literal(canonical)
+        );
+    }
+    "Image(systemName: \"questionmark.circle\").font(.system(size: 16))".to_string()
 }
 
 fn swift_type(ty: &ValueType) -> String {
@@ -2355,10 +2978,7 @@ fn swift_shadows_type(app: &App, name: &str) -> bool {
             .records
             .iter()
             .any(|r| swift_type_ident(&r.name) == name)
-        || app
-            .enums
-            .iter()
-            .any(|e| swift_type_ident(&e.name) == name)
+        || app.enums.iter().any(|e| swift_type_ident(&e.name) == name)
 }
 
 fn swift_shadows_concurrency_task(app: &App) -> bool {

@@ -1,15 +1,16 @@
 use crate::backend::StudioClientState;
-use crate::fonts::{RefinelWeight, FontCatalog};
-use crate::icons::{Icon, lucide_icon};
+use crate::fonts::{FontCatalog, RefinelWeight, ui_font_family};
+use crate::icons::{Icon, catalog_icon};
 use crate::text_input::{StudioTextInput, TextHorizontalAlign, TextInputStyle};
 use crate::theme::{self, ResolvedTheme};
-use refinel_core::{RenderNode, ResolvedPropValue, RuntimeValue};
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Corners, Element, ElementId, Entity, FontWeight,
-    GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    PathBuilder, Pixels, Point, SharedString, Style, Window, canvas, div, fill, point, prelude::*,
-    px, relative, size,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, Corners, CursorStyle, DispatchPhase,
+    Element, ElementId, Entity, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    PathBuilder, Pixels, Point, ShapedLine, SharedString, Style, TextRun, Window, canvas, div,
+    fill, font, point, prelude::*, px, relative, size,
 };
+use refinel_core::{RenderNode, ResolvedPropValue, RuntimeValue};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -34,12 +35,28 @@ pub struct NodeBoundsRegistry {
     pub canvas_bounds: Option<Bounds<Pixels>>,
     pub nodes: HashMap<String, NodeGeometry>,
     pub paint_order: Vec<String>,
+    pub spacing_handles: Vec<(SpacingHandleKind, Bounds<Pixels>)>,
 }
 
 impl NodeBoundsRegistry {
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.paint_order.clear();
+        self.spacing_handles.clear();
+    }
+
+    pub fn hit_test_spacing_handle(&self, pos: Point<Pixels>) -> Option<SpacingHandleKind> {
+        if let Some(cb) = self.canvas_bounds
+            && !cb.contains(&pos)
+        {
+            return None;
+        }
+        for &(kind, bounds) in self.spacing_handles.iter().rev() {
+            if bounds.contains(&pos) {
+                return Some(kind);
+            }
+        }
+        None
     }
 
     pub fn hit_test_deepest(&self, pos: Point<Pixels>) -> Option<&NodeGeometry> {
@@ -66,10 +83,7 @@ impl NodeBoundsRegistry {
             if cur == ancestor_id {
                 return true;
             }
-            cursor = self
-                .nodes
-                .get(cur)
-                .and_then(|g| g.parent_id.as_deref());
+            cursor = self.nodes.get(cur).and_then(|g| g.parent_id.as_deref());
         }
         false
     }
@@ -105,7 +119,8 @@ impl NodeBoundsRegistry {
         if container.is_hstack {
             let mut insert_idx = visible_children.len();
             for (idx, child) in visible_children.iter().enumerate() {
-                let mid_x = f32::from(child.bounds.origin.x) + f32::from(child.bounds.size.width) * 0.5;
+                let mid_x =
+                    f32::from(child.bounds.origin.x) + f32::from(child.bounds.size.width) * 0.5;
                 if f32::from(pointer.x) < mid_x {
                     insert_idx = idx;
                     break;
@@ -134,7 +149,8 @@ impl NodeBoundsRegistry {
                 .first()
                 .map(|c| f32::from(c.bounds.origin.y) + f32::from(c.bounds.size.height) + 4.0)
                 .unwrap_or_else(|| {
-                    f32::from(container.bounds.origin.y) + f32::from(container.bounds.size.height) - 12.0
+                    f32::from(container.bounds.origin.y) + f32::from(container.bounds.size.height)
+                        - 12.0
                 });
             Some(DropTargetPreview {
                 target_parent_id: container.id.clone(),
@@ -148,7 +164,8 @@ impl NodeBoundsRegistry {
         } else {
             let mut insert_idx = visible_children.len();
             for (idx, child) in visible_children.iter().enumerate() {
-                let mid_y = f32::from(child.bounds.origin.y) + f32::from(child.bounds.size.height) * 0.5;
+                let mid_y =
+                    f32::from(child.bounds.origin.y) + f32::from(child.bounds.size.height) * 0.5;
                 if f32::from(pointer.y) < mid_y {
                     insert_idx = idx;
                     break;
@@ -182,7 +199,8 @@ impl NodeBoundsRegistry {
             } else {
                 (
                     f32::from(container.bounds.origin.x) + 24.0,
-                    f32::from(container.bounds.origin.x) + f32::from(container.bounds.size.width) - 24.0,
+                    f32::from(container.bounds.origin.x) + f32::from(container.bounds.size.width)
+                        - 24.0,
                 )
             };
             Some(DropTargetPreview {
@@ -212,6 +230,37 @@ pub enum SpacingHandleKind {
     Gap,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SpacingHandleLayout {
+    pub kind: SpacingHandleKind,
+    pub visual_bounds: Bounds<Pixels>,
+    pub hit_bounds: Bounds<Pixels>,
+    pub vertical: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ContainerSpacingHandles {
+    pub padding: Option<SpacingHandleLayout>,
+    pub gap: Option<SpacingHandleLayout>,
+}
+
+struct PreparedSpacingHandle {
+    layout: SpacingHandleLayout,
+    hitbox: Hitbox,
+    current_value: f64,
+}
+
+struct PreparedPill {
+    bounds: Bounds<Pixels>,
+    line: ShapedLine,
+}
+
+struct EditOverlayPrepaint {
+    node_pill: Option<PreparedPill>,
+    spacing_handles: Vec<PreparedSpacingHandle>,
+    drag_badge: Option<PreparedPill>,
+}
+
 /// Callbacks wired from `StudioView` into the canvas tree renderer.
 pub struct CanvasCallbacks {
     pub on_invoke_action: Rc<dyn Fn(String, Vec<RuntimeValue>, &mut Window, &mut gpui::App)>,
@@ -228,7 +277,85 @@ pub struct CanvasRenderOptions<'a> {
     pub apply_live_overrides: bool,
     pub root_corner_radius: f32,
     pub hovered_node_id: Option<&'a str>,
+    pub hovered_spacing_handle: Option<SpacingHandleKind>,
+    pub active_spacing_drag: Option<(SpacingHandleKind, f64)>,
     pub active_drop_preview: Option<&'a DropTargetPreview>,
+    /// Animation playback start timestamp in milliseconds; `None` disables preview transforms.
+    pub animation_now_ms: Option<f64>,
+    /// Per-node animation start timestamps in milliseconds keyed by rendered node id.
+    pub animation_starts: Option<&'a HashMap<String, f64>>,
+}
+
+impl<'a> CanvasRenderOptions<'a> {
+    pub fn animation_elapsed_ms(&self, node_id: &str) -> Option<f32> {
+        let now = self.animation_now_ms?;
+        let starts = self.animation_starts?;
+        let start = starts.get(node_id).copied().unwrap_or(0.0);
+        Some((now - start).max(0.0) as f32)
+    }
+}
+
+/// Parses an optional node animation spec from resolved node properties.
+pub fn animation_spec_from_props(
+    props: &HashMap<String, ResolvedPropValue>,
+) -> Option<refinel_core::AnimationSpec> {
+    refinel_core::AnimationSpec::from_resolved_props(props)
+}
+
+fn wrap_animated_element(
+    node: &RenderNode,
+    client: &StudioClientState,
+    opts: &CanvasRenderOptions<'_>,
+    theme: &ResolvedTheme,
+    child: AnyElement,
+) -> AnyElement {
+    let Some(elapsed) = opts.animation_elapsed_ms(&node.id) else {
+        return child;
+    };
+    let props = if opts.apply_live_overrides {
+        client.effective_props(node)
+    } else {
+        node.props
+            .iter()
+            .map(|p| (p.name.clone(), p.value.clone()))
+            .collect::<HashMap<_, _>>()
+    };
+    let Some(spec) = animation_spec_from_props(&props) else {
+        return child;
+    };
+    // Only animate the outer wrapper when the node itself has animation props.
+    apply_animation_frame(child, spec, elapsed, theme)
+}
+
+fn apply_animation_frame(
+    child: AnyElement,
+    spec: refinel_core::AnimationSpec,
+    elapsed_ms: f32,
+    theme: &ResolvedTheme,
+) -> AnyElement {
+    let frame = spec.evaluate(elapsed_ms);
+    let mut wrapper = div()
+        .flex()
+        .flex_col()
+        .relative()
+        .when(frame.opacity < 0.999, |d| {
+            d.opacity(frame.opacity.clamp(0.0, 1.0))
+        });
+    // GPUI transforms are supported on paint primitives (SVG/paths) but not arbitrary div trees;
+    // translate/scale are approximated via wrapper insets and opacity so Studio preview stays faithful
+    // for the visual vocabulary available here.
+    if frame.translate_x.abs() > 0.01 || frame.translate_y.abs() > 0.01 {
+        wrapper = wrapper
+            .relative()
+            .left(px(frame.translate_x))
+            .top(px(frame.translate_y));
+    }
+    if (frame.scale - 1.0).abs() > 0.01 || frame.rotation_deg.abs() > 0.01 {
+        // GPUI's Div style has no generic transform matrix; scale/rotation presets are
+        // intentionally omitted from Studio presets so preview and compiled output stay aligned.
+    }
+    let _ = theme;
+    wrapper.child(child).into_any_element()
 }
 
 /// Renders a Refinel `RenderNode` tree inside GPUI with SwiftUI parity, live bounds tracking,
@@ -263,7 +390,10 @@ pub fn render_canvas_tree(
     );
 
     let scroll_wrap = div()
-        .id(SharedString::from(format!("canvas_scroll:{}", opts.scope_id)))
+        .id(SharedString::from(format!(
+            "canvas_scroll:{}",
+            opts.scope_id
+        )))
         .w_full()
         .h_full()
         .flex()
@@ -285,6 +415,7 @@ pub fn render_canvas_tree(
                     let mut reg = reg_for_canvas.borrow_mut();
                     reg.canvas_bounds = Some(bounds);
                     reg.paint_order.clear();
+                    reg.spacing_handles.clear();
                 },
                 |_, _, _, _| {},
             )
@@ -293,30 +424,179 @@ pub fn render_canvas_tree(
         )
         .child(scroll_wrap);
 
-    // Edit Mode overlay pass: dashed selection/hover outline surrounding the element,
-    // floating solid blue node pill, container spacing/padding drag handles, and drag-reorder line.
+    // Edit Mode overlay pass: runs AFTER `scroll_wrap` prepaint so dashed selection/hover
+    // outlines, floating node pill, and interactive padding/gap handles always track current-frame
+    // layout and scroll bounds with zero 1-frame lag.
     if is_edit_mode {
-        let reg_overlay = Rc::clone(&bounds_reg);
+        let reg_prepaint = Rc::clone(&bounds_reg);
+        let reg_paint = Rc::clone(&bounds_reg);
         let selected_id = client.selected_node_id.clone();
+        let selected_id_for_paint = selected_id.clone();
         let hovered_id = opts.hovered_node_id.map(ToOwned::to_owned);
+        let hovered_spacing = opts.hovered_spacing_handle;
+        let active_spacing = opts.active_spacing_drag;
         let drop_preview = opts.active_drop_preview.cloned();
-        let accent = theme.accent;
-        let selection_outline = theme.selection_outline;
-        let hover_outline = theme.hover_outline;
         let theme_copy = *theme;
+        let on_start_spacing = Rc::clone(&callbacks.on_start_spacing_drag);
+
+        let selected_meta = selected_id.as_deref().map(|sel_id| {
+            let pill_label = client.display_label_for_node_id(sel_id);
+            let spacing = client.selected_node().and_then(|sel_node| {
+                let is_container = matches!(sel_node.kind.as_str(), "vstack" | "hstack" | "box");
+                if !is_container {
+                    return None;
+                }
+                let eff_props = client.effective_props(sel_node);
+                let cur_padding = number_val(eff_props.get("padding")).unwrap_or(0.0).max(0.0);
+                let cur_gap = number_val(eff_props.get("gap")).unwrap_or(0.0).max(0.0);
+                let is_stack = matches!(sel_node.kind.as_str(), "vstack" | "hstack");
+                Some((cur_padding, cur_gap, is_stack))
+            });
+            (sel_id.to_string(), pill_label, spacing)
+        });
+        let selected_spacing_for_paint =
+            selected_meta.as_ref().and_then(|(_, _, spacing)| *spacing);
 
         container = container.child(
             canvas(
-                |_, _, _| {},
-                move |canvas_bounds, _, window, _| {
-                    let reg = reg_overlay.borrow();
+                move |canvas_bounds, window, _| {
+                    let mut prepaint = EditOverlayPrepaint {
+                        node_pill: None,
+                        spacing_handles: Vec::new(),
+                        drag_badge: None,
+                    };
+
+                    let Some((ref sel_id, ref pill_label, spacing_info)) = selected_meta else {
+                        return prepaint;
+                    };
+
+                    let mut reg = reg_prepaint.borrow_mut();
+                    reg.spacing_handles.clear();
+
+                    let Some(geom) = reg.nodes.get(sel_id).cloned() else {
+                        return prepaint;
+                    };
+
+                    // Floating solid Apple-blue node ID pill (10px above selected node, clear of dashed border)
+                    if !pill_label.is_empty()
+                        && let Some((pill_bounds, line)) =
+                            layout_node_pill(&geom, canvas_bounds, pill_label, theme_copy, window)
+                    {
+                        prepaint.node_pill = Some(PreparedPill {
+                            bounds: pill_bounds,
+                            line,
+                        });
+                    }
+
+                    // Interactive padding & gap drag handles for selected container (`vstack`/`hstack`/`box`)
+                    if let Some((cur_padding, cur_gap, is_stack)) = spacing_info {
+                        let handles = compute_container_spacing_handles(
+                            &geom,
+                            &reg,
+                            canvas_bounds,
+                            cur_padding,
+                            is_stack,
+                            hovered_spacing,
+                            active_spacing.map(|(k, _)| k),
+                        );
+
+                        if let Some(pad) = handles.padding {
+                            reg.spacing_handles.push((pad.kind, pad.hit_bounds));
+                            let hitbox = window.insert_hitbox(
+                                pad.hit_bounds,
+                                HitboxBehavior::BlockMouseExceptScroll,
+                            );
+                            prepaint.spacing_handles.push(PreparedSpacingHandle {
+                                layout: pad,
+                                hitbox,
+                                current_value: cur_padding as f64,
+                            });
+                        }
+
+                        if let Some(gap) = handles.gap {
+                            reg.spacing_handles.push((gap.kind, gap.hit_bounds));
+                            let hitbox = window.insert_hitbox(
+                                gap.hit_bounds,
+                                HitboxBehavior::BlockMouseExceptScroll,
+                            );
+                            prepaint.spacing_handles.push(PreparedSpacingHandle {
+                                layout: gap,
+                                hitbox,
+                                current_value: cur_gap as f64,
+                            });
+                        }
+
+                        // Compact live `pt` value pill while actively dragging a spacing handle
+                        if let Some((drag_kind, drag_val)) = active_spacing
+                            && let Some(active_handle) = prepaint
+                                .spacing_handles
+                                .iter()
+                                .find(|h| h.layout.kind == drag_kind)
+                        {
+                            let (outline_bounds, _) = selection_outline_rect(&geom, canvas_bounds);
+                            let badge_text = format!("{} pt", drag_val.round() as i64);
+                            if let Some((badge_bounds, line)) = layout_drag_value_badge(
+                                &active_handle.layout,
+                                outline_bounds,
+                                prepaint.node_pill.as_ref().map(|p| p.bounds),
+                                canvas_bounds,
+                                &badge_text,
+                                theme_copy,
+                                window,
+                            ) {
+                                prepaint.drag_badge = Some(PreparedPill {
+                                    bounds: badge_bounds,
+                                    line,
+                                });
+                            }
+                        }
+                    }
+
+                    prepaint
+                },
+                move |canvas_bounds, prepaint, window, cx| {
+                    let reg = reg_paint.borrow();
+
+                    // Determine which spacing handle (if any) is hovered or actively dragged
+                    let active_or_hovered_kind = active_spacing.map(|(k, _)| k).or_else(|| {
+                        prepaint
+                            .spacing_handles
+                            .iter()
+                            .find(|h| h.hitbox.is_hovered(window))
+                            .map(|h| h.layout.kind)
+                            .or(hovered_spacing)
+                    });
+
+                    // 1) Translucent spacing guide wash when hovering or dragging a spacing handle
+                    if let (Some(sel_id), Some((cur_padding, _, _)), Some(guide_kind)) = (
+                        selected_id_for_paint.as_deref(),
+                        selected_spacing_for_paint,
+                        active_or_hovered_kind,
+                    ) && let Some(geom) = reg.nodes.get(sel_id)
+                    {
+                        let is_dragging = active_spacing.is_some();
+                        paint_spacing_guide_washes(
+                            window,
+                            geom,
+                            &reg,
+                            guide_kind,
+                            cur_padding,
+                            is_dragging,
+                            theme_copy.accent,
+                        );
+                    }
+
+                    // 2) Hover & selection dashed outlines (suppress child hover when hovering a handle)
+                    let suppress_node_hover = active_or_hovered_kind.is_some();
                     for id in &reg.paint_order {
                         let Some(geom) = reg.nodes.get(id) else {
                             continue;
                         };
-                        let is_selected = selected_id.as_deref() == Some(id.as_str());
-                        let is_hovered =
-                            !is_selected && !geom.is_root && hovered_id.as_deref() == Some(id.as_str());
+                        let is_selected = selected_id_for_paint.as_deref() == Some(id.as_str());
+                        let is_hovered = !suppress_node_hover
+                            && !is_selected
+                            && !geom.is_root
+                            && hovered_id.as_deref() == Some(id.as_str());
                         if is_hovered {
                             let (outline_bounds, outline_radius) =
                                 selection_outline_rect(geom, canvas_bounds);
@@ -327,7 +607,7 @@ pub fn render_canvas_tree(
                                 1.25,
                                 5.0,
                                 4.0,
-                                hover_outline,
+                                theme_copy.hover_outline,
                             );
                         }
                         if is_selected {
@@ -340,14 +620,103 @@ pub fn render_canvas_tree(
                                 1.5,
                                 5.5,
                                 4.0,
-                                selection_outline,
+                                theme_copy.selection_outline,
                             );
                         }
                     }
 
-                    // Crisp 3px Apple-blue drag-reorder drop indicator line + end dots
+                    // 3) Floating solid Apple-blue node ID pill
+                    if let Some(ref pill) = prepaint.node_pill {
+                        paint_overlay_pill(window, cx, pill, theme_copy);
+                    }
+
+                    // 4) Interactive padding & gap drag handle capsules
+                    let handle_shadows = theme_copy.pill_shadows();
+                    let current_view = window.current_view();
+                    for handle in &prepaint.spacing_handles {
+                        let is_dragging_this =
+                            active_spacing.is_some_and(|(k, _)| k == handle.layout.kind);
+                        let is_hovered_this = handle.hitbox.is_hovered(window)
+                            || hovered_spacing == Some(handle.layout.kind);
+                        let emphasized = is_dragging_this || is_hovered_this;
+
+                        let mut visual = handle.layout.visual_bounds;
+                        if emphasized {
+                            if handle.layout.vertical {
+                                let cx =
+                                    f32::from(visual.origin.x) + f32::from(visual.size.width) * 0.5;
+                                visual.origin.x = px(cx - SPACING_HANDLE_ACTIVE_THICKNESS * 0.5);
+                                visual.size.width = px(SPACING_HANDLE_ACTIVE_THICKNESS);
+                            } else {
+                                let cy = f32::from(visual.origin.y)
+                                    + f32::from(visual.size.height) * 0.5;
+                                visual.origin.y = px(cy - SPACING_HANDLE_ACTIVE_THICKNESS * 0.5);
+                                visual.size.height = px(SPACING_HANDLE_ACTIVE_THICKNESS);
+                            }
+                        }
+                        let radius =
+                            f32::from(visual.size.width).min(f32::from(visual.size.height)) * 0.5;
+                        let corner_radii = Corners::all(px(radius));
+                        let fill_color = if emphasized {
+                            theme_copy.accent_hover
+                        } else {
+                            theme_copy.accent
+                        };
+
+                        window.paint_shadows(visual, corner_radii, &handle_shadows);
+                        let mut quad = fill(visual, fill_color);
+                        quad.corner_radii = corner_radii;
+                        window.paint_quad(quad);
+
+                        let cursor = if handle.layout.vertical {
+                            CursorStyle::ResizeLeftRight
+                        } else {
+                            CursorStyle::ResizeUpDown
+                        };
+                        window.set_cursor_style(cursor, &handle.hitbox);
+
+                        let hb_hover = handle.hitbox.clone();
+                        let was_hovered = hb_hover.is_hovered(window);
+                        window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                            let now_hovered = hb_hover.is_hovered(window);
+                            if phase == DispatchPhase::Capture && now_hovered != was_hovered {
+                                cx.notify(current_view);
+                            }
+                        });
+
+                        if let Some(ref sel_id) = selected_id_for_paint {
+                            let hb_down = handle.hitbox.clone();
+                            let on_start = Rc::clone(&on_start_spacing);
+                            let sel_owned = sel_id.clone();
+                            let kind = handle.layout.kind;
+                            let cur_val = handle.current_value;
+                            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Bubble
+                                    && ev.button == MouseButton::Left
+                                    && hb_down.is_hovered(window)
+                                {
+                                    cx.stop_propagation();
+                                    on_start(
+                                        sel_owned.clone(),
+                                        kind,
+                                        cur_val,
+                                        ev.position,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            });
+                        }
+                    }
+
+                    // 5) Live numeric value pill while actively dragging a spacing handle
+                    if let Some(ref badge) = prepaint.drag_badge {
+                        paint_overlay_pill(window, cx, badge, theme_copy);
+                    }
+
+                    // 6) Crisp 3px Apple-blue drag-reorder drop indicator line + end dots
                     if let Some(ref drop) = drop_preview {
-                        let mut line_q = fill(drop.line_bounds, accent);
+                        let mut line_q = fill(drop.line_bounds, theme_copy.accent);
                         line_q.corner_radii = Corners::all(px(1.5));
                         window.paint_quad(line_q);
 
@@ -364,8 +733,11 @@ pub fn render_canvas_tree(
                         };
                         for (dx, dy) in [p1, p2] {
                             let mut dot = fill(
-                                Bounds::new(point(px(dx - 3.5), px(dy - 3.5)), size(px(7.0), px(7.0))),
-                                accent,
+                                Bounds::new(
+                                    point(px(dx - 3.5), px(dy - 3.5)),
+                                    size(px(7.0), px(7.0)),
+                                ),
+                                theme_copy.accent,
                             );
                             dot.corner_radii = Corners::all(px(3.5));
                             window.paint_quad(dot);
@@ -376,172 +748,569 @@ pub fn render_canvas_tree(
             .absolute()
             .inset_0(),
         );
+    }
 
-        // Floating solid Apple-blue node ID pill (`10px` above selected node, clear of dashed border)
-        // + on-canvas spacing handles
-        if let Some(sel_id) = client.selected_node_id.as_deref() {
-            let reg = bounds_reg.borrow();
-            if let (Some(canvas_b), Some(geom)) = (reg.canvas_bounds, reg.nodes.get(sel_id)) {
-                let rel_x = f32::from(geom.bounds.origin.x) - f32::from(canvas_b.origin.x);
-                let rel_y = f32::from(geom.bounds.origin.y) - f32::from(canvas_b.origin.y);
-                let gw = f32::from(geom.bounds.size.width);
-                let gh = f32::from(geom.bounds.size.height);
-                let cw = f32::from(canvas_b.size.width);
-                let ch = f32::from(canvas_b.size.height);
+    container.into_any_element()
+}
 
-                let pill_label = client.display_label_for_node_id(sel_id);
-                let est_pill_w =
-                    (pill_label.chars().count() as f32 * 6.5 + 18.0).clamp(42.0, 220.0);
-                let (pill_x, pill_y) = if geom.is_root {
-                    (14.0_f32, 14.0_f32)
+const SPACING_HANDLE_IDLE_THICKNESS: f32 = 3.0;
+const SPACING_HANDLE_ACTIVE_THICKNESS: f32 = 4.5;
+const SPACING_HANDLE_HIT_HALF_BREADTH: f32 = 7.0;
+
+fn visible_stack_children<'a>(
+    geom: &NodeGeometry,
+    reg: &'a NodeBoundsRegistry,
+) -> Vec<&'a NodeGeometry> {
+    geom.child_ids
+        .iter()
+        .filter_map(|cid| reg.nodes.get(cid))
+        .filter(|g| f32::from(g.bounds.size.width) > 0.5 && f32::from(g.bounds.size.height) > 0.5)
+        .collect()
+}
+
+/// Computes exact current-frame window-space placement for a selected container's padding and gap
+/// drag handles.
+///
+/// - The padding handle sits centered inside the actual right padding band (`[gx1 - padding, gx1]`)
+///   so it never overlaps child content (such as text or trailing buttons) when padding is small
+///   or zero, and tracks the middle of the padding band as padding grows.
+/// - The gap handle sits centered between the first viewport-visible adjacent pair of non-empty
+///   children, aligned to their cross-axis overlap so it stays visually anchored between them.
+pub(crate) fn compute_container_spacing_handles(
+    geom: &NodeGeometry,
+    reg: &NodeBoundsRegistry,
+    canvas_bounds: Bounds<Pixels>,
+    cur_padding: f32,
+    is_stack: bool,
+    hovered_handle: Option<SpacingHandleKind>,
+    active_handle: Option<SpacingHandleKind>,
+) -> ContainerSpacingHandles {
+    if !geom.is_container {
+        return ContainerSpacingHandles {
+            padding: None,
+            gap: None,
+        };
+    }
+
+    let cx0 = f32::from(canvas_bounds.origin.x);
+    let cy0 = f32::from(canvas_bounds.origin.y);
+    let cw = f32::from(canvas_bounds.size.width);
+    let ch = f32::from(canvas_bounds.size.height);
+    let cx1 = cx0 + cw;
+    let cy1 = cy0 + ch;
+
+    let gx0 = f32::from(geom.bounds.origin.x);
+    let gy0 = f32::from(geom.bounds.origin.y);
+    let gw = f32::from(geom.bounds.size.width);
+    let gh = f32::from(geom.bounds.size.height);
+    let gx1 = gx0 + gw;
+    let gy1 = gy0 + gh;
+
+    if gw < 8.0 || gh < 8.0 {
+        return ContainerSpacingHandles {
+            padding: None,
+            gap: None,
+        };
+    }
+
+    // 1) Right-edge padding handle centered inside the container's right padding band.
+    let vis_y0 = gy0.max(cy0 + 8.0);
+    let vis_y1 = gy1.min(cy1 - 8.0);
+    let vis_h = vis_y1 - vis_y0;
+    let mut padding_layout = if vis_h > 12.0 && gx1 > cx0 + 8.0 && gx0 < cx1 - 8.0 {
+        let pad_emphasized = active_handle == Some(SpacingHandleKind::Padding)
+            || hovered_handle == Some(SpacingHandleKind::Padding);
+        let pad_w = if pad_emphasized {
+            SPACING_HANDLE_ACTIVE_THICKNESS
+        } else {
+            SPACING_HANDLE_IDLE_THICKNESS
+        };
+        let pad_h = (vis_h * 0.36)
+            .clamp(14.0, 24.0)
+            .min((vis_h - 6.0).max(10.0));
+        let eff_pad = cur_padding.clamp(0.0, gw * 0.5);
+        let ideal_cx = gx1 - eff_pad * 0.5;
+        let min_cx = (gx0 + 4.0).max(cx0 + 8.0);
+        let max_cx = if geom.is_root {
+            let (outline_b, _) = selection_outline_rect(geom, canvas_bounds);
+            let outline_x1 = f32::from(outline_b.origin.x) + f32::from(outline_b.size.width);
+            (outline_x1 - 5.5).max(min_cx)
+        } else {
+            (cx1 - 8.0).max(min_cx)
+        };
+        let pad_cx = ideal_cx.clamp(min_cx, max_cx);
+        let pad_cy = (vis_y0 + vis_y1) * 0.5;
+        let hit_h = (pad_h + 10.0).min(vis_h.max(pad_h));
+        Some(SpacingHandleLayout {
+            kind: SpacingHandleKind::Padding,
+            visual_bounds: Bounds::new(
+                point(px(pad_cx - pad_w * 0.5), px(pad_cy - pad_h * 0.5)),
+                size(px(pad_w), px(pad_h)),
+            ),
+            hit_bounds: Bounds::new(
+                point(
+                    px(pad_cx - SPACING_HANDLE_HIT_HALF_BREADTH),
+                    px(pad_cy - hit_h * 0.5),
+                ),
+                size(px(SPACING_HANDLE_HIT_HALF_BREADTH * 2.0), px(hit_h)),
+            ),
+            vertical: true,
+        })
+    } else {
+        None
+    };
+
+    // 2) Gap handle between the first viewport-visible adjacent pair of non-empty stack children.
+    let mut gap_layout = None;
+    if is_stack {
+        let visible_children = visible_stack_children(geom, reg);
+        let gap_emphasized = active_handle == Some(SpacingHandleKind::Gap)
+            || hovered_handle == Some(SpacingHandleKind::Gap);
+        let gap_thick = if gap_emphasized {
+            SPACING_HANDLE_ACTIVE_THICKNESS
+        } else {
+            SPACING_HANDLE_IDLE_THICKNESS
+        };
+
+        for pair in visible_children.windows(2) {
+            let c0 = pair[0];
+            let c1 = pair[1];
+            let c0_x0 = f32::from(c0.bounds.origin.x);
+            let c0_y0 = f32::from(c0.bounds.origin.y);
+            let c0_w = f32::from(c0.bounds.size.width);
+            let c0_h = f32::from(c0.bounds.size.height);
+            let c1_x0 = f32::from(c1.bounds.origin.x);
+            let c1_y0 = f32::from(c1.bounds.origin.y);
+            let c1_w = f32::from(c1.bounds.size.width);
+            let c1_h = f32::from(c1.bounds.size.height);
+
+            if geom.is_hstack {
+                let gap_cx = (c0_x0 + c0_w + c1_x0) * 0.5;
+                if gap_cx < cx0 + 4.0 || gap_cx > cx1 - 4.0 {
+                    continue;
+                }
+                let ov_y0 = c0_y0.max(c1_y0).max(cy0 + 8.0);
+                let ov_y1 = (c0_y0 + c0_h).min(c1_y0 + c1_h).min(cy1 - 8.0);
+                let (gap_cy, span_h) = if ov_y1 > ov_y0 + 4.0 {
+                    ((ov_y0 + ov_y1) * 0.5, ov_y1 - ov_y0)
                 } else {
-                    let px_clamped = rel_x.clamp(8.0, (cw - est_pill_w - 8.0).max(8.0));
-                    let py_clamped = (rel_y - 20.0 - 10.0).clamp(8.0, (ch - 28.0).max(8.0));
-                    (px_clamped, py_clamped)
+                    let avg_cy = (c0_y0 + c0_h * 0.5 + c1_y0 + c1_h * 0.5) * 0.5;
+                    if avg_cy < cy0 + 8.0 || avg_cy > cy1 - 8.0 {
+                        continue;
+                    }
+                    (avg_cy, c0_h.min(c1_h).max(14.0))
                 };
+                if gap_cy < cy0 + 6.0 || gap_cy > cy1 - 6.0 {
+                    continue;
+                }
+                let bar_h = (span_h * 0.42)
+                    .clamp(12.0, 22.0)
+                    .min((span_h - 4.0).max(10.0));
+                let hit_h = (bar_h + 10.0).min(span_h.max(bar_h));
+                gap_layout = Some(SpacingHandleLayout {
+                    kind: SpacingHandleKind::Gap,
+                    visual_bounds: Bounds::new(
+                        point(px(gap_cx - gap_thick * 0.5), px(gap_cy - bar_h * 0.5)),
+                        size(px(gap_thick), px(bar_h)),
+                    ),
+                    hit_bounds: Bounds::new(
+                        point(
+                            px(gap_cx - SPACING_HANDLE_HIT_HALF_BREADTH),
+                            px(gap_cy - hit_h * 0.5),
+                        ),
+                        size(px(SPACING_HANDLE_HIT_HALF_BREADTH * 2.0), px(hit_h)),
+                    ),
+                    vertical: true,
+                });
+                break;
+            } else {
+                let gap_cy = (c0_y0 + c0_h + c1_y0) * 0.5;
+                if gap_cy < cy0 + 4.0 || gap_cy > cy1 - 4.0 {
+                    continue;
+                }
+                let ov_x0 = c0_x0.max(c1_x0).max(cx0 + 8.0);
+                let ov_x1 = (c0_x0 + c0_w).min(c1_x0 + c1_w).min(cx1 - 8.0);
+                let (mut gap_cx, span_w) = if ov_x1 > ov_x0 + 8.0 {
+                    ((ov_x0 + ov_x1) * 0.5, ov_x1 - ov_x0)
+                } else {
+                    let vis_x0 = gx0.max(cx0 + 8.0);
+                    let vis_x1 = gx1.min(cx1 - 8.0);
+                    if vis_x1 <= vis_x0 + 8.0 {
+                        continue;
+                    }
+                    ((vis_x0 + vis_x1) * 0.5, vis_x1 - vis_x0)
+                };
+                let mut bar_w = (span_w * 0.24)
+                    .clamp(16.0, 28.0)
+                    .min((span_w - 8.0).max(12.0));
+                if let Some(pad) = padding_layout {
+                    let pad_left = f32::from(pad.visual_bounds.origin.x);
+                    let max_right = pad_left - 6.0;
+                    if gap_cx + bar_w * 0.5 > max_right {
+                        let available = (max_right - (gx0 + 6.0)).max(10.0);
+                        bar_w = bar_w.min(available);
+                        gap_cx = (max_right - bar_w * 0.5).max(gx0 + 6.0 + bar_w * 0.5);
+                    }
+                }
+                if gap_cx < cx0 + 6.0 || gap_cx > cx1 - 6.0 {
+                    continue;
+                }
+                let hit_w = (bar_w + 10.0).min(span_w.max(bar_w));
+                gap_layout = Some(SpacingHandleLayout {
+                    kind: SpacingHandleKind::Gap,
+                    visual_bounds: Bounds::new(
+                        point(px(gap_cx - bar_w * 0.5), px(gap_cy - gap_thick * 0.5)),
+                        size(px(bar_w), px(gap_thick)),
+                    ),
+                    hit_bounds: Bounds::new(
+                        point(
+                            px(gap_cx - hit_w * 0.5),
+                            px(gap_cy - SPACING_HANDLE_HIT_HALF_BREADTH),
+                        ),
+                        size(px(hit_w), px(SPACING_HANDLE_HIT_HALF_BREADTH * 2.0)),
+                    ),
+                    vertical: false,
+                });
+                break;
+            }
+        }
+    }
 
-                container = container.child(
-                    div()
-                        .absolute()
-                        .left(px(pill_x))
-                        .top(px(pill_y))
-                        .h(px(20.0))
-                        .px(px(8.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .bg(theme_copy.accent)
-                        .shadow(theme_copy.pill_shadows())
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme_copy.on_accent)
-                        .whitespace_nowrap()
-                        .child(pill_label),
-                );
+    // Prevent horizontal hitboxes from overlapping on very narrow hstacks.
+    if geom.is_hstack
+        && let (Some(pad), Some(gap)) = (padding_layout.as_mut(), gap_layout.as_mut())
+    {
+        let pad_cx =
+            f32::from(pad.visual_bounds.origin.x) + f32::from(pad.visual_bounds.size.width) * 0.5;
+        let gap_cx =
+            f32::from(gap.visual_bounds.origin.x) + f32::from(gap.visual_bounds.size.width) * 0.5;
+        let dx = (pad_cx - gap_cx).abs();
+        let max_half = (dx * 0.5 - 1.0).clamp(2.5, SPACING_HANDLE_HIT_HALF_BREADTH);
+        if max_half < SPACING_HANDLE_HIT_HALF_BREADTH {
+            pad.hit_bounds.origin.x = px(pad_cx - max_half);
+            pad.hit_bounds.size.width = px(max_half * 2.0);
+            gap.hit_bounds.origin.x = px(gap_cx - max_half);
+            gap.hit_bounds.size.width = px(max_half * 2.0);
+        }
+    }
 
-                // On-canvas interactive spacing/padding drag handles for selected container (`vstack`/`hstack`/`box`)
-                if geom.is_container
-                    && let Some(sel_node) = client.selected_node()
-                {
-                    let eff_props = client.effective_props(sel_node);
-                    let cur_padding = number_val(eff_props.get("padding")).unwrap_or(16.0) as f64;
-                    let cur_gap = number_val(eff_props.get("gap")).unwrap_or(12.0) as f64;
+    ContainerSpacingHandles {
+        padding: padding_layout,
+        gap: gap_layout,
+    }
+}
 
-                    // Right-edge padding handle capsule
-                    let pad_x = (rel_x + gw - 14.0).clamp(12.0, (cw - 24.0).max(12.0));
-                    let pad_y = (rel_y + gh * 0.5 - 16.0).clamp(12.0, (ch - 44.0).max(12.0));
-                    let on_pad = Rc::clone(&callbacks.on_start_spacing_drag);
-                    let sel_for_pad = sel_id.to_string();
-                    container = container.child(
-                        div()
-                            .id(SharedString::from(format!("pad_handle:{sel_id}")))
-                            .absolute()
-                            .left(px(pad_x))
-                            .top(px(pad_y))
-                            .w(px(8.0))
-                            .h(px(32.0))
-                            .rounded_full()
-                            .bg(theme_copy.accent)
-                            .shadow(theme_copy.pill_shadows())
-                            .cursor_col_resize()
-                            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                                cx.stop_propagation();
-                                on_pad(
-                                    sel_for_pad.clone(),
-                                    SpacingHandleKind::Padding,
-                                    cur_padding,
-                                    ev.position,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                    );
+fn shape_overlay_pill_line(
+    label: &str,
+    font_size: f32,
+    theme: ResolvedTheme,
+    window: &Window,
+) -> ShapedLine {
+    let text = SharedString::from(label.to_string());
+    let mut f = font(ui_font_family());
+    f.weight = FontWeight::SEMIBOLD;
+    let run = TextRun {
+        len: text.len(),
+        font: f,
+        color: theme.on_accent,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text, px(font_size), &[run], None)
+}
 
-                    // Gap handle between first two visible children on stacks
-                    if (sel_node.kind == "vstack" || sel_node.kind == "hstack")
-                        && geom.child_ids.len() >= 2
-                        && let (Some(c0), Some(c1)) = (
-                            reg.nodes.get(&geom.child_ids[0]),
-                            reg.nodes.get(&geom.child_ids[1]),
-                        )
-                    {
-                        let on_gap = Rc::clone(&callbacks.on_start_spacing_drag);
-                        let sel_for_gap = sel_id.to_string();
-                        if geom.is_hstack {
-                            let gx = ((f32::from(c0.bounds.origin.x)
-                                + f32::from(c0.bounds.size.width)
-                                + f32::from(c1.bounds.origin.x))
-                                * 0.5)
-                                - f32::from(canvas_b.origin.x)
-                                - 3.0;
-                            let gy = f32::from(c0.bounds.origin.y) - f32::from(canvas_b.origin.y)
-                                + f32::from(c0.bounds.size.height) * 0.5
-                                - 12.0;
-                            container = container.child(
-                                div()
-                                    .id(SharedString::from(format!("gap_handle:{sel_id}")))
-                                    .absolute()
-                                    .left(px(gx))
-                                    .top(px(gy))
-                                    .w(px(6.0))
-                                    .h(px(24.0))
-                                    .rounded_full()
-                                    .bg(theme_copy.accent)
-                                    .shadow(theme_copy.pill_shadows())
-                                    .cursor_col_resize()
-                                    .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                                        cx.stop_propagation();
-                                        on_gap(
-                                            sel_for_gap.clone(),
-                                            SpacingHandleKind::Gap,
-                                            cur_gap,
-                                            ev.position,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                            );
-                        } else {
-                            let gx = rel_x + gw * 0.5 - 16.0;
-                            let gy = ((f32::from(c0.bounds.origin.y)
-                                + f32::from(c0.bounds.size.height)
-                                + f32::from(c1.bounds.origin.y))
-                                * 0.5)
-                                - f32::from(canvas_b.origin.y)
-                                - 3.0;
-                            container = container.child(
-                                div()
-                                    .id(SharedString::from(format!("gap_handle:{sel_id}")))
-                                    .absolute()
-                                    .left(px(gx))
-                                    .top(px(gy))
-                                    .w(px(32.0))
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .bg(theme_copy.accent)
-                                    .shadow(theme_copy.pill_shadows())
-                                    .cursor_row_resize()
-                                    .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                                        cx.stop_propagation();
-                                        on_gap(
-                                            sel_for_gap.clone(),
-                                            SpacingHandleKind::Gap,
-                                            cur_gap,
-                                            ev.position,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                            );
-                        }
+fn layout_node_pill(
+    geom: &NodeGeometry,
+    canvas_bounds: Bounds<Pixels>,
+    label: &str,
+    theme: ResolvedTheme,
+    window: &Window,
+) -> Option<(Bounds<Pixels>, ShapedLine)> {
+    let cx0 = f32::from(canvas_bounds.origin.x);
+    let cy0 = f32::from(canvas_bounds.origin.y);
+    let cw = f32::from(canvas_bounds.size.width);
+    let ch = f32::from(canvas_bounds.size.height);
+    let cx1 = cx0 + cw;
+    let cy1 = cy0 + ch;
+
+    let gx0 = f32::from(geom.bounds.origin.x);
+    let gy0 = f32::from(geom.bounds.origin.y);
+    let gx1 = gx0 + f32::from(geom.bounds.size.width);
+    let gy1 = gy0 + f32::from(geom.bounds.size.height);
+
+    // Hide the floating pill if a non-root node has scrolled completely out of the canvas viewport.
+    if !geom.is_root && (gy1 < cy0 || gy0 > cy1 || gx1 < cx0 || gx0 > cx1) {
+        return None;
+    }
+
+    let line = shape_overlay_pill_line(label, 10.5, theme, window);
+    let pill_h = 20.0_f32;
+    let pill_w = (f32::from(line.width) + 16.0).clamp(32.0, (cw - 16.0).max(32.0));
+
+    let (pill_x, pill_y) = if geom.is_root {
+        (cx0 + 14.0, cy0 + 14.0)
+    } else {
+        let px_clamped = gx0.clamp(cx0 + 8.0, (cx1 - pill_w - 8.0).max(cx0 + 8.0));
+        let py_clamped =
+            (gy0 - pill_h - 10.0).clamp(cy0 + 8.0, (cy1 - pill_h - 8.0).max(cy0 + 8.0));
+        (px_clamped, py_clamped)
+    };
+
+    Some((
+        Bounds::new(point(px(pill_x), px(pill_y)), size(px(pill_w), px(pill_h))),
+        line,
+    ))
+}
+
+fn layout_drag_value_badge(
+    handle: &SpacingHandleLayout,
+    outline_bounds: Bounds<Pixels>,
+    node_pill_bounds: Option<Bounds<Pixels>>,
+    canvas_bounds: Bounds<Pixels>,
+    label: &str,
+    theme: ResolvedTheme,
+    window: &Window,
+) -> Option<(Bounds<Pixels>, ShapedLine)> {
+    let cx0 = f32::from(canvas_bounds.origin.x);
+    let cy0 = f32::from(canvas_bounds.origin.y);
+    let cw = f32::from(canvas_bounds.size.width);
+    let ch = f32::from(canvas_bounds.size.height);
+    let cx1 = cx0 + cw;
+    let cy1 = cy0 + ch;
+
+    let line = shape_overlay_pill_line(label, 10.0, theme, window);
+    let badge_h = 18.0_f32;
+    let badge_w = (f32::from(line.width) + 12.0).clamp(30.0, (cw - 16.0).max(30.0));
+
+    let hx0 = f32::from(handle.visual_bounds.origin.x);
+    let hy0 = f32::from(handle.visual_bounds.origin.y);
+    let hw = f32::from(handle.visual_bounds.size.width);
+    let hh = f32::from(handle.visual_bounds.size.height);
+    let hx1 = hx0 + hw;
+    let hy1 = hy0 + hh;
+    let hcx = hx0 + hw * 0.5;
+    let hcy = hy0 + hh * 0.5;
+    let outline_x1 = f32::from(outline_bounds.origin.x) + f32::from(outline_bounds.size.width);
+
+    let (raw_x, raw_y) = match handle.kind {
+        SpacingHandleKind::Padding => {
+            let outside_right_x = outline_x1.max(hx1) + 8.0;
+            let x = if outside_right_x + badge_w <= cx1 - 8.0 {
+                outside_right_x
+            } else {
+                hx0 - 8.0 - badge_w
+            };
+            (x, hcy - badge_h * 0.5)
+        }
+        SpacingHandleKind::Gap if handle.vertical => {
+            let below_y = hy1 + 6.0;
+            let y = if below_y + badge_h <= cy1 - 8.0 {
+                below_y
+            } else {
+                hy0 - 6.0 - badge_h
+            };
+            (hcx - badge_w * 0.5, y)
+        }
+        SpacingHandleKind::Gap => {
+            let right_x = hx1 + 8.0;
+            let x = if right_x + badge_w <= cx1 - 8.0 {
+                right_x
+            } else {
+                hx0 - 8.0 - badge_w
+            };
+            (x, hcy - badge_h * 0.5)
+        }
+    };
+
+    let mut bx = raw_x.clamp(cx0 + 8.0, (cx1 - badge_w - 8.0).max(cx0 + 8.0));
+    let mut by = raw_y.clamp(cy0 + 8.0, (cy1 - badge_h - 8.0).max(cy0 + 8.0));
+    let mut bounds = Bounds::new(point(px(bx), px(by)), size(px(badge_w), px(badge_h)));
+
+    // Nudge vertically if the drag badge would collide with the node ID pill.
+    if let Some(pill_b) = node_pill_bounds
+        && bounds.intersects(&pill_b)
+    {
+        let below = f32::from(pill_b.origin.y) + f32::from(pill_b.size.height) + 6.0;
+        if below + badge_h <= cy1 - 8.0 {
+            by = below;
+        } else {
+            bx = (f32::from(pill_b.origin.x) + f32::from(pill_b.size.width) + 6.0)
+                .clamp(cx0 + 8.0, (cx1 - badge_w - 8.0).max(cx0 + 8.0));
+        }
+        bounds = Bounds::new(point(px(bx), px(by)), size(px(badge_w), px(badge_h)));
+    }
+
+    Some((bounds, line))
+}
+
+fn paint_overlay_pill(
+    window: &mut Window,
+    cx: &mut App,
+    pill: &PreparedPill,
+    theme: ResolvedTheme,
+) {
+    let h = f32::from(pill.bounds.size.height);
+    let corner_radii = Corners::all(px(h * 0.5));
+    let shadows = theme.pill_shadows();
+    window.paint_shadows(pill.bounds, corner_radii, &shadows);
+
+    let mut bg = fill(pill.bounds, theme.accent);
+    bg.corner_radii = corner_radii;
+    window.paint_quad(bg);
+
+    let clip = pill.bounds.intersect(&window.content_mask().bounds);
+    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+        let pill_w = f32::from(pill.bounds.size.width);
+        let text_w = f32::from(pill.line.width);
+        let text_x = if text_w + 12.0 <= pill_w {
+            f32::from(pill.bounds.origin.x) + (pill_w - text_w) * 0.5
+        } else {
+            f32::from(pill.bounds.origin.x) + 8.0
+        };
+        let _ = pill.line.paint(
+            point(px(text_x), pill.bounds.origin.y),
+            pill.bounds.size.height,
+            window,
+            cx,
+        );
+    });
+}
+
+fn paint_spacing_guide_washes(
+    window: &mut Window,
+    geom: &NodeGeometry,
+    reg: &NodeBoundsRegistry,
+    kind: SpacingHandleKind,
+    cur_padding: f32,
+    is_dragging: bool,
+    accent: Hsla,
+) {
+    let wash_color = accent.opacity(if is_dragging { 0.18 } else { 0.12 });
+    let seam_color = accent.opacity(if is_dragging { 0.38 } else { 0.28 });
+
+    let gx0 = f32::from(geom.bounds.origin.x);
+    let gy0 = f32::from(geom.bounds.origin.y);
+    let gw = f32::from(geom.bounds.size.width);
+    let gh = f32::from(geom.bounds.size.height);
+    let gx1 = gx0 + gw;
+    let gy1 = gy0 + gh;
+
+    match kind {
+        SpacingHandleKind::Padding => {
+            let eff_pad = cur_padding.clamp(0.0, (gw * 0.5).min(gh * 0.5));
+            if eff_pad <= 0.5 {
+                return;
+            }
+            let r = geom.radius.clamp(0.0, eff_pad);
+            let inner_h = (gh - eff_pad * 2.0).max(0.0);
+
+            // Top band
+            let mut top_q = fill(
+                Bounds::new(point(px(gx0), px(gy0)), size(px(gw), px(eff_pad))),
+                wash_color,
+            );
+            top_q.corner_radii = Corners {
+                top_left: px(r),
+                top_right: px(r),
+                bottom_right: px(0.0),
+                bottom_left: px(0.0),
+            };
+            window.paint_quad(top_q);
+
+            // Bottom band
+            let mut bot_q = fill(
+                Bounds::new(point(px(gx0), px(gy1 - eff_pad)), size(px(gw), px(eff_pad))),
+                wash_color,
+            );
+            bot_q.corner_radii = Corners {
+                top_left: px(0.0),
+                top_right: px(0.0),
+                bottom_right: px(r),
+                bottom_left: px(r),
+            };
+            window.paint_quad(bot_q);
+
+            // Left & right side bands between top and bottom (zero double-blended corners)
+            if inner_h > 0.5 {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(gx0), px(gy0 + eff_pad)),
+                        size(px(eff_pad), px(inner_h)),
+                    ),
+                    wash_color,
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(gx1 - eff_pad), px(gy0 + eff_pad)),
+                        size(px(eff_pad), px(inner_h)),
+                    ),
+                    wash_color,
+                ));
+            }
+        }
+        SpacingHandleKind::Gap => {
+            let visible_children = visible_stack_children(geom, reg);
+            for pair in visible_children.windows(2) {
+                let a = pair[0];
+                let b = pair[1];
+                let ax0 = f32::from(a.bounds.origin.x);
+                let ay0 = f32::from(a.bounds.origin.y);
+                let aw = f32::from(a.bounds.size.width);
+                let ah = f32::from(a.bounds.size.height);
+                let bx0 = f32::from(b.bounds.origin.x);
+                let by0 = f32::from(b.bounds.origin.y);
+                let bw = f32::from(b.bounds.size.width);
+                let bh = f32::from(b.bounds.size.height);
+
+                if geom.is_hstack {
+                    let x0 = ax0 + aw;
+                    let x1 = bx0;
+                    let y0 = ay0.min(by0);
+                    let y1 = (ay0 + ah).max(by0 + bh);
+                    let h = (y1 - y0).max(0.0);
+                    if h <= 0.5 {
+                        continue;
+                    }
+                    if x1 - x0 > 0.5 {
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(x0), px(y0)), size(px(x1 - x0), px(h))),
+                            wash_color,
+                        ));
+                    } else if (x1 - x0).abs() <= 0.5 {
+                        let mid = (x0 + x1) * 0.5;
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(mid - 0.75), px(y0)), size(px(1.5), px(h))),
+                            seam_color,
+                        ));
+                    }
+                } else {
+                    let y0 = ay0 + ah;
+                    let y1 = by0;
+                    let x0 = ax0.min(bx0);
+                    let x1 = (ax0 + aw).max(bx0 + bw);
+                    let w = (x1 - x0).max(0.0);
+                    if w <= 0.5 {
+                        continue;
+                    }
+                    if y1 - y0 > 0.5 {
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(x0), px(y0)), size(px(w), px(y1 - y0))),
+                            wash_color,
+                        ));
+                    } else if (y1 - y0).abs() <= 0.5 {
+                        let mid = (y0 + y1) * 0.5;
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(x0), px(mid - 0.75)), size(px(w), px(1.5))),
+                            seam_color,
+                        ));
                     }
                 }
             }
         }
     }
-
-    container.into_any_element()
 }
 
 /// Computes the dashed selection/hover outline bounds and concentric corner radius around a node.
@@ -819,6 +1588,38 @@ fn render_node(
     callbacks: &CanvasCallbacks,
     is_edit_mode: bool,
 ) -> AnyElement {
+    let inner = render_node_inner(
+        node,
+        parent_id,
+        is_root,
+        parent_is_hstack,
+        client,
+        theme,
+        fonts,
+        text_inputs,
+        bounds_reg,
+        opts,
+        callbacks,
+        is_edit_mode,
+    );
+    wrap_animated_element(node, client, opts, theme, inner)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_node_inner(
+    node: &RenderNode,
+    parent_id: Option<&str>,
+    is_root: bool,
+    parent_is_hstack: bool,
+    client: &StudioClientState,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    text_inputs: &HashMap<String, Entity<StudioTextInput>>,
+    bounds_reg: &Rc<RefCell<NodeBoundsRegistry>>,
+    opts: &CanvasRenderOptions<'_>,
+    callbacks: &CanvasCallbacks,
+    is_edit_mode: bool,
+) -> AnyElement {
     if node.kind == "if" {
         if let Some(active) = node.children.first() {
             return render_node(
@@ -924,24 +1725,28 @@ fn render_node(
         if opts.allow_editing && !node.id.is_empty() {
             let on_rc = Rc::clone(&callbacks.on_right_click_node);
             let nid = node.id.clone();
-            el = el.on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                on_rc(nid.clone(), ev.position, window, cx);
-            });
+            el = el.on_mouse_down(
+                MouseButton::Right,
+                move |ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    on_rc(nid.clone(), ev.position, window, cx);
+                },
+            );
         }
         if is_edit_mode && !node.id.is_empty() {
             let on_sel = Rc::clone(&callbacks.on_select_node);
             let on_drag = Rc::clone(&callbacks.on_start_node_drag);
             let nid = node.id.clone();
-            el = el
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+            el = el.cursor_pointer().on_mouse_down(
+                MouseButton::Left,
+                move |ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     on_sel(nid.clone(), window, cx);
                     if !is_root {
                         on_drag(nid.clone(), ev.position, window, cx);
                     }
-                });
+                },
+            );
         }
         el
     };
@@ -970,7 +1775,7 @@ fn render_node(
                 _ => d.items_center(),
             };
 
-            d = apply_size_and_bg(d, &props, is_root, theme);
+            d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1013,7 +1818,7 @@ fn render_node(
                 _ => d.items_center(),
             };
 
-            d = apply_size_and_bg(d, &props, is_root, theme);
+            d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1058,7 +1863,7 @@ fn render_node(
                 _ => d.justify_center().items_center(),
             };
 
-            d = apply_size_and_bg(d, &props, is_root, theme);
+            d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1082,14 +1887,20 @@ fn render_node(
         }
         "text" => {
             let text = string_val(props.get("value")).unwrap_or_default();
-            let size_pt = number_val(props.get("size")).unwrap_or(16.0).clamp(6.0, 240.0);
-            let weight = RefinelWeight::from_keyword(keyword_val(props.get("weight")), RefinelWeight::Regular);
+            let size_pt = number_val(props.get("size"))
+                .unwrap_or(16.0)
+                .clamp(6.0, 240.0);
+            let weight = RefinelWeight::from_keyword(
+                keyword_val(props.get("weight")),
+                RefinelWeight::Regular,
+            );
             let family = fonts.resolve(props.get("font"));
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
-            let icon = icon_val(props.get("icon"));
+            let icon_name = icon_name_val(props.get("icon"));
 
             let has_text = !text.is_empty();
+            let has_icon_present = icon_name.is_some();
 
             let mut d = div()
                 .id(elem_id)
@@ -1098,7 +1909,7 @@ fn render_node(
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .when(icon.is_some() && has_text, |el| el.gap(px(6.0)))
+                .when(icon_name.is_some() && has_text, |el| el.gap(px(6.0)))
                 .p(px(padding))
                 .rounded(px(radius))
                 .font_family(family)
@@ -1107,31 +1918,36 @@ fn render_node(
                 .line_height(px((size_pt * 1.24).max(16.0)))
                 .text_color(fg);
 
-            d = apply_size_and_bg(d, &props, is_root, theme);
+            d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
-            if let Some(ic) = icon {
-                d = d.child(lucide_icon(ic, (size_pt * 0.92).clamp(12.0, 36.0), fg));
+            if let Some(ref name) = icon_name {
+                d = d.child(catalog_icon(name, (size_pt * 0.92).clamp(12.0, 36.0), fg));
             }
-            if has_text || icon.is_none() {
+            if has_text || !has_icon_present {
                 d = d.child(text);
             }
             d.into_any_element()
         }
         "button" => {
             let label = string_val(props.get("label")).unwrap_or_default();
-            let size_pt = number_val(props.get("size")).unwrap_or(16.0).clamp(6.0, 240.0);
-            let weight = RefinelWeight::from_keyword(keyword_val(props.get("weight")), RefinelWeight::Medium);
+            let size_pt = number_val(props.get("size"))
+                .unwrap_or(16.0)
+                .clamp(6.0, 240.0);
+            let weight = RefinelWeight::from_keyword(
+                keyword_val(props.get("weight")),
+                RefinelWeight::Medium,
+            );
             let family = fonts.resolve(props.get("font"));
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
             let bg = color_val(props.get("bg"), theme);
-            let icon = icon_val(props.get("icon"));
+            let icon_name = icon_name_val(props.get("icon"));
             let action_call = action_val(props.get("on-tap"))
                 .map(|(name, args)| (name.to_string(), args.to_vec()));
 
             let has_label = !label.is_empty();
-            let is_icon_only = icon.is_some() && !has_label;
+            let is_icon_only = icon_name.is_some() && !has_label;
             let has_explicit_size = !is_root
                 && (number_val(props.get("width")).is_some()
                     || number_val(props.get("height")).is_some());
@@ -1141,6 +1957,7 @@ fn render_node(
                 None if is_icon_only => (10.0, 10.0),
                 None => (16.0, 10.0),
             };
+            let margin = number_val(props.get("margin")).unwrap_or(0.0);
 
             let mut d = div()
                 .id(elem_id)
@@ -1149,9 +1966,10 @@ fn render_node(
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .when(icon.is_some() && has_label, |el| el.gap(px(6.0)))
+                .when(icon_name.is_some() && has_label, |el| el.gap(px(6.0)))
                 .px(px(pad_x))
                 .py(px(pad_y))
+                .when(margin > 0.0, |el| el.m(px(margin)))
                 .rounded(px(radius))
                 .font_family(family)
                 .font_weight(weight.to_gpui())
@@ -1171,18 +1989,26 @@ fn render_node(
             if is_root {
                 d = d.w_full().min_h_full().flex_shrink_0();
             } else {
-                if let Some(w) = number_val(props.get("width")) {
+                let explicit_w = number_val(props.get("width"));
+                let explicit_h = number_val(props.get("height"));
+                if let Some(w) = explicit_w {
                     d = d.w(px(w));
                 }
-                if let Some(h) = number_val(props.get("height")) {
+                if let Some(h) = explicit_h {
                     d = d.h(px(h));
+                }
+                if should_prevent_flex_shrink(
+                    "button",
+                    explicit_w.is_some(),
+                    explicit_h.is_some(),
+                    parent_is_hstack,
+                ) {
+                    d = d.flex_shrink_0();
                 }
             }
 
             d = wrap_interactive(d);
-            if !is_edit_mode
-                && let Some((action, action_args)) = action_call
-            {
+            if !is_edit_mode && let Some((action, action_args)) = action_call {
                 let on_act = Rc::clone(&callbacks.on_invoke_action);
                 d = d.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
@@ -1191,10 +2017,10 @@ fn render_node(
             }
 
             d = d.child(bounds_tracker);
-            if let Some(ic) = icon {
-                d = d.child(lucide_icon(ic, (size_pt * 0.92).clamp(12.0, 28.0), fg));
+            if let Some(ref name) = icon_name {
+                d = d.child(catalog_icon(name, (size_pt * 0.92).clamp(12.0, 28.0), fg));
             }
-            if has_label || icon.is_none() {
+            if has_label || icon_name.is_none() {
                 d = d.child(div().whitespace_nowrap().child(label));
             }
             d.into_any_element()
@@ -1202,8 +2028,13 @@ fn render_node(
         "text-field" => {
             let placeholder = string_val(props.get("placeholder")).unwrap_or_default();
             let bound = state_bind_val(props.get("bind"));
-            let size_pt = number_val(props.get("size")).unwrap_or(16.0).clamp(6.0, 240.0);
-            let weight = RefinelWeight::from_keyword(keyword_val(props.get("weight")), RefinelWeight::Regular);
+            let size_pt = number_val(props.get("size"))
+                .unwrap_or(16.0)
+                .clamp(6.0, 240.0);
+            let weight = RefinelWeight::from_keyword(
+                keyword_val(props.get("weight")),
+                RefinelWeight::Regular,
+            );
             let family = fonts.resolve(props.get("font"));
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
             let bg = color_val(props.get("bg"), theme);
@@ -1212,6 +2043,7 @@ fn render_node(
                 Some(p) => (p, p),
                 None => (12.0, 10.0),
             };
+            let margin = number_val(props.get("margin")).unwrap_or(0.0);
             let ext_value = bound.as_ref().map(|(_, v)| v.as_str()).unwrap_or("");
             let input_key = format!("tf:{}:{}", opts.scope_id, node.id);
 
@@ -1225,6 +2057,7 @@ fn render_node(
                 .flex_col()
                 .justify_center()
                 .min_w_0()
+                .when(margin > 0.0, |el| el.m(px(margin)))
                 .rounded(px(radius));
 
             // Screen root always fills the viewport; otherwise SwiftUI TextField spans full
@@ -1232,6 +2065,7 @@ fn render_node(
             if is_root {
                 d = d.w_full().min_h_full().flex_shrink_0();
             } else {
+                let explicit_h = number_val(props.get("height"));
                 if let Some(w) = explicit_width {
                     d = d.w(px(w));
                 } else if parent_is_hstack {
@@ -1239,8 +2073,16 @@ fn render_node(
                 } else {
                     d = d.w_full().max_w_full();
                 }
-                if let Some(h) = number_val(props.get("height")) {
+                if let Some(h) = explicit_h {
                     d = d.h(px(h));
+                }
+                if should_prevent_flex_shrink(
+                    "text-field",
+                    explicit_width.is_some(),
+                    explicit_h.is_some(),
+                    parent_is_hstack,
+                ) {
+                    d = d.flex_shrink_0();
                 }
             }
             if let Some(fill_bg) = bg {
@@ -1372,8 +2214,13 @@ pub fn collect_text_field_specs(
         let props = node_props(node, client, apply_live_overrides);
         let placeholder = string_val(props.get("placeholder")).unwrap_or_default();
         let bound = state_bind_val(props.get("bind"));
-        let size_pt = number_val(props.get("size")).unwrap_or(16.0).clamp(6.0, 240.0);
-        let weight = RefinelWeight::from_keyword(keyword_val(props.get("weight")), RefinelWeight::Regular);
+        let on_submit = action_val(props.get("on-submit"))
+            .map(|(name, args)| (name.to_string(), args.to_vec()));
+        let size_pt = number_val(props.get("size"))
+            .unwrap_or(16.0)
+            .clamp(6.0, 240.0);
+        let weight =
+            RefinelWeight::from_keyword(keyword_val(props.get("weight")), RefinelWeight::Regular);
         let family = fonts.resolve(props.get("font"));
         let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
         let (pad_x, pad_y) = match number_val(props.get("padding")) {
@@ -1396,6 +2243,7 @@ pub fn collect_text_field_specs(
         out.push(TextFieldSyncSpec {
             key: format!("tf:{scope_id}:{}", node.id),
             state_name: bound.as_ref().map(|(n, _)| n.clone()),
+            on_submit,
             external_value: bound.map(|(_, v)| v).unwrap_or_default(),
             placeholder,
             style: TextInputStyle {
@@ -1435,6 +2283,7 @@ pub fn collect_text_field_specs(
 pub struct TextFieldSyncSpec {
     pub key: String,
     pub state_name: Option<String>,
+    pub on_submit: Option<(String, Vec<RuntimeValue>)>,
     pub external_value: String,
     pub placeholder: String,
     pub style: TextInputStyle,
@@ -1446,11 +2295,7 @@ const MAX_DEFAULT_TEXT_FIELD_WIDTH: f32 = 260.0;
 /// Computes the preferred inner content width (excluding horizontal padding) for a canvas
 /// `text-field` that does not specify an explicit `:width`, so it never collapses to `0px`
 /// inside auto-sized `box` / `vstack` / `hstack` containers.
-pub(crate) fn default_text_field_content_width(
-    placeholder: &str,
-    size_pt: f32,
-    pad_x: f32,
-) -> f32 {
+pub(crate) fn default_text_field_content_width(placeholder: &str, size_pt: f32, pad_x: f32) -> f32 {
     let est_text_w: f32 = placeholder
         .chars()
         .map(|c| {
@@ -1549,20 +2394,54 @@ impl Element for IntrinsicWidthSpacer {
     }
 }
 
+/// Determines whether a non-root flex child should set `flex-shrink: 0` so Taffy never squishes
+/// explicit main-axis dimensions (or atomic controls like buttons) when a stack overflows.
+pub(crate) fn should_prevent_flex_shrink(
+    kind: &str,
+    has_explicit_width: bool,
+    has_explicit_height: bool,
+    parent_is_hstack: bool,
+) -> bool {
+    if kind == "button" {
+        return true;
+    }
+    if parent_is_hstack {
+        has_explicit_width
+    } else {
+        has_explicit_height
+    }
+}
+
 fn apply_size_and_bg(
     mut d: gpui::Stateful<gpui::Div>,
+    kind: &str,
     props: &HashMap<String, ResolvedPropValue>,
     is_root: bool,
+    parent_is_hstack: bool,
     theme: &ResolvedTheme,
 ) -> gpui::Stateful<gpui::Div> {
+    let margin = number_val(props.get("margin")).unwrap_or(0.0);
+    if margin > 0.0 {
+        d = d.m(px(margin));
+    }
     if is_root {
         d = d.w_full().min_h_full().flex_shrink_0();
     } else {
-        if let Some(w) = number_val(props.get("width")) {
+        let explicit_w = number_val(props.get("width"));
+        let explicit_h = number_val(props.get("height"));
+        if let Some(w) = explicit_w {
             d = d.w(px(w));
         }
-        if let Some(h) = number_val(props.get("height")) {
+        if let Some(h) = explicit_h {
             d = d.h(px(h));
+        }
+        if should_prevent_flex_shrink(
+            kind,
+            explicit_w.is_some(),
+            explicit_h.is_some(),
+            parent_is_hstack,
+        ) {
+            d = d.flex_shrink_0();
         }
     }
     if let Some(bg) = color_val(props.get("bg"), theme) {
@@ -1620,6 +2499,19 @@ pub fn icon_val(val: Option<&ResolvedPropValue>) -> Option<Icon> {
     match val? {
         ResolvedPropValue::Icon { name } => Icon::from_abstract_name(name),
         ResolvedPropValue::Keyword { value } => Icon::from_abstract_name(value),
+        _ => None,
+    }
+}
+
+/// Returns the canonical catalog name for a node `:icon` property value.
+pub fn icon_name_val(val: Option<&ResolvedPropValue>) -> Option<String> {
+    match val? {
+        ResolvedPropValue::Icon { name } => {
+            refinel_core::canonical_icon_name(name).map(str::to_string)
+        }
+        ResolvedPropValue::Keyword { value } => {
+            refinel_core::canonical_icon_name(value).map(str::to_string)
+        }
         _ => None,
     }
 }
@@ -1727,10 +2619,11 @@ mod tests {
   (screen Home
     (state memo :string "")
     (state note :string "")
+    (action save [tag :string] (set! memo ""))
     (view
       (vstack :id "home" :bg :color/bg
         (box :id "auto_card" :padding 12 :bg :color/surface
-          (text-field :id "auto_input" :placeholder "メモを入力" :bind memo :color :color/text))
+          (text-field :id "auto_input" :placeholder "メモを入力" :bind memo :on-submit (call save "ok") :color :color/text))
         (text-field :id "fixed_input" :placeholder "固定幅" :bind note :width 140 :color :color/text)))))"##;
 
         let app = refinel_core::parse_app(src).expect("parse");
@@ -1741,13 +2634,28 @@ mod tests {
         let fonts = FontCatalog::from_names(Vec::new());
 
         let mut specs = Vec::new();
-        collect_text_field_specs(&snap.tree, "variant:v1", &client, &theme, &fonts, false, &mut specs);
+        collect_text_field_specs(
+            &snap.tree,
+            "variant:v1",
+            &client,
+            &theme,
+            &fonts,
+            false,
+            &mut specs,
+        );
         assert_eq!(specs.len(), 2);
 
         let auto_spec = specs
             .iter()
             .find(|s| s.key == "tf:variant:v1:auto_input")
             .expect("auto_input spec");
+        assert_eq!(
+            auto_spec.on_submit,
+            Some((
+                "save".to_string(),
+                vec![RuntimeValue::Str("ok".to_string())]
+            ))
+        );
         let auto_w = auto_spec
             .style
             .intrinsic_content_width
@@ -1761,6 +2669,7 @@ mod tests {
             .iter()
             .find(|s| s.key == "tf:variant:v1:fixed_input")
             .expect("fixed_input spec");
+        assert_eq!(fixed_spec.on_submit, None);
         assert_eq!(
             fixed_spec.style.intrinsic_content_width, None,
             "explicit :width text-field should defer strictly to its fixed width"
@@ -1775,8 +2684,11 @@ mod tests {
         let jp = default_text_field_content_width("メモを入力", 16.0, 12.0);
         assert!((170.0..=240.0).contains(&jp), "jp={jp}");
 
-        let very_long =
-            default_text_field_content_width("これは非常に長いプレースホルダ文字列テストです", 16.0, 12.0);
+        let very_long = default_text_field_content_width(
+            "これは非常に長いプレースホルダ文字列テストです",
+            16.0,
+            12.0,
+        );
         assert!(
             very_long <= MAX_DEFAULT_TEXT_FIELD_WIDTH - 24.0 + 0.5,
             "very_long={very_long}"
@@ -1828,7 +2740,10 @@ mod tests {
             .iter()
             .find(|p| p.name == "on-tap")
             .expect("reset on-tap");
-        assert_eq!(action_val(Some(&reset_prop.value)), Some(("reset", &[][..])));
+        assert_eq!(
+            action_val(Some(&reset_prop.value)),
+            Some(("reset", &[][..]))
+        );
 
         // Action with resolved item field argument
         let tag_a_prop = visible[1]
@@ -1946,5 +2861,331 @@ mod tests {
                 assert!((59.9..=108.1).contains(&y), "y={y} out of bounds");
             }
         }
+    }
+
+    #[test]
+    fn padding_handle_centers_in_right_padding_and_clears_content() {
+        let canvas_b = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
+        let mut reg = NodeBoundsRegistry {
+            canvas_bounds: Some(canvas_b),
+            ..Default::default()
+        };
+        // Mirrors `logo_row` in `examples/tasks.rfl`: hstack with padding=8, gap=0
+        let logo_row = NodeGeometry {
+            id: "logo_row".into(),
+            kind: "hstack".into(),
+            parent_id: Some("home".into()),
+            child_ids: vec!["logo_t".into(), "logo_a".into(), "logo_s2".into()],
+            bounds: Bounds::new(point(px(100.0), px(80.0)), size(px(128.0), px(66.0))),
+            radius: 0.0,
+            is_root: false,
+            is_container: true,
+            is_hstack: true,
+        };
+        let logo_t = NodeGeometry {
+            id: "logo_t".into(),
+            kind: "text".into(),
+            parent_id: Some("logo_row".into()),
+            child_ids: Vec::new(),
+            bounds: Bounds::new(point(px(108.0), px(88.0)), size(px(25.0), px(50.0))),
+            radius: 0.0,
+            is_root: false,
+            is_container: false,
+            is_hstack: false,
+        };
+        let logo_a = NodeGeometry {
+            id: "logo_a".into(),
+            kind: "text".into(),
+            parent_id: Some("logo_row".into()),
+            child_ids: Vec::new(),
+            bounds: Bounds::new(point(px(133.0), px(88.0)), size(px(22.0), px(50.0))),
+            radius: 0.0,
+            is_root: false,
+            is_container: false,
+            is_hstack: false,
+        };
+        let logo_s2 = NodeGeometry {
+            id: "logo_s2".into(),
+            kind: "text".into(),
+            parent_id: Some("logo_row".into()),
+            child_ids: Vec::new(),
+            bounds: Bounds::new(point(px(198.0), px(88.0)), size(px(22.0), px(50.0))),
+            radius: 0.0,
+            is_root: false,
+            is_container: false,
+            is_hstack: false,
+        };
+        reg.nodes.insert("logo_row".into(), logo_row.clone());
+        reg.nodes.insert("logo_t".into(), logo_t);
+        reg.nodes.insert("logo_a".into(), logo_a);
+        reg.nodes.insert("logo_s2".into(), logo_s2);
+
+        let handles =
+            compute_container_spacing_handles(&logo_row, &reg, canvas_b, 8.0, true, None, None);
+        let pad = handles.padding.expect("padding handle");
+        let pad_left = f32::from(pad.visual_bounds.origin.x);
+        let pad_w = f32::from(pad.visual_bounds.size.width);
+        let pad_cx = pad_left + pad_w * 0.5;
+        // Container right edge is 228.0; right padding [220.0, 228.0] has center 224.0.
+        assert!((pad_cx - 224.0).abs() < 1e-3, "pad_cx={pad_cx}");
+        // Visual bar must stay strictly to the right of `logo_s2` (ends at 220.0).
+        assert!(
+            pad_left > 220.0,
+            "pad_left={pad_left} overlaps trailing child"
+        );
+        assert!((pad_w - SPACING_HANDLE_IDLE_THICKNESS).abs() < 1e-3);
+
+        // Larger padding (24px) shifts center to gx1 - 12 = 216.0.
+        let large_pad = compute_container_spacing_handles(
+            &logo_row,
+            &reg,
+            canvas_b,
+            24.0,
+            true,
+            Some(SpacingHandleKind::Padding),
+            None,
+        )
+        .padding
+        .expect("large padding handle");
+        let large_cx = f32::from(large_pad.visual_bounds.origin.x)
+            + f32::from(large_pad.visual_bounds.size.width) * 0.5;
+        assert!((large_cx - 216.0).abs() < 1e-3, "large_cx={large_cx}");
+        assert!(
+            (f32::from(large_pad.visual_bounds.size.width) - SPACING_HANDLE_ACTIVE_THICKNESS).abs()
+                < 1e-3
+        );
+
+        // Zero padding places non-root handle on the outer right edge (228.0), never 14px inside.
+        let zero_pad =
+            compute_container_spacing_handles(&logo_row, &reg, canvas_b, 0.0, true, None, None)
+                .padding
+                .expect("zero padding handle");
+        let zero_cx = f32::from(zero_pad.visual_bounds.origin.x)
+            + f32::from(zero_pad.visual_bounds.size.width) * 0.5;
+        assert!((zero_cx - 228.0).abs() < 1e-3, "zero_cx={zero_cx}");
+
+        // Gap handle sits centered at the seam between `logo_t` (right 133.0) and `logo_a` (left 133.0).
+        let gap = handles.gap.expect("gap handle");
+        let gap_cx =
+            f32::from(gap.visual_bounds.origin.x) + f32::from(gap.visual_bounds.size.width) * 0.5;
+        let gap_cy =
+            f32::from(gap.visual_bounds.origin.y) + f32::from(gap.visual_bounds.size.height) * 0.5;
+        assert!((gap_cx - 133.0).abs() < 1e-3, "gap_cx={gap_cx}");
+        assert!((gap_cy - 113.0).abs() < 1e-3, "gap_cy={gap_cy}");
+        assert!(gap.vertical);
+    }
+
+    #[test]
+    fn root_padding_handle_stays_inside_outline_and_vstack_skips_zero_spacers() {
+        let canvas_b = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
+        let mut reg = NodeBoundsRegistry {
+            canvas_bounds: Some(canvas_b),
+            ..Default::default()
+        };
+        let root = NodeGeometry {
+            id: "home".into(),
+            kind: "vstack".into(),
+            parent_id: None,
+            child_ids: vec!["spacer".into(), "first".into(), "second".into()],
+            bounds: canvas_b,
+            radius: 0.0,
+            is_root: true,
+            is_container: true,
+            is_hstack: false,
+        };
+        reg.nodes.insert("home".into(), root.clone());
+        reg.nodes.insert(
+            "spacer".into(),
+            NodeGeometry {
+                id: "spacer".into(),
+                kind: "box".into(),
+                parent_id: Some("home".into()),
+                child_ids: Vec::new(),
+                bounds: Bounds::new(point(px(24.0), px(24.0)), size(px(100.0), px(0.0))),
+                radius: 0.0,
+                is_root: false,
+                is_container: true,
+                is_hstack: false,
+            },
+        );
+        // Leading-aligned narrow children near the left side of the 800px root
+        reg.nodes.insert(
+            "first".into(),
+            NodeGeometry {
+                id: "first".into(),
+                kind: "text".into(),
+                parent_id: Some("home".into()),
+                child_ids: Vec::new(),
+                bounds: Bounds::new(point(px(24.0), px(60.0)), size(px(120.0), px(30.0))),
+                radius: 0.0,
+                is_root: false,
+                is_container: false,
+                is_hstack: false,
+            },
+        );
+        reg.nodes.insert(
+            "second".into(),
+            NodeGeometry {
+                id: "second".into(),
+                kind: "text".into(),
+                parent_id: Some("home".into()),
+                child_ids: Vec::new(),
+                bounds: Bounds::new(point(px(24.0), px(110.0)), size(px(160.0), px(30.0))),
+                radius: 0.0,
+                is_root: false,
+                is_container: false,
+                is_hstack: false,
+            },
+        );
+
+        // Root with 24px padding: centered at 800 - 12 = 788, inside root outline (x1 = 796).
+        let h24 = compute_container_spacing_handles(&root, &reg, canvas_b, 24.0, true, None, None);
+        let pad24 = h24.padding.expect("root pad");
+        let pad24_cx = f32::from(pad24.visual_bounds.origin.x)
+            + f32::from(pad24.visual_bounds.size.width) * 0.5;
+        assert!((pad24_cx - 788.0).abs() < 1e-3, "pad24_cx={pad24_cx}");
+
+        // Root with 0px padding: clamped cleanly inside root dashed outline (<= 790.5).
+        let h0 = compute_container_spacing_handles(&root, &reg, canvas_b, 0.0, true, None, None);
+        let pad0 = h0.padding.expect("root zero pad");
+        let pad0_right =
+            f32::from(pad0.visual_bounds.origin.x) + f32::from(pad0.visual_bounds.size.width);
+        assert!(
+            pad0_right < 796.0,
+            "pad0_right={pad0_right} collided with root outline"
+        );
+
+        // Gap handle skips 0px `spacer`, sits between `first` (bottom 90) and `second` (top 110) at y=100,
+        // and centers horizontally over their overlap [24, 144] -> x=84 (not root center 400).
+        let gap = h24.gap.expect("vstack gap handle");
+        let gap_cx =
+            f32::from(gap.visual_bounds.origin.x) + f32::from(gap.visual_bounds.size.width) * 0.5;
+        let gap_cy =
+            f32::from(gap.visual_bounds.origin.y) + f32::from(gap.visual_bounds.size.height) * 0.5;
+        assert!(!gap.vertical);
+        assert!((gap_cx - 84.0).abs() < 1e-3, "gap_cx={gap_cx}");
+        assert!((gap_cy - 100.0).abs() < 1e-3, "gap_cy={gap_cy}");
+    }
+
+    #[test]
+    fn spacing_handles_hide_zero_height_containers_and_pick_visible_scrolled_gap() {
+        let canvas_b = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(300.0)));
+        let mut reg = NodeBoundsRegistry {
+            canvas_bounds: Some(canvas_b),
+            ..Default::default()
+        };
+        let zero_box = NodeGeometry {
+            id: "error_spacer".into(),
+            kind: "box".into(),
+            parent_id: Some("home".into()),
+            child_ids: Vec::new(),
+            bounds: Bounds::new(point(px(20.0), px(100.0)), size(px(360.0), px(0.0))),
+            radius: 0.0,
+            is_root: false,
+            is_container: true,
+            is_hstack: false,
+        };
+        reg.nodes.insert("error_spacer".into(), zero_box.clone());
+        let zero_handles =
+            compute_container_spacing_handles(&zero_box, &reg, canvas_b, 0.0, false, None, None);
+        assert!(zero_handles.padding.is_none());
+        assert!(zero_handles.gap.is_none());
+
+        // Tall scrolled vstack where c0..c1 gap is off-screen above, but c1..c2 gap is visible.
+        let list = NodeGeometry {
+            id: "list".into(),
+            kind: "vstack".into(),
+            parent_id: None,
+            child_ids: vec!["r0".into(), "r1".into(), "r2".into()],
+            bounds: Bounds::new(point(px(0.0), px(-200.0)), size(px(400.0), px(600.0))),
+            radius: 0.0,
+            is_root: true,
+            is_container: true,
+            is_hstack: false,
+        };
+        reg.nodes.insert("list".into(), list.clone());
+        reg.nodes.insert(
+            "r0".into(),
+            NodeGeometry {
+                id: "r0".into(),
+                kind: "box".into(),
+                parent_id: Some("list".into()),
+                child_ids: Vec::new(),
+                bounds: Bounds::new(point(px(20.0), px(-180.0)), size(px(360.0), px(80.0))),
+                radius: 0.0,
+                is_root: false,
+                is_container: true,
+                is_hstack: false,
+            },
+        );
+        reg.nodes.insert(
+            "r1".into(),
+            NodeGeometry {
+                id: "r1".into(),
+                kind: "box".into(),
+                parent_id: Some("list".into()),
+                child_ids: Vec::new(),
+                bounds: Bounds::new(point(px(20.0), px(-80.0)), size(px(360.0), px(180.0))),
+                radius: 0.0,
+                is_root: false,
+                is_container: true,
+                is_hstack: false,
+            },
+        );
+        reg.nodes.insert(
+            "r2".into(),
+            NodeGeometry {
+                id: "r2".into(),
+                kind: "box".into(),
+                parent_id: Some("list".into()),
+                child_ids: Vec::new(),
+                bounds: Bounds::new(point(px(20.0), px(120.0)), size(px(360.0), px(100.0))),
+                radius: 0.0,
+                is_root: false,
+                is_container: true,
+                is_hstack: false,
+            },
+        );
+
+        let scrolled =
+            compute_container_spacing_handles(&list, &reg, canvas_b, 16.0, true, None, None);
+        let pad = scrolled.padding.expect("visible scrolled pad");
+        let pad_cy =
+            f32::from(pad.visual_bounds.origin.y) + f32::from(pad.visual_bounds.size.height) * 0.5;
+        // Centered vertically in visible viewport [8, 292] -> 150.0.
+        assert!((pad_cy - 150.0).abs() < 1e-3, "pad_cy={pad_cy}");
+
+        let gap = scrolled.gap.expect("visible scrolled gap");
+        let gap_cy =
+            f32::from(gap.visual_bounds.origin.y) + f32::from(gap.visual_bounds.size.height) * 0.5;
+        // r1 bottom is 100.0, r2 top is 120.0 -> midpoint 110.0.
+        assert!((gap_cy - 110.0).abs() < 1e-3, "gap_cy={gap_cy}");
+    }
+
+    #[test]
+    fn prevents_flex_shrink_for_buttons_and_explicit_main_axis_sizes() {
+        // Buttons never shrink in either stack axis, whether fixed or intrinsic.
+        assert!(should_prevent_flex_shrink("button", true, true, true));
+        assert!(should_prevent_flex_shrink("button", false, false, true));
+        assert!(should_prevent_flex_shrink("button", false, false, false));
+
+        // Explicit main-axis sizes never shrink when a stack overflows.
+        assert!(should_prevent_flex_shrink("text", true, false, true));
+        assert!(should_prevent_flex_shrink("box", true, true, true));
+        assert!(should_prevent_flex_shrink("text-field", true, false, true));
+        assert!(should_prevent_flex_shrink("vstack", true, true, false));
+        assert!(should_prevent_flex_shrink("text-field", false, true, false));
+
+        // Cross-axis-only or auto-sized flexible nodes remain shrinkable on the main axis.
+        assert!(!should_prevent_flex_shrink(
+            "text-field",
+            false,
+            false,
+            true
+        ));
+        assert!(!should_prevent_flex_shrink("text-field", false, true, true));
+        assert!(!should_prevent_flex_shrink("text", false, false, true));
+        assert!(!should_prevent_flex_shrink("text", false, true, true));
+        assert!(!should_prevent_flex_shrink("hstack", true, false, false));
     }
 }

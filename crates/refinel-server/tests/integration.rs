@@ -140,6 +140,78 @@ where
         .expect("send ws frame");
 }
 
+async fn read_http_request(socket: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = socket.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(header_end) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            if buf.len() >= header_end + 4 + content_length {
+                break;
+            }
+        }
+        if buf.len() > 4_000_000 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn http_json_body(request: &str) -> Value {
+    let (_, body) = request.split_once("\r\n\r\n").expect("http body separator");
+    serde_json::from_str(body).expect("json request body")
+}
+
+fn sse_tool_call(id: &str, name: &str, arguments: &str) -> String {
+    let chunk = json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": arguments
+                    }
+                }]
+            }
+        }]
+    });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+fn sse_text(text: &str) -> String {
+    let chunk = json!({ "choices": [{ "delta": { "content": text } }] });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+async fn write_sse_response(socket: &mut TcpStream, body: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = socket.shutdown().await;
+}
+
 async fn call_mcp_tool(server: &McpServer, id: u64, name: &str, arguments: Value) -> (bool, Value) {
     let resp = server
         .handle_json_rpc(json!({
@@ -2361,6 +2433,16 @@ echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"
     assert_eq!(reply.tool_calls[0].status, ToolRunStatus::Error);
     assert_eq!(reply.tool_calls[1].status, ToolRunStatus::Success);
 
+    // Intermediate assistant commentary from each tool-use turn must stay in the log,
+    // not be replaced by only the final reply.
+    let turn_messages = chat.messages();
+    assert_eq!(turn_messages.len(), 4, "got: {turn_messages:?}");
+    assert_eq!(turn_messages[0].role, ChatRole::User);
+    assert!(turn_messages[1].content.contains("変更を試します"));
+    assert!(turn_messages[2].content.contains("サイズを更新します"));
+    assert!(turn_messages[3].content.contains("44"));
+    assert!(chat.current_snapshot().streaming_text.is_empty());
+
     let (saw_streaming, saw_active_tools_during_run) = observer.await.expect("observer join");
     assert!(saw_streaming, "expected live streaming deltas");
     assert!(saw_active_tools_during_run, "expected live active tool records while busy");
@@ -2486,6 +2568,332 @@ async fn direct_openai_sse_streaming_executes_multi_turn_tool_loop() {
     assert!(src.contains(":size 36"), "src was:\n{src}");
     assert_eq!(snap.state.get("count"), Some(&RuntimeValue::Int(1)));
 
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn openai_verify_probes_are_allowed_and_collapsed_in_work_log() {
+    let tmp = TempDirGuard::new("openai-verify-probes");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let successful_verifies = Arc::new(AtomicU64::new(0));
+    let observe = Arc::clone(&successful_verifies);
+    let mock_server = tokio::spawn(async move {
+        let mut sent_final = false;
+        for turn in 0..8 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let request = read_http_request(&mut socket).await;
+            let body = http_json_body(&request);
+            if turn >= 2 {
+                let count = body["messages"]
+                    .as_array()
+                    .map(|messages| {
+                        messages
+                            .iter()
+                            .filter(|message| {
+                                message["role"] == "tool"
+                                    && message["content"].as_str().is_some_and(|content| {
+                                        content.contains("\"valid\"")
+                                    })
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                observe.store(count as u64, Ordering::SeqCst);
+            }
+
+            let response_body = if turn < 2 {
+                let arguments = json!({
+                    "source": format!("(app Candidate{turn} (screen Home (view (text :id \"candidate\" :value \"x\"))))"),
+                    "target": "web"
+                })
+                .to_string();
+                sse_tool_call(
+                    &format!("call_verify_{turn}"),
+                    "verify",
+                    &arguments,
+                )
+            } else if turn == 2 {
+                let arguments =
+                    json!({ "node_id": "title", "prop": "size", "value": 42 }).to_string();
+                sse_tool_call("call_update_0", "update_node", &arguments)
+            } else {
+                sent_final = true;
+                sse_text("適用しました。")
+            };
+            write_sse_response(&mut socket, &response_body).await;
+            if sent_final {
+                break;
+            }
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("画面を大きく更新して").await;
+
+    assert_eq!(
+        successful_verifies.load(Ordering::SeqCst),
+        2,
+        "both verification probes must run instead of being blocked"
+    );
+    assert_eq!(
+        reply
+            .tool_calls
+            .iter()
+            .filter(|record| record.name == "verify")
+            .count(),
+        1,
+        "consecutive verification records must be collapsed: {:?}",
+        reply.tool_calls
+    );
+    assert!(
+        reply
+            .tool_calls
+            .iter()
+            .any(|record| record.name == "update_node" && record.status == ToolRunStatus::Success),
+        "expected the edit to be applied: {:?}",
+        reply.tool_calls
+    );
+    assert!(
+        reply.content.contains("適用しました"),
+        "reply: {}",
+        reply.content
+    );
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 42"), "source:\n{source}");
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn openai_repeated_verify_turns_are_stopped_with_guidance() {
+    let tmp = TempDirGuard::new("openai-verify-guard");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mock_server = tokio::spawn(async move {
+        let mut sent_update = false;
+        let mut sent_final = false;
+        for turn in 0..10 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let request = read_http_request(&mut socket).await;
+            let body = http_json_body(&request);
+            let saw_guard = body["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["role"] == "tool"
+                        && message["content"].as_str().is_some_and(|content| {
+                            content.contains("同じ検証をこれ以上繰り返しても画面は変わりません")
+                        })
+                })
+            });
+
+            let response_body = if sent_update {
+                sent_final = true;
+                sse_text("適用しました。")
+            } else if saw_guard {
+                sent_update = true;
+                let arguments =
+                    json!({ "node_id": "title", "prop": "size", "value": 33 }).to_string();
+                sse_tool_call(&format!("call_update_{turn}"), "update_node", &arguments)
+            } else {
+                let arguments = json!({
+                    "source": format!("(app Probe{turn} (screen Home (view (text :id \"p{turn}\" :value \"x\"))))"),
+                    "target": "web"
+                })
+                .to_string();
+                sse_tool_call(
+                    &format!("call_verify_{turn}"),
+                    "verify",
+                    &arguments,
+                )
+            };
+            write_sse_response(&mut socket, &response_body).await;
+            if sent_final {
+                break;
+            }
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("画面を更新して").await;
+
+    assert!(
+        reply
+            .tool_calls
+            .iter()
+            .any(|record| record.name == "update_node" && record.status == ToolRunStatus::Success),
+        "the verify guard must redirect the model to applying the edit: {:?}",
+        reply.tool_calls
+    );
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 33"), "source:\n{source}");
+    tokio::time::timeout(Duration::from_secs(5), mock_server)
+        .await
+        .expect("mock server should finish")
+        .expect("mock server join");
+}
+
+#[tokio::test]
+async fn openai_failed_edit_attempts_get_separate_repair_turns() {
+    let tmp = TempDirGuard::new("openai-edit-repair");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+    let valid_source = COUNTER_RFL.replace(":size 28", ":size 36");
+    let invalid_source =
+        "(app Broken (screen Home (view (text :value \"no id\"))))";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let saw_line_context = Arc::new(AtomicU64::new(0));
+    let observe = Arc::clone(&saw_line_context);
+    let mock_server = tokio::spawn(async move {
+        let mut sent_final = false;
+        for turn in 0..12 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let request = read_http_request(&mut socket).await;
+            let body = http_json_body(&request);
+            if turn >= 1
+                && body["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        message["role"] == "tool"
+                            && message["content"].as_str().is_some_and(|content| {
+                                content.contains("verification failed") && content.contains(" | ")
+                            })
+                    })
+                })
+            {
+                observe.store(1, Ordering::SeqCst);
+            }
+
+            let response_body = if turn < 8 {
+                let arguments = json!({
+                    "screen_name": "Home",
+                    "sexpr": invalid_source
+                })
+                .to_string();
+                sse_tool_call(
+                    &format!("call_bad_{turn}"),
+                    "replace_screen",
+                    &arguments,
+                )
+            } else if turn == 8 {
+                let arguments = json!({ "sexpr": valid_source }).to_string();
+                sse_tool_call("call_good_0", "replace_screen", &arguments)
+            } else {
+                sent_final = true;
+                sse_text("適用しました。")
+            };
+            write_sse_response(&mut socket, &response_body).await;
+            if sent_final {
+                break;
+            }
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("新しい画面にして").await;
+
+    assert!(
+        reply.tool_calls.iter().any(|record| {
+            record.name == "replace_screen" && record.status == ToolRunStatus::Success
+        }),
+        "failed edit attempts should receive extra repair turns: {:?}",
+        reply.tool_calls
+    );
+    assert_eq!(saw_line_context.load(Ordering::SeqCst), 1);
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 36"), "source:\n{source}");
+    tokio::time::timeout(Duration::from_secs(5), mock_server)
+        .await
+        .expect("mock server should finish")
+        .expect("mock server join");
+}
+
+#[tokio::test]
+async fn openai_verify_only_turn_does_not_claim_changes_were_applied() {
+    let tmp = TempDirGuard::new("openai-verify-only");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mock_server = tokio::spawn(async move {
+        for turn in 0..2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let _request = read_http_request(&mut socket).await;
+            let response_body = if turn == 0 {
+                sse_tool_call("call_verify_0", "verify", "{}")
+            } else {
+                sse_text("")
+            };
+            write_sse_response(&mut socket, &response_body).await;
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("画面を更新して").await;
+
+    assert_eq!(reply.content, "画面は変更されていません。");
+    assert_eq!(reply.tool_calls.len(), 1);
+    assert_eq!(reply.tool_calls[0].name, "verify");
+    let (_, source) = session.snapshot().await;
+    assert_eq!(source, COUNTER_RFL);
     let _ = mock_server.await;
 }
 
@@ -3585,4 +3993,382 @@ async fn request_ai_state_surfaces_legacy_migration_startup_warning_over_ws() {
 
     let _ = ws.close(None).await;
     server_handle.abort();
+}
+
+#[derive(Debug)]
+struct CapturedHttpRequest {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+type LocalHttpResponse = (u16, Vec<(&'static str, &'static str)>, String);
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+async fn spawn_local_http_server(
+    responses: Vec<LocalHttpResponse>,
+) -> (
+    String,
+    tokio::task::JoinHandle<Vec<CapturedHttpRequest>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local http server");
+    let addr = listener.local_addr().expect("local http addr");
+    let handle = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        for (status, response_headers, response_body) in responses {
+            let (mut socket, _) = listener.accept().await.expect("accept http request");
+            let mut buf = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0u8; 4096];
+                let read = socket.read(&mut chunk).await.expect("read http request");
+                if read == 0 {
+                    panic!("connection closed before HTTP headers completed");
+                }
+                buf.extend_from_slice(&chunk[..read]);
+                if let Some(idx) = find_subslice(&buf, b"\r\n\r\n") {
+                    break idx + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end - 4]).to_string();
+            let mut lines = head.split("\r\n");
+            let request_line = lines.next().unwrap_or_default();
+            let mut request_parts = request_line.split_whitespace();
+            let method = request_parts.next().unwrap_or_default().to_string();
+            let path = request_parts.next().unwrap_or_default().to_string();
+            let mut headers = Vec::new();
+            let mut content_length = 0usize;
+            for line in lines {
+                let Some((name, value)) = line.split_once(':') else {
+                    continue;
+                };
+                let name = name.trim().to_ascii_lowercase();
+                let value = value.trim().to_string();
+                if name == "content-length" {
+                    content_length = value.parse().unwrap_or(0);
+                }
+                headers.push((name, value));
+            }
+            while buf.len() < header_end + content_length {
+                let mut chunk = [0u8; 4096];
+                let read = socket.read(&mut chunk).await.expect("read http body");
+                if read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..read]);
+            }
+            let body_end = (header_end + content_length).min(buf.len());
+            let body = String::from_utf8_lossy(&buf[header_end..body_end]).to_string();
+            captured.push(CapturedHttpRequest {
+                method,
+                path,
+                headers,
+                body,
+            });
+
+            let reason = match status {
+                200 => "OK",
+                201 => "Created",
+                500 => "Internal Server Error",
+                _ => "OK",
+            };
+            let mut response = format!("HTTP/1.1 {status} {reason}\r\n");
+            for (name, value) in response_headers {
+                response.push_str(&format!("{name}: {value}\r\n"));
+            }
+            response.push_str(&format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            ));
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write http response");
+            let _ = socket.shutdown().await;
+        }
+        captured
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn http_test_app(base_url: &str) -> String {
+    format!(
+        r#"
+(app NetApp
+  (capabilities
+    (use http/get)
+    (use http/post)
+    (use http/post-json))
+  (fn error-message [error HttpError] :string
+    (match error
+      (case HttpError/InvalidUrl "invalid")
+      (case (HttpError/RequestFailed message) message)))
+  (screen Home
+    (state status :int 0)
+    (state body :string "")
+    (state message :string "")
+    (state header-count :int 0)
+    (action load []
+      (match (http/get "{base_url}/items")
+        (case (ok response)
+          (do (set! status (. response status))
+              (set! body (. response body))
+              (set! header-count (len (. response headers)))
+              (set! message "")))
+        (case (err error) (set! message (error-message error)))))
+    (action save []
+      (match (http/post "{base_url}/items" "hello=world")
+        (case (ok response)
+          (do (set! status (. response status))
+              (set! body (. response body))
+              (set! message "")))
+        (case (err error) (set! message (error-message error)))))
+    (action fetch [target :string]
+      (match (http/get target)
+        (case (ok response) (set! message (. response body)))
+        (case (err error) (set! message (error-message error)))))
+    (action load-auth []
+      (match (http/get "{base_url}/auth"
+               [(HttpHeader :name "Authorization" :value "Bearer token")])
+        (case (ok response) (set! body (. response body)))
+        (case (err error) (set! message (error-message error)))))
+    (action save-headers []
+      (match (http/post "{base_url}/headers" "payload"
+               [(HttpHeader :name "Authorization" :value "Bearer token")
+                (HttpHeader :name "Content-Type" :value "application/json")])
+        (case (ok response) (set! body (. response body)))
+        (case (err error) (set! message (error-message error)))))
+    (action save-json []
+      (match (http/post-json "{base_url}/json" "{{\"title\":\"Review\"}}"
+               [(HttpHeader :name "Authorization" :value "Bearer token")])
+        (case (ok response) (set! body (. response body)))
+        (case (err error) (set! message (error-message error)))))
+    (view
+      (vstack :id "root"
+        (text :id "status" :value (str status))
+        (button :id "load" :label "Load" :on-tap (call load))))))
+"#
+    )
+}
+
+#[tokio::test]
+async fn http_capabilities_execute_against_a_local_server() {
+    let (base_url, server_handle) = spawn_local_http_server(vec![
+        (
+            200,
+            vec![("x-test", "yes"), ("content-type", "text/plain")],
+            "hello".to_string(),
+        ),
+        (500, Vec::new(), "server error".to_string()),
+        (201, Vec::new(), "created".to_string()),
+    ])
+    .await;
+    let tmp = TempDirGuard::new("http-caps");
+    let rfl_path = tmp.file("network.rfl");
+    std::fs::write(&rfl_path, http_test_app(&base_url)).expect("write network.rfl");
+    let session = DevSession::load_file(&rfl_path).expect("load network.rfl");
+
+    session.invoke_action("load", vec![]).await.expect("GET 200");
+    let snap = session.snapshot().await.0;
+    assert_eq!(snap.state.get("status"), Some(&RuntimeValue::Int(200)));
+    assert_eq!(
+        snap.state.get("body"),
+        Some(&RuntimeValue::Str("hello".to_string()))
+    );
+    assert_eq!(
+        snap.state.get("message"),
+        Some(&RuntimeValue::Str(String::new()))
+    );
+    assert!(
+        matches!(
+            snap.state.get("header-count"),
+            Some(RuntimeValue::Int(count)) if *count > 0
+        ),
+        "response headers should be exposed: {:?}",
+        snap.state.get("header-count")
+    );
+
+    session.invoke_action("load", vec![]).await.expect("GET 500");
+    let snap = session.snapshot().await.0;
+    assert_eq!(snap.state.get("status"), Some(&RuntimeValue::Int(500)));
+    assert_eq!(
+        snap.state.get("body"),
+        Some(&RuntimeValue::Str("server error".to_string())),
+        "HTTP error statuses should still return an ok response"
+    );
+
+    session
+        .invoke_action("save", vec![])
+        .await
+        .expect("POST 201");
+    let snap = session.snapshot().await.0;
+    assert_eq!(snap.state.get("status"), Some(&RuntimeValue::Int(201)));
+    assert_eq!(
+        snap.state.get("body"),
+        Some(&RuntimeValue::Str("created".to_string()))
+    );
+
+    session
+        .invoke_action(
+            "fetch",
+            vec![RuntimeValue::Str("not a url".to_string())],
+        )
+        .await
+        .expect("invalid URL is a normal result");
+    let snap = session.snapshot().await.0;
+    assert_eq!(
+        snap.state.get("message"),
+        Some(&RuntimeValue::Str("invalid".to_string()))
+    );
+
+    let closed_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("reserve closed port");
+    let closed_port = closed_listener.local_addr().expect("closed port addr").port();
+    drop(closed_listener);
+    session
+        .invoke_action(
+            "fetch",
+            vec![RuntimeValue::Str(format!(
+                "http://127.0.0.1:{closed_port}/unreachable"
+            ))],
+        )
+        .await
+        .expect("transport failure is a normal result");
+    let snap = session.snapshot().await.0;
+    match snap.state.get("message") {
+        Some(RuntimeValue::Str(message)) => {
+            assert!(
+                !message.is_empty() && message != "invalid",
+                "expected a transport failure message, got: {message}"
+            );
+        }
+        other => panic!("expected error message string, got {other:?}"),
+    }
+
+    let captured = server_handle.await.expect("local server task");
+    assert_eq!(captured.len(), 3);
+    assert_eq!(captured[0].method, "GET");
+    assert_eq!(captured[0].path, "/items");
+    assert_eq!(captured[1].method, "GET");
+    assert_eq!(captured[2].method, "POST");
+    assert_eq!(captured[2].path, "/items");
+    assert_eq!(captured[2].body, "hello=world");
+    assert!(
+        captured[2]
+            .headers
+            .iter()
+            .any(|(name, value)| name == "content-type" && value.contains("text/plain"))
+    );
+}
+
+#[tokio::test]
+async fn http_capabilities_use_mock_mode_without_network_access() {
+    let tmp = TempDirGuard::new("http-mock");
+    let rfl_path = tmp.file("network.rfl");
+    std::fs::write(&rfl_path, http_test_app("http://127.0.0.1:1")).expect("write mock app");
+    let session = DevSession::load_file(&rfl_path).expect("load mock app");
+    session.set_mock_mode(true);
+
+    session.invoke_action("load", vec![]).await.expect("mock GET");
+    session
+        .invoke_action("save-json", vec![])
+        .await
+        .expect("mock JSON POST");
+    let snap = session.snapshot().await.0;
+    assert_eq!(snap.state.get("status"), Some(&RuntimeValue::Int(200)));
+    assert_eq!(
+        snap.state.get("body"),
+        Some(&RuntimeValue::Str(String::new()))
+    );
+    let state = session.get_state().await;
+    assert!(state.mock_mode);
+    assert!(
+        state
+            .capability_history
+            .iter()
+            .any(|call| call.capability == "http/get")
+    );
+    assert!(
+        state
+            .capability_history
+            .iter()
+            .any(|call| call.capability == "http/post-json")
+    );
+}
+
+#[tokio::test]
+async fn http_capabilities_send_custom_headers_and_post_json() {
+    let (base_url, server_handle) = spawn_local_http_server(vec![
+        (200, Vec::new(), "auth-ok".to_string()),
+        (200, Vec::new(), "headers-ok".to_string()),
+        (201, Vec::new(), "json-ok".to_string()),
+    ])
+    .await;
+    let tmp = TempDirGuard::new("http-headers");
+    let rfl_path = tmp.file("network.rfl");
+    std::fs::write(&rfl_path, http_test_app(&base_url)).expect("write network.rfl");
+    let session = DevSession::load_file(&rfl_path).expect("load network.rfl");
+
+    session
+        .invoke_action("load-auth", vec![])
+        .await
+        .expect("GET with headers");
+    session
+        .invoke_action("save-headers", vec![])
+        .await
+        .expect("POST with headers");
+    session
+        .invoke_action("save-json", vec![])
+        .await
+        .expect("JSON POST");
+    let snap = session.snapshot().await.0;
+    assert_eq!(
+        snap.state.get("body"),
+        Some(&RuntimeValue::Str("json-ok".to_string()))
+    );
+
+    let captured = server_handle.await.expect("local server task");
+    assert_eq!(captured.len(), 3);
+    assert_eq!(captured[0].method, "GET");
+    assert_eq!(captured[0].path, "/auth");
+    assert!(captured[0]
+        .headers
+        .iter()
+        .any(|(name, value)| name == "authorization" && value == "Bearer token"));
+
+    assert_eq!(captured[1].method, "POST");
+    assert_eq!(captured[1].path, "/headers");
+    assert_eq!(captured[1].body, "payload");
+    assert!(captured[1]
+        .headers
+        .iter()
+        .any(|(name, value)| name == "authorization" && value == "Bearer token"));
+    let content_types: Vec<&str> = captured[1]
+        .headers
+        .iter()
+        .filter(|(name, _)| name == "content-type")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(content_types, vec!["application/json"]);
+
+    assert_eq!(captured[2].method, "POST");
+    assert_eq!(captured[2].path, "/json");
+    assert_eq!(captured[2].body, "{\"title\":\"Review\"}");
+    assert!(captured[2]
+        .headers
+        .iter()
+        .any(|(name, value)| name == "authorization" && value == "Bearer token"));
+    assert!(captured[2]
+        .headers
+        .iter()
+        .any(|(name, value)| name == "content-type" && value == "application/json"));
 }

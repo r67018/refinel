@@ -1,11 +1,11 @@
 use refinel_core::ast::{App, LiteralValue, PropValue, TokenCategory, ValueType, ViewKind};
 use refinel_core::runtime::{ColorTokenSnapshot, NumberTokenSnapshot};
 use refinel_core::{
-    ColorPair, CompileError, CompiledBundle, CompilerRegistry, MockCapabilityHost, PropProvenance,
-    RenderNode, ResolvedPropValue, RewriteError, RewriteOp, Runtime, RuntimeError, RuntimeValue,
-    Severity, TargetCompiler, TargetId, apply_and_verify, apply_rewrites, capability_supported_on,
-    eval_pure_function, is_known_icon, known_capabilities, known_icons, parse_app,
-    verify_app_for_target, verify_source, verify_source_for_target,
+    CapabilityHost, ColorPair, CompileError, CompiledBundle, CompilerRegistry, MockCapabilityHost,
+    PropProvenance, RenderNode, ResolvedPropValue, RewriteError, RewriteOp, Runtime, RuntimeError,
+    RuntimeValue, Severity, TargetCompiler, TargetId, apply_and_verify, apply_rewrites,
+    capability_supported_on, eval_pure_function, is_known_icon, known_capabilities, known_icons,
+    parse_app, verify_app_for_target, verify_source, verify_source_for_target,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -354,7 +354,14 @@ fn surgical_rewrite_preserves_comments_and_supports_all_ops() {
     assert_eq!(app.tokens.find_color("primary").unwrap().light, "#1D4ED8");
     assert_eq!(app.tokens.find_color("primary").unwrap().dark, "#60A5FA");
     assert_eq!(app.tokens.find_space("md").unwrap().value, 20.0);
-    assert!(app.screens[0].view.find_by_id("copy_btn").unwrap().prop("color").is_none());
+    assert!(
+        app.screens[0]
+            .view
+            .find_by_id("copy_btn")
+            .unwrap()
+            .prop("color")
+            .is_none()
+    );
 }
 
 #[test]
@@ -470,7 +477,10 @@ async fn runtime_executes_actions_and_preserves_state_across_reload() {
     // 1. Dispatch `increment`
     let diff1 = rt.dispatch_action("increment", &[], &host).await.unwrap();
     assert_eq!(diff1.revision, 1);
-    assert_eq!(diff1.state_changes.get("count"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(
+        diff1.state_changes.get("count"),
+        Some(&RuntimeValue::Int(1))
+    );
     assert!(diff1.full_tree.is_none());
     assert_eq!(diff1.node_patches.len(), 1);
     assert_eq!(diff1.node_patches[0].id, "title");
@@ -729,7 +739,10 @@ fn compiler_registry_registers_and_dispatches_targets() {
 
     let web_bundle = registry.compile(TargetId::Web, &app).unwrap();
     assert_eq!(web_bundle.target, "web");
-    assert_eq!(web_bundle.files.get("index.html").map(String::as_str), Some("app=CounterApp"));
+    assert_eq!(
+        web_bundle.files.get("index.html").map(String::as_str),
+        Some("app=CounterApp")
+    );
     assert_eq!(web_bundle.permissions, vec!["clipboard/copy".to_string()]);
 
     // Alias lookup via compile_by_name
@@ -750,7 +763,14 @@ fn compiler_registry_registers_and_dispatches_targets() {
 fn verify_for_target_enforces_capability_support_matrix() {
     assert_eq!(
         known_capabilities(),
-        &["clipboard/copy", "haptics/impact", "biometrics/authenticate"]
+        &[
+            "clipboard/copy",
+            "haptics/impact",
+            "biometrics/authenticate",
+            "http/get",
+            "http/post",
+            "http/post-json"
+        ]
     );
 
     for &target in TargetId::all() {
@@ -819,9 +839,11 @@ fn verify_for_target_enforces_capability_support_matrix() {
         "expected E014 on both (use ...) and call site, got: {:?}",
         haptics_web.diagnostics
     );
-    assert!(e014_diags.iter().all(|d| {
-        d.message.contains("haptics/impact") && d.message.contains("web")
-    }));
+    assert!(
+        e014_diags
+            .iter()
+            .all(|d| { d.message.contains("haptics/impact") && d.message.contains("web") })
+    );
 
     // StubCompiler using verify_app_for_target("", app, Some(Web)) rejects haptics/impact
     let haptics_ast = parse_app(haptics_app).unwrap();
@@ -847,14 +869,9 @@ fn verify_for_target_enforces_capability_support_matrix() {
     assert!(verify_source_for_target(bio_app, Some(TargetId::SwiftUi)).valid);
     let bio_web = verify_source_for_target(bio_app, Some(TargetId::Web));
     assert!(!bio_web.valid);
-    assert!(
-        bio_web
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E014"
-                && d.message.contains("biometrics/authenticate")
-                && d.message.contains("web"))
-    );
+    assert!(bio_web.diagnostics.iter().any(|d| d.code == "E014"
+        && d.message.contains("biometrics/authenticate")
+        && d.message.contains("web")));
 
     // 4. Unknown capability foo/bar still fails with unknown_capability
     let unknown_cap_app = r#"
@@ -879,6 +896,279 @@ fn verify_for_target_enforces_capability_support_matrix() {
         !unknown_web.diagnostics.iter().any(|d| d.code == "E014"),
         "unknown capability should not emit E014"
     );
+
+    for &target in TargetId::all() {
+        let expected = target != TargetId::Gtk4;
+        assert_eq!(
+            capability_supported_on("http/get", target),
+            expected,
+            "http/get support for {}",
+            target.as_str()
+        );
+        assert_eq!(
+            capability_supported_on("http/post", target),
+            expected,
+            "http/post support for {}",
+            target.as_str()
+        );
+        assert_eq!(
+            capability_supported_on("http/post-json", target),
+            expected,
+            "http/post-json support for {}",
+            target.as_str()
+        );
+    }
+}
+
+#[test]
+fn http_capabilities_support_builtin_response_types() {
+    let source = r#"
+(app NetApp
+  (capabilities
+    (use http/get)
+    (use http/post)
+    (use http/post-json))
+  (fn describe-error [error HttpError] :string
+    (match error
+      (case HttpError/InvalidUrl "invalid url")
+      (case (HttpError/RequestFailed message) message)))
+  (fn header-count [response HttpResponse] :int
+    (len (. response headers)))
+  (fn first-header-name [response HttpResponse] :string
+    (match (first (. response headers))
+      (case (some header) (. header name))
+      (case none "")))
+  (screen Home
+    (state status :int 0)
+    (state body :string "")
+    (state message :string "")
+    (action load []
+      (match (http/get "https://example.com/tasks")
+        (case (ok response)
+          (do (set! status (. response status))
+              (set! body (. response body))
+              (set! message (str (header-count response) " " (first-header-name response)))))
+        (case (err error)
+          (set! message (describe-error error)))))
+    (action save []
+      (match (http/post "https://example.com/tasks" body)
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! message (describe-error error)))))
+    (action load-with-headers []
+      (match (http/get "https://example.com/tasks"
+               [(HttpHeader :name "Accept" :value "application/json")])
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! message (describe-error error)))))
+    (action save-with-headers []
+      (match (http/post "https://example.com/tasks" body
+               [(HttpHeader :name "Authorization" :value "Bearer token")])
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! message (describe-error error)))))
+    (action save-json []
+      (match (http/post-json "https://example.com/tasks" "{\"title\":\"Review\"}"
+               [(HttpHeader :name "Authorization" :value "Bearer token")])
+        (case (ok response)
+          (set! status (. response status)))
+        (case (err error)
+          (set! message (describe-error error)))))
+    (view
+      (vstack :id "root"
+        (text :id "status" :value (str status))
+        (text :id "message" :value message)))))
+"#;
+    let app = parse_app(source).expect("http app should parse");
+    assert!(app.find_record("HttpResponse").is_some());
+    assert!(app.find_record("HttpHeader").is_some());
+    assert!(app.find_enum("HttpError").is_some());
+    let report = verify_source(source);
+    assert!(
+        report.valid,
+        "http app should verify: {:?}",
+        report.diagnostics
+    );
+
+    for target in [
+        TargetId::SwiftUi,
+        TargetId::Web,
+        TargetId::Compose,
+        TargetId::WinUi3,
+    ] {
+        let target_report = verify_source_for_target(source, Some(target));
+        assert!(
+            target_report.valid,
+            "http app should verify for {}: {:?}",
+            target.as_str(),
+            target_report.diagnostics
+        );
+    }
+    let gtk4_report = verify_source_for_target(source, Some(TargetId::Gtk4));
+    assert!(!gtk4_report.valid);
+    assert!(
+        gtk4_report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E014" && d.message.contains("http/get"))
+    );
+
+    let bad_arity = r#"
+(app NetApp
+  (capabilities (use http/get))
+  (screen Home
+    (state done :bool false)
+    (action load []
+      (match (http/get)
+        (case (ok response) (set! done true))
+        (case (err error) (set! done false))))
+    (view (button :id "root" :label "Load" :on-tap (call load)))))
+"#;
+    let bad_arity_report = verify_source(bad_arity);
+    assert!(
+        bad_arity_report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "capability_arity_mismatch")
+    );
+
+    let extra_arity = r#"
+(app NetApp
+  (capabilities (use http/post-json))
+  (screen Home
+    (state done :bool false)
+    (action save []
+      (match (http/post-json "https://example.com" "{}" [] [])
+        (case (ok response) (set! done true))
+        (case (err error) (set! done false))))
+    (view (button :id "root" :label "Save" :on-tap (call save)))))
+"#;
+    let extra_arity_report = verify_source(extra_arity);
+    assert!(
+        extra_arity_report
+            .diagnostics
+            .iter()
+            .any(|d| { d.code == "capability_arity_mismatch" && d.message.contains("2 to 3") })
+    );
+
+    let bad_headers_type = r#"
+(app NetApp
+  (capabilities (use http/get))
+  (screen Home
+    (state done :bool false)
+    (action load []
+      (match (http/get "https://example.com" "not headers")
+        (case (ok response) (set! done true))
+        (case (err error) (set! done false))))
+    (view (button :id "root" :label "Load" :on-tap (call load)))))
+"#;
+    let bad_headers_report = verify_source(bad_headers_type);
+    assert!(
+        bad_headers_report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "type_mismatch")
+    );
+
+    let undeclared = r#"
+(app NetApp
+  (screen Home
+    (state done :bool false)
+    (action load []
+      (match (http/get "https://example.com")
+        (case (ok response) (set! done true))
+        (case (err error) (set! done false))))
+    (view
+      (button :id "load" :label "Load" :on-tap (call load)))))
+"#;
+    let undeclared_report = verify_source(undeclared);
+    assert!(
+        undeclared_report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "undeclared_capability")
+    );
+
+    let pure_call = r#"
+(app NetApp
+  (capabilities (use http/get))
+  (fn fetch-title [] :string
+    (match (http/get "https://example.com")
+      (case (ok response) (. response body))
+      (case (err error) "error")))
+  (screen Home
+    (view (text :id "root" :value (fetch-title)))))
+"#;
+    let pure_report = verify_source(pure_call);
+    assert!(
+        pure_report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "capability_in_pure_expr")
+    );
+}
+
+#[tokio::test]
+async fn mock_http_capabilities_return_successful_empty_responses() {
+    let host = MockCapabilityHost::new();
+    for (capability, args) in [
+        (
+            "http/get",
+            vec![RuntimeValue::Str("https://example.com".to_string())],
+        ),
+        (
+            "http/get",
+            vec![
+                RuntimeValue::Str("https://example.com".to_string()),
+                RuntimeValue::List(Vec::new()),
+            ],
+        ),
+        (
+            "http/post",
+            vec![
+                RuntimeValue::Str("https://example.com".to_string()),
+                RuntimeValue::Str("body".to_string()),
+            ],
+        ),
+        (
+            "http/post",
+            vec![
+                RuntimeValue::Str("https://example.com".to_string()),
+                RuntimeValue::Str("body".to_string()),
+                RuntimeValue::List(Vec::new()),
+            ],
+        ),
+        (
+            "http/post-json",
+            vec![
+                RuntimeValue::Str("https://example.com".to_string()),
+                RuntimeValue::Str("{}".to_string()),
+            ],
+        ),
+        (
+            "http/post-json",
+            vec![
+                RuntimeValue::Str("https://example.com".to_string()),
+                RuntimeValue::Str("{}".to_string()),
+                RuntimeValue::List(Vec::new()),
+            ],
+        ),
+    ] {
+        let value = host.invoke(capability, &args).await.unwrap();
+        let RuntimeValue::Result { ok: true, value } = value else {
+            panic!("{capability} mock should return an ok result");
+        };
+        let RuntimeValue::Record { type_name, fields } = *value else {
+            panic!("{capability} mock should return an HttpResponse record");
+        };
+        assert_eq!(type_name, "HttpResponse");
+        assert_eq!(fields.get("status"), Some(&RuntimeValue::Int(200)));
+        assert_eq!(fields.get("headers"), Some(&RuntimeValue::List(Vec::new())));
+        assert_eq!(fields.get("body"), Some(&RuntimeValue::Str(String::new())));
+    }
 }
 
 #[test]
@@ -892,7 +1182,11 @@ fn text_field_parsing_and_bind_verification() {
       (text-field :id "tf" :bind "s"))))
 "#;
     let parse_err = parse_app(non_symbol_bind).expect_err(":bind with string literal must fail");
-    assert!(parse_err.to_string().contains(":bind must be a state symbol"));
+    assert!(
+        parse_err
+            .to_string()
+            .contains(":bind must be a state symbol")
+    );
 
     // Missing :bind must fail verification
     let missing_bind = r#"
@@ -1065,9 +1359,7 @@ fn runtime_set_state_and_sync_shared_state() {
         .unwrap_err();
     assert!(matches!(err_unknown, RuntimeError::UnknownState(_)));
 
-    let err_type = rt
-        .set_state("memo", RuntimeValue::Int(42))
-        .unwrap_err();
+    let err_type = rt.set_state("memo", RuntimeValue::Int(42)).unwrap_err();
     assert!(matches!(err_type, RuntimeError::TypeError(_)));
 
     // set_state on bool flips `if` branch and produces full_tree
@@ -1075,7 +1367,9 @@ fn runtime_set_state_and_sync_shared_state() {
     assert_eq!(flip_diff.revision, 2);
     assert!(flip_diff.full_tree.is_some());
     assert_eq!(
-        rt.find_rendered_node("copied_notice").unwrap().active_branch,
+        rt.find_rendered_node("copied_notice")
+            .unwrap()
+            .active_branch,
         Some(true)
     );
 
@@ -1234,7 +1528,7 @@ fn rewrite_text_field_font_and_color_roundtrip() {
 
 #[test]
 fn abstract_icons_verify_render_and_reject_unknown() {
-    assert_eq!(known_icons().len(), 15);
+    assert!(known_icons().len() > 1500);
     for icon in [
         "copy",
         "plus",
@@ -1290,7 +1584,11 @@ fn abstract_icons_verify_render_and_reject_unknown() {
 
     let rt = Runtime::new(app).unwrap();
     let rendered_btn = rt.find_rendered_node("copy_btn").unwrap();
-    let icon_prop = rendered_btn.props.iter().find(|p| p.name == "icon").unwrap();
+    let icon_prop = rendered_btn
+        .props
+        .iter()
+        .find(|p| p.name == "icon")
+        .unwrap();
     assert_eq!(
         icon_prop.value,
         ResolvedPropValue::Icon {
@@ -1741,10 +2039,7 @@ fn parse_and_verify_tasks_example_and_pure_logic_constructs() {
         home.states[0].ty,
         ValueType::List(Box::new(ValueType::Named("Task".to_string())))
     );
-    assert_eq!(
-        home.states[3].ty,
-        ValueType::Named("Filter".to_string())
-    );
+    assert_eq!(home.states[3].ty, ValueType::Named("Filter".to_string()));
     let task_list_node = home
         .view
         .find_by_id("task_list")
@@ -2099,7 +2394,10 @@ fn verify_rejects_match_exhaustiveness_unreachable_arm_lambda_and_record_field_e
         (text :id "t" :value (describe Status/Open))))))
 "#;
     let rep_unreach = verify_source(unreachable_arm);
-    assert!(rep_unreach.valid, "unreachable_match_arm is a warning, not an error");
+    assert!(
+        rep_unreach.valid,
+        "unreachable_match_arm is a warning, not an error"
+    );
     assert!(
         rep_unreach
             .diagnostics
@@ -2225,20 +2523,42 @@ fn runtime_evaluates_validation_transforms_filtering_and_stable_sorting() {
 "##;
 
     let report = verify_source(logic_src);
-    assert!(report.valid, "logic fixture failed verify: {:?}", report.diagnostics);
+    assert!(
+        report.valid,
+        "logic fixture failed verify: {:?}",
+        report.diagnostics
+    );
     let app = parse_app(logic_src).unwrap();
     let rt = Runtime::new(app.clone()).unwrap();
 
     // 1. Input validation: trim, parse-int, parse-float, result
     assert_eq!(
-        eval_pure_function(&app, None, "validate-age", &[RuntimeValue::Str("  42 \n".into())]).unwrap(),
+        eval_pure_function(
+            &app,
+            None,
+            "validate-age",
+            &[RuntimeValue::Str("  42 \n".into())]
+        )
+        .unwrap(),
         RuntimeValue::ok(RuntimeValue::Int(42))
     );
     assert_eq!(
-        eval_pure_function(&app, None, "validate-age", &[RuntimeValue::Str("-5".into())]).unwrap(),
+        eval_pure_function(
+            &app,
+            None,
+            "validate-age",
+            &[RuntimeValue::Str("-5".into())]
+        )
+        .unwrap(),
         RuntimeValue::err(RuntimeValue::Str("out of range".into()))
     );
-    let bad_int = eval_pure_function(&app, None, "validate-age", &[RuntimeValue::Str("abc".into())]).unwrap();
+    let bad_int = eval_pure_function(
+        &app,
+        None,
+        "validate-age",
+        &[RuntimeValue::Str("abc".into())],
+    )
+    .unwrap();
     assert!(matches!(bad_int, RuntimeValue::Result { ok: false, .. }));
 
     let price_ok = eval_pure_function(
@@ -2383,7 +2703,12 @@ async fn runtime_tasks_example_actions_hot_reload_and_surgical_rewrites() {
                     }
                     other => panic!("expected Action prop, got {other:?}"),
                 };
-                let title_val = match &title.props.iter().find(|p| p.name == "value").unwrap().value
+                let title_val = match &title
+                    .props
+                    .iter()
+                    .find(|p| p.name == "value")
+                    .unwrap()
+                    .value
                 {
                     ResolvedPropValue::String { value } => value.clone(),
                     other => panic!("expected string title, got {other:?}"),
@@ -2421,17 +2746,16 @@ async fn runtime_tasks_example_actions_hot_reload_and_surgical_rewrites() {
 
     // Direct call_function on validate-title & screen format-error
     assert_eq!(
-        rt.call_function("validate-title", &[RuntimeValue::Str("   ".into())]).unwrap(),
+        rt.call_function("validate-title", &[RuntimeValue::Str("   ".into())])
+            .unwrap(),
         RuntimeValue::err(RuntimeValue::enum_unit("ValidationError", "Empty"))
     );
     let long_title = "a".repeat(85);
-    let too_long_err = RuntimeValue::enum_payload(
-        "ValidationError",
-        "TooLong",
-        RuntimeValue::Int(85),
-    );
+    let too_long_err =
+        RuntimeValue::enum_payload("ValidationError", "TooLong", RuntimeValue::Int(85));
     assert_eq!(
-        rt.call_function("validate-title", &[RuntimeValue::Str(long_title.clone())]).unwrap(),
+        rt.call_function("validate-title", &[RuntimeValue::Str(long_title.clone())])
+            .unwrap(),
         RuntimeValue::err(too_long_err.clone())
     );
     assert_eq!(
@@ -2440,7 +2764,8 @@ async fn runtime_tasks_example_actions_hot_reload_and_surgical_rewrites() {
     );
 
     // 1. Submit blank title -> validation error, task list unchanged
-    rt.set_state("draft-title", RuntimeValue::Str("   ".into())).unwrap();
+    rt.set_state("draft-title", RuntimeValue::Str("   ".into()))
+        .unwrap();
     rt.dispatch_action("submit-task", &[], &host).await.unwrap();
     assert_eq!(
         rt.state().get("error-message"),
@@ -2449,19 +2774,32 @@ async fn runtime_tasks_example_actions_hot_reload_and_surgical_rewrites() {
     assert_eq!(rt.state().get("next-id"), Some(&RuntimeValue::Int(3)));
 
     // 2. Submit >80 char title -> TooLong error
-    rt.set_state("draft-title", RuntimeValue::Str(long_title)).unwrap();
+    rt.set_state("draft-title", RuntimeValue::Str(long_title))
+        .unwrap();
     rt.dispatch_action("submit-task", &[], &host).await.unwrap();
     assert_eq!(
         rt.state().get("error-message"),
-        Some(&RuntimeValue::Str("Title exceeds 80 characters: 85".to_string()))
+        Some(&RuntimeValue::Str(
+            "Title exceeds 80 characters: 85".to_string()
+        ))
     );
 
     // 3. Submit valid title with surrounding spaces -> trimmed, appended, next-id incremented
-    rt.set_state("draft-title", RuntimeValue::Str("  Write tests  ".into())).unwrap();
+    rt.set_state("draft-title", RuntimeValue::Str("  Write tests  ".into()))
+        .unwrap();
     let add_diff = rt.dispatch_action("submit-task", &[], &host).await.unwrap();
-    assert!(add_diff.full_tree.is_some(), "adding a list row should emit full_tree");
-    assert_eq!(rt.state().get("error-message"), Some(&RuntimeValue::Str(String::new())));
-    assert_eq!(rt.state().get("draft-title"), Some(&RuntimeValue::Str(String::new())));
+    assert!(
+        add_diff.full_tree.is_some(),
+        "adding a list row should emit full_tree"
+    );
+    assert_eq!(
+        rt.state().get("error-message"),
+        Some(&RuntimeValue::Str(String::new()))
+    );
+    assert_eq!(
+        rt.state().get("draft-title"),
+        Some(&RuntimeValue::Str(String::new()))
+    );
     assert_eq!(rt.state().get("next-id"), Some(&RuntimeValue::Int(4)));
     assert_eq!(summary_text(&rt), "All · 3 shown · 3 open");
     // Priority 2 tie between "Review layout" (id 1) and "Write tests" (id 3) keeps stable order!
@@ -2538,18 +2876,20 @@ async fn runtime_tasks_example_actions_hot_reload_and_surgical_rewrites() {
         )]
     );
 
-    rt.dispatch_action("copy-visible", &[], &host).await.unwrap();
+    rt.dispatch_action("copy-visible", &[], &host)
+        .await
+        .unwrap();
     assert_eq!(rt.state().get("copied"), Some(&RuntimeValue::Bool(true)));
     assert_eq!(host.calls().len(), 1);
-    assert_eq!(host.last_copied_text().as_deref(), Some("Done · Ship release"));
+    assert_eq!(
+        host.last_copied_text().as_deref(),
+        Some("Done · Ship release")
+    );
 
     // 6. Surgical rewrite preserves comments + record/enum/fn declarations, and hot-reload preserves compound state
     let commented_tasks = format!(
         "; Top comment on TasksApp\n{}",
-        TASKS_EXAMPLE_RFL.replace(
-            "(record Task",
-            "; Task record comment\n  (record Task"
-        )
+        TASKS_EXAMPLE_RFL.replace("(record Task", "; Task record comment\n  (record Task")
     );
     let (rewritten, reloaded_app) = apply_and_verify(
         &commented_tasks,
@@ -2608,8 +2948,14 @@ fn runtime_value_json_wire_format_roundtrip_for_all_compound_variants() {
 
     let cases: Vec<(RuntimeValue, serde_json::Value)> = vec![
         (RuntimeValue::Int(42), json!({"type": "int", "value": 42})),
-        (RuntimeValue::Float(3.5), json!({"type": "float", "value": 3.5})),
-        (RuntimeValue::Bool(true), json!({"type": "bool", "value": true})),
+        (
+            RuntimeValue::Float(3.5),
+            json!({"type": "float", "value": 3.5}),
+        ),
+        (
+            RuntimeValue::Bool(true),
+            json!({"type": "bool", "value": true}),
+        ),
         (
             RuntimeValue::Str("hello".to_string()),
             json!({"type": "string", "value": "hello"}),
@@ -2761,7 +3107,11 @@ fn parse_for_loop_variants_and_rejects_invalid_syntax() {
     assert!(no_key.for_loop.as_ref().unwrap().key.is_none());
 
     let report = verify_source(valid_for);
-    assert!(report.valid, "valid for syntax should verify: {:?}", report.diagnostics);
+    assert!(
+        report.valid,
+        "valid for syntax should verify: {:?}",
+        report.diagnostics
+    );
 
     // 2. Reject invalid binding names
     for bad_name in ["none", "true", "false", "Foo/Bar"] {
@@ -3015,7 +3365,11 @@ async fn runtime_for_loop_expansion_dedup_nesting_action_args_wire_format_and_di
               (text :id "tag_cell" :value (str (. g name) ":" tag)))))))))
 "##;
     let report = verify_source(src);
-    assert!(report.valid, "for runtime fixture must verify: {:?}", report.diagnostics);
+    assert!(
+        report.valid,
+        "for runtime fixture must verify: {:?}",
+        report.diagnostics
+    );
     let app = parse_app(src).unwrap();
     let mut rt = Runtime::new(app).unwrap();
     let host = MockCapabilityHost::new();
@@ -3030,7 +3384,11 @@ async fn runtime_for_loop_expansion_dedup_nesting_action_args_wire_format_and_di
     let row_ids: Vec<&str> = dedup.children.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(row_ids.len(), 4);
     let unique_ids: std::collections::HashSet<&str> = row_ids.iter().copied().collect();
-    assert_eq!(unique_ids.len(), 4, "all deduped row IDs must be unique: {row_ids:?}");
+    assert_eq!(
+        unique_ids.len(),
+        4,
+        "all deduped row IDs must be unique: {row_ids:?}"
+    );
     assert_eq!(row_ids[0], "row_box#k");
     assert_eq!(row_ids[1], "row_box#k_1");
     for child in &dedup.children {
@@ -3075,7 +3433,12 @@ async fn runtime_for_loop_expansion_dedup_nesting_action_args_wire_format_and_di
         .expect("nested for node tag_cell#G1#b");
     assert_eq!(cell_g1_b.source_id.as_deref(), Some("tag_cell"));
     assert_eq!(
-        cell_g1_b.props.iter().find(|p| p.name == "value").unwrap().value,
+        cell_g1_b
+            .props
+            .iter()
+            .find(|p| p.name == "value")
+            .unwrap()
+            .value,
         ResolvedPropValue::String {
             value: "G1:b".to_string()
         }
@@ -3125,7 +3488,11 @@ async fn runtime_for_loop_expansion_dedup_nesting_action_args_wire_format_and_di
 
     // diff_trees: in-place update emits NodePatch (full_tree is None)
     let inplace_diff = rt
-        .dispatch_action("rename-first", &[RuntimeValue::Str("Renamed".into())], &host)
+        .dispatch_action(
+            "rename-first",
+            &[RuntimeValue::Str("Renamed".into())],
+            &host,
+        )
         .await
         .unwrap();
     assert!(
@@ -3149,7 +3516,10 @@ async fn runtime_for_loop_expansion_dedup_nesting_action_args_wire_format_and_di
     let add_diff = rt
         .dispatch_action(
             "append-row",
-            &[RuntimeValue::Str("z".into()), RuntimeValue::Str("Zed".into())],
+            &[
+                RuntimeValue::Str("z".into()),
+                RuntimeValue::Str("Zed".into()),
+            ],
             &host,
         )
         .await
@@ -3162,10 +3532,7 @@ async fn runtime_for_loop_expansion_dedup_nesting_action_args_wire_format_and_di
         .unwrap();
     assert!(reorder_diff.full_tree.is_some());
 
-    let remove_diff = rt
-        .dispatch_action("drop-first", &[], &host)
-        .await
-        .unwrap();
+    let remove_diff = rt.dispatch_action("drop-first", &[], &host).await.unwrap();
     assert!(remove_diff.full_tree.is_some());
 }
 
@@ -3243,7 +3610,9 @@ fn rewrite_supports_for_instance_ids_intra_body_moves_and_boundary_guards() {
                 index: 0,
             }],
         )
-        .expect_err(&format!("move {src_id} -> {dst_id} across for boundary must fail"));
+        .expect_err(&format!(
+            "move {src_id} -> {dst_id} across for boundary must fail"
+        ));
         assert!(
             matches!(err, RewriteError::InvalidMove(_)),
             "expected InvalidMove for {src_id} -> {dst_id}, got {err:?}"
@@ -3251,6 +3620,317 @@ fn rewrite_supports_for_instance_ids_intra_body_moves_and_boundary_guards() {
     }
 }
 
+#[test]
+fn text_field_on_submit_parses_verifies_and_resolves() {
+    let src = r##"(app SubmitApp
+  (record Row (id :int) (label :string))
+  (screen Home
+    (state draft :string "")
+    (state rows (list Row) [(Row :id 7 :label "Alpha")])
+    (action submit [] (set! draft ""))
+    (action submit-row [id :int] (set! draft (str "row:" id)))
+    (view
+      (vstack :id "root"
+        (text-field :id "main_input"
+                    :placeholder "Add item"
+                    :bind draft
+                    :on-submit (call submit))
+        (for :id "row_list" [row rows] :key (. row id)
+          (text-field :id "row_input"
+                      :bind draft
+                      :on-submit (call submit-row (. row id))))))))"##;
 
+    let report = verify_source(src);
+    assert!(
+        report.valid,
+        "expected valid diagnostics, got {:?}",
+        report.diagnostics
+    );
 
+    let app = parse_app(src).expect("parse app");
+    let rt = Runtime::new(app).expect("init runtime");
+    let main_input = rt.find_rendered_node("main_input").expect("main_input");
+    let submit_prop = main_input
+        .props
+        .iter()
+        .find(|p| p.name == "on-submit")
+        .expect("on-submit prop");
+    assert_eq!(
+        submit_prop.value,
+        ResolvedPropValue::Action {
+            name: "submit".to_string(),
+            args: Vec::new(),
+        }
+    );
 
+    let row_input = rt.find_rendered_node("row_input#7").expect("row_input#7");
+    let row_submit = row_input
+        .props
+        .iter()
+        .find(|p| p.name == "on-submit")
+        .expect("row on-submit");
+    assert_eq!(
+        row_submit.value,
+        ResolvedPropValue::Action {
+            name: "submit-row".to_string(),
+            args: vec![RuntimeValue::Int(7)],
+        }
+    );
+
+    // Unknown action in :on-submit must fail verification
+    let bad_action = r##"(app Bad
+  (screen Home
+    (state draft :string "")
+    (view (text-field :id "tf" :bind draft :on-submit (call missing)))))"##;
+    let rep = verify_source(bad_action);
+    assert!(!rep.valid);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "unknown_action"));
+
+    // Arity mismatch in :on-submit must fail verification
+    let bad_arity = r##"(app Bad
+  (screen Home
+    (state draft :string "")
+    (action go [x :int] (set! draft (str x)))
+    (view (text-field :id "tf" :bind draft :on-submit (call go)))))"##;
+    let rep = verify_source(bad_arity);
+    assert!(!rep.valid);
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.code == "action_arity_mismatch")
+    );
+
+    // :on-submit on non-text-field (button) must fail verification
+    let bad_node = r##"(app Bad
+  (screen Home
+    (action go [] (do))
+    (view (button :id "btn" :label "Go" :on-submit (call go)))))"##;
+    let rep = verify_source(bad_node);
+    assert!(!rep.valid);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "invalid_prop"));
+
+    // Non-(call ...) value on :on-submit must fail parse
+    let bad_syntax = r##"(app Bad
+  (screen Home
+    (state draft :string "")
+    (view (text-field :id "tf" :bind draft :on-submit "submit"))))"##;
+    assert!(parse_app(bad_syntax).is_err());
+}
+
+#[test]
+fn animation_props_verify_and_reject_invalid_values() {
+    let ok = r##"
+(app AnimApp
+  (tokens (color :bg :light "#FFFFFF" :dark "#0F172A"))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg
+        (text :id "heading" :value "Hello" :animate :fade-in :duration 350 :delay 50 :easing :ease-out :loop :once)
+        (button :id "cta" :label "Go" :animate :pulse :duration 1200 :loop :infinite)
+        (box :id "custom_card" :animate :custom :duration 600 :delay 80 :easing "0.33 1 0.68 1" :loop :alternate
+          :keyframes "0% opacity=0 y=18; 60% opacity=100 y=-4; 100% opacity=100 y=0")))))
+"##;
+    let report = verify_source(ok);
+    assert!(
+        report.valid,
+        "valid animation app: {:?}",
+        report.diagnostics
+    );
+
+    let bad = r##"
+(app BadAnimApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "heading" :value "Hello" :animate :nope)))))
+"##;
+    let report = verify_source(bad);
+    assert!(!report.valid);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value")
+    );
+
+    let missing_keyframes = r##"
+(app MissingKeyframes
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "heading" :value "Hello" :animate :custom)))))
+"##;
+    let report = verify_source(missing_keyframes);
+    assert!(!report.valid);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains(":keyframes"))
+    );
+
+    let bad_keyframes = r##"
+(app BadKeyframes
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "heading" :value "Hello" :animate :custom :keyframes "0% opacity=0; 80% opacity=100")))))
+"##;
+    let report = verify_source(bad_keyframes);
+    assert!(!report.valid);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("100%"))
+    );
+
+    let bad_curve = r##"
+(app BadCurve
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "heading" :value "Hello" :animate :fade-in :easing "0.2 1")))))
+"##;
+    let report = verify_source(bad_curve);
+    assert!(!report.valid);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("curve"))
+    );
+
+    let orphan_keyframes = r##"
+(app OrphanKeyframes
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "heading" :value "Hello" :animate :fade-in :keyframes "0% opacity=0; 100% opacity=100")))))
+"##;
+    let report = verify_source(orphan_keyframes);
+    assert!(!report.valid);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains(":animate :custom"))
+    );
+}
+
+#[test]
+fn insert_node_rewrite_creates_valid_icon_text() {
+    let source = r#"(app InsertApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "title" :value "Hello")))))
+"#;
+    let updated = apply_rewrites(
+        source,
+        &[RewriteOp::InsertNode {
+            target_parent_id: "root".to_string(),
+            index: 1,
+            new_sexpr: "(text :id \"icon_text\" :value \"Hi\" :icon :icon/house)".to_string(),
+        }],
+    )
+    .expect("insert succeeds");
+    assert!(updated.contains(":icon/house"));
+    assert!(verify_source(&updated).valid);
+}
+
+#[test]
+fn verification_diagnostics_include_line_text_and_valid_animation_values() {
+    let source = r##"(app HintApp
+  (tokens (color :bg :light "#000000" :dark "#000000"))
+  (screen Home
+    (view
+      (box :id "box" :width 10 :height 10 :bg :color/bg :animate :fade))))
+"##;
+    let report = verify_source(source);
+    assert!(!report.valid);
+    let diagnostic = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "invalid_prop_value")
+        .expect("invalid animate diagnostic");
+    assert!(diagnostic.message.contains(":fade-in"));
+    assert!(diagnostic.message.contains(":slide-up"));
+    assert!(diagnostic.message.contains(":custom"));
+    assert!(diagnostic.line_text.contains(":animate :fade"));
+}
+
+#[test]
+fn verification_messages_explain_unsupported_expressions_and_call_syntax() {
+    let color_source = r##"(app ExprColor
+  (screen Home
+    (view
+      (box :id "box" :width 10 :height 10 :bg (if true "#000000" "#111111")))))
+"##;
+    let report = verify_source(color_source);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("expressions are not supported"))
+    );
+
+    let call_source = r#"(app CallHint
+  (screen Home
+    (state x :int 0)
+    (action go [] (call go))
+    (view
+      (button :id "btn" :label "Go" :on-tap (call go)))))
+"#;
+    let report = verify_source(call_source);
+    assert!(
+        report.diagnostics.iter().any(|d| {
+            d.code == "unknown_function"
+                && d.message.contains("action bodies call declared pure functions")
+        }),
+        "got: {:?}",
+        report.diagnostics
+    );
+}
+
+#[test]
+fn parse_and_prop_errors_point_at_the_source_line() {
+    let state_source = r##"(app BadState
+  (screen Home
+    (state cells ["a", "b"])
+    (view (box :id "box" :width 10 :height 10))))
+"##;
+    let report = verify_source(state_source);
+    let diagnostic = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "parse_error")
+        .expect("state parse diagnostic");
+    assert!(diagnostic.message.contains("(list T)"));
+    assert!(diagnostic.line_text.contains("(state cells"));
+
+    let on_tap_source = r#"(app OnTap
+  (screen Home
+    (view (box :id "box" :width 10 :height 10 :on-tap (call noop)))))
+"#;
+    let report = verify_source(on_tap_source);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop" && d.message.contains("only button nodes")),
+        "got: {:?}",
+        report.diagnostics
+    );
+
+    let unclosed_source = "(app Broken";
+    let report = verify_source(unclosed_source);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("add a matching ')'")),
+        "got: {:?}",
+        report.diagnostics
+    );
+}

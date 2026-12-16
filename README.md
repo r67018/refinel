@@ -13,7 +13,7 @@ Direct-editable app development platform built around a single OS-agnostic S-exp
 | `crates/refinel-target-winui3` | Independent Windows WinUI 3 compiler emitting unstyled XAML templates, C# code-behind, and Fluent Icons |
 | `crates/refinel-target-gtk4` | Independent Linux GTK 4 compiler emitting CSS-reset stylesheets, Rust GTK 4 modules, and Lucide icon helpers |
 | `crates/refinel-server` | WebSocket live sync server, 60fps `PreviewPatch` relay, bidirectional `SelectionSync`, drag-time AI lock, monotonic revision guard, unified Undo/Redo, Comparison Mode coordinator, built-in `AiChatEngine`, and MCP JSON-RPC 2.0 server |
-| `crates/refinel-studio` | Cross-platform Rust GPUI desktop Dev Studio with native CoreText/DirectWrite/Parley typography, Lucide vector icons, floating/outward Inspector, layout editing, In-App AI Chat, and Comparison Mode; strictly dev-only and never linked into compiled release apps |
+| `crates/refinel-studio` | Cross-platform Rust GPUI desktop Dev Studio with native CoreText/DirectWrite/Parley typography, Lucide vector icons, floating/inset Inspector, layout editing, In-App AI Chat, and Comparison Mode; strictly dev-only and never linked into compiled release apps |
 | `crates/refinel-cli` | `refinel` CLI binary |
 | `swift/RefinelDevKit` | Run-only iOS SwiftUI live preview runtime with zero phone HUD or editing UI, plus macOS SwiftUI host with SF Symbols `:icon/*` rendering, 60fps `PreviewPatch` sync, popover/side-panel Inspector, Comparison Mode, and `CounterDevApp` |
 | `android/RefinelDevKit` | Run-only Android Jetpack Compose live preview runtime library and `sample-counter` dev app with OkHttp WebSocket sync, 60fps `PreviewPatch` rendering, Material Symbols `:icon/*` icons, and zero phone HUD or editing UI |
@@ -26,13 +26,15 @@ Direct-editable app development platform built around a single OS-agnostic S-exp
 - Swift 6 and Xcode for macOS and iOS Simulator builds
 - Android Studio or Gradle with JDK 17 for building `android/RefinelDevKit`
 
+Rust のコマンドはリポジトリルートで `nix develop --command cargo ...` として devShell 経由で実行する。direnv を導入している場合は `.envrc` により devShell が自動で読み込まれる。
+
 ## Quick Start
 
 ### 1. Verify the example source
 
 ```sh
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- verify examples/counter.rfl
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- verify examples/counter.rfl --target web
+nix develop --command cargo run -p refinel-cli -- verify examples/counter.rfl
+nix develop --command cargo run -p refinel-cli -- verify examples/counter.rfl --target web
 ```
 
 Pass `--target` with `swiftui`, `web`, `compose`, `winui3`, or `gtk4` to enforce target-specific capability support. Add `--json` for machine-readable diagnostics.
@@ -42,8 +44,8 @@ Pass `--target` with `swiftui`, `web`, `compose`, `winui3`, or `gtk4` to enforce
 Start GPUI Dev Studio with an in-process zero-hop `DevSession` plus live WebSocket and MCP HTTP endpoints in one command, or pass `--ws-url` to attach to an existing server:
 
 ```sh
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- studio examples/counter.rfl --port 4190
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- studio --ws-url ws://127.0.0.1:4190/ws
+nix develop --command cargo run -p refinel-cli -- studio examples/counter.rfl --port 4190
+nix develop --command cargo run -p refinel-cli -- studio --ws-url ws://127.0.0.1:4190/ws
 ```
 
 `refinel preview` and `refinel gui` are aliases for `refinel studio`. Endpoints exposed while running:
@@ -55,17 +57,19 @@ nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- stud
 Key GPUI Studio capabilities:
 
 - Switch between Run Mode and Edit Mode by holding `Option`, pressing `Cmd+E`, clicking the corner HUD pill, or right-clicking any canvas element and choosing Edit
-- Inspect without shrinking the app canvas: draggable floating popover beside the selected element, switchable to an outward-expanding side panel that preserves exact canvas width
+- Inspect via a draggable floating popover beside the selected element, switchable to an inset side panel docked inside the window without changing the window size
+- Search and place from the bundled Lucide icon catalog (1,848 icons with Japanese keyword search) and design motion in the 動き tab: start from a preset, convert it into editable keyframes, drag the easing curve, tune timing and loop, and replay or pause the live preview
 - Edit typography and colors live at 60fps across preset and custom OS fonts, weights, sizes, abstract `:icon/*` icons, and theme tokens showing active `Light`/`Dark` mode and affected usage count
 - Edit layouts visually: drag on-canvas container `:padding` and `:gap` handles, toggle `vstack` and `hstack` axes, and drag-and-drop nodes to reorder or move across stacks with safety checks
 - Stream live `PreviewPatch` updates at 60fps to connected iOS and Android devices while holding a drag lock that defers concurrent AI edits until release
-- Open the floating In-App AI Chat panel to apply natural-language design edits, generate comparison variants, verify, or compile directly on the shared `DevSession` and unified `Cmd+Z` / `Cmd+Shift+Z` Undo/Redo stack
+- Open the In-App AI Chat panel in the right-hand sidebar, where Inspector editing and chat share tabs, or switch it to a floating popover; apply natural-language design edits, generate comparison variants, verify, or compile directly on the shared `DevSession` and unified `Cmd+Z` / `Cmd+Shift+Z` Undo/Redo stack
 - Interact with AI-proposed variants side-by-side in Comparison Mode with synced shared state and one-click adoption
+- When launched through `scripts/dev-studio.sh`, press `Cmd+R` or `Ctrl+R` to rebuild `refinel-cli` and restart Studio; a failed build keeps the current Studio running and shows a failure notice in Studio
 
 ### 3. Run a headless dev server
 
 ```sh
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- dev examples/counter.rfl --port 4190
+nix develop --command cargo run -p refinel-cli -- dev examples/counter.rfl --port 4190
 ```
 
 ### 4. Connect mobile thin runtimes
@@ -86,7 +90,7 @@ Android Jetpack Compose runtime in `android/RefinelDevKit`:
 ### 5. Connect an external AI client via stdio MCP
 
 ```sh
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- mcp --server http://127.0.0.1:4190
+nix develop --command cargo run -p refinel-cli -- mcp --server http://127.0.0.1:4190
 ```
 
 Pass `--file examples/counter.rfl` instead of `--server` to run stdio MCP directly against a file without a separate server.
@@ -96,11 +100,11 @@ Pass `--file examples/counter.rfl` instead of `--server` to run stdio MCP direct
 Supported `--target` values are `swiftui`, `web`, `compose`, `winui3`, and `gtk4`. Abstract `:icon/<name>` references compile to native platform icons on every target with zero bundled font or icon files.
 
 ```sh
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- compile examples/counter.rfl --target swiftui --out swift/CounterRelease/Sources/CounterApp
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- compile examples/counter.rfl --target web --out dist/web
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- compile examples/counter.rfl --target compose --out dist/compose
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- compile examples/counter.rfl --target winui3 --out dist/winui3
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo run -p refinel-cli -- compile examples/counter.rfl --target gtk4 --out dist/gtk4
+nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target swiftui --out swift/CounterRelease/Sources/CounterApp
+nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target web --out dist/web
+nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target compose --out dist/compose
+nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target winui3 --out dist/winui3
+nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target gtk4 --out dist/gtk4
 ```
 
 Build the generated zero-dependency SwiftUI package for macOS and iOS Simulator:
@@ -110,6 +114,57 @@ cd swift/CounterRelease
 swift build
 xcodebuild -scheme CounterRelease -destination 'generic/platform=iOS Simulator' build
 ```
+
+## HTTP Capabilities
+
+Declare `http/get`, `http/post`, or `http/post-json` to call HTTP from actions. All return `(result HttpResponse HttpError)`; HTTP 4xx and 5xx responses are returned as `ok`, while `err` covers invalid URLs, invalid headers, and transport failures.
+
+```lisp
+(capabilities
+  (use http/get)
+  (use http/post-json))
+
+(action load []
+  (match (http/get "https://api.example.com/tasks"
+           [(HttpHeader :name "Accept" :value "application/json")])
+    (case (ok response)
+      (set! body (. response body)))
+    (case (err error)
+      (set! body "failed"))))
+
+(action create []
+  (match (http/post-json "https://api.example.com/tasks"
+           "{\"title\":\"Review layout\"}"
+           [(HttpHeader :name "Authorization" :value "Bearer token")])
+    (case (ok response)
+      (set! status (. response status)))
+    (case (err error)
+      (set! body "failed"))))
+```
+
+`HttpResponse` has `status`, `headers`, and `body`. Headers are a list of `HttpHeader` records with `name` and `value`. `HttpError` has `InvalidUrl` and `RequestFailed` variants.
+
+`http/get` takes a URL and optional request headers. `http/post` takes a URL, a body, and optional request headers, and sends the body as `text/plain; charset=utf-8`. `http/post-json` takes a URL, a JSON string, and optional request headers, and sends the body as `application/json`. A `Content-Type` entry in the request headers overrides the default. The JSON string is not validated or encoded by the capability.
+
+HTTP capabilities are available on `swiftui`, `web`, `compose`, and `winui3`; `gtk4` currently rejects them. Android apps need the `android.permission.INTERNET` permission in their manifest. Live preview sends HTTP from the dev server rather than from connected mobile runtimes.
+
+## Animations
+
+Animated nodes on `swiftui`, `web`, `compose`, `winui3`, and `gtk4` share the same timeline model. Use a built-in preset (`:fade-in`, `:slide-up`, `:slide-down`, `:slide-left`, `:slide-right`, `:pulse`, `:float`, `:bounce`, or `:shake`) with `:duration`, `:delay`, `:loop` (`:once`, `:infinite`, or `:alternate`), and `:easing` (`:linear`, `:ease-in`, `:ease-out`, `:ease-in-out`, or `:spring`).
+
+For custom motion, use `:animate :custom` with up to eight keyframes and an optional cubic-bezier curve:
+
+```lisp
+(box :id "card"
+  :animate :custom
+  :duration 1200
+  :delay 100
+  :easing "0.33 1 0.68 1"
+  :loop :alternate
+  :keyframes "0% opacity=0 x=0 y=24; 55% opacity=100 x=0 y=-6; 100% opacity=100 x=0 y=0")
+```
+
+Keyframe times are percentages (`0%` to `100%`), opacity is `0`–`100`, and `x`/`y` are pixel offsets. Easing applies between each pair of keyframes. Studio's 動き tab converts the selected preset into editable keyframes when choosing カスタム, previews changes live, and exposes replay and pause controls; the same evaluation is used by the SwiftUI and Android live runtime previews and all five compiled targets.
 
 ## MCP Tools
 
@@ -127,9 +182,9 @@ xcodebuild -scheme CounterRelease -destination 'generic/platform=iOS Simulator' 
 ## Verification Commands
 
 ```sh
-nix shell nixpkgs#rustc nixpkgs#cargo nixpkgs#clippy --command cargo clippy --workspace --all-targets -- -D warnings
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo build --workspace
-nix shell nixpkgs#rustc nixpkgs#cargo --command cargo test --workspace
+nix develop --command cargo clippy --workspace --all-targets -- -D warnings
+nix develop --command cargo build --workspace
+nix develop --command cargo test --workspace
 cd swift/RefinelDevKit && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors
 cd swift/RefinelDevKit && xcodebuild -scheme RefinelDevKit -destination 'generic/platform=iOS Simulator' build OTHER_SWIFT_FLAGS="-warnings-as-errors"
 cd swift/CounterRelease && swift build -Xswiftc -warnings-as-errors

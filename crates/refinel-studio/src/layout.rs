@@ -138,6 +138,91 @@ impl RefinelPopoverLayout {
     }
 }
 
+/// Resolved inner horizontal widths for inset docked side panels inside a fixed-size window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InsetWorkspaceLayout {
+    pub left_width: f32,
+    pub canvas_width: f32,
+    pub right_width: f32,
+}
+
+impl InsetWorkspaceLayout {
+    /// Target minimum canvas width so the floating corner HUD and main preview stay unobstructed.
+    pub const PREFERRED_MIN_CANVAS_WIDTH: f32 = 340.0;
+    /// Minimum comfortable width per docked side panel before sharing further reduction with canvas.
+    pub const MIN_COMFORTABLE_PANEL_WIDTH: f32 = 260.0;
+
+    /// Computes exact `(left_width, canvas_width, right_width)` inside `total_width` without
+    /// resizing the host window. Keeps full preferred panel widths whenever the canvas can retain
+    /// `PREFERRED_MIN_CANVAS_WIDTH`; otherwise shrinks panels proportionally while keeping the
+    /// sum strictly equal to `total_width`.
+    pub fn compute(total_width: f32, left_preferred: f32, right_preferred: f32) -> Self {
+        let total = if total_width.is_finite() {
+            total_width.max(0.0)
+        } else {
+            0.0
+        };
+        let pref_l = if left_preferred.is_finite() {
+            left_preferred.max(0.0)
+        } else {
+            0.0
+        };
+        let pref_r = if right_preferred.is_finite() {
+            right_preferred.max(0.0)
+        } else {
+            0.0
+        };
+        let pref_sum = pref_l + pref_r;
+        if pref_sum <= 0.0 || total <= 0.0 {
+            return Self {
+                left_width: 0.0,
+                canvas_width: total,
+                right_width: 0.0,
+            };
+        }
+
+        let min_l = if pref_l > 0.0 {
+            pref_l.min(Self::MIN_COMFORTABLE_PANEL_WIDTH)
+        } else {
+            0.0
+        };
+        let min_r = if pref_r > 0.0 {
+            pref_r.min(Self::MIN_COMFORTABLE_PANEL_WIDTH)
+        } else {
+            0.0
+        };
+        let min_panel_sum = min_l + min_r;
+        let min_canvas = Self::PREFERRED_MIN_CANVAS_WIDTH;
+
+        let panel_budget = if total >= pref_sum + min_canvas {
+            pref_sum
+        } else if total >= min_panel_sum + min_canvas {
+            total - min_canvas
+        } else {
+            total * (min_panel_sum / (min_panel_sum + min_canvas))
+        };
+
+        let (left_width, right_width) = if pref_l > 0.0 && pref_r > 0.0 {
+            let l = (panel_budget * (pref_l / pref_sum))
+                .round()
+                .clamp(0.0, panel_budget);
+            let r = (panel_budget - l).max(0.0);
+            (l, r)
+        } else if pref_l > 0.0 {
+            (panel_budget.round().clamp(0.0, total), 0.0)
+        } else {
+            (0.0, panel_budget.round().clamp(0.0, total))
+        };
+        let canvas_width = (total - left_width - right_width).max(0.0);
+
+        Self {
+            left_width,
+            canvas_width,
+            right_width,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +258,54 @@ mod tests {
         );
         assert_eq!(flipped.origin_x, 198.0);
         assert_eq!(RefinelPopoverLayout::DEFAULT_WIDTH, 336.0);
+    }
+
+    #[test]
+    fn inset_workspace_layout_keeps_exact_window_width_across_panel_combinations() {
+        // No panels
+        let none = InsetWorkspaceLayout::compute(920.0, 0.0, 0.0);
+        assert_eq!(none.left_width, 0.0);
+        assert_eq!(none.canvas_width, 920.0);
+        assert_eq!(none.right_width, 0.0);
+
+        // Single left AI panel inside default 920px window preserves full preferred 356px
+        let left_only = InsetWorkspaceLayout::compute(920.0, 356.0, 0.0);
+        assert_eq!(left_only.left_width, 356.0);
+        assert_eq!(left_only.canvas_width, 564.0);
+        assert_eq!(left_only.right_width, 0.0);
+
+        // Single right Inspector panel inside default 920px window preserves full preferred 336px
+        let right_only = InsetWorkspaceLayout::compute(920.0, 0.0, 336.0);
+        assert_eq!(right_only.left_width, 0.0);
+        assert_eq!(right_only.canvas_width, 584.0);
+        assert_eq!(right_only.right_width, 336.0);
+
+        // Both panels inside default 920px window share space while keeping 340px canvas for HUD
+        let both_default = InsetWorkspaceLayout::compute(920.0, 356.0, 336.0);
+        assert_eq!(
+            both_default.left_width + both_default.canvas_width + both_default.right_width,
+            920.0
+        );
+        assert_eq!(both_default.canvas_width, 340.0);
+        assert_eq!(both_default.left_width, 298.0);
+        assert_eq!(both_default.right_width, 282.0);
+
+        // Wide window keeps full preferred widths for both panels
+        let both_wide = InsetWorkspaceLayout::compute(1280.0, 356.0, 336.0);
+        assert_eq!(both_wide.left_width, 356.0);
+        assert_eq!(both_wide.right_width, 336.0);
+        assert_eq!(both_wide.canvas_width, 588.0);
+
+        // Narrow window never overflows total width
+        for total in [360.0_f32, 500.0, 640.0, 800.0, 920.0, 1200.0] {
+            for (l, r) in [(356.0, 0.0), (0.0, 336.0), (356.0, 336.0)] {
+                let res = InsetWorkspaceLayout::compute(total, l, r);
+                assert!(
+                    (res.left_width + res.canvas_width + res.right_width - total).abs() < 1e-3,
+                    "sum mismatch for total={total}, l={l}, r={r}: {res:?}"
+                );
+                assert!(res.left_width >= 0.0 && res.canvas_width >= 0.0 && res.right_width >= 0.0);
+            }
+        }
     }
 }

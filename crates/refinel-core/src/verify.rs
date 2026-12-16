@@ -1,18 +1,70 @@
+use crate::animation::{
+    AnimationEasing, AnimationLoop, AnimationPreset, CUSTOM_ANIMATE_KEYWORD, CubicBezier,
+    parse_keyframes,
+};
 use crate::ast::{
     ActionDecl, App, BinaryOp, EnumDecl, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue,
     RecordDecl, Screen, Stmt, TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode,
     is_builtin_pure_fn, parse_app,
 };
+use crate::icons::is_known_icon;
 use crate::span::{Span, span_to_line_col};
 use crate::target::TargetId;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     Error,
     Warning,
+}
+
+fn source_line_excerpt(source: &str, line: usize, column: usize) -> String {
+    let Some(text) = source.lines().nth(line.saturating_sub(1)) else {
+        return String::new();
+    };
+    let raw: Vec<char> = text.chars().collect();
+    let leading = raw.iter().take_while(|ch| ch.is_whitespace()).count();
+    let trimmed: Vec<char> = text.trim().chars().collect();
+    let max_chars = 160;
+    if trimmed.len() <= max_chars {
+        return trimmed.into_iter().collect();
+    }
+    let focus = column
+        .saturating_sub(1)
+        .saturating_sub(leading)
+        .min(trimmed.len());
+    let start = focus.saturating_sub(max_chars / 2);
+    let end = (start + max_chars).min(trimmed.len());
+    let start = end.saturating_sub(max_chars);
+    let mut excerpt = String::new();
+    if start > 0 {
+        excerpt.push('…');
+    }
+    excerpt.extend(trimmed[start..end].iter());
+    if end < trimmed.len() {
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+fn animation_preset_choices() -> String {
+    let mut names: Vec<String> = AnimationPreset::ALL
+        .into_iter()
+        .map(|preset| format!(":{}", preset.keyword()))
+        .collect();
+    names.push(":custom".to_string());
+    names.join(", ")
+}
+
+fn animation_easing_choices() -> String {
+    AnimationEasing::ALL
+        .into_iter()
+        .map(|easing| format!(":{}", easing.keyword()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +75,8 @@ pub struct Diagnostic {
     pub span: Span,
     pub line: usize,
     pub column: usize,
+    #[serde(default)]
+    pub line_text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +97,7 @@ impl VerifyReport {
 pub struct CapabilitySignature {
     pub name: &'static str,
     pub params: &'static [ValueType],
+    pub optional_params: Vec<ValueType>,
     pub ret: ValueType,
     pub is_async: bool,
     pub supported_targets: &'static [TargetId],
@@ -63,52 +118,91 @@ const NATIVE_TARGETS: &[TargetId] = &[
     TargetId::Gtk4,
 ];
 
-const CAPABILITY_REGISTRY: &[CapabilitySignature] = &[
-    CapabilitySignature {
-        name: "clipboard/copy",
-        params: &[ValueType::String],
-        ret: ValueType::Unit,
-        is_async: true,
-        supported_targets: ALL_TARGETS,
-    },
-    CapabilitySignature {
-        name: "haptics/impact",
-        params: &[ValueType::String],
-        ret: ValueType::Unit,
-        is_async: false,
-        supported_targets: NATIVE_TARGETS,
-    },
-    CapabilitySignature {
-        name: "biometrics/authenticate",
-        params: &[ValueType::String],
-        ret: ValueType::Bool,
-        is_async: true,
-        supported_targets: NATIVE_TARGETS,
-    },
-];
+static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|| {
+    let http_headers = || ValueType::List(Box::new(ValueType::Named("HttpHeader".to_string())));
+    vec![
+        CapabilitySignature {
+            name: "clipboard/copy",
+            params: &[ValueType::String],
+            optional_params: Vec::new(),
+            ret: ValueType::Unit,
+            is_async: true,
+            supported_targets: ALL_TARGETS,
+        },
+        CapabilitySignature {
+            name: "haptics/impact",
+            params: &[ValueType::String],
+            optional_params: Vec::new(),
+            ret: ValueType::Unit,
+            is_async: false,
+            supported_targets: NATIVE_TARGETS,
+        },
+        CapabilitySignature {
+            name: "biometrics/authenticate",
+            params: &[ValueType::String],
+            optional_params: Vec::new(),
+            ret: ValueType::Bool,
+            is_async: true,
+            supported_targets: NATIVE_TARGETS,
+        },
+        CapabilitySignature {
+            name: "http/get",
+            params: &[ValueType::String],
+            optional_params: vec![http_headers()],
+            ret: ValueType::Result {
+                ok: Box::new(ValueType::Named("HttpResponse".to_string())),
+                err: Box::new(ValueType::Named("HttpError".to_string())),
+            },
+            is_async: true,
+            supported_targets: &[
+                TargetId::SwiftUi,
+                TargetId::Web,
+                TargetId::Compose,
+                TargetId::WinUi3,
+            ],
+        },
+        CapabilitySignature {
+            name: "http/post",
+            params: &[ValueType::String, ValueType::String],
+            optional_params: vec![http_headers()],
+            ret: ValueType::Result {
+                ok: Box::new(ValueType::Named("HttpResponse".to_string())),
+                err: Box::new(ValueType::Named("HttpError".to_string())),
+            },
+            is_async: true,
+            supported_targets: &[
+                TargetId::SwiftUi,
+                TargetId::Web,
+                TargetId::Compose,
+                TargetId::WinUi3,
+            ],
+        },
+        CapabilitySignature {
+            name: "http/post-json",
+            params: &[ValueType::String, ValueType::String],
+            optional_params: vec![http_headers()],
+            ret: ValueType::Result {
+                ok: Box::new(ValueType::Named("HttpResponse".to_string())),
+                err: Box::new(ValueType::Named("HttpError".to_string())),
+            },
+            is_async: true,
+            supported_targets: &[
+                TargetId::SwiftUi,
+                TargetId::Web,
+                TargetId::Compose,
+                TargetId::WinUi3,
+            ],
+        },
+    ]
+});
 
 const KNOWN_CAPABILITIES: &[&str] = &[
     "clipboard/copy",
     "haptics/impact",
     "biometrics/authenticate",
-];
-
-const KNOWN_ICONS: &[&str] = &[
-    "copy",
-    "plus",
-    "check",
-    "trash",
-    "edit",
-    "search",
-    "settings",
-    "close",
-    "arrow-right",
-    "sparkles",
-    "refresh",
-    "share",
-    "heart",
-    "star",
-    "info",
+    "http/get",
+    "http/post",
+    "http/post-json",
 ];
 
 const RESERVED_FORMS: &[&str] = &[
@@ -159,14 +253,6 @@ pub fn known_capabilities() -> &'static [&'static str] {
     KNOWN_CAPABILITIES
 }
 
-pub fn known_icons() -> &'static [&'static str] {
-    KNOWN_ICONS
-}
-
-pub fn is_known_icon(name: &str) -> bool {
-    KNOWN_ICONS.contains(&name)
-}
-
 pub fn is_valid_hex_color(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.first() != Some(&b'#') {
@@ -195,6 +281,7 @@ pub fn verify_source_for_target(source: &str, target: Option<TargetId>) -> Verif
                     span,
                     line: loc.line,
                     column: loc.column,
+                    line_text: source_line_excerpt(source, loc.line, loc.column),
                 }],
             }
         }
@@ -357,9 +444,7 @@ pub fn stmt_contains_async_capability(stmt: &Stmt) -> bool {
             scrutinee, arms, ..
         } => {
             expr_contains_async_capability(scrutinee)
-                || arms
-                    .iter()
-                    .any(|a| stmt_contains_async_capability(&a.body))
+                || arms.iter().any(|a| stmt_contains_async_capability(&a.body))
         }
     }
 }
@@ -389,9 +474,9 @@ pub fn expr_contains_any_capability(expr: &Expr) -> bool {
                     .iter()
                     .any(|f| expr_contains_any_capability(&f.value))
         }
-        Expr::EnumConstruct { payload, .. } => payload
-            .as_deref()
-            .is_some_and(expr_contains_any_capability),
+        Expr::EnumConstruct { payload, .. } => {
+            payload.as_deref().is_some_and(expr_contains_any_capability)
+        }
         Expr::Let { bindings, body, .. } => {
             bindings
                 .iter()
@@ -478,7 +563,9 @@ impl InferredType {
                 Some(ValueType::Option(inner.clone()))
             }
             (InferredType::PartialResultOk(ok_inf), Some(ValueType::Result { ok, err })) => {
-                let resolved_ok = ok_inf.into_known(Some(ok)).unwrap_or_else(|| (**ok).clone());
+                let resolved_ok = ok_inf
+                    .into_known(Some(ok))
+                    .unwrap_or_else(|| (**ok).clone());
                 Some(ValueType::Result {
                     ok: Box::new(resolved_ok),
                     err: err.clone(),
@@ -538,6 +625,7 @@ impl<'a> Verifier<'a> {
             span,
             line: loc.line,
             column: loc.column,
+            line_text: source_line_excerpt(self.source, loc.line, loc.column),
         });
     }
 
@@ -550,12 +638,17 @@ impl<'a> Verifier<'a> {
             span,
             line: loc.line,
             column: loc.column,
+            line_text: source_line_excerpt(self.source, loc.line, loc.column),
         });
     }
 
     fn verify(&mut self) {
         if self.app.name.trim().is_empty() {
-            self.error("invalid_app_name", "app name cannot be empty", self.app.name_span);
+            self.error(
+                "invalid_app_name",
+                "app name cannot be empty",
+                self.app.name_span,
+            );
         }
 
         self.verify_capabilities();
@@ -605,7 +698,11 @@ impl<'a> Verifier<'a> {
         let mut seen_colors = HashSet::new();
         for color in &self.app.tokens.colors {
             if color.name.trim().is_empty() {
-                self.error("invalid_token_name", "color token name cannot be empty", color.span);
+                self.error(
+                    "invalid_token_name",
+                    "color token name cannot be empty",
+                    color.span,
+                );
             } else if !seen_colors.insert(color.name.as_str()) {
                 self.error(
                     "duplicate_token",
@@ -638,7 +735,11 @@ impl<'a> Verifier<'a> {
         let mut seen_spaces = HashSet::new();
         for space in &self.app.tokens.spaces {
             if space.name.trim().is_empty() {
-                self.error("invalid_token_name", "space token name cannot be empty", space.span);
+                self.error(
+                    "invalid_token_name",
+                    "space token name cannot be empty",
+                    space.span,
+                );
             } else if !seen_spaces.insert(space.name.as_str()) {
                 self.error(
                     "duplicate_token",
@@ -661,7 +762,11 @@ impl<'a> Verifier<'a> {
         let mut seen_radii = HashSet::new();
         for radius in &self.app.tokens.radii {
             if radius.name.trim().is_empty() {
-                self.error("invalid_token_name", "radius token name cannot be empty", radius.span);
+                self.error(
+                    "invalid_token_name",
+                    "radius token name cannot be empty",
+                    radius.span,
+                );
             } else if !seen_radii.insert(radius.name.as_str()) {
                 self.error(
                     "duplicate_token",
@@ -735,7 +840,10 @@ impl<'a> Verifier<'a> {
                 if field.name.trim().is_empty() || field.name.contains('/') {
                     self.error(
                         "invalid_field_name",
-                        format!("invalid field name '{}' on record '{}'", field.name, rec.name),
+                        format!(
+                            "invalid field name '{}' on record '{}'",
+                            field.name, rec.name
+                        ),
                         field.name_span,
                     );
                 } else if !seen_fields.insert(field.name.as_str()) {
@@ -840,13 +948,7 @@ impl<'a> Verifier<'a> {
         color.insert(node, 2);
     }
 
-    fn verify_value_type(
-        &mut self,
-        ty: &ValueType,
-        span: Span,
-        allow_unit: bool,
-        context: &str,
-    ) {
+    fn verify_value_type(&mut self, ty: &ValueType, span: Span, allow_unit: bool, context: &str) {
         match ty {
             ValueType::Unit => {
                 if !allow_unit {
@@ -936,7 +1038,10 @@ impl<'a> Verifier<'a> {
             if !seen_params.insert(p.name.as_str()) {
                 self.error(
                     "duplicate_param",
-                    format!("duplicate parameter '{}' in pure function '{}'", p.name, f.name),
+                    format!(
+                        "duplicate parameter '{}' in pure function '{}'",
+                        p.name, f.name
+                    ),
                     p.name_span,
                 );
             }
@@ -949,7 +1054,10 @@ impl<'a> Verifier<'a> {
         }
 
         let ctx_label = match scope_label {
-            Some(scr) => format!("return type of pure function '{}' in screen '{scr}'", f.name),
+            Some(scr) => format!(
+                "return type of pure function '{}' in screen '{scr}'",
+                f.name
+            ),
             None => format!("return type of pure function '{}'", f.name),
         };
         self.verify_value_type(&f.ret_ty, f.ret_ty_span, false, &ctx_label);
@@ -1035,7 +1143,11 @@ impl<'a> Verifier<'a> {
 
     fn verify_screens(&mut self) {
         if self.app.screens.is_empty() {
-            self.error("missing_screen", "app must define at least one screen", self.app.span);
+            self.error(
+                "missing_screen",
+                "app must define at least one screen",
+                self.app.span,
+            );
             return;
         }
         let mut seen_screens = HashSet::new();
@@ -1113,7 +1225,10 @@ impl<'a> Verifier<'a> {
                     &format!("state '{}' in screen '{}'", st.name, screen.name),
                 );
             }
-            if state_types.insert(st.name.as_str(), st.ty.clone()).is_some() {
+            if state_types
+                .insert(st.name.as_str(), st.ty.clone())
+                .is_some()
+            {
                 self.error(
                     "duplicate_state",
                     format!("duplicate state '{}' in screen '{}'", st.name, screen.name),
@@ -1132,10 +1247,16 @@ impl<'a> Verifier<'a> {
         // 4. Collect action declarations & check uniqueness
         let mut actions_by_name: HashMap<&'a str, &'a ActionDecl> = HashMap::new();
         for action in &screen.actions {
-            if actions_by_name.insert(action.name.as_str(), action).is_some() {
+            if actions_by_name
+                .insert(action.name.as_str(), action)
+                .is_some()
+            {
                 self.error(
                     "duplicate_action",
-                    format!("duplicate action '{}' in screen '{}'", action.name, screen.name),
+                    format!(
+                        "duplicate action '{}' in screen '{}'",
+                        action.name, screen.name
+                    ),
                     action.name_span,
                 );
             }
@@ -1280,12 +1401,7 @@ impl<'a> Verifier<'a> {
                 let mut tracker = ExhaustivenessTracker::default();
                 for arm in arms {
                     let mut arm_env = env.clone();
-                    self.check_pattern(
-                        &arm.pattern,
-                        &scrut_ty,
-                        &mut arm_env,
-                        &mut tracker,
-                    );
+                    self.check_pattern(&arm.pattern, &scrut_ty, &mut arm_env, &mut tracker);
                     self.check_stmt(&arm.body, state_types, &arm_env, ctx);
                 }
                 self.finish_exhaustiveness(&scrut_ty, &tracker, *span);
@@ -1463,7 +1579,9 @@ impl<'a> Verifier<'a> {
                         let Some(rec) = self.records_by_name.get(rec_name.as_str()).copied() else {
                             self.error(
                                 "type_mismatch",
-                                format!("cannot access field '{field}' on non-record type '{rec_name}'"),
+                                format!(
+                                    "cannot access field '{field}' on non-record type '{rec_name}'"
+                                ),
                                 *span,
                             );
                             return InferredType::Error;
@@ -1510,10 +1628,7 @@ impl<'a> Verifier<'a> {
                     other => {
                         self.error(
                             "type_mismatch",
-                            format!(
-                                "with expects a record value, got {}",
-                                other.display()
-                            ),
+                            format!("with expects a record value, got {}", other.display()),
                             *span,
                         );
                         for u in updates {
@@ -1597,9 +1712,7 @@ impl<'a> Verifier<'a> {
                     (None, Some(arg)) => {
                         self.error(
                             "unexpected_variant_payload",
-                            format!(
-                                "enum variant '{enum_name}/{variant}' takes no payload"
-                            ),
+                            format!("enum variant '{enum_name}/{variant}' takes no payload"),
                             *span,
                         );
                         self.check_expr(arg, env, ctx, None);
@@ -1655,7 +1768,9 @@ impl<'a> Verifier<'a> {
                     _ => (None, None),
                 };
                 let ok_ty = self.check_expr(inner, env, ctx, exp_ok);
-                if let (Some(ok_known), Some(err_known)) = (ok_ty.clone().into_known(exp_ok), exp_err) {
+                if let (Some(ok_known), Some(err_known)) =
+                    (ok_ty.clone().into_known(exp_ok), exp_err)
+                {
                     InferredType::Known(ValueType::Result {
                         ok: Box::new(ok_known),
                         err: Box::new(err_known.clone()),
@@ -1746,7 +1861,12 @@ impl<'a> Verifier<'a> {
                 let inner = self.check_expr(expr, env, ctx, expected_inner);
                 match op {
                     UnaryOp::Not => {
-                        self.expect_assignable(&inner, &ValueType::Bool, expr.span(), "not operand");
+                        self.expect_assignable(
+                            &inner,
+                            &ValueType::Bool,
+                            expr.span(),
+                            "not operand",
+                        );
                         InferredType::Known(ValueType::Bool)
                     }
                     UnaryOp::Neg => match inner {
@@ -1759,7 +1879,10 @@ impl<'a> Verifier<'a> {
                         other => {
                             self.error(
                                 "type_mismatch",
-                                format!("unary '-' expects :int or :float, got {}", other.display()),
+                                format!(
+                                    "unary '-' expects :int or :float, got {}",
+                                    other.display()
+                                ),
                                 *span,
                             );
                             InferredType::Error
@@ -1806,11 +1929,7 @@ impl<'a> Verifier<'a> {
                         if matches!(lt, InferredType::Known(ValueType::Unit))
                             || matches!(rt, InferredType::Known(ValueType::Unit))
                         {
-                            self.error(
-                                "type_mismatch",
-                                "cannot compare :unit values",
-                                *span,
-                            );
+                            self.error("type_mismatch", "cannot compare :unit values", *span);
                         } else if unify_inferred(&lt, &rt).is_none() {
                             self.error(
                                 "type_mismatch",
@@ -1821,7 +1940,12 @@ impl<'a> Verifier<'a> {
                         InferredType::Known(ValueType::Bool)
                     }
                     BinaryOp::And | BinaryOp::Or => {
-                        self.expect_assignable(&lt, &ValueType::Bool, left.span(), "logical operand");
+                        self.expect_assignable(
+                            &lt,
+                            &ValueType::Bool,
+                            left.span(),
+                            "logical operand",
+                        );
                         self.expect_assignable(
                             &rt,
                             &ValueType::Bool,
@@ -1946,20 +2070,30 @@ impl<'a> Verifier<'a> {
                         *span,
                     );
                 }
-                if args.len() != sig.params.len() {
+                let required = sig.params.len();
+                let max = required + sig.optional_params.len();
+                if args.len() < required || args.len() > max {
+                    let expected = if sig.optional_params.is_empty() {
+                        required.to_string()
+                    } else {
+                        format!("{required} to {max}")
+                    };
                     self.error(
                         "capability_arity_mismatch",
                         format!(
                             "capability '{capability}' expects {} argument(s), got {}",
-                            sig.params.len(),
+                            expected,
                             args.len()
                         ),
                         *span,
                     );
                 } else {
-                    for (idx, (actual, expected_p)) in
-                        arg_types.iter().zip(sig.params.iter()).enumerate()
-                    {
+                    for (idx, actual) in arg_types.iter().enumerate() {
+                        let expected_p = if idx < required {
+                            &sig.params[idx]
+                        } else {
+                            &sig.optional_params[idx - required]
+                        };
                         self.expect_assignable(
                             actual,
                             expected_p,
@@ -2046,13 +2180,14 @@ impl<'a> Verifier<'a> {
             return InferredType::Known(fn_decl.ret_ty.clone());
         }
 
-        self.error(
-            "unknown_function",
+        let message = if name == "call" {
+            "function 'call' is not allowed in expressions; action bodies call declared pure functions or capabilities directly, and event properties use :on-tap (call action-name ...)".to_string()
+        } else {
             format!(
                 "function '{name}' is not allowed; only built-in pure functions, declared (fn ...) pure functions, and declared capabilities may be called"
-            ),
-            span,
-        );
+            )
+        };
+        self.error("unknown_function", message, span);
         for arg in args {
             self.check_expr(arg, env, ctx, None);
         }
@@ -2173,7 +2308,12 @@ impl<'a> Verifier<'a> {
                 match coll {
                     InferredType::Known(ValueType::String) => {
                         let sub = self.check_expr(&args[1], env, ctx, Some(&ValueType::String));
-                        self.expect_assignable(&sub, &ValueType::String, args[1].span(), "contains?");
+                        self.expect_assignable(
+                            &sub,
+                            &ValueType::String,
+                            args[1].span(),
+                            "contains?",
+                        );
                     }
                     InferredType::Known(ValueType::List(elem)) => {
                         let needle = self.check_expr(&args[1], env, ctx, Some(&elem));
@@ -2372,7 +2512,10 @@ impl<'a> Verifier<'a> {
                     other => {
                         self.error(
                             "type_mismatch",
-                            format!("append expects (list T) as first argument, got {}", other.display()),
+                            format!(
+                                "append expects (list T) as first argument, got {}",
+                                other.display()
+                            ),
                             args[0].span(),
                         );
                         let _ = self.check_expr(&args[1], env, ctx, None);
@@ -2461,7 +2604,12 @@ impl<'a> Verifier<'a> {
                 }
                 let xs = self.check_expr(&args[0], env, ctx, expected);
                 let n = self.check_expr(&args[1], env, ctx, Some(&ValueType::Int));
-                self.expect_assignable(&n, &ValueType::Int, args[1].span(), &format!("{name} count"));
+                self.expect_assignable(
+                    &n,
+                    &ValueType::Int,
+                    args[1].span(),
+                    &format!("{name} count"),
+                );
                 if !matches!(
                     xs,
                     InferredType::Known(ValueType::List(_))
@@ -2492,14 +2640,8 @@ impl<'a> Verifier<'a> {
                     Some(ValueType::List(inner)) => Some(inner.as_ref()),
                     _ => None,
                 };
-                let out_elem = self.check_unary_callback(
-                    &args[1],
-                    &elem_ty,
-                    exp_out_elem,
-                    env,
-                    ctx,
-                    "map",
-                );
+                let out_elem =
+                    self.check_unary_callback(&args[1], &elem_ty, exp_out_elem, env, ctx, "map");
                 match out_elem.into_known(exp_out_elem) {
                     Some(t) => InferredType::Known(ValueType::List(Box::new(t))),
                     None => InferredType::UnknownList,
@@ -2628,13 +2770,7 @@ impl<'a> Verifier<'a> {
                     _ => None,
                 });
                 let ret_ty = self.check_binary_callback(
-                    &args[2],
-                    &init_ty,
-                    &elem_ty,
-                    step_exp,
-                    env,
-                    ctx,
-                    "fold",
+                    &args[2], &init_ty, &elem_ty, step_exp, env, ctx, "fold",
                 );
                 match unify_inferred(&init_ty, &ret_ty) {
                     Some(u) => u,
@@ -2779,19 +2915,17 @@ impl<'a> Verifier<'a> {
                                 ok: Box::new(ok_t),
                                 err,
                             }),
-                            None => InferredType::PartialResultErr(Box::new(InferredType::Known(*err))),
+                            None => {
+                                InferredType::PartialResultErr(Box::new(InferredType::Known(*err)))
+                            }
                         }
                     }
                     InferredType::PartialResultOk(ok_inf) => {
-                        let new_ok = self.check_unary_callback(
-                            &args[1],
-                            &ok_inf,
-                            exp_ok,
-                            env,
-                            ctx,
-                            "map-ok",
-                        );
-                        if let (Some(ok_t), Some(err_t)) = (new_ok.clone().into_known(exp_ok), exp_err) {
+                        let new_ok = self
+                            .check_unary_callback(&args[1], &ok_inf, exp_ok, env, ctx, "map-ok");
+                        if let (Some(ok_t), Some(err_t)) =
+                            (new_ok.clone().into_known(exp_ok), exp_err)
+                        {
                             InferredType::Known(ValueType::Result {
                                 ok: Box::new(ok_t),
                                 err: Box::new(err_t.clone()),
@@ -2846,19 +2980,17 @@ impl<'a> Verifier<'a> {
                                 ok,
                                 err: Box::new(err_t),
                             }),
-                            None => InferredType::PartialResultOk(Box::new(InferredType::Known(*ok))),
+                            None => {
+                                InferredType::PartialResultOk(Box::new(InferredType::Known(*ok)))
+                            }
                         }
                     }
                     InferredType::PartialResultErr(err_inf) => {
-                        let new_err = self.check_unary_callback(
-                            &args[1],
-                            &err_inf,
-                            exp_err,
-                            env,
-                            ctx,
-                            "map-err",
-                        );
-                        if let (Some(ok_t), Some(err_t)) = (exp_ok, new_err.clone().into_known(exp_err)) {
+                        let new_err = self
+                            .check_unary_callback(&args[1], &err_inf, exp_err, env, ctx, "map-err");
+                        if let (Some(ok_t), Some(err_t)) =
+                            (exp_ok, new_err.clone().into_known(exp_err))
+                        {
                             InferredType::Known(ValueType::Result {
                                 ok: Box::new(ok_t.clone()),
                                 err: Box::new(err_t),
@@ -2969,10 +3101,7 @@ impl<'a> Verifier<'a> {
                                         args[1].span(),
                                     );
                                 }
-                                InferredType::Known(ValueType::Result {
-                                    ok: next_ok,
-                                    err,
-                                })
+                                InferredType::Known(ValueType::Result { ok: next_ok, err })
                             }
                             InferredType::PartialResultOk(next_ok) => {
                                 let exp_ok = match expected {
@@ -3038,14 +3167,26 @@ impl<'a> Verifier<'a> {
                             }
                         }
                     }
-                    InferredType::UnknownOption => {
-                        self.check_unary_callback(&args[1], &InferredType::Any, expected, env, ctx, "and-then")
-                    }
+                    InferredType::UnknownOption => self.check_unary_callback(
+                        &args[1],
+                        &InferredType::Any,
+                        expected,
+                        env,
+                        ctx,
+                        "and-then",
+                    ),
                     InferredType::PartialResultOk(ok_inf) => {
                         self.check_unary_callback(&args[1], &ok_inf, expected, env, ctx, "and-then")
                     }
                     InferredType::PartialResultErr(err_inf) => {
-                        let _ = self.check_unary_callback(&args[1], &InferredType::Any, expected, env, ctx, "and-then");
+                        let _ = self.check_unary_callback(
+                            &args[1],
+                            &InferredType::Any,
+                            expected,
+                            env,
+                            ctx,
+                            "and-then",
+                        );
                         InferredType::PartialResultErr(err_inf)
                     }
                     InferredType::Error => InferredType::Error,
@@ -3089,14 +3230,19 @@ impl<'a> Verifier<'a> {
         fn_name: &str,
     ) -> Option<InferredType> {
         match ty {
-            InferredType::Known(ValueType::List(elem)) => Some(InferredType::Known((**elem).clone())),
+            InferredType::Known(ValueType::List(elem)) => {
+                Some(InferredType::Known((**elem).clone()))
+            }
             InferredType::UnknownList => Some(InferredType::Any),
             InferredType::Any => Some(InferredType::Any),
             InferredType::Error => None,
             other => {
                 self.error(
                     "type_mismatch",
-                    format!("{fn_name} expects (list T) as first argument, got {}", other.display()),
+                    format!(
+                        "{fn_name} expects (list T) as first argument, got {}",
+                        other.display()
+                    ),
                     span,
                 );
                 None
@@ -3461,9 +3607,7 @@ impl<'a> Verifier<'a> {
                     (None, Some(_)) => {
                         self.error(
                             "unexpected_variant_payload",
-                            format!(
-                                "enum variant '{enum_name}/{variant}' has no payload to bind"
-                            ),
+                            format!("enum variant '{enum_name}/{variant}' has no payload to bind"),
                             *span,
                         );
                     }
@@ -3684,6 +3828,8 @@ impl<'a> Verifier<'a> {
             self.verify_prop(node.kind, prop, state_types, env, actions, pure_ctx);
         }
 
+        self.verify_motion_timeline(node);
+
         // 3. Required props
         match node.kind {
             ViewKind::Text if node.prop("value").is_none() => {
@@ -3731,7 +3877,11 @@ impl<'a> Verifier<'a> {
                         "view if condition",
                     );
                 } else {
-                    self.error("missing_condition", "view if node requires a condition", node.span);
+                    self.error(
+                        "missing_condition",
+                        "view if node requires a condition",
+                        node.span,
+                    );
                 }
                 if node.children.len() != 2 {
                     self.error(
@@ -3819,6 +3969,37 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Cross-property validation for custom animation timelines.
+    fn verify_motion_timeline(&mut self, node: &'a ViewNode) {
+        let animate_prop = node.prop("animate");
+        let animate_is_custom = animate_prop.is_some_and(|p| match &p.value {
+            PropValue::Literal(LiteralValue::Keyword(kw)) => kw
+                .trim()
+                .trim_start_matches(':')
+                .eq_ignore_ascii_case(CUSTOM_ANIMATE_KEYWORD),
+            _ => false,
+        });
+        let keyframes_prop = node.prop("keyframes");
+        match (animate_is_custom, keyframes_prop) {
+            (true, None) => {
+                let span = animate_prop.map_or(node.span, |p| p.value_span);
+                self.error(
+                    "missing_required_prop",
+                    "custom animation ':animate :custom' requires a ':keyframes' timeline",
+                    span,
+                );
+            }
+            (false, Some(kf)) => {
+                self.error(
+                    "invalid_prop_value",
+                    "property ':keyframes' requires ':animate :custom'",
+                    kf.key_span,
+                );
+            }
+            _ => {}
+        }
+    }
+
     fn verify_prop(
         &mut self,
         kind: ViewKind,
@@ -3829,12 +4010,18 @@ impl<'a> Verifier<'a> {
         pure_ctx: &CheckCtx<'_, 'a>,
     ) {
         if !is_prop_allowed(kind, &prop.name) {
+            let hint = match prop.name.as_str() {
+                "on-tap" => " (only button nodes support :on-tap)",
+                "on-submit" | "bind" => " (only text-field nodes support this property)",
+                _ => "",
+            };
             self.error(
                 "invalid_prop",
                 format!(
-                    "property ':{}' is not valid on '{}' nodes",
+                    "property ':{}' is not valid on '{}' nodes{}",
                     prop.name,
-                    kind.as_str()
+                    kind.as_str(),
+                    hint
                 ),
                 prop.key_span,
             );
@@ -3893,6 +4080,107 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
+            "animate" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw)) => {
+                    let clean = kw.trim().trim_start_matches(':').to_ascii_lowercase();
+                    let valid = AnimationPreset::from_keyword(kw).is_some()
+                        || clean == CUSTOM_ANIMATE_KEYWORD;
+                    if !valid {
+                        self.error(
+                            "invalid_prop_value",
+                            format!(
+                                "invalid ':animate' value '{kw}' (valid: {})",
+                                animation_preset_choices()
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        format!(
+                            "property ':animate' must be a static keyword; valid values are {}. Expressions are not supported, so use (if ...) to render different nodes when the animation depends on state",
+                            animation_preset_choices()
+                        ),
+                        prop.value_span,
+                    );
+                }
+            },
+            "loop" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw)) => {
+                    if AnimationLoop::from_keyword(kw).is_none() {
+                        self.error(
+                            "invalid_prop_value",
+                            format!(
+                                "invalid ':loop' value '{kw}' (use ':once', ':infinite', or ':alternate')"
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':loop' must be a keyword",
+                        prop.value_span,
+                    );
+                }
+            },
+            "easing" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw)) => {
+                    if AnimationEasing::from_keyword(kw).is_none() {
+                        self.error(
+                            "invalid_prop_value",
+                            format!(
+                                "invalid ':easing' value '{kw}' (valid keywords: {}; or a custom curve like \"0.33 1 0.68 1\")",
+                                animation_easing_choices()
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+                PropValue::Literal(LiteralValue::Str(raw)) => {
+                    if let Err(err) = CubicBezier::parse(raw) {
+                        self.error(
+                            "invalid_prop_value",
+                            format!("invalid ':easing' custom curve: {err}"),
+                            prop.value_span,
+                        );
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        format!(
+                            "property ':easing' must be a keyword ({}) or four curve numbers like \"0.33 1 0.68 1\"",
+                            animation_easing_choices()
+                        ),
+                        prop.value_span,
+                    );
+                }
+            },
+            "keyframes" => match &prop.value {
+                PropValue::Literal(LiteralValue::Str(raw)) => {
+                    if let Err(err) = parse_keyframes(raw) {
+                        self.error(
+                            "invalid_prop_value",
+                            format!("invalid ':keyframes' timeline: {err}"),
+                            prop.value_span,
+                        );
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':keyframes' must be a timeline string",
+                        prop.value_span,
+                    );
+                }
+            },
+            "duration" | "delay" => {
+                self.verify_animation_number_prop(prop, env, pure_ctx);
+            }
             "color" | "bg" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
@@ -3932,14 +4220,14 @@ impl<'a> Verifier<'a> {
                     self.error(
                         "invalid_prop_value",
                         format!(
-                            "property ':{}' must be a :color/* token or hex color string",
-                            prop.name
+                            "property ':{}' must be a :color/* token or hex color string; expressions are not supported. Use (if ...) to render different nodes when the color depends on state",
+                            prop.name,
                         ),
                         prop.value_span,
                     );
                 }
             },
-            "gap" | "padding" | "width" | "height" => {
+            "gap" | "padding" | "margin" | "width" | "height" => {
                 self.verify_dimension_prop(prop, TokenCategory::Space, false, env, pure_ctx);
             }
             "radius" => {
@@ -3974,7 +4262,11 @@ impl<'a> Verifier<'a> {
                 _ => {
                     self.error(
                         "invalid_prop_value",
-                        format!("invalid ':align' value for '{}' node", kind.as_str()),
+                        format!(
+                            "invalid ':align' value for '{}' node (valid: {})",
+                            kind.as_str(),
+                            align_choices(kind)
+                        ),
                         prop.value_span,
                     );
                 }
@@ -3999,7 +4291,7 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "on-tap" => match &prop.value {
+            "on-tap" | "on-submit" => match &prop.value {
                 PropValue::ActionCall { name, args } => {
                     let Some(action) = actions.get(name.as_str()) else {
                         self.error(
@@ -4036,12 +4328,77 @@ impl<'a> Verifier<'a> {
                 _ => {
                     self.error(
                         "invalid_prop_value",
-                        "property ':on-tap' must be (call <action> ...)",
+                        format!("property ':{}' must be (call <action> ...)", prop.name),
                         prop.value_span,
                     );
                 }
             },
             _ => {}
+        }
+    }
+
+    fn verify_animation_number_prop(
+        &mut self,
+        prop: &'a PropEntry,
+        env: &HashMap<&'a str, InferredType>,
+        pure_ctx: &CheckCtx<'_, 'a>,
+    ) {
+        match &prop.value {
+            PropValue::Literal(LiteralValue::Int(i)) => {
+                let valid = if prop.name == "duration" {
+                    *i > 0
+                } else {
+                    *i >= 0
+                };
+                if !valid {
+                    self.error(
+                        "invalid_prop_value",
+                        format!("property ':{}' has invalid numeric value {i}", prop.name),
+                        prop.value_span,
+                    );
+                }
+            }
+            PropValue::Literal(LiteralValue::Float(f)) => {
+                let valid = f.is_finite()
+                    && if prop.name == "duration" {
+                        *f > 0.0
+                    } else {
+                        *f >= 0.0
+                    };
+                if !valid {
+                    self.error(
+                        "invalid_prop_value",
+                        format!("property ':{}' has invalid numeric value {f}", prop.name),
+                        prop.value_span,
+                    );
+                }
+            }
+            PropValue::Expr { expr, .. } => {
+                let ty = self.check_expr(expr, env, pure_ctx, None);
+                match ty {
+                    InferredType::Known(ValueType::Int | ValueType::Float)
+                    | InferredType::Any
+                    | InferredType::Error => {}
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "property ':{}' expects a numeric value, got {}",
+                                prop.name,
+                                other.display()
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+            }
+            _ => {
+                self.error(
+                    "invalid_prop_value",
+                    format!("property ':{}' must be a number", prop.name),
+                    prop.value_span,
+                );
+            }
         }
     }
 
@@ -4073,8 +4430,12 @@ impl<'a> Verifier<'a> {
                 }
             }
             PropValue::Literal(LiteralValue::Float(f)) => {
-                let valid =
-                    f.is_finite() && if strictly_positive { *f > 0.0 } else { *f >= 0.0 };
+                let valid = f.is_finite()
+                    && if strictly_positive {
+                        *f > 0.0
+                    } else {
+                        *f >= 0.0
+                    };
                 if !valid {
                     self.error(
                         "invalid_prop_value",
@@ -4308,8 +4669,14 @@ fn is_assignable(actual: &InferredType, expected: &ValueType) -> bool {
             is_assignable(err_inf, err)
         }
         (
-            InferredType::Known(ValueType::Result { ok: a_ok, err: a_err }),
-            ValueType::Result { ok: e_ok, err: e_err },
+            InferredType::Known(ValueType::Result {
+                ok: a_ok,
+                err: a_err,
+            }),
+            ValueType::Result {
+                ok: e_ok,
+                err: e_err,
+            },
         ) => {
             is_assignable(&InferredType::Known((**a_ok).clone()), e_ok)
                 && is_assignable(&InferredType::Known((**a_err).clone()), e_err)
@@ -4334,10 +4701,7 @@ fn unify_inferred(a: &InferredType, b: &InferredType) -> Option<InferredType> {
         | (l @ InferredType::Known(ValueType::List(_)), InferredType::UnknownList) => {
             Some(l.clone())
         }
-        (
-            InferredType::Known(ValueType::List(x)),
-            InferredType::Known(ValueType::List(y)),
-        ) => {
+        (InferredType::Known(ValueType::List(x)), InferredType::Known(ValueType::List(y))) => {
             let inner = unify_inferred(
                 &InferredType::Known((**x).clone()),
                 &InferredType::Known((**y).clone()),
@@ -4355,10 +4719,7 @@ fn unify_inferred(a: &InferredType, b: &InferredType) -> Option<InferredType> {
         | (o @ InferredType::Known(ValueType::Option(_)), InferredType::UnknownOption) => {
             Some(o.clone())
         }
-        (
-            InferredType::Known(ValueType::Option(x)),
-            InferredType::Known(ValueType::Option(y)),
-        ) => {
+        (InferredType::Known(ValueType::Option(x)), InferredType::Known(ValueType::Option(y))) => {
             let inner = unify_inferred(
                 &InferredType::Known((**x).clone()),
                 &InferredType::Known((**y).clone()),
@@ -4464,13 +4825,38 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
         ViewKind::VStack | ViewKind::HStack => {
             matches!(
                 prop,
-                "gap" | "padding" | "bg" | "radius" | "align" | "width" | "height"
+                "gap"
+                    | "padding"
+                    | "margin"
+                    | "bg"
+                    | "radius"
+                    | "align"
+                    | "width"
+                    | "height"
+                    | "animate"
+                    | "duration"
+                    | "delay"
+                    | "loop"
+                    | "easing"
+                    | "keyframes"
             )
         }
         ViewKind::Box => {
             matches!(
                 prop,
-                "padding" | "bg" | "radius" | "align" | "width" | "height"
+                "padding"
+                    | "margin"
+                    | "bg"
+                    | "radius"
+                    | "align"
+                    | "width"
+                    | "height"
+                    | "animate"
+                    | "duration"
+                    | "delay"
+                    | "loop"
+                    | "easing"
+                    | "keyframes"
             )
         }
         ViewKind::Text => {
@@ -4484,10 +4870,17 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "color"
                     | "bg"
                     | "padding"
+                    | "margin"
                     | "radius"
                     | "width"
                     | "height"
                     | "align"
+                    | "animate"
+                    | "duration"
+                    | "delay"
+                    | "loop"
+                    | "easing"
+                    | "keyframes"
             )
         }
         ViewKind::Button => {
@@ -4502,9 +4895,16 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "color"
                     | "bg"
                     | "padding"
+                    | "margin"
                     | "radius"
                     | "width"
                     | "height"
+                    | "animate"
+                    | "duration"
+                    | "delay"
+                    | "loop"
+                    | "easing"
+                    | "keyframes"
             )
         }
         ViewKind::TextField => {
@@ -4512,16 +4912,24 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                 prop,
                 "placeholder"
                     | "bind"
+                    | "on-submit"
                     | "font"
                     | "weight"
                     | "size"
                     | "color"
                     | "bg"
                     | "padding"
+                    | "margin"
                     | "radius"
                     | "width"
                     | "height"
                     | "align"
+                    | "animate"
+                    | "duration"
+                    | "delay"
+                    | "loop"
+                    | "easing"
+                    | "keyframes"
             )
         }
         ViewKind::If | ViewKind::For => false,
@@ -4569,5 +4977,18 @@ fn is_valid_align(kind: ViewKind, kw: &str) -> bool {
                 | "bottom-trailing"
         ),
         _ => false,
+    }
+}
+
+fn align_choices(kind: ViewKind) -> &'static str {
+    match kind {
+        ViewKind::VStack | ViewKind::Text | ViewKind::TextField => {
+            ":leading, :center, :trailing"
+        }
+        ViewKind::HStack => ":top, :center, :bottom",
+        ViewKind::Box => {
+            ":center, :leading, :trailing, :top, :bottom, :top-leading, :top-trailing, :bottom-leading, :bottom-trailing"
+        }
+        ViewKind::Button | ViewKind::If | ViewKind::For => "",
     }
 }

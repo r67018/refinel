@@ -11,3 +11,11 @@
 
 - 括弧書きは本当に必要な時以外使わない
 - 本当に必要な情報のみ記載する
+
+## テストと画面確認
+
+- 機能の検証やテストを行う際は `.agents/skills/testing/SKILL.md` の手順に従う
+- UIに関わる機能や見た目を変更した場合は、必ず実際のアプリを起動してスクリーンショットを撮影し、画像を確認する
+- Studio を手動起動して確認するときは `scripts/dev-studio.sh studio <file.rfl> --port 4190` を使う
+- `scripts/dev-studio.sh` はビルド後に固定の署名IDで `.app` を作り、キーチェーンの再入力プロンプトを避ける
+- `scripts/dev-studio.sh` で起動した Studio では `Cmd+R` か `Ctrl+R` で再ビルドして再起動できる

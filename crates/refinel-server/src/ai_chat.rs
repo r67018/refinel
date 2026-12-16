@@ -2,7 +2,7 @@ use crate::ai_config::{AiBackendKind, AiConfig, AvailableModel, SecretUpdate};
 use crate::ai_providers::{
     AiEditScope, CancelHandle, ConversationItem, PromptContext, ProviderError, ToolResultItem,
     build_system_prompt, fetch_available_models_with_secrets, is_known_refinel_tool,
-    run_provider_turn,
+    run_provider_turn, sanitize_conversation_history, trim_conversation_history,
 };
 use crate::protocol::{SelectionState, VariantProposalInput};
 use crate::session::{DEFAULT_DRAG_LOCK_TIMEOUT, DevSession, SourceResponse};
@@ -21,6 +21,13 @@ use tokio::sync::watch;
 use tracing::warn;
 
 const MAX_AGENT_TURNS: usize = 8;
+const MAX_EDIT_REPAIR_TURNS: usize = 4;
+const MAX_CONVERSATION_ITEMS: usize = 28;
+const MAX_VERIFY_ONLY_TURNS: usize = 4;
+const VERIFY_SCREEN_GUIDANCE: &str = "同じ検証をこれ以上繰り返しても画面は変わりません。検証結果を確認して update_node または replace_screen で変更を適用してください。";
+const VERIFY_NODE_GUIDANCE: &str = "同じ検証をこれ以上繰り返しても画面は変わりません。検証結果を確認して update_node で対象コンポーネントを更新してください。";
+const REPAIR_SCREEN_GUIDANCE: &str = "直前の変更は適用されていません。返されたエラーの行と内容を確認し、失敗した候補の関係のない部分は書き換えずに update_node または replace_screen で再適用してください。";
+const REPAIR_NODE_GUIDANCE: &str = "直前の変更は適用されていません。返されたエラーの行と内容を確認し、update_node で再適用してください。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -259,6 +266,7 @@ impl AiChatEngine {
                 }
             }
         }
+        trim_conversation_history(&mut restored_conversation, MAX_CONVERSATION_ITEMS);
 
         let next_msg_id = restored_history
             .iter()
@@ -598,9 +606,10 @@ impl AiChatEngine {
         let snapshot = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.history.push(msg.clone());
+            // A completed assistant turn should not leave its streamed text in the live card.
+            st.streaming_text.clear();
             if finish_busy {
                 st.busy = false;
-                st.streaming_text.clear();
                 st.active_tools.clear();
                 st.active_cancel = None;
             }
@@ -711,6 +720,12 @@ impl AiChatEngine {
                 .push(ConversationItem::User(user_prompt.to_string()));
             st.conversation.clone()
         };
+        sanitize_conversation_history(&mut conversation);
+        let explicit_verify_request = {
+            let normalized = normalize_prompt(user_prompt);
+            let lower = normalized.to_ascii_lowercase();
+            is_verify_intent(&normalized, &lower)
+        };
         let mut cli_session_id = {
             self.state
                 .lock()
@@ -726,8 +741,16 @@ impl AiChatEngine {
         let mut final_reply = String::new();
         let mut was_cancelled = false;
         let mut edited_since_last_verify = false;
+        let mut applied_edit = false;
+        let mut proposed_variants = false;
+        let mut verify_only_turns = 0usize;
+        let mut last_verify_signature: Option<String> = None;
+        let mut turn_limit = MAX_AGENT_TURNS;
 
-        for turn in 0..MAX_AGENT_TURNS {
+        for turn in 0..(MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS) {
+            if turn >= turn_limit {
+                break;
+            }
             if cancel.is_cancelled() {
                 was_cancelled = true;
                 break;
@@ -808,9 +831,7 @@ impl AiChatEngine {
                 st.cli_session_id = Some(sid);
             }
 
-            if !turn_out.text.trim().is_empty() {
-                final_reply = turn_out.text.trim().to_string();
-            }
+            let turn_text = turn_out.text.trim().to_string();
 
             if turn_out.tool_calls.is_empty() {
                 conversation.push(ConversationItem::Assistant {
@@ -818,7 +839,7 @@ impl AiChatEngine {
                     tool_calls: Vec::new(),
                 });
                 if edited_since_last_verify
-                    && turn + 1 < MAX_AGENT_TURNS
+                    && turn + 1 < turn_limit
                     && let Ok(report) = self.session.verify(None, None).await
                 {
                     edited_since_last_verify = false;
@@ -837,13 +858,36 @@ impl AiChatEngine {
                             st.active_tools.push(rec);
                         }
                         self.publish_snapshot();
+                        if !turn_text.is_empty() {
+                            self.push_message(
+                                ChatRole::Assistant,
+                                sanitize_reply(&turn_text),
+                                None,
+                                Vec::new(),
+                                false,
+                            );
+                        }
                         conversation.push(ConversationItem::User(format!(
                             "自動検証でエラーが見つかりました。修正してください: {diag_json}"
                         )));
                         continue;
                     }
                 }
+                if !turn_text.is_empty() {
+                    final_reply = turn_text;
+                }
                 break;
+            }
+
+            // Keep intermediate commentary from multi-turn tool use in the visible chat log.
+            if !turn_text.is_empty() {
+                self.push_message(
+                    ChatRole::Assistant,
+                    sanitize_reply(&turn_text),
+                    None,
+                    Vec::new(),
+                    false,
+                );
             }
 
             conversation.push(ConversationItem::Assistant {
@@ -852,10 +896,21 @@ impl AiChatEngine {
             });
 
             let mut tool_results: Vec<ToolResultItem> = Vec::with_capacity(turn_out.tool_calls.len());
+            let mut turn_had_edit_attempt = false;
+            let mut turn_had_verify = false;
             for call in &turn_out.tool_calls {
                 if cancel.is_cancelled() {
                     was_cancelled = true;
                     break;
+                }
+                if matches!(
+                    call.name.as_str(),
+                    "update_node" | "replace_screen" | "propose_variants"
+                ) {
+                    turn_had_edit_attempt = true;
+                }
+                if call.name == "verify" {
+                    turn_had_verify = true;
                 }
                 if !is_known_refinel_tool(&call.name) {
                     let err_json =
@@ -868,19 +923,50 @@ impl AiChatEngine {
                     });
                     continue;
                 }
-
-                let detail = format_tool_detail(&call.name, &call.arguments);
-                let rec = ToolExecutionRecord {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    detail: detail.clone(),
-                    status: ToolRunStatus::Running,
-                };
-                executed_tools.push(rec.clone());
+                if call.name == "verify"
+                    && verify_probe_blocked(
+                        explicit_verify_request,
+                        verify_only_turns,
+                        last_verify_signature.as_deref(),
+                        &call.arguments,
+                    )
                 {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.active_tools.push(rec);
+                    tool_results.push(ToolResultItem {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        output_json: json!({ "error": VERIFY_SCREEN_GUIDANCE }).to_string(),
+                        is_error: true,
+                    });
+                    continue;
                 }
+
+                let record_id = if call.name == "verify"
+                    && let Some(last) = executed_tools.last_mut()
+                    && last.name == "verify"
+                    && last.status == ToolRunStatus::Success
+                {
+                    last.status = ToolRunStatus::Running;
+                    let id = last.id.clone();
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(active) = st.active_tools.iter_mut().find(|item| item.id == id) {
+                        active.status = ToolRunStatus::Running;
+                    }
+                    id
+                } else {
+                    let detail = format_tool_detail(&call.name, &call.arguments);
+                    let rec = ToolExecutionRecord {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        detail,
+                        status: ToolRunStatus::Running,
+                    };
+                    executed_tools.push(rec.clone());
+                    {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.active_tools.push(rec);
+                    }
+                    call.id.clone()
+                };
                 self.publish_snapshot();
 
                 if matches!(call.name.as_str(), "update_node" | "replace_screen") {
@@ -897,17 +983,22 @@ impl AiChatEngine {
                     }
                     if !unlocked {
                         let err_msg = "ドラッグ操作中のため編集を待機できませんでした".to_string();
+                        turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
                         update_tool_status(
                             &mut executed_tools,
                             &self.state,
-                            &call.id,
+                            &record_id,
                             ToolRunStatus::Error,
                         );
                         self.publish_snapshot();
                         tool_results.push(ToolResultItem {
                             tool_call_id: call.id.clone(),
                             tool_name: call.name.clone(),
-                            output_json: json!({ "error": err_msg }).to_string(),
+                            output_json: json!({
+                                "error": err_msg,
+                                "hint": REPAIR_SCREEN_GUIDANCE
+                            })
+                            .to_string(),
                             is_error: true,
                         });
                         continue;
@@ -924,15 +1015,26 @@ impl AiChatEngine {
                     .await
                 {
                     Ok(val) => {
+                        if call.name == "verify" {
+                            last_verify_signature = Some(verify_call_signature(&call.arguments));
+                        }
                         if matches!(call.name.as_str(), "update_node" | "replace_screen") {
+                            applied_edit = true;
                             edited_since_last_verify = true;
-                        } else if call.name == "verify" {
+                            verify_only_turns = 0;
+                            last_verify_signature = None;
+                        } else if call.name == "verify"
+                            && call.arguments.get("source").is_none()
+                        {
                             edited_since_last_verify = false;
+                        }
+                        if call.name == "propose_variants" {
+                            proposed_variants = true;
                         }
                         update_tool_status(
                             &mut executed_tools,
                             &self.state,
-                            &call.id,
+                            &record_id,
                             ToolRunStatus::Success,
                         );
                         self.publish_snapshot();
@@ -946,17 +1048,35 @@ impl AiChatEngine {
                         });
                     }
                     Err(err_msg) => {
+                        if call.name == "verify" {
+                            last_verify_signature = Some(verify_call_signature(&call.arguments));
+                        }
+                        if matches!(
+                            call.name.as_str(),
+                            "update_node" | "replace_screen" | "propose_variants"
+                        ) {
+                            turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
+                        }
                         update_tool_status(
                             &mut executed_tools,
                             &self.state,
-                            &call.id,
+                            &record_id,
                             ToolRunStatus::Error,
                         );
                         self.publish_snapshot();
+                        let output_json = if matches!(
+                            call.name.as_str(),
+                            "update_node" | "replace_screen" | "propose_variants"
+                        ) {
+                            json!({ "error": err_msg, "hint": REPAIR_SCREEN_GUIDANCE })
+                                .to_string()
+                        } else {
+                            json!({ "error": err_msg }).to_string()
+                        };
                         tool_results.push(ToolResultItem {
                             tool_call_id: call.id.clone(),
                             tool_name: call.name.clone(),
-                            output_json: json!({ "error": err_msg }).to_string(),
+                            output_json,
                             is_error: true,
                         });
                     }
@@ -967,16 +1087,18 @@ impl AiChatEngine {
                 break;
             }
 
+            if turn_had_edit_attempt {
+                verify_only_turns = 0;
+            } else if turn_had_verify {
+                verify_only_turns += 1;
+            }
             conversation.push(ConversationItem::ToolResults(tool_results));
         }
 
         // Persist updated conversation history for multi-turn session continuity.
         let partial_stream = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if conversation.len() > 28 {
-                let keep_from = conversation.len() - 28;
-                conversation.drain(..keep_from);
-            }
+            trim_conversation_history(&mut conversation, MAX_CONVERSATION_ITEMS);
             st.conversation = conversation;
             st.cli_session_id = cli_session_id;
             st.streaming_text.clone()
@@ -996,8 +1118,12 @@ impl AiChatEngine {
             }
         } else if !final_reply.trim().is_empty() {
             sanitize_reply(&final_reply)
-        } else if summary.is_some() {
+        } else if applied_edit {
             "変更を適用しました。".to_string()
+        } else if proposed_variants {
+            "比較案を提示しました。".to_string()
+        } else if summary.is_some() {
+            "画面は変更されていません。".to_string()
         } else {
             "応答が空でした。設定を確認して再度お試しください。".to_string()
         };
@@ -1089,6 +1215,11 @@ impl AiChatEngine {
         cancel: &CancelHandle,
     ) -> NodeAiSnapshot {
         let mut conversation = vec![ConversationItem::User(user_prompt.to_string())];
+        let explicit_verify_request = {
+            let normalized = normalize_prompt(user_prompt);
+            let lower = normalized.to_ascii_lowercase();
+            is_verify_intent(&normalized, &lower)
+        };
         let cli_tool_protocol = cfg.backend == AiBackendKind::CustomCli;
         let scope = AiEditScope::Node {
             node_id: node_id.to_string(),
@@ -1099,8 +1230,15 @@ impl AiChatEngine {
         let mut final_reply = String::new();
         let mut was_cancelled = false;
         let mut edited_since_last_verify = false;
+        let mut applied_edit = false;
+        let mut verify_only_turns = 0usize;
+        let mut last_verify_signature: Option<String> = None;
+        let mut turn_limit = MAX_AGENT_TURNS;
 
-        for turn in 0..MAX_AGENT_TURNS {
+        for turn in 0..(MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS) {
+            if turn >= turn_limit {
+                break;
+            }
             if cancel.is_cancelled() {
                 was_cancelled = true;
                 break;
@@ -1177,7 +1315,7 @@ impl AiChatEngine {
                     tool_calls: Vec::new(),
                 });
                 if edited_since_last_verify
-                    && turn + 1 < MAX_AGENT_TURNS
+                    && turn + 1 < turn_limit
                     && let Ok(report) = self.session.verify(None, None).await
                 {
                     edited_since_last_verify = false;
@@ -1212,10 +1350,18 @@ impl AiChatEngine {
 
             let mut tool_results: Vec<ToolResultItem> =
                 Vec::with_capacity(turn_out.tool_calls.len());
+            let mut turn_had_edit_attempt = false;
+            let mut turn_had_verify = false;
             for call in &turn_out.tool_calls {
                 if cancel.is_cancelled() {
                     was_cancelled = true;
                     break;
+                }
+                if call.name == "update_node" {
+                    turn_had_edit_attempt = true;
+                }
+                if call.name == "verify" {
+                    turn_had_verify = true;
                 }
                 if !is_known_refinel_tool(&call.name) {
                     let err_json =
@@ -1240,19 +1386,50 @@ impl AiChatEngine {
                     });
                     continue;
                 }
-
-                let detail = format_tool_detail(&call.name, &call.arguments);
-                let rec = ToolExecutionRecord {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    detail,
-                    status: ToolRunStatus::Running,
-                };
-                executed_tools.push(rec.clone());
+                if call.name == "verify"
+                    && verify_probe_blocked(
+                        explicit_verify_request,
+                        verify_only_turns,
+                        last_verify_signature.as_deref(),
+                        &call.arguments,
+                    )
                 {
-                    let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.active_tools.push(rec);
+                    tool_results.push(ToolResultItem {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        output_json: json!({ "error": VERIFY_NODE_GUIDANCE }).to_string(),
+                        is_error: true,
+                    });
+                    continue;
                 }
+
+                let record_id = if call.name == "verify"
+                    && let Some(last) = executed_tools.last_mut()
+                    && last.name == "verify"
+                    && last.status == ToolRunStatus::Success
+                {
+                    last.status = ToolRunStatus::Running;
+                    let id = last.id.clone();
+                    let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(active) = st.active_tools.iter_mut().find(|item| item.id == id) {
+                        active.status = ToolRunStatus::Running;
+                    }
+                    id
+                } else {
+                    let detail = format_tool_detail(&call.name, &call.arguments);
+                    let rec = ToolExecutionRecord {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        detail,
+                        status: ToolRunStatus::Running,
+                    };
+                    executed_tools.push(rec.clone());
+                    {
+                        let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.active_tools.push(rec);
+                    }
+                    call.id.clone()
+                };
                 self.publish_node_snapshot();
 
                 if call.name == "update_node" {
@@ -1269,17 +1446,22 @@ impl AiChatEngine {
                     }
                     if !unlocked {
                         let err_msg = "ドラッグ操作中のため編集を待機できませんでした".to_string();
+                        turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
                         update_node_tool_status(
                             &mut executed_tools,
                             &self.node_state,
-                            &call.id,
+                            &record_id,
                             ToolRunStatus::Error,
                         );
                         self.publish_node_snapshot();
                         tool_results.push(ToolResultItem {
                             tool_call_id: call.id.clone(),
                             tool_name: call.name.clone(),
-                            output_json: json!({ "error": err_msg }).to_string(),
+                            output_json: json!({
+                                "error": err_msg,
+                                "hint": REPAIR_NODE_GUIDANCE
+                            })
+                            .to_string(),
                             is_error: true,
                         });
                         continue;
@@ -1296,15 +1478,23 @@ impl AiChatEngine {
                     .await
                 {
                     Ok(val) => {
+                        if call.name == "verify" {
+                            last_verify_signature = Some(verify_call_signature(&call.arguments));
+                        }
                         if call.name == "update_node" {
+                            applied_edit = true;
                             edited_since_last_verify = true;
-                        } else if call.name == "verify" {
+                            verify_only_turns = 0;
+                            last_verify_signature = None;
+                        } else if call.name == "verify"
+                            && call.arguments.get("source").is_none()
+                        {
                             edited_since_last_verify = false;
                         }
                         update_node_tool_status(
                             &mut executed_tools,
                             &self.node_state,
-                            &call.id,
+                            &record_id,
                             ToolRunStatus::Success,
                         );
                         self.publish_node_snapshot();
@@ -1318,17 +1508,29 @@ impl AiChatEngine {
                         });
                     }
                     Err(err_msg) => {
+                        if call.name == "verify" {
+                            last_verify_signature = Some(verify_call_signature(&call.arguments));
+                        }
+                        if call.name == "update_node" {
+                            turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
+                        }
                         update_node_tool_status(
                             &mut executed_tools,
                             &self.node_state,
-                            &call.id,
+                            &record_id,
                             ToolRunStatus::Error,
                         );
                         self.publish_node_snapshot();
+                        let output_json = if call.name == "update_node" {
+                            json!({ "error": err_msg, "hint": REPAIR_NODE_GUIDANCE })
+                                .to_string()
+                        } else {
+                            json!({ "error": err_msg }).to_string()
+                        };
                         tool_results.push(ToolResultItem {
                             tool_call_id: call.id.clone(),
                             tool_name: call.name.clone(),
-                            output_json: json!({ "error": err_msg }).to_string(),
+                            output_json,
                             is_error: true,
                         });
                     }
@@ -1339,6 +1541,11 @@ impl AiChatEngine {
                 break;
             }
 
+            if turn_had_edit_attempt {
+                verify_only_turns = 0;
+            } else if turn_had_verify {
+                verify_only_turns += 1;
+            }
             conversation.push(ConversationItem::ToolResults(tool_results));
         }
 
@@ -1351,10 +1558,16 @@ impl AiChatEngine {
             )
         } else if !final_reply.trim().is_empty() {
             self.finish_node_ai(node_id.to_string(), Some(final_reply), None)
-        } else if summary.is_some() {
+        } else if applied_edit {
             self.finish_node_ai(
                 node_id.to_string(),
                 Some(format!("{node_id} を調整しました。")),
+                None,
+            )
+        } else if summary.is_some() {
+            self.finish_node_ai(
+                node_id.to_string(),
+                Some("変更は適用されていません。".to_string()),
                 None,
             )
         } else {
@@ -1395,7 +1608,7 @@ pub(crate) fn validate_node_scoped_tool_call(
                             ));
                         }
                     }
-                    RewriteOp::MoveNode { .. } => {
+                    RewriteOp::InsertNode { .. } | RewriteOp::MoveNode { .. } => {
                         return Err(format!(
                             "個別調整モードのため要素の移動はできません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
                         ));
@@ -1452,6 +1665,32 @@ fn update_tool_status(
     if let Some(rec) = st.active_tools.iter_mut().find(|r| r.id == call_id) {
         rec.status = status;
     }
+}
+
+fn verify_call_signature(arguments: &Value) -> String {
+    let source = arguments
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let target = arguments
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    format!("{target}\u{1f}{source}")
+}
+
+fn verify_probe_blocked(
+    explicit_verify_request: bool,
+    verify_only_turns: usize,
+    last_verify_signature: Option<&str>,
+    arguments: &Value,
+) -> bool {
+    if explicit_verify_request {
+        return false;
+    }
+    let signature = verify_call_signature(arguments);
+    verify_only_turns >= MAX_VERIFY_ONLY_TURNS
+        || last_verify_signature == Some(signature.as_str())
 }
 
 fn format_tool_detail(name: &str, args: &Value) -> String {
@@ -1630,6 +1869,7 @@ async fn run_deterministic_node_assistant(
     let mentions_padding = norm.contains("余白")
         || norm.contains("パディング")
         || lower.contains("padding");
+    let mentions_margin = norm.contains("マージン") || lower.contains("margin");
     let mentions_gap = norm.contains("間隔")
         || norm.contains("ギャップ")
         || lower.contains("gap")
@@ -1676,7 +1916,7 @@ async fn run_deterministic_node_assistant(
         let current = current_number_prop(node, "radius").unwrap_or(12.0);
         let next = extract_number_near(&norm, &["角丸", "丸み", "radius", "corner"])
             .or_else(|| {
-                if !mentions_size_word && !mentions_padding && !mentions_gap {
+                if !mentions_size_word && !mentions_padding && !mentions_margin && !mentions_gap {
                     extract_first_number(&norm)
                 } else {
                     None
@@ -1703,7 +1943,7 @@ async fn run_deterministic_node_assistant(
         let current = current_number_prop(node, "padding").unwrap_or(16.0);
         let next = extract_number_near(&norm, &["余白", "パディング", "padding"])
             .or_else(|| {
-                if !mentions_size_word && !mentions_radius && !mentions_gap {
+                if !mentions_size_word && !mentions_radius && !mentions_margin && !mentions_gap {
                     extract_first_number(&norm)
                 } else {
                     None
@@ -1731,11 +1971,43 @@ async fn run_deterministic_node_assistant(
         descriptions.push(format!("{} の余白を {} に変更しました", node.id, next));
     }
 
+    if mentions_margin {
+        let current = current_number_prop(node, "margin").unwrap_or(0.0);
+        let next = extract_number_near(&norm, &["マージン", "margin"])
+            .or_else(|| {
+                if !mentions_size_word && !mentions_radius && !mentions_padding && !mentions_gap {
+                    extract_first_number(&norm)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                if norm.contains("減ら")
+                    || norm.contains("狭く")
+                    || norm.contains("小さく")
+                    || lower.contains("less")
+                    || lower.contains("decrease")
+                {
+                    (current - 4.0).max(0.0)
+                } else {
+                    (current + 4.0).min(96.0)
+                }
+            })
+            .clamp(0.0, 96.0)
+            .round() as i64;
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "margin".to_string(),
+            value: LiteralValue::Int(next),
+        });
+        descriptions.push(format!("{} のマージンを {} に変更しました", node.id, next));
+    }
+
     if mentions_gap && matches!(node.kind.as_str(), "vstack" | "hstack") {
         let current = current_number_prop(node, "gap").unwrap_or(12.0);
         let next = extract_number_near(&norm, &["間隔", "ギャップ", "gap", "spacing"])
             .or_else(|| {
-                if !mentions_size_word && !mentions_radius && !mentions_padding {
+                if !mentions_size_word && !mentions_radius && !mentions_padding && !mentions_margin {
                     extract_first_number(&norm)
                 } else {
                     None
@@ -1777,6 +2049,7 @@ async fn run_deterministic_node_assistant(
         || ((size_relative_up || size_relative_down)
             && !mentions_radius
             && !mentions_padding
+            && !mentions_margin
             && !mentions_gap);
 
     if wants_size && matches!(node.kind.as_str(), "text" | "text-field" | "button") {
@@ -2320,6 +2593,7 @@ async fn handle_property_edits(
     let mentions_padding = norm.contains("余白")
         || norm.contains("パディング")
         || lower.contains("padding");
+    let mentions_margin = norm.contains("マージン") || lower.contains("margin");
     let mentions_gap = norm.contains("間隔")
         || norm.contains("ギャップ")
         || lower.contains("gap")
@@ -2378,7 +2652,7 @@ async fn handle_property_edits(
         let current = current_number_prop(node, "radius").unwrap_or(12.0);
         let next = extract_number_near(norm, &["角丸", "丸み", "radius", "corner"])
             .or_else(|| {
-                if !mentions_size_word && !mentions_padding && !mentions_gap {
+                if !mentions_size_word && !mentions_padding && !mentions_margin && !mentions_gap {
                     extract_first_number(norm)
                 } else {
                     None
@@ -2414,7 +2688,7 @@ async fn handle_property_edits(
         let current = current_number_prop(node, "padding").unwrap_or(16.0);
         let next = extract_number_near(norm, &["余白", "パディング", "padding"])
             .or_else(|| {
-                if !mentions_size_word && !mentions_radius && !mentions_gap {
+                if !mentions_size_word && !mentions_radius && !mentions_margin && !mentions_gap {
                     extract_first_number(norm)
                 } else {
                     None
@@ -2438,6 +2712,42 @@ async fn handle_property_edits(
         summary_parts.push(format!("{} :padding {}", node.id, next_i));
     }
 
+    // Margin detection
+    if mentions_margin
+        && let Some(node) = pick_target_node(
+            ctx,
+            norm,
+            lower,
+            &["vstack", "hstack", "box", "button", "text-field", "text"],
+        )
+    {
+        let current = current_number_prop(node, "margin").unwrap_or(0.0);
+        let next = extract_number_near(norm, &["マージン", "margin"])
+            .or_else(|| {
+                if !mentions_size_word && !mentions_radius && !mentions_padding && !mentions_gap {
+                    extract_first_number(norm)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                if norm.contains("減ら") || norm.contains("狭く") || norm.contains("小さく") || lower.contains("less") || lower.contains("decrease") {
+                    (current - 4.0).max(0.0)
+                } else {
+                    (current + 4.0).min(96.0)
+                }
+            })
+            .clamp(0.0, 96.0);
+        let next_i = next.round() as i64;
+        ops.push(RewriteOp::SetNodePropLiteral {
+            node_id: node.id.clone(),
+            prop: "margin".to_string(),
+            value: LiteralValue::Int(next_i),
+        });
+        descriptions.push(format!("{} のマージンを {} に変更しました", node.id, next_i));
+        summary_parts.push(format!("{} :margin {}", node.id, next_i));
+    }
+
     // Gap detection
     if mentions_gap
         && let Some(node) = pick_gap_target(ctx, norm, lower)
@@ -2445,7 +2755,7 @@ async fn handle_property_edits(
         let current = current_number_prop(node, "gap").unwrap_or(12.0);
         let next = extract_number_near(norm, &["間隔", "ギャップ", "gap", "spacing"])
             .or_else(|| {
-                if !mentions_size_word && !mentions_radius && !mentions_padding {
+                if !mentions_size_word && !mentions_radius && !mentions_padding && !mentions_margin {
                     extract_first_number(norm)
                 } else {
                     None
@@ -2484,6 +2794,7 @@ async fn handle_property_edits(
         || ((size_relative_up || size_relative_down)
             && !mentions_radius
             && !mentions_padding
+            && !mentions_margin
             && !mentions_gap);
 
     if wants_size
@@ -3145,4 +3456,55 @@ fn find_parent_stack<'a>(node: &'a RenderNode, child_id: &str) -> Option<&'a Ren
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_probe_guard_allows_changed_candidates_but_blocks_duplicates() {
+        let first = json!({
+            "source": "(app A (screen Home (view (text :id \"t\" :value \"a\"))))",
+            "target": "web"
+        });
+        let second = json!({
+            "source": "(app B (screen Home (view (text :id \"t\" :value \"b\"))))",
+            "target": "web"
+        });
+        let first_signature = verify_call_signature(&first);
+
+        assert!(!verify_probe_blocked(false, 0, None, &first));
+        assert!(verify_probe_blocked(
+            false,
+            1,
+            Some(first_signature.as_str()),
+            &first
+        ));
+        assert!(!verify_probe_blocked(
+            false,
+            1,
+            Some(first_signature.as_str()),
+            &second
+        ));
+        assert!(verify_probe_blocked(
+            false,
+            MAX_VERIFY_ONLY_TURNS,
+            None,
+            &second
+        ));
+    }
+
+    #[test]
+    fn explicit_verify_request_is_never_blocked() {
+        let probe = json!({ "source": "(app A)", "target": "web" });
+        let signature = verify_call_signature(&probe);
+
+        assert!(!verify_probe_blocked(
+            true,
+            MAX_VERIFY_ONLY_TURNS,
+            Some(signature.as_str()),
+            &probe
+        ));
+    }
 }

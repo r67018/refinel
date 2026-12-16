@@ -252,29 +252,7 @@ impl StudioTextInput {
             self.placeholder = SharedString::from(placeholder.to_string());
         }
         if self.last_external != external {
-            self.last_external = external.to_string();
-            if let Some(idx) = self.pending_echoes.iter().position(|p| p == external) {
-                for _ in 0..=idx {
-                    self.pending_echoes.pop_front();
-                }
-            } else {
-                self.pending_echoes.clear();
-                if self.content.as_ref() != external {
-                    self.content = SharedString::from(external.to_string());
-                    let len = self.content.len();
-                    self.selected_range = len..len;
-                    self.selection_reversed = false;
-                    self.marked_range = None;
-                    self.preferred_x = None;
-                    if is_focused {
-                        self.scroll_follow_caret = true;
-                    } else {
-                        self.scroll_x = 0.0;
-                        self.scroll_y = 0.0;
-                        self.scroll_follow_caret = false;
-                    }
-                }
-            }
+            self.reconcile_external_value(external, is_focused);
         } else if !is_focused && self.content.as_ref() != external && self.pending_echoes.is_empty()
         {
             self.content = SharedString::from(external.to_string());
@@ -284,6 +262,45 @@ impl StudioTextInput {
             self.scroll_x = 0.0;
             self.scroll_y = 0.0;
             self.scroll_follow_caret = false;
+        }
+    }
+
+    /// Reconciles an individual external state update in delivery order so rapid
+    /// `SetState` -> `InvokeAction` cycles (e.g. typing then pressing Enter to clear)
+    /// within the same frame never skip the intermediate echo and drop the reset.
+    pub fn apply_external_value(
+        &mut self,
+        external: &str,
+        is_focused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reconcile_external_value(external, is_focused) {
+            cx.notify();
+        }
+    }
+
+    fn reconcile_external_value(&mut self, external: &str, is_focused: bool) -> bool {
+        if reconcile_echo_and_value(
+            &mut self.content,
+            &mut self.last_external,
+            &mut self.pending_echoes,
+            external,
+        ) {
+            let len = self.content.len();
+            self.selected_range = len..len;
+            self.selection_reversed = false;
+            self.marked_range = None;
+            self.preferred_x = None;
+            if is_focused && !self.content.is_empty() {
+                self.scroll_follow_caret = true;
+            } else {
+                self.scroll_x = 0.0;
+                self.scroll_y = 0.0;
+                self.scroll_follow_caret = false;
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -394,6 +411,9 @@ impl StudioTextInput {
     }
 
     fn enter(&mut self, _: &Enter, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            return;
+        }
         cx.emit(TextInputEvent::Submitted(self.content.to_string()));
         cx.notify();
     }
@@ -1687,6 +1707,29 @@ fn display_to_content_offset(content: &str, masked: bool, disp_offset: usize) ->
         .unwrap_or(content.len())
 }
 
+fn reconcile_echo_and_value(
+    content: &mut SharedString,
+    last_external: &mut String,
+    pending_echoes: &mut VecDeque<String>,
+    external: &str,
+) -> bool {
+    *last_external = external.to_string();
+    if let Some(idx) = pending_echoes.iter().position(|p| p == external) {
+        for _ in 0..=idx {
+            pending_echoes.pop_front();
+        }
+        false
+    } else {
+        pending_echoes.clear();
+        if content.as_ref() != external {
+            *content = SharedString::from(external.to_string());
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1740,5 +1783,33 @@ mod tests {
         assert_eq!(sanitize_inserted_text("a\r\nb\rc\nd", true, true), "a\nb\nc\nd");
         assert_eq!(sanitize_inserted_text("a\r\nb\nc", false, true), "a b c");
         assert_eq!(sanitize_inserted_text("a\r\nb\nc", false, false), "abc");
+    }
+
+    #[test]
+    fn reconcile_clears_focused_input_after_rapid_type_and_submit_reset() {
+        let mut content = SharedString::from("Buy groceries");
+        let mut last_external = String::new();
+        let mut pending_echoes = VecDeque::from(["Buy groceries".to_string()]);
+
+        // Echo for the user's typing matches pending_echoes and does not overwrite content.
+        assert!(!reconcile_echo_and_value(
+            &mut content,
+            &mut last_external,
+            &mut pending_echoes,
+            "Buy groceries",
+        ));
+        assert_eq!(content.as_ref(), "Buy groceries");
+        assert_eq!(last_external, "Buy groceries");
+        assert!(pending_echoes.is_empty());
+
+        // Immediate action reset back to "" clears the input even while focused.
+        assert!(reconcile_echo_and_value(
+            &mut content,
+            &mut last_external,
+            &mut pending_echoes,
+            "",
+        ));
+        assert_eq!(content.as_ref(), "");
+        assert_eq!(last_external, "");
     }
 }

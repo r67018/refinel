@@ -12,7 +12,7 @@ use refinel_server::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
@@ -76,6 +76,14 @@ impl InspectorPresentation {
     }
 }
 
+/// Panels that can share the right-hand dock behind a tab bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RightDockTab {
+    #[default]
+    Edit,
+    Chat,
+}
+
 #[derive(Debug, Clone)]
 pub struct ToastState {
     pub message: String,
@@ -122,6 +130,7 @@ pub struct StudioClientState {
     pub is_option_held: bool,
     pub presentation: InspectorPresentation,
     pub chat_presentation: InspectorPresentation,
+    pub right_dock_tab: RightDockTab,
     pub selected_node_id: Option<String>,
     pub selected_property: Option<String>,
     pub ai_request_note: String,
@@ -132,6 +141,8 @@ pub struct StudioClientState {
     pub chat_messages: Vec<ChatMessage>,
     pub chat_streaming_text: String,
     pub chat_active_tools: Vec<ToolExecutionRecord>,
+    /// Assistant message IDs whose completed work-log accordion is expanded.
+    pub chat_tool_logs_expanded: BTreeSet<u64>,
     pub chat_session_active: bool,
     pub node_ai: NodeAiSnapshot,
     pub ai_config: AiConfig,
@@ -178,7 +189,8 @@ impl StudioClientState {
             is_pinned_edit_mode: false,
             is_option_held: false,
             presentation: InspectorPresentation::Popover,
-            chat_presentation: InspectorPresentation::Popover,
+            chat_presentation: InspectorPresentation::SidePanel,
+            right_dock_tab: RightDockTab::Edit,
             selected_node_id: None,
             selected_property: None,
             ai_request_note: String::new(),
@@ -189,6 +201,7 @@ impl StudioClientState {
             chat_messages: Vec::new(),
             chat_streaming_text: String::new(),
             chat_active_tools: Vec::new(),
+            chat_tool_logs_expanded: BTreeSet::new(),
             chat_session_active: false,
             node_ai: NodeAiSnapshot::default(),
             ai_config: AiConfig::default_for_studio(),
@@ -226,6 +239,39 @@ impl StudioClientState {
 
     pub fn toggle_pinned_edit_mode(&mut self) {
         self.is_pinned_edit_mode = !self.is_pinned_edit_mode;
+    }
+
+    /// True when the chat is open in the integrated right-hand dock.
+    pub fn chat_is_docked(&self) -> bool {
+        self.chat_open && self.chat_presentation == InspectorPresentation::SidePanel
+    }
+
+    /// True when the inspector occupies the integrated right-hand dock. While the chat is
+    /// docked, the inspector shares that dock so both panels are reachable through its tabs.
+    pub fn inspector_is_docked(&self, is_comparing: bool) -> bool {
+        !is_comparing
+            && self.presentation == InspectorPresentation::SidePanel
+            && (self.selected_node_id.is_some() || self.chat_is_docked())
+    }
+
+    pub fn right_dock_is_visible(&self, is_comparing: bool) -> bool {
+        self.chat_is_docked() || self.inspector_is_docked(is_comparing)
+    }
+
+    /// Whether the right-hand dock currently needs a tab switcher.
+    pub fn right_dock_has_tabs(&self, is_comparing: bool) -> bool {
+        self.chat_is_docked() && self.inspector_is_docked(is_comparing)
+    }
+
+    pub fn active_right_dock_tab(&self, is_comparing: bool) -> Option<RightDockTab> {
+        let chat_docked = self.chat_is_docked();
+        let inspector_docked = self.inspector_is_docked(is_comparing);
+        match (chat_docked, inspector_docked) {
+            (true, true) => Some(self.right_dock_tab),
+            (true, false) => Some(RightDockTab::Chat),
+            (false, true) => Some(RightDockTab::Edit),
+            (false, false) => None,
+        }
     }
 
     pub fn select_node(
@@ -335,6 +381,15 @@ impl StudioClientState {
                 target_parent_id: self.resolve_editable_node_id(&target_parent_id),
                 index,
             },
+            RewriteOp::InsertNode {
+                target_parent_id,
+                index,
+                new_sexpr,
+            } => RewriteOp::InsertNode {
+                target_parent_id: self.resolve_editable_node_id(&target_parent_id),
+                index,
+                new_sexpr,
+            },
             other @ (RewriteOp::UpdateColorToken { .. }
             | RewriteOp::UpdateNumberToken { .. }
             | RewriteOp::ReplaceScreen { .. }) => other,
@@ -443,7 +498,15 @@ impl StudioClientState {
     }
 
     pub fn show_toast(&mut self, message: impl Into<String>) {
-        self.toast = Some(ToastState::new(message));
+        self.show_toast_with_duration(message, Duration::from_millis(2800));
+    }
+
+    pub fn show_toast_with_duration(&mut self, message: impl Into<String>, duration: Duration) {
+        self.toast = Some(ToastState {
+            message: message.into(),
+            created_at: Instant::now(),
+            duration,
+        });
     }
 
     pub fn expire_toast_if_needed(&mut self, now: Instant) {
@@ -453,11 +516,23 @@ impl StudioClientState {
     }
 
     pub fn apply_chat_snapshot(&mut self, snap: ChatSnapshot) {
+        use refinel_server::ChatRole;
+        self.chat_tool_logs_expanded.retain(|msg_id| {
+            snap.messages.iter().any(|msg| {
+                msg.id == *msg_id && msg.role == ChatRole::Assistant && !msg.tool_calls.is_empty()
+            })
+        });
         self.chat_messages = snap.messages;
         self.chat_busy = snap.busy;
         self.chat_streaming_text = snap.streaming_text;
         self.chat_active_tools = snap.active_tools;
         self.chat_session_active = snap.session_active;
+    }
+
+    pub fn toggle_chat_tool_log(&mut self, message_id: u64) {
+        if !self.chat_tool_logs_expanded.remove(&message_id) {
+            self.chat_tool_logs_expanded.insert(message_id);
+        }
     }
 
     pub fn apply_node_ai_snapshot(&mut self, snap: NodeAiSnapshot) {
@@ -674,6 +749,13 @@ impl StudioClientState {
 
     pub fn cancel_pending_debounced_commits(&mut self) {
         self.pending_debounced_commits.clear();
+    }
+
+    pub fn drain_all_debounced_commits(&mut self) -> Vec<Vec<RewriteOp>> {
+        self.pending_debounced_commits
+            .drain()
+            .map(|(_, entry)| entry.ops)
+            .collect()
     }
 
     pub fn committed_node_prop(&self, node_id: &str, prop_name: &str) -> Option<&ResolvedProp> {
@@ -1294,6 +1376,14 @@ enum BackendCommand {
         cache_key: String,
         config: AiConfig,
     },
+    FlushEdits {
+        ack: Option<std_mpsc::SyncSender<()>>,
+    },
+}
+
+enum InProcessWorkItem {
+    Message(Box<ClientMessage>),
+    Flush(std_mpsc::SyncSender<()>),
 }
 
 /// Events delivered from the backend worker to the GPUI UI thread.
@@ -1470,6 +1560,34 @@ impl StudioBackend {
                         }
                     });
 
+                    // Serialize state/edit operations on a single FIFO worker so `SetState`
+                    // followed immediately by `InvokeAction` (e.g. typing then pressing Enter)
+                    // always executes in strict send order without blocking `CapabilityResult`.
+                    let (work_tx, mut work_rx) = tokio_mpsc::unbounded_channel::<InProcessWorkItem>();
+                    let worker_session = Arc::clone(&session);
+                    let worker_event_tx = event_tx.clone();
+                    let worker_shutdown = Arc::clone(&thread_shutdown);
+                    tokio::spawn(async move {
+                        while let Some(item) = work_rx.recv().await {
+                            if worker_shutdown.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            match item {
+                                InProcessWorkItem::Message(msg) => {
+                                    dispatch_in_process_message(
+                                        &worker_session,
+                                        &worker_event_tx,
+                                        *msg,
+                                    )
+                                    .await;
+                                }
+                                InProcessWorkItem::Flush(ack) => {
+                                    let _ = ack.send(());
+                                }
+                            }
+                        }
+                    });
+
                     let latest_models_req_by_key =
                         Arc::new(std::sync::Mutex::new(HashMap::<String, u64>::new()));
                     let mut next_models_req: u64 = 0;
@@ -1478,13 +1596,20 @@ impl StudioBackend {
                             break;
                         }
                         match cmd {
-                            BackendCommand::ClientMsg(msg) => {
-                                let sess = Arc::clone(&session);
-                                let tx = event_tx.clone();
-                                tokio::spawn(async move {
-                                    dispatch_in_process_message(&sess, &tx, msg).await;
-                                });
-                            }
+                            BackendCommand::ClientMsg(msg) => match msg {
+                                ClientMessage::CapabilityResult { .. }
+                                | ClientMessage::SelectNode { .. }
+                                | ClientMessage::PreviewPatch { .. }
+                                | ClientMessage::ClearPreview
+                                | ClientMessage::SetDragLock { .. }
+                                | ClientMessage::SetMockMode { .. } => {
+                                    dispatch_in_process_message(&session, &event_tx, msg).await;
+                                }
+                                other => {
+                                    let _ =
+                                        work_tx.send(InProcessWorkItem::Message(Box::new(other)));
+                                }
+                            },
                             BackendCommand::SendChat(prompt) => {
                                 let engine = chat_engine.clone();
                                 tokio::spawn(async move {
@@ -1571,6 +1696,11 @@ impl StudioBackend {
                                         }
                                     }
                                 });
+                            }
+                            BackendCommand::FlushEdits { ack } => {
+                                if let Some(tx) = ack {
+                                    let _ = work_tx.send(InProcessWorkItem::Flush(tx));
+                                }
                             }
                         }
                     }
@@ -1728,6 +1858,12 @@ impl StudioBackend {
                                                         break;
                                                     }
                                                 }
+                                                Some(BackendCommand::FlushEdits { ack }) => {
+                                                    let _ = write.flush().await;
+                                                    if let Some(tx) = ack {
+                                                        let _ = tx.send(());
+                                                    }
+                                                }
                                                 None => return,
                                             }
                                         }
@@ -1795,6 +1931,22 @@ impl StudioBackend {
             self.mock_mode_flag.store(enabled, Ordering::Relaxed);
         }
         let _ = self.cmd_tx.send(BackendCommand::ClientMsg(msg));
+    }
+
+    /// Waits until every edit queued before this call has been processed by the backend,
+    /// so restarting the process cannot drop in-flight file writes.
+    pub fn flush_edits_blocking(&self, timeout: Duration) {
+        if !self.connected_flag.load(Ordering::Relaxed) {
+            return;
+        }
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        if self
+            .cmd_tx
+            .send(BackendCommand::FlushEdits { ack: Some(tx) })
+            .is_ok()
+        {
+            let _ = rx.recv_timeout(timeout);
+        }
     }
 
     pub fn send_chat(&self, prompt: String) {
@@ -2039,6 +2191,57 @@ mod tests {
         (text :id "title" :value (str "Count: " count) :size 42 :color :color/text)
         (text-field :id "memo_input" :placeholder "Type here" :bind memo :color :color/text)
         (button :id "inc_btn" :label "+1" :radius :radius/md :on-tap (call increment))))))"##;
+
+    #[test]
+    fn right_dock_tabs_follow_integrated_panels() {
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        assert_eq!(client.active_right_dock_tab(false), None);
+
+        client.presentation = InspectorPresentation::SidePanel;
+        assert_eq!(client.active_right_dock_tab(false), None);
+        client.selected_node_id = Some("title".to_string());
+        assert_eq!(
+            client.active_right_dock_tab(false),
+            Some(RightDockTab::Edit)
+        );
+        assert!(!client.right_dock_has_tabs(false));
+
+        client.chat_open = true;
+        client.chat_presentation = InspectorPresentation::SidePanel;
+        assert!(client.right_dock_has_tabs(false));
+        assert_eq!(
+            client.active_right_dock_tab(false),
+            Some(RightDockTab::Edit)
+        );
+        client.right_dock_tab = RightDockTab::Chat;
+        assert_eq!(
+            client.active_right_dock_tab(false),
+            Some(RightDockTab::Chat)
+        );
+
+        // Clearing the selection keeps the edit tab available while the chat is docked.
+        client.selected_node_id = None;
+        assert!(client.inspector_is_docked(false));
+        assert!(client.right_dock_has_tabs(false));
+
+        // Variant comparison hides the inspector but keeps the chat dock usable.
+        assert_eq!(
+            client.active_right_dock_tab(true),
+            Some(RightDockTab::Chat)
+        );
+        assert!(!client.right_dock_has_tabs(true));
+
+        // A floating chat leaves only the docked inspector behind.
+        client.chat_open = false;
+        client.chat_presentation = InspectorPresentation::Popover;
+        client.selected_node_id = Some("title".to_string());
+        client.right_dock_tab = RightDockTab::Chat;
+        assert_eq!(
+            client.active_right_dock_tab(false),
+            Some(RightDockTab::Edit)
+        );
+        assert!(!client.right_dock_has_tabs(false));
+    }
 
     #[test]
     fn merges_local_and_remote_preview_overrides_and_usage_counts() {
@@ -2762,5 +2965,78 @@ mod tests {
             RewriteOp::SetNodePropLiteral { node_id, prop, .. }
                 if node_id == "item_row" && prop == "width"
         ));
+    }
+
+    #[test]
+    fn in_process_backend_executes_set_state_before_immediate_invoke_action() {
+        let src = include_str!("../../../examples/tasks.rfl");
+        let session = DevSession::from_source(src.to_string(), None).expect("tasks session");
+        let ai_chat = Arc::new(AiChatEngine::new(Arc::clone(&session)));
+        let backend = StudioBackend::start(StudioLaunchMode::InProcess {
+            session,
+            ai_chat,
+            ws_url: "ws://127.0.0.1:0/ws".to_string(),
+        });
+
+        let mut client = StudioClientState::new("ws://127.0.0.1:0/ws".to_string(), true);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while client.snapshot.is_none() && Instant::now() < deadline {
+            for ev in backend.drain_events() {
+                if let BackendEvent::ServerMessage(msg) = ev {
+                    client.apply_server_message(*msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.snapshot.is_some(), "initial snapshot arrived");
+
+        // Rapidly queue SetState immediately followed by InvokeAction (mirrors typing + Enter).
+        for idx in 0..5 {
+            let title = format!("Enter Task {idx}");
+            backend.send(ClientMessage::SetState {
+                name: "draft-title".to_string(),
+                value: RuntimeValue::Str(title),
+            });
+            backend.send(ClientMessage::InvokeAction {
+                action: "submit-task".to_string(),
+                args: Vec::new(),
+            });
+        }
+
+        let wait_until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_until {
+            for ev in backend.drain_events() {
+                if let BackendEvent::ServerMessage(msg) = ev {
+                    client.apply_server_message(*msg);
+                }
+            }
+            let len = client
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.state.get("tasks"))
+                .and_then(|v| match v {
+                    RuntimeValue::List(xs) => Some(xs.len()),
+                    _ => None,
+                });
+            if len == Some(7) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let snap = client.snapshot.as_ref().expect("snapshot");
+        let tasks = match snap.state.get("tasks") {
+            Some(RuntimeValue::List(xs)) => xs,
+            other => panic!("expected tasks list, got {other:?}"),
+        };
+        assert_eq!(tasks.len(), 7, "all 5 rapid Enter submissions should append in order");
+        assert_eq!(
+            snap.state.get("draft-title"),
+            Some(&RuntimeValue::Str(String::new()))
+        );
+        assert_eq!(
+            snap.state.get("error-message"),
+            Some(&RuntimeValue::Str(String::new()))
+        );
     }
 }

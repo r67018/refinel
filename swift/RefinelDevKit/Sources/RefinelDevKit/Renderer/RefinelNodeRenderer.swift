@@ -147,19 +147,56 @@ public enum RefinelIcons {
         case "copy": return "doc.on.doc"
         case "plus": return "plus"
         case "check": return "checkmark"
-        case "trash": return "trash"
-        case "edit": return "pencil"
+        case "trash", "trash-2": return "trash"
+        case "edit", "square-pen": return "pencil"
         case "search": return "magnifyingglass"
         case "settings": return "gearshape"
-        case "close": return "xmark"
+        case "close", "x": return "xmark"
         case "arrow-right": return "arrow.right"
+        case "arrow-left": return "arrow.left"
+        case "arrow-up": return "arrow.up"
+        case "arrow-down": return "arrow.down"
         case "sparkles": return "sparkles"
-        case "refresh": return "arrow.clockwise"
+        case "refresh", "refresh-cw": return "arrow.clockwise"
         case "share": return "square.and.arrow.up"
         case "heart": return "heart"
         case "star": return "star"
         case "info": return "info.circle"
-        default: return "questionmark.square"
+        case "house", "home": return "house"
+        case "user": return "person"
+        case "users": return "person.2"
+        case "bell": return "bell"
+        case "mail": return "envelope"
+        case "calendar": return "calendar"
+        case "camera": return "camera"
+        case "image": return "photo"
+        case "download": return "arrow.down.circle"
+        case "upload": return "arrow.up.circle"
+        case "link": return "link"
+        case "lock": return "lock"
+        case "eye": return "eye"
+        case "clock": return "clock"
+        case "play": return "play.fill"
+        case "pause": return "pause.fill"
+        case "bookmark": return "bookmark"
+        case "folder": return "folder"
+        case "file": return "doc"
+        case "menu": return "line.3.horizontal"
+        case "sun": return "sun.max"
+        case "moon": return "moon"
+        case "cloud": return "cloud"
+        case "wifi": return "wifi"
+        case "battery": return "battery.100"
+        case "send": return "paperplane"
+        case "shopping-cart": return "cart"
+        case "credit-card": return "creditcard"
+        case "gift": return "gift"
+        case "trophy": return "trophy"
+        case "flag": return "flag"
+        case "map-pin": return "mappin.and.ellipse"
+        case "phone": return "phone"
+        case "smile": return "face.smiling"
+        default: return "circle"
         }
     }
 }
@@ -241,9 +278,9 @@ public struct RefinelNodeRenderer: View {
             }
         } else {
             #if os(iOS)
-            renderedBody(props: resolvedProps)
+            renderedBody(props: resolvedProps).modifier(RefinelNodeMotion(props: resolvedProps))
             #else
-            renderedBody(props: resolvedProps)
+            renderedBody(props: resolvedProps).modifier(RefinelNodeMotion(props: resolvedProps))
                 .background {
                     if allowEditing {
                         GeometryReader { proxy in
@@ -309,6 +346,7 @@ public struct RefinelNodeRenderer: View {
             let fgColor = colorValue(props["color"])
             let alignKeyword = keywordValue(props["align"])
             let paddingVal = numberValue(props["padding"])
+            let marginVal = numberValue(props["margin"])
             let widthVal = numberValue(props["width"])
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
@@ -350,6 +388,7 @@ public struct RefinelNodeRenderer: View {
             optionalLeafBox(
                 baseText,
                 padding: paddingVal,
+                margin: marginVal,
                 width: widthVal,
                 height: heightVal,
                 bg: bgColor,
@@ -379,6 +418,7 @@ public struct RefinelNodeRenderer: View {
             )
             let fgColor = colorValue(props["color"])
             let paddingVal = numberValue(props["padding"])
+            let marginVal = numberValue(props["margin"])
             let widthVal = numberValue(props["width"])
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
@@ -402,6 +442,7 @@ public struct RefinelNodeRenderer: View {
                     font: font,
                     fgColor: fgColor,
                     padding: paddingVal,
+                    margin: marginVal,
                     width: widthVal,
                     height: heightVal,
                     bgColor: bgColor,
@@ -424,10 +465,12 @@ public struct RefinelNodeRenderer: View {
             let fgColor = colorValue(props["color"])
             let alignKeyword = keywordValue(props["align"])
             let paddingVal = numberValue(props["padding"])
+            let marginVal = numberValue(props["margin"])
             let widthVal = numberValue(props["width"])
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"])
+            let submitAction = actionValue(props["on-submit"])
 
             RefinelTextFieldView(
                 nodeID: node.id,
@@ -438,6 +481,7 @@ public struct RefinelNodeRenderer: View {
                 fgColor: fgColor,
                 align: alignKeyword.map { textAlignment(from: $0) },
                 padding: paddingVal,
+                margin: marginVal,
                 width: widthVal,
                 height: heightVal,
                 bgColor: bgColor,
@@ -448,6 +492,11 @@ public struct RefinelNodeRenderer: View {
                 onSelect: { client.selectNode(node.id) },
                 onSetState: { name, value in
                     triggerSetState(name: name, value: value)
+                },
+                onSubmit: submitAction.map { action in
+                    {
+                        triggerAction(action.name, args: action.args)
+                    }
                 }
             )
             .id(node.id)
@@ -507,6 +556,7 @@ public struct RefinelNodeRenderer: View {
         props: [String: ResolvedPropValue]
     ) -> some View {
         let paddingVal = numberValue(props["padding"]) ?? 0
+        let marginVal = numberValue(props["margin"]) ?? 0
         let widthVal = numberValue(props["width"])
         let heightVal = numberValue(props["height"])
         let bgColor = colorValue(props["bg"])
@@ -522,8 +572,15 @@ public struct RefinelNodeRenderer: View {
                 backgrounded
             }
         }
+        let spaced = Group {
+            if marginVal > 0 {
+                decorated.padding(marginVal)
+            } else {
+                decorated
+            }
+        }
 
-        decorated
+        spaced
             .refinelEditSelection(
                 nodeID: node.id,
                 cornerRadius: radiusVal,
@@ -556,6 +613,7 @@ public struct RefinelNodeRenderer: View {
     private func optionalLeafBox<Content: View>(
         _ content: Content,
         padding: CGFloat?,
+        margin: CGFloat?,
         width: CGFloat?,
         height: CGFloat?,
         bg: Color?,
@@ -585,10 +643,17 @@ public struct RefinelNodeRenderer: View {
                 step2
             }
         }
-        if let radius {
-            step3.clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        let clipped = Group {
+            if let radius {
+                step3.clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            } else {
+                step3
+            }
+        }
+        if let margin, margin > 0 {
+            clipped.padding(margin)
         } else {
-            step3
+            clipped
         }
     }
 
@@ -599,6 +664,7 @@ public struct RefinelNodeRenderer: View {
         font: Font,
         fgColor: Color?,
         padding: CGFloat?,
+        margin: CGFloat?,
         width: CGFloat?,
         height: CGFloat?,
         bgColor: Color?,
@@ -653,6 +719,7 @@ public struct RefinelNodeRenderer: View {
         framed
             .background(bgColor ?? Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .padding(margin ?? 0)
             .refinelEditSelection(
                 nodeID: node.id,
                 cornerRadius: radius,
@@ -782,6 +849,7 @@ private struct RefinelTextFieldView: View {
     let fgColor: Color?
     let align: TextAlignment?
     let padding: CGFloat?
+    let margin: CGFloat?
     let width: CGFloat?
     let height: CGFloat?
     let bgColor: Color?
@@ -791,6 +859,7 @@ private struct RefinelTextFieldView: View {
     let isSelected: Bool
     let onSelect: () -> Void
     let onSetState: (String, RuntimeValue) -> Void
+    let onSubmit: (() -> Void)?
 
     @State private var localText: String
     @State private var pendingEchoValues: [String] = []
@@ -805,6 +874,7 @@ private struct RefinelTextFieldView: View {
         fgColor: Color?,
         align: TextAlignment?,
         padding: CGFloat?,
+        margin: CGFloat?,
         width: CGFloat?,
         height: CGFloat?,
         bgColor: Color?,
@@ -813,7 +883,8 @@ private struct RefinelTextFieldView: View {
         isEditMode: Bool,
         isSelected: Bool,
         onSelect: @escaping () -> Void,
-        onSetState: @escaping (String, RuntimeValue) -> Void
+        onSetState: @escaping (String, RuntimeValue) -> Void,
+        onSubmit: (() -> Void)?
     ) {
         self.nodeID = nodeID
         self.placeholder = placeholder
@@ -823,6 +894,7 @@ private struct RefinelTextFieldView: View {
         self.fgColor = fgColor
         self.align = align
         self.padding = padding
+        self.margin = margin
         self.width = width
         self.height = height
         self.bgColor = bgColor
@@ -832,6 +904,7 @@ private struct RefinelTextFieldView: View {
         self.isSelected = isSelected
         self.onSelect = onSelect
         self.onSetState = onSetState
+        self.onSubmit = onSubmit
         _localText = State(initialValue: externalValue)
     }
 
@@ -867,6 +940,11 @@ private struct RefinelTextFieldView: View {
                     .focused($isFocused)
             }
         }
+        .onSubmit {
+            if !isEditMode {
+                onSubmit?()
+            }
+        }
         #if !os(iOS)
         let effectiveField = baseField.allowsHitTesting(!isEditMode)
         #else
@@ -899,8 +977,15 @@ private struct RefinelTextFieldView: View {
                 backgrounded
             }
         }
+        let spaced = Group {
+            if let margin, margin > 0 {
+                clipped.padding(margin)
+            } else {
+                clipped
+            }
+        }
 
-        clipped
+        spaced
             #if !os(iOS)
             .overlay {
                 if isEditMode {
@@ -1071,3 +1156,75 @@ private struct EditSelectionModifier: ViewModifier {
     }
 }
 #endif
+
+
+/// Drives live preview motion with the same keyframe timeline, per-segment cubic-bezier easing,
+/// delay, and loop semantics as the reference runtime.
+struct RefinelNodeMotion: ViewModifier {
+    let spec: RefinelAnimationSpec?
+    @State private var startDate = Date()
+    @State private var startedSpec: RefinelAnimationSpec?
+    @State private var isFinished = false
+    @State private var finishTask: Task<Void, Never>?
+
+    init(props: [String: ResolvedPropValue]) {
+        self.spec = RefinelAnimationSpec(resolvedProps: props)
+    }
+
+    func body(content: Content) -> some View {
+        Group {
+            if let spec {
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isFinished)) { context in
+                    let frame = frame(for: spec, at: context.date)
+                    content
+                        .opacity(frame.opacity)
+                        .offset(x: CGFloat(frame.translateX), y: CGFloat(frame.translateY))
+                }
+            } else {
+                content
+            }
+        }
+        .onAppear { restart(for: spec) }
+        .onChange(of: spec) { _, newSpec in restart(for: newSpec) }
+        .onDisappear {
+            finishTask?.cancel()
+            finishTask = nil
+        }
+    }
+
+    private func frame(for spec: RefinelAnimationSpec, at date: Date) -> RefinelAnimationFrame {
+        let elapsedMs: Double
+        if startedSpec == spec {
+            elapsedMs = isFinished
+                ? spec.delayMs + max(spec.durationMs, 1.0)
+                : max(0.0, date.timeIntervalSince(startDate) * 1000.0)
+        } else {
+            elapsedMs = 0.0
+        }
+        return spec.evaluate(elapsedMs: elapsedMs)
+    }
+
+    private func restart(for spec: RefinelAnimationSpec?) {
+        finishTask?.cancel()
+        finishTask = nil
+        guard let spec else {
+            startedSpec = nil
+            isFinished = false
+            return
+        }
+        startedSpec = spec
+        startDate = Date()
+        isFinished = false
+        guard spec.loopMode == .once else { return }
+        let totalMs = spec.delayMs + max(spec.durationMs, 1.0)
+        guard totalMs.isFinite, totalMs > 0 else { return }
+        // Cap at a duration whose nanosecond representation fits safely in UInt64.
+        let clampedMs = min(totalMs, Double(UInt64.max / 2_000_000))
+        let nanoseconds = UInt64(clampedMs * 1_000_000.0)
+        finishTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled else { return }
+            isFinished = true
+        }
+    }
+}

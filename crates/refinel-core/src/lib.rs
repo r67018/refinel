@@ -1,4 +1,6 @@
+pub mod animation;
 pub mod ast;
+pub mod icons;
 pub mod rewrite;
 pub mod runtime;
 pub mod sexpr;
@@ -6,24 +8,34 @@ pub mod span;
 pub mod target;
 pub mod verify;
 
+pub use animation::{
+    AnimationEasing, AnimationFrame, AnimationKeyframe, AnimationLoop, AnimationPreset,
+    AnimationSpec, CUSTOM_ANIMATE_KEYWORD, CubicBezier, MAX_KEYFRAMES, MAX_OFFSET_PX, format_decimal,
+    format_keyframes, parse_keyframes,
+};
 pub use ast::{
     App, BUILTIN_PURE_FUNCTIONS, EnumDecl, EnumVariant, FnDecl, FnParam, ForLoop, FunctionScope,
     ParseError, RecordDecl, RecordField, is_builtin_pure_fn, parse_app,
+};
+pub use icons::{
+    IconEntry, IconShape, canonical_icon_name, expand_icon_path, is_known_icon, known_icons,
+    lookup_icon, normalize_icon_name, search_icons,
 };
 pub use rewrite::{RewriteError, RewriteOp, apply_and_verify, apply_rewrites};
 pub use runtime::{
     CapabilityCallRecord, CapabilityHost, ColorPair, ColorTokenSnapshot, MockCapabilityHost,
     NodePatch, NumberTokenSnapshot, PropProvenance, RenderDiff, RenderNode, ResolvedProp,
     ResolvedPropValue, Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue, TokensSnapshot,
-    compute_token_usage_counts, eval_pure_function,
+    compute_token_usage_counts, eval_pure_function, http_invalid_url_result, http_ok_result,
+    http_request_failed_result,
 };
 pub use sexpr::{SExpr, SExprKind, parse_sexpr};
 pub use span::{LineCol, Span, span_to_line_col};
 pub use target::{CompileError, CompiledBundle, CompilerRegistry, TargetCompiler, TargetId};
 pub use verify::{
     CapabilitySignature, Diagnostic, Severity, VerifyReport, capability_supported_on,
-    expr_contains_any_capability, expr_contains_async_capability, infer_expr_type, is_known_icon,
-    known_capabilities, known_icons, lookup_capability, stmt_contains_any_capability,
+    expr_contains_any_capability, expr_contains_async_capability, infer_expr_type,
+    known_capabilities, lookup_capability, stmt_contains_any_capability,
     stmt_contains_async_capability, verify_app, verify_app_for_target, verify_source,
     verify_source_for_target,
 };

@@ -1,4 +1,4 @@
-use crate::backend::InspectorPresentation;
+use crate::backend::{InspectorPresentation, RightDockTab};
 use crate::theme::ColorSchemePreference;
 use refinel_core::{RewriteOp, RuntimeValue};
 use serde_json::Value;
@@ -8,6 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum TestStep {
     WaitConnected {
         timeout_ms: u64,
@@ -37,6 +38,22 @@ pub enum TestStep {
         node_id: String,
         alt: bool,
     },
+    SimulateClickPoint {
+        x: f64,
+        y: f64,
+    },
+    SimulateDragPoint {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+    },
+    SimulateSpacingHandle {
+        kind: String,
+        mode: String,
+        dx: f64,
+        dy: f64,
+    },
     FocusInspectorInput {
         key: String,
     },
@@ -45,7 +62,29 @@ pub enum TestStep {
         is_edit_mode: Option<bool>,
         selected_node_id: Option<Option<String>>,
         count: Option<i64>,
+        tasks_len: Option<usize>,
+        draft_title: Option<String>,
+        error_message: Option<String>,
+        input_target: Option<String>,
+        input_text: Option<String>,
+        window_width: Option<f32>,
+        window_height: Option<f32>,
+        toast: Option<String>,
+        animation_paused: Option<bool>,
+        motion_keyframe_count: Option<usize>,
+        motion_selected_keyframe: Option<usize>,
+        motion_animate: Option<Option<String>>,
+        motion_keyframes: Option<String>,
+        motion_easing: Option<String>,
     },
+    AssertNodeSize {
+        node_id: String,
+        width: Option<f32>,
+        height: Option<f32>,
+        tolerance: f32,
+    },
+    SimulateEnterKey,
+    RestartStudio,
     SetTheme {
         pref: ColorSchemePreference,
     },
@@ -64,6 +103,9 @@ pub enum TestStep {
     ExpandFontMenu {
         open: bool,
     },
+    ExpandIconMenu {
+        open: bool,
+    },
     SimulateScrollFontDrawer {
         target: String,
         delta_y: f32,
@@ -79,12 +121,35 @@ pub enum TestStep {
     ScrollInspector {
         offset_y: f32,
     },
+    MotionSelectKeyframe {
+        index: usize,
+    },
+    MotionAddKeyframe,
+    MotionRemoveKeyframe,
+    MotionConvertCustom,
+    MotionSetCurve {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    },
+    MotionTogglePause,
+    MotionReplay,
     OpenContextMenu {
         node_id: String,
     },
     CloseContextMenu,
     SetChatOpen {
         open: bool,
+    },
+    SetChatPresentation {
+        presentation: InspectorPresentation,
+    },
+    SetRightDockTab {
+        tab: RightDockTab,
+    },
+    ScrollChat {
+        offset_y: f32,
     },
     SetAiSettingsOpen {
         open: bool,
@@ -378,6 +443,48 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .to_string(),
                 alt: item.get("alt").and_then(Value::as_bool).unwrap_or(false),
             },
+            "simulate_click_point" => TestStep::SimulateClickPoint {
+                x: item
+                    .get("x")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "simulate_click_point missing 'x'".to_string())?,
+                y: item
+                    .get("y")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "simulate_click_point missing 'y'".to_string())?,
+            },
+            "simulate_drag_point" => TestStep::SimulateDragPoint {
+                x1: item
+                    .get("x1")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "simulate_drag_point missing 'x1'".to_string())?,
+                y1: item
+                    .get("y1")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "simulate_drag_point missing 'y1'".to_string())?,
+                x2: item
+                    .get("x2")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "simulate_drag_point missing 'x2'".to_string())?,
+                y2: item
+                    .get("y2")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "simulate_drag_point missing 'y2'".to_string())?,
+            },
+            "simulate_spacing_handle" => TestStep::SimulateSpacingHandle {
+                kind: item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("padding")
+                    .to_string(),
+                mode: item
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("hover")
+                    .to_string(),
+                dx: item.get("dx").and_then(Value::as_f64).unwrap_or(0.0),
+                dy: item.get("dy").and_then(Value::as_f64).unwrap_or(0.0),
+            },
             "focus_inspector_input" => TestStep::FocusInspectorInput {
                 key: item
                     .get("key")
@@ -392,7 +499,71 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .get("selected_node_id")
                     .map(|v| v.as_str().map(ToOwned::to_owned)),
                 count: item.get("count").and_then(Value::as_i64),
+                tasks_len: item
+                    .get("tasks_len")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+                draft_title: item
+                    .get("draft_title")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                error_message: item
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                input_target: item
+                    .get("input_target")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                input_text: item
+                    .get("input_text")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                window_width: item
+                    .get("window_width")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32),
+                window_height: item
+                    .get("window_height")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32),
+                toast: item
+                    .get("toast")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                animation_paused: item.get("animation_paused").and_then(Value::as_bool),
+                motion_keyframe_count: item
+                    .get("motion_keyframe_count")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+                motion_selected_keyframe: item
+                    .get("motion_selected_keyframe")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+                motion_animate: item
+                    .get("motion_animate")
+                    .map(|v| v.as_str().map(ToOwned::to_owned)),
+                motion_keyframes: item
+                    .get("motion_keyframes")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                motion_easing: item
+                    .get("motion_easing")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
             },
+            "assert_node_size" => TestStep::AssertNodeSize {
+                node_id: item
+                    .get("node_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "assert_node_size missing 'node_id'".to_string())?
+                    .to_string(),
+                width: item.get("width").and_then(Value::as_f64).map(|v| v as f32),
+                height: item.get("height").and_then(Value::as_f64).map(|v| v as f32),
+                tolerance: item.get("tolerance").and_then(Value::as_f64).unwrap_or(0.5) as f32,
+            },
+            "simulate_enter_key" => TestStep::SimulateEnterKey,
+            "restart_studio" => TestStep::RestartStudio,
             "set_theme" => {
                 let mode = item.get("mode").and_then(Value::as_str).unwrap_or("dark");
                 let pref = match mode {
@@ -430,6 +601,9 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .unwrap_or("color")
                     .to_string(),
             },
+            "expand_icon_menu" => TestStep::ExpandIconMenu {
+                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
             "expand_font_menu" => TestStep::ExpandFontMenu {
                 open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
             },
@@ -464,6 +638,24 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
             "scroll_inspector" => TestStep::ScrollInspector {
                 offset_y: item.get("offset_y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
             },
+            "select_motion_keyframe" => TestStep::MotionSelectKeyframe {
+                index: item
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "select_motion_keyframe missing 'index'".to_string())?
+                    as usize,
+            },
+            "add_motion_keyframe" => TestStep::MotionAddKeyframe,
+            "remove_motion_keyframe" => TestStep::MotionRemoveKeyframe,
+            "convert_motion_to_custom" => TestStep::MotionConvertCustom,
+            "set_motion_curve" => TestStep::MotionSetCurve {
+                x1: item.get("x1").and_then(Value::as_f64).unwrap_or(0.33) as f32,
+                y1: item.get("y1").and_then(Value::as_f64).unwrap_or(1.0) as f32,
+                x2: item.get("x2").and_then(Value::as_f64).unwrap_or(0.68) as f32,
+                y2: item.get("y2").and_then(Value::as_f64).unwrap_or(1.0) as f32,
+            },
+            "toggle_animation_pause" => TestStep::MotionTogglePause,
+            "replay_animation" => TestStep::MotionReplay,
             "open_context_menu" => TestStep::OpenContextMenu {
                 node_id: item
                     .get("node_id")
@@ -474,6 +666,32 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
             "close_context_menu" => TestStep::CloseContextMenu,
             "set_chat_open" => TestStep::SetChatOpen {
                 open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "set_chat_presentation" => {
+                let mode = item
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("popover");
+                let presentation = match mode {
+                    "side_panel" | "sidepanel" => InspectorPresentation::SidePanel,
+                    _ => InspectorPresentation::Popover,
+                };
+                TestStep::SetChatPresentation { presentation }
+            }
+            "set_right_dock_tab" => {
+                let tab = match item.get("tab").and_then(Value::as_str) {
+                    Some("edit") => RightDockTab::Edit,
+                    Some("chat") => RightDockTab::Chat,
+                    other => {
+                        return Err(format!(
+                            "set_right_dock_tab invalid 'tab': {other:?} (expected 'edit' or 'chat')"
+                        ));
+                    }
+                };
+                TestStep::SetRightDockTab { tab }
+            }
+            "scroll_chat" => TestStep::ScrollChat {
+                offset_y: item.get("offset_y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
             },
             "set_ai_settings_open" => TestStep::SetAiSettingsOpen {
                 open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
@@ -561,6 +779,9 @@ mod tests {
             {"action": "assert_font_drawer_scroll", "min_font_scroll_y": 100.0, "max_inspector_scroll_y": 0.5},
             {"action": "open_context_menu", "node_id": "inc_btn"},
             {"action": "set_chat_open", "open": true},
+            {"action": "set_chat_presentation", "mode": "side_panel"},
+            {"action": "set_right_dock_tab", "tab": "edit"},
+            {"action": "scroll_chat", "offset_y": 120.0},
             {"action": "set_ai_settings_open", "open": false},
             {"action": "set_input_text", "target": "chat", "text": "折り返しテスト", "focus": true},
             {"action": "send_chat", "prompt": "2案比較して"},
@@ -570,10 +791,19 @@ mod tests {
             {"action": "simulate_click_node", "node_id": "title", "alt": true},
             {"action": "focus_inspector_input", "key": "num:title:size"},
             {"action": "simulate_modifiers", "alt": false},
-            {"action": "assert_state", "is_option_held": false, "is_edit_mode": false, "selected_node_id": "title"},
+            {"action": "simulate_enter_key"},
+            {"action": "assert_state", "is_option_held": false, "is_edit_mode": false, "selected_node_id": "title", "tasks_len": 3, "draft_title": "", "input_target": "tf:main:task_input", "input_text": ""},
+            {"action": "assert_node_size", "node_id": "task_delete_btn#2", "width": 36.0, "height": 36.0},
+            {"action": "select_motion_keyframe", "index": 1},
+            {"action": "add_motion_keyframe"},
+            {"action": "set_motion_curve", "x1": 0.2, "y1": 0.9, "x2": 0.1, "y2": 1.0},
+            {"action": "toggle_animation_pause"},
+            {"action": "simulate_click_point", "x": 700.0, "y": 400.0},
+            {"action": "simulate_drag_point", "x1": 700.0, "y1": 400.0, "x2": 720.0, "y2": 420.0},
+            {"action": "assert_state", "animation_paused": true, "motion_animate": null, "motion_keyframe_count": 2, "motion_selected_keyframe": 1, "motion_keyframes": "0% opacity=0; 100% opacity=100", "motion_easing": "0.2 0.9 0.1 1"},
             {"action": "exit"}
         ]"#;
         let steps = parse_script(json).expect("valid script");
-        assert_eq!(steps.len(), 23);
+        assert_eq!(steps.len(), 35);
     }
 }

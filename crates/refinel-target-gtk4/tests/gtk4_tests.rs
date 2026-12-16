@@ -228,11 +228,14 @@ fn maps_abstract_icons_to_lucide_icon_helper() {
     let bundle = compile_gtk4(&app).expect("gtk4 icon compilation should succeed");
     let home = &bundle.files["home.rs"];
 
-    assert!(home.contains("fn build_lucide_icon("));
-    assert!(home.contains("\"lucide-copy\""));
+    assert!(bundle.files["icons_data.rs"].contains("pub fn build_lucide_icon("));
+    assert!(
+        bundle.files["icons_data.rs"].contains("\"lucide-copy\"")
+            || bundle.files["icons_data.rs"].contains("copy")
+    );
     assert!(home.contains("build_lucide_icon(\"copy\", 16)"));
     assert!(home.contains("build_lucide_icon(\"check\", 16)"));
-    assert!(home.contains("gtk4::gdk::Texture::from_bytes"));
+    assert!(bundle.files["icons_data.rs"].contains("gtk4::gdk::Texture::from_bytes"));
 }
 
 const PURE_LOGIC_APP_RFL: &str = r##"(app TaskBoardApp
@@ -802,6 +805,7 @@ impl Entry {
     pub fn new() -> Self { Self }
     pub fn set_placeholder_text(&self, _: Option<&str>) {}
     pub fn set_alignment(&self, _: f32) {}
+    pub fn connect_activate<F: Fn(&Entry) + 'static>(&self, _: F) {}
 }
 impl Stack {
     pub fn new() -> Self { Self }
@@ -1049,6 +1053,7 @@ impl Entry {
     pub fn new() -> Self { Self }
     pub fn set_placeholder_text(&self, _: Option<&str>) {}
     pub fn set_alignment(&self, _: f32) {}
+    pub fn connect_activate<F: Fn(&Entry) + 'static>(&self, _: F) {}
 }
 impl Stack {
     pub fn new() -> Self { Self }
@@ -1120,6 +1125,9 @@ pub mod glib {
     }
     if bundle.files.contains_key("logic.rs") {
         lib_rs.push_str("pub mod logic;\n");
+    }
+    if bundle.files.contains_key("icons_data.rs") {
+        lib_rs.push_str("pub mod icons_data;\n");
     }
     for m in screen_mods {
         lib_rs.push_str(&format!("pub mod {m};\n"));
@@ -1255,12 +1263,22 @@ fn compiles_for_loops_keyed_unkeyed_nested_if_and_buttons_to_gtk4() {
 
     let screen = &bundle.files["list_screen.rs"];
     // Parent orientation & spacing inherited by `for` containers
-    assert!(screen.contains("let for_box_item_list = gtk4::Box::new(gtk4::Orientation::Vertical, 8);"));
-    assert!(screen.contains("let for_box_plain_chips = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);"));
-    assert!(screen.contains("let for_box_tag_list = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);"));
+    assert!(
+        screen.contains("let for_box_item_list = gtk4::Box::new(gtk4::Orientation::Vertical, 8);")
+    );
+    assert!(
+        screen.contains(
+            "let for_box_plain_chips = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);"
+        )
+    );
+    assert!(
+        screen.contains("let for_box_tag_list = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);")
+    );
 
     // sync_ui_slot pattern emitted for dynamic row button handlers
-    assert!(screen.contains("let sync_ui_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));"));
+    assert!(screen.contains(
+        "let sync_ui_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));"
+    ));
     assert!(screen.contains("*sync_ui_slot.borrow_mut() = Some(Rc::clone(&sync_ui));"));
 
     // Clearing and rebuilding dynamic rows, keyed & unkeyed enumeration, nested keys
@@ -1280,7 +1298,9 @@ fn compiles_for_loops_keyed_unkeyed_nested_if_and_buttons_to_gtk4() {
     assert!(screen.contains("action_copy_tag(Rc::clone(&state), sync_ui, arg_0.clone());"));
 
     // `if` inside `for` builds dynamic gtk4::Widget via upcast
-    assert!(screen.contains("let if_branch_row_state_badge: gtk4::Widget = if item.clone().done {"));
+    assert!(
+        screen.contains("let if_branch_row_state_badge: gtk4::Widget = if item.clone().done {")
+    );
 
     // CounterApp stays 100% unchanged without sync_ui_slot or first_child clearing
     let counter_app = parse_app(COUNTER_RFL).expect("counter parses");
@@ -1304,7 +1324,9 @@ fn tasks_example_with_for_list_compiles_cleanly_with_rustc_deny_warnings() {
     assert!(css.contains(".refinel-node-task-title {"));
 
     let home = &bundle.files["home.rs"];
-    assert!(home.contains("let for_box_task_list = gtk4::Box::new(gtk4::Orientation::Vertical, 8);"));
+    assert!(
+        home.contains("let for_box_task_list = gtk4::Box::new(gtk4::Orientation::Vertical, 8);")
+    );
     assert!(home.contains("let sync_ui_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>>"));
     assert!(home.contains("action_toggle_item(&state, &sync_ui, arg_0);"));
 
@@ -1403,4 +1425,219 @@ fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
     assert!(home.contains("box_card.set_size_request(388, 120);"));
 
     assert_gtk4_bundle_compiles_with_rustc("root_full_viewport", &bundle, &["home"]);
+}
+
+#[test]
+fn text_field_on_submit_emits_gtk4_connect_activate_and_compiles() {
+    let source = r##"
+(app SubmitApp
+  (capabilities (use clipboard/copy))
+  (record Row (id :int) (label :string))
+  (screen Home
+    (state draft :string "")
+    (state rows (list Row) [(Row :id 1 :label "Alpha")])
+    (action submit-task []
+      (set! draft ""))
+    (action copy-row [id :int]
+      (do (await (clipboard/copy (str id)))
+          (set! draft "")))
+    (view
+      (vstack :id "root"
+        (text-field :id "task_input" :placeholder "Add task" :bind draft
+                    :on-submit (call submit-task))
+        (for :id "row_list" [row rows] :key (. row id)
+          (text-field :id "row_input" :bind draft
+                      :on-submit (call copy-row (. row id))))))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_gtk4(&app).expect("compile_gtk4 succeeds");
+    let home = &bundle.files["home.rs"];
+
+    assert!(home.contains("entry_task_input.connect_activate(move |_| {"));
+    assert!(home.contains("action_submit_task(&state, &sync_ui);"));
+    assert!(home.contains("entry_row_input.connect_activate(move |_| {"));
+    assert!(home.contains("action_copy_row(Rc::clone(&state), sync_ui, arg_0);"));
+
+    assert_gtk4_bundle_compiles_with_rustc("text_field_on_submit", &bundle, &["home"]);
+}
+
+fn gtk_css_rule<'a>(css: &'a str, selector: &str) -> &'a str {
+    let start = css
+        .find(selector)
+        .unwrap_or_else(|| panic!("missing CSS rule for {selector}"));
+    let end = css[start..].find('}').expect("rule closing brace") + start;
+    &css[start..=end]
+}
+
+fn gtk_css_value(rule: &str, property: &str) -> String {
+    let needle = format!("{property}: ");
+    let start = rule
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing declaration {property} in rule:\n{rule}"))
+        + needle.len();
+    let end = rule[start..].find(';').expect("declaration semicolon") + start;
+    rule[start..end].to_string()
+}
+
+#[test]
+fn compiles_preset_and_custom_keyframe_animations_to_gtk4_css() {
+    let source = r##"(app GtkMotionApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (record Row
+    (id :int)
+    (label :string))
+  (screen Home
+    (state count :int 0)
+    (state rows (list Row) [(Row :id 1 :label "Alpha")])
+    (action bump []
+      (set! count (+ count 1)))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (text :id "heading" :value "Hello" :color :color/text
+              :animate :fade-in :duration 350 :delay 50 :easing :ease-out :loop :once)
+        (button :id "cta" :label (str "Go " count) :on-tap (call bump)
+                :animate :pulse :duration 1200 :loop :infinite)
+        (text :id "notice" :value "Notice" :color :color/text
+              :animate :slide-up :delay 40 :easing :spring)
+        (box :id "custom_card"
+             :animate :custom :duration 600 :delay 80 :easing "0.33 1 0.68 1" :loop :alternate
+             :keyframes "0% opacity=0 y=18; 60% opacity=100 y=-4; 100% opacity=100 y=0"
+          (text :id "card_title" :value "Card" :color :color/text))
+        (text :id "shared_motion" :value "Echo" :color :color/text
+              :animate :custom :duration 420 :easing "0.33 1 0.68 1"
+              :keyframes "0% opacity=0 y=18; 60% opacity=100 y=-4; 100% opacity=100 y=0")
+        (for :id "row_list" [row rows] :key (. row id)
+          (button :id "row_btn" :label (. row label) :on-tap (call bump)
+                  :animate :custom :duration 240 :easing "0.2 0.8 0.2 1" :loop :infinite
+                  :keyframes "0% x=-12 opacity=40; 100% x=0 opacity=100"))))))
+"##;
+    let app = parse_app(source).expect("gtk motion app parses");
+    let bundle = compile_gtk4(&app).expect("compile_gtk4 succeeds for custom animations");
+    let css = &bundle.files["style.css"];
+
+    // Preset keyframes come from core: opacity plus translate X/Y, not layout margins.
+    assert!(css.contains(
+        "@keyframes refinel-fade-in { 0% { opacity: 0; transform: translate(0px, 0px); } 100% { opacity: 1; transform: translate(0px, 0px); } }"
+    ));
+    assert!(css.contains(
+        "@keyframes refinel-slide-up { 0% { opacity: 0; transform: translate(0px, 18px); } 100% { opacity: 1; transform: translate(0px, 0px); } }"
+    ));
+    assert!(css.contains(
+        "@keyframes refinel-slide-down { 0% { opacity: 0; transform: translate(0px, -18px); } 100% { opacity: 1; transform: translate(0px, 0px); } }"
+    ));
+    assert!(css.contains(
+        "@keyframes refinel-pulse { 0% { opacity: 1; transform: translate(0px, 0px); } 50% { opacity: 0.55; transform: translate(0px, 0px); } 100% { opacity: 1; transform: translate(0px, 0px); } }"
+    ));
+    assert!(css.contains(
+        "@keyframes refinel-float { 0% { opacity: 1; transform: translate(0px, 0px); } 50% { opacity: 1; transform: translate(0px, -6px); } 100% { opacity: 1; transform: translate(0px, 0px); } }"
+    ));
+    assert!(css.contains(
+        "@keyframes refinel-bounce { 0% { opacity: 1; transform: translate(0px, 0px); } 50% { opacity: 0.88; transform: translate(0px, -10px); } 100% { opacity: 1; transform: translate(0px, 0px); } }"
+    ));
+    assert!(css.contains(
+        "@keyframes refinel-shake { 0% { opacity: 1; transform: translate(0px, 0px); } 25% { opacity: 1; transform: translate(-6px, 0px); } 75% { opacity: 1; transform: translate(6px, 0px); } 100% { opacity: 1; transform: translate(0px, 0px); } }"
+    ));
+    assert!(!css.contains("margin-top: 18px"));
+    assert!(!css.contains("margin-left: -6px"));
+
+    // Identical custom timelines share one @keyframes definition.
+    assert_eq!(css.matches("@keyframes refinel-kf-").count(), 2);
+
+    // Static per-node rules carry duration, delay, loop, fill and easing from core.
+    let heading_rule = gtk_css_rule(css, ".refinel-node-heading {");
+    assert_eq!(
+        gtk_css_value(heading_rule, "animation-name"),
+        "refinel-fade-in"
+    );
+    assert_eq!(gtk_css_value(heading_rule, "animation-duration"), "350ms");
+    assert_eq!(gtk_css_value(heading_rule, "animation-delay"), "50ms");
+    assert_eq!(
+        gtk_css_value(heading_rule, "animation-timing-function"),
+        "cubic-bezier(0.33, 1, 0.68, 1)"
+    );
+    assert_eq!(
+        gtk_css_value(heading_rule, "animation-iteration-count"),
+        "1"
+    );
+    assert_eq!(gtk_css_value(heading_rule, "animation-fill-mode"), "both");
+
+    let cta_rule = gtk_css_rule(css, ".refinel-node-cta {");
+    assert_eq!(gtk_css_value(cta_rule, "animation-name"), "refinel-pulse");
+    assert_eq!(gtk_css_value(cta_rule, "animation-duration"), "1200ms");
+    assert_eq!(gtk_css_value(cta_rule, "animation-delay"), "0ms");
+    assert_eq!(
+        gtk_css_value(cta_rule, "animation-timing-function"),
+        "cubic-bezier(0.33, 1, 0.68, 1)"
+    );
+    assert_eq!(
+        gtk_css_value(cta_rule, "animation-iteration-count"),
+        "infinite"
+    );
+    assert_eq!(gtk_css_value(cta_rule, "animation-fill-mode"), "both");
+
+    let notice_rule = gtk_css_rule(css, ".refinel-node-notice {");
+    assert_eq!(
+        gtk_css_value(notice_rule, "animation-name"),
+        "refinel-slide-up"
+    );
+    assert_eq!(gtk_css_value(notice_rule, "animation-delay"), "40ms");
+    assert_eq!(
+        gtk_css_value(notice_rule, "animation-timing-function"),
+        "cubic-bezier(0.34, 1.56, 0.64, 1)"
+    );
+    assert_eq!(gtk_css_value(notice_rule, "animation-fill-mode"), "both");
+
+    let card_rule = gtk_css_rule(css, ".refinel-node-custom-card {");
+    let custom_name = gtk_css_value(card_rule, "animation-name");
+    assert!(
+        custom_name.starts_with("refinel-kf-"),
+        "unexpected custom keyframes name: {custom_name}"
+    );
+    assert_eq!(gtk_css_value(card_rule, "animation-duration"), "600ms");
+    assert_eq!(gtk_css_value(card_rule, "animation-delay"), "80ms");
+    assert_eq!(
+        gtk_css_value(card_rule, "animation-timing-function"),
+        "cubic-bezier(0.33, 1, 0.68, 1)"
+    );
+    assert_eq!(
+        gtk_css_value(card_rule, "animation-iteration-count"),
+        "infinite"
+    );
+    assert_eq!(gtk_css_value(card_rule, "animation-fill-mode"), "both");
+    assert_eq!(gtk_css_value(card_rule, "animation-direction"), "alternate");
+    assert!(css.contains(&format!(
+        "@keyframes {custom_name} {{ 0% {{ opacity: 0; transform: translate(0px, 18px); }} 60% {{ opacity: 1; transform: translate(0px, -4px); }} 100% {{ opacity: 1; transform: translate(0px, 0px); }} }}"
+    )));
+
+    let shared_rule = gtk_css_rule(css, ".refinel-node-shared-motion {");
+    assert_eq!(gtk_css_value(shared_rule, "animation-name"), custom_name);
+    assert_eq!(gtk_css_value(shared_rule, "animation-duration"), "420ms");
+    assert_eq!(gtk_css_value(shared_rule, "animation-iteration-count"), "1");
+    assert_eq!(gtk_css_value(shared_rule, "animation-fill-mode"), "both");
+    assert!(!shared_rule.contains("animation-direction"));
+
+    // Loop body nodes are styled through their generated class rule as widgets are rebuilt.
+    let row_rule = gtk_css_rule(css, ".refinel-node-row-btn {");
+    let row_name = gtk_css_value(row_rule, "animation-name");
+    assert!(row_name.starts_with("refinel-kf-"));
+    assert_ne!(row_name, custom_name);
+    assert_eq!(gtk_css_value(row_rule, "animation-duration"), "240ms");
+    assert_eq!(gtk_css_value(row_rule, "animation-delay"), "0ms");
+    assert_eq!(
+        gtk_css_value(row_rule, "animation-timing-function"),
+        "cubic-bezier(0.2, 0.8, 0.2, 1)"
+    );
+    assert_eq!(
+        gtk_css_value(row_rule, "animation-iteration-count"),
+        "infinite"
+    );
+    assert_eq!(gtk_css_value(row_rule, "animation-fill-mode"), "both");
+    assert!(css.contains(&format!(
+        "@keyframes {row_name} {{ 0% {{ opacity: 0.4; transform: translate(-12px, 0px); }} 100% {{ opacity: 1; transform: translate(0px, 0px); }} }}"
+    )));
+
+    assert_gtk4_bundle_compiles_with_rustc("animations", &bundle, &["home"]);
 }

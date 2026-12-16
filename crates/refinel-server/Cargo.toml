@@ -19,6 +19,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 keyring.workspace = true
+reqwest.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { workspace = true, features = ["apple-native"] }

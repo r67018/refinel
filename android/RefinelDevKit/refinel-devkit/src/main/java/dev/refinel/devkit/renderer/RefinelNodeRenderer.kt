@@ -17,7 +17,45 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.DateRange
+import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.AccessTime
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.WbSunny
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.BatteryFull
+import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.ShoppingCart
+import androidx.compose.material.icons.rounded.CreditCard
+import androidx.compose.material.icons.rounded.CardGiftcard
+import androidx.compose.material.icons.rounded.EmojiEvents
+import androidx.compose.material.icons.rounded.Flag
+import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.Phone
+import androidx.compose.material.icons.rounded.Face
+import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -52,6 +90,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -109,6 +148,45 @@ object RefinelIcons {
         "heart" -> Icons.Rounded.Favorite
         "star" -> Icons.Rounded.Star
         "info" -> Icons.Rounded.Info
+        "house", "home" -> Icons.Rounded.Home
+        "user" -> Icons.Rounded.Person
+        "bell" -> Icons.Rounded.Notifications
+        "mail" -> Icons.Rounded.Email
+        "calendar" -> Icons.Rounded.DateRange
+        "camera" -> Icons.Rounded.PhotoCamera
+        "image" -> Icons.Rounded.Image
+        "download" -> Icons.Rounded.Download
+        "upload" -> Icons.Rounded.Upload
+        "link" -> Icons.Rounded.Link
+        "lock" -> Icons.Rounded.Lock
+        "eye" -> Icons.Rounded.Visibility
+        "clock" -> Icons.Rounded.AccessTime
+        "play" -> Icons.Rounded.PlayArrow
+        "pause" -> Icons.Rounded.Pause
+        "bookmark" -> Icons.Rounded.Bookmark
+        "folder" -> Icons.Rounded.Folder
+        "file" -> Icons.Rounded.InsertDriveFile
+        "menu" -> Icons.Rounded.Menu
+        "sun" -> Icons.Rounded.WbSunny
+        "moon" -> Icons.Rounded.DarkMode
+        "cloud" -> Icons.Rounded.Cloud
+        "wifi" -> Icons.Rounded.Wifi
+        "battery" -> Icons.Rounded.BatteryFull
+        "send" -> Icons.Rounded.Send
+        "shopping-cart" -> Icons.Rounded.ShoppingCart
+        "credit-card" -> Icons.Rounded.CreditCard
+        "gift" -> Icons.Rounded.CardGiftcard
+        "trophy" -> Icons.Rounded.EmojiEvents
+        "flag" -> Icons.Rounded.Flag
+        "map-pin" -> Icons.Rounded.LocationOn
+        "phone" -> Icons.Rounded.Phone
+        "smile" -> Icons.Rounded.Face
+        "arrow-left" -> Icons.Rounded.ArrowBack
+        "arrow-up" -> Icons.Rounded.ArrowUpward
+        "arrow-down" -> Icons.Rounded.ArrowDownward
+        "square-pen" -> Icons.Rounded.Edit
+        "x" -> Icons.Rounded.Close
+        "refresh-cw" -> Icons.Rounded.Refresh
         else -> Icons.Rounded.Info
     }
 }
@@ -359,9 +437,11 @@ fun RefinelNodeRenderer(
             val radius = radiusNum.dp
             val bg = colorValue(props["bg"], isDark)
             val paddingVal = numberValue(props["padding"])
+            val marginVal = numberValue(props["margin"]) ?: 0.0
             val action = actionValue(props["on-tap"])
 
             var modifier = Modifier
+                .refinelMotion(props)
                 .applySizeModifiers(props, isRoot)
                 .clip(RoundedCornerShape(radius))
             if (bg != null) {
@@ -385,6 +465,9 @@ fun RefinelNodeRenderer(
                 modifier.padding(10.dp)
             } else {
                 modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+            }
+            if (marginVal > 0.0) {
+                modifier = modifier.padding(marginVal.dp)
             }
             modifier = modifier.testTag(node.id)
 
@@ -435,6 +518,7 @@ fun RefinelNodeRenderer(
             val fontFamily = RefinelTypography.fontFamily(props["font"])
             val fg = colorValue(props["color"], isDark) ?: defaultForeground
             val alignKw = keywordValue(props["align"])
+            val submitAction = actionValue(props["on-submit"])
 
             RefinelTextFieldNode(
                 nodeId = node.id,
@@ -458,6 +542,9 @@ fun RefinelNodeRenderer(
                     color = fg.copy(alpha = 0.5f),
                 ),
                 onSetState = onSetState,
+                onSubmit = submitAction?.let { action ->
+                    { onInvokeAction(action.name, action.args) }
+                },
             )
         }
 
@@ -518,6 +605,7 @@ private fun RefinelTextFieldNode(
     textStyle: TextStyle,
     placeholderStyle: TextStyle,
     onSetState: (String, RuntimeValue) -> Unit,
+    onSubmit: (() -> Unit)? = null,
 ) {
     var localText by remember(nodeId, stateName) { mutableStateOf(externalValue) }
     val pendingEchoes = remember(nodeId, stateName) { mutableStateListOf<String>() }
@@ -558,6 +646,8 @@ private fun RefinelTextFieldNode(
             }
         },
         singleLine = true,
+        keyboardOptions = if (onSubmit != null) KeyboardOptions(imeAction = ImeAction.Done) else KeyboardOptions.Default,
+        keyboardActions = if (onSubmit != null) KeyboardActions(onDone = { onSubmit() }) else KeyboardActions.Default,
         textStyle = textStyle,
         cursorBrush = SolidColor(textStyle.color),
         modifier = fieldModifier,
@@ -587,6 +677,7 @@ private fun Modifier.applySizeModifiers(
     }
 }
 
+@Composable
 private fun buildContainerModifier(
     props: Map<String, ResolvedPropValue>,
     isRoot: Boolean,
@@ -594,7 +685,7 @@ private fun buildContainerModifier(
     nodeId: String,
 ): Modifier {
     val radius = numberValue(props["radius"])
-    var modifier = Modifier.applySizeModifiers(props, isRoot)
+    var modifier = Modifier.refinelMotion(props).applySizeModifiers(props, isRoot)
     if (radius != null) {
         modifier = modifier.clip(RoundedCornerShape(radius.dp))
     }
@@ -607,9 +698,14 @@ private fun buildContainerModifier(
     }
     val padding = (numberValue(props["padding"]) ?: 0.0).dp
     modifier = modifier.padding(padding)
+    val marginVal = numberValue(props["margin"])
+    if (marginVal != null && marginVal > 0.0) {
+        modifier = modifier.padding(marginVal.dp)
+    }
     return modifier.testTag(nodeId)
 }
 
+@Composable
 private fun buildLeafModifier(
     props: Map<String, ResolvedPropValue>,
     isRoot: Boolean,
@@ -620,7 +716,7 @@ private fun buildLeafModifier(
     alwaysClip: Boolean,
 ): Modifier {
     val radius = numberValue(props["radius"])
-    var modifier = Modifier.applySizeModifiers(props, isRoot)
+    var modifier = Modifier.refinelMotion(props).applySizeModifiers(props, isRoot)
     when {
         radius != null -> modifier = modifier.clip(RoundedCornerShape(radius.dp))
         alwaysClip -> modifier = modifier.clip(RoundedCornerShape(0.dp))
@@ -638,6 +734,10 @@ private fun buildLeafModifier(
         defaultHorizontalPadding != null && defaultVerticalPadding != null ->
             modifier.padding(horizontal = defaultHorizontalPadding, vertical = defaultVerticalPadding)
         else -> modifier
+    }
+    val marginVal = numberValue(props["margin"])
+    if (marginVal != null && marginVal > 0.0) {
+        modifier = modifier.padding(marginVal.dp)
     }
     return modifier.testTag(nodeId)
 }

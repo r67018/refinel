@@ -1,5 +1,26 @@
 use gpui::{Bounds, Hsla, PathBuilder, Pixels, Point, Window, canvas, point, prelude::*, px};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
+use std::rc::Rc;
+
+thread_local! {
+    static EXPANDED_ICON_PATHS: RefCell<HashMap<String, Rc<Vec<Vec<f32>>>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn expanded_icon_paths(name: &str, d: &str) -> Rc<Vec<Vec<f32>>> {
+    EXPANDED_ICON_PATHS.with(|cache| {
+        if let Some(found) = cache.borrow().get(name) {
+            return Rc::clone(found);
+        }
+        let parsed = Rc::new(refinel_core::expand_icon_path(d));
+        cache
+            .borrow_mut()
+            .insert(name.to_string(), Rc::clone(&parsed));
+        parsed
+    })
+}
 
 /// Lucide-style 24x24 normalized vector icons painted directly via GPUI `PathBuilder` + `canvas()`.
 /// Zero bundled Apple/SF icon assets; covers all Studio UI icons AND all 15 Refinel `:icon/<name>` icons.
@@ -19,6 +40,8 @@ pub enum Icon {
     CloseX,
     Sparkles,
     ArrowUp,
+    Play,
+    Pause,
     StopSquare,
     Check,
     Plus,
@@ -44,7 +67,7 @@ pub enum Icon {
     Palette,
     Spacing,
     Dimensions,
-    // Abstract Refinel `:icon/<name>` icons
+    // Abstract Refinel `:icon/<name>` icons (legacy enum kept for chrome compatibility)
     Copy,
     Search,
     Settings,
@@ -57,7 +80,7 @@ pub enum Icon {
     Info,
 }
 
-pub const ABSTRACT_ICON_NAMES: &[&str] = &[
+pub const LEGACY_ABSTRACT_ICON_NAMES: &[&str] = &[
     "copy",
     "plus",
     "check",
@@ -74,6 +97,19 @@ pub const ABSTRACT_ICON_NAMES: &[&str] = &[
     "star",
     "info",
 ];
+
+pub fn abstract_icon_names() -> &'static [&'static str] {
+    refinel_core::known_icons()
+}
+
+/// All icons can be rendered from the bundled Lucide catalog, including every legacy name.
+pub fn icon_for_name(name: &str) -> Option<Icon> {
+    if let Some(icon) = refinel_core::canonical_icon_name(name) {
+        // Map to a compatible enum variant only when useful; generic painting uses the catalog.
+        let _ = icon;
+    }
+    Icon::from_abstract_name(name)
+}
 
 impl Icon {
     pub fn for_node_kind(kind: &str) -> Self {
@@ -131,6 +167,180 @@ pub fn lucide_icon(icon: Icon, size: f32, color: Hsla) -> impl IntoElement {
 }
 
 pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: Icon, color: Hsla) {
+    // Chrome icons without a Lucide catalog equivalent keep their hand-tuned geometry.
+    if icon.is_chrome_only() {
+        paint_builtin_chrome_icon(window, bounds, icon, color);
+        return;
+    }
+    if let Some(catalog_name) = icon.catalog_name()
+        && paint_catalog_icon(window, bounds, catalog_name, color)
+    {
+        return;
+    }
+    paint_builtin_chrome_icon(window, bounds, icon, color);
+}
+
+impl Icon {
+    fn catalog_name(self) -> Option<&'static str> {
+        match self {
+            Self::Edit => Some("square-pen"),
+            Self::Play => Some("play"),
+            Self::Pause => Some("pause"),
+            Self::CloseX => Some("x"),
+            Self::Sparkles => Some("sparkles"),
+            Self::Check => Some("check"),
+            Self::Plus => Some("plus"),
+            Self::Trash => Some("trash"),
+            Self::Copy => Some("copy"),
+            Self::Search => Some("search"),
+            Self::Settings => Some("settings"),
+            Self::ArrowRight => Some("arrow-right"),
+            Self::Refresh | Self::RotateCcw => Some("refresh-cw"),
+            Self::Share => Some("share"),
+            Self::Heart => Some("heart"),
+            Self::Star => Some("star"),
+            Self::Info => Some("info"),
+            _ => None,
+        }
+    }
+
+    fn is_chrome_only(self) -> bool {
+        matches!(
+            self,
+            Self::Pointer
+                | Self::Undo
+                | Self::Redo
+                | Self::Sun
+                | Self::Moon
+                | Self::AutoTheme
+                | Self::SidebarLeft
+                | Self::SidebarRight
+                | Self::FloatPanel
+                | Self::ArrowUp
+                | Self::StopSquare
+                | Self::Columns
+                | Self::OsCube
+                | Self::MockFlask
+                | Self::CodeAction
+                | Self::Wifi
+                | Self::Lock
+                | Self::ChevronUpDown
+                | Self::ChevronRight
+                | Self::ChevronDown
+                | Self::NodeVStack
+                | Self::NodeHStack
+                | Self::NodeBox
+                | Self::NodeText
+                | Self::NodeButton
+                | Self::NodeTextField
+                | Self::NodeIf
+                | Self::NodeFor
+                | Self::Palette
+                | Self::Spacing
+                | Self::Dimensions
+        )
+    }
+}
+
+/// Renders any bundled Lucide icon by canonical name (or alias), falling back gracefully when unknown.
+pub fn catalog_icon(name: &str, size: f32, color: Hsla) -> impl IntoElement {
+    let owned = name.to_string();
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            if !paint_catalog_icon(window, bounds, &owned, color) {
+                // Last-resort info glyph so malformed names never render blank.
+                let _ = paint_catalog_icon(window, bounds, "info", color);
+            }
+        },
+    )
+    .w(px(size))
+    .h(px(size))
+    .flex_shrink_0()
+}
+
+/// Paints a Lucide catalog icon into `bounds`; returns false when the icon name is unknown.
+pub fn paint_catalog_icon(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    name: &str,
+    color: Hsla,
+) -> bool {
+    let Some(entry) = refinel_core::lookup_icon(name) else {
+        return false;
+    };
+    let bw = f32::from(bounds.size.width);
+    let bh = f32::from(bounds.size.height);
+    let size = bw.min(bh).max(2.0);
+    let ox = f32::from(bounds.origin.x) + (bw - size) * 0.5;
+    let oy = f32::from(bounds.origin.y) + (bh - size) * 0.5;
+    let stroke_w = (size * 0.0833).clamp(1.0, 2.2);
+    let map_x = |x: f32| ox + (x / 24.0) * size;
+    let map_y = |y: f32| oy + (y / 24.0) * size;
+    for (path_index, path) in entry.paths.iter().enumerate() {
+        let cache_key = format!("{}#{path_index}", entry.name);
+        let cmds = expanded_icon_paths(&cache_key, &path.d);
+        let mut stroke_builder = PathBuilder::stroke(px(stroke_w));
+        let mut fill_builder = PathBuilder::fill();
+        let mut any = false;
+        for cmd in cmds.iter() {
+            let op = cmd[0] as u8 as char;
+            match op {
+                'M' => {
+                    let pt = point(px(map_x(cmd[1])), px(map_y(cmd[2])));
+                    if path.filled {
+                        fill_builder.move_to(pt);
+                    } else {
+                        stroke_builder.move_to(pt);
+                    }
+                    any = true;
+                }
+                'L' => {
+                    let pt = point(px(map_x(cmd[1])), px(map_y(cmd[2])));
+                    if path.filled {
+                        fill_builder.line_to(pt);
+                    } else {
+                        stroke_builder.line_to(pt);
+                    }
+                    any = true;
+                }
+                'C' => {
+                    let c1 = point(px(map_x(cmd[1])), px(map_y(cmd[2])));
+                    let c2 = point(px(map_x(cmd[3])), px(map_y(cmd[4])));
+                    let to = point(px(map_x(cmd[5])), px(map_y(cmd[6])));
+                    if path.filled {
+                        fill_builder.cubic_bezier_to(to, c1, c2);
+                    } else {
+                        stroke_builder.cubic_bezier_to(to, c1, c2);
+                    }
+                    any = true;
+                }
+                'Z' => {
+                    if path.filled {
+                        fill_builder.close();
+                    } else {
+                        stroke_builder.close();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !any {
+            continue;
+        }
+        let builder = if path.filled {
+            fill_builder
+        } else {
+            stroke_builder
+        };
+        if let Ok(built) = builder.build() {
+            window.paint_path(built, color);
+        }
+    }
+    true
+}
+
+fn paint_builtin_chrome_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: Icon, color: Hsla) {
     let bw = f32::from(bounds.size.width);
     let bh = f32::from(bounds.size.height);
     let size = bw.min(bh).max(6.0);
@@ -368,11 +578,7 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: Icon, color
         }
         Icon::ArrowUp => {
             paint_stroke(window, &[p(12.0, 19.0), p(12.0, 5.5)], false);
-            paint_stroke(
-                window,
-                &[p(6.5, 11.0), p(12.0, 5.5), p(17.5, 11.0)],
-                false,
-            );
+            paint_stroke(window, &[p(6.5, 11.0), p(12.0, 5.5), p(17.5, 11.0)], false);
         }
         Icon::StopSquare => {
             let (x0, y0, x1, y1, r) = (6.8_f32, 6.8_f32, 17.2_f32, 17.2_f32, 2.2_f32);
@@ -600,11 +806,7 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: Icon, color
         }
         Icon::ArrowRight => {
             paint_stroke(window, &[p(5.0, 12.0), p(19.0, 12.0)], false);
-            paint_stroke(
-                window,
-                &[p(13.0, 6.0), p(19.0, 12.0), p(13.0, 18.0)],
-                false,
-            );
+            paint_stroke(window, &[p(13.0, 6.0), p(19.0, 12.0), p(13.0, 18.0)], false);
         }
         Icon::Refresh => {
             let (arc, head) = circular_arrow_geometry(true);
@@ -625,12 +827,7 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: Icon, color
             paint_stroke(window, &[p(8.0, 7.8), p(12.0, 3.8), p(16.0, 7.8)], false);
             paint_stroke(
                 window,
-                &[
-                    p(5.0, 12.5),
-                    p(5.0, 19.5),
-                    p(19.0, 19.5),
-                    p(19.0, 12.5),
-                ],
+                &[p(5.0, 12.5), p(5.0, 19.5), p(19.0, 19.5), p(19.0, 12.5)],
                 false,
             );
         }
@@ -657,6 +854,7 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: Icon, color
             paint_stroke(window, &[p(12.0, 11.2), p(12.0, 16.5)], false);
             paint_circle_fill(window, 12.0, 8.0, 1.0);
         }
+        Icon::Play | Icon::Pause => {}
     }
 }
 
@@ -693,7 +891,7 @@ mod tests {
 
     #[test]
     fn maps_all_abstract_icon_names() {
-        for name in ABSTRACT_ICON_NAMES {
+        for name in LEGACY_ABSTRACT_ICON_NAMES {
             assert!(
                 Icon::from_abstract_name(name).is_some(),
                 "missing icon mapping for {name}"
