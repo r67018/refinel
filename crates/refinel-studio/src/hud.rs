@@ -1,4 +1,4 @@
-use crate::backend::{ConnectionState, StudioClientState};
+use crate::backend::{ConnectionState, InspectorPresentation, RightDockTab, StudioClientState};
 use crate::icons::{Icon, lucide_icon};
 use crate::motion::{MotionStore, SpringSpec};
 use crate::theme::ResolvedTheme;
@@ -13,6 +13,7 @@ pub struct HudCallbacks {
     pub on_redo: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_cycle_theme: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_mock: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_toggle_edit_panel: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_chat: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
@@ -182,6 +183,22 @@ pub fn render_floating_hud(
         move |window, cx| on_mock(window, cx),
     ));
 
+    // Edit panel toggle: opens the docked `要素 / スタイル / テーマ` editor even without a selection.
+    let edit_panel_active = !is_comparing
+        && client.presentation == InspectorPresentation::SidePanel
+        && client.right_dock_tab == RightDockTab::Edit
+        && client.inspector_is_docked(false);
+    let on_edit_panel = Rc::clone(&callbacks.on_toggle_edit_panel);
+    pill = pill.child(widgets::icon_circle_button(
+        "hud_edit_panel",
+        Icon::Edit,
+        icon_btn_size,
+        edit_panel_active,
+        !is_comparing,
+        theme,
+        move |window, cx| on_edit_panel(window, cx),
+    ));
+
     // In-App AI Chat toggle pill (`AI` + sparkles icon)
     let on_chat = Rc::clone(&callbacks.on_toggle_chat);
     let chat_active = client.chat_open;
@@ -218,19 +235,21 @@ pub fn render_floating_hud(
             cx.stop_propagation();
             on_chat(window, cx);
         })
-        .child(lucide_icon(Icon::Sparkles, if compact { 11.5 } else { 12.0 }, chat_fg));
+        .child(lucide_icon(
+            Icon::Sparkles,
+            if compact { 11.5 } else { 12.0 },
+            chat_fg,
+        ));
     if ultra_compact {
         ai_btn = ai_btn.w(px(icon_btn_size));
     } else {
-        ai_btn = ai_btn
-            .px(px(if compact { 7.0 } else { 9.0 }))
-            .child(
-                div()
-                    .text_size(px(if compact { 10.5 } else { 11.0 }))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(chat_fg)
-                    .child("AI"),
-            );
+        ai_btn = ai_btn.px(px(if compact { 7.0 } else { 9.0 })).child(
+            div()
+                .text_size(px(if compact { 10.5 } else { 11.0 }))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(chat_fg)
+                .child("AI"),
+        );
     }
     pill = pill.child(ai_btn);
 

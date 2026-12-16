@@ -1,5 +1,5 @@
-use refinel_core::ResolvedPropValue;
 use gpui::{FontWeight, SharedString};
+use refinel_core::ResolvedPropValue;
 use std::collections::HashSet;
 
 /// Curated cross-platform custom font families shown in the Inspector custom font picker.
@@ -28,6 +28,18 @@ pub enum RefinelWeight {
 }
 
 impl RefinelWeight {
+    pub const ALL: [Self; 9] = [
+        Self::UltraLight,
+        Self::Thin,
+        Self::Light,
+        Self::Regular,
+        Self::Medium,
+        Self::Semibold,
+        Self::Bold,
+        Self::Heavy,
+        Self::Black,
+    ];
+
     pub const PRIMARY_SIX: [Self; 6] = [
         Self::Light,
         Self::Regular,
@@ -138,7 +150,12 @@ pub fn mono_font_family(available: &HashSet<String>) -> SharedString {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        for candidate in ["JetBrains Mono", "Consolas", "DejaVu Sans Mono", "monospace"] {
+        for candidate in [
+            "JetBrains Mono",
+            "Consolas",
+            "DejaVu Sans Mono",
+            "monospace",
+        ] {
             if available.contains(candidate) {
                 return SharedString::from(candidate);
             }
@@ -303,7 +320,8 @@ impl FontCatalog {
     /// When `query` is empty or matches `active_custom`, returns the full browse list with curated
     /// fonts first; otherwise filters across every installed font and ranks exact/prefix matches first.
     pub fn filter_choices(&self, query: &str, active_custom: Option<&str>) -> Vec<String> {
-        let mut all: Vec<String> = Vec::with_capacity(CURATED_CUSTOM_FONTS.len() + self.sorted_public.len());
+        let mut all: Vec<String> =
+            Vec::with_capacity(CURATED_CUSTOM_FONTS.len() + self.sorted_public.len());
         let mut seen_lower: HashSet<String> =
             HashSet::with_capacity(CURATED_CUSTOM_FONTS.len() + self.sorted_public.len());
 
@@ -400,7 +418,10 @@ mod tests {
             "Zapfino".to_string(),
         ]);
 
-        assert_eq!(catalog.find_exact("times new roman"), Some("Times New Roman"));
+        assert_eq!(
+            catalog.find_exact("times new roman"),
+            Some("Times New Roman")
+        );
         assert_eq!(catalog.find_exact("times"), None);
 
         // Browse mode when query equals currently active font shows full list, not just 1 item.

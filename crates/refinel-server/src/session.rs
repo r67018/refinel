@@ -472,7 +472,13 @@ impl DevSession {
 
     pub async fn resync_state(
         &self,
-    ) -> (RuntimeSnapshot, String, bool, bool, Option<Vec<VariantSnapshot>>) {
+    ) -> (
+        RuntimeSnapshot,
+        String,
+        bool,
+        bool,
+        Option<Vec<VariantSnapshot>>,
+    ) {
         let doc = self.doc.lock().await;
         (
             doc.runtime.snapshot(),
@@ -654,8 +660,10 @@ impl DevSession {
         let revision = diff.revision;
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
+        let source = doc.source.clone();
         let _ = self.tx.send(ServerMessage::Diff {
             diff: diff.clone(),
+            source: Some(source),
             can_undo,
             can_redo,
         });
@@ -856,6 +864,7 @@ impl DevSession {
         let can_redo = doc.can_redo();
         let _ = self.tx.send(ServerMessage::Diff {
             diff: diff.clone(),
+            source: None,
             can_undo,
             can_redo,
         });
@@ -875,6 +884,7 @@ impl DevSession {
         let can_redo = doc.can_redo();
         let _ = self.tx.send(ServerMessage::Diff {
             diff: diff.clone(),
+            source: None,
             can_undo,
             can_redo,
         });
@@ -1293,8 +1303,7 @@ impl DevSession {
     ) -> Result<VerifyReport, SessionError> {
         let target_id = match target {
             Some(ref raw) => Some(
-                TargetId::parse(raw)
-                    .ok_or_else(|| SessionError::UnsupportedTarget(raw.clone()))?,
+                TargetId::parse(raw).ok_or_else(|| SessionError::UnsupportedTarget(raw.clone()))?,
             ),
             None => None,
         };
@@ -1548,7 +1557,9 @@ pub struct ClientGuard {
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
-        self.session.connected_clients.fetch_sub(1, Ordering::SeqCst);
+        self.session
+            .connected_clients
+            .fetch_sub(1, Ordering::SeqCst);
     }
 }
 

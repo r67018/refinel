@@ -100,11 +100,21 @@ pub enum TestStep {
     SelectNode {
         node_id: Option<String>,
     },
+    SelectEditPane {
+        pane: String,
+    },
+    SelectStyle {
+        style: String,
+    },
     SelectCategory {
         category: String,
     },
     ExpandColorPicker {
         prop: String,
+    },
+    ExpandThemeColor {
+        token: String,
+        mode: String,
     },
     ExpandFontMenu {
         open: bool,
@@ -391,7 +401,10 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
             .ok_or_else(|| "step missing 'action'".to_string())?;
         let step = match action {
             "wait_connected" => TestStep::WaitConnected {
-                timeout_ms: item.get("timeout_ms").and_then(Value::as_u64).unwrap_or(8000),
+                timeout_ms: item
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(8000),
             },
             "resize_window" => TestStep::ResizeWindow {
                 width: item.get("width").and_then(Value::as_f64).unwrap_or(920.0) as f32,
@@ -606,7 +619,24 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                 TestStep::SetPresentation { presentation }
             }
             "select_node" => TestStep::SelectNode {
-                node_id: item.get("node_id").and_then(Value::as_str).map(ToOwned::to_owned),
+                node_id: item
+                    .get("node_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            },
+            "select_edit_pane" => TestStep::SelectEditPane {
+                pane: item
+                    .get("pane")
+                    .and_then(Value::as_str)
+                    .unwrap_or("element")
+                    .to_string(),
+            },
+            "select_style" => TestStep::SelectStyle {
+                style: item
+                    .get("style")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
             },
             "select_category" => TestStep::SelectCategory {
                 category: item
@@ -622,6 +652,18 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .unwrap_or("color")
                     .to_string(),
             },
+            "expand_theme_color" => TestStep::ExpandThemeColor {
+                token: item
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "expand_theme_color missing 'token'".to_string())?
+                    .to_string(),
+                mode: item
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("light")
+                    .to_string(),
+            },
             "expand_icon_menu" => TestStep::ExpandIconMenu {
                 open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
             },
@@ -635,7 +677,10 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .unwrap_or("font_drawer")
                     .to_string(),
                 delta_y: item.get("delta_y").and_then(Value::as_f64).unwrap_or(-40.0) as f32,
-                y_fraction: item.get("y_fraction").and_then(Value::as_f64).unwrap_or(0.5) as f32,
+                y_fraction: item
+                    .get("y_fraction")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.5) as f32,
                 steps: item.get("steps").and_then(Value::as_u64).unwrap_or(1) as usize,
             },
             "assert_font_drawer_scroll" => TestStep::AssertFontDrawerScroll {
@@ -738,7 +783,10 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .to_string(),
             },
             "wait_chat_idle" => TestStep::WaitChatIdle {
-                timeout_ms: item.get("timeout_ms").and_then(Value::as_u64).unwrap_or(8000),
+                timeout_ms: item
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(8000),
             },
             "wait_settled" => TestStep::WaitSettled {
                 min_frames: item.get("min_frames").and_then(Value::as_u64).unwrap_or(15) as u32,
@@ -746,7 +794,10 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
             },
             "wait_variants" => TestStep::WaitVariants {
                 active: item.get("active").and_then(Value::as_bool).unwrap_or(true),
-                timeout_ms: item.get("timeout_ms").and_then(Value::as_u64).unwrap_or(8000),
+                timeout_ms: item
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(8000),
             },
             "capture_sck" => TestStep::CaptureSck {
                 capture_bin: item
@@ -771,7 +822,10 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                         .and_then(Value::as_str)
                         .ok_or_else(|| "signal_and_wait missing 'continue_file'".to_string())?,
                 ),
-                timeout_ms: item.get("timeout_ms").and_then(Value::as_u64).unwrap_or(15000),
+                timeout_ms: item
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(15000),
             },
             "exit" => TestStep::Exit,
             other => return Err(format!("unknown action '{other}'")),

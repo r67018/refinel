@@ -55,6 +55,8 @@ pub enum ServerMessage {
     },
     Diff {
         diff: RenderDiff,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
         #[serde(default)]
         can_undo: bool,
         #[serde(default)]
