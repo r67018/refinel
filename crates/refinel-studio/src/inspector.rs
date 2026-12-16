@@ -5446,8 +5446,10 @@ fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
 fn keyword_display_label(keyword: &str) -> &str {
     match keyword.to_ascii_lowercase().as_str() {
         "leading" => "左揃え",
+        "left" => "左揃え",
         "center" => "中央",
         "trailing" => "右揃え",
+        "right" => "右揃え",
         "top" => "上揃え",
         "bottom" => "下揃え",
         "once" => "1回",
@@ -5489,9 +5491,7 @@ fn slider_range(prop_name: &str) -> (f64, f64) {
 
 fn align_options(kind: &str) -> &'static [&'static str] {
     match kind {
-        "vstack" | "text" | "text-field" => &["leading", "center", "trailing"],
-        "hstack" => &["top", "center", "bottom"],
-        "box" => &[
+        "vstack" | "hstack" | "box" => &[
             "center",
             "leading",
             "trailing",
@@ -5502,6 +5502,7 @@ fn align_options(kind: &str) -> &'static [&'static str] {
             "bottom-leading",
             "bottom-trailing",
         ],
+        "text" | "text-field" => &["leading", "center", "trailing"],
         _ => &["center"],
     }
 }
@@ -5761,6 +5762,25 @@ mod tests {
         );
         assert_eq!(keyword_display_label("leading"), "左揃え");
         assert_eq!(keyword_display_label("top-trailing"), "右上");
+    }
+
+    #[test]
+    fn stack_align_options_cover_main_and_cross_axes() {
+        let expected = [
+            "center",
+            "leading",
+            "trailing",
+            "top",
+            "bottom",
+            "top-leading",
+            "top-trailing",
+            "bottom-leading",
+            "bottom-trailing",
+        ];
+        assert_eq!(align_options("vstack"), expected);
+        assert_eq!(align_options("hstack"), expected);
+        assert_eq!(align_options("box"), expected);
+        assert_eq!(align_options("text"), ["leading", "center", "trailing"]);
     }
 
     #[test]

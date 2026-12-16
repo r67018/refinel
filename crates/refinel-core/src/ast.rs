@@ -851,6 +851,75 @@ pub enum ViewKind {
     For,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AxisAlign {
+    Start,
+    Center,
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AlignAnchor {
+    pub horizontal: AxisAlign,
+    pub vertical: AxisAlign,
+}
+
+impl AlignAnchor {
+    pub const CENTER: Self = Self {
+        horizontal: AxisAlign::Center,
+        vertical: AxisAlign::Center,
+    };
+
+    pub const fn new(horizontal: AxisAlign, vertical: AxisAlign) -> Self {
+        Self {
+            horizontal,
+            vertical,
+        }
+    }
+
+    pub fn from_keyword(keyword: Option<&str>) -> Self {
+        let Some(raw) = keyword else {
+            return Self::CENTER;
+        };
+        match raw.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
+            "leading" | "left" => Self::new(AxisAlign::Start, AxisAlign::Center),
+            "trailing" | "right" => Self::new(AxisAlign::End, AxisAlign::Center),
+            "top" => Self::new(AxisAlign::Center, AxisAlign::Start),
+            "bottom" => Self::new(AxisAlign::Center, AxisAlign::End),
+            "top-leading" | "left-top" => Self::new(AxisAlign::Start, AxisAlign::Start),
+            "top-trailing" | "right-top" => Self::new(AxisAlign::End, AxisAlign::Start),
+            "bottom-leading" | "left-bottom" => Self::new(AxisAlign::Start, AxisAlign::End),
+            "bottom-trailing" | "right-bottom" => Self::new(AxisAlign::End, AxisAlign::End),
+            _ => Self::CENTER,
+        }
+    }
+
+    pub const fn is_center(self) -> bool {
+        matches!(self.horizontal, AxisAlign::Center) && matches!(self.vertical, AxisAlign::Center)
+    }
+
+    pub const fn swap_axes(self) -> Self {
+        Self {
+            horizontal: self.vertical,
+            vertical: self.horizontal,
+        }
+    }
+
+    pub const fn keyword(self) -> &'static str {
+        match (self.horizontal, self.vertical) {
+            (AxisAlign::Start, AxisAlign::Center) => "leading",
+            (AxisAlign::End, AxisAlign::Center) => "trailing",
+            (AxisAlign::Center, AxisAlign::Start) => "top",
+            (AxisAlign::Center, AxisAlign::End) => "bottom",
+            (AxisAlign::Start, AxisAlign::Start) => "top-leading",
+            (AxisAlign::End, AxisAlign::Start) => "top-trailing",
+            (AxisAlign::Start, AxisAlign::End) => "bottom-leading",
+            (AxisAlign::End, AxisAlign::End) => "bottom-trailing",
+            _ => "center",
+        }
+    }
+}
+
 impl ViewKind {
     pub fn as_str(&self) -> &'static str {
         match self {

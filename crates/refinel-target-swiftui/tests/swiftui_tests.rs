@@ -618,12 +618,49 @@ fn compile_swiftui_maps_fill_to_infinite_frame_axes() {
     assert!(home.contains(".frame(maxWidth: .infinity)"));
     assert!(home.contains(".frame(maxHeight: .infinity)"));
     assert!(home.contains(".frame(maxWidth: .infinity, maxHeight: .infinity)"));
-    assert!(home.contains(".frame(width: 120, maxHeight: .infinity)"));
-    assert!(home.contains(".frame(maxWidth: .infinity, height: 80)"));
+    assert!(home.contains(".frame(minWidth: 120, maxWidth: 120, maxHeight: .infinity)"));
+    assert!(home.contains(".frame(maxWidth: .infinity, minHeight: 80, maxHeight: 80)"));
     assert!(!home.contains("width: :fill"));
     assert!(!home.contains("height: :fill"));
 
     swiftc_typecheck_bundle(&bundle.files, "fill_frames");
+}
+
+#[test]
+fn compile_swiftui_maps_stack_main_and_cross_axis_alignment() {
+    let source = r##"
+(app AlignApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#000000")
+    (color :surface :light "#F1F5F9" :dark "#1E293B"))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg :height :fill :align :bottom-trailing
+        (hstack :id "header" :width :fill :align :leading
+          (text :id "logo" :value "Brand"))
+        (hstack :id "banner" :width :fill :height 48 :align :trailing
+          (text :id "banner_text" :value "Banner"))
+        (vstack :id "panel" :width 200 :height 120 :align :bottom)
+        (box :id "card" :width 120 :height 80 :align :leading)))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
+    let home = &bundle.files["HomeView.swift"];
+
+    assert!(home.contains("VStack(alignment: .trailing, spacing: 0)"));
+    assert!(home.contains(
+        ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)"
+    ));
+    assert!(home.contains("HStack(alignment: .center, spacing: 0)"));
+    assert!(home.contains(".frame(maxWidth: .infinity, alignment: .leading)"));
+    assert!(home.contains(
+        ".frame(maxWidth: .infinity, minHeight: 48, maxHeight: 48, alignment: .trailing)"
+    ));
+    assert!(home.contains(".frame(width: 200, height: 120, alignment: .bottom)"));
+    assert!(home.contains(".frame(width: 120, height: 80, alignment: .leading)"));
+
+    swiftc_typecheck_bundle(&bundle.files, "stack_alignment");
 }
 
 #[test]

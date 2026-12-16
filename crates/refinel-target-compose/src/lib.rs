@@ -6,9 +6,9 @@ use refinel_core::ast::{
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
-    CompileError, CompiledBundle, TargetCompiler, TargetId, capability_supported_on,
-    format_decimal, infer_expr_type, is_builtin_pure_fn, stmt_contains_async_capability,
-    verify_app_for_target,
+    AlignAnchor, AxisAlign, CompileError, CompiledBundle, TargetCompiler, TargetId,
+    capability_supported_on, format_decimal, infer_expr_type, is_builtin_pure_fn,
+    stmt_contains_async_capability, verify_app_for_target,
 };
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1185,11 +1185,9 @@ fn emit_view_node(
 
     match node.kind {
         ViewKind::VStack => {
-            let align = match prop_keyword(node, "align") {
-                Some("leading") => "Alignment.Start",
-                Some("trailing") => "Alignment.End",
-                _ => "Alignment.CenterHorizontally",
-            };
+            let anchor = AlignAnchor::from_keyword(prop_keyword(node, "align"));
+            let align = compose_horizontal_alignment(anchor.horizontal);
+            let arrangement = compose_vertical_arrangement(anchor.vertical);
             let spacing = match node.prop("gap") {
                 Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
                 None => "0.dp".to_string(),
@@ -1200,7 +1198,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    modifier = {modifier},");
             let _ = writeln!(
                 out,
-                "{pad}    verticalArrangement = Arrangement.spacedBy({spacing}),"
+                "{pad}    verticalArrangement = Arrangement.spacedBy({spacing}, alignment = {arrangement}),"
             );
             let _ = writeln!(out, "{pad}    horizontalAlignment = {align},");
             let _ = writeln!(out, "{pad}) {{");
@@ -1219,11 +1217,9 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}}}");
         }
         ViewKind::HStack => {
-            let align = match prop_keyword(node, "align") {
-                Some("top") => "Alignment.Top",
-                Some("bottom") => "Alignment.Bottom",
-                _ => "Alignment.CenterVertically",
-            };
+            let anchor = AlignAnchor::from_keyword(prop_keyword(node, "align"));
+            let align = compose_vertical_alignment(anchor.vertical);
+            let arrangement = compose_horizontal_arrangement(anchor.horizontal);
             let spacing = match node.prop("gap") {
                 Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
                 None => "0.dp".to_string(),
@@ -1234,7 +1230,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    modifier = {modifier},");
             let _ = writeln!(
                 out,
-                "{pad}    horizontalArrangement = Arrangement.spacedBy({spacing}),"
+                "{pad}    horizontalArrangement = Arrangement.spacedBy({spacing}, alignment = {arrangement}),"
             );
             let _ = writeln!(out, "{pad}    verticalAlignment = {align},");
             let _ = writeln!(out, "{pad}) {{");
@@ -1253,17 +1249,9 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}}}");
         }
         ViewKind::Box => {
-            let align = match prop_keyword(node, "align") {
-                Some("leading") => "Alignment.CenterStart",
-                Some("trailing") => "Alignment.CenterEnd",
-                Some("top") => "Alignment.TopCenter",
-                Some("bottom") => "Alignment.BottomCenter",
-                Some("top-leading") => "Alignment.TopStart",
-                Some("top-trailing") => "Alignment.TopEnd",
-                Some("bottom-leading") => "Alignment.BottomStart",
-                Some("bottom-trailing") => "Alignment.BottomEnd",
-                _ => "Alignment.Center",
-            };
+            let align = compose_box_alignment(AlignAnchor::from_keyword(prop_keyword(
+                node, "align",
+            )));
             let modifier =
                 build_container_modifier(&ctx.emit, node, env, is_root, &test_tag, parent_stack)?;
             let _ = writeln!(out, "{pad}Box(");
@@ -2970,6 +2958,52 @@ fn prop_keyword<'a>(node: &'a ViewNode, prop_name: &str) -> Option<&'a str> {
         PropValue::Literal(LiteralValue::Keyword(kw)) => Some(kw.as_str()),
         _ => None,
     })
+}
+
+fn compose_horizontal_alignment(align: AxisAlign) -> &'static str {
+    match align {
+        AxisAlign::Start => "Alignment.Start",
+        AxisAlign::Center => "Alignment.CenterHorizontally",
+        AxisAlign::End => "Alignment.End",
+    }
+}
+
+fn compose_vertical_alignment(align: AxisAlign) -> &'static str {
+    match align {
+        AxisAlign::Start => "Alignment.Top",
+        AxisAlign::Center => "Alignment.CenterVertically",
+        AxisAlign::End => "Alignment.Bottom",
+    }
+}
+
+fn compose_horizontal_arrangement(align: AxisAlign) -> &'static str {
+    match align {
+        AxisAlign::Start => "Alignment.Start",
+        AxisAlign::Center => "Alignment.CenterHorizontally",
+        AxisAlign::End => "Alignment.End",
+    }
+}
+
+fn compose_vertical_arrangement(align: AxisAlign) -> &'static str {
+    match align {
+        AxisAlign::Start => "Alignment.Top",
+        AxisAlign::Center => "Alignment.CenterVertically",
+        AxisAlign::End => "Alignment.Bottom",
+    }
+}
+
+fn compose_box_alignment(anchor: AlignAnchor) -> &'static str {
+    match (anchor.horizontal, anchor.vertical) {
+        (AxisAlign::Start, AxisAlign::Center) => "Alignment.CenterStart",
+        (AxisAlign::End, AxisAlign::Center) => "Alignment.CenterEnd",
+        (AxisAlign::Center, AxisAlign::Start) => "Alignment.TopCenter",
+        (AxisAlign::Center, AxisAlign::End) => "Alignment.BottomCenter",
+        (AxisAlign::Start, AxisAlign::Start) => "Alignment.TopStart",
+        (AxisAlign::End, AxisAlign::Start) => "Alignment.TopEnd",
+        (AxisAlign::Start, AxisAlign::End) => "Alignment.BottomStart",
+        (AxisAlign::End, AxisAlign::End) => "Alignment.BottomEnd",
+        _ => "Alignment.Center",
+    }
 }
 
 fn prop_icon(node: &ViewNode) -> Option<&str> {

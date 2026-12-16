@@ -1577,9 +1577,9 @@ private struct PropertyEditorCard: View {
 
     private func alignOptions(for kind: String) -> [String] {
         switch kind {
-        case "vstack", "text", "text-field": return ["leading", "center", "trailing"]
-        case "hstack": return ["top", "center", "bottom"]
-        case "box": return ["center", "leading", "trailing", "top", "bottom", "top-leading", "top-trailing", "bottom-leading", "bottom-trailing"]
+        case "vstack", "hstack", "box":
+            return ["center", "leading", "trailing", "top", "bottom", "top-leading", "top-trailing", "bottom-leading", "bottom-trailing"]
+        case "text", "text-field": return ["leading", "center", "trailing"]
         default: return ["center"]
         }
     }

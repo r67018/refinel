@@ -110,9 +110,13 @@ fn compiles_counter_example_to_unstyled_jetpack_compose() {
 
     // Layouts, testTags, and conditional keys
     assert!(screen.contains("Column("));
-    assert!(screen.contains("verticalArrangement = Arrangement.spacedBy(RefinelTokens.spaceMd)"));
+    assert!(screen.contains(
+        "verticalArrangement = Arrangement.spacedBy(RefinelTokens.spaceMd, alignment = Alignment.CenterVertically)"
+    ));
     assert!(screen.contains("Row("));
-    assert!(screen.contains("horizontalArrangement = Arrangement.spacedBy(RefinelTokens.spaceSm)"));
+    assert!(screen.contains(
+        "horizontalArrangement = Arrangement.spacedBy(RefinelTokens.spaceSm, alignment = Alignment.CenterHorizontally)"
+    ));
     assert!(screen.contains(".testTag(\"home\")"));
     assert!(screen.contains(".testTag(\"title\")"));
     assert!(screen.contains(".testTag(\"memo_input\")"));
@@ -779,4 +783,28 @@ fn named_styles_apply_to_compose_views() {
     assert!(kotlin.contains("fontSize = 12.sp"));
     assert!(kotlin.contains("fontSize = 18.sp"));
     assert!(kotlin.contains("Typeface.create(\"Georgia\""));
+}
+
+#[test]
+fn stacks_map_two_dimensional_align_keywords_to_axes() {
+    let src = r##"(app AlignCompose
+  (screen Home
+    (view
+      (vstack :id "root" :align :bottom-trailing
+        (hstack :id "row" :align :leading
+          (text :id "label" :value "Brand"))
+        (vstack :id "panel" :height 120 :align :bottom)))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_compose(&app).expect("compile_compose succeeds");
+    let kotlin = &bundle.files["HomeScreen.kt"];
+
+    assert!(kotlin.contains(
+        "verticalArrangement = Arrangement.spacedBy(0.dp, alignment = Alignment.Bottom)"
+    ));
+    assert!(kotlin.contains("horizontalAlignment = Alignment.End"));
+    assert!(kotlin.contains(
+        "horizontalArrangement = Arrangement.spacedBy(0.dp, alignment = Alignment.Start)"
+    ));
+    assert!(kotlin.contains("verticalAlignment = Alignment.CenterVertically"));
 }

@@ -1576,3 +1576,61 @@ fn named_styles_apply_to_matching_nodes_and_keep_local_overrides() {
     assert!(s1_block.contains("var(--refinel-color-accent)"));
     assert!(s2_block.contains("font-size: 18px"));
 }
+
+#[test]
+fn non_root_stacks_center_children_along_main_axis() {
+    let src = r##"(app CenteredStacks
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#111827")
+    (space :sm 8))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg
+        (hstack :id "header" :width :fill :align :center
+          (text :id "logo" :value "Brand"))
+        (vstack :id "panel" :width 200 :height 120)))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_web(&app).expect("compile");
+    let css = &bundle.files["styles.css"];
+
+    let root = web_css_rule(css, "[data-refinel-id=\"root\"]");
+    assert_eq!(web_css_value(root, "justify-content"), "center");
+
+    let header = web_css_rule(css, "[data-refinel-id=\"header\"]");
+    assert_eq!(web_css_value(header, "align-items"), "center");
+    assert_eq!(web_css_value(header, "justify-content"), "center");
+
+    let panel = web_css_rule(css, "[data-refinel-id=\"panel\"]");
+    assert_eq!(web_css_value(panel, "align-items"), "center");
+    assert_eq!(web_css_value(panel, "justify-content"), "center");
+}
+
+#[test]
+fn stacks_map_two_dimensional_align_keywords_to_axes() {
+    let src = r##"(app AlignStacks
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#111827"))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg :align :top-leading
+        (hstack :id "row" :width :fill :align :leading
+          (text :id "label" :value "Brand"))
+        (vstack :id "panel" :width 200 :height 120 :align :bottom-trailing)))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_web(&app).expect("compile");
+    let css = &bundle.files["styles.css"];
+
+    let root = web_css_rule(css, "[data-refinel-id=\"root\"]");
+    assert_eq!(web_css_value(root, "align-items"), "flex-start");
+    assert_eq!(web_css_value(root, "justify-content"), "flex-start");
+
+    let row = web_css_rule(css, "[data-refinel-id=\"row\"]");
+    assert_eq!(web_css_value(row, "align-items"), "center");
+    assert_eq!(web_css_value(row, "justify-content"), "flex-start");
+
+    let panel = web_css_rule(css, "[data-refinel-id=\"panel\"]");
+    assert_eq!(web_css_value(panel, "align-items"), "flex-end");
+    assert_eq!(web_css_value(panel, "justify-content"), "flex-end");
+}

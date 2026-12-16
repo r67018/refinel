@@ -10,7 +10,9 @@ use gpui::{
     PathBuilder, Pixels, Point, ShapedLine, SharedString, Style, TextRun, Window, canvas, div,
     fill, font, point, prelude::*, px, relative, size,
 };
-use refinel_core::{PropProvenance, RenderNode, ResolvedPropValue, RuntimeValue};
+use refinel_core::{
+    AlignAnchor, AxisAlign, PropProvenance, RenderNode, ResolvedPropValue, RuntimeValue,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -1773,21 +1775,25 @@ fn render_node_inner(
         "vstack" => {
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
             let gap = number_val(props.get("gap")).unwrap_or(0.0);
-            let align = keyword_val(props.get("align")).unwrap_or("center");
+            let anchor = AlignAnchor::from_keyword(keyword_val(props.get("align")));
 
             let mut d = div()
                 .id(elem_id)
                 .relative()
                 .flex()
                 .flex_col()
-                .justify_center()
                 .p(px(padding))
                 .gap(px(gap))
                 .rounded(px(radius));
 
-            d = match align.to_ascii_lowercase().as_str() {
-                "leading" | "left" => d.items_start(),
-                "trailing" | "right" => d.items_end(),
+            d = match anchor.vertical {
+                AxisAlign::Start => d.justify_start(),
+                AxisAlign::End => d.justify_end(),
+                AxisAlign::Center => d.justify_center(),
+            };
+            d = match anchor.horizontal {
+                AxisAlign::Start => d.items_start(),
+                AxisAlign::End => d.items_end(),
                 _ => d.items_center(),
             };
 
@@ -1816,21 +1822,25 @@ fn render_node_inner(
         "hstack" => {
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
             let gap = number_val(props.get("gap")).unwrap_or(0.0);
-            let align = keyword_val(props.get("align")).unwrap_or("center");
+            let anchor = AlignAnchor::from_keyword(keyword_val(props.get("align")));
 
             let mut d = div()
                 .id(elem_id)
                 .relative()
                 .flex()
                 .flex_row()
-                .justify_center()
                 .p(px(padding))
                 .gap(px(gap))
                 .rounded(px(radius));
 
-            d = match align.to_ascii_lowercase().as_str() {
-                "top" => d.items_start(),
-                "bottom" => d.items_end(),
+            d = match anchor.horizontal {
+                AxisAlign::Start => d.justify_start(),
+                AxisAlign::End => d.justify_end(),
+                AxisAlign::Center => d.justify_center(),
+            };
+            d = match anchor.vertical {
+                AxisAlign::Start => d.items_start(),
+                AxisAlign::End => d.items_end(),
                 _ => d.items_center(),
             };
 
@@ -1858,7 +1868,7 @@ fn render_node_inner(
         }
         "box" => {
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
-            let align = keyword_val(props.get("align")).unwrap_or("center");
+            let anchor = AlignAnchor::from_keyword(keyword_val(props.get("align")));
             let mut d = div()
                 .id(elem_id)
                 .relative()
@@ -1867,16 +1877,15 @@ fn render_node_inner(
                 .p(px(padding))
                 .rounded(px(radius));
 
-            d = match align.to_ascii_lowercase().as_str() {
-                "leading" | "left" => d.justify_center().items_start(),
-                "trailing" | "right" => d.justify_center().items_end(),
-                "top" => d.justify_start().items_center(),
-                "bottom" => d.justify_end().items_center(),
-                "top-leading" => d.justify_start().items_start(),
-                "top-trailing" => d.justify_start().items_end(),
-                "bottom-leading" => d.justify_end().items_start(),
-                "bottom-trailing" => d.justify_end().items_end(),
-                _ => d.justify_center().items_center(),
+            d = match anchor.vertical {
+                AxisAlign::Start => d.justify_start(),
+                AxisAlign::End => d.justify_end(),
+                AxisAlign::Center => d.justify_center(),
+            };
+            d = match anchor.horizontal {
+                AxisAlign::Start => d.items_start(),
+                AxisAlign::End => d.items_end(),
+                AxisAlign::Center => d.items_center(),
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);

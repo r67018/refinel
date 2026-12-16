@@ -307,7 +307,8 @@ public struct RefinelNodeRenderer: View {
                         childRenderer(for: child, isRoot: false)
                     }
                 },
-                props: props
+                props: props,
+                alignment: boxAlignment(from: keywordValue(props["align"]))
             )
 
         case "hstack":
@@ -319,7 +320,8 @@ public struct RefinelNodeRenderer: View {
                         childRenderer(for: child, isRoot: false)
                     }
                 },
-                props: props
+                props: props,
+                alignment: boxAlignment(from: keywordValue(props["align"]))
             )
 
         case "box":
@@ -330,7 +332,8 @@ public struct RefinelNodeRenderer: View {
                         childRenderer(for: child, isRoot: false)
                     }
                 },
-                props: props
+                props: props,
+                alignment: alignment
             )
 
         case "text":
@@ -553,7 +556,8 @@ public struct RefinelNodeRenderer: View {
     @ViewBuilder
     private func containerStyled<Content: View>(
         _ content: Content,
-        props: [String: ResolvedPropValue]
+        props: [String: ResolvedPropValue],
+        alignment: Alignment
     ) -> some View {
         let paddingVal = numberValue(props["padding"]) ?? 0
         let marginVal = numberValue(props["margin"]) ?? 0
@@ -563,7 +567,13 @@ public struct RefinelNodeRenderer: View {
         let radiusVal = numberValue(props["radius"]) ?? 0
 
         let padded = content.padding(paddingVal)
-        let framed = applyContainerFrame(padded, width: widthVal, height: heightVal, isRoot: isRoot)
+        let framed = applyContainerFrame(
+            padded,
+            width: widthVal,
+            height: heightVal,
+            alignment: alignment,
+            isRoot: isRoot
+        )
         let backgrounded = framed.background(bgColor ?? Color.clear)
         let decorated = Group {
             if radiusVal > 0 {
@@ -598,12 +608,13 @@ public struct RefinelNodeRenderer: View {
         _ content: Content,
         width: CGFloat?,
         height: CGFloat?,
+        alignment: Alignment,
         isRoot: Bool
     ) -> some View {
         if isRoot {
-            content.frame(maxWidth: .infinity, maxHeight: .infinity)
+            content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
         } else if width != nil || height != nil {
-            content.frame(width: width, height: height)
+            content.frame(width: width, height: height, alignment: alignment)
         } else {
             content
         }
