@@ -956,16 +956,48 @@ fn emit_css_dimensions_and_bg(
     parent_stack: Option<ViewKind>,
 ) -> Result<(), CompileError> {
     if !is_root {
-        if let Some(w) = emit_css_dimension_prop(app, node.prop("width"))? {
+        let width_fill = node.prop("width").is_some_and(|p| p.is_fill());
+        let height_fill = node.prop("height").is_some_and(|p| p.is_fill());
+        let has_fixed_width = node.prop("width").is_some() && !width_fill;
+        let has_fixed_height = node.prop("height").is_some() && !height_fill;
+        if width_fill {
+            match parent_stack {
+                Some(ViewKind::HStack) => {
+                    out.push_str("  flex-grow: 1;\n");
+                    out.push_str("  flex-basis: 0;\n");
+                    out.push_str("  min-width: 0;\n");
+                }
+                _ => {
+                    out.push_str("  width: 100%;\n");
+                    if parent_stack.is_none() {
+                        out.push_str("  justify-self: stretch;\n");
+                    }
+                }
+            }
+        } else if let Some(w) = emit_css_dimension_prop(app, node.prop("width"))? {
             let _ = writeln!(out, "  width: {w};");
         }
-        if let Some(h) = emit_css_dimension_prop(app, node.prop("height"))? {
+        if height_fill {
+            match parent_stack {
+                Some(ViewKind::VStack) => {
+                    out.push_str("  flex-grow: 1;\n");
+                    out.push_str("  flex-basis: 0;\n");
+                    out.push_str("  min-height: 0;\n");
+                }
+                _ => {
+                    out.push_str("  height: 100%;\n");
+                    if parent_stack.is_none() {
+                        out.push_str("  align-self: stretch;\n");
+                    }
+                }
+            }
+        } else if let Some(h) = emit_css_dimension_prop(app, node.prop("height"))? {
             let _ = writeln!(out, "  height: {h};");
         }
         let prevent_shrink = match parent_stack {
-            Some(ViewKind::HStack) => node.kind == ViewKind::Button || node.prop("width").is_some(),
+            Some(ViewKind::HStack) => node.kind == ViewKind::Button || has_fixed_width,
             Some(ViewKind::VStack) => {
-                node.kind == ViewKind::Button || node.prop("height").is_some()
+                node.kind == ViewKind::Button || has_fixed_height
             }
             _ => false,
         };

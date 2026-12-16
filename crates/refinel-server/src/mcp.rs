@@ -737,6 +737,8 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
                     value: LiteralValue::Keyword(kw.to_string()),
                 })
             } else if matches!(prop.as_str(), "weight" | "align")
+                || (matches!(prop.as_str(), "width" | "height")
+                    && s.eq_ignore_ascii_case("fill"))
                 || (prop == "font"
                     && matches!(
                         s.as_str(),

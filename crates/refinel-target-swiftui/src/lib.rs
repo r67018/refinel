@@ -1741,26 +1741,36 @@ fn emit_frame_modifier(
         return Ok(());
     }
 
-    let width = node
-        .prop("width")
-        .map(|p| emit_dimension_prop(ctx, &p.value, env))
-        .transpose()?;
-    let height = node
-        .prop("height")
-        .map(|p| emit_dimension_prop(ctx, &p.value, env))
-        .transpose()?;
+    let width_fill = node.prop("width").is_some_and(|p| p.is_fill());
+    let height_fill = node.prop("height").is_some_and(|p| p.is_fill());
+    let width = if width_fill {
+        None
+    } else {
+        node.prop("width")
+            .map(|p| emit_dimension_prop(ctx, &p.value, env))
+            .transpose()?
+    };
+    let height = if height_fill {
+        None
+    } else {
+        node.prop("height")
+            .map(|p| emit_dimension_prop(ctx, &p.value, env))
+            .transpose()?
+    };
 
-    match (width, height) {
-        (Some(w), Some(h)) => {
-            let _ = writeln!(out, "{pad}.frame(width: {w}, height: {h})");
-        }
-        (Some(w), None) => {
-            let _ = writeln!(out, "{pad}.frame(width: {w})");
-        }
-        (None, Some(h)) => {
-            let _ = writeln!(out, "{pad}.frame(height: {h})");
-        }
-        (None, None) => {}
+    let mut frame_args = Vec::new();
+    if width_fill {
+        frame_args.push("maxWidth: .infinity".to_string());
+    } else if let Some(w) = width {
+        frame_args.push(format!("width: {w}"));
+    }
+    if height_fill {
+        frame_args.push("maxHeight: .infinity".to_string());
+    } else if let Some(h) = height {
+        frame_args.push(format!("height: {h}"));
+    }
+    if !frame_args.is_empty() {
+        let _ = writeln!(out, "{pad}.frame({})", frame_args.join(", "));
     }
     Ok(())
 }

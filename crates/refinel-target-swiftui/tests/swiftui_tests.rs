@@ -595,6 +595,38 @@ fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
 }
 
 #[test]
+fn compile_swiftui_maps_fill_to_infinite_frame_axes() {
+    let source = r##"
+(app FillApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#000000")
+    (color :surface :light "#F1F5F9" :dark "#1E293B"))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg
+        (box :id "width_fill" :bg :color/surface :width :fill)
+        (box :id "height_fill" :bg :color/surface :height :fill)
+        (box :id "both_fill" :bg :color/surface :width :fill :height :fill)
+        (box :id "mixed" :bg :color/surface :width 120 :height :fill)
+        (box :id "mixed_other" :bg :color/surface :width :fill :height 80)))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
+    let home = &bundle.files["HomeView.swift"];
+
+    assert!(home.contains(".frame(maxWidth: .infinity)"));
+    assert!(home.contains(".frame(maxHeight: .infinity)"));
+    assert!(home.contains(".frame(maxWidth: .infinity, maxHeight: .infinity)"));
+    assert!(home.contains(".frame(width: 120, maxHeight: .infinity)"));
+    assert!(home.contains(".frame(maxWidth: .infinity, height: 80)"));
+    assert!(!home.contains("width: :fill"));
+    assert!(!home.contains("height: :fill"));
+
+    swiftc_typecheck_bundle(&bundle.files, "fill_frames");
+}
+
+#[test]
 fn text_field_on_submit_emits_swiftui_on_submit_modifier() {
     let source = r##"
 (app SubmitApp
