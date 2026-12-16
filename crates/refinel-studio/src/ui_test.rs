@@ -787,7 +787,7 @@ mod tests {
             {"action": "set_theme", "mode": "dark"},
             {"action": "set_edit_mode", "enabled": true},
             {"action": "select_node", "node_id": "memo_input"},
-            {"action": "select_category", "category": "color"},
+            {"action": "select_category", "category": "appearance"},
             {"action": "expand_color_picker", "prop": "color"},
             {"action": "expand_font_menu", "open": true},
             {"action": "simulate_scroll_font_drawer", "target": "font_drawer", "delta_y": -30.0, "y_fraction": 0.5, "steps": 4},
