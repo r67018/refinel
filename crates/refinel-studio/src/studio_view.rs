@@ -338,7 +338,6 @@ impl StudioView {
         client.color_scheme_pref = studio_settings.color_scheme_pref;
         client.presentation = studio_settings.inspector_presentation;
         client.chat_presentation = studio_settings.chat_presentation;
-        client.chat_open = studio_settings.chat_open;
         if client.chat_is_docked() {
             // Docked chat and inspector share the right-hand tabs.
             client.presentation = InspectorPresentation::SidePanel;
@@ -994,7 +993,6 @@ impl StudioView {
             color_scheme_pref: self.client.color_scheme_pref,
             inspector_presentation: self.client.presentation,
             chat_presentation: self.client.chat_presentation,
-            chat_open: self.client.chat_open,
             mock_mode: self.client.mock_mode,
             ai_advanced_settings_open: self.ai_advanced_settings_open,
         };
@@ -1331,10 +1329,9 @@ impl StudioView {
         }
     }
 
-    /// Opens the chat inside the right-hand dock and makes the inspector share that dock so
-    /// both panels remain reachable through the tab bar.
+    /// Shows the always-open chat inside the right-hand dock and makes the inspector share that
+    /// dock so both panels remain reachable through the tab bar.
     fn open_chat_docked(&mut self) {
-        self.client.chat_open = true;
         self.client.chat_presentation = InspectorPresentation::SidePanel;
         if self.client.presentation != InspectorPresentation::SidePanel {
             self.client.presentation = InspectorPresentation::SidePanel;
@@ -2961,12 +2958,6 @@ impl StudioView {
             self.flush_pending_ai_settings_save(cx);
             self.clear_api_key_draft_input(cx);
             self.client.ai_settings_open = false;
-        } else if self.client.chat_open {
-            self.client.chat_open = false;
-            if self.client.right_dock_tab == RightDockTab::Chat {
-                self.client.right_dock_tab = RightDockTab::Edit;
-            }
-            self.persist_studio_settings_now();
         } else if self.client.selected_node_id.is_some() {
             self.select_node(None, None, None);
         }
@@ -3883,25 +3874,9 @@ impl StudioView {
                     self.context_menu = None;
                     driver.advance();
                 }
-                TestStep::SetChatOpen { open } => {
-                    if open {
-                        if self.client.chat_presentation == InspectorPresentation::SidePanel {
-                            self.open_chat_docked();
-                        } else {
-                            self.client.chat_open = true;
-                        }
-                    } else {
-                        self.client.chat_open = false;
-                        if self.client.right_dock_tab == RightDockTab::Chat {
-                            self.client.right_dock_tab = RightDockTab::Edit;
-                        }
-                    }
-                    driver.advance();
-                }
                 TestStep::SetChatPresentation { presentation } => {
                     if self.client.chat_presentation != presentation {
-                        if presentation == InspectorPresentation::SidePanel && self.client.chat_open
-                        {
+                        if presentation == InspectorPresentation::SidePanel {
                             self.open_chat_docked();
                         } else {
                             self.client.chat_presentation = presentation;
@@ -3932,8 +3907,6 @@ impl StudioView {
                     if open {
                         if self.client.chat_presentation == InspectorPresentation::SidePanel {
                             self.open_chat_docked();
-                        } else {
-                            self.client.chat_open = true;
                         }
                         self.client.right_dock_tab = RightDockTab::Chat;
                         self.ai_config_draft = self.client.ai_config.clone();
@@ -4377,7 +4350,7 @@ impl Render for StudioView {
         let right_dock_has_tabs = self.client.right_dock_has_tabs(is_comparing);
         let active_right_dock_tab = self.client.active_right_dock_tab(is_comparing);
         let chat_popover_visible =
-            self.client.chat_open && self.client.chat_presentation == InspectorPresentation::Popover;
+            self.client.chat_presentation == InspectorPresentation::Popover;
 
         let vp = window.viewport_size();
         let total_w = f32::from(vp.width).max(320.0);
@@ -4635,32 +4608,6 @@ impl Render for StudioView {
                     });
                 })
             },
-            on_toggle_chat: {
-                let vh = view_handle.clone();
-                Rc::new(move |_w, cx| {
-                    vh.update(cx, |this, cx| {
-                        if !this.client.chat_open {
-                            if this.client.chat_presentation == InspectorPresentation::SidePanel {
-                                this.open_chat_docked();
-                            } else {
-                                this.client.chat_open = true;
-                                this.persist_studio_settings_now();
-                            }
-                        } else if this.client.chat_is_docked()
-                            && this.client.active_right_dock_tab(
-                                this.client.is_comparing_variants(),
-                            ) != Some(RightDockTab::Chat)
-                        {
-                            // The chat is open behind the edit tab: bring it forward first.
-                            this.client.right_dock_tab = RightDockTab::Chat;
-                        } else {
-                            this.client.chat_open = false;
-                            this.persist_studio_settings_now();
-                        }
-                        cx.notify();
-                    });
-                })
-            },
         };
 
         let hud_el = hud::render_floating_hud(&self.client, &theme, &mut self.motion, canvas_w, &hud_cbs);
@@ -4679,16 +4626,6 @@ impl Render for StudioView {
                         }
                         this.persist_studio_settings_now();
                         this.schedule_studio_state_save(200);
-                        cx.notify();
-                    });
-                })
-            },
-            on_close: {
-                let vh = view_handle.clone();
-                Rc::new(move |window, cx| {
-                    vh.update(cx, |this, cx| {
-                        window.focus(&this.focus_handle);
-                        this.select_node(None, None, None);
                         cx.notify();
                     });
                 })
@@ -5072,8 +5009,6 @@ impl Render for StudioView {
                     vh.update(cx, |this, cx| {
                         if this.client.chat_presentation == InspectorPresentation::SidePanel {
                             this.open_chat_docked();
-                        } else {
-                            this.client.chat_open = true;
                         }
                         this.client.ai_settings_open = true;
                         this.client.right_dock_tab = RightDockTab::Chat;
@@ -5193,9 +5128,7 @@ impl Render for StudioView {
 
         // In-App AI Chat Panel: draggable floating Popover OR right-docked tabbed Side Panel
         let mut chat_dock_el: Option<gpui::AnyElement> = None;
-        if self.client.chat_open
-            && (chat_popover_visible || active_right_dock_tab == Some(RightDockTab::Chat))
-        {
+        if chat_popover_visible || active_right_dock_tab == Some(RightDockTab::Chat) {
             let chat_w = if chat_popover_visible {
                 chat_panel::CHAT_PANEL_WIDTH.min((canvas_w - 24.0).max(220.0))
             } else {
@@ -5203,22 +5136,6 @@ impl Render for StudioView {
             };
             let chat_h = (canvas_h - 66.0).clamp(280.0, 560.0);
             let chat_cbs = ChatPanelCallbacks {
-                on_close: {
-                    let vh = view_handle.clone();
-                    Rc::new(move |_w, cx| {
-                        vh.update(cx, |this, cx| {
-                            this.flush_pending_ai_settings_save(cx);
-                            this.clear_api_key_draft_input(cx);
-                            this.client.chat_open = false;
-                            this.client.ai_settings_open = false;
-                            if this.client.right_dock_tab == RightDockTab::Chat {
-                                this.client.right_dock_tab = RightDockTab::Edit;
-                            }
-                            this.persist_studio_settings_now();
-                            cx.notify();
-                        });
-                    })
-                },
                 on_toggle_presentation: {
                     let vh = view_handle.clone();
                     Rc::new(move |_w, cx| {
