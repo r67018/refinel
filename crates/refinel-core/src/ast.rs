@@ -187,6 +187,13 @@ impl App {
                     return true;
                 }
             }
+            for tick in &screen.ticks {
+                if tick.when.as_ref().is_some_and(expr_needs_logic_support)
+                    || tick.args.iter().any(expr_needs_logic_support)
+                {
+                    return true;
+                }
+            }
             if view_needs_logic_support(&screen.view) {
                 return true;
             }
@@ -409,12 +416,24 @@ pub struct FnDecl {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct TickDecl {
+    pub every_ms: f64,
+    pub every_span: Span,
+    pub when: Option<Expr>,
+    pub action: String,
+    pub args: Vec<Expr>,
+    pub call_span: Span,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
     pub name: String,
     pub name_span: Span,
     pub states: Vec<StateDecl>,
     pub functions: Vec<FnDecl>,
     pub actions: Vec<ActionDecl>,
+    pub ticks: Vec<TickDecl>,
     pub view: ViewNode,
     pub span: Span,
 }
@@ -868,6 +887,7 @@ impl Expr {
 pub enum ViewKind {
     VStack,
     HStack,
+    ZStack,
     Box,
     Text,
     Button,
@@ -1007,6 +1027,7 @@ impl ViewKind {
         match self {
             ViewKind::VStack => "vstack",
             ViewKind::HStack => "hstack",
+            ViewKind::ZStack => "zstack",
             ViewKind::Box => "box",
             ViewKind::Text => "text",
             ViewKind::Button => "button",
@@ -1020,6 +1041,7 @@ impl ViewKind {
         match tag {
             "vstack" => Some(ViewKind::VStack),
             "hstack" => Some(ViewKind::HStack),
+            "zstack" => Some(ViewKind::ZStack),
             "box" => Some(ViewKind::Box),
             "text" => Some(ViewKind::Text),
             "button" => Some(ViewKind::Button),
@@ -1878,6 +1900,7 @@ fn parse_screen(source: &str, expr: &SExpr) -> Result<Screen, ParseError> {
     let mut states = Vec::new();
     let mut functions = Vec::new();
     let mut actions = Vec::new();
+    let mut ticks = Vec::new();
     let mut view: Option<ViewNode> = None;
 
     for item in &items[2..] {
@@ -1887,11 +1910,12 @@ fn parse_screen(source: &str, expr: &SExpr) -> Result<Screen, ParseError> {
         let head = sub
             .first()
             .and_then(SExpr::as_symbol)
-            .ok_or_else(|| ParseError::ast(source, "expected state/fn/action/view", item.span))?;
+            .ok_or_else(|| ParseError::ast(source, "expected state/fn/action/on-tick/view", item.span))?;
         match head {
             "state" => states.push(parse_state(source, item)?),
             "fn" => functions.push(parse_fn_decl(source, item)?),
             "action" => actions.push(parse_action(source, item)?),
+            "on-tick" => ticks.push(parse_tick(source, item)?),
             "view" => {
                 if sub.len() != 2 {
                     return Err(ParseError::ast(
@@ -1929,7 +1953,124 @@ fn parse_screen(source: &str, expr: &SExpr) -> Result<Screen, ParseError> {
         states,
         functions,
         actions,
+        ticks,
         view,
+        span: expr.span,
+    })
+}
+
+fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
+    let items = expr.as_list().unwrap();
+    if items.len() < 4 {
+        return Err(ParseError::ast(
+            source,
+            "on-tick must have form (on-tick :every <ms> [:when <bool-expr>] (call <action> ...))",
+            expr.span,
+        ));
+    }
+
+    let mut every: Option<(f64, Span)> = None;
+    let mut when: Option<Expr> = None;
+    let mut idx = 1;
+    while idx < items.len() {
+        let Some(kw) = items[idx].as_keyword() else {
+            break;
+        };
+        if idx + 1 >= items.len() {
+            return Err(ParseError::ast(
+                source,
+                format!("on-tick option ':{kw}' is missing a value"),
+                items[idx].span,
+            ));
+        }
+        let val = &items[idx + 1];
+        match kw {
+            "every" => {
+                if every.is_some() {
+                    return Err(ParseError::ast(
+                        source,
+                        "duplicate ':every' in on-tick",
+                        items[idx].span,
+                    ));
+                }
+                let ms = val.as_f64().ok_or_else(|| {
+                    ParseError::ast(
+                        source,
+                        "on-tick ':every' must be a number in milliseconds",
+                        val.span,
+                    )
+                })?;
+                every = Some((ms, val.span));
+            }
+            "when" => {
+                if when.is_some() {
+                    return Err(ParseError::ast(
+                        source,
+                        "duplicate ':when' in on-tick",
+                        items[idx].span,
+                    ));
+                }
+                when = Some(parse_expr(source, val)?);
+            }
+            other => {
+                return Err(ParseError::ast(
+                    source,
+                    format!("unknown on-tick option ':{other}' (expected :every or :when)"),
+                    items[idx].span,
+                ));
+            }
+        }
+        idx += 2;
+    }
+
+    let (every_ms, every_span) = every.ok_or_else(|| {
+        ParseError::ast(
+            source,
+            "on-tick requires ':every <ms>'",
+            expr.span,
+        )
+    })?;
+
+    let remaining = &items[idx..];
+    if remaining.len() != 1 {
+        return Err(ParseError::ast(
+            source,
+            "on-tick must end with exactly one (call <action> ...) expression",
+            expr.span,
+        ));
+    }
+
+    let call_sexpr = &remaining[0];
+    let call_items = call_sexpr.as_list().ok_or_else(|| {
+        ParseError::ast(
+            source,
+            "on-tick action must be (call <action> ...)",
+            call_sexpr.span,
+        )
+    })?;
+    if call_items.len() < 2 || call_items[0].as_symbol() != Some("call") {
+        return Err(ParseError::ast(
+            source,
+            "on-tick action must be (call <action> ...)",
+            call_sexpr.span,
+        ));
+    }
+    let action = call_items[1]
+        .as_symbol()
+        .ok_or_else(|| ParseError::ast(source, "action name must be a symbol", call_items[1].span))?
+        .to_string();
+    let mut args = Vec::with_capacity(call_items.len().saturating_sub(2));
+    for arg in &call_items[2..] {
+        args.push(parse_expr(source, arg)?);
+    }
+
+    Ok(TickDecl {
+        every_ms,
+        every_span,
+        when,
+        action,
+        args,
+        call_span: call_sexpr.span,
         span: expr.span,
     })
 }
@@ -2942,7 +3083,7 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
     let kind = ViewKind::from_tag(tag).ok_or_else(|| {
         ParseError::ast(
             source,
-            format!("unknown UI component '{tag}' (allowed: vstack, hstack, box, text, button, text-field, if, for)"),
+            format!("unknown UI component '{tag}' (allowed: vstack, hstack, zstack, box, text, button, text-field, if, for)"),
             items[0].span,
         )
     })?;

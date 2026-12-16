@@ -280,7 +280,7 @@ fn emit_node_css(
     let mut decls: Vec<String> = Vec::new();
 
     match node.kind {
-        ViewKind::VStack | ViewKind::HStack | ViewKind::Box => {
+        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
             let pad = resolve_css_dimension(app, node.prop("padding"))?
                 .unwrap_or_else(|| "0px".to_string());
             decls.push(format!("padding: {pad};"));
@@ -1355,7 +1355,7 @@ fn emit_gtk_widget(
             }
             var
         }
-        ViewKind::Box => {
+        ViewKind::Box | ViewKind::ZStack => {
             let var = ctx.next_var("box", node_id);
             let _ = writeln!(
                 out,
@@ -2199,7 +2199,7 @@ fn emit_gtk_dynamic_widget(
             }
             var
         }
-        ViewKind::Box => {
+        ViewKind::Box | ViewKind::ZStack => {
             let var = ctx.next_var("box", node_id);
             let _ = writeln!(
                 out,

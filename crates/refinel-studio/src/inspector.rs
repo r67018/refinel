@@ -320,7 +320,7 @@ impl InspectorCategory {
     pub fn for_kind(kind: &str) -> &'static [Self] {
         match kind {
             "text" | "button" | "text-field" => &Self::ALL,
-            "vstack" | "hstack" | "box" => &[Self::Appearance, Self::Layout, Self::Motion],
+            "vstack" | "hstack" | "zstack" | "box" => &[Self::Appearance, Self::Layout, Self::Motion],
             _ => &[],
         }
     }
@@ -337,7 +337,8 @@ impl InspectorCategory {
     pub fn for_prop(kind: &str, prop_name: &str) -> Self {
         match prop_name {
             "color" | "bg" | "border-color" | "radius" | "shadow" | "border" => Self::Appearance,
-            "width" | "height" | "padding" | "margin" | "gap" => Self::Layout,
+            "width" | "height" | "padding" | "margin" | "gap" | "offset-x" | "offset-y"
+            | "clip" => Self::Layout,
             "animate" | "animate-on" | "duration" | "delay" | "loop" | "easing"
             | "keyframes" => Self::Motion,
             "align" => {
@@ -2053,7 +2054,7 @@ fn render_literal_editor(
                 callbacks,
             )
         }
-        "align" if matches!(node.kind.as_str(), "vstack" | "hstack" | "box") => {
+        "align" if matches!(node.kind.as_str(), "vstack" | "hstack" | "zstack" | "box") => {
             render_align_editor(
                 node,
                 prop_name,
@@ -6746,18 +6747,20 @@ fn standard_category_props(kind: &str, category: InspectorCategory) -> &'static 
         ("vstack" | "hstack", InspectorCategory::Layout) => {
             &["gap", "padding", "margin", "align", "width", "height"]
         }
-        ("box", InspectorCategory::Layout) => &["padding", "margin", "align", "width", "height"],
+        ("box" | "zstack", InspectorCategory::Layout) => {
+            &["padding", "margin", "align", "width", "height"]
+        }
         ("text" | "button" | "text-field", InspectorCategory::Layout) => {
             &["padding", "margin", "width", "height"]
         }
         ("text" | "button" | "text-field", InspectorCategory::Appearance) => {
             &["color", "bg", "border-color", "radius", "shadow", "border"]
         }
-        ("vstack" | "hstack" | "box", InspectorCategory::Appearance) => {
+        ("vstack" | "hstack" | "zstack" | "box", InspectorCategory::Appearance) => {
             &["bg", "border-color", "radius", "shadow", "border"]
         }
         (
-            "vstack" | "hstack" | "box" | "text" | "button" | "text-field",
+            "vstack" | "hstack" | "zstack" | "box" | "text" | "button" | "text-field",
             InspectorCategory::Motion,
         ) => &["animate", "duration", "delay", "easing", "loop"],
         _ => &[],
@@ -6834,6 +6837,7 @@ pub fn node_kind_display_name(kind: &str) -> &'static str {
     match kind {
         "vstack" => "縦並び",
         "hstack" => "横並び",
+        "zstack" => "重ね合わせ",
         "box" => "ボックス",
         "text" => "テキスト",
         "button" => "ボタン",
@@ -6886,6 +6890,9 @@ fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "shadow" => "影の濃さ",
         "width" => "幅",
         "height" => "高さ",
+        "offset-x" => "横オフセット",
+        "offset-y" => "縦オフセット",
+        "clip" => "はみ出しを切り抜く",
         "align" => {
             if matches!(kind, "text" | "text-field") {
                 "テキスト揃え"

@@ -258,6 +258,8 @@ pub struct DevSession {
     active_preview: Mutex<Option<PreviewOverlay>>,
     drag_lock_active: AtomicBool,
     drag_lock_released: Notify,
+    ticks_paused: AtomicBool,
+    has_active_ticks: AtomicBool,
     mock_mode: AtomicBool,
     connected_clients: AtomicUsize,
     capability_history: Mutex<Vec<CapabilityCallRecord>>,
@@ -315,6 +317,7 @@ impl DevSession {
         }
         let app = parse_app(&source)?;
         let runtime = Runtime::new(app)?;
+        let initial_has_active_ticks = runtime.has_active_ticks();
         let initial_cached = build_cached_view(&runtime);
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let history_store = history_store.filter(|_| source_path.is_some());
@@ -339,6 +342,8 @@ impl DevSession {
             active_preview: Mutex::new(None),
             drag_lock_active: AtomicBool::new(false),
             drag_lock_released: Notify::new(),
+            ticks_paused: AtomicBool::new(false),
+            has_active_ticks: AtomicBool::new(initial_has_active_ticks),
             mock_mode: AtomicBool::new(false),
             connected_clients: AtomicUsize::new(0),
             capability_history: Mutex::new(Vec::new()),
@@ -465,7 +470,21 @@ impl DevSession {
         self.mock_mode.store(enabled, Ordering::SeqCst);
     }
 
+    pub fn set_ticks_paused(&self, paused: bool) {
+        self.ticks_paused.store(paused, Ordering::SeqCst);
+    }
+
+    pub fn are_ticks_paused(&self) -> bool {
+        self.ticks_paused.load(Ordering::SeqCst)
+    }
+
+    pub fn has_active_ticks(&self) -> bool {
+        self.has_active_ticks.load(Ordering::Relaxed)
+    }
+
     fn refresh_cached_view(&self, runtime: &Runtime) {
+        self.has_active_ticks
+            .store(runtime.has_active_ticks(), Ordering::Relaxed);
         let next = build_cached_view(runtime);
         let mut cached = self.cached_view.lock().unwrap_or_else(|e| e.into_inner());
         *cached = next;
@@ -980,6 +999,74 @@ impl DevSession {
             can_redo,
         });
         Ok(diff)
+    }
+
+    pub async fn step_ticks(&self, elapsed_ms: f64) -> Result<Option<RenderDiff>, SessionError> {
+        let mut doc = self.doc.lock().await;
+        let host = SessionCapabilityHost { session: self };
+        let maybe_diff = doc.runtime.advance_ticks(elapsed_ms, &host).await?;
+        self.has_active_ticks
+            .store(doc.runtime.has_active_ticks(), Ordering::Relaxed);
+        let Some(diff) = maybe_diff else {
+            return Ok(None);
+        };
+        self.refresh_cached_view(&doc.runtime);
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let _ = self.tx.send(ServerMessage::Diff {
+            diff: diff.clone(),
+            source: None,
+            can_undo,
+            can_redo,
+        });
+        Ok(Some(diff))
+    }
+
+    pub async fn reset_tick_accumulators(&self) {
+        let mut doc = self.doc.lock().await;
+        doc.runtime.reset_tick_accumulators();
+    }
+
+    /// Spawns a background 60Hz tick loop that drives active `(on-tick ...)` handlers with
+    /// fixed-timestep catch-up execution. Automatically pauses during Edit Mode, drag locks,
+    /// or when no tick handler is active (0% idle work when inactive).
+    pub fn spawn_tick_loop(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let session = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(16));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_instant = std::time::Instant::now();
+            let mut was_paused_or_idle = true;
+
+            loop {
+                interval.tick().await;
+                let now = std::time::Instant::now();
+                let elapsed_ms = now
+                    .saturating_duration_since(last_instant)
+                    .as_secs_f64()
+                    * 1000.0;
+                last_instant = now;
+
+                if session.are_ticks_paused()
+                    || session.is_drag_locked()
+                    || !session.has_active_ticks()
+                {
+                    if !was_paused_or_idle {
+                        session.reset_tick_accumulators().await;
+                        was_paused_or_idle = true;
+                    }
+                    continue;
+                }
+
+                if was_paused_or_idle {
+                    was_paused_or_idle = false;
+                    // On resume, step with a single nominal 16ms frame rather than accumulated idle time.
+                    let _ = session.step_ticks(elapsed_ms.min(16.0)).await;
+                } else {
+                    let _ = session.step_ticks(elapsed_ms).await;
+                }
+            }
+        })
     }
 
     pub async fn propose_variants(

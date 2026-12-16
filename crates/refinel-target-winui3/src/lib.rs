@@ -1611,7 +1611,7 @@ fn emit_xaml_node(
             }
             record_static_shadow(ctx, node, &x_name, &state_set)?;
         }
-        ViewKind::Box => {
+        ViewKind::Box | ViewKind::ZStack => {
             let mut attrs = vec![format!("x:Name=\"{x_name}\"")];
             let padding = resolve_static_dimension(ctx.app, node.prop("padding"))?;
             attrs.push(format!(
@@ -3135,7 +3135,7 @@ fn emit_dynamic_node_into(
             emit_dynamic_shadow(out, dctx, node, &var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &var, &pad)?;
         }
-        ViewKind::Box => {
+        ViewKind::Box | ViewKind::ZStack => {
             let var = dctx.next_var("grid");
             let padding_cs = emit_csharp_dimension(
                 dctx.app,

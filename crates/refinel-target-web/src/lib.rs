@@ -306,7 +306,7 @@ fn emit_html_node(
             }
             let _ = writeln!(out, "{pad}</div>");
         }
-        ViewKind::Box => {
+        ViewKind::Box | ViewKind::ZStack => {
             if node.children.is_empty() {
                 let _ = writeln!(
                     out,
@@ -772,7 +772,7 @@ fn emit_css_node(
                 )?;
             }
         }
-        ViewKind::Box => {
+        ViewKind::Box | ViewKind::ZStack => {
             let padding = emit_css_dimension_prop(app, node.prop("padding"))?
                 .unwrap_or_else(|| "0px".to_string());
             let margin = emit_css_dimension_prop(app, node.prop("margin"))?
@@ -1626,7 +1626,7 @@ fn collect_view_analysis<'a>(
                 });
             }
         }
-        ViewKind::VStack | ViewKind::HStack | ViewKind::Box | ViewKind::For => {}
+        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box | ViewKind::For => {}
     }
 
     let child_is_root = is_root && node.kind == ViewKind::If;
@@ -2542,11 +2542,11 @@ fn emit_js_dynamic_node(
     let _ = write!(id_tpl, "${{{sfx_var}}}`");
 
     match node.kind {
-        ViewKind::VStack | ViewKind::HStack | ViewKind::Box => {
+        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
             let base_cls = match node.kind {
                 ViewKind::VStack => "refinel-vstack",
                 ViewKind::HStack => "refinel-hstack",
-                ViewKind::Box => "refinel-box",
+                ViewKind::ZStack | ViewKind::Box => "refinel-box",
                 _ => unreachable!(),
             };
             let _ = writeln!(

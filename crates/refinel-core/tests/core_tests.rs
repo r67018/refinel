@@ -4433,6 +4433,86 @@ fn named_style_rewrites_update_insert_remove_and_reject_invalid_refs() {
     );
 }
 
+#[tokio::test]
+async fn on_tick_fixed_timestep_catchup_and_when_stop() {
+    let source = r#"
+(app TickDemo
+  (screen Home
+    (state running :bool true)
+    (state ticks :int 0)
+    (state x :float 100.0)
+
+    (action step []
+      (do
+        (set! ticks (+ ticks 1))
+        (set! x (- x 10.0))
+        (if (<= x 0.0)
+          (set! running false))))
+
+    (on-tick :every 16 :when running (call step))
+
+    (view
+      (zstack :id "stage" :width 200 :height 100 :align :bottom-leading :clip true
+        (box :id "mover" :width 20 :height 20 :offset-x x :offset-y -10)))))
+"#;
+
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+    let app = parse_app(source).expect("parse TickDemo");
+    let mut runtime = Runtime::new(app).expect("init runtime");
+    let host = MockCapabilityHost::new();
+
+    assert!(runtime.has_ticks());
+    assert!(runtime.has_active_ticks());
+
+    // Below interval: accumulates without firing yet.
+    assert!(runtime.advance_ticks(8.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("ticks"), Some(&RuntimeValue::Int(0)));
+
+    // Completing 16ms fires exactly 1 step.
+    let diff = runtime.advance_ticks(8.0, &host).await.unwrap().expect("1 step diff");
+    assert_eq!(diff.state_changes.get("ticks"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(runtime.state().get("x"), Some(&RuntimeValue::Float(90.0)));
+
+    // Two frames elapsed (32ms): catches up 2 steps in one call.
+    runtime.advance_ticks(32.0, &host).await.unwrap().expect("2 step diff");
+    assert_eq!(runtime.state().get("ticks"), Some(&RuntimeValue::Int(3)));
+    assert_eq!(runtime.state().get("x"), Some(&RuntimeValue::Float(70.0)));
+
+    // Huge lag spike (500ms): capped at 4 catch-up steps to avoid runaway jumps.
+    runtime.advance_ticks(500.0, &host).await.unwrap().expect("capped diff");
+    assert_eq!(runtime.state().get("ticks"), Some(&RuntimeValue::Int(7)));
+    assert_eq!(runtime.state().get("x"), Some(&RuntimeValue::Float(30.0)));
+
+    // 4 steps requested, but x hits 0.0 on the 3rd step and sets running=false -> stops immediately!
+    runtime.advance_ticks(64.0, &host).await.unwrap().expect("stop mid-catchup");
+    assert_eq!(runtime.state().get("ticks"), Some(&RuntimeValue::Int(10)));
+    assert_eq!(runtime.state().get("x"), Some(&RuntimeValue::Float(0.0)));
+    assert_eq!(runtime.state().get("running"), Some(&RuntimeValue::Bool(false)));
+    assert!(!runtime.has_active_ticks());
+
+    // Further time does nothing while :when is false.
+    assert!(runtime.advance_ticks(100.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("ticks"), Some(&RuntimeValue::Int(10)));
+
+    // Check resolved offset-x / offset-y / clip props on render tree.
+    let stage = runtime.tree().find_by_id("stage").expect("stage");
+    assert_eq!(stage.kind, "zstack");
+    assert_eq!(
+        stage.props.iter().find(|p| p.name == "clip").map(|p| p.value.clone()),
+        Some(ResolvedPropValue::Bool { value: true })
+    );
+    let mover = runtime.tree().find_by_id("mover").expect("mover");
+    assert_eq!(
+        mover.props.iter().find(|p| p.name == "offset-x").map(|p| p.value.clone()),
+        Some(ResolvedPropValue::Number { value: 0.0 })
+    );
+    assert_eq!(
+        mover.props.iter().find(|p| p.name == "offset-y").map(|p| p.value.clone()),
+        Some(ResolvedPropValue::Number { value: -10.0 })
+    );
+}
+
 mod structured_editing_tests {
     use super::*;
     use refinel_core::document::{
@@ -5238,6 +5318,84 @@ fn border_and_border_color_verify_resolve_rewrite_and_reject_invalid_values() {
         "got: {:?}",
         bad_style_color.diagnostics
     );
+}
+
+#[test]
+fn on_tick_verify_rejects_invalid_declarations() {
+    let bad_interval = r#"
+(app BadTick
+  (screen Home
+    (action step [] (do))
+    (on-tick :every 0 (call step))
+    (view (box :id "root"))))
+"#;
+    let report = verify_source(bad_interval);
+    assert!(
+        report.diagnostics.iter().any(|d| d.code == "invalid_tick_interval"),
+        "got: {:?}",
+        report.diagnostics
+    );
+
+    let bad_when = r#"
+(app BadTickWhen
+  (screen Home
+    (state count :int 1)
+    (action step [] (do))
+    (on-tick :every 16 :when count (call step))
+    (view (box :id "root"))))
+"#;
+    let report = verify_source(bad_when);
+    assert!(
+        report.diagnostics.iter().any(|d| d.code == "type_mismatch"),
+        "got: {:?}",
+        report.diagnostics
+    );
+
+    let unknown_action = r#"
+(app BadTickAction
+  (screen Home
+    (on-tick :every 16 (call missing))
+    (view (box :id "root"))))
+"#;
+    let report = verify_source(unknown_action);
+    assert!(
+        report.diagnostics.iter().any(|d| d.code == "unknown_action"),
+        "got: {:?}",
+        report.diagnostics
+    );
+}
+
+#[tokio::test]
+async fn runner_example_moves_obstacles_jumps_and_collides() {
+    let source = include_str!("../../../examples/runner.rfl");
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+    let app = parse_app(source).expect("parse runner.rfl");
+    let mut runtime = Runtime::new(app).expect("init runner runtime");
+    let host = MockCapabilityHost::new();
+
+    // Advance 10 frames: score increments and first obstacle moves left.
+    for _ in 0..10 {
+        runtime.advance_ticks(16.0, &host).await.unwrap().expect("step");
+    }
+    assert_eq!(runtime.state().get("score"), Some(&RuntimeValue::Int(10)));
+    assert_eq!(runtime.state().get("game-over"), Some(&RuntimeValue::Bool(false)));
+
+    // Trigger jump: player rises above ground on subsequent ticks.
+    runtime.dispatch_action("jump", &[], &host).await.unwrap();
+    runtime.advance_ticks(16.0, &host).await.unwrap().expect("jump frame");
+    let py = runtime.state().get("player-y").and_then(RuntimeValue::as_f64).unwrap_or(0.0);
+    assert!(py > 5.0, "expected player to rise after jump, got {py}");
+
+    // Without jumping again, advancing enough frames eventually hits an obstacle -> game over.
+    for _ in 0..120 {
+        if runtime.state().get("game-over") == Some(&RuntimeValue::Bool(true)) {
+            break;
+        }
+        let _ = runtime.advance_ticks(16.0, &host).await.unwrap();
+    }
+    assert_eq!(runtime.state().get("game-over"), Some(&RuntimeValue::Bool(true)));
+    assert_eq!(runtime.state().get("running"), Some(&RuntimeValue::Bool(false)));
 }
 
 #[test]

@@ -1299,7 +1299,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
             emit_anim(out, &pad);
         }
-        ViewKind::Box => {
+        ViewKind::Box | ViewKind::ZStack => {
             let align = swift_alignment(AlignAnchor::from_keyword(prop_keyword(node, "align")));
             let _ = writeln!(out, "{pad}ZStack(alignment: {align}) {{");
             if node.children.is_empty() {
@@ -1906,7 +1906,7 @@ fn emit_frame_modifier(
     is_root: bool,
 ) -> Result<(), CompileError> {
     let frame_alignment = match node.kind {
-        ViewKind::VStack | ViewKind::HStack | ViewKind::Box => {
+        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
             Some(AlignAnchor::from_keyword(prop_keyword(node, "align")))
         }
         _ => None,
