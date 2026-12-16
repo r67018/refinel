@@ -1274,3 +1274,60 @@ fn named_styles_apply_to_winui3_views() {
     assert!(xaml.contains("FontSize=\"18\""));
     assert!(xaml.contains("FontFamily=\"Georgia\""));
 }
+
+#[test]
+fn compiles_actions_that_replay_static_and_dynamic_animations() {
+    let source = r##"
+(app AnimateActionWinUi
+  (record Row (id :int) (label :string))
+  (screen Home
+    (state count :int 0)
+    (state rows (list Row) [(Row :id 1 :label "A")])
+    (action bump []
+      (do
+        (set! count (+ count 1))
+        (animate "card")
+        (animate "row_btn")))
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse)
+        (for :id "row_list" [row rows] :key (. row id)
+          (button :id "row_btn" :label (. row label) :animate :fade-in
+                  :on-tap (call bump)))
+        (button :id "cta" :label (str "Go " count) :animate :fade-in
+                :on-tap (call bump))))))
+"##;
+    let app = parse_app(source).expect("parse animate action app");
+    let bundle = compile_winui3(&app).expect("compile winui animate action app");
+
+    let helper = &bundle.files["RefinelAnimation.cs"];
+    assert!(helper.contains(
+        "public static void Replay(FrameworkElement element, RefinelAnimationSpec spec)"
+    ));
+    assert!(helper.contains("PlayInternal(element, spec, true);"));
+    assert!(helper.contains("PlayInternal(element, spec, false);"));
+
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    assert!(cs.contains("using System.Collections.Generic;"));
+    assert!(cs.contains(
+        "private readonly Dictionary<string, RefinelAnimationSpec> __refinelMotionSpecs = new();"
+    ));
+    assert!(cs.contains("private void RegisterRefinelMotion(string nodeId, FrameworkElement element, RefinelAnimationSpec spec)"));
+    assert!(cs.contains("private void ReplayRefinelMotion(string nodeId)"));
+    assert!(cs.contains("private void FlushRefinelAnimations()"));
+    assert!(cs.contains("RegisterRefinelMotion(\"card\", card, _animCard);"));
+    assert!(cs.contains("RegisterRefinelMotion(\"cta\", cta, _animCta);"));
+    assert!(cs.contains("RegisterRefinelMotion(\"row_btn\","));
+    assert!(cs.contains("__refinelPendingAnimations.Add(\"card\");"));
+    assert!(cs.contains("__refinelPendingAnimations.Add(\"row_btn\");"));
+    assert!(cs.contains("RefinelAnimation.Replay(element, spec);"));
+    let action_start = cs
+        .find("private void Bump()")
+        .expect("bump action method emitted");
+    let action_body = &cs[action_start..];
+    let update_idx = action_body.find("UpdateUi();").expect("UpdateUi call");
+    let flush_idx = action_body
+        .find("FlushRefinelAnimations();")
+        .expect("FlushRefinelAnimations call");
+    assert!(update_idx < flush_idx);
+}

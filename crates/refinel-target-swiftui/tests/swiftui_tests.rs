@@ -329,7 +329,7 @@ fn swiftc_typecheck_bundle(files: &std::collections::BTreeMap<String, String>, l
         return;
     }
     let sdk_out = Command::new("/usr/bin/xcrun")
-        .args(["--show-sdk-path"])
+        .args(["--sdk", "macosx", "--show-sdk-path"])
         .env_remove("DEVELOPER_DIR")
         .env_remove("SDKROOT")
         .env_remove("MACOSX_DEPLOYMENT_TARGET")
@@ -352,6 +352,8 @@ fn swiftc_typecheck_bundle(files: &std::collections::BTreeMap<String, String>, l
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).expect("create temp dir for swiftc typecheck");
+    let module_cache = tmp_dir.join("clang-module-cache");
+    std::fs::create_dir_all(&module_cache).expect("create temp module cache dir");
 
     let mut swift_paths = Vec::new();
     for (name, content) in files {
@@ -362,12 +364,25 @@ fn swiftc_typecheck_bundle(files: &std::collections::BTreeMap<String, String>, l
         }
     }
 
-    let output = Command::new("/usr/bin/swiftc")
+    let mut command = Command::new("/usr/bin/swiftc");
+    command
         .arg("-typecheck")
         .arg("-parse-as-library")
+        .arg("-module-cache-path")
+        .arg(&module_cache)
         .arg("-sdk")
-        .arg(&sdk_path)
+        .arg(&sdk_path);
+    if let Some(plugin_dir) = std::path::Path::new(&sdk_path)
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map(|developer| developer.join("usr/lib/swift/host/plugins"))
+        && plugin_dir.is_dir()
+    {
+        command.arg("-plugin-path").arg(plugin_dir);
+    }
+    let output = command
         .args(&swift_paths)
+        .env("CLANG_MODULE_CACHE_PATH", &module_cache)
         .env_remove("DEVELOPER_DIR")
         .env_remove("SDKROOT")
         .env_remove("MACOSX_DEPLOYMENT_TARGET")
@@ -951,4 +966,44 @@ fn named_styles_apply_to_swiftui_views() {
     let swift = &bundle.files["HomeView.swift"];
     assert!(swift.contains("Font.custom(\"Georgia\", size: 12)"));
     assert!(swift.contains("Font.custom(\"Georgia\", size: 18)"));
+}
+
+#[test]
+fn compile_swiftui_actions_replay_animation_modifiers_and_typecheck() {
+    let source = r##"
+(app AnimateActionSwift
+  (screen Home
+    (state count :int 0)
+    (action bump []
+      (do
+        (set! count (+ count 1))
+        (animate "card")))
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse)
+        (button :id "cta" :label (str "Go " count) :animate :fade-in
+                :on-tap (call bump))))))
+"##;
+    let app = parse_app(source).expect("parse animate action app");
+    let bundle = compile_swiftui(&app).expect("compile swiftui animate action app");
+
+    let runtime = &bundle.files["RefinelIcons.swift"];
+    assert!(runtime.contains("let replayToken: Int"));
+    assert!(runtime.contains("replayToken: Int = 0"));
+    assert!(runtime.contains(".onChange(of: replayToken)"));
+    assert!(runtime.contains("private func replay()"));
+    assert!(runtime.contains("import Foundation"));
+
+    let home = &bundle.files["HomeView.swift"];
+    assert!(home.contains("@State private var __refinelMotionReplay: [String: Int] = [:]"));
+    assert!(home.contains("__refinelMotionReplay[\"card\", default: 0] += 1"));
+    assert!(
+        home.contains(
+            "loop: .infinite, replayToken: __refinelMotionReplay[\"card\", default: 0]))"
+        )
+    );
+    assert!(
+        home.contains("loop: .once, replayToken: __refinelMotionReplay[\"cta\", default: 0]))")
+    );
+    swiftc_typecheck_bundle(&bundle.files, "animate_actions");
 }
