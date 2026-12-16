@@ -5,8 +5,8 @@ use refinel_server::{
     AiBackendKind, AiChatEngine, AiConfig, ApiKeySource, AvailableModel, ChatRole, CliPreset,
     ClientMessage, DevSession, McpBackend, McpServer, MemorySecretStore, PreviewOverlay,
     SecretStore, SecretUpdate, ServerMessage, StoragePaths, ToolRunStatus, build_router_with_ai,
-    check_server_health, fetch_available_models_with_secrets, secret_ref_for_api_profile,
-    serve_listener_with_ai,
+    UndoHistoryStore, check_server_health, fetch_available_models_with_secrets,
+    secret_ref_for_api_profile, serve_listener_with_ai,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1119,6 +1119,164 @@ async fn unified_undo_redo_across_direct_and_mcp_edits_preserves_state() {
 
     let _ = ws.close(None).await;
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn undo_redo_history_persists_across_restart_and_discards_stale_history() {
+    let tmp = TempDirGuard::new("undo-persist");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+    let storage_paths = StoragePaths::with_base_dir(tmp.file("storage"));
+    let history_store = UndoHistoryStore::from_paths(&storage_paths);
+    let history_path = history_store.path_for_project(&rfl_path);
+
+    let edit_size = |size: i64| {
+        vec![RewriteOp::SetNodePropLiteral {
+            node_id: "title".to_string(),
+            prop: "size".to_string(),
+            value: LiteralValue::Int(size),
+        }]
+    };
+
+    // Fresh project has no persisted undo history.
+    let session = DevSession::load_file_with_storage(&rfl_path, &storage_paths)
+        .expect("load counter.rfl");
+    let (_, _, can_undo, can_redo) = session.snapshot_with_history().await;
+    assert!(!can_undo);
+    assert!(!can_redo);
+    assert!(!history_path.exists());
+
+    // Two edits create an undo stack scoped to the persisted current source.
+    session
+        .commit_ops(edit_size(36))
+        .await
+        .expect("edit size 36");
+    session
+        .commit_ops(edit_size(40))
+        .await
+        .expect("edit size 40");
+    let after_two_edits = std::fs::read_to_string(&rfl_path).expect("read edited source");
+    assert!(after_two_edits.contains(":size 40"));
+    assert!(history_path.exists(), "undo history file should be created");
+    let saved_json = std::fs::read_to_string(&history_path).expect("read undo history");
+    assert!(saved_json.contains("\"schema_version\": 1"));
+    drop(session);
+
+    // Restart restores both undo steps.
+    let restarted = DevSession::load_file_with_storage(&rfl_path, &storage_paths)
+        .expect("reload counter.rfl");
+    let (_, source, can_undo, can_redo) = restarted.snapshot_with_history().await;
+    assert_eq!(source, after_two_edits);
+    assert!(can_undo);
+    assert!(!can_redo);
+
+    restarted.undo().await.expect("undo").expect("snapshot");
+    let (_, source, can_undo, can_redo) = restarted.snapshot_with_history().await;
+    assert!(source.contains(":size 36"));
+    assert!(!source.contains(":size 40"));
+    assert!(can_undo);
+    assert!(can_redo);
+
+    restarted.undo().await.expect("undo").expect("snapshot");
+    let (_, source, can_undo, can_redo) = restarted.snapshot_with_history().await;
+    assert_eq!(source, COUNTER_RFL);
+    assert!(!can_undo);
+    assert!(can_redo);
+    assert_eq!(
+        std::fs::read_to_string(&rfl_path).expect("read undone source"),
+        COUNTER_RFL
+    );
+    drop(restarted);
+
+    // Restart restores both redo steps even when can_undo is false.
+    let redo_session = DevSession::load_file_with_storage(&rfl_path, &storage_paths)
+        .expect("reload for redo");
+    let (_, source, can_undo, can_redo) = redo_session.snapshot_with_history().await;
+    assert_eq!(source, COUNTER_RFL);
+    assert!(!can_undo);
+    assert!(can_redo);
+
+    redo_session.redo().await.expect("redo").expect("snapshot");
+    let (_, source, _, _) = redo_session.snapshot_with_history().await;
+    assert!(source.contains(":size 36"));
+    redo_session.redo().await.expect("redo").expect("snapshot");
+    let (_, source, can_undo, can_redo) = redo_session.snapshot_with_history().await;
+    assert_eq!(source, after_two_edits);
+    assert!(can_undo);
+    assert!(!can_redo);
+
+    // Undo then make a new edit: redo is cleared and the cleared state survives restart.
+    redo_session
+        .undo()
+        .await
+        .expect("undo before new edit")
+        .expect("snapshot");
+    redo_session
+        .commit_ops(edit_size(44))
+        .await
+        .expect("new edit");
+    let after_new_edit = std::fs::read_to_string(&rfl_path).expect("read new edit");
+    assert!(after_new_edit.contains(":size 44"));
+    drop(redo_session);
+
+    let new_edit_session = DevSession::load_file_with_storage(&rfl_path, &storage_paths)
+        .expect("reload after new edit");
+    let (_, source, can_undo, can_redo) = new_edit_session.snapshot_with_history().await;
+    assert_eq!(source, after_new_edit);
+    assert!(can_undo);
+    assert!(!can_redo);
+    new_edit_session
+        .undo()
+        .await
+        .expect("undo new edit")
+        .expect("snapshot");
+    let (_, source, _, _) = new_edit_session.snapshot_with_history().await;
+    assert!(source.contains(":size 36"));
+    drop(new_edit_session);
+
+    // If the project file changed outside the app, stale undo history is discarded.
+    let externally_changed = after_new_edit.replace(":size 44", ":size 52");
+    std::fs::write(&rfl_path, &externally_changed).expect("write external change");
+    let stale_session = DevSession::load_file_with_storage(&rfl_path, &storage_paths)
+        .expect("reload after external change");
+    let (_, source, can_undo, can_redo) = stale_session.snapshot_with_history().await;
+    assert_eq!(source, externally_changed);
+    assert!(!can_undo);
+    assert!(!can_redo);
+    assert!(
+        !history_path.exists(),
+        "stale undo history file should be removed"
+    );
+    drop(stale_session);
+}
+
+#[tokio::test]
+async fn undo_history_persists_after_external_file_reload() {
+    let tmp = TempDirGuard::new("undo-persist-reload");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+    let storage_paths = StoragePaths::with_base_dir(tmp.file("storage"));
+
+    let session = DevSession::load_file_with_storage(&rfl_path, &storage_paths)
+        .expect("load counter.rfl");
+    let edited = COUNTER_RFL.replace(":size 28", ":size 40");
+    std::fs::write(&rfl_path, &edited).expect("write external edit");
+    assert!(session.reload_from_disk_if_changed().await.expect("reload"));
+    drop(session);
+
+    let restarted = DevSession::load_file_with_storage(&rfl_path, &storage_paths)
+        .expect("reload counter.rfl");
+    let (_, source, can_undo, _) = restarted.snapshot_with_history().await;
+    assert_eq!(source, edited);
+    assert!(can_undo);
+    restarted
+        .undo()
+        .await
+        .expect("undo external reload")
+        .expect("snapshot");
+    let (_, source, _, can_redo) = restarted.snapshot_with_history().await;
+    assert_eq!(source, COUNTER_RFL);
+    assert!(can_redo);
 }
 
 #[tokio::test]

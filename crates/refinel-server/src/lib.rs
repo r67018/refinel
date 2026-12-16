@@ -36,7 +36,8 @@ pub use storage::{
     CHAT_HISTORY_SCHEMA_VERSION, CachedModelList, ChatHistoryBackend, ChatHistoryStore,
     DEFAULT_MODEL_CACHE_TTL_MS, JsonFileStore, JsonLoadOutcome, KEYRING_SERVICE_NAME,
     KeyringSecretStore, MODEL_CACHE_SCHEMA_VERSION, MemorySecretStore, ModelCacheFile,
-    ModelCacheStore, PersistedChatHistory, SecretStore, StoragePaths, canonical_project_path,
-    current_unix_ms, default_secret_store, project_path_hash,
+    ModelCacheStore, PersistedChatHistory, PersistedUndoHistory, SecretStore, StoragePaths,
+    UNDO_HISTORY_SCHEMA_VERSION, UndoHistoryStore, canonical_project_path, current_unix_ms,
+    default_secret_store, project_path_hash,
 };
 pub use ws::{build_router, build_router_with_ai, serve, serve_listener, serve_listener_with_ai};
