@@ -20,7 +20,7 @@ use refinel_core::ast::{
 use refinel_core::{
     AnimationEasing, AnimationKeyframe, AnimationLoop, AnimationPreset, AnimationSpec, ColorPair,
     CubicBezier, MAX_KEYFRAMES, MAX_OFFSET_PX, PropProvenance, RenderNode, ResolvedProp,
-    ResolvedPropValue, RewriteOp, TokensSnapshot, format_keyframes, parse_keyframes,
+    ResolvedPropValue, RewriteOp, TextWrap, TokensSnapshot, format_keyframes, parse_keyframes,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -229,7 +229,12 @@ pub fn insert_keyframe_at_midpoint(
         .clamp(0.0, 100.0);
     let x = (a.x + (b.x - a.x) * frac).round();
     let y = (a.y + (b.y - a.y) * frac).round();
-    let inserted = AnimationKeyframe::new(mid, opacity_pct / 100.0, x, y);
+    let inserted = AnimationKeyframe::new(
+        mid,
+        opacity_pct / 100.0,
+        x,
+        y,
+    );
     let mut out = keyframes.to_vec();
     out.insert(insert_idx, inserted);
     Some((out, insert_idx))
@@ -269,20 +274,20 @@ pub fn parse_keyframe_input_key(key: &str) -> Option<(String, usize, KeyframeCha
 pub enum InspectorCategory {
     #[default]
     Text,
-    Color,
     Layout,
+    Appearance,
     Motion,
 }
 
 impl InspectorCategory {
     /// Canonical tab order shared across all editable element kinds.
-    pub const ALL: [Self; 4] = [Self::Text, Self::Color, Self::Layout, Self::Motion];
+    pub const ALL: [Self; 4] = [Self::Text, Self::Appearance, Self::Layout, Self::Motion];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Text => "テキスト",
-            Self::Color => "色",
             Self::Layout => "レイアウト",
+            Self::Appearance => "見た目",
             Self::Motion => "動き",
         }
     }
@@ -290,8 +295,8 @@ impl InspectorCategory {
     pub fn icon(self) -> Icon {
         match self {
             Self::Text => Icon::NodeText,
-            Self::Color => Icon::Palette,
             Self::Layout => Icon::Spacing,
+            Self::Appearance => Icon::Appearance,
             Self::Motion => Icon::Sparkles,
         }
     }
@@ -299,9 +304,11 @@ impl InspectorCategory {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "text" | "テキスト" => Some(Self::Text),
-            "color" | "色" => Some(Self::Color),
             "layout" | "spacing" | "size" | "margin" | "レイアウト" | "余白" | "サイズ" => {
                 Some(Self::Layout)
+            }
+            "appearance" | "look" | "visual" | "color" | "色" | "見た目" | "外観" => {
+                Some(Self::Appearance)
             }
             "motion" | "animation" | "animate" | "動き" | "アニメーション" => {
                 Some(Self::Motion)
@@ -313,7 +320,7 @@ impl InspectorCategory {
     pub fn for_kind(kind: &str) -> &'static [Self] {
         match kind {
             "text" | "button" | "text-field" => &Self::ALL,
-            "vstack" | "hstack" | "box" => &[Self::Color, Self::Layout, Self::Motion],
+            "vstack" | "hstack" | "box" => &[Self::Appearance, Self::Layout, Self::Motion],
             _ => &[],
         }
     }
@@ -329,9 +336,10 @@ impl InspectorCategory {
 
     pub fn for_prop(kind: &str, prop_name: &str) -> Self {
         match prop_name {
-            "color" | "bg" => Self::Color,
-            "radius" | "width" | "height" | "padding" | "margin" | "gap" => Self::Layout,
-            "animate" | "duration" | "delay" | "loop" | "easing" | "keyframes" => Self::Motion,
+            "color" | "bg" | "border-color" | "radius" | "shadow" | "border" => Self::Appearance,
+            "width" | "height" | "padding" | "margin" | "gap" => Self::Layout,
+            "animate" | "animate-on" | "duration" | "delay" | "loop" | "easing"
+            | "keyframes" => Self::Motion,
             "align" => {
                 if matches!(kind, "text" | "text-field") {
                     Self::Text
@@ -367,6 +375,8 @@ pub struct InspectorUiState {
     pub icon_drawer_scroll: ScrollHandle,
     pub style_menu_open_key: Option<String>,
     pub style_drawer_scroll: ScrollHandle,
+    pub trigger_target_menu_open_key: Option<String>,
+    pub trigger_target_drawer_scroll: ScrollHandle,
     /// Selected keyframe index for each node's custom motion timeline.
     pub selected_keyframe: HashMap<String, usize>,
 }
@@ -386,6 +396,9 @@ impl InspectorUiState {
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.style_menu_open_key = None;
         self.style_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.trigger_target_menu_open_key = None;
+        self.trigger_target_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.selected_keyframe.clear();
         self.expanded_color_pickers.clear();
@@ -427,6 +440,9 @@ impl InspectorUiState {
         self.style_menu_open_key = None;
         self.style_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.trigger_target_menu_open_key = None;
+        self.trigger_target_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         self.expanded_color_pickers.clear();
     }
 
@@ -447,6 +463,16 @@ impl InspectorUiState {
             self.icon_menu_open_key = Some(key.to_string());
         }
         self.icon_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+    }
+
+    pub fn toggle_trigger_target_menu(&mut self, key: &str) {
+        if self.trigger_target_menu_open_key.as_deref() == Some(key) {
+            self.trigger_target_menu_open_key = None;
+        } else {
+            self.trigger_target_menu_open_key = Some(key.to_string());
+        }
+        self.trigger_target_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
     }
 
@@ -555,7 +581,6 @@ pub enum ColorTarget {
 
 pub struct InspectorCallbacks {
     pub on_toggle_presentation: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
-    pub on_close: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_start_popover_drag: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut gpui::App)>,
     pub on_select_edit_pane: Rc<dyn Fn(EditPane, &mut Window, &mut gpui::App)>,
     pub on_select_category: Rc<dyn Fn(InspectorCategory, &mut Window, &mut gpui::App)>,
@@ -566,6 +591,7 @@ pub struct InspectorCallbacks {
     pub on_toggle_font_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_toggle_icon_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_toggle_style_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_toggle_trigger_target_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_pick_icon: Rc<dyn Fn(String, String, String, String, &mut Window, &mut gpui::App)>,
     pub on_open_font_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_pick_custom_font:
@@ -602,6 +628,8 @@ pub struct InspectorInputs<'a> {
     pub icon_search_query: &'a str,
     pub style_search_input: &'a Entity<StudioTextInput>,
     pub style_search_query: &'a str,
+    pub trigger_target_search_input: &'a Entity<StudioTextInput>,
+    pub trigger_target_search_query: &'a str,
 }
 
 /// Renders the full Inspector body inside either the draggable floating Popover (`336px`)
@@ -611,6 +639,7 @@ pub fn render_inspector(
     client: &StudioClientState,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     animation_paused: bool,
@@ -645,7 +674,7 @@ pub fn render_inspector(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
 
-    // Header (drag grabber in Popover mode + node/pane title + presentation toggle + close)
+    // Header (drag grabber in Popover mode + node/pane title + presentation toggle)
     root = root.child(render_header(
         client,
         ui_state.edit_pane,
@@ -692,6 +721,7 @@ pub fn render_inspector(
                 &snapshot.tokens,
                 ui_state,
                 theme,
+                preview_is_dark,
                 fonts,
                 motion,
                 card_outer_w,
@@ -781,7 +811,7 @@ pub fn render_inspector(
         );
     }
 
-    // Photoshop-style category tab bar (`テキスト` / `色` / `レイアウト` / `動き`)
+    // Photoshop-style category tab bar (`テキスト` / `見た目` / `レイアウト` / `動き`)
     let active_category = ui_state.active_category.resolve_for_kind(&node.kind);
     let tabs = InspectorCategory::for_kind(&node.kind);
     if !tabs.is_empty() {
@@ -861,6 +891,7 @@ pub fn render_inspector(
                     client,
                     ui_state,
                     theme,
+                    preview_is_dark,
                     fonts,
                     motion,
                     card_outer_w,
@@ -1244,7 +1275,6 @@ fn render_header(
     }
 
     let on_toggle = Rc::clone(&callbacks.on_toggle_presentation);
-    let on_close = Rc::clone(&callbacks.on_close);
     let toggle_icon = if is_popover {
         Icon::SidebarRight
     } else {
@@ -1278,15 +1308,6 @@ fn render_header(
                         true,
                         theme,
                         move |window, cx| on_toggle(window, cx),
-                    ))
-                    .child(widgets::icon_circle_button(
-                        "insp_close",
-                        Icon::CloseX,
-                        26.0,
-                        false,
-                        true,
-                        theme,
-                        move |window, cx| on_close(window, cx),
                     )),
             ),
     )
@@ -1458,9 +1479,7 @@ fn render_style_option_row(
         })
         .child(div().flex_1().min_w_0().truncate().child(label));
     if selected {
-        row = row
-            .shadow(theme.pill_shadows())
-            .child(lucide_icon(Icon::Check, 12.0, fg));
+        row = row.shadow(theme.pill_shadows()).child(lucide_icon(Icon::Check, 12.0, fg));
     }
     row.into_any_element()
 }
@@ -1628,8 +1647,9 @@ fn render_style_picker_card(
                 .rounded(px(10.0))
                 .bg(theme.recessed_fill);
 
-            let show_none =
-                query.is_empty() || "なし".contains(query) || "none".contains(query_lower.as_str());
+            let show_none = query.is_empty()
+                || "なし".contains(query)
+                || "none".contains(query_lower.as_str());
             let mut options: Vec<(String, Option<String>)> = Vec::new();
             if show_none {
                 options.push(("なし".to_string(), None));
@@ -1735,6 +1755,7 @@ fn render_property_card(
     client: &StudioClientState,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     card_outer_w: f32,
@@ -1743,15 +1764,16 @@ fn render_property_card(
     inputs: &InspectorInputs<'_>,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
-    let inherited_style = slot.prop.as_ref().is_some_and(prop_is_inherited_style);
+    let inherited_style = slot
+        .prop
+        .as_ref()
+        .is_some_and(prop_is_inherited_style);
     let has_live_override = live_override_value(client, node, &slot.name).is_some();
     let is_local_set = slot.prop.is_some() && !inherited_style;
     let is_set_or_live = slot.prop.is_some() || has_live_override;
-    let effective = effective_slot_value(client, node, slot, theme.is_dark);
+    let effective = effective_slot_value(client, node, slot, preview_is_dark);
 
     inspector_card(theme, card_outer_w, focused, |mut card| {
-        // Minimal header: title emphasis distinguishes set vs unset, reset button only when set
-        // directly on this element (inherited shared-style values stay editable as overrides).
         let mut header = div()
             .flex()
             .flex_row()
@@ -1803,7 +1825,6 @@ fn render_property_card(
 
         card = card.child(header);
 
-        // Card body
         let body = match slot.prop.as_ref() {
             None => render_literal_editor(
                 node,
@@ -1813,6 +1834,7 @@ fn render_property_card(
                 tokens,
                 ui_state,
                 theme,
+                preview_is_dark,
                 fonts,
                 motion,
                 card_inner_w,
@@ -1830,6 +1852,7 @@ fn render_property_card(
                 tokens,
                 ui_state,
                 theme,
+                preview_is_dark,
                 fonts,
                 motion,
                 card_inner_w,
@@ -1837,7 +1860,11 @@ fn render_property_card(
                 callbacks,
             ),
             Some(ResolvedProp {
-                provenance: PropProvenance::Token { category, .. },
+                provenance:
+                    PropProvenance::Token {
+                        category,
+                        ..
+                    },
                 ..
             }) if category == "style" => render_literal_editor(
                 node,
@@ -1847,6 +1874,7 @@ fn render_property_card(
                 tokens,
                 ui_state,
                 theme,
+                preview_is_dark,
                 fonts,
                 motion,
                 card_inner_w,
@@ -1870,6 +1898,7 @@ fn render_property_card(
                 tokens,
                 ui_state,
                 theme,
+                preview_is_dark,
                 fonts,
                 card_inner_w,
                 inputs,
@@ -1878,7 +1907,7 @@ fn render_property_card(
             Some(ResolvedProp {
                 provenance: PropProvenance::Expression { .. },
                 ..
-            }) => render_expression_editor(&effective, theme, fonts),
+            }) => render_expression_editor(&effective, theme, preview_is_dark, fonts),
         };
         card.child(body)
     })
@@ -1893,6 +1922,7 @@ fn render_literal_editor(
     tokens: &TokensSnapshot,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     card_inner_w: f32,
@@ -1923,7 +1953,7 @@ fn render_literal_editor(
             card_inner_w,
             callbacks,
         ),
-        "bg" | "color" => render_literal_color_editor(
+        "bg" | "color" | "border-color" => render_literal_color_editor(
             node,
             prop_name,
             effective,
@@ -1932,6 +1962,7 @@ fn render_literal_editor(
             None,
             ui_state,
             theme,
+            preview_is_dark,
             fonts,
             card_inner_w,
             inputs,
@@ -1965,6 +1996,7 @@ fn render_literal_editor(
             tokens,
             None,
             theme,
+            preview_is_dark,
             fonts,
             card_inner_w,
             inputs,
@@ -1995,25 +2027,29 @@ fn render_literal_editor(
             is_set_or_live,
             tokens,
             theme,
+            preview_is_dark,
             fonts,
             motion,
             card_inner_w,
             inputs,
             callbacks,
         ),
-        "size" | "padding" | "margin" | "gap" | "radius" => render_numeric_editor(
-            node,
-            prop_name,
-            effective,
-            is_set_or_live,
-            tokens,
-            None,
-            theme,
-            fonts,
-            card_inner_w,
-            inputs,
-            callbacks,
-        ),
+        "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" => {
+            render_numeric_editor(
+                node,
+                prop_name,
+                effective,
+                is_set_or_live,
+                tokens,
+                None,
+                theme,
+                preview_is_dark,
+                fonts,
+                card_inner_w,
+                inputs,
+                callbacks,
+            )
+        }
         "align" if matches!(node.kind.as_str(), "vstack" | "hstack" | "box") => {
             render_align_editor(
                 node,
@@ -2034,6 +2070,15 @@ fn render_literal_editor(
             theme,
             callbacks,
         ),
+        "wrap" => render_wrap_editor(
+            node,
+            prop_name,
+            effective,
+            theme,
+            motion,
+            card_inner_w,
+            callbacks,
+        ),
         _ => match effective {
             ResolvedPropValue::String { .. } => {
                 render_literal_string_editor(&node.id, prop_name, theme, inputs)
@@ -2046,6 +2091,7 @@ fn render_literal_editor(
                 tokens,
                 None,
                 theme,
+                preview_is_dark,
                 fonts,
                 card_inner_w,
                 inputs,
@@ -2091,6 +2137,7 @@ fn render_literal_editor(
                 None,
                 ui_state,
                 theme,
+                preview_is_dark,
                 fonts,
                 card_inner_w,
                 inputs,
@@ -2120,7 +2167,7 @@ fn render_literal_editor(
                 )
             }
             ResolvedPropValue::Action { .. } | ResolvedPropValue::StateBind { .. } => {
-                render_expression_editor(effective, theme, fonts)
+                render_expression_editor(effective, theme, preview_is_dark, fonts)
             }
         },
     }
@@ -2507,7 +2554,9 @@ fn render_weight_editor(
 
     if menu_open {
         let cell_gap = 4.0_f32;
-        let row_w = ((card_inner_w - 12.0 - cell_gap) / 2.0).floor().max(96.0);
+        let row_w = ((card_inner_w - 12.0 - cell_gap) / 2.0)
+            .floor()
+            .max(96.0);
         let mut list = div()
             .flex()
             .flex_row()
@@ -2628,6 +2677,7 @@ fn render_numeric_editor(
     tokens: &TokensSnapshot,
     active_token: Option<&str>,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     card_inner_w: f32,
     inputs: &InspectorInputs<'_>,
@@ -2680,7 +2730,7 @@ fn render_numeric_editor(
             div()
                 .text_size(px(11.0))
                 .text_color(theme.text_tertiary)
-                .child("自動"),
+                .child(if prop_name == "shadow" { "0" } else { "自動" }),
         );
     } else {
         num_box = num_box.child(
@@ -2691,9 +2741,11 @@ fn render_numeric_editor(
                 .child(format_number(current)),
         );
     }
-    if !is_auto {
+    if !is_auto || prop_name == "shadow" {
         let unit = if matches!(prop_name, "duration" | "delay") {
             "ms"
+        } else if prop_name == "shadow" {
+            "%"
         } else {
             "pt"
         };
@@ -2736,6 +2788,7 @@ fn render_numeric_editor(
             active_token,
             tokens,
             theme,
+            preview_is_dark,
             callbacks,
         ));
     }
@@ -2805,6 +2858,7 @@ fn render_size_editor(
     is_set_or_live: bool,
     tokens: &TokensSnapshot,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     card_inner_w: f32,
@@ -2856,6 +2910,7 @@ fn render_size_editor(
             tokens,
             None,
             theme,
+            preview_is_dark,
             fonts,
             card_inner_w,
             inputs,
@@ -3118,11 +3173,10 @@ fn render_motion_editor(
     let parsed_keyframes = raw_keyframes.and_then(|raw| parse_keyframes(raw).ok());
     let is_custom = animate_raw.as_deref() == Some("custom")
         || (animate_raw.is_none() && parsed_keyframes.is_some());
-    let current_preset = spec.as_ref().and_then(|s| s.preset).or_else(|| {
-        animate_raw
-            .as_deref()
-            .and_then(AnimationPreset::from_keyword)
-    });
+    let current_preset = spec
+        .as_ref()
+        .and_then(|s| s.preset)
+        .or_else(|| animate_raw.as_deref().and_then(AnimationPreset::from_keyword));
     let is_active = spec.is_some() || is_custom;
     let custom_keyframes = if is_custom {
         parsed_keyframes.unwrap_or_else(default_custom_keyframes)
@@ -3140,8 +3194,10 @@ fn render_motion_editor(
         .map(AnimationSpec::default_loop)
         .unwrap_or(AnimationLoop::Once);
     let current_loop = spec.as_ref().map(|s| s.loop_mode).unwrap_or(default_loop);
-    let easing_custom_selected =
-        matches!(props.get("easing"), Some(ResolvedPropValue::String { .. }));
+    let easing_custom_selected = matches!(
+        props.get("easing"),
+        Some(ResolvedPropValue::String { .. })
+    );
     let current_easing = match props.get("easing") {
         Some(ResolvedPropValue::Keyword { value }) => AnimationEasing::from_keyword(value),
         Some(ResolvedPropValue::String { .. }) => None,
@@ -3185,6 +3241,25 @@ fn render_motion_editor(
             theme,
             card_outer_w,
             card_inner_w,
+            callbacks,
+        ));
+        let current_trigger = props.get("animate-on").and_then(|value| match value {
+            ResolvedPropValue::Keyword { value } => {
+                Some(value.trim().trim_start_matches(':').to_string())
+            }
+            _ => None,
+        });
+        panel = panel.child(render_motion_trigger_card(
+            node,
+            client,
+            &edit_id,
+            &ui_id,
+            current_trigger.as_deref(),
+            ui_state,
+            theme,
+            card_outer_w,
+            card_inner_w,
+            inputs,
             callbacks,
         ));
         if is_custom {
@@ -3365,6 +3440,7 @@ fn render_motion_preset_card(
     let ui_id = node.id.clone();
     let has_animate_prop = node.props.iter().any(|p| p.name == "animate");
     let has_keyframes_prop = node.props.iter().any(|p| p.name == "keyframes");
+    let has_animate_on_prop = node.props.iter().any(|p| p.name == "animate-on");
     let options: [(&str, &str, Icon); 10] = [
         ("none", "なし", Icon::CloseX),
         ("fade-in", "フェードイン", Icon::Sparkles),
@@ -3392,12 +3468,18 @@ fn render_motion_preset_card(
         } else {
             AnimationPreset::from_keyword(value)
         };
-        let ops = motion_preset_selection_ops(
+        let mut ops = motion_preset_selection_ops(
             &edit_id,
             preset_choice,
             has_animate_prop,
             has_keyframes_prop,
         );
+        if preset_choice.is_none() && has_animate_on_prop {
+            ops.push(RewriteOp::RemoveNodeProp {
+                node_id: edit_id.clone(),
+                prop: "animate-on".to_string(),
+            });
+        }
         grid = grid.child(widgets::pill_button(
             format!("anim_preset:{ui_id}:{value}"),
             *label,
@@ -3453,6 +3535,386 @@ fn render_motion_preset_card(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnimationTriggerSource {
+    event: &'static str,
+    source_id: String,
+}
+
+fn collect_animation_trigger_sources(
+    node: &RenderNode,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<AnimationTriggerSource>,
+) {
+    if node.kind == "button" || node.kind == "text-field" {
+        let source_id = node
+            .source_id
+            .clone()
+            .unwrap_or_else(|| node.id.clone());
+        if seen.insert(source_id.clone()) {
+            let event = if node.kind == "button" { "tap" } else { "submit" };
+            out.push(AnimationTriggerSource { event, source_id });
+        }
+    }
+    for child in &node.children {
+        collect_animation_trigger_sources(child, seen, out);
+    }
+}
+
+fn matching_animation_trigger_targets<'a>(
+    sources: &'a [AnimationTriggerSource],
+    event: &str,
+    query: &str,
+) -> Vec<&'a AnimationTriggerSource> {
+    let query_lower = query.trim().to_ascii_lowercase();
+    sources
+        .iter()
+        .filter(|source| {
+            source.event == event
+                && (query_lower.is_empty()
+                    || source
+                        .source_id
+                        .to_ascii_lowercase()
+                        .contains(query_lower.as_str()))
+        })
+        .collect()
+}
+
+fn parse_animation_trigger_keyword(current: Option<&str>) -> (Option<&str>, Option<&str>) {
+    let Some(trigger) = current else {
+        return (None, None);
+    };
+    let Some((event, source_id)) = trigger.trim().trim_start_matches(':').split_once('/') else {
+        return (None, None);
+    };
+    let event = if event
+        .trim()
+        .trim_start_matches(':')
+        .eq_ignore_ascii_case("tap")
+    {
+        "tap"
+    } else if event
+        .trim()
+        .trim_start_matches(':')
+        .eq_ignore_ascii_case("submit")
+    {
+        "submit"
+    } else {
+        return (None, None);
+    };
+    (Some(event), Some(source_id.trim()))
+}
+
+fn motion_trigger_target_selection_ops(
+    edit_id: &str,
+    event: &str,
+    source_id: &str,
+) -> Vec<RewriteOp> {
+    vec![RewriteOp::SetNodePropLiteral {
+        node_id: edit_id.to_string(),
+        prop: "animate-on".to_string(),
+        value: LiteralValue::Keyword(format!("{event}/{source_id}")),
+    }]
+}
+
+fn motion_trigger_event_selection_ops(
+    edit_id: &str,
+    event: Option<&str>,
+    current_target: Option<&str>,
+    sources: &[AnimationTriggerSource],
+    has_trigger_prop: bool,
+) -> Vec<RewriteOp> {
+    let Some(event) = event else {
+        return motion_trigger_selection_ops(edit_id, None, has_trigger_prop);
+    };
+    let target = current_target
+        .and_then(|target| {
+            sources
+                .iter()
+                .find(|source| source.event == event && source.source_id == target)
+        })
+        .or_else(|| sources.iter().find(|source| source.event == event));
+    let Some(target) = target else {
+        return Vec::new();
+    };
+    motion_trigger_target_selection_ops(edit_id, event, &target.source_id)
+}
+
+fn trigger_field_label(label: &'static str, theme: &ResolvedTheme) -> gpui::Div {
+    div()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.text_secondary)
+        .child(label)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_motion_trigger_card(
+    node: &RenderNode,
+    client: &StudioClientState,
+    edit_id: &str,
+    ui_id: &str,
+    current_trigger: Option<&str>,
+    ui_state: &InspectorUiState,
+    theme: &ResolvedTheme,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let mut sources = Vec::new();
+    if let Some(snapshot) = client.snapshot.as_ref() {
+        let mut seen = std::collections::HashSet::new();
+        collect_animation_trigger_sources(&snapshot.tree, &mut seen, &mut sources);
+    }
+    let (current_event, current_target) = parse_animation_trigger_keyword(current_trigger);
+    let has_trigger_prop = node.props.iter().any(|p| p.name == "animate-on")
+        || current_trigger.is_some();
+    let has_tap = sources.iter().any(|source| source.event == "tap");
+    let has_submit = sources.iter().any(|source| source.event == "submit");
+    let events: [(&str, &str, bool); 3] = [
+        ("appear", "表示したとき", true),
+        ("tap", "押したとき", has_tap),
+        ("submit", "送信したとき", has_submit),
+    ];
+    let menu_key = format!("{ui_id}:trigger_target");
+    let target_menu_open = ui_state.trigger_target_menu_open_key.as_deref()
+        == Some(menu_key.as_str());
+
+    let cols = 3usize;
+    let gap = 5.0_f32;
+    let mut event_row = div().flex().flex_row().gap(px(gap)).w_full();
+    for (idx, (event_key, label, enabled)) in events.iter().enumerate() {
+        let selected = match current_event {
+            Some(event) => *event_key == event,
+            None => *event_key == "appear",
+        };
+        let event_choice = if *event_key == "appear" {
+            None
+        } else {
+            Some(*event_key)
+        };
+        let ops = motion_trigger_event_selection_ops(
+            edit_id,
+            event_choice,
+            current_target,
+            &sources,
+            has_trigger_prop,
+        );
+        let on_commit = Rc::clone(&callbacks.on_commit_ops);
+        let on_close_menu = Rc::clone(&callbacks.on_toggle_trigger_target_menu);
+        let close_key = menu_key.clone();
+        let close_on_commit = target_menu_open;
+        event_row = event_row.child(widgets::pill_button(
+            format!("anim_trigger_event:{ui_id}:{event_key}"),
+            *label,
+            None,
+            selected,
+            *enabled,
+            false,
+            Some(cell_inner_width(card_inner_w, cols, gap, idx)),
+            27.0,
+            11.0,
+            theme,
+            move |window, cx| {
+                if !ops.is_empty() {
+                    on_commit(ops.clone(), window, cx);
+                }
+                if close_on_commit {
+                    on_close_menu(close_key.clone(), window, cx);
+                }
+            },
+        ));
+    }
+
+    let mut fields = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .w_full()
+        .child(trigger_field_label("イベント", theme))
+        .child(event_row);
+
+    if let Some(event) = current_event {
+        let display_target = current_target.unwrap_or("なし").to_string();
+        let has_target = current_target.is_some();
+        let mut target_col = div().flex().flex_col().gap(px(6.0)).w_full();
+        if target_menu_open {
+            let on_close = Rc::clone(&callbacks.on_toggle_trigger_target_menu);
+            let close_key = menu_key.clone();
+            target_col = target_col.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "trigger_target_trigger:{ui_id}"
+                    )))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .rounded(px(9.0))
+                    .bg(theme.recessed_fill)
+                    .child(lucide_icon(Icon::Search, 13.0, theme.text_tertiary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(inputs.trigger_target_search_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_close(close_key.clone(), window, cx);
+                            })
+                            .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
+                    ),
+            );
+        } else {
+            let on_open = Rc::clone(&callbacks.on_toggle_trigger_target_menu);
+            let open_key = menu_key.clone();
+            target_col = target_col.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "trigger_target_trigger:{ui_id}"
+                    )))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .rounded(px(9.0))
+                    .bg(theme.recessed_fill)
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_open(open_key.clone(), window, cx);
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(if has_target {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if has_target {
+                                theme.text_primary
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(display_target),
+                    )
+                    .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
+            );
+        }
+
+        if target_menu_open {
+            let row_w = (card_inner_w - 12.0).max(120.0);
+            let matching =
+                matching_animation_trigger_targets(&sources, event, inputs.trigger_target_search_query);
+            let mut list = div()
+                .id(SharedString::from(format!(
+                    "trigger_target_drawer:{ui_id}"
+                )))
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(3.0))
+                .w_full()
+                .max_h(px(180.0))
+                .overflow_y_scroll()
+                .track_scroll(&ui_state.trigger_target_drawer_scroll)
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+            if matching.is_empty() {
+                list = list.child(
+                    div()
+                        .w(px(row_w))
+                        .py(px(10.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_tertiary)
+                        .child("一致するターゲットなし"),
+                );
+            } else {
+                for source in matching {
+                    let selected = current_target == Some(source.source_id.as_str());
+                    let ops = motion_trigger_target_selection_ops(edit_id, event, &source.source_id);
+                    let on_commit = Rc::clone(&callbacks.on_commit_ops);
+                    let on_close = Rc::clone(&callbacks.on_toggle_trigger_target_menu);
+                    let close_key = menu_key.clone();
+                    list = list.child(render_style_option_row(
+                        format!("trigger_target_pick:{ui_id}:{}", source.source_id),
+                        source.source_id.clone(),
+                        selected,
+                        theme,
+                        row_w,
+                        move |window, cx| {
+                            if !ops.is_empty() && !selected {
+                                on_commit(ops.clone(), window, cx);
+                            }
+                            on_close(close_key.clone(), window, cx);
+                        },
+                    ));
+                }
+            }
+            target_col = target_col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .w_full()
+                    .p(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(theme.recessed_fill)
+                    .child(list),
+            );
+        }
+
+        fields = fields
+            .child(trigger_field_label("ターゲット", theme))
+            .child(target_col);
+    }
+
+    inspector_card(theme, card_outer_w, false, |card| {
+        card.child(motion_card_title("トリガー", theme))
+            .child(fields)
+    })
+}
+
+pub fn motion_trigger_selection_ops(
+    edit_id: &str,
+    keyword: Option<&str>,
+    has_trigger_prop: bool,
+) -> Vec<RewriteOp> {
+    match keyword {
+        Some(keyword) => vec![RewriteOp::SetNodePropLiteral {
+            node_id: edit_id.to_string(),
+            prop: "animate-on".to_string(),
+            value: LiteralValue::Keyword(keyword.to_string()),
+        }],
+        None if has_trigger_prop => vec![RewriteOp::RemoveNodeProp {
+            node_id: edit_id.to_string(),
+            prop: "animate-on".to_string(),
+        }],
+        None => Vec::new(),
+    }
+}
+
 fn render_motion_preview_card(
     edit_id: &str,
     animation_paused: bool,
@@ -3466,51 +3928,44 @@ fn render_motion_preview_card(
     let on_pause = Rc::clone(&callbacks.on_toggle_animation_pause);
     let btn_w = cell_inner_width(card_inner_w, 2, 6.0, 0);
     inspector_card(theme, card_outer_w, false, |card| {
-        card.child(motion_card_title("プレビュー", theme)).child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(6.0))
-                .w_full()
-                .child(widgets::pill_button(
-                    format!("motion_replay:{edit_id}"),
-                    "再生",
-                    Some(Icon::Play),
-                    false,
-                    true,
-                    true,
-                    Some(btn_w),
-                    29.0,
-                    11.5,
-                    theme,
-                    move |window, cx| {
-                        on_replay(replay_id.clone(), window, cx);
-                    },
-                ))
-                .child(widgets::pill_button(
-                    format!("motion_pause:{edit_id}"),
-                    if animation_paused {
-                        "再開"
-                    } else {
-                        "一時停止"
-                    },
-                    Some(if animation_paused {
-                        Icon::Play
-                    } else {
-                        Icon::Pause
-                    }),
-                    false,
-                    true,
-                    true,
-                    Some(btn_w),
-                    29.0,
-                    11.5,
-                    theme,
-                    move |window, cx| {
-                        on_pause(window, cx);
-                    },
-                )),
-        )
+        card.child(motion_card_title("プレビュー", theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .w_full()
+                    .child(widgets::pill_button(
+                        format!("motion_replay:{edit_id}"),
+                        "再生",
+                        Some(Icon::Play),
+                        false,
+                        true,
+                        true,
+                        Some(btn_w),
+                        29.0,
+                        11.5,
+                        theme,
+                        move |window, cx| {
+                            on_replay(replay_id.clone(), window, cx);
+                        },
+                    ))
+                    .child(widgets::pill_button(
+                        format!("motion_pause:{edit_id}"),
+                        if animation_paused { "再開" } else { "一時停止" },
+                        Some(if animation_paused { Icon::Play } else { Icon::Pause }),
+                        false,
+                        true,
+                        true,
+                        Some(btn_w),
+                        29.0,
+                        11.5,
+                        theme,
+                        move |window, cx| {
+                            on_pause(window, cx);
+                        },
+                    )),
+            )
     })
 }
 
@@ -3886,24 +4341,23 @@ fn render_motion_keyframes_card(
     let selected_kf = keyframes[selected];
     let mono = fonts.mono();
     let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
-    let make_channel_drag =
-        |channel: KeyframeChannel,
-         index: usize,
-         min: f64,
-         max: f64|
-         -> Rc<dyn Fn(&MouseDownEvent, Bounds<Pixels>, &mut Window, &mut gpui::App)> {
-            let on_drag = Rc::clone(&on_drag);
-            let target = SliderTarget::MotionKeyframe {
-                node_id: edit_id.to_string(),
-                keyframe_index: index,
-                channel,
-                min,
-                max,
-            };
-            Rc::new(move |ev, bounds, window, cx| {
-                on_drag(target.clone(), bounds, ev, window, cx);
-            })
+    let make_channel_drag = |channel: KeyframeChannel,
+                             index: usize,
+                             min: f64,
+                             max: f64|
+     -> Rc<dyn Fn(&MouseDownEvent, Bounds<Pixels>, &mut Window, &mut gpui::App)> {
+        let on_drag = Rc::clone(&on_drag);
+        let target = SliderTarget::MotionKeyframe {
+            node_id: edit_id.to_string(),
+            keyframe_index: index,
+            channel,
+            min,
+            max,
         };
+        Rc::new(move |ev, bounds, window, cx| {
+            on_drag(target.clone(), bounds, ev, window, cx);
+        })
+    };
 
     let mut card_col = div().flex().flex_col().gap(px(6.0)).w_full();
     // Endpoints stay anchored at 0% / 100%; only internal keyframes expose an editable position row.
@@ -4070,11 +4524,10 @@ fn collect_motion_input_specs(
     });
     let is_custom = animate_raw.as_deref() == Some("custom")
         || (animate_raw.is_none() && parsed_keyframes.is_some());
-    let current_preset = spec.as_ref().and_then(|s| s.preset).or_else(|| {
-        animate_raw
-            .as_deref()
-            .and_then(AnimationPreset::from_keyword)
-    });
+    let current_preset = spec
+        .as_ref()
+        .and_then(|s| s.preset)
+        .or_else(|| animate_raw.as_deref().and_then(AnimationPreset::from_keyword));
     let is_active = spec.is_some() || is_custom;
     if !is_active {
         return;
@@ -4087,10 +4540,7 @@ fn collect_motion_input_specs(
     for (prop, default_value) in [("duration", duration_default), ("delay", 0.0_f32)] {
         let is_set_or_live = props.contains_key(prop);
         let value = match prop {
-            "duration" => spec
-                .as_ref()
-                .map(|s| s.duration_ms)
-                .unwrap_or(default_value),
+            "duration" => spec.as_ref().map(|s| s.duration_ms).unwrap_or(default_value),
             _ => spec.as_ref().map(|s| s.delay_ms).unwrap_or(default_value),
         };
         specs.push(InspectorInputSpec {
@@ -4261,6 +4711,7 @@ fn render_literal_color_editor(
     active_token: Option<&str>,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     card_inner_w: f32,
     inputs: &InspectorInputs<'_>,
@@ -4277,10 +4728,11 @@ fn render_literal_color_editor(
             active_token,
             tokens,
             theme,
+            preview_is_dark,
             callbacks,
         ));
     }
-    let current_hex = extract_hex(effective, theme.is_dark)
+    let current_hex = extract_hex(effective, preview_is_dark)
         .unwrap_or("#2563EB")
         .to_string();
     let picker_key = format!("lit_color:{ui_id}:{prop_name}");
@@ -4481,6 +4933,7 @@ fn render_token_editor(
     tokens: &TokensSnapshot,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     card_inner_w: f32,
     inputs: &InspectorInputs<'_>,
@@ -4496,11 +4949,12 @@ fn render_token_editor(
             Some(token_name),
             tokens,
             theme,
+            preview_is_dark,
             callbacks,
         ));
     }
     if category == "color" {
-        let current_hex = extract_hex(effective, theme.is_dark)
+        let current_hex = extract_hex(effective, preview_is_dark)
             .unwrap_or("#2563EB")
             .to_string();
         let picker_key = format!("detach_color:{}:{}", node.id, prop_name);
@@ -4597,7 +5051,7 @@ fn resolve_style_prop(
     {
         return value.clone();
     }
-    let is_color_prop = matches!(prop.name.as_str(), "bg" | "color");
+    let is_color_prop = matches!(prop.name.as_str(), "bg" | "color" | "border-color");
     match &prop.value {
         PropValue::Literal(lit) => match lit {
             LiteralValue::Str(s) if is_color_prop => ResolvedPropValue::Color {
@@ -4633,16 +5087,12 @@ fn resolve_style_prop(
                 let value = client
                     .effective_number_token(*category, name)
                     .or_else(|| match category {
-                        TokenCategory::Space => tokens
-                            .spaces
-                            .iter()
-                            .find(|s| s.name == *name)
-                            .map(|s| s.value),
-                        TokenCategory::Radius => tokens
-                            .radii
-                            .iter()
-                            .find(|r| r.name == *name)
-                            .map(|r| r.value),
+                        TokenCategory::Space => {
+                            tokens.spaces.iter().find(|s| s.name == *name).map(|s| s.value)
+                        }
+                        TokenCategory::Radius => {
+                            tokens.radii.iter().find(|r| r.name == *name).map(|r| r.value)
+                        }
                         TokenCategory::Color => None,
                     })
                     .unwrap_or(0.0);
@@ -4674,13 +5124,18 @@ fn style_usage_count(node: &RenderNode, style_name: &str) -> usize {
 }
 
 fn editor_section_title(title: &'static str, theme: &ResolvedTheme) -> gpui::Div {
-    div().flex().flex_row().items_center().w_full().child(
-        div()
-            .text_size(px(13.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.text_primary)
-            .child(title),
-    )
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child(title),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4689,6 +5144,7 @@ fn render_style_editor(
     tokens: &TokensSnapshot,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     card_outer_w: f32,
@@ -4696,7 +5152,6 @@ fn render_style_editor(
     inputs: &InspectorInputs<'_>,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
-    let _ = motion;
     let mut column = div()
         .flex()
         .flex_col()
@@ -4806,6 +5261,7 @@ fn render_style_editor(
             tokens,
             ui_state,
             theme,
+            preview_is_dark,
             fonts,
             motion,
             card_outer_w,
@@ -4827,6 +5283,7 @@ fn render_style_property_card(
     tokens: &TokensSnapshot,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     card_outer_w: f32,
@@ -4896,7 +5353,7 @@ fn render_style_property_card(
             card_inner_w,
             callbacks,
         ),
-        "bg" | "color" => render_literal_color_editor(
+        "bg" | "color" | "border-color" => render_literal_color_editor(
             style_node,
             prop_name,
             effective,
@@ -4905,6 +5362,7 @@ fn render_style_property_card(
             active_token,
             ui_state,
             theme,
+            preview_is_dark,
             fonts,
             card_inner_w,
             inputs,
@@ -4930,21 +5388,30 @@ fn render_style_property_card(
             card_inner_w,
             callbacks,
         ),
-        "size" | "padding" | "margin" | "gap" | "radius" | "width" | "height" => {
-            render_numeric_editor(
-                style_node,
-                prop_name,
-                effective,
-                true,
-                tokens,
-                active_token,
-                theme,
-                fonts,
-                card_inner_w,
-                inputs,
-                callbacks,
-            )
-        }
+        "wrap" => render_wrap_editor(
+            style_node,
+            prop_name,
+            effective,
+            theme,
+            motion,
+            card_inner_w,
+            callbacks,
+        ),
+        "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" | "width"
+        | "height" => render_numeric_editor(
+            style_node,
+            prop_name,
+            effective,
+            true,
+            tokens,
+            active_token,
+            theme,
+            preview_is_dark,
+            fonts,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
         _ => render_literal_editor(
             style_node,
             prop_name,
@@ -4953,6 +5420,7 @@ fn render_style_property_card(
             tokens,
             ui_state,
             theme,
+            preview_is_dark,
             fonts,
             motion,
             card_inner_w,
@@ -5013,13 +5481,18 @@ fn render_theme_editor(
             } else {
                 tok.name.clone()
             };
-            let mut token_col = div().flex().flex_col().gap(px(6.0)).w_full().child(
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text_primary)
-                    .child(label),
-            );
+            let mut token_col = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_primary)
+                        .child(label),
+                );
             for (mode_label, mode_key, is_dark, hex, other_hex) in [
                 (
                     "Light",
@@ -5136,7 +5609,8 @@ fn render_theme_editor(
             );
         }
         column = column.child(inspector_card(theme, card_outer_w, false, |card| {
-            card.child(editor_section_title(title, theme)).child(body)
+            card.child(editor_section_title(title, theme))
+                .child(body)
         }));
     }
 
@@ -5146,9 +5620,11 @@ fn render_theme_editor(
 fn render_expression_editor(
     effective: &ResolvedPropValue,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
 ) -> AnyElement {
-    if let Some(preview_row) = render_dynamic_value_preview(effective, theme, fonts) {
+    if let Some(preview_row) = render_dynamic_value_preview(effective, theme, preview_is_dark, fonts)
+    {
         preview_row
     } else {
         let (left_label, right_label) = match effective {
@@ -5184,6 +5660,7 @@ fn render_expression_editor(
 fn render_dynamic_value_preview(
     effective: &ResolvedPropValue,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
 ) -> Option<AnyElement> {
     let value_el: AnyElement = match effective {
@@ -5223,7 +5700,7 @@ fn render_dynamic_value_preview(
             .child(if *value { "オン" } else { "オフ" })
             .into_any_element(),
         ResolvedPropValue::Color { light, dark } => {
-            let hex = if theme.is_dark { dark } else { light };
+            let hex = if preview_is_dark { dark } else { light };
             let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.accent);
             div()
                 .flex()
@@ -5353,6 +5830,56 @@ fn render_keyword_pills(
     wrap.into_any_element()
 }
 
+fn render_wrap_editor(
+    node: &RenderNode,
+    prop_name: &str,
+    effective: &ResolvedPropValue,
+    theme: &ResolvedTheme,
+    motion: &mut MotionStore,
+    card_inner_w: f32,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let current = match TextWrap::from_resolved(Some(effective)) {
+        TextWrap::Wrap => 0,
+        TextWrap::NoWrap => 1,
+        TextWrap::Ellipsis => 2,
+    };
+    let font_size = (((card_inner_w - 6.0) / 3.0 - 6.0) / 6.0).clamp(9.5, 11.5);
+    let on_commit = Rc::clone(&callbacks.on_commit_ops);
+    let nid = editable_node_id(node).to_string();
+    let pname = prop_name.to_string();
+    widgets::segmented_control(
+        "wrap_mode",
+        &format!("wrap_mode:{}:{}", node.id, prop_name),
+        &["折り返す", "折り返さない", "省略"],
+        current,
+        card_inner_w,
+        29.0,
+        font_size,
+        false,
+        SegmentStyle::Accent,
+        theme,
+        motion,
+        move |idx, window, cx| {
+            let keyword = match idx {
+                1 => "nowrap",
+                2 => "ellipsis",
+                _ => "wrap",
+            };
+            on_commit(
+                vec![RewriteOp::SetNodePropLiteral {
+                    node_id: nid.clone(),
+                    prop: pname.clone(),
+                    value: LiteralValue::Keyword(keyword.to_string()),
+                }],
+                window,
+                cx,
+            );
+        },
+    )
+    .into_any_element()
+}
+
 fn render_align_editor(
     node: &RenderNode,
     prop_name: &str,
@@ -5412,7 +5939,8 @@ fn render_align_editor(
                 2 => AxisAlign::End,
                 _ => AxisAlign::Center,
             };
-            let keyword = align_axis_keyword(Some(current_for_h.as_str()), Some(horizontal), None);
+            let keyword =
+                align_axis_keyword(Some(current_for_h.as_str()), Some(horizontal), None);
             on_commit_h(
                 vec![RewriteOp::SetNodePropLiteral {
                     node_id: nid_h.clone(),
@@ -5448,7 +5976,8 @@ fn render_align_editor(
                 2 => AxisAlign::End,
                 _ => AxisAlign::Center,
             };
-            let keyword = align_axis_keyword(Some(current_for_v.as_str()), None, Some(vertical));
+            let keyword =
+                align_axis_keyword(Some(current_for_v.as_str()), None, Some(vertical));
             on_commit_v(
                 vec![RewriteOp::SetNodePropLiteral {
                     node_id: nid_v.clone(),
@@ -5503,6 +6032,7 @@ fn render_token_picker_strip(
     active_token: Option<&str>,
     tokens: &TokensSnapshot,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
     let ui_id = node.id.as_str();
@@ -5520,7 +6050,7 @@ fn render_token_picker_strip(
         TokenCategory::Color => {
             for tok in &tokens.colors {
                 let is_cur = active_token == Some(tok.name.as_str());
-                let hex = if theme.is_dark { &tok.dark } else { &tok.light };
+                let hex = if preview_is_dark { &tok.dark } else { &tok.light };
                 let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.text_secondary);
                 let fill = if is_cur {
                     theme.accent
@@ -5772,7 +6302,9 @@ pub fn collect_inspector_input_specs(
                     });
                 }
                 "width" | "height" => {
-                    if is_set_or_live && let ResolvedPropValue::Number { value } = &effective {
+                    if is_set_or_live
+                        && let ResolvedPropValue::Number { value } = &effective
+                    {
                         specs.push(InspectorInputSpec {
                             key: format!("num:{}:{}", spec_node_id, slot.name),
                             initial_value: format_number(*value),
@@ -5785,13 +6317,15 @@ pub fn collect_inspector_input_specs(
                         });
                     }
                 }
-                "size" | "padding" | "margin" | "gap" | "radius" => {
+                "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" => {
                     let val_str = match &effective {
                         ResolvedPropValue::Number { value } => format_number(*value),
                         _ => "0".to_string(),
                     };
                     let (initial_value, placeholder) = if is_set_or_live {
                         (val_str, "0".to_string())
+                    } else if slot.name == "shadow" {
+                        (String::new(), "0".to_string())
                     } else {
                         (String::new(), "自動".to_string())
                     };
@@ -5806,7 +6340,7 @@ pub fn collect_inspector_input_specs(
                         max_lines: 1,
                     });
                 }
-                "bg" | "color" => {
+                "bg" | "color" | "border-color" => {
                     let pk = format!("lit_color:{}:{}", spec_node_id, slot.name);
                     if ui_state.expanded_color_pickers.contains(&pk) {
                         let hex = extract_hex(&effective, is_dark)
@@ -5938,7 +6472,8 @@ fn collect_style_input_specs(
                     });
                 }
             }
-            "size" | "padding" | "margin" | "gap" | "radius" | "width" | "height" => {
+            "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" | "width"
+            | "height" => {
                 let initial_value = match &effective {
                     ResolvedPropValue::Number { value } => format_number(*value),
                     _ => "0".to_string(),
@@ -5954,7 +6489,7 @@ fn collect_style_input_specs(
                     max_lines: 1,
                 });
             }
-            "bg" | "color" => {
+            "bg" | "color" | "border-color" => {
                 let pk = format!("lit_color:{style_node_id}:{}", prop.name);
                 if ui_state.expanded_color_pickers.contains(&pk) {
                     let hex = extract_hex(&effective, is_dark)
@@ -6065,7 +6600,7 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
                 0.0
             },
         },
-        "margin" | "gap" | "radius" | "width" | "height" => {
+        "margin" | "gap" | "radius" | "shadow" | "border" | "width" | "height" => {
             ResolvedPropValue::Number { value: 0.0 }
         }
         "align" => ResolvedPropValue::Keyword {
@@ -6074,6 +6609,9 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
             } else {
                 "center".to_string()
             },
+        },
+        "wrap" => ResolvedPropValue::Keyword {
+            value: "wrap".to_string(),
         },
         "icon" => ResolvedPropValue::Icon {
             name: String::new(),
@@ -6097,6 +6635,10 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
             light: "#F1F5F9".to_string(),
             dark: "#1E293B".to_string(),
         },
+        "border-color" => ResolvedPropValue::Color {
+            light: "#0F172A".to_string(),
+            dark: "#F8FAFC".to_string(),
+        },
         _ => ResolvedPropValue::String {
             value: String::new(),
         },
@@ -6105,21 +6647,25 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
 
 fn standard_category_props(kind: &str, category: InspectorCategory) -> &'static [&'static str] {
     match (kind, category) {
-        ("text", InspectorCategory::Text) => &["value", "font", "weight", "size", "align", "icon"],
+        ("text", InspectorCategory::Text) => {
+            &["value", "font", "weight", "size", "align", "wrap", "icon"]
+        }
         ("button", InspectorCategory::Text) => &["label", "font", "weight", "size", "icon"],
         ("text-field", InspectorCategory::Text) => {
             &["placeholder", "font", "weight", "size", "align"]
         }
-        ("text" | "button" | "text-field", InspectorCategory::Color) => &["color", "bg"],
-        ("vstack" | "hstack" | "box", InspectorCategory::Color) => &["bg"],
-        ("vstack" | "hstack", InspectorCategory::Layout) => &[
-            "gap", "padding", "margin", "align", "radius", "width", "height",
-        ],
-        ("box", InspectorCategory::Layout) => {
-            &["padding", "margin", "align", "radius", "width", "height"]
+        ("vstack" | "hstack", InspectorCategory::Layout) => {
+            &["gap", "padding", "margin", "align", "width", "height"]
         }
+        ("box", InspectorCategory::Layout) => &["padding", "margin", "align", "width", "height"],
         ("text" | "button" | "text-field", InspectorCategory::Layout) => {
-            &["padding", "margin", "radius", "width", "height"]
+            &["padding", "margin", "width", "height"]
+        }
+        ("text" | "button" | "text-field", InspectorCategory::Appearance) => {
+            &["color", "bg", "border-color", "radius", "shadow", "border"]
+        }
+        ("vstack" | "hstack" | "box", InspectorCategory::Appearance) => {
+            &["bg", "border-color", "radius", "shadow", "border"]
         }
         (
             "vstack" | "hstack" | "box" | "text" | "button" | "text-field",
@@ -6169,7 +6715,10 @@ pub fn category_prop_slots_for_node(
     }
 
     for p in &node.props {
-        if matches!(p.name.as_str(), "bind" | "on-tap" | "on-submit" | "style") {
+        if matches!(
+            p.name.as_str(),
+            "bind" | "on-tap" | "on-submit" | "style" | "animate-on"
+        ) {
             continue;
         }
         if inline_text_prop == Some(p.name.as_str()) {
@@ -6238,11 +6787,14 @@ fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "size" => "文字サイズ",
         "color" => "文字色",
         "bg" => "背景色",
+        "border" => "外枠",
+        "border-color" => "外枠の色",
         "icon" => "アイコン",
         "padding" => "パディング",
         "margin" => "マージン",
         "gap" => "要素間隔",
         "radius" => "角丸",
+        "shadow" => "影の濃さ",
         "width" => "幅",
         "height" => "高さ",
         "align" => {
@@ -6252,6 +6804,7 @@ fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
                 "整列"
             }
         }
+        "wrap" => "折り返し",
         "placeholder" => "プレースホルダ",
         "bind" => "入力データ",
         "label" => "ラベル",
@@ -6297,6 +6850,9 @@ fn keyword_display_label(keyword: &str) -> &str {
         "top-trailing" => "右上",
         "bottom-leading" => "左下",
         "bottom-trailing" => "右下",
+        "wrap" => "折り返す",
+        "nowrap" => "折り返さない",
+        "ellipsis" => "省略",
         _ => keyword,
     }
 }
@@ -6306,6 +6862,8 @@ fn slider_range(prop_name: &str) -> (f64, f64) {
         "size" => (8.0, 72.0),
         "padding" | "margin" | "gap" => (0.0, 64.0),
         "radius" => (0.0, 40.0),
+        "border" => (0.0, 24.0),
+        "shadow" => (0.0, 100.0),
         "width" | "height" => (0.0, 400.0),
         "duration" => (50.0, 5000.0),
         "delay" => (0.0, 3000.0),
@@ -6315,8 +6873,10 @@ fn slider_range(prop_name: &str) -> (f64, f64) {
 
 fn suggested_token_category(prop_name: &str, tokens: &TokensSnapshot) -> Option<TokenCategory> {
     match prop_name {
-        "bg" | "color" if !tokens.colors.is_empty() => Some(TokenCategory::Color),
-        "padding" | "margin" | "gap" if !tokens.spaces.is_empty() => Some(TokenCategory::Space),
+        "bg" | "color" | "border-color" if !tokens.colors.is_empty() => Some(TokenCategory::Color),
+        "padding" | "margin" | "gap" | "border" if !tokens.spaces.is_empty() => {
+            Some(TokenCategory::Space)
+        }
         "radius" if !tokens.radii.is_empty() => Some(TokenCategory::Radius),
         _ => None,
     }
@@ -6390,17 +6950,10 @@ mod tests {
             .into_iter()
             .map(|s| s.name)
             .collect();
-        assert_eq!(text_slots, vec!["font", "weight", "size", "align", "icon"]);
-
-        let color_slots = category_prop_slots(&node, InspectorCategory::Color);
         assert_eq!(
-            color_slots
-                .iter()
-                .map(|s| s.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["color", "bg"]
+            text_slots,
+            vec!["font", "weight", "size", "align", "wrap", "icon"]
         );
-        assert!(color_slots.iter().all(|s| s.prop.is_none()));
 
         let layout_slots = category_prop_slots(&node, InspectorCategory::Layout);
         assert_eq!(
@@ -6408,18 +6961,127 @@ mod tests {
                 .iter()
                 .map(|s| s.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["padding", "margin", "radius", "width", "height"]
+            vec!["padding", "margin", "width", "height"]
         );
+
+        let appearance_slots = category_prop_slots(&node, InspectorCategory::Appearance);
+        assert_eq!(
+            appearance_slots
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["color", "bg", "border-color", "radius", "shadow", "border"]
+        );
+        assert!(appearance_slots.iter().all(|s| s.prop.is_none()));
+    }
+
+    #[test]
+    fn border_properties_expose_numeric_and_color_editors() {
+        assert_eq!(
+            InspectorCategory::for_prop("box", "border"),
+            InspectorCategory::Appearance
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "shadow"),
+            InspectorCategory::Appearance
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "radius"),
+            InspectorCategory::Appearance
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "border-color"),
+            InspectorCategory::Appearance
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "bg"),
+            InspectorCategory::Appearance
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("text", "color"),
+            InspectorCategory::Appearance
+        );
+
+        let node = sample_node(
+            "box",
+            vec![
+                ResolvedProp {
+                    name: "border".to_string(),
+                    value: ResolvedPropValue::Number { value: 2.0 },
+                    provenance: PropProvenance::Literal {
+                        source: "2".to_string(),
+                    },
+                },
+                ResolvedProp {
+                    name: "border-color".to_string(),
+                    value: ResolvedPropValue::Color {
+                        light: "#EF4444".to_string(),
+                        dark: "#F87171".to_string(),
+                    },
+                    provenance: PropProvenance::Literal {
+                        source: "\"#EF4444\"".to_string(),
+                    },
+                },
+            ],
+        );
+        let mut client = StudioClientState::new("ws://localhost:0/ws".to_string(), true);
+        client.snapshot = Some(refinel_core::RuntimeSnapshot {
+            app_name: "Test".to_string(),
+            screen: "Home".to_string(),
+            tokens: TokensSnapshot {
+                colors: Vec::new(),
+                spaces: Vec::new(),
+                radii: Vec::new(),
+                styles: Vec::new(),
+                usage_counts: std::collections::BTreeMap::new(),
+            },
+            capabilities: Vec::new(),
+            state: std::collections::BTreeMap::new(),
+            tree: node,
+            revision: 1,
+        });
+        client.selected_node_id = Some("sample_box".to_string());
+
+        let mut ui = InspectorUiState::default();
+        ui.set_category(InspectorCategory::Appearance);
+        let appearance_specs = collect_inspector_input_specs(&client, &ui, false);
+        let border_spec = appearance_specs
+            .iter()
+            .find(|s| s.key == "num:sample_box:border")
+            .expect("border numeric input spec");
+        assert_eq!(border_spec.initial_value, "2");
+        assert!(border_spec.monospace);
+
+        ui.expand_color_picker("lit_color:sample_box:border-color");
+        let appearance_specs = collect_inspector_input_specs(&client, &ui, false);
+        let color_spec = appearance_specs
+            .iter()
+            .find(|s| s.key == "hex:lit_color:sample_box:border-color")
+            .expect("border color hex input spec");
+        assert_eq!(color_spec.initial_value, "#EF4444");
     }
 
     #[test]
     fn all_element_kinds_share_canonical_category_tab_order() {
         let canonical = InspectorCategory::ALL;
+        assert_eq!(InspectorCategory::Appearance.label(), "見た目");
+        assert_eq!(
+            InspectorCategory::parse("appearance"),
+            Some(InspectorCategory::Appearance)
+        );
+        assert_eq!(
+            InspectorCategory::parse("見た目"),
+            Some(InspectorCategory::Appearance)
+        );
+        assert_eq!(
+            InspectorCategory::parse("color"),
+            Some(InspectorCategory::Appearance)
+        );
         assert_eq!(
             canonical,
             [
                 InspectorCategory::Text,
-                InspectorCategory::Color,
+                InspectorCategory::Appearance,
                 InspectorCategory::Layout,
                 InspectorCategory::Motion,
             ]
@@ -6432,7 +7094,7 @@ mod tests {
             assert_eq!(
                 InspectorCategory::for_kind(kind),
                 &[
-                    InspectorCategory::Color,
+                    InspectorCategory::Appearance,
                     InspectorCategory::Layout,
                     InspectorCategory::Motion,
                 ]
@@ -6460,7 +7122,7 @@ mod tests {
         let mut state = InspectorUiState::default();
         let vstack = sample_node("vstack", Vec::new());
         state.on_selection_changed(Some(&vstack), None);
-        assert_eq!(state.active_category, InspectorCategory::Color);
+        assert_eq!(state.active_category, InspectorCategory::Appearance);
     }
 
     #[test]
@@ -6477,7 +7139,7 @@ mod tests {
         state.on_selection_changed(Some(&text_a), None);
         assert_eq!(state.active_category, InspectorCategory::Text);
         state.on_selection_changed(Some(&vstack), None);
-        assert_eq!(state.active_category, InspectorCategory::Color);
+        assert_eq!(state.active_category, InspectorCategory::Appearance);
         state.on_selection_changed(Some(&text_a), None);
         assert_eq!(state.active_category, InspectorCategory::Text);
 
@@ -6492,10 +7154,10 @@ mod tests {
 
         // A property-driven tab selection is remembered for its element as well.
         state.on_selection_changed(Some(&text_b), Some("bg"));
-        assert_eq!(state.active_category, InspectorCategory::Color);
+        assert_eq!(state.active_category, InspectorCategory::Appearance);
         state.on_selection_changed(Some(&vstack), None);
         state.on_selection_changed(Some(&text_b), None);
-        assert_eq!(state.active_category, InspectorCategory::Color);
+        assert_eq!(state.active_category, InspectorCategory::Appearance);
     }
 
     #[test]
@@ -6565,6 +7227,10 @@ mod tests {
         );
         assert_eq!(keyword_display_label("leading"), "左揃え");
         assert_eq!(keyword_display_label("top-trailing"), "右上");
+        assert_eq!(keyword_display_label("wrap"), "折り返す");
+        assert_eq!(keyword_display_label("nowrap"), "折り返さない");
+        assert_eq!(keyword_display_label("ellipsis"), "省略");
+        assert_eq!(prop_display_title("text", "wrap"), "折り返し");
     }
 
     #[test]
@@ -6577,24 +7243,14 @@ mod tests {
             align_axis_keyword(Some("top-leading"), None, Some(AxisAlign::End)),
             "bottom-leading"
         );
-        assert_eq!(
-            align_axis_keyword(None, Some(AxisAlign::Start), None),
-            "leading"
-        );
-        assert_eq!(
-            align_axis_keyword(None, None, Some(AxisAlign::Start)),
-            "top"
-        );
+        assert_eq!(align_axis_keyword(None, Some(AxisAlign::Start), None), "leading");
+        assert_eq!(align_axis_keyword(None, None, Some(AxisAlign::Start)), "top");
         assert_eq!(
             align_axis_keyword(Some("top"), Some(AxisAlign::Center), None),
             "top"
         );
         assert_eq!(
-            align_axis_keyword(
-                Some("top"),
-                Some(AxisAlign::Center),
-                Some(AxisAlign::Center)
-            ),
+            align_axis_keyword(Some("top"), Some(AxisAlign::Center), Some(AxisAlign::Center)),
             "center"
         );
         assert_eq!(axis_align_index(AxisAlign::Start), 0);
@@ -6626,13 +7282,14 @@ mod tests {
                 },
             ],
         );
-        let icon_text_slots: Vec<String> = category_prop_slots(&icon_text, InspectorCategory::Text)
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
+        let icon_text_slots: Vec<String> =
+            category_prop_slots(&icon_text, InspectorCategory::Text)
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
         assert_eq!(
             icon_text_slots,
-            vec!["value", "font", "weight", "size", "align", "icon"]
+            vec!["value", "font", "weight", "size", "align", "wrap", "icon"]
         );
 
         let dynamic_button = sample_node(
@@ -6692,7 +7349,7 @@ mod tests {
         client.selected_node_id = Some("sample_box".to_string());
 
         let mut ui = InspectorUiState::default();
-        ui.set_category(InspectorCategory::Layout);
+        ui.set_category(InspectorCategory::Appearance);
         let specs = collect_inspector_input_specs(&client, &ui, true);
 
         let radius = specs
@@ -6701,6 +7358,9 @@ mod tests {
             .expect("explicit zero radius spec");
         assert_eq!(radius.initial_value, "0");
         assert!(radius.monospace);
+
+        ui.set_category(InspectorCategory::Layout);
+        let specs = collect_inspector_input_specs(&client, &ui, true);
 
         assert!(
             specs.iter().all(|s| s.key != "num:sample_box:width"),
@@ -6749,7 +7409,7 @@ mod tests {
 
         assert!(category_prop_slots(&for_node, InspectorCategory::Text).is_empty());
         assert!(category_prop_slots(&for_node, InspectorCategory::Layout).is_empty());
-        assert!(category_prop_slots(&for_node, InspectorCategory::Color).is_empty());
+        assert!(category_prop_slots(&for_node, InspectorCategory::Appearance).is_empty());
 
         let mut flat = Vec::new();
         flatten_nodes(&for_node, &mut flat);
@@ -6816,7 +7476,7 @@ mod tests {
         client.selected_node_id = Some("task_row#2".to_string());
 
         let mut ui = InspectorUiState::default();
-        ui.set_category(InspectorCategory::Layout);
+        ui.set_category(InspectorCategory::Appearance);
         let specs = collect_inspector_input_specs(&client, &ui, false);
         let radius = specs
             .iter()
@@ -6885,7 +7545,7 @@ mod tests {
         let mut ui = InspectorUiState::default();
         ui.set_category(InspectorCategory::Layout);
 
-        // Selecting root hides width and height while keeping layout spacing and radius.
+        // Selecting root hides width and height while keeping layout spacing.
         client.selected_node_id = Some("home".to_string());
         let root_node = client.selected_node().expect("root selected");
         assert!(client.is_root_node(&root_node.id));
@@ -6896,11 +7556,10 @@ mod tests {
                 .collect();
         assert_eq!(
             root_slot_names,
-            vec!["gap", "padding", "margin", "align", "radius"]
+            vec!["gap", "padding", "margin", "align"]
         );
 
         let root_specs = collect_inspector_input_specs(&client, &ui, false);
-        assert!(root_specs.iter().any(|s| s.key == "num:home:radius"));
         assert!(!root_specs.iter().any(|s| s.key == "num:home:width"));
         assert!(!root_specs.iter().any(|s| s.key == "num:home:height"));
 
@@ -6911,6 +7570,31 @@ mod tests {
         let child_specs = collect_inspector_input_specs(&client, &ui, false);
         assert!(child_specs.iter().any(|s| s.key == "num:card:width"));
         assert!(!child_specs.iter().any(|s| s.key == "num:card:height"));
+
+        // Appearance properties remain available on the root node.
+        client.selected_node_id = Some("home".to_string());
+        ui.set_category(InspectorCategory::Appearance);
+        let root_node = client.selected_node().expect("root selected");
+        let root_appearance_names: Vec<String> =
+            category_prop_slots_for_node(root_node, InspectorCategory::Appearance, true)
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+        assert_eq!(
+            root_appearance_names,
+            vec!["bg", "border-color", "radius", "shadow", "border"]
+        );
+        let root_appearance_specs = collect_inspector_input_specs(&client, &ui, false);
+        assert!(
+            root_appearance_specs
+                .iter()
+                .any(|s| s.key == "num:home:radius")
+        );
+        assert!(
+            root_appearance_specs
+                .iter()
+                .any(|s| s.key == "num:home:shadow")
+        );
     }
 
     #[test]
@@ -6969,7 +7653,7 @@ mod tests {
         client.selected_node_id = Some("sample_button".to_string());
 
         let mut ui = InspectorUiState::default();
-        ui.set_category(InspectorCategory::Color);
+        ui.set_category(InspectorCategory::Appearance);
         ui.expand_color_picker("detach_color:sample_button:bg");
         ui.expand_color_picker("tok_color:sample_button:bg:primary");
 
@@ -6998,10 +7682,7 @@ mod tests {
 
         let mut edited = inserted.clone();
         let applied = update_keyframe_channel(&mut edited, 1, KeyframeChannel::Time, 140.0);
-        assert_eq!(
-            applied, 99.0,
-            "internal time clamps below the 100% endpoint"
-        );
+        assert_eq!(applied, 99.0, "internal time clamps below the 100% endpoint");
         let applied = update_keyframe_channel(&mut edited, 1, KeyframeChannel::X, -999.0);
         assert_eq!(applied, -(MAX_OFFSET_PX as f64));
         let applied = update_keyframe_channel(&mut edited, 0, KeyframeChannel::Opacity, 35.4);
@@ -7041,6 +7722,7 @@ mod tests {
         assert_eq!(state.selected_keyframe("card", kfs.len()), 1);
         assert_eq!(state.selected_keyframe("other", kfs.len()), 0);
     }
+
 
     #[test]
     fn motion_preset_selection_removes_keyframes_and_none_clears_animation() {
@@ -7092,7 +7774,10 @@ mod tests {
         (button :id "cta" :label "Go" :animate :slide-up :duration 700 :loop :alternate)))))
 "#;
         let app = refinel_core::parse_app(source).expect("parse source");
-        let node = app.screens[0].view.find_by_id("cta").expect("button node");
+        let node = app.screens[0]
+            .view
+            .find_by_id("cta")
+            .expect("button node");
         let spec = AnimationSpec::from_view_node(node);
         assert!(spec.is_some());
         let ops = motion_custom_conversion_ops(
@@ -7103,15 +7788,14 @@ mod tests {
         );
         let updated = refinel_core::apply_rewrites(source, &ops).expect("apply conversion");
         let report = refinel_core::verify_source(&updated);
-        assert!(
-            report.valid,
-            "converted source valid: {:?}",
-            report.diagnostics
-        );
+        assert!(report.valid, "converted source valid: {:?}", report.diagnostics);
         assert!(updated.contains(":animate :custom"));
         assert!(updated.contains(":keyframes "));
         let app2 = refinel_core::parse_app(&updated).expect("reparse");
-        let node2 = app2.screens[0].view.find_by_id("cta").expect("button node");
+        let node2 = app2.screens[0]
+            .view
+            .find_by_id("cta")
+            .expect("button node");
         let spec2 = AnimationSpec::from_view_node(node2).expect("custom spec");
         assert!(spec2.is_custom());
         assert_eq!(spec2.duration_ms, 700.0);
@@ -7137,8 +7821,7 @@ mod tests {
             title.prop("duration").is_some(),
             title.prop("loop").is_some(),
         );
-        let updated_plain =
-            refinel_core::apply_rewrites(plain, &ops).expect("apply plain conversion");
+        let updated_plain = refinel_core::apply_rewrites(plain, &ops).expect("apply plain conversion");
         assert!(refinel_core::verify_source(&updated_plain).valid);
         let app_plain2 = refinel_core::parse_app(&updated_plain).expect("reparse plain");
         let title2 = app_plain2.screens[0]
@@ -7227,38 +7910,17 @@ mod tests {
         ui.set_category(InspectorCategory::Motion);
         let specs = collect_inspector_input_specs(&client, &ui, true);
         let find = |key: &str| specs.iter().find(|s| s.key == key).cloned();
-        assert_eq!(
-            find("num:sample_box:duration")
-                .expect("duration")
-                .initial_value,
-            "800"
-        );
-        assert_eq!(
-            find("num:sample_box:delay").expect("delay").initial_value,
-            ""
-        );
-        assert_eq!(
-            find("kf:sample_box:0:opacity")
-                .expect("opacity0")
-                .initial_value,
-            "0"
-        );
+        assert_eq!(find("num:sample_box:duration").expect("duration").initial_value, "800");
+        assert_eq!(find("num:sample_box:delay").expect("delay").initial_value, "");
+        assert_eq!(find("kf:sample_box:0:opacity").expect("opacity0").initial_value, "0");
         assert_eq!(find("kf:sample_box:0:y").expect("y0").initial_value, "12");
         assert!(find("kf:sample_box:0:time").is_none());
 
         ui.set_selected_keyframe("sample_box", 1);
         let specs = collect_inspector_input_specs(&client, &ui, true);
         let find = |key: &str| specs.iter().find(|s| s.key == key).cloned();
-        assert_eq!(
-            find("kf:sample_box:1:time").expect("time1").initial_value,
-            "50"
-        );
-        assert_eq!(
-            find("kf:sample_box:1:opacity")
-                .expect("opacity1")
-                .initial_value,
-            "100"
-        );
+        assert_eq!(find("kf:sample_box:1:time").expect("time1").initial_value, "50");
+        assert_eq!(find("kf:sample_box:1:opacity").expect("opacity1").initial_value, "100");
         assert_eq!(find("kf:sample_box:1:y").expect("y1").initial_value, "-4");
         assert_eq!(find("kf:sample_box:1:x").expect("x1").initial_value, "0");
     }
@@ -7292,6 +7954,10 @@ mod tests {
         );
         assert_eq!(
             InspectorCategory::for_prop("box", "keyframes"),
+            InspectorCategory::Motion
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "animate-on"),
             InspectorCategory::Motion
         );
     }
@@ -7329,27 +7995,21 @@ mod tests {
 
         // Element pane always edits the selected element, using its own input keys.
         let specs = collect_inspector_input_specs(&client, &ui, true);
-        assert!(
-            specs
-                .iter()
-                .any(|s| { s.key == "num:sub1:size" && s.initial_value == "12" })
-        );
-        assert!(
-            specs
-                .iter()
-                .any(|s| { s.key == "font_custom:sub1:font" && s.initial_value == "Georgia" })
-        );
+        assert!(specs.iter().any(|s| {
+            s.key == "num:sub1:size" && s.initial_value == "12"
+        }));
+        assert!(specs.iter().any(|s| {
+            s.key == "font_custom:sub1:font" && s.initial_value == "Georgia"
+        }));
         assert!(!specs.iter().any(|s| s.key.contains("@style/")));
 
         // Style pane edits the selected shared style definition directly.
         ui.edit_pane = EditPane::Style;
         ui.selected_style = Some("subtitle".to_string());
         let specs = collect_inspector_input_specs(&client, &ui, true);
-        assert!(
-            specs
-                .iter()
-                .any(|s| { s.key == "num:@style/subtitle:size" && s.initial_value == "12" })
-        );
+        assert!(specs.iter().any(|s| {
+            s.key == "num:@style/subtitle:size" && s.initial_value == "12"
+        }));
         assert!(specs.iter().any(|s| {
             s.key == "font_custom:@style/subtitle:font" && s.initial_value == "Georgia"
         }));
@@ -7359,11 +8019,9 @@ mod tests {
         ui.edit_pane = EditPane::Theme;
         ui.expand_color_picker("tok_color:theme:light:ink");
         let specs = collect_inspector_input_specs(&client, &ui, true);
-        assert!(
-            specs.iter().any(|s| {
-                s.key == "hex:tok_color:theme:light:ink" && s.initial_value == "#0F172A"
-            })
-        );
+        assert!(specs.iter().any(|s| {
+            s.key == "hex:tok_color:theme:light:ink" && s.initial_value == "#0F172A"
+        }));
     }
 
     #[test]
@@ -7505,4 +8163,220 @@ mod tests {
         assert_eq!(height.initial_value, "388");
         assert!(height.monospace);
     }
+    #[test]
+    fn motion_trigger_selection_ops_set_remove_and_noop() {
+        let set_ops = motion_trigger_selection_ops("card", Some("tap/press_btn"), false);
+        assert_eq!(set_ops.len(), 1);
+        assert!(matches!(
+            &set_ops[0],
+            RewriteOp::SetNodePropLiteral { node_id, prop, value: LiteralValue::Keyword(value) }
+                if node_id == "card" && prop == "animate-on" && value == "tap/press_btn"
+        ));
+        let submit_ops = motion_trigger_selection_ops("result", Some("submit/search_input"), false);
+        assert!(matches!(
+            &submit_ops[0],
+            RewriteOp::SetNodePropLiteral { node_id, prop, value: LiteralValue::Keyword(value) }
+                if node_id == "result" && prop == "animate-on" && value == "submit/search_input"
+        ));
+        let remove_ops = motion_trigger_selection_ops("card", None, true);
+        assert_eq!(remove_ops.len(), 1);
+        assert!(matches!(
+            &remove_ops[0],
+            RewriteOp::RemoveNodeProp { node_id, prop }
+                if node_id == "card" && prop == "animate-on"
+        ));
+        assert!(motion_trigger_selection_ops("card", None, false).is_empty());
+    }
+
+    fn trigger_test_node(
+        id: &str,
+        kind: &str,
+        props: Vec<(&str, &str)>,
+        children: Vec<RenderNode>,
+    ) -> RenderNode {
+        RenderNode {
+            id: id.to_string(),
+            source_id: None,
+            kind: kind.to_string(),
+            props: props
+                .into_iter()
+                .map(|(name, value)| ResolvedProp {
+                    name: name.to_string(),
+                    value: ResolvedPropValue::String {
+                        value: value.to_string(),
+                    },
+                    provenance: PropProvenance::Literal {
+                        source: format!("\"{value}\""),
+                    },
+                })
+                .collect(),
+            active_branch: None,
+            children,
+        }
+    }
+
+    #[test]
+    fn animation_trigger_sources_collect_target_ids_for_events() {
+        let tree = trigger_test_node(
+            "root",
+            "vstack",
+            vec![],
+            vec![
+                trigger_test_node("press_btn", "button", vec![("label", "Press")], vec![]),
+                trigger_test_node(
+                    "search_input",
+                    "text-field",
+                    vec![("placeholder", "Search")],
+                    vec![],
+                ),
+                trigger_test_node("reset_btn", "button", vec![("label", "Reset")], vec![]),
+                trigger_test_node("plain_input", "text-field", vec![], vec![]),
+            ],
+        );
+        let mut client = StudioClientState::new("ws://localhost:0/ws".to_string(), true);
+        client.snapshot = Some(refinel_core::RuntimeSnapshot {
+            app_name: "Test".to_string(),
+            screen: "Home".to_string(),
+            tokens: TokensSnapshot {
+                colors: Vec::new(),
+                spaces: Vec::new(),
+                radii: Vec::new(),
+                styles: Vec::new(),
+                usage_counts: std::collections::BTreeMap::new(),
+            },
+            capabilities: Vec::new(),
+            state: std::collections::BTreeMap::new(),
+            tree,
+            revision: 1,
+        });
+        let mut sources = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        collect_animation_trigger_sources(
+            &client.snapshot.as_ref().unwrap().tree,
+            &mut seen,
+            &mut sources,
+        );
+        let rows: Vec<(&str, &str)> = sources
+            .iter()
+            .map(|source| (source.event, source.source_id.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("tap", "press_btn"),
+                ("submit", "search_input"),
+                ("tap", "reset_btn"),
+                ("submit", "plain_input"),
+            ]
+        );
+
+        let tap_ids = |query: &str| -> Vec<String> {
+            matching_animation_trigger_targets(&sources, "tap", query)
+                .into_iter()
+                .map(|source| source.source_id.clone())
+                .collect()
+        };
+        let submit_ids = |query: &str| -> Vec<String> {
+            matching_animation_trigger_targets(&sources, "submit", query)
+                .into_iter()
+                .map(|source| source.source_id.clone())
+                .collect()
+        };
+        assert_eq!(tap_ids(""), vec!["press_btn", "reset_btn"]);
+        assert_eq!(tap_ids("set_"), vec!["reset_btn"]);
+        assert_eq!(tap_ids("PRESS"), vec!["press_btn"]);
+        assert!(tap_ids("search").is_empty());
+        assert_eq!(submit_ids(""), vec!["search_input", "plain_input"]);
+        assert_eq!(submit_ids("inp"), vec!["search_input", "plain_input"]);
+        assert_eq!(
+            parse_animation_trigger_keyword(Some("tap/press_btn")),
+            (Some("tap"), Some("press_btn"))
+        );
+        assert_eq!(
+            parse_animation_trigger_keyword(Some(":submit/search_input")),
+            (Some("submit"), Some("search_input"))
+        );
+        assert_eq!(
+            parse_animation_trigger_keyword(Some("hold/press_btn")),
+            (None, None)
+        );
+        assert_eq!(parse_animation_trigger_keyword(None), (None, None));
+    }
+
+    #[test]
+    fn motion_trigger_event_and_target_ops_choose_event_and_target_separately() {
+        let sources = vec![
+            AnimationTriggerSource {
+                event: "tap",
+                source_id: "press_btn".to_string(),
+            },
+            AnimationTriggerSource {
+                event: "tap",
+                source_id: "reset_btn".to_string(),
+            },
+            AnimationTriggerSource {
+                event: "submit",
+                source_id: "search_input".to_string(),
+            },
+        ];
+        let assert_keyword = |ops: Vec<RewriteOp>, expected: &str| {
+            assert_eq!(ops.len(), 1);
+            assert!(
+                matches!(
+                    &ops[0],
+                    RewriteOp::SetNodePropLiteral { node_id, prop, value: LiteralValue::Keyword(value) }
+                        if node_id == "card" && prop == "animate-on" && value == expected
+                ),
+                "unexpected ops: {ops:?}"
+            );
+        };
+
+        let appear =
+            motion_trigger_event_selection_ops("card", None, Some("press_btn"), &sources, true);
+        assert_eq!(appear.len(), 1);
+        assert!(matches!(
+            &appear[0],
+            RewriteOp::RemoveNodeProp { node_id, prop }
+                if node_id == "card" && prop == "animate-on"
+        ));
+        assert!(motion_trigger_event_selection_ops("card", None, None, &sources, false).is_empty());
+
+        assert_keyword(
+            motion_trigger_event_selection_ops("card", Some("tap"), None, &sources, false),
+            "tap/press_btn",
+        );
+        assert_keyword(
+            motion_trigger_event_selection_ops(
+                "card",
+                Some("tap"),
+                Some("reset_btn"),
+                &sources,
+                true,
+            ),
+            "tap/reset_btn",
+        );
+        assert_keyword(
+            motion_trigger_event_selection_ops(
+                "card",
+                Some("tap"),
+                Some("search_input"),
+                &sources,
+                true,
+            ),
+            "tap/press_btn",
+        );
+        assert_keyword(
+            motion_trigger_event_selection_ops("card", Some("submit"), None, &sources, true),
+            "submit/search_input",
+        );
+        assert_keyword(
+            motion_trigger_target_selection_ops("card", "tap", "reset_btn"),
+            "tap/reset_btn",
+        );
+        assert!(
+            motion_trigger_event_selection_ops("card", Some("submit"), None, &sources[..2], true)
+                .is_empty()
+        );
+    }
+
 }

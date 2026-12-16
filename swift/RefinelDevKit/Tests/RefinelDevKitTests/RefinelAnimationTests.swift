@@ -142,6 +142,20 @@ final class RefinelAnimationTests: XCTestCase {
 
     // MARK: - Easing Curves
 
+    func testRestingFrameMatchesFinalKeyframe() throws {
+        let slideUp = try XCTUnwrap(
+            RefinelAnimationSpec(resolvedProps: ["animate": .keyword(value: "slide-up")])
+        )
+        assertFrame(slideUp.restingFrame, opacity: 1, x: 0, y: 0, finished: true)
+        let custom = try XCTUnwrap(
+            RefinelAnimationSpec(resolvedProps: [
+                "animate": .keyword(value: "custom"),
+                "keyframes": .string(value: "0% opacity=0 y=24; 100% opacity=80 y=-4")
+            ])
+        )
+        assertFrame(custom.restingFrame, opacity: 0.8, x: 0, y: -4, finished: true)
+    }
+
     func testEasingTablesMatchCoreBezierCurves() throws {
         let expected: [(RefinelAnimationEasing, RefinelCubicBezier)] = [
             (.linear, RefinelCubicBezier(x1: 0, y1: 0, x2: 1, y2: 1)!),

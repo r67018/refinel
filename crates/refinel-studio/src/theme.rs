@@ -252,6 +252,20 @@ impl ResolvedTheme {
     }
 }
 
+/// Resolves Studio's own chrome palette and the previewed app's palette.
+///
+/// The top-right appearance button only switches the previewed app theme. Studio's chrome
+/// stays on the OS appearance so toggling the preview never repaints the editor UI itself.
+pub fn resolve_studio_themes(
+    pref: ColorSchemePreference,
+    os_dark: bool,
+) -> (ResolvedTheme, ResolvedTheme) {
+    (
+        ResolvedTheme::for_dark(os_dark),
+        ResolvedTheme::for_dark(pref.is_dark(os_dark)),
+    )
+}
+
 pub fn parse_hex_rgba(raw: &str) -> Option<Rgba> {
     let hex = raw.trim().trim_start_matches('#');
     match hex.len() {
@@ -358,35 +372,6 @@ pub fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
     }
     .into()
 }
-
-/// Syncs macOS native window titlebar appearance (`NSAppearanceNameAqua` / `NSAppearanceNameDarkAqua`
-/// or system default) so Light Mode renders a crisp Light Aqua titlebar matching SwiftUI `CounterDevApp`.
-#[cfg(target_os = "macos")]
-pub fn sync_native_window_appearance(pref: ColorSchemePreference) {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSAppearance, NSApplication};
-    use objc2_foundation::NSString;
-
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let app = NSApplication::sharedApplication(mtm);
-    let appearance = match pref {
-        ColorSchemePreference::System => None,
-        ColorSchemePreference::Light => {
-            let name = NSString::from_str("NSAppearanceNameAqua");
-            NSAppearance::appearanceNamed(&name)
-        }
-        ColorSchemePreference::Dark => {
-            let name = NSString::from_str("NSAppearanceNameDarkAqua");
-            NSAppearance::appearanceNamed(&name)
-        }
-    };
-    app.setAppearance(appearance.as_deref());
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn sync_native_window_appearance(_pref: ColorSchemePreference) {}
 
 /// Queries the OS live modifier flags for the Option key where supported (macOS AppKit),
 /// ensuring momentary Edit Mode cannot stay stuck if a `flagsChanged` event is missed.
@@ -744,5 +729,22 @@ mod tests {
         let (h, s, v) = rgb_to_hsv(blue);
         let back = hsv_to_rgba(h, s, v, 1.0);
         assert_eq!(rgba_to_hex(back), "#2563EB");
+    }
+
+    #[test]
+    fn chrome_theme_ignores_preview_preference() {
+        for pref in [
+            ColorSchemePreference::System,
+            ColorSchemePreference::Light,
+            ColorSchemePreference::Dark,
+        ] {
+            let (chrome, preview) = resolve_studio_themes(pref, true);
+            assert!(chrome.is_dark);
+            assert_eq!(preview.is_dark, pref.is_dark(true));
+
+            let (chrome, preview) = resolve_studio_themes(pref, false);
+            assert!(!chrome.is_dark);
+            assert_eq!(preview.is_dark, pref.is_dark(false));
+        }
     }
 }

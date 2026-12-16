@@ -28,8 +28,9 @@ pub use protocol::{
     VariantSnapshot,
 };
 pub use session::{
-    CommitResult, CompileOutput, DEFAULT_DRAG_LOCK_TIMEOUT, DevSession, InitialWsState,
-    ProposeVariantsResult, SessionError, SourceResponse, StateResponse, default_compiler_registry,
+    CommitResult, CompileOutput, DEFAULT_DRAG_LOCK_TIMEOUT, DevSession, DocumentResponse,
+    InitialWsState, ProposeVariantsResult, SessionError, SourceResponse, StateResponse,
+    default_compiler_registry,
 };
 pub use storage::{
     CHAT_HISTORY_SCHEMA_VERSION, CachedModelList, ChatHistoryBackend, ChatHistoryStore,
@@ -38,6 +39,4 @@ pub use storage::{
     ModelCacheStore, PersistedChatHistory, SecretStore, StoragePaths, canonical_project_path,
     current_unix_ms, default_secret_store, project_path_hash,
 };
-pub use ws::{
-    build_router, build_router_with_ai, serve, serve_listener, serve_listener_with_ai,
-};
+pub use ws::{build_router, build_router_with_ai, serve, serve_listener, serve_listener_with_ai};

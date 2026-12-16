@@ -2,6 +2,7 @@ use crate::protocol::{
     PreviewOverlay, SelectionState, ServerMessage, VariantProposalInput, VariantSnapshot,
 };
 use refinel_core::ast::{Screen, ValueType, ViewNode};
+use refinel_core::document::DocumentSpec;
 use refinel_core::{
     CapabilityCallRecord, CapabilityHost, CompileError, CompilerRegistry, MockCapabilityHost,
     ParseError, RenderDiff, RewriteError, RewriteOp, Runtime, RuntimeError, RuntimeSnapshot,
@@ -82,6 +83,14 @@ pub struct SourceResponse {
     pub tokens: TokensSnapshot,
     pub capabilities: Vec<String>,
     pub revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentResponse {
+    pub path: Option<String>,
+    pub revision: u64,
+    pub active_screen: String,
+    pub document: DocumentSpec,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -526,6 +535,20 @@ impl DevSession {
         }
     }
 
+    pub async fn get_document(&self) -> DocumentResponse {
+        let doc = self.doc.lock().await;
+        let revision = doc.runtime.revision();
+        DocumentResponse {
+            path: doc
+                .source_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            revision,
+            active_screen: doc.runtime.active_screen().to_string(),
+            document: DocumentSpec::from_app(doc.runtime.app()),
+        }
+    }
+
     pub fn select_node(
         &self,
         node_id: Option<String>,
@@ -880,6 +903,24 @@ impl DevSession {
         let host = SessionCapabilityHost { session: self };
         let diff = doc.runtime.dispatch_action(action, &args, &host).await?;
         self.refresh_cached_view(&doc.runtime);
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let _ = self.tx.send(ServerMessage::Diff {
+            diff: diff.clone(),
+            source: None,
+            can_undo,
+            can_redo,
+        });
+        Ok(diff)
+    }
+
+    pub async fn invoke_event(
+        &self,
+        event: &str,
+        source_id: &str,
+    ) -> Result<RenderDiff, SessionError> {
+        let mut doc = self.doc.lock().await;
+        let diff = doc.runtime.dispatch_animation_event(event, source_id)?;
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
         let _ = self.tx.send(ServerMessage::Diff {

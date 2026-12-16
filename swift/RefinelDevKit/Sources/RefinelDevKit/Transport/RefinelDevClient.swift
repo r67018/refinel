@@ -100,6 +100,7 @@ public final class RefinelDevClient {
     public private(set) var canRedo: Bool = false
     public private(set) var variantsActive: Bool = false
     public private(set) var variants: [VariantSnapshot] = []
+    public private(set) var animationReplayTokens: [String: Int] = [:]
 
     public var isPinnedEditMode: Bool = false
     public var isOptionKeyHeld: Bool = false
@@ -356,6 +357,10 @@ public final class RefinelDevClient {
         sendClientMessage(.invokeAction(action: action, args: args))
     }
 
+    public func invokeEvent(_ event: String, sourceId: String) {
+        sendClientMessage(.invokeEvent(event: event, sourceId: sourceId))
+    }
+
     public func setState(name: String, value: RuntimeValue) {
         sendClientMessage(.setState(name: name, value: value))
     }
@@ -582,6 +587,7 @@ public final class RefinelDevClient {
         switch message {
         case .snapshot(let incomingSnapshot, let source, let canUndo, let canRedo):
             self.snapshot = incomingSnapshot
+            self.animationReplayTokens = [:]
             self.sourceCode = source
             self.canUndo = canUndo
             self.canRedo = canRedo
@@ -606,6 +612,9 @@ public final class RefinelDevClient {
         case .diff(let diff, let canUndo, let canRedo):
             self.canUndo = canUndo
             self.canRedo = canRedo
+            for nodeID in diff.animations {
+                animationReplayTokens[nodeID, default: 0] += 1
+            }
             if let current = snapshot {
                 let updated = current.applyingDiff(diff)
                 self.snapshot = updated
@@ -684,6 +693,33 @@ public final class RefinelDevClient {
 
         case .dragLockState(let active):
             self.isRemoteDragLocked = active
+        }
+    }
+
+    public func animationReplayToken(for node: RenderNode) -> Int {
+        animationReplayTokens[node.sourceId ?? node.id] ?? 0
+    }
+
+    public func hasAnimationTrigger(event: String, sourceId: String) -> Bool {
+        guard let root = snapshot?.tree else { return false }
+        let expected = "\(event)/\(sourceId)"
+        return Self.nodeHasAnimationTrigger(
+            root,
+            expected: expected,
+            effectiveProps: { [self] node in effectiveProps(for: node) }
+        )
+    }
+
+    private static func nodeHasAnimationTrigger(
+        _ node: RenderNode,
+        expected: String,
+        effectiveProps: (RenderNode) -> [String: ResolvedPropValue]
+    ) -> Bool {
+        if case .keyword(let value)? = effectiveProps(node)["animate-on"], value == expected {
+            return true
+        }
+        return node.children.contains { child in
+            nodeHasAnimationTrigger(child, expected: expected, effectiveProps: effectiveProps)
         }
     }
 

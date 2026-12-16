@@ -521,6 +521,7 @@ data class RenderDiff(
     val nodePatches: List<NodePatch> = emptyList(),
     @SerialName("full_tree")
     val fullTree: RenderNode? = null,
+    val animations: List<String> = emptyList(),
 )
 
 @Serializable
@@ -813,6 +814,14 @@ sealed interface ClientMessage {
     data class InvokeAction(
         val action: String,
         val args: List<RuntimeValue> = emptyList(),
+    ) : ClientMessage
+
+    @Serializable
+    @SerialName("invoke_event")
+    data class InvokeEvent(
+        val event: String,
+        @SerialName("source_id")
+        val sourceId: String,
     ) : ClientMessage
 
     @Serializable

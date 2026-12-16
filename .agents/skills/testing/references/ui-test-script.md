@@ -51,7 +51,7 @@
 | `set_chat_presentation` | `mode`: `"popover"` / `"side_panel"` | チャットパネルの表示方式を切り替える |
 | `set_right_dock_tab` | `tab`: `"edit"` / `"chat"` | 右側ドックの表示タブを切り替える |
 
-AIチャットを統合すると、右側ドックで編集とチャットがタブを共有します。表示タブを指定するときは `set_right_dock_tab` を使います。
+AIチャットは常に右側ドックに表示され、編集とチャットがタブを共有します。表示タブを指定するときは `set_right_dock_tab` を使います。
 
 ### 編集モード・選択・インスペクタ
 
@@ -61,7 +61,7 @@ AIチャットを統合すると、右側ドックで編集とチャットがタ
 | `select_node` | `node_id` string または `null` | 対象ノードを選択または解除する |
 | `select_edit_pane` | `pane`: `"element"` / `"style"` / `"theme"` | 編集パネルの要素・スタイル・テーマを切り替える |
 | `select_style` | `style` 例 `"subtitle"` | スタイル編集で選択する共通スタイルを切り替える |
-| `select_category` | `category`: `"text"` / `"color"` / `"layout"` | インスペクタのタブを切り替える |
+| `select_category` | `category`: `"text"` / `"appearance"` / `"layout"` / `"motion"` | インスペクタのタブを切り替える |
 | `expand_color_picker` | `prop` 例 `"color"`, `"bg"` | 指定プロパティのカラーピッカーを開く |
 | `expand_theme_color` | `token` 例 `"primary"`, `mode`: `"light"` / `"dark"` | テーマ画面で指定トークンのカラーピッカーを開く |
 | `expand_font_menu` | `open` bool | フォント選択ドロワーを開閉する |
@@ -87,7 +87,6 @@ AIチャットを統合すると、右側ドックで編集とチャットがタ
 
 | action | パラメータ | 説明 |
 | --- | --- | --- |
-| `set_chat_open` | `open` bool | AI チャットパネルを開閉する |
 | `set_ai_settings_open` | `open` bool | AI 設定画面を開閉する |
 | `scroll_chat` | `offset_y` f32 | チャット一覧を縦スクロールする |
 | `set_input_text` | `target`, `text`, `focus` 既定 `true` | 入力欄に文字列を設定する |

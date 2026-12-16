@@ -4,14 +4,14 @@ use crate::icons::{Icon, catalog_icon};
 use crate::text_input::{StudioTextInput, TextHorizontalAlign, TextInputStyle};
 use crate::theme::{self, ResolvedTheme};
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, ContentMask, Corners, CursorStyle, DispatchPhase,
-    Element, ElementId, Entity, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    PathBuilder, Pixels, Point, ShapedLine, SharedString, Style, TextRun, Window, canvas, div,
-    fill, font, point, prelude::*, px, relative, size,
+    AnyElement, App, AvailableSpace, Bounds, BoxShadow, ContentMask, Corners, CursorStyle,
+    DispatchPhase, Element, ElementId, Entity, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
+    Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    PathBuilder, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, Window,
+    WrappedLine, canvas, div, fill, font, hsla, point, prelude::*, px, relative, size,
 };
 use refinel_core::{
-    AlignAnchor, AxisAlign, PropProvenance, RenderNode, ResolvedPropValue, RuntimeValue,
+    AlignAnchor, AxisAlign, PropProvenance, RenderNode, ResolvedPropValue, RuntimeValue, TextWrap,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -266,6 +266,7 @@ struct EditOverlayPrepaint {
 /// Callbacks wired from `StudioView` into the canvas tree renderer.
 pub struct CanvasCallbacks {
     pub on_invoke_action: Rc<dyn Fn(String, Vec<RuntimeValue>, &mut Window, &mut gpui::App)>,
+    pub on_invoke_event: Rc<dyn Fn(String, String, &mut Window, &mut gpui::App)>,
     pub on_select_node: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_edit_text_node: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_right_click_node: Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut gpui::App)>,
@@ -301,7 +302,7 @@ impl<'a> CanvasRenderOptions<'a> {
     pub fn animation_elapsed_ms(&self, node_id: &str) -> Option<f32> {
         let now = self.animation_now_ms?;
         let starts = self.animation_starts?;
-        let start = starts.get(node_id).copied().unwrap_or(0.0);
+        let start = *starts.get(node_id)?;
         Some((now - start).max(0.0) as f32)
     }
 }
@@ -320,9 +321,6 @@ fn wrap_animated_element(
     theme: &ResolvedTheme,
     child: AnyElement,
 ) -> AnyElement {
-    let Some(elapsed) = opts.animation_elapsed_ms(&node.id) else {
-        return child;
-    };
     let props = if opts.apply_live_overrides {
         client.effective_props(node)
     } else {
@@ -334,17 +332,21 @@ fn wrap_animated_element(
     let Some(spec) = animation_spec_from_props(&props) else {
         return child;
     };
+    let triggered = props.contains_key("animate-on");
+    let frame = match opts.animation_elapsed_ms(&node.id) {
+        Some(elapsed) => spec.evaluate(elapsed),
+        None if triggered => spec.resting_frame(),
+        None => return child,
+    };
     // Only animate the outer wrapper when the node itself has animation props.
-    apply_animation_frame(child, spec, elapsed, theme)
+    apply_animation_frame(child, frame, theme)
 }
 
 fn apply_animation_frame(
     child: AnyElement,
-    spec: refinel_core::AnimationSpec,
-    elapsed_ms: f32,
+    frame: refinel_core::AnimationFrame,
     theme: &ResolvedTheme,
 ) -> AnyElement {
-    let frame = spec.evaluate(elapsed_ms);
     let mut wrapper = div()
         .flex()
         .flex_col()
@@ -376,6 +378,7 @@ pub fn render_canvas_tree(
     root: &RenderNode,
     client: &StudioClientState,
     theme: &ResolvedTheme,
+    chrome_theme: &ResolvedTheme,
     fonts: &FontCatalog,
     text_inputs: &HashMap<String, Entity<StudioTextInput>>,
     bounds_reg: Rc<RefCell<NodeBoundsRegistry>>,
@@ -447,7 +450,7 @@ pub fn render_canvas_tree(
         let hovered_spacing = opts.hovered_spacing_handle;
         let active_spacing = opts.active_spacing_drag;
         let drop_preview = opts.active_drop_preview.cloned();
-        let theme_copy = *theme;
+        let theme_copy = *chrome_theme;
         let on_start_spacing = Rc::clone(&callbacks.on_start_spacing_drag);
 
         let selected_meta = selected_id.as_deref().map(|sel_id| {
@@ -1798,6 +1801,7 @@ fn render_node_inner(
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1845,6 +1849,7 @@ fn render_node_inner(
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1889,6 +1894,7 @@ fn render_node_inner(
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1923,6 +1929,10 @@ fn render_node_inner(
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
             let icon_name = icon_name_val(props.get("icon"));
+            let wrap_mode = TextWrap::from_resolved(props.get("wrap"));
+            let text_align = keyword_val(props.get("align"))
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
             let inline_edit = opts
                 .inline_text_edit
                 .as_ref()
@@ -1946,8 +1956,15 @@ fn render_node_inner(
                 .text_size(px(size_pt))
                 .line_height(px((size_pt * 1.24).max(16.0)))
                 .text_color(fg);
+            if !is_root
+                && number_val(props.get("width")).is_none()
+                && !is_fill_val(props.get("width"))
+            {
+                d = d.max_w_full().min_w_0();
+            }
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             if inline_edit.is_some() && !is_root && number_val(props.get("width")).is_none() {
                 d = d.min_w(px((size_pt * 2.5).max(64.0)));
             }
@@ -1958,11 +1975,48 @@ fn render_node_inner(
                 d = d.child(catalog_icon(name, (size_pt * 0.92).clamp(12.0, 36.0), fg));
             }
             if has_text || !has_icon_present {
-                d = d.child(
-                    div()
+                if wrap_mode == TextWrap::Ellipsis {
+                    let align = match text_align.as_str() {
+                        "center" => TextAlign::Center,
+                        "trailing" | "right" => TextAlign::Right,
+                        _ => TextAlign::Left,
+                    };
+                    d = d.child(CanvasEllipsisText {
+                        text: SharedString::from(
+                            text.replace("\r\n", " ").replace(['\r', '\n'], " "),
+                        ),
+                        font_size: px(size_pt),
+                        line_height: px((size_pt * 1.24).max(16.0)),
+                        color: fg,
+                        align,
+                        hidden: inline_edit.is_some(),
+                    });
+                } else {
+                    let mut text_el = div()
                         .when(inline_edit.is_some(), |el| el.opacity(0.0))
-                        .child(text),
-                );
+                        .min_w_0();
+                    match wrap_mode {
+                        TextWrap::Wrap => {
+                            text_el = text_el.whitespace_normal().max_w_full();
+                            if icon_name.is_some() {
+                                text_el = text_el.flex_1();
+                            }
+                        }
+                        TextWrap::NoWrap => {
+                            text_el = text_el.whitespace_nowrap().flex_shrink_0();
+                        }
+                        TextWrap::Ellipsis => {}
+                    }
+                    if wrap_mode != TextWrap::NoWrap {
+                        text_el = match text_align.as_str() {
+                            "leading" | "left" => text_el.text_left(),
+                            "trailing" | "right" => text_el.text_right(),
+                            "center" => text_el.text_center(),
+                            _ => text_el,
+                        };
+                    }
+                    d = d.child(text_el.child(text));
+                }
             }
             if let Some(edit) = inline_edit {
                 d = d.child(
@@ -2039,6 +2093,8 @@ fn render_node_inner(
                 };
                 d = d.bg(base_bg).hover(move |s| s.bg(hover_bg));
             }
+            d = apply_border(d, &props, theme);
+            d = apply_element_shadow(d, &props);
             if is_root {
                 d = d.w_full().min_h_full().flex_shrink_0();
             } else {
@@ -2085,11 +2141,23 @@ fn render_node_inner(
             }
 
             d = wrap_interactive(d);
-            if !is_edit_mode && let Some((action, action_args)) = action_call {
+            let source_id = node
+                .source_id
+                .clone()
+                .unwrap_or_else(|| node.id.clone());
+            let has_tap_trigger = client.has_animation_trigger("tap", &source_id);
+            if !is_edit_mode && (action_call.is_some() || has_tap_trigger) {
                 let on_act = Rc::clone(&callbacks.on_invoke_action);
+                let on_event = Rc::clone(&callbacks.on_invoke_event);
+                let source_for_event = source_id.clone();
                 d = d.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
-                    on_act(action.clone(), action_args.clone(), window, cx);
+                    if let Some((action, action_args)) = &action_call {
+                        on_act(action.clone(), action_args.clone(), window, cx);
+                    }
+                    if has_tap_trigger {
+                        on_event("tap".to_string(), source_for_event.clone(), window, cx);
+                    }
                 });
             }
 
@@ -2202,6 +2270,8 @@ fn render_node_inner(
             if let Some(fill_bg) = bg {
                 d = d.bg(fill_bg);
             }
+            d = apply_border(d, &props, theme);
+            d = apply_element_shadow(d, &props);
 
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
@@ -2356,6 +2426,10 @@ pub fn collect_text_field_specs(
             .then(|| default_text_field_content_width(&placeholder, size_pt, pad_x));
         out.push(TextFieldSyncSpec {
             key: format!("tf:{scope_id}:{}", node.id),
+            source_id: node
+                .source_id
+                .clone()
+                .unwrap_or_else(|| node.id.clone()),
             state_name: bound.as_ref().map(|(n, _)| n.clone()),
             on_submit,
             external_value: bound.map(|(_, v)| v).unwrap_or_default(),
@@ -2397,6 +2471,7 @@ pub fn collect_text_field_specs(
 
 pub struct TextFieldSyncSpec {
     pub key: String,
+    pub source_id: String,
     pub state_name: Option<String>,
     pub on_submit: Option<(String, Vec<RuntimeValue>)>,
     pub external_value: String,
@@ -2583,7 +2658,194 @@ fn apply_size_and_bg(
     if let Some(bg) = color_val(props.get("bg"), theme) {
         d = d.bg(bg);
     }
+    apply_element_shadow(d, props)
+}
+
+fn apply_element_shadow(
+    mut d: gpui::Stateful<gpui::Div>,
+    props: &HashMap<String, ResolvedPropValue>,
+) -> gpui::Stateful<gpui::Div> {
+    let Some(strength) = number_val(props.get("shadow")) else {
+        return d;
+    };
+    let alpha = refinel_core::shadow_alpha(f64::from(strength)) as f32;
+    if alpha <= 0.0 {
+        return d;
+    }
+    d = d.shadow(vec![BoxShadow {
+        color: hsla(0.0, 0.0, 0.0, alpha),
+        offset: point(
+            px(0.0),
+            px(refinel_core::SHADOW_OFFSET_Y as f32),
+        ),
+        blur_radius: px(refinel_core::SHADOW_BLUR_RADIUS as f32),
+        spread_radius: px(0.0),
+    }]);
     d
+}
+
+fn apply_border(
+    mut d: gpui::Stateful<gpui::Div>,
+    props: &HashMap<String, ResolvedPropValue>,
+    theme: &ResolvedTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let width = number_val(props.get("border")).unwrap_or(0.0);
+    if width > 0.0 {
+        let color = color_val(props.get("border-color"), theme).unwrap_or(theme.text_primary);
+        d = d.border(px(width)).border_color(color);
+    }
+    d
+}
+
+struct CanvasEllipsisText {
+    text: SharedString,
+    font_size: Pixels,
+    line_height: Pixels,
+    color: Hsla,
+    align: TextAlign,
+    hidden: bool,
+}
+
+struct CanvasEllipsisLayout {
+    line: Option<WrappedLine>,
+    width: Pixels,
+}
+
+impl IntoElement for CanvasEllipsisText {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for CanvasEllipsisText {
+    type RequestLayoutState = Option<CanvasEllipsisLayout>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let natural_width = if self.text.is_empty() {
+            px(0.0)
+        } else {
+            let font = window.text_style().font();
+            let runs = vec![TextRun {
+                len: self.text.len(),
+                font,
+                color: self.color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }];
+            window
+                .text_system()
+                .shape_text(self.text.clone(), self.font_size, &runs, None, None)
+                .ok()
+                .and_then(|lines| lines.first().map(|line| line.unwrapped_layout.width))
+                .unwrap_or(px(0.0))
+        };
+        let mut style = Style::default();
+        style.size.width = natural_width.into();
+        style.size.height = self.line_height.into();
+        style.min_size.width = px(0.0).into();
+        style.min_size.height = self.line_height.into();
+        style.flex_grow = 1.0;
+        style.flex_shrink = 1.0;
+        let layout_id = window.request_layout(style, [], cx);
+        (layout_id, None)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let max_width = (bounds.size.width - px(1.0)).max(px(1.0));
+        let line = if self.text.is_empty() {
+            None
+        } else {
+            let font = window.text_style().font();
+            let mut runs = vec![TextRun {
+                len: self.text.len(),
+                font: font.clone(),
+                color: self.color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }];
+            let mut line_wrapper = window.text_system().line_wrapper(font, self.font_size);
+            let truncated = line_wrapper.truncate_line(
+                self.text.clone(),
+                max_width,
+                "…",
+                &mut runs,
+            );
+            window
+                .text_system()
+                .shape_text(truncated, self.font_size, &runs, None, None)
+                .ok()
+                .and_then(|lines| lines.into_iter().next())
+        };
+        *state = Some(CanvasEllipsisLayout {
+            line,
+            width: max_width,
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.hidden {
+            return;
+        }
+        let Some(layout) = state.as_ref() else {
+            return;
+        };
+        let Some(line) = layout.line.as_ref() else {
+            return;
+        };
+        let line_width = line.unwrapped_layout.width;
+        let available = bounds.size.width.min(layout.width);
+        let x = match self.align {
+            TextAlign::Center => {
+                bounds.origin.x + (available - line_width).max(px(0.0)) * 0.5
+            }
+            TextAlign::Right => bounds.origin.x + (available - line_width).max(px(0.0)),
+            _ => bounds.origin.x,
+        };
+        let _ = line.paint(
+            point(x, bounds.origin.y),
+            self.line_height,
+            TextAlign::Left,
+            Some(bounds),
+            window,
+            cx,
+        );
+    }
 }
 
 fn node_props(

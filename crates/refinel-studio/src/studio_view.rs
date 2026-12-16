@@ -23,15 +23,9 @@ use crate::storage::{self, StudioSettings, StudioState, StudioStorage};
 use crate::text_input::{
     StudioTextInput, TextHorizontalAlign, TextInputEvent, TextInputStyle, bind_text_input_keys,
 };
-use crate::theme::{self, ColorSchemePreference, ResolvedTheme};
+use crate::theme::{self, ResolvedTheme};
 use crate::ui_test::{TestStep, UiTestDriver};
 use crate::widgets;
-use gpui::{
-    App, Application, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
-    ModifiersChangedEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
-    SharedString, Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds,
-    WindowOptions, actions, div, point, prelude::*, px, size,
-};
 use refinel_core::ast::LiteralValue;
 use refinel_core::{
     AnimationEasing, AnimationKeyframe, AnimationSpec, CubicBezier, PropProvenance,
@@ -40,6 +34,12 @@ use refinel_core::{
 use refinel_server::{
     AiBackendKind, AiConfig, ApiKeySource, ChatMessage, ChatRole, CliPreset, ClientMessage,
     NodeAiSnapshot, SecretUpdate,
+};
+use gpui::{
+    App, Application, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
+    ModifiersChangedEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
+    SharedString, Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds,
+    WindowOptions, actions, div, point, prelude::*, px, size,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -217,6 +217,7 @@ enum ActivePointerDrag {
 #[derive(Debug, Clone)]
 struct CanvasTextInputMeta {
     state_name: Option<String>,
+    source_id: String,
     on_submit: Option<(String, Vec<RuntimeValue>)>,
     variant_id: Option<String>,
 }
@@ -250,6 +251,7 @@ pub struct StudioView {
     _node_ai_input_sub: Subscription,
     _icon_search_sub: Subscription,
     _style_search_sub: Subscription,
+    _trigger_target_search_sub: Subscription,
     ai_cli_cmd_input: Entity<StudioTextInput>,
     _ai_cli_cmd_sub: Subscription,
     ai_cli_resume_input: Entity<StudioTextInput>,
@@ -287,7 +289,6 @@ pub struct StudioView {
     chat_popover_offset: (f32, f32),
     last_selected_node: Option<String>,
     last_selected_property: Option<String>,
-    last_synced_theme_pref: Option<ColorSchemePreference>,
     hovered_canvas_node: Option<String>,
     hovered_spacing_handle: Option<SpacingHandleKind>,
     active_drag: Option<ActivePointerDrag>,
@@ -305,6 +306,9 @@ pub struct StudioView {
     style_search_input: Entity<StudioTextInput>,
     style_search_draft: String,
     style_search_query: String,
+    trigger_target_search_input: Entity<StudioTextInput>,
+    trigger_target_search_draft: String,
+    trigger_target_search_query: String,
     ui_test: Option<UiTestDriver>,
     ui_test_option_held: bool,
     dev_studio_build_watch: Option<Instant>,
@@ -338,7 +342,6 @@ impl StudioView {
         client.color_scheme_pref = studio_settings.color_scheme_pref;
         client.presentation = studio_settings.inspector_presentation;
         client.chat_presentation = studio_settings.chat_presentation;
-        client.chat_open = studio_settings.chat_open;
         if client.chat_is_docked() {
             // Docked chat and inspector share the right-hand tabs.
             client.presentation = InspectorPresentation::SidePanel;
@@ -354,59 +357,52 @@ impl StudioView {
         let ai_config_draft = client.ai_config.clone();
 
         let chat_input = cx.new(|cx| {
-            StudioTextInput::new(
-                cx,
-                "",
-                "画面全体のデザイン変更を依頼",
-                TextInputStyle::default(),
-            )
+            StudioTextInput::new(cx, "", "画面全体のデザイン変更を依頼", TextInputStyle::default())
         });
-        let chat_input_sub =
-            cx.subscribe(
-                &chat_input,
-                |this, _entity, ev: &TextInputEvent, cx| match ev {
-                    TextInputEvent::Changed(val) => {
-                        this.chat_draft = val.clone();
-                        cx.notify();
-                    }
-                    TextInputEvent::Submitted(val) => {
-                        let trimmed = val.trim().to_string();
-                        if !trimmed.is_empty() && !this.client.chat_busy {
-                            this.submit_chat_prompt(trimmed, cx);
-                        }
-                    }
-                    TextInputEvent::Blurred(_) => {}
-                },
-            );
-
-        let node_ai_input = cx.new(|cx| {
-            StudioTextInput::new(cx, "", "この要素をAIで調整", TextInputStyle::default())
-        });
-        let node_ai_input_sub = cx.subscribe(
-            &node_ai_input,
-            |this, _entity, ev: &TextInputEvent, cx| match ev {
+        let chat_input_sub = cx.subscribe(&chat_input, |this, _entity, ev: &TextInputEvent, cx| {
+            match ev {
                 TextInputEvent::Changed(val) => {
-                    this.node_ai_draft = val.clone();
+                    this.chat_draft = val.clone();
                     cx.notify();
                 }
                 TextInputEvent::Submitted(val) => {
                     let trimmed = val.trim().to_string();
-                    if !trimmed.is_empty()
-                        && !this.client.node_ai.busy
-                        && let Some(node_id) = this.client.selected_node_id.clone()
-                    {
-                        this.submit_node_ai_prompt(node_id, trimmed, cx);
+                    if !trimmed.is_empty() && !this.client.chat_busy {
+                        this.submit_chat_prompt(trimmed, cx);
                     }
                 }
                 TextInputEvent::Blurred(_) => {}
-            },
-        );
+            }
+        });
 
-        let icon_search_input =
-            cx.new(|cx| StudioTextInput::new(cx, "", "アイコンを検索", TextInputStyle::default()));
-        let icon_search_sub = cx.subscribe(
-            &icon_search_input,
-            |this, _entity, ev: &TextInputEvent, cx| match ev {
+        let node_ai_input = cx.new(|cx| {
+            StudioTextInput::new(cx, "", "この要素をAIで調整", TextInputStyle::default())
+        });
+        let node_ai_input_sub =
+            cx.subscribe(&node_ai_input, |this, _entity, ev: &TextInputEvent, cx| {
+                match ev {
+                    TextInputEvent::Changed(val) => {
+                        this.node_ai_draft = val.clone();
+                        cx.notify();
+                    }
+                    TextInputEvent::Submitted(val) => {
+                        let trimmed = val.trim().to_string();
+                        if !trimmed.is_empty()
+                            && !this.client.node_ai.busy
+                            && let Some(node_id) = this.client.selected_node_id.clone()
+                        {
+                            this.submit_node_ai_prompt(node_id, trimmed, cx);
+                        }
+                    }
+                    TextInputEvent::Blurred(_) => {}
+                }
+            });
+
+        let icon_search_input = cx.new(|cx| {
+            StudioTextInput::new(cx, "", "アイコンを検索", TextInputStyle::default())
+        });
+        let icon_search_sub = cx.subscribe(&icon_search_input, |this, _entity, ev: &TextInputEvent, cx| {
+            match ev {
                 TextInputEvent::Changed(val) => {
                     this.icon_search_draft = val.clone();
                     this.icon_search_query = val.trim().to_string();
@@ -424,14 +420,14 @@ impl StudioView {
                     cx.notify();
                 }
                 TextInputEvent::Blurred(_) => {}
-            },
-        );
+            }
+        });
 
-        let style_search_input =
-            cx.new(|cx| StudioTextInput::new(cx, "", "スタイルを検索", TextInputStyle::default()));
-        let style_search_sub = cx.subscribe(
-            &style_search_input,
-            |this, _entity, ev: &TextInputEvent, cx| match ev {
+        let style_search_input = cx.new(|cx| {
+            StudioTextInput::new(cx, "", "スタイルを検索", TextInputStyle::default())
+        });
+        let style_search_sub = cx.subscribe(&style_search_input, |this, _entity, ev: &TextInputEvent, cx| {
+            match ev {
                 TextInputEvent::Changed(val) => {
                     this.style_search_draft = val.clone();
                     this.style_search_query = val.trim().to_string();
@@ -446,6 +442,29 @@ impl StudioView {
                     cx.notify();
                 }
                 TextInputEvent::Blurred(_) => {}
+            }
+        });
+
+        let trigger_target_search_input = cx.new(|cx| {
+            StudioTextInput::new(cx, "", "ターゲットを検索", TextInputStyle::default())
+        });
+        let trigger_target_search_sub = cx.subscribe(
+            &trigger_target_search_input,
+            |this, _entity, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed(val) => {
+                    this.trigger_target_search_draft = val.clone();
+                    this.trigger_target_search_query = val.trim().to_string();
+                    this.inspector_ui
+                        .trigger_target_drawer_scroll
+                        .set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(val) => {
+                    this.trigger_target_search_draft = val.clone();
+                    this.trigger_target_search_query = val.trim().to_string();
+                    cx.notify();
+                }
+                TextInputEvent::Blurred(_) => {}
             },
         );
 
@@ -453,33 +472,31 @@ impl StudioView {
         let ai_cli_cmd_input = cx.new(|cx| {
             StudioTextInput::new(cx, init_cli_cmd, "claude -p ...", TextInputStyle::default())
         });
-        let ai_cli_cmd_sub =
-            cx.subscribe(
-                &ai_cli_cmd_input,
-                |this, _, ev: &TextInputEvent, cx| match ev {
-                    TextInputEvent::Changed(val) => {
-                        this.ai_config_draft.cli_command = val.clone();
-                        if this.ai_config_draft.cli_preset != CliPreset::Custom
-                            && val.trim() != this.ai_config_draft.cli_preset.default_command()
-                        {
-                            this.ai_config_draft.cli_preset = CliPreset::Custom;
-                        }
-                        this.ai_config_draft.sync_active_profiles();
-                        this.schedule_ai_settings_save(400);
-                        cx.notify();
+        let ai_cli_cmd_sub = cx.subscribe(&ai_cli_cmd_input, |this, _, ev: &TextInputEvent, cx| {
+            match ev {
+                TextInputEvent::Changed(val) => {
+                    this.ai_config_draft.cli_command = val.clone();
+                    if this.ai_config_draft.cli_preset != CliPreset::Custom
+                        && val.trim() != this.ai_config_draft.cli_preset.default_command()
+                    {
+                        this.ai_config_draft.cli_preset = CliPreset::Custom;
                     }
-                    TextInputEvent::Submitted(_) | TextInputEvent::Blurred(_) => {
-                        this.flush_pending_ai_settings_save(cx);
-                    }
-                },
-            );
+                    this.ai_config_draft.sync_active_profiles();
+                    this.schedule_ai_settings_save(400);
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(_) | TextInputEvent::Blurred(_) => {
+                    this.flush_pending_ai_settings_save(cx);
+                }
+            }
+        });
 
         let init_cli_resume = ai_config_draft.cli_resume_command.clone();
-        let ai_cli_resume_input = cx
-            .new(|cx| StudioTextInput::new(cx, init_cli_resume, "任意", TextInputStyle::default()));
-        let ai_cli_resume_sub = cx.subscribe(
-            &ai_cli_resume_input,
-            |this, _, ev: &TextInputEvent, cx| match ev {
+        let ai_cli_resume_input = cx.new(|cx| {
+            StudioTextInput::new(cx, init_cli_resume, "任意", TextInputStyle::default())
+        });
+        let ai_cli_resume_sub =
+            cx.subscribe(&ai_cli_resume_input, |this, _, ev: &TextInputEvent, cx| match ev {
                 TextInputEvent::Changed(val) => {
                     this.ai_config_draft.cli_resume_command = val.clone();
                     this.ai_config_draft.sync_active_profiles();
@@ -489,15 +506,14 @@ impl StudioView {
                 TextInputEvent::Submitted(_) | TextInputEvent::Blurred(_) => {
                     this.flush_pending_ai_settings_save(cx);
                 }
-            },
-        );
+            });
 
         let init_model = ai_config_draft.active_model().to_string();
-        let ai_model_input = cx
-            .new(|cx| StudioTextInput::new(cx, init_model, "モデル名", TextInputStyle::default()));
-        let ai_model_sub = cx.subscribe(
-            &ai_model_input,
-            |this, _, ev: &TextInputEvent, cx| match ev {
+        let ai_model_input = cx.new(|cx| {
+            StudioTextInput::new(cx, init_model, "モデル名", TextInputStyle::default())
+        });
+        let ai_model_sub =
+            cx.subscribe(&ai_model_input, |this, _, ev: &TextInputEvent, cx| match ev {
                 TextInputEvent::Changed(val) => {
                     this.ai_config_draft.set_active_model(val.clone());
                     this.ai_config_draft.sync_active_profiles();
@@ -507,8 +523,7 @@ impl StudioView {
                 TextInputEvent::Submitted(_) | TextInputEvent::Blurred(_) => {
                     this.flush_pending_ai_settings_save(cx);
                 }
-            },
-        );
+            });
 
         let ai_api_key_input = cx.new(|cx| {
             StudioTextInput::new(
@@ -519,29 +534,26 @@ impl StudioView {
             )
         });
         let ai_api_key_sub =
-            cx.subscribe(
-                &ai_api_key_input,
-                |this, _, ev: &TextInputEvent, cx| match ev {
-                    TextInputEvent::Changed(val) => {
-                        this.ai_api_key_draft = val.clone();
-                        let trimmed = val.trim();
-                        if trimmed.is_empty() {
-                            if matches!(this.pending_secret_update, SecretUpdate::Set(_)) {
-                                this.pending_secret_update = SecretUpdate::Unchanged;
-                            }
-                        } else {
-                            this.pending_secret_update = SecretUpdate::Set(trimmed.to_string());
-                            this.schedule_ai_settings_save(400);
+            cx.subscribe(&ai_api_key_input, |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed(val) => {
+                    this.ai_api_key_draft = val.clone();
+                    let trimmed = val.trim();
+                    if trimmed.is_empty() {
+                        if matches!(this.pending_secret_update, SecretUpdate::Set(_)) {
+                            this.pending_secret_update = SecretUpdate::Unchanged;
                         }
-                        cx.notify();
+                    } else {
+                        this.pending_secret_update = SecretUpdate::Set(trimmed.to_string());
+                        this.schedule_ai_settings_save(400);
                     }
-                    TextInputEvent::Submitted(_) | TextInputEvent::Blurred(_) => {
-                        let saved_new_key = this.flush_pending_ai_settings_save_without_fetch(cx);
-                        this.clear_api_key_draft_input(cx);
-                        this.request_fetch_ai_models(saved_new_key, cx);
-                    }
-                },
-            );
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(_) | TextInputEvent::Blurred(_) => {
+                    let saved_new_key = this.flush_pending_ai_settings_save_without_fetch(cx);
+                    this.clear_api_key_draft_input(cx);
+                    this.request_fetch_ai_models(saved_new_key, cx);
+                }
+            });
 
         let init_base_url = ai_config_draft.api_base_url.clone();
         let ai_base_url_input = cx.new(|cx| {
@@ -552,9 +564,8 @@ impl StudioView {
                 TextInputStyle::default(),
             )
         });
-        let ai_base_url_sub = cx.subscribe(
-            &ai_base_url_input,
-            |this, _, ev: &TextInputEvent, cx| match ev {
+        let ai_base_url_sub =
+            cx.subscribe(&ai_base_url_input, |this, _, ev: &TextInputEvent, cx| match ev {
                 TextInputEvent::Changed(val) => {
                     this.ai_config_draft.api_base_url = val.clone();
                     this.ai_config_draft.sync_active_profiles();
@@ -565,8 +576,7 @@ impl StudioView {
                     this.flush_pending_ai_settings_save(cx);
                     this.request_fetch_ai_models(false, cx);
                 }
-            },
-        );
+            });
 
         let ui_test = UiTestDriver::from_env();
 
@@ -594,7 +604,7 @@ impl StudioView {
         });
 
         // Re-render immediately whenever the OS or native window updates effective appearance
-        // (e.g., returning to System mode after Light/Dark override, or live OS theme changes).
+        // (e.g., live OS theme changes for Studio chrome or the preview's System mode).
         let appearance_sub = cx.observe_window_appearance(window, |_this, _window, cx| {
             cx.notify();
         });
@@ -621,68 +631,66 @@ impl StudioView {
         // UI test steps advance.
         let weak_self = cx.weak_entity();
         window
-            .spawn(cx, async move |cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(16))
-                        .await;
-                    let keep_going = cx.update(|window, cx| {
-                        weak_self.update(cx, |view, cx| {
-                            let mut dirty = view.drain_backend_events(window, cx);
-                            let held = view.resolve_option_held(window);
-                            if view.apply_option_held(held) {
+            .spawn(cx, async move |cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = cx.update(|window, cx| {
+                    weak_self.update(cx, |view, cx| {
+                        let mut dirty = view.drain_backend_events(window, cx);
+                        let held = view.resolve_option_held(window);
+                        if view.apply_option_held(held) {
+                            dirty = true;
+                        }
+                        let now = Instant::now();
+                        let prev_toast = view.client.toast.is_some();
+                        view.client.expire_toast_if_needed(now);
+                        if prev_toast && view.client.toast.is_none() {
+                            dirty = true;
+                        }
+                        let ready = view.client.poll_ready_debounced_commits(now);
+                        for ops in ready {
+                            view.send_commit_ops(ops);
+                            dirty = true;
+                        }
+                        if let Some(next_poll) = view.dev_studio_build_watch
+                            && now >= next_poll
+                        {
+                            if view.dev_studio_build_status_is_failed() {
+                                view.dev_studio_build_watch = None;
+                                view.client.show_toast_with_duration(
+                                    "再ビルドに失敗しました",
+                                    Duration::from_secs(6),
+                                );
                                 dirty = true;
+                            } else {
+                                view.dev_studio_build_watch =
+                                    Some(now + Duration::from_millis(150));
                             }
-                            let now = Instant::now();
-                            let prev_toast = view.client.toast.is_some();
-                            view.client.expire_toast_if_needed(now);
-                            if prev_toast && view.client.toast.is_none() {
-                                dirty = true;
-                            }
-                            let ready = view.client.poll_ready_debounced_commits(now);
-                            for ops in ready {
-                                view.send_commit_ops(ops);
-                                dirty = true;
-                            }
-                            if let Some(next_poll) = view.dev_studio_build_watch
-                                && now >= next_poll
-                            {
-                                if view.dev_studio_build_status_is_failed() {
-                                    view.dev_studio_build_watch = None;
-                                    view.client.show_toast_with_duration(
-                                        "再ビルドに失敗しました",
-                                        Duration::from_secs(6),
-                                    );
-                                    dirty = true;
-                                } else {
-                                    view.dev_studio_build_watch =
-                                        Some(now + Duration::from_millis(150));
-                                }
-                            }
-                            if view
-                                .pending_ai_config_save_at
-                                .is_some_and(|deadline| now >= deadline)
-                            {
-                                view.persist_ai_settings_now(cx);
-                                dirty = true;
-                            }
-                            if view
-                                .pending_studio_state_save_at
-                                .is_some_and(|deadline| now >= deadline)
-                            {
-                                view.persist_studio_state_now();
-                            }
-                            if view.ui_test.as_ref().is_some_and(UiTestDriver::is_active) {
-                                dirty = true;
-                            }
-                            if dirty {
-                                cx.notify();
-                            }
-                        })
-                    });
-                    if !matches!(keep_going, Ok(Ok(()))) {
-                        break;
-                    }
+                        }
+                        if view
+                            .pending_ai_config_save_at
+                            .is_some_and(|deadline| now >= deadline)
+                        {
+                            view.persist_ai_settings_now(cx);
+                            dirty = true;
+                        }
+                        if view
+                            .pending_studio_state_save_at
+                            .is_some_and(|deadline| now >= deadline)
+                        {
+                            view.persist_studio_state_now();
+                        }
+                        if view.ui_test.as_ref().is_some_and(UiTestDriver::is_active) {
+                            dirty = true;
+                        }
+                        if dirty {
+                            cx.notify();
+                        }
+                    })
+                });
+                if !matches!(keep_going, Ok(Ok(()))) {
+                    break;
                 }
             })
             .detach();
@@ -714,6 +722,7 @@ impl StudioView {
             _node_ai_input_sub: node_ai_input_sub,
             _icon_search_sub: icon_search_sub,
             _style_search_sub: style_search_sub,
+            _trigger_target_search_sub: trigger_target_search_sub,
             ai_cli_cmd_input,
             _ai_cli_cmd_sub: ai_cli_cmd_sub,
             ai_cli_resume_input,
@@ -751,7 +760,6 @@ impl StudioView {
             chat_popover_offset: restored_chat_popover_offset,
             last_selected_node: None,
             last_selected_property: None,
-            last_synced_theme_pref: None,
             hovered_canvas_node: None,
             hovered_spacing_handle: None,
             active_drag: None,
@@ -769,11 +777,29 @@ impl StudioView {
             style_search_input,
             style_search_draft: String::new(),
             style_search_query: String::new(),
+            trigger_target_search_input,
+            trigger_target_search_draft: String::new(),
+            trigger_target_search_query: String::new(),
             ui_test,
             ui_test_option_held: false,
             dev_studio_build_watch: None,
             next_local_chat_id: 1000,
         }
+    }
+
+    fn clear_trigger_target_search(&mut self, cx: &mut Context<Self>) {
+        self.trigger_target_search_draft.clear();
+        self.trigger_target_search_query.clear();
+        self.trigger_target_search_input
+            .update(cx, |inp, cx| inp.set_text("", cx));
+    }
+
+    fn close_trigger_target_menu(&mut self, cx: &mut Context<Self>) {
+        self.inspector_ui.trigger_target_menu_open_key = None;
+        self.inspector_ui
+            .trigger_target_drawer_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        self.clear_trigger_target_search(cx);
     }
 
     fn drain_backend_events(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
@@ -785,14 +811,16 @@ impl StudioView {
                     self.client.connection_state = state;
                 }
                 BackendEvent::ServerMessage(msg) => {
-                    let is_cfg_sync =
-                        matches!(&*msg, refinel_server::ServerMessage::AiConfigSync { .. });
+                    let is_cfg_sync = matches!(&*msg, refinel_server::ServerMessage::AiConfigSync { .. });
                     let is_models_result =
                         matches!(&*msg, refinel_server::ServerMessage::AiModelsResult { .. });
-                    let is_chat_sync =
-                        matches!(&*msg, refinel_server::ServerMessage::AiChatState { .. });
+                    let is_chat_sync = matches!(&*msg, refinel_server::ServerMessage::AiChatState { .. });
                     let is_error = matches!(&*msg, refinel_server::ServerMessage::Error { .. });
                     let stick_chat_bottom = is_chat_sync && self.is_chat_scrolled_near_bottom();
+                    let animation_triggers: Vec<String> = match &*msg {
+                        refinel_server::ServerMessage::Diff { diff, .. } => diff.animations.clone(),
+                        _ => Vec::new(),
+                    };
 
                     // Extract ordered per-message string state transitions before folding into
                     // `self.client.snapshot` so same-frame `SetState` -> `InvokeAction` resets
@@ -801,12 +829,16 @@ impl StudioView {
                         refinel_server::ServerMessage::Diff { diff, .. } => diff
                             .state_changes
                             .iter()
-                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .filter_map(|(k, v)| {
+                                v.as_str().map(|s| (k.clone(), s.to_string()))
+                            })
                             .collect(),
                         refinel_server::ServerMessage::Snapshot { snapshot, .. } => snapshot
                             .state
                             .iter()
-                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .filter_map(|(k, v)| {
+                                v.as_str().map(|s| (k.clone(), s.to_string()))
+                            })
                             .collect(),
                         _ => Vec::new(),
                     };
@@ -836,6 +868,9 @@ impl StudioView {
                     if let Some(reply) = self.client.apply_server_message(*msg) {
                         self.backend.send(reply);
                     }
+                    for target in animation_triggers {
+                        self.trigger_node_animations(&target);
+                    }
                     if self.inline_text_edit.is_some() {
                         self.reapply_inline_text_override(cx);
                     }
@@ -860,8 +895,9 @@ impl StudioView {
                                     .iter()
                                     .filter_map(|(k, val)| {
                                         let s = val.as_str()?;
-                                        let changed =
-                                            prev.and_then(|m| m.get(k)).is_none_or(|old| old != s);
+                                        let changed = prev
+                                            .and_then(|m| m.get(k))
+                                            .is_none_or(|old| old != s);
                                         changed.then(|| (k.clone(), s.to_string()))
                                     })
                                     .collect();
@@ -957,25 +993,12 @@ impl StudioView {
         }
     }
 
-    fn resolve_theme(&self, window: &Window) -> ResolvedTheme {
+    fn resolve_themes(&self, window: &Window) -> (ResolvedTheme, ResolvedTheme) {
         let os_dark = matches!(
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        let is_dark = self.client.color_scheme_pref.is_dark(os_dark);
-        ResolvedTheme::for_dark(is_dark)
-    }
-
-    fn sync_window_appearance(&mut self, cx: &mut Context<Self>) {
-        if self.last_synced_theme_pref != Some(self.client.color_scheme_pref) {
-            let pref = self.client.color_scheme_pref;
-            self.last_synced_theme_pref = Some(pref);
-            cx.foreground_executor()
-                .spawn(async move {
-                    theme::sync_native_window_appearance(pref);
-                })
-                .detach();
-        }
+        theme::resolve_studio_themes(self.client.color_scheme_pref, os_dark)
     }
 
     fn on_window_bounds_changed(&mut self, window: &Window) {
@@ -1009,7 +1032,6 @@ impl StudioView {
             color_scheme_pref: self.client.color_scheme_pref,
             inspector_presentation: self.client.presentation,
             chat_presentation: self.client.chat_presentation,
-            chat_open: self.client.chat_open,
             mock_mode: self.client.mock_mode,
             ai_advanced_settings_open: self.ai_advanced_settings_open,
         };
@@ -1061,7 +1083,11 @@ impl StudioView {
         }
     }
 
-    fn flush_all_pending_saves(&mut self, window: Option<&Window>, cx: Option<&mut Context<Self>>) {
+    fn flush_all_pending_saves(
+        &mut self,
+        window: Option<&Window>,
+        cx: Option<&mut Context<Self>>,
+    ) {
         if let Some(win) = window
             && self.studio_storage.is_enabled()
             && !self.is_ui_test_active()
@@ -1103,12 +1129,13 @@ impl StudioView {
             }
             if !self.node_ai_draft.is_empty() {
                 self.node_ai_draft.clear();
-                self.node_ai_input
-                    .update(cx, |inp, cx| inp.set_text("", cx));
+                self.node_ai_input.update(cx, |inp, cx| inp.set_text("", cx));
             }
             let node = self.client.selected_node().cloned();
-            self.inspector_ui
-                .on_selection_changed(node.as_ref(), self.client.selected_property.as_deref());
+            self.inspector_ui.on_selection_changed(
+                node.as_ref(),
+                self.client.selected_property.as_deref(),
+            );
             if self.client.selected_node_id.is_some()
                 && !self.client.is_comparing_variants()
                 && self.client.presentation == InspectorPresentation::SidePanel
@@ -1118,12 +1145,11 @@ impl StudioView {
             }
             self.icon_search_draft.clear();
             self.icon_search_query.clear();
-            self.icon_search_input
-                .update(cx, |inp, cx| inp.set_text("", cx));
+            self.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
             self.style_search_draft.clear();
             self.style_search_query.clear();
-            self.style_search_input
-                .update(cx, |inp, cx| inp.set_text("", cx));
+            self.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+            self.close_trigger_target_menu(cx);
             self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
         } else if self.last_selected_property != self.client.selected_property {
             self.last_selected_property = self.client.selected_property.clone();
@@ -1181,9 +1207,9 @@ impl StudioView {
         if !matches!(prop_resolved.provenance, PropProvenance::Literal { .. }) {
             return;
         }
-        let theme = self.resolve_theme(window);
+        let (_, preview_theme) = self.resolve_themes(window);
         let Some(style) =
-            canvas_view::inline_text_edit_style(&node, &self.client, &theme, &self.fonts)
+            canvas_view::inline_text_edit_style(&node, &self.client, &preview_theme, &self.fonts)
         else {
             return;
         };
@@ -1345,10 +1371,9 @@ impl StudioView {
         }
     }
 
-    /// Opens the chat inside the right-hand dock and makes the inspector share that dock so
-    /// both panels remain reachable through the tab bar.
+    /// Shows the always-open chat inside the right-hand dock and makes the inspector share that
+    /// dock so both panels remain reachable through the tab bar.
     fn open_chat_docked(&mut self) {
-        self.client.chat_open = true;
         self.client.chat_presentation = InspectorPresentation::SidePanel;
         if self.client.presentation != InspectorPresentation::SidePanel {
             self.client.presentation = InspectorPresentation::SidePanel;
@@ -1382,6 +1407,7 @@ impl StudioView {
     fn send_commit_ops(&mut self, ops: Vec<RewriteOp>) {
         let normalized = self.client.prepare_rewrite_ops(ops);
         let mut motion_nodes: Vec<String> = Vec::new();
+        let mut trigger_nodes: Vec<String> = Vec::new();
         for op in &normalized {
             if let RewriteOp::SetNodePropLiteral { node_id, prop, .. }
             | RewriteOp::RemoveNodeProp { node_id, prop } = op
@@ -1393,9 +1419,19 @@ impl StudioView {
             {
                 motion_nodes.push(node_id.clone());
             }
+            if let RewriteOp::SetNodePropLiteral { node_id, prop, .. }
+            | RewriteOp::RemoveNodeProp { node_id, prop } = op
+                && prop == "animate-on"
+                && !trigger_nodes.contains(node_id)
+            {
+                trigger_nodes.push(node_id.clone());
+            }
         }
         for nid in motion_nodes {
             self.reset_node_animation(&nid);
+        }
+        for nid in trigger_nodes {
+            self.animation_node_starts.remove(&nid);
         }
         if !normalized.is_empty() {
             self.backend
@@ -1440,8 +1476,7 @@ impl StudioView {
             return;
         }
         self.node_ai_draft.clear();
-        self.node_ai_input
-            .update(cx, |inp, cx| inp.set_text("", cx));
+        self.node_ai_input.update(cx, |inp, cx| inp.set_text("", cx));
         self.client.node_ai = NodeAiSnapshot {
             node_id: Some(node_id.clone()),
             busy: true,
@@ -1458,7 +1493,11 @@ impl StudioView {
         let _ = self.persist_ai_settings_internal(true, cx);
     }
 
-    fn persist_ai_settings_internal(&mut self, fetch_models: bool, cx: &mut Context<Self>) -> bool {
+    fn persist_ai_settings_internal(
+        &mut self,
+        fetch_models: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.pending_ai_config_save_at = None;
         self.ai_config_draft.sync_active_profiles();
         let secret_update =
@@ -1574,7 +1613,10 @@ impl StudioView {
     }
 
     fn request_fetch_ai_models(&mut self, force: bool, cx: &mut Context<Self>) {
-        if let Some(cache_key) = self.client.begin_models_fetch(&self.ai_config_draft, force) {
+        if let Some(cache_key) = self
+            .client
+            .begin_models_fetch(&self.ai_config_draft, force)
+        {
             self.backend
                 .fetch_ai_models(cache_key, self.ai_config_draft.clone());
         } else {
@@ -1597,7 +1639,13 @@ impl StudioView {
         }
     }
 
-    fn sync_text_inputs(&mut self, theme: &ResolvedTheme, window: &Window, cx: &mut Context<Self>) {
+    fn sync_text_inputs(
+        &mut self,
+        theme: &ResolvedTheme,
+        preview_theme: &ResolvedTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         // 1) Sync chat input styling
         let chat_style = TextInputStyle {
             font_family: ui_font_family(),
@@ -1638,7 +1686,10 @@ impl StudioView {
             inp.update_style_and_placeholder("アイコンを検索", search_style.clone());
         });
         self.style_search_input.update(cx, |inp, _| {
-            inp.update_style_and_placeholder("スタイルを検索", search_style);
+            inp.update_style_and_placeholder("スタイルを検索", search_style.clone());
+        });
+        self.trigger_target_search_input.update(cx, |inp, _| {
+            inp.update_style_and_placeholder("ターゲットを検索", search_style);
         });
 
         let ai_mono_style = TextInputStyle {
@@ -1663,36 +1714,19 @@ impl StudioView {
         let mut ai_key_style = ai_mono_style.clone();
         ai_key_style.masked = !self.ai_key_visible;
 
-        let cmd_focused = self
-            .ai_cli_cmd_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
+        let cmd_focused = self.ai_cli_cmd_input.read(cx).focus_handle(cx).is_focused(window);
         let cmd_val = self.ai_config_draft.cli_command.clone();
         self.ai_cli_cmd_input.update(cx, |inp, _| {
-            inp.sync_external(
-                &cmd_val,
-                "claude -p ...",
-                ai_mono_style.clone(),
-                cmd_focused,
-            );
+            inp.sync_external(&cmd_val, "claude -p ...", ai_mono_style.clone(), cmd_focused);
         });
 
-        let res_focused = self
-            .ai_cli_resume_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
+        let res_focused = self.ai_cli_resume_input.read(cx).focus_handle(cx).is_focused(window);
         let res_val = self.ai_config_draft.cli_resume_command.clone();
         self.ai_cli_resume_input.update(cx, |inp, _| {
             inp.sync_external(&res_val, "任意", ai_mono_style.clone(), res_focused);
         });
 
-        let model_focused = self
-            .ai_model_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
+        let model_focused = self.ai_model_input.read(cx).focus_handle(cx).is_focused(window);
         let model_val = self.ai_config_draft.active_model().to_string();
         let model_ph = if self.ai_config_draft.backend == AiBackendKind::CustomCli {
             "既定"
@@ -1703,25 +1737,22 @@ impl StudioView {
             inp.sync_external(&model_val, model_ph, ai_mono_style.clone(), model_focused);
         });
 
-        let key_focused = self
-            .ai_api_key_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
+        let key_focused = self.ai_api_key_input.read(cx).focus_handle(cx).is_focused(window);
         let key_val = self.ai_api_key_draft.clone();
         let key_ph = chat_panel::api_key_placeholder(&self.ai_config_draft);
         self.ai_api_key_input.update(cx, |inp, _| {
             inp.sync_external(&key_val, key_ph, ai_key_style, key_focused);
         });
 
-        let url_focused = self
-            .ai_base_url_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
+        let url_focused = self.ai_base_url_input.read(cx).focus_handle(cx).is_focused(window);
         let url_val = self.ai_config_draft.api_base_url.clone();
         self.ai_base_url_input.update(cx, |inp, _| {
-            inp.sync_external(&url_val, "https://.../v1", ai_mono_style, url_focused);
+            inp.sync_external(
+                &url_val,
+                "https://.../v1",
+                ai_mono_style,
+                url_focused,
+            );
         });
 
         // 2) Sync canvas `text-field` inputs (main screen + active comparison variants)
@@ -1731,7 +1762,7 @@ impl StudioView {
                 &snap.tree,
                 "main",
                 &self.client,
-                theme,
+                preview_theme,
                 &self.fonts,
                 true,
                 &mut specs,
@@ -1744,7 +1775,7 @@ impl StudioView {
                     &variant.snapshot.tree,
                     &scope,
                     &self.client,
-                    theme,
+                    preview_theme,
                     &self.fonts,
                     false,
                     &mut specs,
@@ -1762,6 +1793,7 @@ impl StudioView {
                 key.clone(),
                 CanvasTextInputMeta {
                     state_name: spec.state_name,
+                    source_id: spec.source_id,
                     on_submit: spec.on_submit,
                     variant_id,
                 },
@@ -1770,12 +1802,7 @@ impl StudioView {
             if let Some(entity) = self.canvas_text_inputs.get(&key) {
                 let is_focused = entity.read(cx).focus_handle(cx).is_focused(window);
                 entity.update(cx, |inp, _| {
-                    inp.sync_external(
-                        &spec.external_value,
-                        &spec.placeholder,
-                        spec.style,
-                        is_focused,
-                    );
+                    inp.sync_external(&spec.external_value, &spec.placeholder, spec.style, is_focused);
                 });
             } else {
                 let init_val = spec.external_value.clone();
@@ -1807,16 +1834,25 @@ impl StudioView {
                         TextInputEvent::Submitted(_) => {
                             let allow_submit =
                                 meta.variant_id.is_some() || !this.client.is_edit_mode();
-                            if allow_submit && let Some((action, args)) = meta.on_submit {
-                                if let Some(vid) = meta.variant_id {
-                                    this.backend.send(ClientMessage::InvokeVariantAction {
-                                        variant_id: vid,
-                                        action,
-                                        args,
+                            if allow_submit {
+                                let has_submit_trigger = meta.variant_id.is_none()
+                                    && this.client.has_animation_trigger("submit", &meta.source_id);
+                                if let Some((action, args)) = meta.on_submit.clone() {
+                                    if let Some(vid) = meta.variant_id.clone() {
+                                        this.backend.send(ClientMessage::InvokeVariantAction {
+                                            variant_id: vid,
+                                            action,
+                                            args,
+                                        });
+                                    } else {
+                                        this.backend.send(ClientMessage::InvokeAction { action, args });
+                                    }
+                                }
+                                if has_submit_trigger {
+                                    this.backend.send(ClientMessage::InvokeEvent {
+                                        event: "submit".to_string(),
+                                        source_id: meta.source_id.clone(),
                                     });
-                                } else {
-                                    this.backend
-                                        .send(ClientMessage::InvokeAction { action, args });
                                 }
                             }
                         }
@@ -1840,7 +1876,12 @@ impl StudioView {
                 .and_then(|snap| snap.tree.find_by_id(&node_id))
                 .cloned()
             && let Some(style) =
-                canvas_view::inline_text_edit_style(&node, &self.client, theme, &self.fonts)
+                canvas_view::inline_text_edit_style(
+                    &node,
+                    &self.client,
+                    preview_theme,
+                    &self.fonts,
+                )
         {
             input.update(cx, |inp, _| {
                 inp.update_style_and_placeholder("", style);
@@ -1851,7 +1892,7 @@ impl StudioView {
         let insp_specs = inspector::collect_inspector_input_specs(
             &self.client,
             &self.inspector_ui,
-            theme.is_dark,
+            preview_theme.is_dark,
         );
         for spec in insp_specs {
             let style = TextInputStyle {
@@ -1895,12 +1936,7 @@ impl StudioView {
                 let is_focused = entity.read(cx).focus_handle(cx).is_focused(window);
                 if spec.sync_from_external {
                     entity.update(cx, |inp, _| {
-                        inp.sync_external(
-                            &spec.initial_value,
-                            &spec.placeholder,
-                            style,
-                            is_focused,
-                        );
+                        inp.sync_external(&spec.initial_value, &spec.placeholder, style, is_focused);
                     });
                     if !is_focused {
                         self.inspector_drafts
@@ -1997,6 +2033,7 @@ impl StudioView {
             "size" => (1.0, 240.0),
             "duration" => (50.0, 5000.0),
             "delay" => (0.0, 3000.0),
+            "shadow" => (0.0, 100.0),
             _ => (0.0, 1200.0),
         };
         let clamped = parsed.clamp(lo, hi);
@@ -2022,8 +2059,7 @@ impl StudioView {
                     dark: hex.to_string(),
                 },
             );
-            self.inspector_ui
-                .sync_color_picker_external(picker_key, hex);
+            self.inspector_ui.sync_color_picker_external(picker_key, hex);
             if let Some(patch) = self.client.take_throttled_preview_patch() {
                 self.backend.send(patch);
             }
@@ -2051,8 +2087,7 @@ impl StudioView {
             };
             self.client
                 .set_live_color_token_override(&token_name, light, dark);
-            self.inspector_ui
-                .sync_color_picker_external(picker_key, hex);
+            self.inspector_ui.sync_color_picker_external(picker_key, hex);
             if let Some(patch) = self.client.take_throttled_preview_patch() {
                 self.backend.send(patch);
             }
@@ -2091,7 +2126,9 @@ impl StudioView {
                 redundant,
             ));
         }
-        if let Some((token_name, mode_is_dark)) = Self::parse_token_color_picker_key(picker_key) {
+        if let Some((token_name, mode_is_dark)) =
+            Self::parse_token_color_picker_key(picker_key)
+        {
             let is_dark = mode_is_dark.unwrap_or(self.last_resolved_is_dark);
             let redundant = self
                 .client
@@ -2263,8 +2300,7 @@ impl StudioView {
                     if let Some(parsed) = theme::parse_hex_rgba(trimmed) {
                         let norm = theme::rgba_to_hex(parsed);
                         self.apply_live_hex_for_picker_key(pk, &norm);
-                        if let Some((ops, redundant)) =
-                            self.hex_commit_ops_for_picker_key(pk, &norm)
+                        if let Some((ops, redundant)) = self.hex_commit_ops_for_picker_key(pk, &norm)
                         {
                             if redundant {
                                 self.client.cancel_debounced_commit(key);
@@ -2292,7 +2328,10 @@ impl StudioView {
                                 .find_exact(&trimmed)
                                 .map(str::to_string)
                                 .or_else(|| {
-                                    self.fonts.filter_choices(&trimmed, None).into_iter().next()
+                                    self.fonts
+                                        .filter_choices(&trimmed, None)
+                                        .into_iter()
+                                        .next()
                                 })
                                 .unwrap_or(trimmed);
                             self.inspector_drafts
@@ -2386,12 +2425,7 @@ impl StudioView {
         }
     }
 
-    fn apply_slider_drag(
-        &mut self,
-        target: &SliderTarget,
-        bounds: Bounds<Pixels>,
-        pointer_x: Pixels,
-    ) -> f64 {
+    fn apply_slider_drag(&mut self, target: &SliderTarget, bounds: Bounds<Pixels>, pointer_x: Pixels) -> f64 {
         let frac = widgets::slider_fraction_from_x(bounds, pointer_x);
         match target {
             SliderTarget::Weight {
@@ -2519,7 +2553,11 @@ impl StudioView {
         self.send_commit_ops(ops);
     }
 
-    fn apply_hsv_update(&mut self, target: &ColorTarget, next_hsv: (f32, f32, f32)) -> String {
+    fn apply_hsv_update(
+        &mut self,
+        target: &ColorTarget,
+        next_hsv: (f32, f32, f32),
+    ) -> String {
         let (h, s, v) = next_hsv;
         let rgba = theme::hsv_to_rgba(h, s, v, 1.0);
         let hex = theme::rgba_to_hex(rgba);
@@ -2638,11 +2676,7 @@ impl StudioView {
                         ColorTarget::LiteralNodeProp { picker_key, .. }
                         | ColorTarget::TokenColor { picker_key, .. } => picker_key.as_str(),
                     };
-                    let (h, _, _) = *self
-                        .inspector_ui
-                        .hsv_cache
-                        .get(pk)
-                        .unwrap_or(&(0.6, 0.7, 0.9));
+                    let (h, _, _) = *self.inspector_ui.hsv_cache.get(pk).unwrap_or(&(0.6, 0.7, 0.9));
                     let s = ((f32::from(event.position.x) - f32::from(bounds.origin.x))
                         / f32::from(bounds.size.width).max(1.0))
                     .clamp(0.0, 1.0);
@@ -2664,11 +2698,7 @@ impl StudioView {
                         ColorTarget::LiteralNodeProp { picker_key, .. }
                         | ColorTarget::TokenColor { picker_key, .. } => picker_key.as_str(),
                     };
-                    let (_, s, v) = *self
-                        .inspector_ui
-                        .hsv_cache
-                        .get(pk)
-                        .unwrap_or(&(0.6, 0.7, 0.9));
+                    let (_, s, v) = *self.inspector_ui.hsv_cache.get(pk).unwrap_or(&(0.6, 0.7, 0.9));
                     let h = ((f32::from(event.position.x) - f32::from(bounds.origin.x))
                         / f32::from(bounds.size.width).max(1.0))
                     .clamp(0.0, 0.9999);
@@ -2804,7 +2834,12 @@ impl StudioView {
         }
     }
 
-    fn on_root_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_root_mouse_up(
+        &mut self,
+        _: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.sync_option_modifier(window, cx);
 
         let Some(drag) = self.active_drag.take() else {
@@ -2820,11 +2855,12 @@ impl StudioView {
                 self.schedule_studio_state_save(200);
             }
             ActivePointerDrag::Slider {
-                target, last_value, ..
+                target,
+                last_value,
+                ..
             } => {
                 self.commit_slider_target(target, last_value);
-                self.backend
-                    .send(ClientMessage::SetDragLock { active: false });
+                self.backend.send(ClientMessage::SetDragLock { active: false });
             }
             ActivePointerDrag::HsvSv {
                 target, last_hex, ..
@@ -2833,8 +2869,7 @@ impl StudioView {
                 target, last_hex, ..
             } => {
                 self.commit_color_target(target, last_hex);
-                self.backend
-                    .send(ClientMessage::SetDragLock { active: false });
+                self.backend.send(ClientMessage::SetDragLock { active: false });
             }
             ActivePointerDrag::CanvasSpacing {
                 node_id,
@@ -2854,8 +2889,7 @@ impl StudioView {
                         value: LiteralValue::Int(current_value.round() as i64),
                     }]);
                 }
-                self.backend
-                    .send(ClientMessage::SetDragLock { active: false });
+                self.backend.send(ClientMessage::SetDragLock { active: false });
             }
             ActivePointerDrag::CanvasReorder {
                 node_id,
@@ -2881,8 +2915,7 @@ impl StudioView {
                     prop: "easing".to_string(),
                     value: LiteralValue::Str(last_curve.encode()),
                 }]);
-                self.backend
-                    .send(ClientMessage::SetDragLock { active: false });
+                self.backend.send(ClientMessage::SetDragLock { active: false });
             }
         }
         cx.notify();
@@ -3001,8 +3034,7 @@ impl StudioView {
                 .set_offset(point(px(0.0), px(0.0)));
             self.icon_search_draft.clear();
             self.icon_search_query.clear();
-            self.icon_search_input
-                .update(cx, |inp, cx| inp.set_text("", cx));
+            self.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
             window.focus(&self.focus_handle);
         } else if self.inspector_ui.style_menu_open_key.is_some() {
             self.inspector_ui.style_menu_open_key = None;
@@ -3011,19 +3043,15 @@ impl StudioView {
                 .set_offset(point(px(0.0), px(0.0)));
             self.style_search_draft.clear();
             self.style_search_query.clear();
-            self.style_search_input
-                .update(cx, |inp, cx| inp.set_text("", cx));
+            self.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+            window.focus(&self.focus_handle);
+        } else if self.inspector_ui.trigger_target_menu_open_key.is_some() {
+            self.close_trigger_target_menu(cx);
             window.focus(&self.focus_handle);
         } else if self.client.ai_settings_open {
             self.flush_pending_ai_settings_save(cx);
             self.clear_api_key_draft_input(cx);
             self.client.ai_settings_open = false;
-        } else if self.client.chat_open {
-            self.client.chat_open = false;
-            if self.client.right_dock_tab == RightDockTab::Chat {
-                self.client.right_dock_tab = RightDockTab::Edit;
-            }
-            self.persist_studio_settings_now();
         } else if self.client.selected_node_id.is_some() {
             self.select_node(None, None, None);
         }
@@ -3441,7 +3469,8 @@ impl StudioView {
                             ));
                         }
                     }
-                    if let (Some(target), Some(expected_text)) = (&input_target, &input_text) {
+                    if let (Some(target), Some(expected_text)) = (&input_target, &input_text)
+                    {
                         let actual_text = if target.starts_with("tf:") {
                             self.canvas_text_inputs
                                 .get(target)
@@ -3533,16 +3562,16 @@ impl StudioView {
                         }
                     }
                     if let Some(expected) = motion_animate {
-                        let actual_animate = selected_props.as_ref().and_then(|props| match props
-                            .get("animate")
-                        {
-                            Some(ResolvedPropValue::Keyword { value }) => {
-                                Some(value.trim().trim_start_matches(':').to_ascii_lowercase())
+                        let actual_animate = selected_props.as_ref().and_then(|props| {
+                            match props.get("animate") {
+                                Some(ResolvedPropValue::Keyword { value }) => {
+                                    Some(value.trim().trim_start_matches(':').to_ascii_lowercase())
+                                }
+                                Some(ResolvedPropValue::String { value }) => {
+                                    Some(value.trim().trim_start_matches(':').to_ascii_lowercase())
+                                }
+                                _ => None,
                             }
-                            Some(ResolvedPropValue::String { value }) => {
-                                Some(value.trim().trim_start_matches(':').to_ascii_lowercase())
-                            }
-                            _ => None,
                         });
                         if actual_animate != expected {
                             failures.push(format!(
@@ -3558,18 +3587,15 @@ impl StudioView {
                         ));
                     }
                     if let Some(ref expected) = motion_easing {
-                        let actual_easing =
-                            selected_props
-                                .as_ref()
-                                .and_then(|props| match props.get("easing") {
-                                    Some(ResolvedPropValue::Keyword { value }) => {
-                                        Some(value.trim().trim_start_matches(':').to_string())
-                                    }
-                                    Some(ResolvedPropValue::String { value }) => {
-                                        Some(value.clone())
-                                    }
-                                    _ => None,
-                                });
+                        let actual_easing = selected_props.as_ref().and_then(|props| {
+                            match props.get("easing") {
+                                Some(ResolvedPropValue::Keyword { value }) => {
+                                    Some(value.trim().trim_start_matches(':').to_string())
+                                }
+                                Some(ResolvedPropValue::String { value }) => Some(value.clone()),
+                                _ => None,
+                            }
+                        });
                         if actual_easing.as_deref() != Some(expected.as_str()) {
                             failures.push(format!(
                                 "motion_easing expected Some({expected:?}), got {actual_easing:?}"
@@ -3601,9 +3627,7 @@ impl StudioView {
                         .get(&node_id)
                         .map(|g| g.bounds);
                     let Some(bounds) = bounds else {
-                        eprintln!(
-                            "[ui-test] ASSERTION FAILED: node '{node_id}' missing from bounds registry"
-                        );
+                        eprintln!("[ui-test] ASSERTION FAILED: node '{node_id}' missing from bounds registry");
                         std::process::exit(1);
                     };
                     let actual_w = f32::from(bounds.size.width);
@@ -3651,7 +3675,6 @@ impl StudioView {
                 }
                 TestStep::SetTheme { pref } => {
                     self.client.color_scheme_pref = pref;
-                    self.sync_window_appearance(cx);
                     driver.advance();
                 }
                 TestStep::SetPresentation { presentation } => {
@@ -3673,12 +3696,11 @@ impl StudioView {
                     self.inspector_ui.on_selection_changed(node.as_ref(), None);
                     self.icon_search_draft.clear();
                     self.icon_search_query.clear();
-                    self.icon_search_input
-                        .update(cx, |inp, cx| inp.set_text("", cx));
+                    self.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
                     self.style_search_draft.clear();
                     self.style_search_query.clear();
-                    self.style_search_input
-                        .update(cx, |inp, cx| inp.set_text("", cx));
+                    self.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                    self.close_trigger_target_menu(cx);
                     self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
                     driver.advance();
                 }
@@ -3693,6 +3715,7 @@ impl StudioView {
                             }
                             self.client.right_dock_tab = RightDockTab::Edit;
                         }
+                        self.close_trigger_target_menu(cx);
                         self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
                     }
                     driver.advance();
@@ -3746,8 +3769,7 @@ impl StudioView {
                         self.inspector_ui.icon_menu_open_key = None;
                         self.icon_search_draft.clear();
                         self.icon_search_query.clear();
-                        self.icon_search_input
-                            .update(cx, |inp, cx| inp.set_text("", cx));
+                        self.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
                     }
                     self.inspector_ui
                         .icon_drawer_scroll
@@ -3805,7 +3827,9 @@ impl StudioView {
                     let insp_scroll_y = -f32::from(self.inspector_scroll.offset().y);
                     eprintln!(
                         "[ui-test] assert_font_drawer_scroll: node={:?} font_scroll_y={:.1} insp_scroll_y={:.1}",
-                        self.client.selected_node_id, font_scroll_y, insp_scroll_y,
+                        self.client.selected_node_id,
+                        font_scroll_y,
+                        insp_scroll_y,
                     );
                     let mut failures = Vec::new();
                     if let Some(min_f) = min_font_scroll_y
@@ -3844,8 +3868,7 @@ impl StudioView {
                 }
                 TestStep::ScrollInspector { offset_y } => {
                     // GPUI ScrollHandle uses negative y offset to scroll down.
-                    self.inspector_scroll
-                        .set_offset(point(px(0.0), px(-offset_y)));
+                    self.inspector_scroll.set_offset(point(px(0.0), px(-offset_y)));
                     driver.advance();
                 }
                 TestStep::MotionSelectKeyframe { index } => {
@@ -3878,7 +3901,9 @@ impl StudioView {
                         .selected_node()
                         .map(|n| self.inspector_ui.selected_keyframe(&n.id, keyframes.len()))
                         .unwrap_or(0);
-                    if let Some((next, next_selected)) = remove_keyframe_at(&keyframes, selected) {
+                    if let Some((next, next_selected)) =
+                        remove_keyframe_at(&keyframes, selected)
+                    {
                         self.update_selected_node_keyframes(next, Some(next_selected));
                     }
                     driver.advance();
@@ -3961,25 +3986,9 @@ impl StudioView {
                     self.context_menu = None;
                     driver.advance();
                 }
-                TestStep::SetChatOpen { open } => {
-                    if open {
-                        if self.client.chat_presentation == InspectorPresentation::SidePanel {
-                            self.open_chat_docked();
-                        } else {
-                            self.client.chat_open = true;
-                        }
-                    } else {
-                        self.client.chat_open = false;
-                        if self.client.right_dock_tab == RightDockTab::Chat {
-                            self.client.right_dock_tab = RightDockTab::Edit;
-                        }
-                    }
-                    driver.advance();
-                }
                 TestStep::SetChatPresentation { presentation } => {
                     if self.client.chat_presentation != presentation {
-                        if presentation == InspectorPresentation::SidePanel && self.client.chat_open
-                        {
+                        if presentation == InspectorPresentation::SidePanel {
                             self.open_chat_docked();
                         } else {
                             self.client.chat_presentation = presentation;
@@ -4010,8 +4019,6 @@ impl StudioView {
                     if open {
                         if self.client.chat_presentation == InspectorPresentation::SidePanel {
                             self.open_chat_docked();
-                        } else {
-                            self.client.chat_open = true;
                         }
                         self.client.right_dock_tab = RightDockTab::Chat;
                         self.ai_config_draft = self.client.ai_config.clone();
@@ -4035,10 +4042,10 @@ impl StudioView {
                         "ai_api_key" => Some(self.ai_api_key_input.clone()),
                         "ai_base_url" => Some(self.ai_base_url_input.clone()),
                         "style_search" => Some(self.style_search_input.clone()),
-                        "inline" => self
-                            .inline_text_edit
-                            .as_ref()
-                            .map(|edit| edit.input.clone()),
+                        "trigger_target_search" => {
+                            Some(self.trigger_target_search_input.clone())
+                        }
+                        "inline" => self.inline_text_edit.as_ref().map(|edit| edit.input.clone()),
                         other if other.starts_with("tf:") => {
                             self.canvas_text_inputs.get(other).cloned()
                         }
@@ -4050,11 +4057,9 @@ impl StudioView {
                     if target.starts_with("icon_search:") && entity.is_none() {
                         self.icon_search_draft = text.clone();
                         self.icon_search_query = text.trim().to_string();
-                        self.icon_search_input
-                            .update(cx, |inp, cx| inp.set_text(text.clone(), cx));
+                        self.icon_search_input.update(cx, |inp, cx| inp.set_text(text.clone(), cx));
                         if let Some(node) = self.client.selected_node() {
-                            self.inspector_ui.icon_menu_open_key =
-                                Some(format!("{}:icon", node.id));
+                            self.inspector_ui.icon_menu_open_key = Some(format!("{}:icon", node.id));
                         }
                         driver.advance();
                         return;
@@ -4252,12 +4257,21 @@ impl StudioView {
         while let Some(node) = stack.pop() {
             let props = self.client.effective_props(node);
             if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
-                let start = *self
-                    .animation_node_starts
-                    .entry(node.id.clone())
-                    .or_insert(now_ms);
+                let triggered = props.contains_key("animate-on");
+                let start = if triggered && !self.animation_node_starts.contains_key(&node.id) {
+                    None
+                } else {
+                    Some(
+                        *self
+                            .animation_node_starts
+                            .entry(node.id.clone())
+                            .or_insert(now_ms),
+                    )
+                };
                 seen.push(node.id.clone());
-                if !self.animation_paused {
+                if !self.animation_paused
+                    && let Some(start) = start
+                {
                     let elapsed = (now_ms - start).max(0.0) as f32;
                     if !spec.evaluate(elapsed).finished {
                         animated_active = true;
@@ -4278,6 +4292,16 @@ impl StudioView {
         let now_ms = self.animation_now_ms;
         self.animation_node_starts
             .insert(node_id.to_string(), now_ms);
+    }
+
+    fn trigger_node_animations(&mut self, target: &str) {
+        let mut node_ids = Vec::new();
+        if let Some(snapshot) = self.client.snapshot.as_ref() {
+            collect_animation_targets(&snapshot.tree, target, &self.client, &mut node_ids);
+        }
+        for node_id in node_ids {
+            self.reset_node_animation(&node_id);
+        }
     }
 
     fn effective_motion_props_for_node(
@@ -4310,6 +4334,7 @@ impl StudioView {
         };
         raw.and_then(|s| parse_keyframes(s).ok())
     }
+
 
     fn update_selected_node_keyframes(
         &mut self,
@@ -4360,9 +4385,8 @@ impl StudioView {
             return spec.easing_curve();
         }
         match props.get("easing") {
-            Some(ResolvedPropValue::String { value }) => {
-                CubicBezier::parse(value).unwrap_or_else(|_| AnimationEasing::EaseOut.to_bezier())
-            }
+            Some(ResolvedPropValue::String { value }) => CubicBezier::parse(value)
+                .unwrap_or_else(|_| AnimationEasing::EaseOut.to_bezier()),
             Some(ResolvedPropValue::Keyword { value }) => AnimationEasing::from_keyword(value)
                 .map(AnimationEasing::to_bezier)
                 .unwrap_or_else(|| AnimationEasing::EaseOut.to_bezier()),
@@ -4418,6 +4442,23 @@ fn find_render_node_by_source<'a>(
     None
 }
 
+fn collect_animation_targets(
+    node: &refinel_core::RenderNode,
+    target: &str,
+    client: &StudioClientState,
+    out: &mut Vec<String>,
+) {
+    if node.id == target || node.source_id.as_deref() == Some(target) {
+        let props = client.effective_props(node);
+        if canvas_view::animation_spec_from_props(&props).is_some() {
+            out.push(node.id.clone());
+        }
+    }
+    for child in &node.children {
+        collect_animation_targets(child, target, client, out);
+    }
+}
+
 fn inline_text_edit_target_is_valid(
     comparing_variants: bool,
     selected_node_id: Option<&str>,
@@ -4438,7 +4479,6 @@ impl Render for StudioView {
         self.motion.begin_frame(dt);
 
         self.drain_backend_events(window, cx);
-        self.sync_window_appearance(cx);
         self.sync_selection_transitions(cx);
         self.update_animation_clock(cx);
         let held = self.resolve_option_held(window);
@@ -4446,9 +4486,9 @@ impl Render for StudioView {
         self.sync_inline_text_edit_state(cx);
         self.step_ui_test(window, cx);
 
-        let theme = self.resolve_theme(window);
-        self.last_resolved_is_dark = theme.is_dark;
-        self.sync_text_inputs(&theme, window, cx);
+        let (chrome_theme, preview_theme) = self.resolve_themes(window);
+        self.last_resolved_is_dark = preview_theme.is_dark;
+        self.sync_text_inputs(&chrome_theme, &preview_theme, window, cx);
 
         let is_comparing = self.client.is_comparing_variants();
         let inspector_visible = !is_comparing && self.client.selected_node_id.is_some();
@@ -4459,8 +4499,8 @@ impl Render for StudioView {
         let right_dock_visible = chat_docked || inspector_docked;
         let right_dock_has_tabs = self.client.right_dock_has_tabs(is_comparing);
         let active_right_dock_tab = self.client.active_right_dock_tab(is_comparing);
-        let chat_popover_visible = self.client.chat_open
-            && self.client.chat_presentation == InspectorPresentation::Popover;
+        let chat_popover_visible =
+            self.client.chat_presentation == InspectorPresentation::Popover;
 
         let vp = window.viewport_size();
         let total_w = f32::from(vp.width).max(320.0);
@@ -4491,8 +4531,7 @@ impl Render for StudioView {
             let comp_cbs = ComparisonCallbacks {
                 on_adopt_variant: Rc::new(move |vid, _w, cx| {
                     vh_adopt.update(cx, |this, cx| {
-                        this.backend
-                            .send(ClientMessage::AdoptVariant { variant_id: vid });
+                        this.backend.send(ClientMessage::AdoptVariant { variant_id: vid });
                         cx.notify();
                     });
                 }),
@@ -4508,7 +4547,8 @@ impl Render for StudioView {
             };
             comparison::render_comparison_workspace(
                 &self.client,
-                &theme,
+                &chrome_theme,
+                &preview_theme,
                 &self.fonts,
                 &self.canvas_text_inputs,
                 &comp_cbs,
@@ -4546,10 +4586,17 @@ impl Render for StudioView {
                 on_invoke_action: Rc::new(move |action, args, _w, cx| {
                     vh_act.update(cx, |this, cx| {
                         this.finish_inline_text_edit(cx);
-                        this.backend
-                            .send(ClientMessage::InvokeAction { action, args });
+                        this.backend.send(ClientMessage::InvokeAction { action, args });
                     });
                 }),
+                on_invoke_event: {
+                    let vh_evt = view_handle.clone();
+                    Rc::new(move |event, source_id, _w, cx| {
+                        vh_evt.update(cx, |this, _| {
+                            this.backend.send(ClientMessage::InvokeEvent { event, source_id });
+                        });
+                    })
+                },
                 on_select_node: Rc::new(move |nid, window, cx| {
                     vh_sel.update(cx, |this, cx| {
                         this.context_menu = None;
@@ -4587,8 +4634,7 @@ impl Render for StudioView {
                 }),
                 on_start_spacing_drag: Rc::new(move |nid, kind, cur_val, pos, _w, cx| {
                     vh_space.update(cx, |this, cx| {
-                        this.backend
-                            .send(ClientMessage::SetDragLock { active: true });
+                        this.backend.send(ClientMessage::SetDragLock { active: true });
                         this.active_drag = Some(ActivePointerDrag::CanvasSpacing {
                             node_id: nid,
                             kind,
@@ -4624,7 +4670,8 @@ impl Render for StudioView {
             canvas_view::render_canvas_tree(
                 &snap.tree,
                 &self.client,
-                &theme,
+                &preview_theme,
+                &chrome_theme,
                 &self.fonts,
                 &self.canvas_text_inputs,
                 Rc::clone(&self.bounds_reg),
@@ -4635,17 +4682,17 @@ impl Render for StudioView {
             div()
                 .w_full()
                 .h_full()
-                .bg(theme.canvas_bg)
+                .bg(chrome_theme.canvas_bg)
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
                 .gap(px(10.0))
-                .child(lucide_icon(Icon::Wifi, 28.0, theme.text_secondary))
+                .child(lucide_icon(Icon::Wifi, 28.0, chrome_theme.text_secondary))
                 .child(
                     div()
                         .text_size(px(14.0))
-                        .text_color(theme.text_secondary)
+                        .text_color(chrome_theme.text_secondary)
                         .child(self.client.connection_state.label()),
                 )
                 .into_any_element()
@@ -4702,7 +4749,6 @@ impl Render for StudioView {
                 Rc::new(move |_w, cx| {
                     vh.update(cx, |this, cx| {
                         this.client.color_scheme_pref = this.client.color_scheme_pref.next();
-                        this.sync_window_appearance(cx);
                         this.persist_studio_settings_now();
                         cx.notify();
                     });
@@ -4754,37 +4800,15 @@ impl Render for StudioView {
                     });
                 })
             },
-            on_toggle_chat: {
-                let vh = view_handle.clone();
-                Rc::new(move |_w, cx| {
-                    vh.update(cx, |this, cx| {
-                        if !this.client.chat_open {
-                            if this.client.chat_presentation == InspectorPresentation::SidePanel {
-                                this.open_chat_docked();
-                            } else {
-                                this.client.chat_open = true;
-                                this.persist_studio_settings_now();
-                            }
-                        } else if this.client.chat_is_docked()
-                            && this
-                                .client
-                                .active_right_dock_tab(this.client.is_comparing_variants())
-                                != Some(RightDockTab::Chat)
-                        {
-                            // The chat is open behind the edit tab: bring it forward first.
-                            this.client.right_dock_tab = RightDockTab::Chat;
-                        } else {
-                            this.client.chat_open = false;
-                            this.persist_studio_settings_now();
-                        }
-                        cx.notify();
-                    });
-                })
-            },
         };
 
-        let hud_el =
-            hud::render_floating_hud(&self.client, &theme, &mut self.motion, canvas_w, &hud_cbs);
+        let hud_el = hud::render_floating_hud(
+            &self.client,
+            &chrome_theme,
+            &mut self.motion,
+            canvas_w,
+            &hud_cbs,
+        );
 
         // Inspector callbacks (shared between Floating Popover and Outward Side Panel)
         let insp_cbs = InspectorCallbacks {
@@ -4801,18 +4825,6 @@ impl Render for StudioView {
                         }
                         this.persist_studio_settings_now();
                         this.schedule_studio_state_save(200);
-                        cx.notify();
-                    });
-                })
-            },
-            on_close: {
-                let vh = view_handle.clone();
-                Rc::new(move |window, cx| {
-                    vh.update(cx, |this, cx| {
-                        window.focus(&this.focus_handle);
-                        this.client.edit_panel_open = false;
-                        this.inspector_ui.edit_pane = EditPane::Element;
-                        this.select_node(None, None, None);
                         cx.notify();
                     });
                 })
@@ -4835,8 +4847,10 @@ impl Render for StudioView {
                         window.focus(&this.focus_handle);
                         this.inspector_ui.edit_pane = pane;
                         this.inspector_ui.font_menu_open_key = None;
+                        this.inspector_ui.weight_menu_open_key = None;
                         this.inspector_ui.icon_menu_open_key = None;
                         this.inspector_ui.style_menu_open_key = None;
+                        this.close_trigger_target_menu(cx);
                         if pane != EditPane::Element {
                             this.client.edit_panel_open = true;
                             if this.client.presentation != InspectorPresentation::SidePanel {
@@ -4863,8 +4877,8 @@ impl Render for StudioView {
                         this.inspector_ui.style_menu_open_key = None;
                         this.style_search_draft.clear();
                         this.style_search_query.clear();
-                        this.style_search_input
-                            .update(cx, |inp, cx| inp.set_text("", cx));
+                        this.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                        this.close_trigger_target_menu(cx);
                         this.client.edit_panel_open = true;
                         if this.client.presentation != InspectorPresentation::SidePanel {
                             this.client.presentation = InspectorPresentation::SidePanel;
@@ -4892,7 +4906,9 @@ impl Render for StudioView {
                 let vh = view_handle.clone();
                 Rc::new(move |key, _window, cx| {
                     vh.update(cx, |this, cx| {
-                        if this.inspector_ui.weight_menu_open_key.as_deref() == Some(key.as_str()) {
+                        if this.inspector_ui.weight_menu_open_key.as_deref()
+                            == Some(key.as_str())
+                        {
                             this.inspector_ui.weight_menu_open_key = None;
                         } else {
                             this.inspector_ui.weight_menu_open_key = Some(key);
@@ -4922,8 +4938,8 @@ impl Render for StudioView {
                         this.inspector_ui.set_category(cat);
                         this.style_search_draft.clear();
                         this.style_search_query.clear();
-                        this.style_search_input
-                            .update(cx, |inp, cx| inp.set_text("", cx));
+                        this.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                        this.close_trigger_target_menu(cx);
                         this.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
                         cx.notify();
                     });
@@ -4970,8 +4986,7 @@ impl Render for StudioView {
                         } else {
                             this.icon_search_draft.clear();
                             this.icon_search_query.clear();
-                            this.icon_search_input
-                                .update(cx, |inp, cx| inp.set_text("", cx));
+                            this.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
                         }
                         cx.notify();
                     });
@@ -4988,8 +5003,25 @@ impl Render for StudioView {
                         } else {
                             this.style_search_draft.clear();
                             this.style_search_query.clear();
-                            this.style_search_input
-                                .update(cx, |inp, cx| inp.set_text("", cx));
+                            this.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_trigger_target_menu: {
+                let vh = view_handle.clone();
+                Rc::new(move |key, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.inspector_ui.toggle_trigger_target_menu(&key);
+                        if this.inspector_ui.trigger_target_menu_open_key.as_deref()
+                            == Some(key.as_str())
+                        {
+                            let handle =
+                                this.trigger_target_search_input.read(cx).focus_handle(cx);
+                            window.focus(&handle);
+                        } else {
+                            this.clear_trigger_target_search(cx);
                         }
                         cx.notify();
                     });
@@ -5020,8 +5052,7 @@ impl Render for StudioView {
                             .set_offset(point(px(0.0), px(0.0)));
                         this.icon_search_draft.clear();
                         this.icon_search_query.clear();
-                        this.icon_search_input
-                            .update(cx, |inp, cx| inp.set_text("", cx));
+                        this.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
                         let _ = key;
                         window.focus(&this.focus_handle);
                         cx.notify();
@@ -5097,8 +5128,7 @@ impl Render for StudioView {
                 let vh = view_handle.clone();
                 Rc::new(move |target, bounds, ev, _w, cx| {
                     vh.update(cx, |this, cx| {
-                        this.backend
-                            .send(ClientMessage::SetDragLock { active: true });
+                        this.backend.send(ClientMessage::SetDragLock { active: true });
                         if let SliderTarget::MotionKeyframe { node_id, .. } = &target {
                             this.reset_node_animation(node_id);
                         }
@@ -5116,17 +5146,12 @@ impl Render for StudioView {
                 let vh = view_handle.clone();
                 Rc::new(move |target, bounds, ev, _w, cx| {
                     vh.update(cx, |this, cx| {
-                        this.backend
-                            .send(ClientMessage::SetDragLock { active: true });
+                        this.backend.send(ClientMessage::SetDragLock { active: true });
                         let pk = match &target {
                             ColorTarget::LiteralNodeProp { picker_key, .. }
                             | ColorTarget::TokenColor { picker_key, .. } => picker_key.as_str(),
                         };
-                        let (h, _, _) = *this
-                            .inspector_ui
-                            .hsv_cache
-                            .get(pk)
-                            .unwrap_or(&(0.6, 0.7, 0.9));
+                        let (h, _, _) = *this.inspector_ui.hsv_cache.get(pk).unwrap_or(&(0.6, 0.7, 0.9));
                         let s = ((f32::from(ev.position.x) - f32::from(bounds.origin.x))
                             / f32::from(bounds.size.width).max(1.0))
                         .clamp(0.0, 1.0);
@@ -5148,17 +5173,12 @@ impl Render for StudioView {
                 let vh = view_handle.clone();
                 Rc::new(move |target, bounds, ev, _w, cx| {
                     vh.update(cx, |this, cx| {
-                        this.backend
-                            .send(ClientMessage::SetDragLock { active: true });
+                        this.backend.send(ClientMessage::SetDragLock { active: true });
                         let pk = match &target {
                             ColorTarget::LiteralNodeProp { picker_key, .. }
                             | ColorTarget::TokenColor { picker_key, .. } => picker_key.as_str(),
                         };
-                        let (_, s, v) = *this
-                            .inspector_ui
-                            .hsv_cache
-                            .get(pk)
-                            .unwrap_or(&(0.6, 0.7, 0.9));
+                        let (_, s, v) = *this.inspector_ui.hsv_cache.get(pk).unwrap_or(&(0.6, 0.7, 0.9));
                         let h = ((f32::from(ev.position.x) - f32::from(bounds.origin.x))
                             / f32::from(bounds.size.width).max(1.0))
                         .clamp(0.0, 0.9999);
@@ -5176,8 +5196,7 @@ impl Render for StudioView {
                 let vh = view_handle.clone();
                 Rc::new(move |node_id, handle, bounds, ev, _w, cx| {
                     vh.update(cx, |this, cx| {
-                        this.backend
-                            .send(ClientMessage::SetDragLock { active: true });
+                        this.backend.send(ClientMessage::SetDragLock { active: true });
                         this.reset_node_animation(&node_id);
                         let curve = this.apply_curve_drag(&node_id, handle, bounds, ev.position);
                         this.active_drag = Some(ActivePointerDrag::MotionCurve {
@@ -5289,8 +5308,6 @@ impl Render for StudioView {
                     vh.update(cx, |this, cx| {
                         if this.client.chat_presentation == InspectorPresentation::SidePanel {
                             this.open_chat_docked();
-                        } else {
-                            this.client.chat_open = true;
                         }
                         this.client.ai_settings_open = true;
                         this.client.right_dock_tab = RightDockTab::Chat;
@@ -5315,6 +5332,8 @@ impl Render for StudioView {
             icon_search_query: &self.icon_search_query,
             style_search_input: &self.style_search_input,
             style_search_query: &self.style_search_query,
+            trigger_target_search_input: &self.trigger_target_search_input,
+            trigger_target_search_query: &self.trigger_target_search_query,
         };
 
         // Build Canvas Column (inset inside fixed window size alongside any docked side panels)
@@ -5323,7 +5342,7 @@ impl Render for StudioView {
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(theme.canvas_bg)
+            .bg(chrome_theme.canvas_bg)
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
@@ -5333,8 +5352,8 @@ impl Render for StudioView {
                     this.inspector_ui.style_menu_open_key = None;
                     this.style_search_draft.clear();
                     this.style_search_query.clear();
-                    this.style_search_input
-                        .update(cx, |inp, cx| inp.set_text("", cx));
+                    this.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                    this.close_trigger_target_menu(cx);
                     this.finish_inline_text_edit(cx);
                     window.focus(&this.focus_handle);
                     cx.notify();
@@ -5342,20 +5361,30 @@ impl Render for StudioView {
             )
             .child(main_workspace)
             // Floating HUD pinned cleanly at top-right of canvas
-            .child(div().absolute().top(px(12.0)).right(px(12.0)).child(hud_el));
+            .child(
+                div()
+                    .absolute()
+                    .top(px(12.0))
+                    .right(px(12.0))
+                    .child(hud_el),
+            );
 
         // Floating Inspector Popover (default non-shrinking presentation)
         if popover_visible {
-            let anchor_rect = self.client.selected_node_id.as_deref().and_then(|id| {
-                let reg = self.bounds_reg.borrow();
-                let cb = reg.canvas_bounds?;
-                let g = reg.nodes.get(id)?;
-                Some(LayoutRect::from_gpui_bounds(
-                    g.bounds,
-                    f32::from(cb.origin.x),
-                    f32::from(cb.origin.y),
-                ))
-            });
+            let anchor_rect = self
+                .client
+                .selected_node_id
+                .as_deref()
+                .and_then(|id| {
+                    let reg = self.bounds_reg.borrow();
+                    let cb = reg.canvas_bounds?;
+                    let g = reg.nodes.get(id)?;
+                    Some(LayoutRect::from_gpui_bounds(
+                        g.bounds,
+                        f32::from(cb.origin.x),
+                        f32::from(cb.origin.y),
+                    ))
+                });
             let (pop_w, pop_h) = RefinelPopoverLayout::popover_size(
                 canvas_w,
                 canvas_h,
@@ -5378,7 +5407,8 @@ impl Render for StudioView {
             let popover_el = inspector::render_inspector(
                 &self.client,
                 &mut self.inspector_ui,
-                &theme,
+                &chrome_theme,
+                preview_theme.is_dark,
                 &self.fonts,
                 &mut self.motion,
                 self.animation_paused,
@@ -5401,9 +5431,7 @@ impl Render for StudioView {
 
         // In-App AI Chat Panel: draggable floating Popover OR right-docked tabbed Side Panel
         let mut chat_dock_el: Option<gpui::AnyElement> = None;
-        if self.client.chat_open
-            && (chat_popover_visible || active_right_dock_tab == Some(RightDockTab::Chat))
-        {
+        if chat_popover_visible || active_right_dock_tab == Some(RightDockTab::Chat) {
             let chat_w = if chat_popover_visible {
                 chat_panel::CHAT_PANEL_WIDTH.min((canvas_w - 24.0).max(220.0))
             } else {
@@ -5411,22 +5439,6 @@ impl Render for StudioView {
             };
             let chat_h = (canvas_h - 66.0).clamp(280.0, 560.0);
             let chat_cbs = ChatPanelCallbacks {
-                on_close: {
-                    let vh = view_handle.clone();
-                    Rc::new(move |_w, cx| {
-                        vh.update(cx, |this, cx| {
-                            this.flush_pending_ai_settings_save(cx);
-                            this.clear_api_key_draft_input(cx);
-                            this.client.chat_open = false;
-                            this.client.ai_settings_open = false;
-                            if this.client.right_dock_tab == RightDockTab::Chat {
-                                this.client.right_dock_tab = RightDockTab::Edit;
-                            }
-                            this.persist_studio_settings_now();
-                            cx.notify();
-                        });
-                    })
-                },
                 on_toggle_presentation: {
                     let vh = view_handle.clone();
                     Rc::new(move |_w, cx| {
@@ -5541,8 +5553,7 @@ impl Render for StudioView {
                     let vh = view_handle.clone();
                     Rc::new(move |model, _w, cx| {
                         vh.update(cx, |this, cx| {
-                            let cur_effort =
-                                this.ai_config_draft.active_effort().trim().to_string();
+                            let cur_effort = this.ai_config_draft.active_effort().trim().to_string();
                             if !cur_effort.is_empty()
                                 && let Some(entry) = this
                                     .client
@@ -5638,7 +5649,7 @@ impl Render for StudioView {
                 !self.ai_api_key_draft.trim().is_empty(),
                 self.ai_key_visible,
                 self.ai_advanced_settings_open,
-                &theme,
+                &chrome_theme,
                 &self.fonts,
                 &mut self.motion,
                 self.client.chat_presentation,
@@ -5683,7 +5694,7 @@ impl Render for StudioView {
                 .unwrap_or(0.0);
             canvas_col = canvas_col.child(self.render_context_menu(
                 menu,
-                &theme,
+                &chrome_theme,
                 canvas_origin_x,
                 canvas_w,
                 canvas_h,
@@ -5706,11 +5717,11 @@ impl Render for StudioView {
                             .px(px(14.0))
                             .py(px(7.0))
                             .rounded_full()
-                            .bg(theme.hud_surface)
-                            .shadow(theme.hud_shadows())
+                            .bg(chrome_theme.hud_surface)
+                            .shadow(chrome_theme.hud_shadows())
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_primary)
+                            .text_color(chrome_theme.text_primary)
                             .child(toast.message.clone()),
                     ),
             );
@@ -5726,7 +5737,7 @@ impl Render for StudioView {
             .w_full()
             .h_full()
             .font_family(ui_font_family())
-            .bg(theme.canvas_bg)
+            .bg(chrome_theme.canvas_bg)
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
@@ -5748,8 +5759,8 @@ impl Render for StudioView {
                 .w(px(right_side_w))
                 .h_full()
                 .flex_shrink_0()
-                .bg(theme.side_panel_surface)
-                .shadow(theme.side_panel_shadows())
+                .bg(chrome_theme.side_panel_surface)
+                .shadow(chrome_theme.side_panel_shadows())
                 .overflow_hidden();
             if right_dock_has_tabs {
                 let vh_tab = view_handle.clone();
@@ -5771,7 +5782,7 @@ impl Render for StudioView {
                             34.0,
                             11.0,
                             widgets::SegmentStyle::Accent,
-                            &theme,
+                            &chrome_theme,
                             &mut self.motion,
                             move |idx, window, cx| {
                                 let tab = if idx == 0 {
@@ -5793,7 +5804,8 @@ impl Render for StudioView {
                     let side_el = inspector::render_inspector(
                         &self.client,
                         &mut self.inspector_ui,
-                        &theme,
+                        &chrome_theme,
+                        preview_theme.is_dark,
                         &self.fonts,
                         &mut self.motion,
                         self.animation_paused,
@@ -5818,29 +5830,38 @@ impl Render for StudioView {
         let has_live_animations = if self.animation_paused {
             false
         } else {
-            self.client.snapshot.as_ref().is_some_and(|snap| {
-                let mut stack = vec![&snap.tree];
-                let mut active = false;
-                while let Some(node) = stack.pop() {
-                    let props = self.client.effective_props(node);
-                    if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
-                        let start = self
-                            .animation_node_starts
-                            .get(&node.id)
-                            .copied()
-                            .unwrap_or(self.animation_now_ms);
-                        let elapsed = (self.animation_now_ms - start).max(0.0) as f32;
-                        if !spec.evaluate(elapsed).finished {
-                            active = true;
-                            break;
+            self.client
+                .snapshot
+                .as_ref()
+                .is_some_and(|snap| {
+                    let mut stack = vec![&snap.tree];
+                    let mut active = false;
+                    while let Some(node) = stack.pop() {
+                        let props = self.client.effective_props(node);
+                        if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
+                            let triggered = props.contains_key("animate-on");
+                            let start = match self.animation_node_starts.get(&node.id).copied() {
+                                Some(start) => start,
+                                None if triggered => {
+                                    for child in &node.children {
+                                        stack.push(child);
+                                    }
+                                    continue;
+                                }
+                                None => self.animation_now_ms,
+                            };
+                            let elapsed = (self.animation_now_ms - start).max(0.0) as f32;
+                            if !spec.evaluate(elapsed).finished {
+                                active = true;
+                                break;
+                            }
+                        }
+                        for child in &node.children {
+                            stack.push(child);
                         }
                     }
-                    for child in &node.children {
-                        stack.push(child);
-                    }
-                }
-                active
-            })
+                    active
+                })
         };
         // Request next animation frame only while springs or canvas animations are active (0% idle CPU!)
         if self.motion.should_repaint() || has_live_animations {
@@ -5859,7 +5880,8 @@ impl Drop for StudioView {
 
 #[cfg(test)]
 mod tests {
-    use super::{StudioView, inline_text_edit_target_is_valid};
+    use super::{StudioView, collect_animation_targets, inline_text_edit_target_is_valid};
+    use crate::backend::StudioClientState;
 
     #[test]
     fn token_color_picker_keys_preserve_explicit_theme_mode() {
@@ -5909,5 +5931,38 @@ mod tests {
             true,
             "title"
         ));
+    }
+
+    #[test]
+    fn animation_triggers_match_static_and_loop_source_nodes() {
+        let source = r#"(app MotionTriggerTest
+  (record Row (id :int))
+  (screen Home
+    (state rows (list Row) [(Row :id 1) (Row :id 2)])
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse)
+        (for :id "list" [row rows] :key (. row id)
+          (button :id "row_btn" :label "Row" :animate :fade-in))))))"#;
+        let app = refinel_core::parse_app(source).expect("parse motion trigger app");
+        let snapshot = refinel_core::Runtime::new(app)
+            .expect("runtime init")
+            .snapshot();
+        let mut client = StudioClientState::new("ws://localhost:4190/ws".to_string(), true);
+        client.snapshot = Some(snapshot);
+        let tree = &client.snapshot.as_ref().unwrap().tree;
+
+        let mut card_targets = Vec::new();
+        collect_animation_targets(tree, "card", &client, &mut card_targets);
+        assert_eq!(card_targets, vec!["card".to_string()]);
+
+        let mut row_targets = Vec::new();
+        collect_animation_targets(tree, "row_btn", &client, &mut row_targets);
+        assert_eq!(row_targets.len(), 2);
+        assert!(row_targets.iter().all(|id| id.starts_with("row_btn#")));
+
+        let mut missing_targets = Vec::new();
+        collect_animation_targets(tree, "missing", &client, &mut missing_targets);
+        assert!(missing_targets.is_empty());
     }
 }

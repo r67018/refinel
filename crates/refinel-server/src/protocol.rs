@@ -117,6 +117,10 @@ pub enum ClientMessage {
         #[serde(default)]
         args: Vec<RuntimeValue>,
     },
+    InvokeEvent {
+        event: String,
+        source_id: String,
+    },
     SetState {
         name: String,
         value: RuntimeValue,

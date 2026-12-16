@@ -137,7 +137,6 @@ pub struct StudioClientState {
     pub ai_request_note: String,
     pub color_scheme_pref: ColorSchemePreference,
     pub mock_mode: bool,
-    pub chat_open: bool,
     pub chat_busy: bool,
     pub chat_messages: Vec<ChatMessage>,
     pub chat_streaming_text: String,
@@ -192,14 +191,13 @@ impl StudioClientState {
             is_option_held: false,
             presentation: InspectorPresentation::Popover,
             chat_presentation: InspectorPresentation::SidePanel,
-            right_dock_tab: RightDockTab::Edit,
+            right_dock_tab: RightDockTab::Chat,
             edit_panel_open: false,
             selected_node_id: None,
             selected_property: None,
             ai_request_note: String::new(),
             color_scheme_pref: ColorSchemePreference::System,
             mock_mode: false,
-            chat_open: false,
             chat_busy: false,
             chat_messages: Vec::new(),
             chat_streaming_text: String::new(),
@@ -245,9 +243,9 @@ impl StudioClientState {
         self.is_pinned_edit_mode = !self.is_pinned_edit_mode;
     }
 
-    /// True when the chat is open in the integrated right-hand dock.
+    /// True when the always-open chat occupies the integrated right-hand dock.
     pub fn chat_is_docked(&self) -> bool {
-        self.chat_open && self.chat_presentation == InspectorPresentation::SidePanel
+        self.chat_presentation == InspectorPresentation::SidePanel
     }
 
     /// True when the inspector occupies the integrated right-hand dock. While the chat is
@@ -394,13 +392,57 @@ impl StudioClientState {
                 index,
                 new_sexpr,
             },
+            RewriteOp::SetNodePropValue {
+                node_id,
+                prop,
+                value,
+            } => RewriteOp::SetNodePropValue {
+                node_id: self.resolve_editable_node_id(&node_id),
+                prop,
+                value,
+            },
+            RewriteOp::InsertNodeTree {
+                target_parent_id,
+                index,
+                node,
+            } => RewriteOp::InsertNodeTree {
+                target_parent_id: self.resolve_editable_node_id(&target_parent_id),
+                index,
+                node,
+            },
+            RewriteOp::ReplaceNodeTree { node_id, node } => RewriteOp::ReplaceNodeTree {
+                node_id: self.resolve_editable_node_id(&node_id),
+                node,
+            },
+            RewriteOp::RemoveNode { node_id } => RewriteOp::RemoveNode {
+                node_id: self.resolve_editable_node_id(&node_id),
+            },
             other @ (RewriteOp::UpdateColorToken { .. }
             | RewriteOp::UpdateNumberToken { .. }
             | RewriteOp::SetStylePropLiteral { .. }
             | RewriteOp::SetStylePropToken { .. }
             | RewriteOp::SetStylePropIcon { .. }
             | RewriteOp::RemoveStyleProp { .. }
-            | RewriteOp::ReplaceScreen { .. }) => other,
+            | RewriteOp::ReplaceScreen { .. }
+            | RewriteOp::UpsertScreen { .. }
+            | RewriteOp::RemoveScreen { .. }
+            | RewriteOp::SetCapabilities { .. }
+            | RewriteOp::UpsertColorToken { .. }
+            | RewriteOp::UpsertNumberToken { .. }
+            | RewriteOp::RemoveToken { .. }
+            | RewriteOp::UpsertStyle { .. }
+            | RewriteOp::RemoveStyle { .. }
+            | RewriteOp::UpsertRecord { .. }
+            | RewriteOp::RemoveRecord { .. }
+            | RewriteOp::UpsertEnum { .. }
+            | RewriteOp::RemoveEnum { .. }
+            | RewriteOp::UpsertFunction { .. }
+            | RewriteOp::RemoveFunction { .. }
+            | RewriteOp::UpsertState { .. }
+            | RewriteOp::RemoveState { .. }
+            | RewriteOp::UpsertAction { .. }
+            | RewriteOp::RemoveAction { .. }
+            | RewriteOp::SetAppName { .. }) => other,
         }
     }
 
@@ -1048,6 +1090,30 @@ impl StudioClientState {
         out
     }
 
+    pub fn has_animation_trigger(&self, event: &str, source_id: &str) -> bool {
+        fn matches_trigger(
+            node: &RenderNode,
+            expected: &str,
+            client: &StudioClientState,
+        ) -> bool {
+            let props = client.effective_props(node);
+            if let Some(ResolvedPropValue::Keyword { value }) = props.get("animate-on")
+                && value.trim().trim_start_matches(':') == expected
+            {
+                return true;
+            }
+            node.children
+                .iter()
+                .any(|child| matches_trigger(child, expected, client))
+        }
+
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return false;
+        };
+        let expected = format!("{event}/{source_id}");
+        matches_trigger(&snapshot.tree, &expected, self)
+    }
+
     /// Applies an incoming `ServerMessage`. Returns an optional immediate reply (`CapabilityResult`).
     pub fn apply_server_message(&mut self, msg: ServerMessage) -> Option<ClientMessage> {
         match msg {
@@ -1361,7 +1427,7 @@ fn is_boxed_list_item(node: &RenderNode) -> bool {
     node.props.iter().any(|prop| {
         matches!(
             prop.name.as_str(),
-            "bg" | "radius" | "width" | "height" | "padding"
+            "bg" | "border" | "border-color" | "radius" | "width" | "height" | "padding"
         )
     })
 }
@@ -2209,6 +2275,15 @@ async fn dispatch_in_process_message(
                 )));
             }
         }
+        ClientMessage::InvokeEvent { event, source_id } => {
+            if let Err(err) = session.invoke_event(&event, &source_id).await {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        }
         ClientMessage::SetState { name, value } => {
             if let Err(err) = session.set_state(&name, value).await {
                 let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
@@ -2362,28 +2437,23 @@ mod tests {
     #[test]
     fn right_dock_tabs_follow_integrated_panels() {
         let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
-        assert_eq!(client.active_right_dock_tab(false), None);
-
-        client.presentation = InspectorPresentation::SidePanel;
-        assert_eq!(client.active_right_dock_tab(false), None);
-        client.selected_node_id = Some("title".to_string());
-        assert_eq!(
-            client.active_right_dock_tab(false),
-            Some(RightDockTab::Edit)
-        );
-        assert!(!client.right_dock_has_tabs(false));
-
-        client.chat_open = true;
-        client.chat_presentation = InspectorPresentation::SidePanel;
-        assert!(client.right_dock_has_tabs(false));
-        assert_eq!(
-            client.active_right_dock_tab(false),
-            Some(RightDockTab::Edit)
-        );
-        client.right_dock_tab = RightDockTab::Chat;
         assert_eq!(
             client.active_right_dock_tab(false),
             Some(RightDockTab::Chat)
+        );
+        assert!(!client.right_dock_has_tabs(false));
+
+        client.presentation = InspectorPresentation::SidePanel;
+        assert_eq!(
+            client.active_right_dock_tab(false),
+            Some(RightDockTab::Chat)
+        );
+        assert!(client.right_dock_has_tabs(false));
+        assert!(client.inspector_is_docked(false));
+        client.right_dock_tab = RightDockTab::Edit;
+        assert_eq!(
+            client.active_right_dock_tab(false),
+            Some(RightDockTab::Edit)
         );
 
         // Clearing the selection keeps the edit tab available while the chat is docked.
@@ -2396,7 +2466,6 @@ mod tests {
         assert!(!client.right_dock_has_tabs(true));
 
         // A floating chat leaves only the docked inspector behind.
-        client.chat_open = false;
         client.chat_presentation = InspectorPresentation::Popover;
         client.selected_node_id = Some("title".to_string());
         client.right_dock_tab = RightDockTab::Chat;
@@ -2405,6 +2474,52 @@ mod tests {
             Some(RightDockTab::Edit)
         );
         assert!(!client.right_dock_has_tabs(false));
+        client.selected_node_id = None;
+        assert_eq!(client.active_right_dock_tab(false), None);
+    }
+
+    #[test]
+    fn edit_panel_stays_available_without_a_selection() {
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client.chat_presentation = InspectorPresentation::Popover;
+        client.presentation = InspectorPresentation::SidePanel;
+        assert!(!client.inspector_is_docked(false));
+        client.edit_panel_open = true;
+        assert!(client.inspector_is_docked(false));
+        assert_eq!(
+            client.active_right_dock_tab(false),
+            Some(RightDockTab::Edit)
+        );
+        assert!(!client.right_dock_has_tabs(false));
+    }
+
+    #[test]
+    fn diff_source_updates_client_source_for_style_editors() {
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        let app = refinel_core::parse_app(TEST_RFL).expect("parse");
+        let runtime = Runtime::new(app).expect("runtime");
+        client.apply_server_message(ServerMessage::Snapshot {
+            snapshot: runtime.snapshot(),
+            source: TEST_RFL.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+        let tree = client.snapshot.as_ref().unwrap().tree.clone();
+        client.apply_server_message(ServerMessage::Diff {
+            diff: refinel_core::RenderDiff {
+                revision: 2,
+                state_changes: BTreeMap::new(),
+                tokens_changed: false,
+                tokens: None,
+                node_patches: Vec::new(),
+                full_tree: Some(tree),
+                animations: Vec::new(),
+            },
+            source: Some("(app Updated)".to_string()),
+            can_undo: true,
+            can_redo: false,
+        });
+        assert_eq!(client.source_code, "(app Updated)");
     }
 
     #[test]
@@ -3291,51 +3406,5 @@ mod tests {
                     && prop == "font"
                     && *value == refinel_core::ast::LiteralValue::Str("Menlo".to_string())
         ));
-    }
-
-    #[test]
-    fn edit_panel_stays_available_without_a_selection() {
-        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
-        client.presentation = InspectorPresentation::SidePanel;
-        client.edit_panel_open = true;
-        assert!(client.inspector_is_docked(false));
-        assert_eq!(
-            client.active_right_dock_tab(false),
-            Some(RightDockTab::Edit)
-        );
-        assert!(!client.right_dock_has_tabs(false));
-        client.selected_node_id = Some("title".to_string());
-        assert!(client.inspector_is_docked(false));
-        client.edit_panel_open = false;
-        assert!(client.inspector_is_docked(false));
-        client.selected_node_id = None;
-        assert!(!client.inspector_is_docked(false));
-    }
-
-    #[test]
-    fn diff_source_updates_client_source_for_style_editors() {
-        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
-        let app = refinel_core::parse_app(TEST_RFL).expect("parse");
-        let runtime = Runtime::new(app).expect("runtime");
-        client.apply_server_message(ServerMessage::Snapshot {
-            snapshot: runtime.snapshot(),
-            source: TEST_RFL.to_string(),
-            can_undo: false,
-            can_redo: false,
-        });
-        client.apply_server_message(ServerMessage::Diff {
-            diff: refinel_core::RenderDiff {
-                revision: 2,
-                state_changes: BTreeMap::new(),
-                tokens_changed: false,
-                tokens: None,
-                node_patches: Vec::new(),
-                full_tree: Some(client.snapshot.as_ref().unwrap().tree.clone()),
-            },
-            source: Some("(app Updated)".to_string()),
-            can_undo: true,
-            can_redo: false,
-        });
-        assert_eq!(client.source_code, "(app Updated)");
     }
 }

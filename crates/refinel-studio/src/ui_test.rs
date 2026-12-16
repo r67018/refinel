@@ -155,9 +155,6 @@ pub enum TestStep {
         node_id: String,
     },
     CloseContextMenu,
-    SetChatOpen {
-        open: bool,
-    },
     SetChatPresentation {
         presentation: InspectorPresentation,
     },
@@ -730,9 +727,6 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .to_string(),
             },
             "close_context_menu" => TestStep::CloseContextMenu,
-            "set_chat_open" => TestStep::SetChatOpen {
-                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
-            },
             "set_chat_presentation" => {
                 let mode = item
                     .get("mode")
@@ -847,13 +841,12 @@ mod tests {
             {"action": "set_theme", "mode": "dark"},
             {"action": "set_edit_mode", "enabled": true},
             {"action": "select_node", "node_id": "memo_input"},
-            {"action": "select_category", "category": "color"},
+            {"action": "select_category", "category": "appearance"},
             {"action": "expand_color_picker", "prop": "color"},
             {"action": "expand_font_menu", "open": true},
             {"action": "simulate_scroll_font_drawer", "target": "font_drawer", "delta_y": -30.0, "y_fraction": 0.5, "steps": 4},
             {"action": "assert_font_drawer_scroll", "min_font_scroll_y": 100.0, "max_inspector_scroll_y": 0.5},
             {"action": "open_context_menu", "node_id": "inc_btn"},
-            {"action": "set_chat_open", "open": true},
             {"action": "set_chat_presentation", "mode": "side_panel"},
             {"action": "set_right_dock_tab", "tab": "edit"},
             {"action": "scroll_chat", "offset_y": 120.0},
@@ -881,6 +874,6 @@ mod tests {
             {"action": "exit"}
         ]"#;
         let steps = parse_script(json).expect("valid script");
-        assert_eq!(steps.len(), 37);
+        assert_eq!(steps.len(), 36);
     }
 }
