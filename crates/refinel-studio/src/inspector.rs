@@ -355,6 +355,8 @@ pub struct InspectorUiState {
     pub icon_drawer_scroll: ScrollHandle,
     pub style_menu_open_key: Option<String>,
     pub style_drawer_scroll: ScrollHandle,
+    pub trigger_target_menu_open_key: Option<String>,
+    pub trigger_target_drawer_scroll: ScrollHandle,
     /// Selected keyframe index for each node's custom motion timeline.
     pub selected_keyframe: HashMap<String, usize>,
 }
@@ -373,6 +375,9 @@ impl InspectorUiState {
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.style_menu_open_key = None;
         self.style_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.trigger_target_menu_open_key = None;
+        self.trigger_target_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.selected_keyframe.clear();
         self.expanded_color_pickers.clear();
@@ -413,6 +418,9 @@ impl InspectorUiState {
         self.style_menu_open_key = None;
         self.style_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.trigger_target_menu_open_key = None;
+        self.trigger_target_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         self.expanded_color_pickers.clear();
     }
 
@@ -433,6 +441,16 @@ impl InspectorUiState {
             self.icon_menu_open_key = Some(key.to_string());
         }
         self.icon_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+    }
+
+    pub fn toggle_trigger_target_menu(&mut self, key: &str) {
+        if self.trigger_target_menu_open_key.as_deref() == Some(key) {
+            self.trigger_target_menu_open_key = None;
+        } else {
+            self.trigger_target_menu_open_key = Some(key.to_string());
+        }
+        self.trigger_target_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
     }
 
@@ -546,6 +564,7 @@ pub struct InspectorCallbacks {
     pub on_toggle_font_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_toggle_icon_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_toggle_style_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_toggle_trigger_target_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_pick_icon: Rc<dyn Fn(String, String, String, String, &mut Window, &mut gpui::App)>,
     pub on_open_font_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_pick_custom_font:
@@ -583,6 +602,8 @@ pub struct InspectorInputs<'a> {
     pub icon_search_query: &'a str,
     pub style_search_input: &'a Entity<StudioTextInput>,
     pub style_search_query: &'a str,
+    pub trigger_target_search_input: &'a Entity<StudioTextInput>,
+    pub trigger_target_search_query: &'a str,
 }
 
 /// Renders the full Inspector body inside either the draggable floating Popover (`336px`)
@@ -3014,9 +3035,11 @@ fn render_motion_editor(
             &edit_id,
             &ui_id,
             current_trigger.as_deref(),
+            ui_state,
             theme,
             card_outer_w,
             card_inner_w,
+            inputs,
             callbacks,
         ));
         if is_custom {
@@ -3296,12 +3319,10 @@ fn render_motion_preset_card(
 struct AnimationTriggerSource {
     event: &'static str,
     source_id: String,
-    label: String,
 }
 
 fn collect_animation_trigger_sources(
     node: &RenderNode,
-    client: &StudioClientState,
     seen: &mut std::collections::HashSet<String>,
     out: &mut Vec<AnimationTriggerSource>,
 ) {
@@ -3311,37 +3332,32 @@ fn collect_animation_trigger_sources(
             .clone()
             .unwrap_or_else(|| node.id.clone());
         if seen.insert(source_id.clone()) {
-            let props = client.effective_props(node);
-            if node.kind == "button" {
-                let label = match props.get("label") {
-                    Some(ResolvedPropValue::String { value }) if !value.trim().is_empty() => {
-                        value.trim().to_string()
-                    }
-                    _ => "ボタン".to_string(),
-                };
-                out.push(AnimationTriggerSource {
-                    event: "tap",
-                    source_id,
-                    label,
-                });
-            } else {
-                let label = match props.get("placeholder") {
-                    Some(ResolvedPropValue::String { value }) if !value.trim().is_empty() => {
-                        value.trim().to_string()
-                    }
-                    _ => "入力欄".to_string(),
-                };
-                out.push(AnimationTriggerSource {
-                    event: "submit",
-                    source_id,
-                    label,
-                });
-            }
+            let event = if node.kind == "button" { "tap" } else { "submit" };
+            out.push(AnimationTriggerSource { event, source_id });
         }
     }
     for child in &node.children {
-        collect_animation_trigger_sources(child, client, seen, out);
+        collect_animation_trigger_sources(child, seen, out);
     }
+}
+
+fn matching_animation_trigger_targets<'a>(
+    sources: &'a [AnimationTriggerSource],
+    event: &str,
+    query: &str,
+) -> Vec<&'a AnimationTriggerSource> {
+    let query_lower = query.trim().to_ascii_lowercase();
+    sources
+        .iter()
+        .filter(|source| {
+            source.event == event
+                && (query_lower.is_empty()
+                    || source
+                        .source_id
+                        .to_ascii_lowercase()
+                        .contains(query_lower.as_str()))
+        })
+        .collect()
 }
 
 fn parse_animation_trigger_keyword(current: Option<&str>) -> (Option<&str>, Option<&str>) {
@@ -3351,7 +3367,11 @@ fn parse_animation_trigger_keyword(current: Option<&str>) -> (Option<&str>, Opti
     let Some((event, source_id)) = trigger.trim().trim_start_matches(':').split_once('/') else {
         return (None, None);
     };
-    let event = if event.trim().trim_start_matches(':').eq_ignore_ascii_case("tap") {
+    let event = if event
+        .trim()
+        .trim_start_matches(':')
+        .eq_ignore_ascii_case("tap")
+    {
         "tap"
     } else if event
         .trim()
@@ -3415,15 +3435,17 @@ fn render_motion_trigger_card(
     edit_id: &str,
     ui_id: &str,
     current_trigger: Option<&str>,
+    ui_state: &InspectorUiState,
     theme: &ResolvedTheme,
     card_outer_w: f32,
     card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
     let mut sources = Vec::new();
     if let Some(snapshot) = client.snapshot.as_ref() {
         let mut seen = std::collections::HashSet::new();
-        collect_animation_trigger_sources(&snapshot.tree, client, &mut seen, &mut sources);
+        collect_animation_trigger_sources(&snapshot.tree, &mut seen, &mut sources);
     }
     let (current_event, current_target) = parse_animation_trigger_keyword(current_trigger);
     let has_trigger_prop = node.props.iter().any(|p| p.name == "animate-on")
@@ -3435,6 +3457,10 @@ fn render_motion_trigger_card(
         ("tap", "押したとき", has_tap),
         ("submit", "送信したとき", has_submit),
     ];
+    let menu_key = format!("{ui_id}:trigger_target");
+    let target_menu_open = ui_state.trigger_target_menu_open_key.as_deref()
+        == Some(menu_key.as_str());
+
     let cols = 3usize;
     let gap = 5.0_f32;
     let mut event_row = div().flex().flex_row().gap(px(gap)).w_full();
@@ -3456,6 +3482,9 @@ fn render_motion_trigger_card(
             has_trigger_prop,
         );
         let on_commit = Rc::clone(&callbacks.on_commit_ops);
+        let on_close_menu = Rc::clone(&callbacks.on_toggle_trigger_target_menu);
+        let close_key = menu_key.clone();
+        let close_on_commit = target_menu_open;
         event_row = event_row.child(widgets::pill_button(
             format!("anim_trigger_event:{ui_id}:{event_key}"),
             *label,
@@ -3471,6 +3500,9 @@ fn render_motion_trigger_card(
                 if !ops.is_empty() {
                     on_commit(ops.clone(), window, cx);
                 }
+                if close_on_commit {
+                    on_close_menu(close_key.clone(), window, cx);
+                }
             },
         ));
     }
@@ -3484,58 +3516,158 @@ fn render_motion_trigger_card(
         .child(event_row);
 
     if let Some(event) = current_event {
-        let targets: Vec<&AnimationTriggerSource> = sources
-            .iter()
-            .filter(|source| source.event == event)
-            .collect();
-        let mut target_row = div().flex().flex_row().flex_wrap().gap(px(gap)).w_full();
-        if targets.is_empty() {
-            target_row = target_row.child(widgets::pill_button(
-                format!("anim_trigger_target:{ui_id}:none"),
-                "なし",
-                None,
-                false,
-                false,
-                false,
-                Some(card_inner_w),
-                27.0,
-                11.5,
-                theme,
-                move |_, _| {},
-            ));
+        let display_target = current_target.unwrap_or("なし").to_string();
+        let has_target = current_target.is_some();
+        let mut target_col = div().flex().flex_col().gap(px(6.0)).w_full();
+        if target_menu_open {
+            let on_close = Rc::clone(&callbacks.on_toggle_trigger_target_menu);
+            let close_key = menu_key.clone();
+            target_col = target_col.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "trigger_target_trigger:{ui_id}"
+                    )))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .rounded(px(9.0))
+                    .bg(theme.recessed_fill)
+                    .child(lucide_icon(Icon::Search, 13.0, theme.text_tertiary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(inputs.trigger_target_search_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_close(close_key.clone(), window, cx);
+                            })
+                            .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
+                    ),
+            );
         } else {
-            let target_cols = targets.len().min(2);
-            for (idx, source) in targets.iter().enumerate() {
-                let selected = current_target == Some(source.source_id.as_str());
-                let ops = motion_trigger_target_selection_ops(edit_id, event, &source.source_id);
-                let on_commit = Rc::clone(&callbacks.on_commit_ops);
-                let width = if targets.len() == 1 {
-                    card_inner_w
-                } else {
-                    cell_inner_width(card_inner_w, target_cols, gap, idx)
-                };
-                target_row = target_row.child(widgets::pill_button(
-                    format!("anim_trigger_target:{ui_id}:{idx}"),
-                    source.label.clone(),
-                    None,
-                    selected,
-                    true,
-                    false,
-                    Some(width),
-                    27.0,
-                    11.5,
-                    theme,
-                    move |window, cx| {
-                        if !ops.is_empty() {
-                            on_commit(ops.clone(), window, cx);
-                        }
-                    },
-                ));
-            }
+            let on_open = Rc::clone(&callbacks.on_toggle_trigger_target_menu);
+            let open_key = menu_key.clone();
+            target_col = target_col.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "trigger_target_trigger:{ui_id}"
+                    )))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .rounded(px(9.0))
+                    .bg(theme.recessed_fill)
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_open(open_key.clone(), window, cx);
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(if has_target {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if has_target {
+                                theme.text_primary
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(display_target),
+                    )
+                    .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
+            );
         }
+
+        if target_menu_open {
+            let row_w = (card_inner_w - 12.0).max(120.0);
+            let matching =
+                matching_animation_trigger_targets(&sources, event, inputs.trigger_target_search_query);
+            let mut list = div()
+                .id(SharedString::from(format!(
+                    "trigger_target_drawer:{ui_id}"
+                )))
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(3.0))
+                .w_full()
+                .max_h(px(180.0))
+                .overflow_y_scroll()
+                .track_scroll(&ui_state.trigger_target_drawer_scroll)
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+            if matching.is_empty() {
+                list = list.child(
+                    div()
+                        .w(px(row_w))
+                        .py(px(10.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_tertiary)
+                        .child("一致するターゲットなし"),
+                );
+            } else {
+                for source in matching {
+                    let selected = current_target == Some(source.source_id.as_str());
+                    let ops = motion_trigger_target_selection_ops(edit_id, event, &source.source_id);
+                    let on_commit = Rc::clone(&callbacks.on_commit_ops);
+                    let on_close = Rc::clone(&callbacks.on_toggle_trigger_target_menu);
+                    let close_key = menu_key.clone();
+                    list = list.child(render_style_option_row(
+                        format!("trigger_target_pick:{ui_id}:{}", source.source_id),
+                        source.source_id.clone(),
+                        selected,
+                        theme,
+                        row_w,
+                        move |window, cx| {
+                            if !ops.is_empty() && !selected {
+                                on_commit(ops.clone(), window, cx);
+                            }
+                            on_close(close_key.clone(), window, cx);
+                        },
+                    ));
+                }
+            }
+            target_col = target_col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .w_full()
+                    .p(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(theme.recessed_fill)
+                    .child(list),
+            );
+        }
+
         fields = fields
             .child(trigger_field_label("ターゲット", theme))
-            .child(target_row);
+            .child(target_col);
     }
 
     inspector_card(theme, card_outer_w, false, |card| {
@@ -7307,7 +7439,7 @@ mod tests {
     }
 
     #[test]
-    fn animation_trigger_sources_use_readable_labels_without_internal_ids() {
+    fn animation_trigger_sources_collect_target_ids_for_events() {
         let tree = trigger_test_node(
             "root",
             "vstack",
@@ -7320,7 +7452,7 @@ mod tests {
                     vec![("placeholder", "Search")],
                     vec![],
                 ),
-                trigger_test_node("empty_btn", "button", vec![("label", "")], vec![]),
+                trigger_test_node("reset_btn", "button", vec![("label", "Reset")], vec![]),
                 trigger_test_node("plain_input", "text-field", vec![], vec![]),
             ],
         );
@@ -7344,31 +7476,41 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         collect_animation_trigger_sources(
             &client.snapshot.as_ref().unwrap().tree,
-            &client,
             &mut seen,
             &mut sources,
         );
-        let rows: Vec<(&str, &str, &str)> = sources
+        let rows: Vec<(&str, &str)> = sources
             .iter()
-            .map(|source| (source.event, source.source_id.as_str(), source.label.as_str()))
+            .map(|source| (source.event, source.source_id.as_str()))
             .collect();
         assert_eq!(
             rows,
             vec![
-                ("tap", "press_btn", "Press"),
-                ("submit", "search_input", "Search"),
-                ("tap", "empty_btn", "ボタン"),
-                ("submit", "plain_input", "入力欄"),
+                ("tap", "press_btn"),
+                ("submit", "search_input"),
+                ("tap", "reset_btn"),
+                ("submit", "plain_input"),
             ]
         );
-        assert!(sources.iter().all(|source| {
-            !source.label.contains("press_btn")
-                && !source.label.contains("search_input")
-                && !source.label.contains(':')
-                && !source.label.contains('/')
-                && !source.label.contains("押したとき")
-                && !source.label.contains("送信したとき")
-        }));
+
+        let tap_ids = |query: &str| -> Vec<String> {
+            matching_animation_trigger_targets(&sources, "tap", query)
+                .into_iter()
+                .map(|source| source.source_id.clone())
+                .collect()
+        };
+        let submit_ids = |query: &str| -> Vec<String> {
+            matching_animation_trigger_targets(&sources, "submit", query)
+                .into_iter()
+                .map(|source| source.source_id.clone())
+                .collect()
+        };
+        assert_eq!(tap_ids(""), vec!["press_btn", "reset_btn"]);
+        assert_eq!(tap_ids("set_"), vec!["reset_btn"]);
+        assert_eq!(tap_ids("PRESS"), vec!["press_btn"]);
+        assert!(tap_ids("search").is_empty());
+        assert_eq!(submit_ids(""), vec!["search_input", "plain_input"]);
+        assert_eq!(submit_ids("inp"), vec!["search_input", "plain_input"]);
         assert_eq!(
             parse_animation_trigger_keyword(Some("tap/press_btn")),
             (Some("tap"), Some("press_btn"))
@@ -7390,17 +7532,14 @@ mod tests {
             AnimationTriggerSource {
                 event: "tap",
                 source_id: "press_btn".to_string(),
-                label: "Press".to_string(),
             },
             AnimationTriggerSource {
                 event: "tap",
                 source_id: "reset_btn".to_string(),
-                label: "Reset".to_string(),
             },
             AnimationTriggerSource {
                 event: "submit",
                 source_id: "search_input".to_string(),
-                label: "Search".to_string(),
             },
         ];
         let assert_keyword = |ops: Vec<RewriteOp>, expected: &str| {
