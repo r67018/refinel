@@ -1136,6 +1136,7 @@ public enum ServerMessage: Codable, Sendable, Equatable {
 
 public enum ClientMessage: Codable, Sendable, Equatable {
     case invokeAction(action: String, args: [RuntimeValue])
+    case invokeEvent(event: String, sourceId: String)
     case setState(name: String, value: RuntimeValue)
     case selectNode(nodeId: String?, property: String?, aiRequest: String?)
     case commitEdit(ops: [RewriteOp])
@@ -1155,6 +1156,8 @@ public enum ClientMessage: Codable, Sendable, Equatable {
         case type
         case action
         case args
+        case event
+        case sourceId = "source_id"
         case name
         case nodeId = "node_id"
         case property
@@ -1180,6 +1183,11 @@ public enum ClientMessage: Codable, Sendable, Equatable {
             self = .invokeAction(
                 action: try container.decode(String.self, forKey: .action),
                 args: try container.decodeIfPresent([RuntimeValue].self, forKey: .args) ?? []
+            )
+        case "invoke_event":
+            self = .invokeEvent(
+                event: try container.decode(String.self, forKey: .event),
+                sourceId: try container.decode(String.self, forKey: .sourceId)
             )
         case "set_state":
             self = .setState(
@@ -1250,6 +1258,10 @@ public enum ClientMessage: Codable, Sendable, Equatable {
             try container.encode("invoke_action", forKey: .type)
             try container.encode(action, forKey: .action)
             try container.encode(args, forKey: .args)
+        case .invokeEvent(let event, let sourceId):
+            try container.encode("invoke_event", forKey: .type)
+            try container.encode(event, forKey: .event)
+            try container.encode(sourceId, forKey: .sourceId)
         case .setState(let name, let value):
             try container.encode("set_state", forKey: .type)
             try container.encode(name, forKey: .name)

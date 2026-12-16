@@ -301,12 +301,14 @@ fun refinelAnimated(
     delayMs: Int,
     loop: String,
     curve: RefinelCubicBezier,
-    replayKey: Int = 0
+    replayKey: Int = 0,
+    playOnAppear: Boolean = true
 ): Modifier {
     val duration = durationMs.coerceAtLeast(1).toDouble()
     val delay = delayMs.coerceAtLeast(0).toDouble()
     val elapsedMs = remember(keyframes, durationMs, delayMs, loop, curve, replayKey) { mutableStateOf(0.0) }
-    LaunchedEffect(keyframes, durationMs, delayMs, loop, curve, replayKey) {
+    LaunchedEffect(keyframes, durationMs, delayMs, loop, curve, replayKey, playOnAppear) {
+        if (!playOnAppear && replayKey == 0) return@LaunchedEffect
         elapsedMs.value = 0.0
         val startNanos = withFrameNanos { it }
         while (true) {
@@ -320,7 +322,11 @@ fun refinelAnimated(
         }
     }
     return Modifier.graphicsLayer {
-        val frame = refinelTimelineFrame(keyframes, duration, delay, loop, curve, elapsedMs.value)
+        val frame = if (!playOnAppear && replayKey == 0) {
+            refinelFrameAtProgress(keyframes, curve, 1f)
+        } else {
+            refinelTimelineFrame(keyframes, duration, delay, loop, curve, elapsedMs.value)
+        }
         alpha = frame.opacity
         translationX = frame.x
         translationY = frame.y
@@ -886,10 +892,14 @@ fn emit_screen_file(
     let mut usage = ScreenUsage {
         has_async_action: screen.actions.iter().any(action_is_async),
         has_capabilities: !app.capabilities.is_empty(),
-        has_animation_trigger: screen.actions.iter().any(|a| a.body.contains_animate()),
+        has_animation_trigger: screen.actions.iter().any(|a| a.body.contains_animate())
+            || refinel_core::view_has_animation_trigger(&screen.view),
         ..ScreenUsage::default()
     };
     collect_usage(&screen.view, &mut usage);
+    if refinel_core::view_has_animation_trigger_event(&screen.view, "submit") {
+        usage.has_text_field_submit = true;
+    }
 
     let ctx = ScreenCtx {
         app,
@@ -1440,7 +1450,8 @@ fn emit_view_node(
                 None => "RefinelTokens.defaultForeground".to_string(),
             };
 
-            let click_body = if let Some(tap) = node.prop("on-tap")
+            let mut click_parts = Vec::new();
+            if let Some(tap) = node.prop("on-tap")
                 && let PropValue::ActionCall { name, args } = &tap.value
             {
                 let action_decl = ctx.actions.get(name.as_str()).copied();
@@ -1455,13 +1466,22 @@ fn emit_view_node(
                 }
                 let call = format!("{fn_name}({})", call_args.join(", "));
                 if is_async {
-                    format!("coroutineScope.launch {{ {call} }}")
+                    click_parts.push(format!("coroutineScope.launch {{ {call} }}"));
                 } else {
-                    call
+                    click_parts.push(call);
                 }
-            } else {
-                String::new()
-            };
+            }
+            let tap_targets = ctx
+                .emit
+                .screen
+                .map(|screen| {
+                    refinel_core::collect_animation_trigger_targets(&screen.view, "tap", node_id)
+                })
+                .unwrap_or_default();
+            for target in tap_targets {
+                click_parts.push(compose_animation_trigger_tick(&target));
+            }
+            let click_body = click_parts.join("; ");
 
             let mut modifier = String::from("Modifier");
             append_size_modifiers(
@@ -1625,7 +1645,8 @@ fn emit_view_node(
                 parent_stack,
             )?;
 
-            let submit_body = if let Some(submit) = node.prop("on-submit")
+            let mut submit_parts = Vec::new();
+            if let Some(submit) = node.prop("on-submit")
                 && let PropValue::ActionCall { name, args } = &submit.value
             {
                 let action_decl = ctx.actions.get(name.as_str()).copied();
@@ -1640,12 +1661,29 @@ fn emit_view_node(
                 }
                 let call = format!("{fn_name}({})", call_args.join(", "));
                 if is_async {
-                    Some(format!("coroutineScope.launch {{ {call} }}"))
+                    submit_parts.push(format!("coroutineScope.launch {{ {call} }}"));
                 } else {
-                    Some(call)
+                    submit_parts.push(call);
                 }
-            } else {
+            }
+            let submit_targets = ctx
+                .emit
+                .screen
+                .map(|screen| {
+                    refinel_core::collect_animation_trigger_targets(
+                        &screen.view,
+                        "submit",
+                        node_id,
+                    )
+                })
+                .unwrap_or_default();
+            for target in submit_targets {
+                submit_parts.push(compose_animation_trigger_tick(&target));
+            }
+            let submit_body = if submit_parts.is_empty() {
                 None
+            } else {
+                Some(submit_parts.join("; "))
             };
 
             let _ = writeln!(out, "{pad}BasicTextField(");
@@ -1815,10 +1853,11 @@ fn compose_animation_modifier(node: &ViewNode, ctx: &EmitCtx<'_>) -> Option<Stri
         .collect::<Vec<_>>()
         .join(", ");
     let curve = spec.easing_curve();
-    let replay = ctx
-        .screen
-        .is_some_and(|screen| screen.actions.iter().any(|a| a.body.contains_animate()));
-    let replay_arg = if replay {
+    let replay = ctx.screen.is_some_and(|screen| {
+        screen.actions.iter().any(|a| a.body.contains_animate())
+            || refinel_core::view_has_animation_trigger(&screen.view)
+    });
+    let mut replay_arg = if replay {
         format!(
             ", replayKey = __refinelAnimTicks[{}] ?: 0",
             kotlin_string_literal(node.id.as_deref().unwrap_or(""))
@@ -1826,6 +1865,9 @@ fn compose_animation_modifier(node: &ViewNode, ctx: &EmitCtx<'_>) -> Option<Stri
     } else {
         String::new()
     };
+    if replay && node.animate_on().is_some() {
+        replay_arg.push_str(", playOnAppear = false");
+    }
     Some(format!(
         ".then(refinelAnimated(keyframes = listOf({keyframes}), durationMs = {}, delayMs = {}, loop = \"{}\", curve = RefinelCubicBezier({}f, {}f, {}f, {}f){replay_arg}))",
         spec.duration_ms.round() as i64,
@@ -1836,6 +1878,11 @@ fn compose_animation_modifier(node: &ViewNode, ctx: &EmitCtx<'_>) -> Option<Stri
         format_decimal(curve.x2, 4),
         format_decimal(curve.y2, 4),
     ))
+}
+
+fn compose_animation_trigger_tick(target: &str) -> String {
+    let key = kotlin_string_literal(target);
+    format!("__refinelAnimTicks[{key}] = (__refinelAnimTicks[{key}] ?: 0) + 1")
 }
 
 fn build_container_modifier(

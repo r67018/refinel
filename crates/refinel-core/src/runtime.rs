@@ -904,6 +904,35 @@ impl Runtime {
         })
     }
 
+    /// Replays node animations declared with `:animate-on :<event>/<source-id>`.
+    pub fn dispatch_animation_event(
+        &mut self,
+        event: &str,
+        source_id: &str,
+    ) -> Result<RenderDiff, RuntimeError> {
+        let screen = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == self.active_screen)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(self.active_screen.clone()))?;
+        let animations = crate::ast::collect_animation_trigger_targets(
+            &screen.view,
+            event,
+            source_id,
+        );
+        self.revision += 1;
+        Ok(RenderDiff {
+            revision: self.revision,
+            state_changes: BTreeMap::new(),
+            tokens_changed: false,
+            tokens: None,
+            node_patches: Vec::new(),
+            full_tree: None,
+            animations,
+        })
+    }
+
     /// Sets a single state variable on the active screen, validates its existence and type,
     /// re-renders the view tree, bumps revision, and returns the resulting `RenderDiff`.
     pub fn set_state(

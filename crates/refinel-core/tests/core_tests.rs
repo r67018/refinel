@@ -4464,3 +4464,190 @@ fn shadow_prop_verifies_runtime_styles_and_rewrites() {
         style_report.diagnostics
     );
 }
+
+#[test]
+fn animation_trigger_props_verify_and_collect_targets() {
+    let source = r##"
+(app AnimationTriggerApp
+  (screen Home
+    (state memo :string "")
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :tap/press_btn)
+        (box :id "pulse_card" :animate :pulse :animate-on :tap/press_btn)
+        (text :id "result" :value "Done" :animate :fade-in :animate-on :submit/memo_input)
+        (button :id "press_btn" :label "Press")
+        (text-field :id "memo_input" :bind memo)))))
+"##;
+    let report = verify_source(source);
+    assert!(report.valid, "valid trigger app: {:?}", report.diagnostics);
+    let app = parse_app(source).expect("parse trigger app");
+    let screen = &app.screens[0];
+    fn find<'a>(node: &'a refinel_core::ast::ViewNode, id: &str) -> Option<&'a refinel_core::ast::ViewNode> {
+        if node.id.as_deref() == Some(id) {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    let card = find(&screen.view, "card").expect("card node");
+    let result = find(&screen.view, "result").expect("result node");
+    assert_eq!(card.animate_on(), Some(("tap", "press_btn")));
+    assert_eq!(result.animate_on(), Some(("submit", "memo_input")));
+    assert_eq!(
+        refinel_core::collect_animation_trigger_targets(&screen.view, "tap", "press_btn"),
+        vec!["card".to_string(), "pulse_card".to_string()]
+    );
+    assert_eq!(
+        refinel_core::collect_animation_trigger_targets(&screen.view, "submit", "memo_input"),
+        vec!["result".to_string()]
+    );
+    assert!(refinel_core::collect_animation_trigger_targets(&screen.view, "tap", "missing").is_empty());
+    assert!(refinel_core::view_has_animation_trigger(&screen.view));
+    assert!(refinel_core::view_has_animation_trigger_event(&screen.view, "submit"));
+    assert!(refinel_core::view_has_animation_trigger_event(&screen.view, "tap"));
+    assert!(refinel_core::screen_has_animation_trigger(screen));
+    assert_eq!(
+        refinel_core::parse_animation_trigger_keyword(":tap/press_btn"),
+        Some(("tap", "press_btn"))
+    );
+    assert_eq!(
+        refinel_core::parse_animation_trigger_keyword("submit/memo_input"),
+        Some(("submit", "memo_input"))
+    );
+    assert_eq!(refinel_core::parse_animation_trigger_keyword("tap"), None);
+    assert_eq!(refinel_core::parse_animation_trigger_keyword("tap/"), None);
+}
+
+#[test]
+fn animation_trigger_props_reject_invalid_sources_events_and_missing_animate() {
+    let cases = [
+        (
+            "unknown source",
+            r##"
+(app TriggerBadSource
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :tap/missing)
+        (button :id "press_btn" :label "Press")))))
+"##,
+            "unknown_animation_trigger_source",
+        ),
+        (
+            "wrong tap source kind",
+            r##"
+(app TriggerWrongTap
+  (screen Home
+    (state memo :string "")
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :tap/memo_input)
+        (text-field :id "memo_input" :bind memo)))))
+"##,
+            "invalid_animation_trigger_source",
+        ),
+        (
+            "wrong submit source kind",
+            r##"
+(app TriggerWrongSubmit
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :submit/press_btn)
+        (button :id "press_btn" :label "Press")))))
+"##,
+            "invalid_animation_trigger_source",
+        ),
+        (
+            "missing animate",
+            r##"
+(app TriggerMissingAnimate
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate-on :tap/press_btn)
+        (button :id "press_btn" :label "Press")))))
+"##,
+            "missing_required_prop",
+        ),
+        (
+            "unknown event",
+            r##"
+(app TriggerUnknownEvent
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :hold/press_btn)
+        (button :id "press_btn" :label "Press")))))
+"##,
+            "invalid_prop_value",
+        ),
+        (
+            "malformed trigger",
+            r##"
+(app TriggerMalformed
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :tap)
+        (button :id "press_btn" :label "Press")))))
+"##,
+            "invalid_prop_value",
+        ),
+        (
+            "string trigger",
+            r##"
+(app TriggerString
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on "tap/press_btn")
+        (button :id "press_btn" :label "Press")))))
+"##,
+            "invalid_prop_value",
+        ),
+    ];
+    for (name, source, expected_code) in cases {
+        let report = verify_source(source);
+        assert!(!report.valid, "{name} should fail verification");
+        assert!(
+            report.diagnostics.iter().any(|d| d.code == expected_code),
+            "{name} diagnostics: {:?}",
+            report.diagnostics
+        );
+    }
+}
+
+#[test]
+fn runtime_declarative_animation_event_returns_targets_without_state_changes() {
+    let source = r##"
+(app TriggerRuntime
+  (screen Home
+    (state memo :string "")
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :tap/press_btn)
+        (box :id "second" :animate :bounce :animate-on :tap/press_btn)
+        (text :id "result" :value "Done" :animate :fade-in :animate-on :submit/memo_input)
+        (button :id "press_btn" :label "Press")
+        (text-field :id "memo_input" :bind memo)))))
+"##;
+    let app = parse_app(source).expect("parse trigger runtime app");
+    let mut runtime = Runtime::new(app).expect("runtime init");
+    let tap_diff = runtime
+        .dispatch_animation_event("tap", "press_btn")
+        .expect("tap event succeeds");
+    assert_eq!(tap_diff.animations, vec!["card", "second"]);
+    assert!(tap_diff.state_changes.is_empty());
+    assert!(tap_diff.node_patches.is_empty());
+    assert!(tap_diff.full_tree.is_none());
+    let submit_diff = runtime
+        .dispatch_animation_event("submit", "memo_input")
+        .expect("submit event succeeds");
+    assert_eq!(submit_diff.animations, vec!["result"]);
+    let unknown_diff = runtime
+        .dispatch_animation_event("tap", "missing")
+        .expect("unknown source yields empty diff");
+    assert!(unknown_diff.animations.is_empty());
+    assert_eq!(unknown_diff.revision, submit_diff.revision + 1);
+}

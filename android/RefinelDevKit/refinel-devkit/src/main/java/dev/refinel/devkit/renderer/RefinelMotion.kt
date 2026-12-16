@@ -32,13 +32,19 @@ internal fun Modifier.refinelMotion(
         RefinelAnimationSpec.fromResolvedProps(props)
     }
     if (spec == null) return this
-    return animatedMotion(spec, replayKey)
+    val triggered = props.containsKey("animate-on")
+    return animatedMotion(spec, replayKey, triggered)
 }
 
 @Composable
-private fun Modifier.animatedMotion(spec: RefinelAnimationSpec, replayKey: Int): Modifier {
+private fun Modifier.animatedMotion(
+    spec: RefinelAnimationSpec,
+    replayKey: Int,
+    triggered: Boolean,
+): Modifier {
     val elapsedMs = remember(spec, replayKey) { mutableDoubleStateOf(0.0) }
     LaunchedEffect(spec, replayKey) {
+        if (triggered && replayKey == 0) return@LaunchedEffect
         elapsedMs.doubleValue = 0.0
         val startNanos = withFrameNanos { it }
         while (true) {
@@ -50,7 +56,11 @@ private fun Modifier.animatedMotion(spec: RefinelAnimationSpec, replayKey: Int):
             }
         }
     }
-    val frame = spec.evaluate(elapsedMs.doubleValue)
+    val frame = if (triggered && replayKey == 0) {
+        spec.restingFrame()
+    } else {
+        spec.evaluate(elapsedMs.doubleValue)
+    }
     return this.graphicsLayer {
         alpha = frame.opacity.toFloat().coerceIn(0f, 1f)
         translationX = frame.translateX.dp.toPx()

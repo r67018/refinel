@@ -881,6 +881,23 @@ impl DevSession {
         Ok(diff)
     }
 
+    pub async fn invoke_event(
+        &self,
+        event: &str,
+        source_id: &str,
+    ) -> Result<RenderDiff, SessionError> {
+        let mut doc = self.doc.lock().await;
+        let diff = doc.runtime.dispatch_animation_event(event, source_id)?;
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let _ = self.tx.send(ServerMessage::Diff {
+            diff: diff.clone(),
+            can_undo,
+            can_redo,
+        });
+        Ok(diff)
+    }
+
     pub async fn propose_variants(
         &self,
         proposals: Vec<VariantProposalInput>,

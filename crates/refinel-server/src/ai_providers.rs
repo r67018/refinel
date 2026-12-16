@@ -143,7 +143,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
              - 大きな新規画面や大規模な作り直しは、最初から完成形を作らず、まず小さく動く最小構成を replace_screen で適用してください。成功してから update_node や追加の replace_screen で段階的に仕上げてください。\n\
              - 検証エラーが返ったら、返された行とメッセージを確認し、失敗した候補の関係のない部分は書き換えず、エラー箇所だけを直して再適用してください。エラーに書かれていない制約を推測で決めつけたり、機能を省略したりしないでください。\n\
              S式ルール: 部品は vstack, hstack, box, text, button, text-field, if, for を使用し、全ノードに一意の :id 文字列を付けます。トークンは :color/name :space/name :radius/name、名前付きスタイルは (styles (style :name :font \"...\" :size 12)) のように定義しノードから :style :style/name で参照します。アイコンは :icon/name 形式です。画面のルートノードは常に画面全体を満たすため :width や :height を付けず、コンテンツ幅を制限したい場合は子コンテナに指定します。\n\
-             ロジック方針: 入力バリデーション・データ加工・リスト絞り込みや並び替え・次の状態の計算は record, enum, list, option, result, let, match を使った純粋関数 (fn name [param Type] Ret expr) で記述し、副作用や状態更新は action 内の set! と宣言済み capabilities に限定します。アクションから :animate 付きノードのアニメーションを再生し直すときは action 内に (animate \"node-id\") を書きます。\n\
+             ロジック方針: 入力バリデーション・データ加工・リスト絞り込みや並び替え・次の状態の計算は record, enum, list, option, result, let, match を使った純粋関数 (fn name [param Type] Ret expr) で記述し、副作用や状態更新は action 内の set! と宣言済み capabilities に限定します。アクションから :animate 付きノードのアニメーションを再生し直すときは action 内に (animate \"node-id\") を書きます。ボタン押下や入力欄の Enter 送信で自動再生するときは、:animate 付きノードに :animate-on :tap/<button-id> または :animate-on :submit/<text-field-id> を付けます。\n\
              リスト描画: リスト要素の繰り返し描画は (for :id \"...\" [item expr] :key (. item id) <body>) で記述し、要素単位の操作は :on-tap (call action-name (. item id)) のように引数を渡します。text-field で Enter 送信を扱うときは :on-submit (call action-name ...) を指定します。\n\
              現在の画面: {}\n\
              実行中の状態: {}\n\

@@ -88,6 +88,7 @@ fun RefinelDevRoot(
                 uiState = uiState,
                 isRoot = true,
                 onInvokeAction = { action, args -> client.invokeAction(action, args) },
+                onInvokeEvent = { event, sourceId -> client.invokeEvent(event, sourceId) },
                 onSetState = { name, value -> client.setState(name, value) },
             )
 

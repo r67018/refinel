@@ -186,6 +186,24 @@ fn emit_css_animation_declarations(out: &mut String, node: &ViewNode) {
     for declaration in animation_css_declarations(&spec) {
         let _ = writeln!(out, "  {declaration}");
     }
+    if node.animate_on().is_some() {
+        let frame = spec.resting_frame();
+        if (frame.opacity - 1.0).abs() > 1e-4 {
+            let _ = writeln!(
+                out,
+                "  opacity: {};",
+                format_decimal(frame.opacity, 4)
+            );
+        }
+        if frame.translate_x.abs() > 1e-4 || frame.translate_y.abs() > 1e-4 {
+            let _ = writeln!(
+                out,
+                "  transform: translate({}px, {}px);",
+                format_decimal(frame.translate_x, 3),
+                format_decimal(frame.translate_y, 3)
+            );
+        }
+    }
 }
 
 fn collect_custom_animation_keyframes(
@@ -216,8 +234,16 @@ fn animation_attributes_inline(node: &ViewNode) -> String {
         Some(_) => spec.timing_function(),
         None => spec.easing.keyword().to_string(),
     };
+    let trigger_attr = node
+        .prop("animate-on")
+        .and_then(|prop| match &prop.value {
+            PropValue::Literal(LiteralValue::Keyword(raw)) => Some(raw.trim().trim_start_matches(':').to_string()),
+            _ => None,
+        })
+        .map(|trigger| format!(" data-refinel-animate-on=\"{}\"", html_escape(&trigger)))
+        .unwrap_or_default();
     format!(
-        " data-refinel-animate=\"{}\" data-refinel-duration=\"{}\" data-refinel-delay=\"{}\" data-refinel-loop=\"{}\" data-refinel-easing=\"{}\" data-refinel-keyframes=\"{}\"",
+        " data-refinel-animate=\"{}\" data-refinel-duration=\"{}\" data-refinel-delay=\"{}\" data-refinel-loop=\"{}\" data-refinel-easing=\"{}\" data-refinel-keyframes=\"{}\"{trigger_attr}",
         html_escape(&animate),
         format_decimal(spec.duration_ms, 3),
         format_decimal(spec.delay_ms, 3),
@@ -588,6 +614,7 @@ fn emit_css(app: &App) -> Result<String, CompileError> {
     out.push_str(".refinel-animated[data-refinel-easing=\"ease-in\"] { animation-timing-function: cubic-bezier(0.64, 0, 0.78, 0); }\n");
     out.push_str(".refinel-animated[data-refinel-easing=\"ease-in-out\"] { animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }\n");
     out.push_str(".refinel-animated[data-refinel-easing=\"spring\"] { animation-timing-function: cubic-bezier(0.34, 1.56, 0.64, 1); }\n\n");
+    out.push_str("[data-refinel-animate-on]:not(.refinel-animate-playing) { animation-name: none !important; }\n\n");
 
     let multi_screen = app.screens.len() > 1;
     for screen in &app.screens {
@@ -1235,14 +1262,15 @@ struct ReactiveBinding<'a> {
 
 struct TapWiring<'a> {
     node_id: &'a str,
-    action_name: &'a str,
-    args: &'a [Expr],
+    action: Option<(&'a str, &'a [Expr])>,
+    animation_targets: Vec<String>,
 }
 
 struct InputWiring<'a> {
     node_id: &'a str,
     state_name: &'a str,
     on_submit: Option<(&'a str, &'a [Expr])>,
+    animation_targets: Vec<String>,
 }
 
 struct ForLoopWiring<'a> {
@@ -1404,7 +1432,9 @@ fn collect_subtree_state_deps<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_view_analysis<'a>(
+    view_root: &'a ViewNode,
     node: &'a ViewNode,
     is_root: bool,
     state_names: &HashSet<&str>,
@@ -1498,13 +1528,17 @@ fn collect_view_analysis<'a>(
                     },
                 });
             }
-            if let Some(tap) = node.prop("on-tap")
-                && let PropValue::ActionCall { name, args } = &tap.value
-            {
+            let action = node.prop("on-tap").and_then(|tap| match &tap.value {
+                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                _ => None,
+            });
+            let animation_targets =
+                refinel_core::collect_animation_trigger_targets(view_root, "tap", node_id);
+            if action.is_some() || !animation_targets.is_empty() {
                 taps.push(TapWiring {
                     node_id,
-                    action_name: name.as_str(),
-                    args: args.as_slice(),
+                    action,
+                    animation_targets,
                 });
             }
         }
@@ -1536,10 +1570,16 @@ fn collect_view_analysis<'a>(
                     PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
                     _ => None,
                 });
+                let animation_targets = refinel_core::collect_animation_trigger_targets(
+                    view_root,
+                    "submit",
+                    node_id,
+                );
                 inputs.push(InputWiring {
                     node_id,
                     state_name: name.as_str(),
                     on_submit,
+                    animation_targets,
                 });
             }
         }
@@ -1560,6 +1600,7 @@ fn collect_view_analysis<'a>(
     let child_is_root = is_root && node.kind == ViewKind::If;
     for child in &node.children {
         collect_view_analysis(
+            view_root,
             child,
             child_is_root,
             state_names,
@@ -1688,6 +1729,21 @@ fn emit_js_animation_trigger_runtime(out: &mut String, pad: &str) {
     );
     let _ = writeln!(
         out,
+        "{pad}      if (el.hasAttribute(\"data-refinel-animate-on\")) {{"
+    );
+    let _ = writeln!(
+        out,
+        "{pad}        el.classList.remove(\"refinel-animate-playing\");"
+    );
+    let _ = writeln!(out, "{pad}        void el.offsetWidth;");
+    let _ = writeln!(
+        out,
+        "{pad}        el.classList.add(\"refinel-animate-playing\");"
+    );
+    let _ = writeln!(out, "{pad}        continue;");
+    let _ = writeln!(out, "{pad}      }}");
+    let _ = writeln!(
+        out,
         "{pad}      const keys = [\"animationName\", \"animationDuration\", \"animationDelay\", \"animationTimingFunction\", \"animationIterationCount\", \"animationDirection\", \"animationFillMode\"];"
     );
     let _ = writeln!(
@@ -1704,6 +1760,20 @@ fn emit_js_animation_trigger_runtime(out: &mut String, pad: &str) {
     let _ = writeln!(out, "{pad}  }}");
     let _ = writeln!(out, "{pad}}}");
     let _ = writeln!(out);
+}
+
+fn emit_js_trigger_animation_call(out: &mut String, targets: &[String], pad: &str) {
+    if targets.is_empty() {
+        return;
+    }
+    for target in targets {
+        let _ = writeln!(
+            out,
+            "{pad}__refinelPendingAnimations.push({});",
+            js_string_literal(target)
+        );
+    }
+    let _ = writeln!(out, "{pad}__refinelFlushAnimations();");
 }
 
 fn pure_fn_js_name(name: &str) -> String {
@@ -1915,6 +1985,7 @@ fn emit_screen_js(
     let mut for_loops = Vec::new();
     collect_view_analysis(
         &screen.view,
+        &screen.view,
         true,
         &state_names,
         &mut bindings,
@@ -1946,7 +2017,8 @@ fn emit_screen_js(
     }
     let _ = writeln!(out, "{pad}}};\n");
 
-    let has_animation_actions = screen.actions.iter().any(|a| a.body.contains_animate());
+    let has_animation_actions = screen.actions.iter().any(|a| a.body.contains_animate())
+        || refinel_core::view_has_animation_trigger(&screen.view);
     if has_animation_actions {
         emit_js_animation_trigger_runtime(out, &pad);
     }
@@ -2057,22 +2129,6 @@ fn emit_screen_js(
     let _ = writeln!(out, "{pad}function mount() {{");
     for (idx, tap) in taps.iter().enumerate() {
         let selector = js_node_selector(&screen.name, multi_screen, tap.node_id);
-        let action_decl = actions_map.get(tap.action_name).copied();
-        let is_async =
-            action_decl.is_some_and(|a| a.is_async() || stmt_contains_any_capability(&a.body));
-        let fn_name = action_fn_name(tap.action_name);
-        let mut arg_strs = Vec::with_capacity(tap.args.len());
-        for arg in tap.args {
-            arg_strs.push(emit_js_expr(
-                arg,
-                app,
-                Some(screen),
-                &state_types,
-                &empty_params,
-                true,
-            )?);
-        }
-        let call = format!("{fn_name}({})", arg_strs.join(", "));
         let _ = writeln!(
             out,
             "{pad}  const btn_{idx} = document.querySelector('{selector}');"
@@ -2082,11 +2138,34 @@ fn emit_screen_js(
             out,
             "{pad}    btn_{idx}.addEventListener(\"click\", () => {{"
         );
-        if is_async {
-            let _ = writeln!(out, "{pad}      void {call};");
-        } else {
-            let _ = writeln!(out, "{pad}      {call};");
+        if let Some((action_name, args)) = tap.action {
+            let action_decl = actions_map.get(action_name).copied();
+            let is_async = action_decl
+                .is_some_and(|a| a.is_async() || stmt_contains_any_capability(&a.body));
+            let fn_name = action_fn_name(action_name);
+            let mut arg_strs = Vec::with_capacity(args.len());
+            for arg in args {
+                arg_strs.push(emit_js_expr(
+                    arg,
+                    app,
+                    Some(screen),
+                    &state_types,
+                    &empty_params,
+                    true,
+                )?);
+            }
+            let call = format!("{fn_name}({})", arg_strs.join(", "));
+            if is_async {
+                let _ = writeln!(out, "{pad}      void {call};");
+            } else {
+                let _ = writeln!(out, "{pad}      {call};");
+            }
         }
+        emit_js_trigger_animation_call(
+            out,
+            &tap.animation_targets,
+            &format!("{pad}      "),
+        );
         let _ = writeln!(out, "{pad}    }});");
         let _ = writeln!(out, "{pad}  }}");
     }
@@ -2107,23 +2186,7 @@ fn emit_screen_js(
         let _ = writeln!(out, "{pad}      state.{st_key} = event.target.value;");
         let _ = writeln!(out, "{pad}      {sync_name}();");
         let _ = writeln!(out, "{pad}    }});");
-        if let Some((action_name, args)) = input.on_submit {
-            let action_decl = actions_map.get(action_name).copied();
-            let is_async =
-                action_decl.is_some_and(|a| a.is_async() || stmt_contains_any_capability(&a.body));
-            let fn_name = action_fn_name(action_name);
-            let mut arg_strs = Vec::with_capacity(args.len());
-            for arg in args {
-                arg_strs.push(emit_js_expr(
-                    arg,
-                    app,
-                    Some(screen),
-                    &state_types,
-                    &empty_params,
-                    true,
-                )?);
-            }
-            let call = format!("{fn_name}({})", arg_strs.join(", "));
+        if input.on_submit.is_some() || !input.animation_targets.is_empty() {
             let _ = writeln!(
                 out,
                 "{pad}    input_{idx}.addEventListener(\"keydown\", (event) => {{"
@@ -2133,11 +2196,34 @@ fn emit_screen_js(
                 "{pad}      if (event.key === \"Enter\" && !event.isComposing) {{"
             );
             let _ = writeln!(out, "{pad}        event.preventDefault();");
-            if is_async {
-                let _ = writeln!(out, "{pad}        void {call};");
-            } else {
-                let _ = writeln!(out, "{pad}        {call};");
+            if let Some((action_name, args)) = input.on_submit {
+                let action_decl = actions_map.get(action_name).copied();
+                let is_async = action_decl
+                    .is_some_and(|a| a.is_async() || stmt_contains_any_capability(&a.body));
+                let fn_name = action_fn_name(action_name);
+                let mut arg_strs = Vec::with_capacity(args.len());
+                for arg in args {
+                    arg_strs.push(emit_js_expr(
+                        arg,
+                        app,
+                        Some(screen),
+                        &state_types,
+                        &empty_params,
+                        true,
+                    )?);
+                }
+                let call = format!("{fn_name}({})", arg_strs.join(", "));
+                if is_async {
+                    let _ = writeln!(out, "{pad}        void {call};");
+                } else {
+                    let _ = writeln!(out, "{pad}        {call};");
+                }
             }
+            emit_js_trigger_animation_call(
+                out,
+                &input.animation_targets,
+                &format!("{pad}        "),
+            );
             let _ = writeln!(out, "{pad}      }}");
             let _ = writeln!(out, "{pad}    }});");
         }
@@ -2306,6 +2392,15 @@ fn emit_js_dynamic_string_prop(
 }
 
 fn emit_js_animation(out: &mut String, el_var: &str, node: &ViewNode, pad: &str) {
+    if let Some(prop) = node.prop("animate-on")
+        && let PropValue::Literal(LiteralValue::Keyword(raw)) = &prop.value
+    {
+        let _ = writeln!(
+            out,
+            "{pad}{el_var}.setAttribute(\"data-refinel-animate-on\", {});",
+            js_string_literal(raw.trim().trim_start_matches(':'))
+        );
+    }
     let Some(spec) = AnimationSpec::from_view_node(node) else {
         return;
     };
@@ -2528,31 +2623,41 @@ fn emit_js_dynamic_node(
                 );
                 let _ = writeln!(out, "{pad}{el_var}.textContent = {label_js};");
             }
-            if let Some(tap) = node.prop("on-tap")
-                && let PropValue::ActionCall { name, args } = &tap.value
-            {
-                let action_decl = ctx.actions.get(name.as_str()).copied();
-                let is_async = action_decl
-                    .is_some_and(|a| a.is_async() || stmt_contains_any_capability(&a.body));
-                let fn_name = action_fn_name(name);
-                let mut arg_strs = Vec::with_capacity(args.len());
-                for arg in args {
-                    arg_strs.push(emit_js_expr(
-                        arg,
-                        ctx.app,
-                        Some(ctx.screen),
-                        env,
-                        locals,
-                        true,
-                    )?);
-                }
-                let call = format!("{fn_name}({})", arg_strs.join(", "));
+            let tap_targets =
+                refinel_core::collect_animation_trigger_targets(&ctx.screen.view, "tap", raw_id);
+            let has_tap_action = node.prop("on-tap").is_some();
+            if has_tap_action || !tap_targets.is_empty() {
                 let _ = writeln!(out, "{pad}{el_var}.addEventListener(\"click\", () => {{");
-                if is_async {
-                    let _ = writeln!(out, "{pad}  void {call};");
-                } else {
-                    let _ = writeln!(out, "{pad}  {call};");
+                if let Some(tap) = node.prop("on-tap")
+                    && let PropValue::ActionCall { name, args } = &tap.value
+                {
+                    let action_decl = ctx.actions.get(name.as_str()).copied();
+                    let is_async = action_decl
+                        .is_some_and(|a| a.is_async() || stmt_contains_any_capability(&a.body));
+                    let fn_name = action_fn_name(name);
+                    let mut arg_strs = Vec::with_capacity(args.len());
+                    for arg in args {
+                        arg_strs.push(emit_js_expr(
+                            arg,
+                            ctx.app,
+                            Some(ctx.screen),
+                            env,
+                            locals,
+                            true,
+                        )?);
+                    }
+                    let call = format!("{fn_name}({})", arg_strs.join(", "));
+                    if is_async {
+                        let _ = writeln!(out, "{pad}  void {call};");
+                    } else {
+                        let _ = writeln!(out, "{pad}  {call};");
+                    }
                 }
+                emit_js_trigger_animation_call(
+                    out,
+                    &tap_targets,
+                    &format!("{pad}  "),
+                );
                 let _ = writeln!(out, "{pad}}});");
             }
             let _ = writeln!(out, "{pad}{parent_var}.appendChild({el_var});");
@@ -2594,25 +2699,13 @@ fn emit_js_dynamic_node(
                 let _ = writeln!(out, "{pad}  {sync_name}();");
                 let _ = writeln!(out, "{pad}}});");
             }
-            if let Some(submit) = node.prop("on-submit")
-                && let PropValue::ActionCall { name, args } = &submit.value
-            {
-                let action_decl = ctx.actions.get(name.as_str()).copied();
-                let is_async = action_decl
-                    .is_some_and(|a| a.is_async() || stmt_contains_any_capability(&a.body));
-                let fn_name = action_fn_name(name);
-                let mut arg_strs = Vec::with_capacity(args.len());
-                for arg in args {
-                    arg_strs.push(emit_js_expr(
-                        arg,
-                        ctx.app,
-                        Some(ctx.screen),
-                        env,
-                        locals,
-                        true,
-                    )?);
-                }
-                let call = format!("{fn_name}({})", arg_strs.join(", "));
+            let submit_targets = refinel_core::collect_animation_trigger_targets(
+                &ctx.screen.view,
+                "submit",
+                raw_id,
+            );
+            let has_submit_action = node.prop("on-submit").is_some();
+            if has_submit_action || !submit_targets.is_empty() {
                 let _ = writeln!(
                     out,
                     "{pad}{el_var}.addEventListener(\"keydown\", (event) => {{"
@@ -2622,11 +2715,36 @@ fn emit_js_dynamic_node(
                     "{pad}  if (event.key === \"Enter\" && !event.isComposing) {{"
                 );
                 let _ = writeln!(out, "{pad}    event.preventDefault();");
-                if is_async {
-                    let _ = writeln!(out, "{pad}    void {call};");
-                } else {
-                    let _ = writeln!(out, "{pad}    {call};");
+                if let Some(submit) = node.prop("on-submit")
+                    && let PropValue::ActionCall { name, args } = &submit.value
+                {
+                    let action_decl = ctx.actions.get(name.as_str()).copied();
+                    let is_async = action_decl
+                        .is_some_and(|a| a.is_async() || stmt_contains_any_capability(&a.body));
+                    let fn_name = action_fn_name(name);
+                    let mut arg_strs = Vec::with_capacity(args.len());
+                    for arg in args {
+                        arg_strs.push(emit_js_expr(
+                            arg,
+                            ctx.app,
+                            Some(ctx.screen),
+                            env,
+                            locals,
+                            true,
+                        )?);
+                    }
+                    let call = format!("{fn_name}({})", arg_strs.join(", "));
+                    if is_async {
+                        let _ = writeln!(out, "{pad}    void {call};");
+                    } else {
+                        let _ = writeln!(out, "{pad}    {call};");
+                    }
                 }
+                emit_js_trigger_animation_call(
+                    out,
+                    &submit_targets,
+                    &format!("{pad}    "),
+                );
                 let _ = writeln!(out, "{pad}  }}");
                 let _ = writeln!(out, "{pad}}});");
             }

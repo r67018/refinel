@@ -817,6 +817,14 @@ sealed interface ClientMessage {
     ) : ClientMessage
 
     @Serializable
+    @SerialName("invoke_event")
+    data class InvokeEvent(
+        val event: String,
+        @SerialName("source_id")
+        val sourceId: String,
+    ) : ClientMessage
+
+    @Serializable
     @SerialName("set_state")
     data class SetState(
         val name: String,

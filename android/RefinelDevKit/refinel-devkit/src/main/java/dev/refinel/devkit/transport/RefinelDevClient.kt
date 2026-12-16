@@ -65,6 +65,17 @@ data class RefinelUiState(
         return animationReplayTokens[key] ?: 0
     }
 
+    fun hasAnimationTrigger(event: String, sourceId: String): Boolean {
+        val expected = "$event/$sourceId"
+        fun nodeMatches(node: RenderNode): Boolean {
+            val value = effectiveProps(node)["animate-on"] as? ResolvedPropValue.Keyword
+            return value?.value == expected
+        }
+        fun walk(node: RenderNode): Boolean =
+            nodeMatches(node) || node.children.any(::walk)
+        return snapshot?.tree?.let(::walk) ?: false
+    }
+
     private fun remoteColorTokenOverride(name: String): RefinelColorPair? =
         remotePreviewOverrides.colorTokenOverrides[name]
             ?: remotePreviewOverrides.colorTokenOverrides[":color/$name"]
@@ -239,6 +250,10 @@ class RefinelDevClient(
 
     fun invokeAction(action: String, args: List<RuntimeValue> = emptyList()) {
         sendClientMessage(ClientMessage.InvokeAction(action = action, args = args))
+    }
+
+    fun invokeEvent(event: String, sourceId: String) {
+        sendClientMessage(ClientMessage.InvokeEvent(event = event, sourceId = sourceId))
     }
 
     fun setState(name: String, value: RuntimeValue) {

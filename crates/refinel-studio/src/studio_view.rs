@@ -217,6 +217,7 @@ enum ActivePointerDrag {
 #[derive(Debug, Clone)]
 struct CanvasTextInputMeta {
     state_name: Option<String>,
+    source_id: String,
     on_submit: Option<(String, Vec<RuntimeValue>)>,
     variant_id: Option<String>,
 }
@@ -1371,6 +1372,7 @@ impl StudioView {
     fn send_commit_ops(&mut self, ops: Vec<RewriteOp>) {
         let normalized = self.client.prepare_rewrite_ops(ops);
         let mut motion_nodes: Vec<String> = Vec::new();
+        let mut trigger_nodes: Vec<String> = Vec::new();
         for op in &normalized {
             if let RewriteOp::SetNodePropLiteral { node_id, prop, .. }
             | RewriteOp::RemoveNodeProp { node_id, prop } = op
@@ -1382,9 +1384,19 @@ impl StudioView {
             {
                 motion_nodes.push(node_id.clone());
             }
+            if let RewriteOp::SetNodePropLiteral { node_id, prop, .. }
+            | RewriteOp::RemoveNodeProp { node_id, prop } = op
+                && prop == "animate-on"
+                && !trigger_nodes.contains(node_id)
+            {
+                trigger_nodes.push(node_id.clone());
+            }
         }
         for nid in motion_nodes {
             self.reset_node_animation(&nid);
+        }
+        for nid in trigger_nodes {
+            self.animation_node_starts.remove(&nid);
         }
         if !normalized.is_empty() {
             self.backend
@@ -1737,6 +1749,7 @@ impl StudioView {
                 key.clone(),
                 CanvasTextInputMeta {
                     state_name: spec.state_name,
+                    source_id: spec.source_id,
                     on_submit: spec.on_submit,
                     variant_id,
                 },
@@ -1777,17 +1790,25 @@ impl StudioView {
                         TextInputEvent::Submitted(_) => {
                             let allow_submit =
                                 meta.variant_id.is_some() || !this.client.is_edit_mode();
-                            if allow_submit
-                                && let Some((action, args)) = meta.on_submit
-                            {
-                                if let Some(vid) = meta.variant_id {
-                                    this.backend.send(ClientMessage::InvokeVariantAction {
-                                        variant_id: vid,
-                                        action,
-                                        args,
+                            if allow_submit {
+                                let has_submit_trigger = meta.variant_id.is_none()
+                                    && this.client.has_animation_trigger("submit", &meta.source_id);
+                                if let Some((action, args)) = meta.on_submit.clone() {
+                                    if let Some(vid) = meta.variant_id.clone() {
+                                        this.backend.send(ClientMessage::InvokeVariantAction {
+                                            variant_id: vid,
+                                            action,
+                                            args,
+                                        });
+                                    } else {
+                                        this.backend.send(ClientMessage::InvokeAction { action, args });
+                                    }
+                                }
+                                if has_submit_trigger {
+                                    this.backend.send(ClientMessage::InvokeEvent {
+                                        event: "submit".to_string(),
+                                        source_id: meta.source_id.clone(),
                                     });
-                                } else {
-                                    this.backend.send(ClientMessage::InvokeAction { action, args });
                                 }
                             }
                         }
@@ -4150,12 +4171,21 @@ impl StudioView {
         while let Some(node) = stack.pop() {
             let props = self.client.effective_props(node);
             if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
-                let start = *self
-                    .animation_node_starts
-                    .entry(node.id.clone())
-                    .or_insert(now_ms);
+                let triggered = props.contains_key("animate-on");
+                let start = if triggered && !self.animation_node_starts.contains_key(&node.id) {
+                    None
+                } else {
+                    Some(
+                        *self
+                            .animation_node_starts
+                            .entry(node.id.clone())
+                            .or_insert(now_ms),
+                    )
+                };
                 seen.push(node.id.clone());
-                if !self.animation_paused {
+                if !self.animation_paused
+                    && let Some(start) = start
+                {
                     let elapsed = (now_ms - start).max(0.0) as f32;
                     if !spec.evaluate(elapsed).finished {
                         animated_active = true;
@@ -4473,6 +4503,14 @@ impl Render for StudioView {
                         this.backend.send(ClientMessage::InvokeAction { action, args });
                     });
                 }),
+                on_invoke_event: {
+                    let vh_evt = view_handle.clone();
+                    Rc::new(move |event, source_id, _w, cx| {
+                        vh_evt.update(cx, |this, _| {
+                            this.backend.send(ClientMessage::InvokeEvent { event, source_id });
+                        });
+                    })
+                },
                 on_select_node: Rc::new(move |nid, window, cx| {
                     vh_sel.update(cx, |this, cx| {
                         this.context_menu = None;
@@ -5570,11 +5608,17 @@ impl Render for StudioView {
                     while let Some(node) = stack.pop() {
                         let props = self.client.effective_props(node);
                         if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
-                            let start = self
-                                .animation_node_starts
-                                .get(&node.id)
-                                .copied()
-                                .unwrap_or(self.animation_now_ms);
+                            let triggered = props.contains_key("animate-on");
+                            let start = match self.animation_node_starts.get(&node.id).copied() {
+                                Some(start) => start,
+                                None if triggered => {
+                                    for child in &node.children {
+                                        stack.push(child);
+                                    }
+                                    continue;
+                                }
+                                None => self.animation_now_ms,
+                            };
                             let elapsed = (self.animation_now_ms - start).max(0.0) as f32;
                             if !spec.evaluate(elapsed).finished {
                                 active = true;

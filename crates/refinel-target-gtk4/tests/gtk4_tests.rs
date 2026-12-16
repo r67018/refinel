@@ -1783,3 +1783,73 @@ fn compiles_shadow_strength_to_gtk_css() {
         .unwrap_or("");
     assert!(!flat_rule.contains("box-shadow"), "zero shadow must not emit box-shadow");
 }
+
+#[test]
+fn compiles_declarative_animation_triggers_in_gtk4() {
+    let source = r##"
+(app GtkTriggerApp
+  (screen Home
+    (state memo :string "")
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :tap/press_btn)
+        (text :id "result" :value "Done" :animate :fade-in :animate-on :submit/memo_input)
+        (button :id "press_btn" :label "Press")
+        (text-field :id "memo_input" :placeholder "Memo" :bind memo)))))
+"##;
+    let app = parse_app(source).expect("parse gtk trigger app");
+    let bundle = compile_gtk4(&app).expect("compile gtk trigger app");
+
+    let css = &bundle.files["style.css"];
+    let base_card = css
+        .split(".refinel-node-card {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("card base rule");
+    assert!(
+        !base_card.contains("animation-name"),
+        "triggered node base rule must not start animation:\n{css}"
+    );
+    let active_card = css
+        .split(".refinel-node-card.refinel-animation-active {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("card active animation rule");
+    assert!(active_card.contains("animation-name: refinel-pulse;"), "active rule:\n{css}");
+
+    let home = &bundle.files["home.rs"];
+    assert!(home.contains("motion_targets.borrow_mut().push((\"card\","));
+    assert!(home.contains("\"refinel-animation-active\"));"));
+    assert!(home.contains(".connect_clicked(move |_| {"), "trigger-only button handler missing:\n{home}");
+    assert!(home.contains("animations.borrow_mut().push(\"card\".to_string());"));
+    assert!(home.contains(".connect_activate(move |_| {"), "trigger-only entry handler missing:\n{home}");
+    assert!(home.contains("animations.borrow_mut().push(\"result\".to_string());"));
+
+    assert_gtk4_bundle_compiles_with_rustc("declarative_animation_triggers", &bundle, &["home"]);
+}
+
+#[test]
+fn compiles_dynamic_loop_declarative_animation_triggers_in_gtk4() {
+    let source = r##"
+(app GtkDynamicTriggerApp
+  (record Item
+    (id :int)
+    (lbl :string))
+  (screen Home
+    (state items (list Item) [(Item :id 1 :lbl "Alpha") (Item :id 2 :lbl "Beta")])
+    (view
+      (vstack :id "root"
+        (for :id "rows" [item items] :key (. item id)
+          (hstack :id "row"
+            (box :id "row_card" :animate :fade-in :animate-on :tap/press_row
+              (text :id "row_label" :value (. item lbl)))
+            (button :id "press_row" :label "Press")))))))
+"##;
+    let app = parse_app(source).expect("parse gtk dynamic trigger app");
+    let bundle = compile_gtk4(&app).expect("compile gtk dynamic trigger app");
+    let home = &bundle.files["home.rs"];
+    assert!(home.contains("animations.borrow_mut().push(\"row_card\".to_string());"));
+    assert!(home.contains("motion_targets.borrow_mut().push((\"row_card\","));
+    assert!(home.contains("\"refinel-animation-active\"));"));
+    assert_gtk4_bundle_compiles_with_rustc("dynamic_triggers", &bundle, &["home"]);
+}

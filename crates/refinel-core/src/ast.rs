@@ -1110,6 +1110,70 @@ impl ViewNode {
     pub fn prop(&self, name: &str) -> Option<&PropEntry> {
         self.props.iter().find(|p| p.name == name)
     }
+
+    pub fn animate_on(&self) -> Option<(&str, &str)> {
+        let prop = self.prop("animate-on")?;
+        match &prop.value {
+            PropValue::Literal(LiteralValue::Keyword(raw)) => {
+                parse_animation_trigger_keyword(raw)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn parse_animation_trigger_keyword(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim().trim_start_matches(':');
+    let (event, source_id) = trimmed.split_once('/')?;
+    let event = event.trim();
+    let source_id = source_id.trim();
+    if event.is_empty() || source_id.is_empty() {
+        return None;
+    }
+    Some((event, source_id))
+}
+
+pub fn collect_animation_trigger_targets(
+    node: &ViewNode,
+    event: &str,
+    source_id: &str,
+) -> Vec<String> {
+    fn visit(
+        node: &ViewNode,
+        event: &str,
+        source_id: &str,
+        out: &mut Vec<String>,
+    ) {
+        if let Some(id) = node.id.as_deref()
+            && node.animate_on() == Some((event, source_id))
+        {
+            out.push(id.to_string());
+        }
+        for child in &node.children {
+            visit(child, event, source_id, out);
+        }
+    }
+    let mut out = Vec::new();
+    visit(node, event, source_id, &mut out);
+    out
+}
+
+pub fn view_has_animation_trigger(node: &ViewNode) -> bool {
+    node.animate_on().is_some()
+        || node.children.iter().any(view_has_animation_trigger)
+}
+
+pub fn view_has_animation_trigger_event(node: &ViewNode, event: &str) -> bool {
+    node.animate_on()
+        .is_some_and(|(trigger_event, _)| trigger_event == event)
+        || node
+            .children
+            .iter()
+            .any(|child| view_has_animation_trigger_event(child, event))
+}
+
+pub fn screen_has_animation_trigger(screen: &Screen) -> bool {
+    view_has_animation_trigger(&screen.view)
 }
 
 pub fn parse_app(source: &str) -> Result<App, ParseError> {

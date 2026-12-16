@@ -319,7 +319,8 @@ impl InspectorCategory {
         match prop_name {
             "color" | "bg" => Self::Color,
             "radius" | "shadow" | "width" | "height" | "padding" | "margin" | "gap" => Self::Layout,
-            "animate" | "duration" | "delay" | "loop" | "easing" | "keyframes" => Self::Motion,
+            "animate" | "animate-on" | "duration" | "delay" | "loop" | "easing"
+            | "keyframes" => Self::Motion,
             "align" => {
                 if matches!(kind, "text" | "text-field") {
                     Self::Text
@@ -2990,6 +2991,23 @@ fn render_motion_editor(
             card_inner_w,
             callbacks,
         ));
+        let current_trigger = props.get("animate-on").and_then(|value| match value {
+            ResolvedPropValue::Keyword { value } => {
+                Some(value.trim().trim_start_matches(':').to_string())
+            }
+            _ => None,
+        });
+        panel = panel.child(render_motion_trigger_card(
+            node,
+            client,
+            &edit_id,
+            &ui_id,
+            current_trigger.as_deref(),
+            theme,
+            card_outer_w,
+            card_inner_w,
+            callbacks,
+        ));
         if is_custom {
             panel = panel.child(render_motion_keyframes_card(
                 &edit_id,
@@ -3168,6 +3186,7 @@ fn render_motion_preset_card(
     let ui_id = node.id.clone();
     let has_animate_prop = node.props.iter().any(|p| p.name == "animate");
     let has_keyframes_prop = node.props.iter().any(|p| p.name == "keyframes");
+    let has_animate_on_prop = node.props.iter().any(|p| p.name == "animate-on");
     let options: [(&str, &str, Icon); 10] = [
         ("none", "なし", Icon::CloseX),
         ("fade-in", "フェードイン", Icon::Sparkles),
@@ -3195,12 +3214,18 @@ fn render_motion_preset_card(
         } else {
             AnimationPreset::from_keyword(value)
         };
-        let ops = motion_preset_selection_ops(
+        let mut ops = motion_preset_selection_ops(
             &edit_id,
             preset_choice,
             has_animate_prop,
             has_keyframes_prop,
         );
+        if preset_choice.is_none() && has_animate_on_prop {
+            ops.push(RewriteOp::RemoveNodeProp {
+                node_id: edit_id.clone(),
+                prop: "animate-on".to_string(),
+            });
+        }
         grid = grid.child(widgets::pill_button(
             format!("anim_preset:{ui_id}:{value}"),
             *label,
@@ -3254,6 +3279,132 @@ fn render_motion_preset_card(
             .child(grid)
             .child(custom_button)
     })
+}
+
+struct AnimationTriggerOption {
+    keyword: Option<String>,
+    label: String,
+}
+
+fn collect_animation_trigger_options(
+    node: &RenderNode,
+    client: &StudioClientState,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<AnimationTriggerOption>,
+) {
+    if node.kind == "button" || node.kind == "text-field" {
+        let source_id = node
+            .source_id
+            .clone()
+            .unwrap_or_else(|| node.id.clone());
+        if seen.insert(source_id.clone()) {
+            let props = client.effective_props(node);
+            if node.kind == "button" {
+                let label = match props.get("label") {
+                    Some(ResolvedPropValue::String { value }) if !value.trim().is_empty() => {
+                        format!("{} を押したとき", value.trim())
+                    }
+                    _ => "ボタンを押したとき".to_string(),
+                };
+                out.push(AnimationTriggerOption {
+                    keyword: Some(format!("tap/{source_id}")),
+                    label,
+                });
+            } else {
+                let label = match props.get("placeholder") {
+                    Some(ResolvedPropValue::String { value }) if !value.trim().is_empty() => {
+                        format!("{} を送信したとき", value.trim())
+                    }
+                    _ => "入力欄を送信したとき".to_string(),
+                };
+                out.push(AnimationTriggerOption {
+                    keyword: Some(format!("submit/{source_id}")),
+                    label,
+                });
+            }
+        }
+    }
+    for child in &node.children {
+        collect_animation_trigger_options(child, client, seen, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_motion_trigger_card(
+    node: &RenderNode,
+    client: &StudioClientState,
+    edit_id: &str,
+    ui_id: &str,
+    current_trigger: Option<&str>,
+    theme: &ResolvedTheme,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let mut options = vec![AnimationTriggerOption {
+        keyword: None,
+        label: "表示したとき".to_string(),
+    }];
+    if let Some(snapshot) = client.snapshot.as_ref() {
+        let mut seen = std::collections::HashSet::new();
+        collect_animation_trigger_options(&snapshot.tree, client, &mut seen, &mut options);
+    }
+    let has_trigger_prop = node.props.iter().any(|p| p.name == "animate-on")
+        || current_trigger.is_some();
+    let mut list = div().flex().flex_col().gap(px(5.0)).w_full();
+    for (idx, option) in options.iter().enumerate() {
+        let selected = match &option.keyword {
+            Some(keyword) => current_trigger
+                .is_some_and(|current| current.eq_ignore_ascii_case(keyword)),
+            None => current_trigger.is_none(),
+        };
+        let ops = motion_trigger_selection_ops(
+            edit_id,
+            option.keyword.as_deref(),
+            has_trigger_prop,
+        );
+        let on_commit = Rc::clone(&callbacks.on_commit_ops);
+        list = list.child(widgets::pill_button(
+            format!("anim_trigger:{ui_id}:{idx}"),
+            option.label.clone(),
+            None,
+            selected,
+            true,
+            false,
+            Some(card_inner_w),
+            27.0,
+            11.5,
+            theme,
+            move |window, cx| {
+                if !ops.is_empty() {
+                    on_commit(ops.clone(), window, cx);
+                }
+            },
+        ));
+    }
+    inspector_card(theme, card_outer_w, false, |card| {
+        card.child(motion_card_title("動きの始まり", theme))
+            .child(list)
+    })
+}
+
+pub fn motion_trigger_selection_ops(
+    edit_id: &str,
+    keyword: Option<&str>,
+    has_trigger_prop: bool,
+) -> Vec<RewriteOp> {
+    match keyword {
+        Some(keyword) => vec![RewriteOp::SetNodePropLiteral {
+            node_id: edit_id.to_string(),
+            prop: "animate-on".to_string(),
+            value: LiteralValue::Keyword(keyword.to_string()),
+        }],
+        None if has_trigger_prop => vec![RewriteOp::RemoveNodeProp {
+            node_id: edit_id.to_string(),
+            prop: "animate-on".to_string(),
+        }],
+        None => Vec::new(),
+    }
 }
 
 fn render_motion_preview_card(
@@ -5493,7 +5644,10 @@ pub fn category_prop_slots_for_node(
     }
 
     for p in &node.props {
-        if matches!(p.name.as_str(), "bind" | "on-tap" | "on-submit" | "style") {
+        if matches!(
+            p.name.as_str(),
+            "bind" | "on-tap" | "on-submit" | "style" | "animate-on"
+        ) {
             continue;
         }
         if inline_text_prop == Some(p.name.as_str()) {
@@ -6607,6 +6761,10 @@ mod tests {
             InspectorCategory::for_prop("box", "keyframes"),
             InspectorCategory::Motion
         );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "animate-on"),
+            InspectorCategory::Motion
+        );
     }
     #[test]
     fn named_style_slots_use_style_input_keys_and_can_detach_per_node() {
@@ -6741,4 +6899,128 @@ mod tests {
         assert_eq!(height.initial_value, "388");
         assert!(height.monospace);
     }
+    #[test]
+    fn motion_trigger_selection_ops_set_remove_and_noop() {
+        let set_ops = motion_trigger_selection_ops("card", Some("tap/press_btn"), false);
+        assert_eq!(set_ops.len(), 1);
+        assert!(matches!(
+            &set_ops[0],
+            RewriteOp::SetNodePropLiteral { node_id, prop, value: LiteralValue::Keyword(value) }
+                if node_id == "card" && prop == "animate-on" && value == "tap/press_btn"
+        ));
+        let submit_ops = motion_trigger_selection_ops("result", Some("submit/search_input"), false);
+        assert!(matches!(
+            &submit_ops[0],
+            RewriteOp::SetNodePropLiteral { node_id, prop, value: LiteralValue::Keyword(value) }
+                if node_id == "result" && prop == "animate-on" && value == "submit/search_input"
+        ));
+        let remove_ops = motion_trigger_selection_ops("card", None, true);
+        assert_eq!(remove_ops.len(), 1);
+        assert!(matches!(
+            &remove_ops[0],
+            RewriteOp::RemoveNodeProp { node_id, prop }
+                if node_id == "card" && prop == "animate-on"
+        ));
+        assert!(motion_trigger_selection_ops("card", None, false).is_empty());
+    }
+
+    #[test]
+    fn animation_trigger_options_use_readable_labels_without_internal_ids() {
+        fn node(
+            id: &str,
+            kind: &str,
+            props: Vec<(&str, &str)>,
+            children: Vec<RenderNode>,
+        ) -> RenderNode {
+            RenderNode {
+                id: id.to_string(),
+                source_id: None,
+                kind: kind.to_string(),
+                props: props
+                    .into_iter()
+                    .map(|(name, value)| ResolvedProp {
+                        name: name.to_string(),
+                        value: ResolvedPropValue::String {
+                            value: value.to_string(),
+                        },
+                        provenance: PropProvenance::Literal {
+                            source: format!("\"{value}\""),
+                        },
+                    })
+                    .collect(),
+                active_branch: None,
+                children,
+            }
+        }
+        let tree = node(
+            "root",
+            "vstack",
+            vec![],
+            vec![
+                node("press_btn", "button", vec![("label", "Press")], vec![]),
+                node(
+                    "search_input",
+                    "text-field",
+                    vec![("placeholder", "Search")],
+                    vec![],
+                ),
+                node("empty_btn", "button", vec![("label", "")], vec![]),
+                node("plain_input", "text-field", vec![], vec![]),
+            ],
+        );
+        let mut client = StudioClientState::new("ws://localhost:0/ws".to_string(), true);
+        client.snapshot = Some(refinel_core::RuntimeSnapshot {
+            app_name: "Test".to_string(),
+            screen: "Home".to_string(),
+            tokens: TokensSnapshot {
+                colors: Vec::new(),
+                spaces: Vec::new(),
+                radii: Vec::new(),
+                styles: Vec::new(),
+                usage_counts: std::collections::BTreeMap::new(),
+            },
+            capabilities: Vec::new(),
+            state: std::collections::BTreeMap::new(),
+            tree,
+            revision: 1,
+        });
+        let mut options = vec![AnimationTriggerOption {
+            keyword: None,
+            label: "表示したとき".to_string(),
+        }];
+        let mut seen = std::collections::HashSet::new();
+        collect_animation_trigger_options(
+            &client.snapshot.as_ref().unwrap().tree,
+            &client,
+            &mut seen,
+            &mut options,
+        );
+        let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "表示したとき",
+                "Press を押したとき",
+                "Search を送信したとき",
+                "ボタンを押したとき",
+                "入力欄を送信したとき",
+            ]
+        );
+        let keywords: Vec<Option<&str>> = options.iter().map(|o| o.keyword.as_deref()).collect();
+        assert_eq!(
+            keywords,
+            vec![
+                None,
+                Some("tap/press_btn"),
+                Some("submit/search_input"),
+                Some("tap/empty_btn"),
+                Some("submit/plain_input"),
+            ]
+        );
+        assert!(labels.iter().all(|label| !label.contains("press_btn")
+            && !label.contains("search_input")
+            && !label.contains(':')
+            && !label.contains('/')));
+    }
+
 }

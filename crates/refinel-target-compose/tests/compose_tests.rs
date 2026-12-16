@@ -720,7 +720,7 @@ fn compiles_animations_to_unified_keyframe_helper_and_checks_structure() {
     assert!(runtime.contains("loop: String,"));
     assert!(runtime.contains("curve: RefinelCubicBezier"));
     assert!(
-        runtime.contains("LaunchedEffect(keyframes, durationMs, delayMs, loop, curve, replayKey)")
+        runtime.contains("LaunchedEffect(keyframes, durationMs, delayMs, loop, curve, replayKey, playOnAppear)")
     );
     assert!(runtime.contains("withFrameNanos"));
     assert!(runtime.contains("\"infinite\" -> raw - floor(raw)"));
@@ -832,7 +832,7 @@ fn compiles_actions_that_replay_node_animations() {
     let runtime = &bundle.files["RefinelAnimation.kt"];
     assert!(runtime.contains("replayKey: Int = 0"));
     assert!(
-        runtime.contains("LaunchedEffect(keyframes, durationMs, delayMs, loop, curve, replayKey)")
+        runtime.contains("LaunchedEffect(keyframes, durationMs, delayMs, loop, curve, replayKey, playOnAppear)")
     );
     assert!(runtime.contains("remember(keyframes, durationMs, delayMs, loop, curve, replayKey)"));
 
@@ -888,4 +888,39 @@ fn compiles_shadow_strength_to_compose_shadow_modifier() {
     );
     let label_start = screen.find("testTag(\"label\")").unwrap_or(0);
     let _ = label_start;
+}
+
+#[test]
+fn compiles_declarative_animation_triggers_in_compose() {
+    let source = r##"
+(app ComposeTriggerApp
+  (screen Home
+    (state memo :string "")
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :tap/press_btn)
+        (text :id "result" :value "Done" :animate :fade-in :animate-on :submit/memo_input)
+        (button :id "press_btn" :label "Press")
+        (text-field :id "memo_input" :placeholder "Memo" :bind memo)))))
+"##;
+    let app = parse_app(source).expect("parse compose trigger app");
+    let bundle = compile_compose(&app).expect("compile compose trigger app");
+
+    let runtime = &bundle.files["RefinelAnimation.kt"];
+    assert!(runtime.contains("playOnAppear: Boolean = true"));
+    assert!(runtime.contains("if (!playOnAppear && replayKey == 0) return@LaunchedEffect"));
+    assert!(runtime.contains("refinelFrameAtProgress(keyframes, curve, 1f)"));
+
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(screen.contains("import androidx.compose.runtime.mutableStateMapOf"));
+    assert!(screen.contains("import androidx.compose.foundation.text.KeyboardActions"));
+    assert!(screen.contains(
+        "loop = \"infinite\", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f), replayKey = __refinelAnimTicks[\"card\"] ?: 0, playOnAppear = false"
+    ));
+    assert!(screen.contains(
+        "loop = \"once\", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f), replayKey = __refinelAnimTicks[\"result\"] ?: 0, playOnAppear = false"
+    ));
+    assert!(screen.contains("__refinelAnimTicks[\"card\"] = (__refinelAnimTicks[\"card\"] ?: 0) + 1"));
+    assert!(screen.contains("__refinelAnimTicks[\"result\"] = (__refinelAnimTicks[\"result\"] ?: 0) + 1"));
+    assert!(screen.contains("KeyboardActions(onDone ="));
 }

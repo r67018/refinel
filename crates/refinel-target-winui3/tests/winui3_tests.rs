@@ -1312,11 +1312,11 @@ fn compiles_actions_that_replay_static_and_dynamic_animations() {
     assert!(cs.contains(
         "private readonly Dictionary<string, RefinelAnimationSpec> __refinelMotionSpecs = new();"
     ));
-    assert!(cs.contains("private void RegisterRefinelMotion(string nodeId, FrameworkElement element, RefinelAnimationSpec spec)"));
+    assert!(cs.contains("private void RegisterRefinelMotion(string nodeId, FrameworkElement element, RefinelAnimationSpec spec, bool playOnAppear)"));
     assert!(cs.contains("private void ReplayRefinelMotion(string nodeId)"));
     assert!(cs.contains("private void FlushRefinelAnimations()"));
-    assert!(cs.contains("RegisterRefinelMotion(\"card\", card, _animCard);"));
-    assert!(cs.contains("RegisterRefinelMotion(\"cta\", cta, _animCta);"));
+    assert!(cs.contains("RegisterRefinelMotion(\"card\", card, _animCard, true);"));
+    assert!(cs.contains("RegisterRefinelMotion(\"cta\", cta, _animCta, true);"));
     assert!(cs.contains("RegisterRefinelMotion(\"row_btn\","));
     assert!(cs.contains("__refinelPendingAnimations.Add(\"card\");"));
     assert!(cs.contains("__refinelPendingAnimations.Add(\"row_btn\");"));
@@ -1367,4 +1367,39 @@ fn compiles_shadow_strength_with_refinel_shadow_helper() {
         cs.contains("RefinelShadow.Apply(btn,"),
         "winui3 missing dynamic shadow call:\n{cs}"
     );
+}
+
+#[test]
+fn compiles_declarative_animation_triggers_in_winui3() {
+    let source = r##"
+(app WinUiTriggerApp
+  (screen Home
+    (state memo :string "")
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :tap/press_btn)
+        (text :id "result" :value "Done" :animate :fade-in :animate-on :submit/memo_input)
+        (button :id "press_btn" :label "Press")
+        (text-field :id "memo_input" :placeholder "Memo" :bind memo)))))
+"##;
+    let app = parse_app(source).expect("parse winui trigger app");
+    let bundle = compile_winui3(&app).expect("compile winui trigger app");
+
+    let helper = &bundle.files["RefinelAnimation.cs"];
+    assert!(helper.contains("public static void Rest(FrameworkElement element, RefinelAnimationSpec spec)"));
+    assert!(helper.contains("element.Opacity = Math.Max(0.0, Math.Min(1.0, last.Opacity));"));
+
+    let xaml = &bundle.files["HomePage.xaml"];
+    assert!(xaml.contains("Click=\"OnPressBtnClick\""), "trigger-only button should have Click:\n{xaml}");
+    assert!(xaml.contains("KeyDown=\"OnMemoInputKeyDown\""), "trigger-only textbox should have KeyDown:\n{xaml}");
+
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    assert!(cs.contains("RegisterRefinelMotion(string nodeId, FrameworkElement element, RefinelAnimationSpec spec, bool playOnAppear)"));
+    assert!(cs.contains("if (playOnAppear) RefinelAnimation.Play(element, spec); else RefinelAnimation.Rest(element, spec);"));
+    assert!(cs.contains("RegisterRefinelMotion(\"card\", card, _animCard, false);"));
+    assert!(cs.contains("RegisterRefinelMotion(\"result\", result, _animResult, false);"));
+    assert!(cs.contains("private void OnPressBtnClick(object sender, RoutedEventArgs e)"));
+    assert!(cs.contains("ReplayRefinelMotion(\"card\");"));
+    assert!(cs.contains("private void OnMemoInputKeyDown(object sender, KeyRoutedEventArgs e)"));
+    assert!(cs.contains("ReplayRefinelMotion(\"result\");"));
 }

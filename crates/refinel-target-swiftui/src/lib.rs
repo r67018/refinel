@@ -296,7 +296,8 @@ public struct RefinelAnimationModifier: ViewModifier {
     let curve: RefinelCubicBezier
     let loop: RefinelAnimationLoop
     let replayToken: Int
-    @State private var appeared = false
+    let playOnAppear: Bool
+    @State private var appeared: Bool
 
     public init(
         keyframes: [RefinelKeyframe],
@@ -304,7 +305,8 @@ public struct RefinelAnimationModifier: ViewModifier {
         delay: Double,
         curve: RefinelCubicBezier,
         loop: RefinelAnimationLoop,
-        replayToken: Int = 0
+        replayToken: Int = 0,
+        playOnAppear: Bool = true
     ) {
         self.keyframes = keyframes
         self.duration = duration
@@ -312,6 +314,8 @@ public struct RefinelAnimationModifier: ViewModifier {
         self.curve = curve
         self.loop = loop
         self.replayToken = replayToken
+        self.playOnAppear = playOnAppear
+        _appeared = State(initialValue: !playOnAppear)
     }
 
     private var spec: RefinelAnimationSpec {
@@ -328,7 +332,13 @@ public struct RefinelAnimationModifier: ViewModifier {
         content
             .modifier(RefinelAnimationDriver(spec: spec, progress: appeared ? 1 : 0))
             .animation(spec.animation, value: appeared)
-            .onAppear { appeared = true }
+            .onAppear {
+                if playOnAppear {
+                    appeared = true
+                } else if replayToken > 0 {
+                    replay()
+                }
+            }
             .onChange(of: replayToken) { _, _ in replay() }
     }
 
@@ -939,7 +949,8 @@ fn emit_screen_file(app: &App, screen: &Screen, view_name: &str) -> Result<Strin
     let mut out = String::new();
     out.push_str("import SwiftUI\n\n");
     let _ = writeln!(out, "public struct {view_name}: View {{");
-    let uses_animation_triggers = screen.actions.iter().any(|a| a.body.contains_animate());
+    let uses_animation_triggers = screen.actions.iter().any(|a| a.body.contains_animate())
+        || refinel_core::view_has_animation_trigger(&screen.view);
 
     for st in &screen.states {
         let ident = swift_ident(&st.name);
@@ -1172,7 +1183,7 @@ fn swift_animation_modifier(node: &ViewNode, replay_animations: bool) -> String 
         refinel_core::AnimationLoop::Infinite => ".infinite",
         refinel_core::AnimationLoop::Alternate => ".alternate",
     };
-    let replay_arg = if replay_animations {
+    let mut replay_arg = if replay_animations {
         format!(
             ", replayToken: __refinelMotionReplay[{}, default: 0]",
             swift_string_literal(node.id.as_deref().unwrap_or(""))
@@ -1180,6 +1191,9 @@ fn swift_animation_modifier(node: &ViewNode, replay_animations: bool) -> String 
     } else {
         String::new()
     };
+    if replay_animations && node.animate_on().is_some() {
+        replay_arg.push_str(", playOnAppear: false");
+    }
     format!(
         ".modifier(RefinelAnimationModifier(keyframes: [{keyframes}], duration: {}, delay: {}, curve: RefinelCubicBezier(x1: {}, y1: {}, x2: {}, y2: {}), loop: {loop_keyword}{replay_arg}))",
         format_decimal(spec.duration_ms / 1000.0, 4),
@@ -1207,9 +1221,10 @@ fn emit_view_node(
     let pad = "    ".repeat(indent);
     let node_id = node.id.as_deref().unwrap_or("");
     let view_id_expr = emit_swift_view_id(node_id, loop_entries);
-    let replay_animations = ctx
-        .screen
-        .is_some_and(|screen| screen.actions.iter().any(|a| a.body.contains_animate()));
+    let replay_animations = ctx.screen.is_some_and(|screen| {
+        screen.actions.iter().any(|a| a.body.contains_animate())
+            || refinel_core::view_has_animation_trigger(&screen.view)
+    });
     let anim_suffix = swift_animation_modifier(node, replay_animations);
     let emit_anim = |out: &mut String, pad: &str| {
         if !anim_suffix.is_empty() {
@@ -1399,34 +1414,50 @@ fn emit_view_node(
                 None => ".primary".to_string(),
             };
 
-            if let Some(tap) = node.prop("on-tap")
-                && let PropValue::ActionCall { name, args } = &tap.value
-            {
-                let action_decl = actions.get(name.as_str()).copied();
-                let is_async = action_decl
-                    .is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
-                let method = swift_ident(name);
-                let mut call_args = Vec::with_capacity(args.len());
-                for (idx, arg) in args.iter().enumerate() {
-                    let expected = action_decl
-                        .and_then(|a| a.params.get(idx))
-                        .and_then(|p| p.ty.as_ref());
-                    call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
-                }
-                let call = format!("{method}({})", call_args.join(", "));
-
+            let tap_targets = ctx
+                .screen
+                .map(|screen| {
+                    refinel_core::collect_animation_trigger_targets(&screen.view, "tap", node_id)
+                })
+                .unwrap_or_default();
+            let tap_action = node.prop("on-tap").and_then(|tap| match &tap.value {
+                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                _ => None,
+            });
+            if tap_action.is_some() || !tap_targets.is_empty() {
                 let _ = writeln!(out, "{pad}Button(action: {{");
-                if is_async {
-                    let task_ctor = if swift_shadows_concurrency_task(app) {
-                        "_Concurrency.Task"
+                if let Some((name, args)) = tap_action {
+                    let action_decl = actions.get(name).copied();
+                    let is_async = action_decl
+                        .is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
+                    let method = swift_ident(name);
+                    let mut call_args = Vec::with_capacity(args.len());
+                    for (idx, arg) in args.iter().enumerate() {
+                        let expected = action_decl
+                            .and_then(|a| a.params.get(idx))
+                            .and_then(|p| p.ty.as_ref());
+                        call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
+                    }
+                    let call = format!("{method}({})", call_args.join(", "));
+                    if is_async {
+                        let task_ctor = if swift_shadows_concurrency_task(app) {
+                            "_Concurrency.Task"
+                        } else {
+                            "Task"
+                        };
+                        let _ = writeln!(out, "{pad}    {task_ctor} {{");
+                        let _ = writeln!(out, "{pad}        await {call}");
+                        let _ = writeln!(out, "{pad}    }}");
                     } else {
-                        "Task"
-                    };
-                    let _ = writeln!(out, "{pad}    {task_ctor} {{");
-                    let _ = writeln!(out, "{pad}        await {call}");
-                    let _ = writeln!(out, "{pad}    }}");
-                } else {
-                    let _ = writeln!(out, "{pad}    {call}");
+                        let _ = writeln!(out, "{pad}    {call}");
+                    }
+                }
+                for target in &tap_targets {
+                    let _ = writeln!(
+                        out,
+                        "{pad}    __refinelMotionReplay[{}, default: 0] += 1",
+                        swift_string_literal(target)
+                    );
                 }
                 let _ = writeln!(out, "{pad}}}) {{");
             } else {
@@ -1571,33 +1602,54 @@ fn emit_view_node(
                 let m_val = emit_dimension_prop(ctx, &m.value, env)?;
                 let _ = writeln!(out, "{pad}    .padding({m_val})");
             }
-            if let Some(submit) = node.prop("on-submit")
-                && let PropValue::ActionCall { name, args } = &submit.value
-            {
-                let action_decl = actions.get(name.as_str()).copied();
-                let is_async = action_decl
-                    .is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
-                let method = swift_ident(name);
-                let mut call_args = Vec::with_capacity(args.len());
-                for (idx, arg) in args.iter().enumerate() {
-                    let expected = action_decl
-                        .and_then(|a| a.params.get(idx))
-                        .and_then(|p| p.ty.as_ref());
-                    call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
-                }
-                let call = format!("{method}({})", call_args.join(", "));
+            let submit_targets = ctx
+                .screen
+                .map(|screen| {
+                    refinel_core::collect_animation_trigger_targets(
+                        &screen.view,
+                        "submit",
+                        node_id,
+                    )
+                })
+                .unwrap_or_default();
+            let submit_action = node.prop("on-submit").and_then(|submit| match &submit.value {
+                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                _ => None,
+            });
+            if submit_action.is_some() || !submit_targets.is_empty() {
                 let _ = writeln!(out, "{pad}    .onSubmit {{");
-                if is_async {
-                    let task_ctor = if swift_shadows_concurrency_task(app) {
-                        "_Concurrency.Task"
+                if let Some((name, args)) = submit_action {
+                    let action_decl = actions.get(name).copied();
+                    let is_async = action_decl
+                        .is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
+                    let method = swift_ident(name);
+                    let mut call_args = Vec::with_capacity(args.len());
+                    for (idx, arg) in args.iter().enumerate() {
+                        let expected = action_decl
+                            .and_then(|a| a.params.get(idx))
+                            .and_then(|p| p.ty.as_ref());
+                        call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
+                    }
+                    let call = format!("{method}({})", call_args.join(", "));
+                    if is_async {
+                        let task_ctor = if swift_shadows_concurrency_task(app) {
+                            "_Concurrency.Task"
+                        } else {
+                            "Task"
+                        };
+                        let _ = writeln!(out, "{pad}        {task_ctor} {{");
+                        let _ = writeln!(out, "{pad}            await {call}");
+                        let _ = writeln!(out, "{pad}        }}");
                     } else {
-                        "Task"
-                    };
-                    let _ = writeln!(out, "{pad}        {task_ctor} {{");
-                    let _ = writeln!(out, "{pad}            await {call}");
-                    let _ = writeln!(out, "{pad}        }}");
-                } else {
-                    let _ = writeln!(out, "{pad}        {call}");
+                        let _ = writeln!(out, "{pad}        {call}");
+                    }
+                }
+                for target in &submit_targets {
+                    let _ = writeln!(
+                        out,
+                        "{pad}        __refinelMotionReplay[{}, default: 0] += 1",
+                        swift_string_literal(target)
+                    );
                 }
                 let _ = writeln!(out, "{pad}    }}");
             }

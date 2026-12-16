@@ -1039,6 +1039,30 @@ impl StudioClientState {
         out
     }
 
+    pub fn has_animation_trigger(&self, event: &str, source_id: &str) -> bool {
+        fn matches_trigger(
+            node: &RenderNode,
+            expected: &str,
+            client: &StudioClientState,
+        ) -> bool {
+            let props = client.effective_props(node);
+            if let Some(ResolvedPropValue::Keyword { value }) = props.get("animate-on")
+                && value.trim().trim_start_matches(':') == expected
+            {
+                return true;
+            }
+            node.children
+                .iter()
+                .any(|child| matches_trigger(child, expected, client))
+        }
+
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return false;
+        };
+        let expected = format!("{event}/{source_id}");
+        matches_trigger(&snapshot.tree, &expected, self)
+    }
+
     /// Applies an incoming `ServerMessage`. Returns an optional immediate reply (`CapabilityResult`).
     pub fn apply_server_message(&mut self, msg: ServerMessage) -> Option<ClientMessage> {
         match msg {
@@ -2178,6 +2202,15 @@ async fn dispatch_in_process_message(
     match msg {
         ClientMessage::InvokeAction { action, args } => {
             if let Err(err) = session.invoke_action(&action, args).await {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        }
+        ClientMessage::InvokeEvent { event, source_id } => {
+            if let Err(err) = session.invoke_event(&event, &source_id).await {
                 let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
                     ServerMessage::Error {
                         message: err.to_string(),

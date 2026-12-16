@@ -618,6 +618,41 @@ fn emit_animation_file(namespace: &str) -> String {
     out.push_str("            PlayInternal(element, spec, false);\n");
     out.push_str("        }\n\n");
     out.push_str(
+        "        public static void Rest(FrameworkElement element, RefinelAnimationSpec spec)\n",
+    );
+    out.push_str("        {\n");
+    out.push_str(
+        "            if (spec.Keyframes.Length == 0)\n",
+    );
+    out.push_str("            {\n");
+    out.push_str("                return;\n");
+    out.push_str("            }\n");
+    out.push_str(
+        "            var last = spec.Keyframes[spec.Keyframes.Length - 1];\n",
+    );
+    out.push_str(
+        "            element.Opacity = Math.Max(0.0, Math.Min(1.0, last.Opacity));\n",
+    );
+    out.push_str(
+        "            if (Math.Abs(last.X) > 1e-6 || Math.Abs(last.Y) > 1e-6)\n",
+    );
+    out.push_str("            {\n");
+    out.push_str(
+        "                if (element.RenderTransform is TranslateTransform existing)\n",
+    );
+    out.push_str("                {\n");
+    out.push_str("                    existing.X = last.X;\n");
+    out.push_str("                    existing.Y = last.Y;\n");
+    out.push_str("                }\n");
+    out.push_str("                else\n");
+    out.push_str("                {\n");
+    out.push_str(
+        "                    element.RenderTransform = new TranslateTransform { X = last.X, Y = last.Y };\n",
+    );
+    out.push_str("                }\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n\n");
+    out.push_str(
         "        private static void PlayInternal(FrameworkElement element, RefinelAnimationSpec spec, bool manageLifecycle)\n",
     );
     out.push_str("        {\n");
@@ -1069,7 +1104,8 @@ fn emit_csharp_pure_fn(
 struct ButtonHandler {
     handler_name: String,
     is_async: bool,
-    call_expr: String,
+    call_expr: Option<String>,
+    animation_targets: Vec<String>,
 }
 
 struct TextChangedHandler {
@@ -1081,7 +1117,8 @@ struct TextChangedHandler {
 struct KeyDownHandler {
     handler_name: String,
     is_async: bool,
-    call_expr: String,
+    call_expr: Option<String>,
+    animation_targets: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1190,6 +1227,7 @@ struct MotionCall {
     node_id: String,
     target: String,
     spec: String,
+    play_on_appear: bool,
 }
 
 struct ScreenCodegen<'a> {
@@ -1267,7 +1305,8 @@ fn emit_screen_files(
         for_rebuilds: Vec::new(),
         motions,
         static_motion_calls: Vec::new(),
-        uses_animation_triggers: screen.actions.iter().any(|a| a.body.contains_animate()),
+        uses_animation_triggers: screen.actions.iter().any(|a| a.body.contains_animate())
+            || refinel_core::view_has_animation_trigger(&screen.view),
         static_shadow_calls: Vec::new(),
         uses_xaml_media: false,
         uses_xaml_input: false,
@@ -1846,31 +1885,45 @@ fn emit_xaml_node(
             attrs.push(format!("CornerRadius=\"{radius}\""));
             append_size_xaml_attrs(&mut attrs, ctx, node, &x_name, is_root, &state_set)?;
 
-            if let Some(tap) = node.prop("on-tap")
-                && let PropValue::ActionCall { name, args } = &tap.value
-            {
-                let action_decl = ctx.actions.get(name.as_str()).copied();
-                let is_async = action_decl.is_some_and(action_is_async);
-                let method = csharp_action_method_name(name, is_async);
-                let mut call_args = Vec::with_capacity(args.len());
-                for (idx, arg) in args.iter().enumerate() {
-                    let expected = action_decl
-                        .and_then(|a| a.params.get(idx))
-                        .and_then(|p| p.ty.as_ref());
-                    call_args.push(emit_expr_coerced(
-                        arg,
-                        &ctx.state_types,
-                        &state_set,
-                        expected,
-                        &emit_ctx,
-                    )?);
+            let node_id = node.id.as_deref().unwrap_or("");
+            let tap_targets = refinel_core::collect_animation_trigger_targets(
+                &ctx.screen.view,
+                "tap",
+                node_id,
+            );
+            let tap_action = node.prop("on-tap").and_then(|tap| match &tap.value {
+                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                _ => None,
+            });
+            if tap_action.is_some() || !tap_targets.is_empty() {
+                let mut call_expr = None;
+                let mut is_async = false;
+                if let Some((name, args)) = tap_action {
+                    let action_decl = ctx.actions.get(name).copied();
+                    is_async = action_decl.is_some_and(action_is_async);
+                    let method = csharp_action_method_name(name, is_async);
+                    let mut call_args = Vec::with_capacity(args.len());
+                    for (idx, arg) in args.iter().enumerate() {
+                        let expected = action_decl
+                            .and_then(|a| a.params.get(idx))
+                            .and_then(|p| p.ty.as_ref());
+                        call_args.push(emit_expr_coerced(
+                            arg,
+                            &ctx.state_types,
+                            &state_set,
+                            expected,
+                            &emit_ctx,
+                        )?);
+                    }
+                    call_expr = Some(format!("{method}({})", call_args.join(", ")));
                 }
                 let handler_name = format!("On{}Click", pascal_case(&x_name));
                 attrs.push(format!("Click=\"{handler_name}\""));
                 ctx.button_handlers.push(ButtonHandler {
                     handler_name,
                     is_async,
-                    call_expr: format!("{method}({})", call_args.join(", ")),
+                    call_expr,
+                    animation_targets: tap_targets,
                 });
             }
 
@@ -1984,32 +2037,46 @@ fn emit_xaml_node(
                 element_name: x_name.clone(),
                 state_field: state_field.clone(),
             });
-            if let Some(submit) = node.prop("on-submit")
-                && let PropValue::ActionCall { name, args } = &submit.value
-            {
+            let node_id = node.id.as_deref().unwrap_or("");
+            let submit_targets = refinel_core::collect_animation_trigger_targets(
+                &ctx.screen.view,
+                "submit",
+                node_id,
+            );
+            let submit_action = node.prop("on-submit").and_then(|submit| match &submit.value {
+                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                _ => None,
+            });
+            if submit_action.is_some() || !submit_targets.is_empty() {
                 ctx.uses_xaml_input = true;
-                let action_decl = ctx.actions.get(name.as_str()).copied();
-                let is_async = action_decl.is_some_and(action_is_async);
-                let method = csharp_action_method_name(name, is_async);
-                let mut call_args = Vec::with_capacity(args.len());
-                for (idx, arg) in args.iter().enumerate() {
-                    let expected = action_decl
-                        .and_then(|a| a.params.get(idx))
-                        .and_then(|p| p.ty.as_ref());
-                    call_args.push(emit_expr_coerced(
-                        arg,
-                        &ctx.state_types,
-                        &state_set,
-                        expected,
-                        &emit_ctx,
-                    )?);
+                let mut call_expr = None;
+                let mut is_async = false;
+                if let Some((name, args)) = submit_action {
+                    let action_decl = ctx.actions.get(name).copied();
+                    is_async = action_decl.is_some_and(action_is_async);
+                    let method = csharp_action_method_name(name, is_async);
+                    let mut call_args = Vec::with_capacity(args.len());
+                    for (idx, arg) in args.iter().enumerate() {
+                        let expected = action_decl
+                            .and_then(|a| a.params.get(idx))
+                            .and_then(|p| p.ty.as_ref());
+                        call_args.push(emit_expr_coerced(
+                            arg,
+                            &ctx.state_types,
+                            &state_set,
+                            expected,
+                            &emit_ctx,
+                        )?);
+                    }
+                    call_expr = Some(format!("{method}({})", call_args.join(", ")));
                 }
                 let kd_handler_name = format!("On{}KeyDown", pascal_case(&x_name));
                 attrs.push(format!("KeyDown=\"{kd_handler_name}\""));
                 ctx.key_down_handlers.push(KeyDownHandler {
                     handler_name: kd_handler_name,
                     is_async,
-                    call_expr: format!("{method}({})", call_args.join(", ")),
+                    call_expr,
+                    animation_targets: submit_targets,
                 });
             }
             ctx.ui_updates.push(format!(
@@ -2135,6 +2202,7 @@ fn emit_xaml_node(
             node_id: node.id.as_deref().unwrap_or("").to_string(),
             target,
             spec: spec_name,
+            play_on_appear: node.animate_on().is_none(),
         });
     }
 
@@ -2354,7 +2422,7 @@ fn emit_page_codebehind(
         out.push_str(
             "        private readonly List<string> __refinelPendingAnimations = new();\n\n",
         );
-        out.push_str("        private void RegisterRefinelMotion(string nodeId, FrameworkElement element, RefinelAnimationSpec spec)\n");
+        out.push_str("        private void RegisterRefinelMotion(string nodeId, FrameworkElement element, RefinelAnimationSpec spec, bool playOnAppear)\n");
         out.push_str("        {\n");
         out.push_str("            __refinelMotionSpecs[nodeId] = spec;\n");
         out.push_str(
@@ -2365,7 +2433,7 @@ fn emit_page_codebehind(
         out.push_str("                __refinelMotionTargets[nodeId] = targets;\n");
         out.push_str("            }\n");
         out.push_str("            targets.Add(element);\n");
-        out.push_str("            RefinelAnimation.Play(element, spec);\n");
+        out.push_str("            if (playOnAppear) RefinelAnimation.Play(element, spec); else RefinelAnimation.Rest(element, spec);\n");
         out.push_str("        }\n\n");
         out.push_str("        private void ReplayRefinelMotion(string nodeId)\n");
         out.push_str("        {\n");
@@ -2400,10 +2468,11 @@ fn emit_page_codebehind(
         if ctx.uses_animation_triggers {
             let _ = writeln!(
                 out,
-                "            RegisterRefinelMotion({}, {}, {});",
+                "            RegisterRefinelMotion({}, {}, {}, {});",
                 csharp_string_literal(&call.node_id),
                 call.target,
-                call.spec
+                call.spec,
+                if call.play_on_appear { "true" } else { "false" }
             );
         } else {
             let _ = writeln!(
@@ -2453,7 +2522,16 @@ fn emit_page_codebehind(
                 handler.handler_name
             );
             out.push_str("        {\n");
-            let _ = writeln!(out, "            await {};", handler.call_expr);
+            if let Some(call_expr) = &handler.call_expr {
+                let _ = writeln!(out, "            await {call_expr};");
+            }
+            for target in &handler.animation_targets {
+                let _ = writeln!(
+                    out,
+                    "            ReplayRefinelMotion({});",
+                    csharp_string_literal(target)
+                );
+            }
             out.push_str("        }\n");
         } else {
             let _ = writeln!(
@@ -2462,7 +2540,16 @@ fn emit_page_codebehind(
                 handler.handler_name
             );
             out.push_str("        {\n");
-            let _ = writeln!(out, "            {};", handler.call_expr);
+            if let Some(call_expr) = &handler.call_expr {
+                let _ = writeln!(out, "            {call_expr};");
+            }
+            for target in &handler.animation_targets {
+                let _ = writeln!(
+                    out,
+                    "            ReplayRefinelMotion({});",
+                    csharp_string_literal(target)
+                );
+            }
             out.push_str("        }\n");
         }
     }
@@ -2500,7 +2587,16 @@ fn emit_page_codebehind(
             out.push_str("            if (e.Key == VirtualKey.Enter)\n");
             out.push_str("            {\n");
             out.push_str("                e.Handled = true;\n");
-            let _ = writeln!(out, "                await {};", handler.call_expr);
+            if let Some(call_expr) = &handler.call_expr {
+                let _ = writeln!(out, "                await {call_expr};");
+            }
+            for target in &handler.animation_targets {
+                let _ = writeln!(
+                    out,
+                    "                ReplayRefinelMotion({});",
+                    csharp_string_literal(target)
+                );
+            }
             out.push_str("            }\n");
             out.push_str("        }\n");
         } else {
@@ -2513,7 +2609,16 @@ fn emit_page_codebehind(
             out.push_str("            if (e.Key == VirtualKey.Enter)\n");
             out.push_str("            {\n");
             out.push_str("                e.Handled = true;\n");
-            let _ = writeln!(out, "                {};", handler.call_expr);
+            if let Some(call_expr) = &handler.call_expr {
+                let _ = writeln!(out, "                {call_expr};");
+            }
+            for target in &handler.animation_targets {
+                let _ = writeln!(
+                    out,
+                    "                ReplayRefinelMotion({});",
+                    csharp_string_literal(target)
+                );
+            }
             out.push_str("            }\n");
             out.push_str("        }\n");
         }
@@ -3395,34 +3500,62 @@ fn emit_dynamic_node_into(
             emit_dynamic_size_props(out, dctx.app, node, scope, &emit_ctx, indent + 1)?;
             let _ = writeln!(out, "{pad}}};");
 
-            if let Some(tap) = node.prop("on-tap")
-                && let PropValue::ActionCall { name, args } = &tap.value
-            {
-                let action_decl = dctx.actions.get(name.as_str()).copied();
-                let is_async = action_decl.is_some_and(action_is_async);
-                let method = csharp_action_method_name(name, is_async);
-                let mut captured_vars = Vec::with_capacity(args.len());
-                for (idx, arg) in args.iter().enumerate() {
-                    let expected = action_decl
-                        .and_then(|a| a.params.get(idx))
-                        .and_then(|p| p.ty.as_ref());
-                    let arg_code =
-                        emit_expr_coerced(arg, scope.env, scope.state_set, expected, &emit_ctx)?;
-                    let arg_var = dctx.next_var("arg");
-                    let decl_ty = expected
-                        .map(csharp_type)
-                        .unwrap_or_else(|| "var".to_string());
-                    let _ = writeln!(out, "{pad}{decl_ty} {arg_var} = {arg_code};");
-                    captured_vars.push(arg_var);
+            let raw_id = node.id.as_deref().unwrap_or("");
+            let tap_targets = refinel_core::collect_animation_trigger_targets(
+                &dctx.screen.view,
+                "tap",
+                raw_id,
+            );
+            let tap_action = node.prop("on-tap").and_then(|tap| match &tap.value {
+                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                _ => None,
+            });
+            if tap_action.is_some() || !tap_targets.is_empty() {
+                let mut call_expr = None;
+                let mut is_async = false;
+                if let Some((name, args)) = tap_action {
+                    let action_decl = dctx.actions.get(name).copied();
+                    is_async = action_decl.is_some_and(action_is_async);
+                    let method = csharp_action_method_name(name, is_async);
+                    let mut captured_vars = Vec::with_capacity(args.len());
+                    for (idx, arg) in args.iter().enumerate() {
+                        let expected = action_decl
+                            .and_then(|a| a.params.get(idx))
+                            .and_then(|p| p.ty.as_ref());
+                        let arg_code =
+                            emit_expr_coerced(arg, scope.env, scope.state_set, expected, &emit_ctx)?;
+                        let arg_var = dctx.next_var("arg");
+                        let decl_ty = expected
+                            .map(csharp_type)
+                            .unwrap_or_else(|| "var".to_string());
+                        let _ = writeln!(out, "{pad}{decl_ty} {arg_var} = {arg_code};");
+                        captured_vars.push(arg_var);
+                    }
+                    call_expr = Some(format!("{method}({})", captured_vars.join(", ")));
                 }
-                let call_expr = format!("{method}({})", captured_vars.join(", "));
+                let mut body = String::new();
                 if is_async {
-                    let _ = writeln!(
-                        out,
-                        "{pad}{btn_var}.Click += async (s, e) => {{ await {call_expr}; }};"
-                    );
+                    if let Some(call) = &call_expr {
+                        body.push_str(&format!("await {call}; "));
+                    }
+                    for target in &tap_targets {
+                        body.push_str(&format!(
+                            "ReplayRefinelMotion({}); ",
+                            csharp_string_literal(target)
+                        ));
+                    }
+                    let _ = writeln!(out, "{pad}{btn_var}.Click += async (s, e) => {{ {body}}};");
                 } else {
-                    let _ = writeln!(out, "{pad}{btn_var}.Click += (s, e) => {{ {call_expr}; }};");
+                    if let Some(call) = &call_expr {
+                        body.push_str(&format!("{call}; "));
+                    }
+                    for target in &tap_targets {
+                        body.push_str(&format!(
+                            "ReplayRefinelMotion({}); ",
+                            csharp_string_literal(target)
+                        ));
+                    }
+                    let _ = writeln!(out, "{pad}{btn_var}.Click += (s, e) => {{ {body}}};");
                 }
             }
 
@@ -3537,47 +3670,62 @@ fn emit_dynamic_node_into(
             let _ = writeln!(out, "{pad}    {state_field} = {tb_var}.Text;");
             let _ = writeln!(out, "{pad}    UpdateUi();");
             let _ = writeln!(out, "{pad}}};");
-            if let Some(submit) = node.prop("on-submit")
-                && let PropValue::ActionCall { name, args } = &submit.value
-            {
+            let raw_id = node.id.as_deref().unwrap_or("");
+            let submit_targets = refinel_core::collect_animation_trigger_targets(
+                &dctx.screen.view,
+                "submit",
+                raw_id,
+            );
+            let submit_action = node.prop("on-submit").and_then(|submit| match &submit.value {
+                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                _ => None,
+            });
+            if submit_action.is_some() || !submit_targets.is_empty() {
                 dctx.uses_xaml_input = true;
-                let action_decl = dctx.actions.get(name.as_str()).copied();
-                let is_async = action_decl.is_some_and(action_is_async);
-                let method = csharp_action_method_name(name, is_async);
-                let mut captured_vars = Vec::with_capacity(args.len());
-                for (idx, arg) in args.iter().enumerate() {
-                    let expected = action_decl
-                        .and_then(|a| a.params.get(idx))
-                        .and_then(|p| p.ty.as_ref());
-                    let arg_code =
-                        emit_expr_coerced(arg, scope.env, scope.state_set, expected, &emit_ctx)?;
-                    let arg_var = dctx.next_var("arg");
-                    let decl_ty = expected
-                        .map(csharp_type)
-                        .unwrap_or_else(|| "var".to_string());
-                    let _ = writeln!(out, "{pad}{decl_ty} {arg_var} = {arg_code};");
-                    captured_vars.push(arg_var);
+                let mut call_expr = None;
+                let mut is_async = false;
+                if let Some((name, args)) = submit_action {
+                    let action_decl = dctx.actions.get(name).copied();
+                    is_async = action_decl.is_some_and(action_is_async);
+                    let method = csharp_action_method_name(name, is_async);
+                    let mut captured_vars = Vec::with_capacity(args.len());
+                    for (idx, arg) in args.iter().enumerate() {
+                        let expected = action_decl
+                            .and_then(|a| a.params.get(idx))
+                            .and_then(|p| p.ty.as_ref());
+                        let arg_code =
+                            emit_expr_coerced(arg, scope.env, scope.state_set, expected, &emit_ctx)?;
+                        let arg_var = dctx.next_var("arg");
+                        let decl_ty = expected
+                            .map(csharp_type)
+                            .unwrap_or_else(|| "var".to_string());
+                        let _ = writeln!(out, "{pad}{decl_ty} {arg_var} = {arg_code};");
+                        captured_vars.push(arg_var);
+                    }
+                    call_expr = Some(format!("{method}({})", captured_vars.join(", ")));
                 }
-                let call_expr = format!("{method}({})", captured_vars.join(", "));
-                if is_async {
-                    let _ = writeln!(out, "{pad}{tb_var}.KeyDown += async (s, e) =>");
-                    let _ = writeln!(out, "{pad}{{");
-                    let _ = writeln!(out, "{pad}    if (e.Key == VirtualKey.Enter)");
-                    let _ = writeln!(out, "{pad}    {{");
-                    let _ = writeln!(out, "{pad}        e.Handled = true;");
-                    let _ = writeln!(out, "{pad}        await {call_expr};");
-                    let _ = writeln!(out, "{pad}    }}");
-                    let _ = writeln!(out, "{pad}}};");
-                } else {
-                    let _ = writeln!(out, "{pad}{tb_var}.KeyDown += (s, e) =>");
-                    let _ = writeln!(out, "{pad}{{");
-                    let _ = writeln!(out, "{pad}    if (e.Key == VirtualKey.Enter)");
-                    let _ = writeln!(out, "{pad}    {{");
-                    let _ = writeln!(out, "{pad}        e.Handled = true;");
-                    let _ = writeln!(out, "{pad}        {call_expr};");
-                    let _ = writeln!(out, "{pad}    }}");
-                    let _ = writeln!(out, "{pad}}};");
+                let async_kw = if is_async { "async " } else { "" };
+                let _ = writeln!(out, "{pad}{tb_var}.KeyDown += {async_kw}(s, e) =>");
+                let _ = writeln!(out, "{pad}{{");
+                let _ = writeln!(out, "{pad}    if (e.Key == VirtualKey.Enter)");
+                let _ = writeln!(out, "{pad}    {{");
+                let _ = writeln!(out, "{pad}        e.Handled = true;");
+                if let Some(call) = &call_expr {
+                    if is_async {
+                        let _ = writeln!(out, "{pad}        await {call};");
+                    } else {
+                        let _ = writeln!(out, "{pad}        {call};");
+                    }
                 }
+                for target in &submit_targets {
+                    let _ = writeln!(
+                        out,
+                        "{pad}        ReplayRefinelMotion({});",
+                        csharp_string_literal(target)
+                    );
+                }
+                let _ = writeln!(out, "{pad}    }}");
+                let _ = writeln!(out, "{pad}}};");
             }
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({tb_var});");
             emit_dynamic_shadow(out, dctx, node, &tb_var, scope, &emit_ctx, &pad)?;
@@ -3728,8 +3876,9 @@ fn emit_dynamic_animation(
     if dctx.uses_animation_triggers {
         let _ = writeln!(
             out,
-            "{pad}RegisterRefinelMotion({}, {target_var}, {spec_name});",
-            csharp_string_literal(node.id.as_deref().unwrap_or(""))
+            "{pad}RegisterRefinelMotion({}, {target_var}, {spec_name}, {});",
+            csharp_string_literal(node.id.as_deref().unwrap_or("")),
+            if node.animate_on().is_none() { "true" } else { "false" }
         );
     } else {
         let _ = writeln!(
