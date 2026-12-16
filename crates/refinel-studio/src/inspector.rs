@@ -2,6 +2,7 @@ use crate::backend::{
     InspectorPresentation, StudioClientState, display_node_label, editable_node_id,
     style_target_node_id,
 };
+use crate::canvas_view::inline_editable_text_prop;
 use crate::chat_panel;
 use crate::fonts::{self, FontCatalog, RefinelWeight};
 use crate::icons::{Icon, catalog_icon, lucide_icon};
@@ -5322,10 +5323,16 @@ pub fn category_prop_slots_for_node(
         return Vec::new();
     }
     let standard = standard_category_props(&node.kind, category);
+    // Text and button labels that support on-canvas inline editing don't need a duplicate
+    // inspector field. Keep the field for icon-bearing or expression-backed content.
+    let inline_text_prop = inline_editable_text_prop(node);
     let mut out = Vec::with_capacity(standard.len() + 2);
     let mut included: HashSet<&str> = HashSet::with_capacity(standard.len() + 2);
 
     for &name in standard {
+        if inline_text_prop == Some(name) {
+            continue;
+        }
         if is_root && matches!(name, "width" | "height") {
             continue;
         }
@@ -5339,6 +5346,9 @@ pub fn category_prop_slots_for_node(
 
     for p in &node.props {
         if matches!(p.name.as_str(), "bind" | "on-tap" | "on-submit" | "style") {
+            continue;
+        }
+        if inline_text_prop == Some(p.name.as_str()) {
             continue;
         }
         if is_root && matches!(p.name.as_str(), "width" | "height") {
@@ -5575,7 +5585,7 @@ mod tests {
             .collect();
         assert_eq!(
             text_slots,
-            vec!["value", "font", "weight", "size", "align", "icon"]
+            vec!["font", "weight", "size", "align", "icon"]
         );
 
         let color_slots = category_prop_slots(&node, InspectorCategory::Color);
@@ -5714,7 +5724,7 @@ mod tests {
             .into_iter()
             .map(|s| s.name)
             .collect();
-        assert_eq!(btn_names, vec!["label", "font", "weight", "size", "icon"]);
+        assert_eq!(btn_names, vec!["font", "weight", "size", "icon"]);
 
         let tf = sample_node(
             "text-field",
@@ -5751,6 +5761,63 @@ mod tests {
         );
         assert_eq!(keyword_display_label("leading"), "左揃え");
         assert_eq!(keyword_display_label("top-trailing"), "右上");
+    }
+
+    #[test]
+    fn icon_or_expression_text_keeps_inspector_text_field() {
+        let literal = PropProvenance::Literal {
+            source: "\"Hello\"".to_string(),
+        };
+        let icon_text = sample_node(
+            "text",
+            vec![
+                ResolvedProp {
+                    name: "value".to_string(),
+                    value: ResolvedPropValue::String {
+                        value: "Hello".to_string(),
+                    },
+                    provenance: literal.clone(),
+                },
+                ResolvedProp {
+                    name: "icon".to_string(),
+                    value: ResolvedPropValue::Icon {
+                        name: "plus".to_string(),
+                    },
+                    provenance: literal.clone(),
+                },
+            ],
+        );
+        let icon_text_slots: Vec<String> =
+            category_prop_slots(&icon_text, InspectorCategory::Text)
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+        assert_eq!(
+            icon_text_slots,
+            vec!["value", "font", "weight", "size", "align", "icon"]
+        );
+
+        let dynamic_button = sample_node(
+            "button",
+            vec![ResolvedProp {
+                name: "label".to_string(),
+                value: ResolvedPropValue::String {
+                    value: "Save".to_string(),
+                },
+                provenance: PropProvenance::Expression {
+                    source: "(str count)".to_string(),
+                },
+            }],
+        );
+        let dynamic_button_slots: Vec<String> =
+            category_prop_slots(&dynamic_button, InspectorCategory::Text)
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+        assert_eq!(
+            dynamic_button_slots,
+            vec!["label", "font", "weight", "size", "icon"]
+        );
     }
 
     #[test]
