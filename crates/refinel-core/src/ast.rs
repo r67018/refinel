@@ -1,6 +1,7 @@
 use crate::sexpr::{SExpr, SExprKind, SExprParseError, escape_string, format_number, parse_sexpr};
 use crate::span::{LineCol, Span, span_to_line_col};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -107,6 +108,7 @@ pub struct App {
     pub name_span: Span,
     pub capabilities: Vec<CapabilityDecl>,
     pub tokens: Tokens,
+    pub styles: Vec<StyleDef>,
     pub records: Vec<RecordDecl>,
     pub enums: Vec<EnumDecl>,
     pub functions: Vec<FnDecl>,
@@ -115,6 +117,22 @@ pub struct App {
 }
 
 impl App {
+    /// Returns a clone of the app where every node has its referenced named style
+    /// properties materialized as inherited property entries.
+    pub fn with_resolved_styles(&self) -> Self {
+        let mut app = self.clone();
+        let styles: HashMap<String, StyleDef> = app
+            .styles
+            .iter()
+            .cloned()
+            .map(|style| (style.name.clone(), style))
+            .collect();
+        for screen in &mut app.screens {
+            apply_styles_to_node(&styles, &mut screen.view);
+        }
+        app
+    }
+
     pub fn find_record(&self, name: &str) -> Option<&RecordDecl> {
         self.records.iter().find(|r| r.name == name)
     }
@@ -125,6 +143,10 @@ impl App {
 
     pub fn find_function(&self, name: &str) -> Option<&FnDecl> {
         self.functions.iter().find(|f| f.name == name)
+    }
+
+    pub fn find_style(&self, name: &str) -> Option<&StyleDef> {
+        self.styles.iter().find(|style| style.name == name)
     }
 
     pub fn resolve_function<'a>(
@@ -302,6 +324,21 @@ pub struct NumberToken {
     pub value: f64,
     pub value_span: Span,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyleDef {
+    pub name: String,
+    pub name_span: Span,
+    pub props: Vec<PropEntry>,
+    pub span: Span,
+    pub props_insert_offset: usize,
+}
+
+impl StyleDef {
+    pub fn prop(&self, name: &str) -> Option<&PropEntry> {
+        self.props.iter().find(|prop| prop.name == name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -897,6 +934,10 @@ pub enum PropValue {
         name: String,
         raw: String,
     },
+    StyleRef {
+        name: String,
+        raw: String,
+    },
     IconRef {
         name: String,
         raw: String,
@@ -921,6 +962,8 @@ pub struct PropEntry {
     pub value_span: Span,
     pub full_span: Span,
     pub value: PropValue,
+    /// Set on inherited copies produced by `App::with_resolved_styles`.
+    pub style_origin: Option<String>,
 }
 
 impl PropEntry {
@@ -1004,6 +1047,7 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
 
     let mut capabilities = Vec::new();
     let mut tokens = Tokens::default();
+    let mut styles = Vec::new();
     let mut records = Vec::new();
     let mut enums = Vec::new();
     let mut functions = Vec::new();
@@ -1025,6 +1069,9 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
             }
             "tokens" => {
                 tokens = parse_tokens(source, section)?;
+            }
+            "styles" => {
+                styles.extend(parse_styles(source, section)?);
             }
             "record" => {
                 records.push(parse_record_decl(source, section)?);
@@ -1069,6 +1116,7 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
         name_span,
         capabilities,
         tokens,
+        styles,
         records,
         enums,
         functions,
@@ -1296,6 +1344,104 @@ fn parse_tokens(source: &str, expr: &SExpr) -> Result<Tokens, ParseError> {
     }
 
     Ok(tokens)
+}
+
+fn parse_styles(source: &str, expr: &SExpr) -> Result<Vec<StyleDef>, ParseError> {
+    let items = expr.as_list().unwrap();
+    let mut styles = Vec::new();
+    for entry in &items[1..] {
+        let e_items = entry
+            .as_list()
+            .ok_or_else(|| ParseError::ast(source, "style definition must be a list", entry.span))?;
+        if e_items.len() < 2 || e_items[0].as_symbol() != Some("style") {
+            return Err(ParseError::ast(
+                source,
+                "style definition must have form (style :<name> :prop value ...)",
+                entry.span,
+            ));
+        }
+        let name = e_items[1]
+            .as_keyword()
+            .ok_or_else(|| {
+                ParseError::ast(
+                    source,
+                    "style name must be a keyword like :subtitle",
+                    e_items[1].span,
+                )
+            })?
+            .trim_start_matches("style/")
+            .to_string();
+        let name_span = e_items[1].span;
+        let mut props = Vec::new();
+        let mut props_insert_offset = name_span.end;
+        let mut idx = 2;
+        while idx < e_items.len() {
+            let prop_name = e_items[idx].as_keyword().ok_or_else(|| {
+                ParseError::ast(
+                    source,
+                    "style property must start with a keyword like :font",
+                    e_items[idx].span,
+                )
+            })?;
+            if idx + 1 >= e_items.len() {
+                return Err(ParseError::ast(
+                    source,
+                    format!("style property ':{prop_name}' is missing a value"),
+                    e_items[idx].span,
+                ));
+            }
+            let key_span = e_items[idx].span;
+            let val_sexpr = &e_items[idx + 1];
+            let value_span = val_sexpr.span;
+            props_insert_offset = value_span.end;
+            let value = parse_prop_value(source, prop_name, val_sexpr)?;
+            props.push(PropEntry {
+                name: prop_name.to_string(),
+                key_span,
+                value_span,
+                full_span: Span::new(key_span.start, value_span.end),
+                value,
+                style_origin: None,
+            });
+            idx += 2;
+        }
+        styles.push(StyleDef {
+            name,
+            name_span,
+            props,
+            span: entry.span,
+            props_insert_offset,
+        });
+    }
+    Ok(styles)
+}
+
+fn apply_styles_to_node(styles: &HashMap<String, StyleDef>, node: &mut ViewNode) {
+    let style_name = node.props.iter().find_map(|prop| {
+        if prop.name == "style" {
+            match &prop.value {
+                PropValue::StyleRef { name, .. } => Some(name.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    });
+    if let Some(style_name) = style_name
+        && let Some(style) = styles.get(&style_name)
+    {
+        let existing: HashSet<String> = node.props.iter().map(|prop| prop.name.clone()).collect();
+        for style_prop in &style.props {
+            if !existing.contains(&style_prop.name) {
+                let mut inherited = style_prop.clone();
+                inherited.style_origin = Some(style_name.clone());
+                node.props.push(inherited);
+            }
+        }
+    }
+    for child in &mut node.children {
+        apply_styles_to_node(styles, child);
+    }
 }
 
 fn parse_record_decl(source: &str, expr: &SExpr) -> Result<RecordDecl, ParseError> {
@@ -2606,6 +2752,7 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
                 value_span: val_span,
                 full_span,
                 value,
+                style_origin: None,
             });
         }
         idx += 2;
@@ -2727,6 +2874,7 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
                     value_span: val_span,
                     full_span,
                     value,
+                    style_origin: None,
                 });
             }
             rem_idx += 2;
@@ -2791,6 +2939,31 @@ fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Result<PropVa
             .ok_or_else(|| ParseError::ast(source, ":bind must be a state symbol", val.span))?
             .to_string();
         return Ok(PropValue::StateBind { name: state_name });
+    }
+
+    if prop_name == "style" {
+        let raw_kw = val
+            .as_keyword()
+            .ok_or_else(|| {
+                ParseError::ast(
+                    source,
+                    ":style must reference a named style like :style/subtitle",
+                    val.span,
+                )
+            })?
+            .trim();
+        let name = raw_kw.strip_prefix("style/").unwrap_or(raw_kw);
+        if name.trim().is_empty() {
+            return Err(ParseError::ast(
+                source,
+                ":style reference cannot be empty",
+                val.span,
+            ));
+        }
+        return Ok(PropValue::StyleRef {
+            name: name.to_string(),
+            raw: format!(":style/{name}"),
+        });
     }
 
     if prop_name == "on-tap" || prop_name == "on-submit" {

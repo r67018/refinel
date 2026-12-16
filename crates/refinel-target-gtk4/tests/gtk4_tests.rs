@@ -1682,3 +1682,23 @@ fn compiles_preset_and_custom_keyframe_animations_to_gtk4_css() {
 
     assert_gtk4_bundle_compiles_with_rustc("animations", &bundle, &["home"]);
 }
+
+#[test]
+fn named_styles_apply_to_gtk4_views() {
+    let src = r##"(app StyleGtk
+  (styles
+    (style :subtitle :font "Georgia" :size 12 :weight :bold))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "s1" :value "A" :style :style/subtitle)
+        (text :id "s2" :value "B" :style :style/subtitle :size 18)))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_gtk4(&app).expect("compile");
+    let css = &bundle.files["style.css"];
+    assert!(css.contains(".refinel-node-s1"));
+    assert!(css.contains("font-size: 12px"));
+    assert!(css.contains("font-size: 18px"));
+    assert!(css.contains("font-family: \"Georgia\", sans-serif"));
+}

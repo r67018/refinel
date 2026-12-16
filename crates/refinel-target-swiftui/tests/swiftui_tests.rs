@@ -897,3 +897,21 @@ fn compile_swiftui_animations_emit_unified_keyframes_and_typecheck() {
 
     swiftc_typecheck_bundle(&bundle.files, "animations");
 }
+
+#[test]
+fn named_styles_apply_to_swiftui_views() {
+    let src = r##"(app StyleSwift
+  (styles
+    (style :subtitle :font "Georgia" :size 12 :weight :bold))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "s1" :value "A" :style :style/subtitle)
+        (text :id "s2" :value "B" :style :style/subtitle :size 18)))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_swiftui(&app).expect("compile");
+    let swift = &bundle.files["HomeView.swift"];
+    assert!(swift.contains("Font.custom(\"Georgia\", size: 12)"));
+    assert!(swift.contains("Font.custom(\"Georgia\", size: 18)"));
+}

@@ -761,3 +761,22 @@ fn compiles_animations_to_unified_keyframe_helper_and_checks_structure() {
     assert_eq!(screen.matches("loop = \"infinite\"").count(), 3);
     assert_eq!(screen.matches("loop = \"once\"").count(), 4);
 }
+
+#[test]
+fn named_styles_apply_to_compose_views() {
+    let src = r##"(app StyleCompose
+  (styles
+    (style :subtitle :font "Georgia" :size 12 :weight :bold))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "s1" :value "A" :style :style/subtitle)
+        (text :id "s2" :value "B" :style :style/subtitle :size 18)))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_compose(&app).expect("compile");
+    let kotlin = &bundle.files["HomeScreen.kt"];
+    assert!(kotlin.contains("fontSize = 12.sp"));
+    assert!(kotlin.contains("fontSize = 18.sp"));
+    assert!(kotlin.contains("Typeface.create(\"Georgia\""));
+}

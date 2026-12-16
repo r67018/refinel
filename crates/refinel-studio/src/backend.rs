@@ -160,6 +160,7 @@ pub struct StudioClientState {
 
     /// 60fps local preview overrides (sent live to mobile via `PreviewPatch`).
     pub live_node_overrides: BTreeMap<String, BTreeMap<String, ResolvedPropValue>>,
+    pub live_style_overrides: BTreeMap<String, BTreeMap<String, ResolvedPropValue>>,
     pub live_color_token_overrides: BTreeMap<String, ColorPair>,
     pub live_number_token_overrides: BTreeMap<String, f64>,
 
@@ -217,6 +218,7 @@ impl StudioClientState {
             last_error: None,
             mock_last_copied: None,
             live_node_overrides: BTreeMap::new(),
+            live_style_overrides: BTreeMap::new(),
             live_color_token_overrides: BTreeMap::new(),
             live_number_token_overrides: BTreeMap::new(),
             remote_preview: PreviewOverlay::default(),
@@ -392,6 +394,10 @@ impl StudioClientState {
             },
             other @ (RewriteOp::UpdateColorToken { .. }
             | RewriteOp::UpdateNumberToken { .. }
+            | RewriteOp::SetStylePropLiteral { .. }
+            | RewriteOp::SetStylePropToken { .. }
+            | RewriteOp::SetStylePropIcon { .. }
+            | RewriteOp::RemoveStyleProp { .. }
             | RewriteOp::ReplaceScreen { .. }) => other,
         }
     }
@@ -454,6 +460,7 @@ impl StudioClientState {
     pub fn prepare_rewrite_ops(&self, ops: Vec<RewriteOp>) -> Vec<RewriteOp> {
         let mut expanded = Vec::with_capacity(ops.len());
         for op in ops {
+            let op = translate_style_target_op(op);
             match op {
                 RewriteOp::SetNodePropLiteral {
                     node_id,
@@ -666,6 +673,13 @@ impl StudioClientState {
         prop: &str,
         value: ResolvedPropValue,
     ) {
+        if let Some(style_name) = style_target_name(node_id) {
+            self.live_style_overrides
+                .entry(style_name.to_string())
+                .or_default()
+                .insert(prop.to_string(), value);
+            return;
+        }
         let targets = self.sibling_edit_targets(node_id, prop);
         for target_id in targets {
             self.live_node_overrides
@@ -702,14 +716,23 @@ impl StudioClientState {
 
     pub fn clear_all_live_overrides(&mut self) {
         self.live_node_overrides.clear();
+        self.live_style_overrides.clear();
         self.live_color_token_overrides.clear();
         self.live_number_token_overrides.clear();
     }
 
     /// Builds a `PreviewOverlay` from current local live overrides for 60fps relay to mobile devices.
     pub fn build_live_preview_overlay(&self) -> PreviewOverlay {
+        let mut node_overrides = self.live_node_overrides.clone();
+        if let Some(snapshot) = self.snapshot.as_ref() {
+            collect_style_preview_overrides(
+                &snapshot.tree,
+                &self.live_style_overrides,
+                &mut node_overrides,
+            );
+        }
         PreviewOverlay {
-            node_overrides: self.live_node_overrides.clone(),
+            node_overrides,
             color_token_overrides: self.live_color_token_overrides.clone(),
             number_token_overrides: self.live_number_token_overrides.clone(),
         }
@@ -964,6 +987,19 @@ impl StudioClientState {
         node: &RenderNode,
         prop: &ResolvedProp,
     ) -> ResolvedPropValue {
+        if let PropProvenance::Token {
+            category,
+            token_name,
+            ..
+        } = &prop.provenance
+            && category == "style"
+            && let Some(v) = self
+                .live_style_overrides
+                .get(token_name)
+                .and_then(|props| props.get(&prop.name))
+        {
+            return v.clone();
+        }
         if let Some(override_val) =
             self.live_node_prop_override(&node.id, node.source_id.as_deref(), &prop.name)
         {
@@ -1186,6 +1222,102 @@ pub fn prop_edits_resize_siblings(prop: &str) -> bool {
         prop,
         "width" | "height" | "radius" | "size" | "padding" | "gap" | "margin"
     )
+}
+
+pub fn style_target_node_id(style_name: &str) -> String {
+    format!("@style/{style_name}")
+}
+
+pub fn style_target_name(node_id: &str) -> Option<&str> {
+    node_id.strip_prefix("@style/")
+}
+
+fn translate_style_target_op(op: RewriteOp) -> RewriteOp {
+    match op {
+        RewriteOp::SetNodePropLiteral {
+            node_id,
+            prop,
+            value,
+        } => match style_target_name(&node_id) {
+            Some(style_name) => RewriteOp::SetStylePropLiteral {
+                style_name: style_name.to_string(),
+                prop,
+                value,
+            },
+            None => RewriteOp::SetNodePropLiteral {
+                node_id,
+                prop,
+                value,
+            },
+        },
+        RewriteOp::SetNodePropToken {
+            node_id,
+            prop,
+            token_ref,
+        } => match style_target_name(&node_id) {
+            Some(style_name) => RewriteOp::SetStylePropToken {
+                style_name: style_name.to_string(),
+                prop,
+                token_ref,
+            },
+            None => RewriteOp::SetNodePropToken {
+                node_id,
+                prop,
+                token_ref,
+            },
+        },
+        RewriteOp::SetNodePropIcon {
+            node_id,
+            prop,
+            icon_ref,
+        } => match style_target_name(&node_id) {
+            Some(style_name) => RewriteOp::SetStylePropIcon {
+                style_name: style_name.to_string(),
+                prop,
+                icon_ref,
+            },
+            None => RewriteOp::SetNodePropIcon {
+                node_id,
+                prop,
+                icon_ref,
+            },
+        },
+        RewriteOp::RemoveNodeProp { node_id, prop } => match style_target_name(&node_id) {
+            Some(style_name) => RewriteOp::RemoveStyleProp {
+                style_name: style_name.to_string(),
+                prop,
+            },
+            None => RewriteOp::RemoveNodeProp { node_id, prop },
+        },
+        other => other,
+    }
+}
+
+fn collect_style_preview_overrides(
+    node: &RenderNode,
+    style_overrides: &BTreeMap<String, BTreeMap<String, ResolvedPropValue>>,
+    out: &mut BTreeMap<String, BTreeMap<String, ResolvedPropValue>>,
+) {
+    for prop in &node.props {
+        if let PropProvenance::Token {
+            category,
+            token_name,
+            ..
+        } = &prop.provenance
+            && category == "style"
+            && let Some(value) = style_overrides
+                .get(token_name)
+                .and_then(|props| props.get(&prop.name))
+        {
+            let target_id = editable_node_id(node).to_string();
+            out.entry(target_id)
+                .or_default()
+                .insert(prop.name.clone(), value.clone());
+        }
+    }
+    for child in &node.children {
+        collect_style_preview_overrides(child, style_overrides, out);
+    }
 }
 
 fn find_parent_node<'a>(node: &'a RenderNode, target_id: &str) -> Option<&'a RenderNode> {
@@ -3048,5 +3180,89 @@ mod tests {
             snap.state.get("error-message"),
             Some(&RuntimeValue::Str(String::new()))
         );
+    }
+    #[test]
+    fn named_style_live_and_commit_edits_route_to_style_definition() {
+        let src = r##"(app StyleApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (space :md 16))
+  (styles
+    (style :subtitle
+      :font "Georgia"
+      :size 12
+      :color :color/accent))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md
+        (text :id "sub1" :value "COLLECTION" :style :style/subtitle)
+        (text :id "sub2" :value "ATELIER" :style :style/subtitle :size 18)))))
+"##;
+        let app = refinel_core::parse_app(src).expect("parse");
+        let runtime = Runtime::new(app).expect("runtime");
+        let snap = runtime.snapshot();
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client.apply_server_message(ServerMessage::Snapshot {
+            snapshot: snap,
+            source: src.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+        assert_eq!(
+            client.snapshot.as_ref().unwrap().tokens.styles,
+            vec!["subtitle".to_string()]
+        );
+
+        client.set_live_node_override(
+            "@style/subtitle",
+            "size",
+            ResolvedPropValue::Number { value: 22.0 },
+        );
+        assert!(client.live_style_overrides.contains_key("subtitle"));
+        assert!(client.live_node_overrides.is_empty());
+
+        let tree = client.snapshot.as_ref().unwrap().tree.clone();
+        let sub1 = tree.find_by_id("sub1").expect("sub1");
+        let sub2 = tree.find_by_id("sub2").expect("sub2");
+        assert_eq!(
+            client.effective_props(sub1).get("size"),
+            Some(&ResolvedPropValue::Number { value: 22.0 })
+        );
+        // Local size on sub2 overrides the named style and keeps its own value.
+        assert_eq!(
+            client.effective_props(sub2).get("size"),
+            Some(&ResolvedPropValue::Number { value: 18.0 })
+        );
+
+        let overlay = client.build_live_preview_overlay();
+        assert_eq!(
+            overlay
+                .node_overrides
+                .get("sub1")
+                .and_then(|props| props.get("size")),
+            Some(&ResolvedPropValue::Number { value: 22.0 })
+        );
+        assert!(
+            overlay
+                .node_overrides
+                .get("sub2")
+                .and_then(|props| props.get("size"))
+                .is_none()
+        );
+
+        let prepared = client.prepare_rewrite_ops(vec![RewriteOp::SetNodePropLiteral {
+            node_id: "@style/subtitle".to_string(),
+            prop: "font".to_string(),
+            value: refinel_core::ast::LiteralValue::Str("Menlo".to_string()),
+        }]);
+        assert_eq!(prepared.len(), 1);
+        assert!(matches!(
+            &prepared[0],
+            RewriteOp::SetStylePropLiteral { style_name, prop, value }
+                if style_name == "subtitle"
+                    && prop == "font"
+                    && *value == refinel_core::ast::LiteralValue::Str("Menlo".to_string())
+        ));
     }
 }

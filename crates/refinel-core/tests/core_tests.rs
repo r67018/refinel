@@ -3993,3 +3993,187 @@ fn parse_and_prop_errors_point_at_the_source_line() {
         report.diagnostics
     );
 }
+
+const STYLE_APP_RFL: &str = r##"(app StyleApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (space :md 16)
+    (radius :md 12))
+  (styles
+    (style :subtitle
+      :font "Georgia"
+      :size 12
+      :weight :bold
+      :color :color/accent))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg :gap :space/md :padding :space/md
+        (text :id "sub1" :value "COLLECTION" :style :style/subtitle)
+        (text :id "sub2" :value "ATELIER" :style :style/subtitle)
+        (text :id "sub3" :value "CONTACT" :style :style/subtitle :size 18)
+        (text :id "plain" :value "PLAIN")))))
+"##;
+
+#[test]
+fn named_styles_parse_verify_resolve_and_keep_local_overrides() {
+    let report = verify_source(STYLE_APP_RFL);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    let app = parse_app(STYLE_APP_RFL).expect("parse styled app");
+    assert_eq!(app.styles.len(), 1);
+    assert_eq!(app.styles[0].name, "subtitle");
+    assert_eq!(app.styles[0].props.len(), 4);
+
+    let rt = Runtime::new(app).expect("runtime");
+    assert_eq!(rt.tokens().styles, vec!["subtitle".to_string()]);
+    assert_eq!(
+        rt.tokens().usage_counts.get(":color/accent").copied(),
+        Some(3)
+    );
+
+    let tree = rt.tree();
+    for id in ["sub1", "sub2"] {
+        let node = tree.find_by_id(id).expect("styled node");
+        let font = node.props.iter().find(|p| p.name == "font").expect("font");
+        assert_eq!(
+            font.value,
+            ResolvedPropValue::String {
+                value: "Georgia".to_string()
+            }
+        );
+        assert!(matches!(
+            &font.provenance,
+            PropProvenance::Token { category, token_name, token_ref }
+                if category == "style" && token_name == "subtitle" && token_ref == ":style/subtitle"
+        ));
+        let size = node.props.iter().find(|p| p.name == "size").expect("size");
+        assert_eq!(size.value, ResolvedPropValue::Number { value: 12.0 });
+    }
+
+    let overridden = tree.find_by_id("sub3").expect("overridden node");
+    let size = overridden
+        .props
+        .iter()
+        .find(|p| p.name == "size")
+        .expect("size");
+    assert_eq!(size.value, ResolvedPropValue::Number { value: 18.0 });
+    assert!(matches!(size.provenance, PropProvenance::Literal { .. }));
+}
+
+#[test]
+fn named_style_rewrites_update_insert_remove_and_reject_invalid_refs() {
+    let updated = apply_and_verify(
+        STYLE_APP_RFL,
+        &[RewriteOp::SetStylePropLiteral {
+            style_name: ":style/subtitle".to_string(),
+            prop: "size".to_string(),
+            value: LiteralValue::Int(20),
+        }],
+    )
+    .expect("update style size");
+    assert!(updated.0.contains(":size 20"));
+    let rt = Runtime::new(updated.1).expect("runtime");
+    let sub1 = rt.tree().find_by_id("sub1").expect("sub1");
+    assert_eq!(
+        sub1.props
+            .iter()
+            .find(|p| p.name == "size")
+            .map(|p| p.value.clone()),
+        Some(ResolvedPropValue::Number { value: 20.0 })
+    );
+
+    let inserted = apply_and_verify(
+        STYLE_APP_RFL,
+        &[RewriteOp::SetStylePropLiteral {
+            style_name: "subtitle".to_string(),
+            prop: "align".to_string(),
+            value: LiteralValue::Keyword("center".to_string()),
+        }],
+    )
+    .expect("insert style prop");
+    assert!(inserted.0.contains(":align :center"));
+
+    let tokenized = apply_and_verify(
+        STYLE_APP_RFL,
+        &[RewriteOp::SetStylePropToken {
+            style_name: "subtitle".to_string(),
+            prop: "color".to_string(),
+            token_ref: ":color/accent".to_string(),
+        }],
+    )
+    .expect("tokenize style prop");
+    assert!(tokenized.0.contains(":color :color/accent"));
+
+    let removed = apply_and_verify(
+        STYLE_APP_RFL,
+        &[RewriteOp::RemoveStyleProp {
+            style_name: "subtitle".to_string(),
+            prop: "weight".to_string(),
+        }],
+    )
+    .expect("remove style prop");
+    assert!(!removed.0.contains(":weight :bold"));
+
+    let restyled = apply_and_verify(
+        STYLE_APP_RFL,
+        &[
+            RewriteOp::SetNodePropLiteral {
+                node_id: "plain".to_string(),
+                prop: "style".to_string(),
+                value: LiteralValue::Keyword("style/subtitle".to_string()),
+            },
+            RewriteOp::RemoveNodeProp {
+                node_id: "sub1".to_string(),
+                prop: "style".to_string(),
+            },
+        ],
+    )
+    .expect("assign and remove named style");
+    assert!(restyled.0.contains("(text :id \"plain\" :value \"PLAIN\" :style :style/subtitle)"));
+    let runtime = Runtime::new(restyled.1).expect("runtime");
+    assert_eq!(
+        runtime
+            .tree()
+            .find_by_id("plain")
+            .unwrap()
+            .props
+            .iter()
+            .find(|p| p.name == "size")
+            .map(|p| p.value.clone()),
+        Some(ResolvedPropValue::Number { value: 12.0 })
+    );
+
+    let unknown_style = STYLE_APP_RFL.replace(":style :style/subtitle)", ":style :style/missing)");
+    let report = verify_source(&unknown_style);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "unknown_style_ref"),
+        "got: {:?}",
+        report.diagnostics
+    );
+
+    let incompatible = STYLE_APP_RFL.replace(":font \"Georgia\"", ":gap 8");
+    let report = verify_source(&incompatible);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_style_prop" && d.message.contains(":gap")),
+        "got: {:?}",
+        report.diagnostics
+    );
+
+    let bad_value = STYLE_APP_RFL.replace(":size 12", ":size 0");
+    let report = verify_source(&bad_value);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_style_value"),
+        "got: {:?}",
+        report.diagnostics
+    );
+}

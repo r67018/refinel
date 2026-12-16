@@ -1549,3 +1549,30 @@ fn compile_web_supports_custom_keyframes_and_custom_cubic_bezier_easing() {
     assert!(js.contains(".style.animationFillMode = \"both\";"));
     assert_valid_js_if_node_available(js);
 }
+
+#[test]
+fn named_styles_apply_to_matching_nodes_and_keep_local_overrides() {
+    let src = r##"(app StyleWeb
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :accent :light "#2563EB" :dark "#60A5FA"))
+  (styles
+    (style :subtitle :font "Georgia" :size 12 :color :color/accent))
+  (screen Home
+    (view
+      (vstack :id "root" :bg :color/bg
+        (text :id "s1" :value "A" :style :style/subtitle)
+        (text :id "s2" :value "B" :style :style/subtitle :size 18)))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_web(&app).expect("compile");
+    let css = &bundle.files["styles.css"];
+    let s1 = css.find("[data-refinel-id=\"s1\"]").expect("s1 css");
+    let s2 = css.find("[data-refinel-id=\"s2\"]").expect("s2 css");
+    let s1_block = &css[s1..s2];
+    let s2_block = &css[s2..];
+    assert!(s1_block.contains("font-family: \"Georgia\""));
+    assert!(s1_block.contains("font-size: 12px"));
+    assert!(s1_block.contains("var(--refinel-color-accent)"));
+    assert!(s2_block.contains("font-size: 18px"));
+}
