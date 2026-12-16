@@ -14,8 +14,8 @@ pub use animation::{
     format_keyframes, parse_keyframes,
 };
 pub use ast::{
-    App, BUILTIN_PURE_FUNCTIONS, EnumDecl, EnumVariant, FnDecl, FnParam, ForLoop, FunctionScope,
-    ParseError, RecordDecl, RecordField, is_builtin_pure_fn, parse_app,
+    AlignAnchor, App, AxisAlign, BUILTIN_PURE_FUNCTIONS, EnumDecl, EnumVariant, FnDecl, FnParam,
+    ForLoop, FunctionScope, ParseError, RecordDecl, RecordField, is_builtin_pure_fn, parse_app,
 };
 pub use icons::{
     IconEntry, IconShape, canonical_icon_name, expand_icon_path, is_known_icon, known_icons,

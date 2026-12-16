@@ -266,10 +266,16 @@ fun RefinelNodeRenderer(
 
     when (node.kind) {
         "vstack" -> {
-            val alignment = when (keywordValue(props["align"])?.lowercase()) {
-                "leading", "left" -> Alignment.Start
-                "trailing", "right" -> Alignment.End
+            val anchor = alignAnchor(keywordValue(props["align"]))
+            val alignment = when (anchor.horizontal) {
+                0 -> Alignment.Start
+                2 -> Alignment.End
                 else -> Alignment.CenterHorizontally
+            }
+            val arrangementAlignment = when (anchor.vertical) {
+                0 -> Alignment.Top
+                2 -> Alignment.Bottom
+                else -> Alignment.CenterVertically
             }
             val spacing = (numberValue(props["gap"]) ?: 0.0).dp
             val modifier = buildContainerModifier(
@@ -280,7 +286,7 @@ fun RefinelNodeRenderer(
             )
             Column(
                 modifier = modifier,
-                verticalArrangement = Arrangement.spacedBy(spacing),
+                verticalArrangement = Arrangement.spacedBy(spacing, alignment = arrangementAlignment),
                 horizontalAlignment = alignment,
             ) {
                 node.children.forEach { child ->
@@ -298,10 +304,16 @@ fun RefinelNodeRenderer(
         }
 
         "hstack" -> {
-            val alignment = when (keywordValue(props["align"])?.lowercase()) {
-                "top" -> Alignment.Top
-                "bottom" -> Alignment.Bottom
+            val anchor = alignAnchor(keywordValue(props["align"]))
+            val alignment = when (anchor.vertical) {
+                0 -> Alignment.Top
+                2 -> Alignment.Bottom
                 else -> Alignment.CenterVertically
+            }
+            val arrangementAlignment = when (anchor.horizontal) {
+                0 -> Alignment.Start
+                2 -> Alignment.End
+                else -> Alignment.CenterHorizontally
             }
             val spacing = (numberValue(props["gap"]) ?: 0.0).dp
             val modifier = buildContainerModifier(
@@ -312,7 +324,7 @@ fun RefinelNodeRenderer(
             )
             Row(
                 modifier = modifier,
-                horizontalArrangement = Arrangement.spacedBy(spacing),
+                horizontalArrangement = Arrangement.spacedBy(spacing, alignment = arrangementAlignment),
                 verticalAlignment = alignment,
             ) {
                 node.children.forEach { child ->
@@ -759,6 +771,20 @@ private fun keywordValue(value: ResolvedPropValue?): String? = when (value) {
     is ResolvedPropValue.Keyword -> RefinelTypography.normalizeKeyword(value.value)
     is ResolvedPropValue.Str -> RefinelTypography.normalizeKeyword(value.value)
     else -> null
+}
+
+private data class AlignAnchor(val horizontal: Int, val vertical: Int)
+
+private fun alignAnchor(keyword: String?): AlignAnchor = when (keyword?.lowercase()) {
+    "leading", "left" -> AlignAnchor(0, 1)
+    "trailing", "right" -> AlignAnchor(2, 1)
+    "top" -> AlignAnchor(1, 0)
+    "bottom" -> AlignAnchor(1, 2)
+    "top-leading", "left-top" -> AlignAnchor(0, 0)
+    "top-trailing", "right-top" -> AlignAnchor(2, 0)
+    "bottom-leading", "left-bottom" -> AlignAnchor(0, 2)
+    "bottom-trailing", "right-bottom" -> AlignAnchor(2, 2)
+    else -> AlignAnchor(1, 1)
 }
 
 private fun colorValue(value: ResolvedPropValue?, isDark: Boolean): Color? = when (value) {

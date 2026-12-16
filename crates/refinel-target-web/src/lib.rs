@@ -4,10 +4,10 @@ use refinel_core::ast::{
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
-    AnimationKeyframe, AnimationLoop, AnimationPreset, AnimationSpec, CompileError, CompiledBundle,
-    RenderNode, ResolvedPropValue, Runtime, TargetCompiler, TargetId, capability_supported_on,
-    format_decimal, format_keyframes, infer_expr_type, stmt_contains_any_capability,
-    verify_app_for_target,
+    AlignAnchor, AnimationKeyframe, AnimationLoop, AnimationPreset, AnimationSpec, CompileError,
+    CompiledBundle, RenderNode, ResolvedPropValue, Runtime, TargetCompiler, TargetId,
+    capability_supported_on, format_decimal, format_keyframes, infer_expr_type,
+    stmt_contains_any_capability, verify_app_for_target,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -650,11 +650,7 @@ fn emit_css_node(
 
     match node.kind {
         ViewKind::VStack => {
-            let align = match prop_keyword(node, "align") {
-                Some("leading") => "flex-start",
-                Some("trailing") => "flex-end",
-                _ => "center",
-            };
+            let anchor = AlignAnchor::from_keyword(prop_keyword(node, "align"));
             let gap = emit_css_dimension_prop(app, node.prop("gap"))?
                 .unwrap_or_else(|| "0px".to_string());
             let padding = emit_css_dimension_prop(app, node.prop("padding"))?
@@ -665,9 +661,17 @@ fn emit_css_node(
             let _ = writeln!(out, "\n{selector} {{");
             out.push_str("  display: flex;\n");
             out.push_str("  flex-direction: column;\n");
-            let _ = writeln!(out, "  align-items: {align};");
+            let _ = writeln!(
+                out,
+                "  align-items: {};",
+                css_flex_align(anchor.horizontal)
+            );
+            let _ = writeln!(
+                out,
+                "  justify-content: {};",
+                css_flex_align(anchor.vertical)
+            );
             if is_root {
-                out.push_str("  justify-content: center;\n");
                 out.push_str("  min-height: 100vh;\n");
                 out.push_str("  width: 100%;\n");
             }
@@ -692,11 +696,7 @@ fn emit_css_node(
             }
         }
         ViewKind::HStack => {
-            let align = match prop_keyword(node, "align") {
-                Some("top") => "flex-start",
-                Some("bottom") => "flex-end",
-                _ => "center",
-            };
+            let anchor = AlignAnchor::from_keyword(prop_keyword(node, "align"));
             let gap = emit_css_dimension_prop(app, node.prop("gap"))?
                 .unwrap_or_else(|| "0px".to_string());
             let padding = emit_css_dimension_prop(app, node.prop("padding"))?
@@ -707,9 +707,17 @@ fn emit_css_node(
             let _ = writeln!(out, "\n{selector} {{");
             out.push_str("  display: flex;\n");
             out.push_str("  flex-direction: row;\n");
-            let _ = writeln!(out, "  align-items: {align};");
+            let _ = writeln!(
+                out,
+                "  align-items: {};",
+                css_flex_align(anchor.vertical)
+            );
+            let _ = writeln!(
+                out,
+                "  justify-content: {};",
+                css_flex_align(anchor.horizontal)
+            );
             if is_root {
-                out.push_str("  justify-content: center;\n");
                 out.push_str("  min-height: 100vh;\n");
                 out.push_str("  width: 100%;\n");
             }
@@ -911,42 +919,28 @@ fn emit_css_node(
 }
 
 fn emit_css_box_align(out: &mut String, align: Option<&str>) {
+    let anchor = AlignAnchor::from_keyword(align);
+    let _ = writeln!(out, "  align-items: {};", css_grid_align(anchor.vertical));
+    let _ = writeln!(
+        out,
+        "  justify-items: {};",
+        css_grid_align(anchor.horizontal)
+    );
+}
+
+fn css_flex_align(align: refinel_core::AxisAlign) -> &'static str {
     match align {
-        Some("leading") => {
-            out.push_str("  align-items: center;\n");
-            out.push_str("  justify-items: start;\n");
-        }
-        Some("trailing") => {
-            out.push_str("  align-items: center;\n");
-            out.push_str("  justify-items: end;\n");
-        }
-        Some("top") => {
-            out.push_str("  align-items: start;\n");
-            out.push_str("  justify-items: center;\n");
-        }
-        Some("bottom") => {
-            out.push_str("  align-items: end;\n");
-            out.push_str("  justify-items: center;\n");
-        }
-        Some("top-leading") => {
-            out.push_str("  align-items: start;\n");
-            out.push_str("  justify-items: start;\n");
-        }
-        Some("top-trailing") => {
-            out.push_str("  align-items: start;\n");
-            out.push_str("  justify-items: end;\n");
-        }
-        Some("bottom-leading") => {
-            out.push_str("  align-items: end;\n");
-            out.push_str("  justify-items: start;\n");
-        }
-        Some("bottom-trailing") => {
-            out.push_str("  align-items: end;\n");
-            out.push_str("  justify-items: end;\n");
-        }
-        _ => {
-            out.push_str("  place-items: center;\n");
-        }
+        refinel_core::AxisAlign::Start => "flex-start",
+        refinel_core::AxisAlign::Center => "center",
+        refinel_core::AxisAlign::End => "flex-end",
+    }
+}
+
+fn css_grid_align(align: refinel_core::AxisAlign) -> &'static str {
+    match align {
+        refinel_core::AxisAlign::Start => "start",
+        refinel_core::AxisAlign::Center => "center",
+        refinel_core::AxisAlign::End => "end",
     }
 }
 

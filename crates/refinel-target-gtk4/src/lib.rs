@@ -7,9 +7,10 @@ use refinel_core::ast::{
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
-    AnimationKeyframe, AnimationLoop, AnimationPreset, AnimationSpec, CompileError, CompiledBundle,
-    TargetCompiler, TargetId, capability_supported_on, format_decimal, format_keyframes,
-    infer_expr_type, is_builtin_pure_fn, stmt_contains_async_capability, verify_app_for_target,
+    AlignAnchor, AnimationKeyframe, AnimationLoop, AnimationPreset, AnimationSpec, AxisAlign,
+    CompileError, CompiledBundle, TargetCompiler, TargetId, capability_supported_on,
+    format_decimal, format_keyframes, infer_expr_type, is_builtin_pure_fn,
+    stmt_contains_async_capability, verify_app_for_target,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -1115,11 +1116,9 @@ fn emit_gtk_widget(
                 let _ = writeln!(out, "    {var}.set_hexpand(true);");
                 let _ = writeln!(out, "    {var}.set_vexpand(true);");
             } else {
-                let halign = match prop_keyword(node, "align") {
-                    Some("leading") => "gtk4::Align::Start",
-                    Some("trailing") => "gtk4::Align::End",
-                    _ => "gtk4::Align::Center",
-                };
+                let halign = gtk_halign(
+                    AlignAnchor::from_keyword(prop_keyword(node, "align")).horizontal,
+                );
                 let _ = writeln!(out, "    {var}.set_halign({halign});");
             }
             if !is_root {
@@ -1163,11 +1162,8 @@ fn emit_gtk_widget(
                 let _ = writeln!(out, "    {var}.set_hexpand(true);");
                 let _ = writeln!(out, "    {var}.set_vexpand(true);");
             } else {
-                let valign = match prop_keyword(node, "align") {
-                    Some("top") => "gtk4::Align::Start",
-                    Some("bottom") => "gtk4::Align::End",
-                    _ => "gtk4::Align::Center",
-                };
+                let valign =
+                    gtk_valign(AlignAnchor::from_keyword(prop_keyword(node, "align")).vertical);
                 let _ = writeln!(out, "    {var}.set_valign({valign});");
             }
             if !is_root {
@@ -1210,17 +1206,9 @@ fn emit_gtk_widget(
                 let _ = writeln!(out, "    {var}.set_hexpand(true);");
                 let _ = writeln!(out, "    {var}.set_vexpand(true);");
             } else {
-                let (halign, valign) = match prop_keyword(node, "align") {
-                    Some("leading") => ("gtk4::Align::Start", "gtk4::Align::Center"),
-                    Some("trailing") => ("gtk4::Align::End", "gtk4::Align::Center"),
-                    Some("top") => ("gtk4::Align::Center", "gtk4::Align::Start"),
-                    Some("bottom") => ("gtk4::Align::Center", "gtk4::Align::End"),
-                    Some("top-leading") => ("gtk4::Align::Start", "gtk4::Align::Start"),
-                    Some("top-trailing") => ("gtk4::Align::End", "gtk4::Align::Start"),
-                    Some("bottom-leading") => ("gtk4::Align::Start", "gtk4::Align::End"),
-                    Some("bottom-trailing") => ("gtk4::Align::End", "gtk4::Align::End"),
-                    _ => ("gtk4::Align::Center", "gtk4::Align::Center"),
-                };
+                let anchor = AlignAnchor::from_keyword(prop_keyword(node, "align"));
+                let halign = gtk_halign(anchor.horizontal);
+                let valign = gtk_valign(anchor.vertical);
                 let _ = writeln!(out, "    {var}.set_halign({halign});");
                 let _ = writeln!(out, "    {var}.set_valign({valign});");
             }
@@ -1924,11 +1912,9 @@ fn emit_gtk_dynamic_widget(
                 "{pad}{var}.add_css_class({});",
                 rust_string_literal(&css_class)
             );
-            let halign = match prop_keyword(node, "align") {
-                Some("leading") => "gtk4::Align::Start",
-                Some("trailing") => "gtk4::Align::End",
-                _ => "gtk4::Align::Center",
-            };
+            let halign = gtk_halign(
+                AlignAnchor::from_keyword(prop_keyword(node, "align")).horizontal,
+            );
             let _ = writeln!(out, "{pad}{var}.set_halign({halign});");
             emit_gtk_size_request_indented(out, ctx.app, node, &var, &pad)?;
             let child_layout = GtkParentLayout {
@@ -1964,11 +1950,7 @@ fn emit_gtk_dynamic_widget(
                 "{pad}{var}.add_css_class({});",
                 rust_string_literal(&css_class)
             );
-            let valign = match prop_keyword(node, "align") {
-                Some("top") => "gtk4::Align::Start",
-                Some("bottom") => "gtk4::Align::End",
-                _ => "gtk4::Align::Center",
-            };
+            let valign = gtk_valign(AlignAnchor::from_keyword(prop_keyword(node, "align")).vertical);
             let _ = writeln!(out, "{pad}{var}.set_valign({valign});");
             emit_gtk_size_request_indented(out, ctx.app, node, &var, &pad)?;
             let child_layout = GtkParentLayout {
@@ -2003,17 +1985,9 @@ fn emit_gtk_dynamic_widget(
                 "{pad}{var}.add_css_class({});",
                 rust_string_literal(&css_class)
             );
-            let (halign, valign) = match prop_keyword(node, "align") {
-                Some("leading") => ("gtk4::Align::Start", "gtk4::Align::Center"),
-                Some("trailing") => ("gtk4::Align::End", "gtk4::Align::Center"),
-                Some("top") => ("gtk4::Align::Center", "gtk4::Align::Start"),
-                Some("bottom") => ("gtk4::Align::Center", "gtk4::Align::End"),
-                Some("top-leading") => ("gtk4::Align::Start", "gtk4::Align::Start"),
-                Some("top-trailing") => ("gtk4::Align::End", "gtk4::Align::Start"),
-                Some("bottom-leading") => ("gtk4::Align::Start", "gtk4::Align::End"),
-                Some("bottom-trailing") => ("gtk4::Align::End", "gtk4::Align::End"),
-                _ => ("gtk4::Align::Center", "gtk4::Align::Center"),
-            };
+            let anchor = AlignAnchor::from_keyword(prop_keyword(node, "align"));
+            let halign = gtk_halign(anchor.horizontal);
+            let valign = gtk_valign(anchor.vertical);
             let _ = writeln!(out, "{pad}{var}.set_halign({halign});");
             let _ = writeln!(out, "{pad}{var}.set_valign({valign});");
             emit_gtk_size_request_indented(out, ctx.app, node, &var, &pad)?;
@@ -4750,6 +4724,22 @@ fn prop_keyword<'a>(node: &'a ViewNode, prop_name: &str) -> Option<&'a str> {
         PropValue::Literal(LiteralValue::Keyword(kw)) => Some(kw.as_str()),
         _ => None,
     })
+}
+
+fn gtk_halign(align: AxisAlign) -> &'static str {
+    match align {
+        AxisAlign::Start => "gtk4::Align::Start",
+        AxisAlign::Center => "gtk4::Align::Center",
+        AxisAlign::End => "gtk4::Align::End",
+    }
+}
+
+fn gtk_valign(align: AxisAlign) -> &'static str {
+    match align {
+        AxisAlign::Start => "gtk4::Align::Start",
+        AxisAlign::Center => "gtk4::Align::Center",
+        AxisAlign::End => "gtk4::Align::End",
+    }
 }
 
 fn prop_icon(node: &ViewNode) -> Option<&str> {

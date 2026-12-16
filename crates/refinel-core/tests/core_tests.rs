@@ -1864,6 +1864,39 @@ fn rewrite_set_icon_and_toggle_stack_axis() {
     assert_eq!(app_ah.screens[0].view.kind, ViewKind::HStack);
     assert!(aligned_h.contains(":align :top"));
 
+    // Main-axis alignment swaps to the other axis, while corner anchors stay put.
+    let main_axis_src = r#"
+(app MainAxisApp
+  (screen Home
+    (view
+      (vstack :id "root" :align :bottom
+        (text :id "a" :value "A")))))
+"#;
+    let (main_axis_h, _) = apply_and_verify(
+        main_axis_src,
+        &[RewriteOp::ToggleStackAxis {
+            node_id: "root".to_string(),
+        }],
+    )
+    .unwrap();
+    assert!(main_axis_h.contains(":align :trailing"));
+
+    let corner_src = r#"
+(app CornerApp
+  (screen Home
+    (view
+      (vstack :id "root" :align :bottom-trailing
+        (text :id "a" :value "A")))))
+"#;
+    let (corner_h, _) = apply_and_verify(
+        corner_src,
+        &[RewriteOp::ToggleStackAxis {
+            node_id: "root".to_string(),
+        }],
+    )
+    .unwrap();
+    assert!(corner_h.contains(":align :bottom-trailing"));
+
     // Reject non-stack target with RewriteError::InvalidOperation
     let err_non_stack = apply_and_verify(
         COUNTER_RFL,
@@ -1873,6 +1906,37 @@ fn rewrite_set_icon_and_toggle_stack_axis() {
     )
     .unwrap_err();
     assert!(matches!(err_non_stack, RewriteError::InvalidOperation(_)));
+}
+
+#[test]
+fn verify_stacks_accept_two_dimensional_align_keywords() {
+    let valid = r#"
+(app AlignApp
+  (screen Home
+    (view
+      (vstack :id "root" :height :fill :align :top-leading
+        (hstack :id "row" :width :fill :align :leading
+          (text :id "a" :value "A"))
+        (vstack :id "panel" :height 120 :align :bottom-trailing
+          (text :id "b" :value "B"))))))
+"#;
+    assert!(verify_source(valid).valid);
+
+    let invalid = r#"
+(app BadAlignApp
+  (screen Home
+    (view
+      (vstack :id "root" :align :diagonal
+        (text :id "a" :value "A")))))
+"#;
+    let report = verify_source(invalid);
+    assert!(!report.valid);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value" && d.message.contains(":align"))
+    );
 }
 
 #[test]

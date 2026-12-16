@@ -1,4 +1,7 @@
-use crate::ast::{App, LiteralValue, ParseError, PropValue, TokenCategory, ViewKind, ViewNode, parse_app};
+use crate::ast::{
+    AlignAnchor, App, LiteralValue, ParseError, PropValue, TokenCategory, ViewKind, ViewNode,
+    parse_app,
+};
 use crate::sexpr::{SExpr, SExprKind, escape_string, format_number, parse_sexpr};
 use crate::span::Span;
 use crate::verify::{Severity, VerifyReport, verify_source};
@@ -417,15 +420,13 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
             if let Some(align_entry) = node.prop("align")
                 && let PropValue::Literal(LiteralValue::Keyword(kw)) = &align_entry.value
             {
-                let mapped = match (node.kind, kw.as_str()) {
-                    (ViewKind::VStack, "leading") => Some(":top"),
-                    (ViewKind::VStack, "trailing") => Some(":bottom"),
-                    (ViewKind::HStack, "top") => Some(":leading"),
-                    (ViewKind::HStack, "bottom") => Some(":trailing"),
-                    _ => None,
-                };
-                if let Some(replacement) = mapped {
-                    edits.push((align_entry.value_span, replacement.to_string()));
+                let current = AlignAnchor::from_keyword(Some(kw.as_str()));
+                let mapped = current.swap_axes();
+                if mapped != current {
+                    edits.push((
+                        align_entry.value_span,
+                        format!(":{}", mapped.keyword()),
+                    ));
                 }
             }
 

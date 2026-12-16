@@ -5315,11 +5315,7 @@ fn is_valid_font_preset(kw: &str) -> bool {
 
 fn is_valid_align(kind: ViewKind, kw: &str) -> bool {
     match kind {
-        ViewKind::VStack | ViewKind::Text | ViewKind::TextField => {
-            matches!(kw, "leading" | "center" | "trailing")
-        }
-        ViewKind::HStack => matches!(kw, "top" | "center" | "bottom"),
-        ViewKind::Box => matches!(
+        ViewKind::VStack | ViewKind::HStack | ViewKind::Box => matches!(
             kw,
             "center"
                 | "leading"
@@ -5331,19 +5327,17 @@ fn is_valid_align(kind: ViewKind, kw: &str) -> bool {
                 | "bottom-leading"
                 | "bottom-trailing"
         ),
+        ViewKind::Text | ViewKind::TextField => matches!(kw, "leading" | "center" | "trailing"),
         _ => false,
     }
 }
 
 fn align_choices(kind: ViewKind) -> &'static str {
     match kind {
-        ViewKind::VStack | ViewKind::Text | ViewKind::TextField => {
-            ":leading, :center, :trailing"
-        }
-        ViewKind::HStack => ":top, :center, :bottom",
-        ViewKind::Box => {
+        ViewKind::VStack | ViewKind::HStack | ViewKind::Box => {
             ":center, :leading, :trailing, :top, :bottom, :top-leading, :top-trailing, :bottom-leading, :bottom-trailing"
         }
+        ViewKind::Text | ViewKind::TextField => ":leading, :center, :trailing",
         ViewKind::Button | ViewKind::If | ViewKind::For => "",
     }
 }

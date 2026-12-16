@@ -5,8 +5,9 @@ use refinel_core::ast::{
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
-    CompileError, CompiledBundle, TargetCompiler, TargetId, capability_supported_on,
-    format_decimal, infer_expr_type, stmt_contains_async_capability, verify_app_for_target,
+    AlignAnchor, AxisAlign, CompileError, CompiledBundle, TargetCompiler, TargetId,
+    capability_supported_on, format_decimal, infer_expr_type, stmt_contains_async_capability,
+    verify_app_for_target,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -1177,11 +1178,8 @@ fn emit_view_node(
 
     match node.kind {
         ViewKind::VStack => {
-            let align = match prop_keyword(node, "align") {
-                Some("leading") => ".leading",
-                Some("trailing") => ".trailing",
-                _ => ".center",
-            };
+            let anchor = AlignAnchor::from_keyword(prop_keyword(node, "align"));
+            let align = swift_horizontal_alignment(anchor.horizontal);
             let spacing = match node.prop("gap") {
                 Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "0".to_string(),
@@ -1213,11 +1211,8 @@ fn emit_view_node(
             emit_anim(out, &pad);
         }
         ViewKind::HStack => {
-            let align = match prop_keyword(node, "align") {
-                Some("top") => ".top",
-                Some("bottom") => ".bottom",
-                _ => ".center",
-            };
+            let anchor = AlignAnchor::from_keyword(prop_keyword(node, "align"));
+            let align = swift_vertical_alignment(anchor.vertical);
             let spacing = match node.prop("gap") {
                 Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "0".to_string(),
@@ -1249,17 +1244,7 @@ fn emit_view_node(
             emit_anim(out, &pad);
         }
         ViewKind::Box => {
-            let align = match prop_keyword(node, "align") {
-                Some("leading") => ".leading",
-                Some("trailing") => ".trailing",
-                Some("top") => ".top",
-                Some("bottom") => ".bottom",
-                Some("top-leading") => ".topLeading",
-                Some("top-trailing") => ".topTrailing",
-                Some("bottom-leading") => ".bottomLeading",
-                Some("bottom-trailing") => ".bottomTrailing",
-                _ => ".center",
-            };
+            let align = swift_alignment(AlignAnchor::from_keyword(prop_keyword(node, "align")));
             let _ = writeln!(out, "{pad}ZStack(alignment: {align}) {{");
             if node.children.is_empty() {
                 let _ = writeln!(out, "{pad}    EmptyView()");
@@ -1735,10 +1720,21 @@ fn emit_frame_modifier(
     pad: &str,
     is_root: bool,
 ) -> Result<(), CompileError> {
+    let frame_alignment = match node.kind {
+        ViewKind::VStack | ViewKind::HStack | ViewKind::Box => {
+            Some(AlignAnchor::from_keyword(prop_keyword(node, "align")))
+        }
+        _ => None,
+    };
+    let alignment_arg = frame_alignment
+        .filter(|anchor| !anchor.is_center())
+        .map(|anchor| format!(", alignment: {}", swift_alignment(anchor)));
+
     if is_root {
+        let alignment = alignment_arg.unwrap_or_default();
         let _ = writeln!(
             out,
-            "{pad}.frame(maxWidth: .infinity, maxHeight: .infinity)"
+            "{pad}.frame(maxWidth: .infinity, maxHeight: .infinity{alignment})"
         );
         return Ok(());
     }
@@ -1761,20 +1757,68 @@ fn emit_frame_modifier(
     };
 
     let mut frame_args = Vec::new();
-    if width_fill {
-        frame_args.push("maxWidth: .infinity".to_string());
-    } else if let Some(w) = width {
-        frame_args.push(format!("width: {w}"));
-    }
-    if height_fill {
-        frame_args.push("maxHeight: .infinity".to_string());
-    } else if let Some(h) = height {
-        frame_args.push(format!("height: {h}"));
+    let mixed_fill_and_fixed =
+        (width_fill || height_fill) && (width.is_some() || height.is_some());
+    if mixed_fill_and_fixed {
+        if width_fill {
+            frame_args.push("maxWidth: .infinity".to_string());
+        } else if let Some(w) = width {
+            frame_args.push(format!("minWidth: {w}"));
+            frame_args.push(format!("maxWidth: {w}"));
+        }
+        if height_fill {
+            frame_args.push("maxHeight: .infinity".to_string());
+        } else if let Some(h) = height {
+            frame_args.push(format!("minHeight: {h}"));
+            frame_args.push(format!("maxHeight: {h}"));
+        }
+    } else {
+        if width_fill {
+            frame_args.push("maxWidth: .infinity".to_string());
+        } else if let Some(w) = width {
+            frame_args.push(format!("width: {w}"));
+        }
+        if height_fill {
+            frame_args.push("maxHeight: .infinity".to_string());
+        } else if let Some(h) = height {
+            frame_args.push(format!("height: {h}"));
+        }
     }
     if !frame_args.is_empty() {
-        let _ = writeln!(out, "{pad}.frame({})", frame_args.join(", "));
+        let alignment = alignment_arg.unwrap_or_default();
+        let _ = writeln!(out, "{pad}.frame({}{alignment})", frame_args.join(", "));
     }
     Ok(())
+}
+
+fn swift_horizontal_alignment(align: AxisAlign) -> &'static str {
+    match align {
+        AxisAlign::Start => ".leading",
+        AxisAlign::Center => ".center",
+        AxisAlign::End => ".trailing",
+    }
+}
+
+fn swift_vertical_alignment(align: AxisAlign) -> &'static str {
+    match align {
+        AxisAlign::Start => ".top",
+        AxisAlign::Center => ".center",
+        AxisAlign::End => ".bottom",
+    }
+}
+
+fn swift_alignment(anchor: AlignAnchor) -> &'static str {
+    match (anchor.horizontal, anchor.vertical) {
+        (AxisAlign::Start, AxisAlign::Center) => ".leading",
+        (AxisAlign::End, AxisAlign::Center) => ".trailing",
+        (AxisAlign::Center, AxisAlign::Start) => ".top",
+        (AxisAlign::Center, AxisAlign::End) => ".bottom",
+        (AxisAlign::Start, AxisAlign::Start) => ".topLeading",
+        (AxisAlign::End, AxisAlign::Start) => ".topTrailing",
+        (AxisAlign::Start, AxisAlign::End) => ".bottomLeading",
+        (AxisAlign::End, AxisAlign::End) => ".bottomTrailing",
+        _ => ".center",
+    }
 }
 
 fn emit_color_prop(app: &App, val: &PropValue) -> Result<String, CompileError> {

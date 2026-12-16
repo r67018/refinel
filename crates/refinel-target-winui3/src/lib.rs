@@ -6,9 +6,9 @@ use refinel_core::ast::{
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
-    AnimationLoop, AnimationSpec, CompileError, CompiledBundle, TargetCompiler, TargetId,
-    capability_supported_on, infer_expr_type, is_builtin_pure_fn, stmt_contains_async_capability,
-    verify_app_for_target,
+    AlignAnchor, AnimationLoop, AnimationSpec, AxisAlign, CompileError, CompiledBundle,
+    TargetCompiler, TargetId, capability_supported_on, infer_expr_type, is_builtin_pure_fn,
+    stmt_contains_async_capability, verify_app_for_target,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -1393,11 +1393,10 @@ fn emit_xaml_node(
             }
             append_common_xaml_attrs(&mut attrs, ctx, node, &x_name, is_root, &state_set)?;
             if !is_root && !node.prop("width").is_some_and(|p| p.is_fill()) {
-                let h_align = match prop_keyword(node, "align") {
-                    Some("leading") => "Left",
-                    Some("trailing") => "Right",
-                    _ => "Center",
-                };
+                let h_align = winui_horizontal_alignment(AlignAnchor::from_keyword(
+                    prop_keyword(node, "align"),
+                )
+                .horizontal);
                 attrs.push(format!("HorizontalAlignment=\"{h_align}\""));
             }
 
@@ -1453,11 +1452,10 @@ fn emit_xaml_node(
             }
             append_common_xaml_attrs(&mut attrs, ctx, node, &x_name, is_root, &state_set)?;
             if !is_root && !node.prop("height").is_some_and(|p| p.is_fill()) {
-                let v_align = match prop_keyword(node, "align") {
-                    Some("top") => "Top",
-                    Some("bottom") => "Bottom",
-                    _ => "Center",
-                };
+                let v_align = winui_vertical_alignment(AlignAnchor::from_keyword(
+                    prop_keyword(node, "align"),
+                )
+                .vertical);
                 attrs.push(format!("VerticalAlignment=\"{v_align}\""));
             }
 
@@ -1491,17 +1489,9 @@ fn emit_xaml_node(
             }
             append_common_xaml_attrs(&mut attrs, ctx, node, &x_name, is_root, &state_set)?;
             if !is_root {
-                let (h_align, v_align) = match prop_keyword(node, "align") {
-                    Some("leading") => ("Left", "Center"),
-                    Some("trailing") => ("Right", "Center"),
-                    Some("top") => ("Center", "Top"),
-                    Some("bottom") => ("Center", "Bottom"),
-                    Some("top-leading") => ("Left", "Top"),
-                    Some("top-trailing") => ("Right", "Top"),
-                    Some("bottom-leading") => ("Left", "Bottom"),
-                    Some("bottom-trailing") => ("Right", "Bottom"),
-                    _ => ("Center", "Center"),
-                };
+                let anchor = AlignAnchor::from_keyword(prop_keyword(node, "align"));
+                let h_align = winui_horizontal_alignment(anchor.horizontal);
+                let v_align = winui_vertical_alignment(anchor.vertical);
                 if !node.prop("width").is_some_and(|p| p.is_fill()) {
                     attrs.push(format!("HorizontalAlignment=\"{h_align}\""));
                 }
@@ -2666,11 +2656,10 @@ fn emit_dynamic_node_into(
                 &emit_ctx,
             )?
             .unwrap_or_else(|| "0".to_string());
-            let h_align = match prop_keyword(node, "align") {
-                Some("leading") => "Left",
-                Some("trailing") => "Right",
-                _ => "Center",
-            };
+            let h_align = winui_horizontal_alignment(AlignAnchor::from_keyword(
+                prop_keyword(node, "align"),
+            )
+            .horizontal);
 
             let _ = writeln!(out, "{pad}var {var} = new StackPanel");
             let _ = writeln!(out, "{pad}{{");
@@ -2734,11 +2723,10 @@ fn emit_dynamic_node_into(
                 &emit_ctx,
             )?
             .unwrap_or_else(|| "0".to_string());
-            let v_align = match prop_keyword(node, "align") {
-                Some("top") => "Top",
-                Some("bottom") => "Bottom",
-                _ => "Center",
-            };
+            let v_align = winui_vertical_alignment(AlignAnchor::from_keyword(
+                prop_keyword(node, "align"),
+            )
+            .vertical);
 
             let _ = writeln!(out, "{pad}var {var} = new StackPanel");
             let _ = writeln!(out, "{pad}{{");
@@ -2792,17 +2780,9 @@ fn emit_dynamic_node_into(
                 &emit_ctx,
             )?
             .unwrap_or_else(|| "0".to_string());
-            let (h_align, v_align) = match prop_keyword(node, "align") {
-                Some("leading") => ("Left", "Center"),
-                Some("trailing") => ("Right", "Center"),
-                Some("top") => ("Center", "Top"),
-                Some("bottom") => ("Center", "Bottom"),
-                Some("top-leading") => ("Left", "Top"),
-                Some("top-trailing") => ("Right", "Top"),
-                Some("bottom-leading") => ("Left", "Bottom"),
-                Some("bottom-trailing") => ("Right", "Bottom"),
-                _ => ("Center", "Center"),
-            };
+            let anchor = AlignAnchor::from_keyword(prop_keyword(node, "align"));
+            let h_align = winui_horizontal_alignment(anchor.horizontal);
+            let v_align = winui_vertical_alignment(anchor.vertical);
 
             let _ = writeln!(out, "{pad}var {var} = new Grid");
             let _ = writeln!(out, "{pad}{{");
@@ -5065,6 +5045,22 @@ fn prop_keyword<'a>(node: &'a ViewNode, prop_name: &str) -> Option<&'a str> {
         PropValue::Literal(LiteralValue::Keyword(kw)) => Some(kw.as_str()),
         _ => None,
     })
+}
+
+fn winui_horizontal_alignment(align: AxisAlign) -> &'static str {
+    match align {
+        AxisAlign::Start => "Left",
+        AxisAlign::Center => "Center",
+        AxisAlign::End => "Right",
+    }
+}
+
+fn winui_vertical_alignment(align: AxisAlign) -> &'static str {
+    match align {
+        AxisAlign::Start => "Top",
+        AxisAlign::Center => "Center",
+        AxisAlign::End => "Bottom",
+    }
 }
 
 fn prop_icon(node: &ViewNode) -> Option<&str> {
