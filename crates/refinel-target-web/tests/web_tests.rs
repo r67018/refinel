@@ -9,6 +9,26 @@ use std::process::{Command, Stdio};
 
 const TASKS_EXAMPLE_RFL: &str = include_str!("../../../examples/tasks.rfl");
 
+const BORDER_RFL: &str = r##"(app BorderApp
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :stroke :light "#0F172A" :dark "#F8FAFC")
+    (space :thin 2)
+    (radius :md 10))
+  (screen Home
+    (state memo :string "")
+    (state items (list :int) [1 2])
+    (view
+      (vstack :id "root" :padding 16 :border 1 :border-color :color/stroke
+        (box :id "card" :border :space/thin :border-color :color/stroke :radius :radius/md :bg :color/surface
+          (text :id "label" :value "Framed" :border 2 :radius 6 :border-color "#FF0000"))
+        (button :id "ok" :label "OK" :border 1)
+        (text-field :id "memo" :bind memo :placeholder "Memo" :border :space/thin)
+        (for :id "rows" [item items]
+          (box :id "row" :border 2
+            (text :id "row_label" :value (str item) :border 1 :border-color "#00FF00")))))))
+"##;
+
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
     (use clipboard/copy))
@@ -1633,4 +1653,46 @@ fn stacks_map_two_dimensional_align_keywords_to_axes() {
     let panel = web_css_rule(css, "[data-refinel-id=\"panel\"]");
     assert_eq!(web_css_value(panel, "align-items"), "flex-end");
     assert_eq!(web_css_value(panel, "justify-content"), "flex-end");
+}
+
+#[test]
+fn compiles_borders_and_border_colors() {
+    let app = parse_app(BORDER_RFL).expect("parse");
+    let bundle = compile_web(&app).expect("compile");
+    let css = &bundle.files["styles.css"];
+
+    let root = web_css_rule(css, "[data-refinel-id=\"root\"]");
+    assert_eq!(
+        web_css_value(root, "border"),
+        "1px solid var(--refinel-color-stroke)"
+    );
+
+    let card = web_css_rule(css, "[data-refinel-id=\"card\"]");
+    assert_eq!(
+        web_css_value(card, "border"),
+        "var(--refinel-space-thin) solid var(--refinel-color-stroke)"
+    );
+
+    let label = web_css_rule(css, "[data-refinel-id=\"label\"]");
+    assert_eq!(web_css_value(label, "border"), "2px solid #FF0000");
+
+    let ok = web_css_rule(css, "[data-refinel-id=\"ok\"]");
+    assert_eq!(
+        web_css_value(ok, "border"),
+        "1px solid var(--refinel-default-text)"
+    );
+
+    let memo = web_css_rule(css, "[data-refinel-id=\"memo\"]");
+    assert_eq!(
+        web_css_value(memo, "border"),
+        "var(--refinel-space-thin) solid var(--refinel-default-text)"
+    );
+
+    let row = web_css_rule(css, ".refinel-node-row");
+    assert_eq!(
+        web_css_value(row, "border"),
+        "2px solid var(--refinel-default-text)"
+    );
+    let row_label = web_css_rule(css, ".refinel-node-row_label");
+    assert_eq!(web_css_value(row_label, "border"), "1px solid #00FF00");
 }

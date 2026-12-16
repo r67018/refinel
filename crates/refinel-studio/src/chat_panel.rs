@@ -1415,6 +1415,8 @@ fn humanize_prop_token(token: &str) -> String {
         "weight" => "ウェイト".to_string(),
         "color" => "文字色".to_string(),
         "bg" => "背景色".to_string(),
+        "border" => "外枠".to_string(),
+        "border-color" => "外枠の色".to_string(),
         "padding" => "パディング".to_string(),
         "margin" => "マージン".to_string(),
         "gap" => "要素間隔".to_string(),

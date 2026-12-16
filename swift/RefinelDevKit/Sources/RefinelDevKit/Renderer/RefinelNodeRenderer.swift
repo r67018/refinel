@@ -354,6 +354,8 @@ public struct RefinelNodeRenderer: View {
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"])
+            let borderVal = numberValue(props["border"])
+            let borderColor = colorValue(props["border-color"])
 
             let baseText = Group {
                 if let iconName {
@@ -396,6 +398,8 @@ public struct RefinelNodeRenderer: View {
                 height: heightVal,
                 bg: bgColor,
                 radius: radiusVal,
+                borderWidth: borderVal,
+                borderColor: borderColor,
                 isRoot: isRoot
             )
             .refinelEditSelection(
@@ -426,6 +430,8 @@ public struct RefinelNodeRenderer: View {
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"]) ?? 0
+            let borderVal = numberValue(props["border"])
+            let borderColor = colorValue(props["border-color"])
             let action = actionValue(props["on-tap"])
 
             Button {
@@ -449,7 +455,9 @@ public struct RefinelNodeRenderer: View {
                     width: widthVal,
                     height: heightVal,
                     bgColor: bgColor,
-                    radius: radiusVal
+                    radius: radiusVal,
+                    borderWidth: borderVal,
+                    borderColor: borderColor
                 )
             }
             .buttonStyle(.plain)
@@ -473,6 +481,8 @@ public struct RefinelNodeRenderer: View {
             let heightVal = numberValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"])
+            let borderVal = numberValue(props["border"])
+            let borderColor = colorValue(props["border-color"])
             let submitAction = actionValue(props["on-submit"])
 
             RefinelTextFieldView(
@@ -489,6 +499,8 @@ public struct RefinelNodeRenderer: View {
                 height: heightVal,
                 bgColor: bgColor,
                 radius: radiusVal,
+                borderWidth: borderVal,
+                borderColor: borderColor,
                 isRoot: isRoot,
                 isEditMode: isEditModeActive,
                 isSelected: isSelected,
@@ -565,6 +577,8 @@ public struct RefinelNodeRenderer: View {
         let heightVal = numberValue(props["height"])
         let bgColor = colorValue(props["bg"])
         let radiusVal = numberValue(props["radius"]) ?? 0
+        let borderWidth = numberValue(props["border"]) ?? 0
+        let borderColor = colorValue(props["border-color"]) ?? Color.primary
 
         let padded = content.padding(paddingVal)
         let framed = applyContainerFrame(
@@ -582,11 +596,21 @@ public struct RefinelNodeRenderer: View {
                 backgrounded
             }
         }
-        let spaced = Group {
-            if marginVal > 0 {
-                decorated.padding(marginVal)
+        let bordered = Group {
+            if borderWidth > 0 {
+                decorated.overlay(
+                    RoundedRectangle(cornerRadius: radiusVal, style: .continuous)
+                        .strokeBorder(borderColor, lineWidth: borderWidth)
+                )
             } else {
                 decorated
+            }
+        }
+        let spaced = Group {
+            if marginVal > 0 {
+                bordered.padding(marginVal)
+            } else {
+                bordered
             }
         }
 
@@ -629,6 +653,8 @@ public struct RefinelNodeRenderer: View {
         height: CGFloat?,
         bg: Color?,
         radius: CGFloat?,
+        borderWidth: CGFloat?,
+        borderColor: Color?,
         isRoot: Bool
     ) -> some View {
         let step1 = Group {
@@ -661,10 +687,20 @@ public struct RefinelNodeRenderer: View {
                 step3
             }
         }
+        let bordered = Group {
+            if let borderWidth, borderWidth > 0 {
+                clipped.overlay(
+                    RoundedRectangle(cornerRadius: radius ?? 0, style: .continuous)
+                        .strokeBorder(borderColor ?? Color.primary, lineWidth: borderWidth)
+                )
+            } else {
+                clipped
+            }
+        }
         if let margin, margin > 0 {
-            clipped.padding(margin)
+            bordered.padding(margin)
         } else {
-            clipped
+            bordered
         }
     }
 
@@ -679,7 +715,9 @@ public struct RefinelNodeRenderer: View {
         width: CGFloat?,
         height: CGFloat?,
         bgColor: Color?,
-        radius: CGFloat
+        radius: CGFloat,
+        borderWidth: CGFloat?,
+        borderColor: Color?
     ) -> some View {
         let base = Group {
             if let iconName {
@@ -727,9 +765,19 @@ public struct RefinelNodeRenderer: View {
             }
         }
 
-        framed
+        let styled = framed
             .background(bgColor ?? Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        Group {
+            if let borderWidth, borderWidth > 0 {
+                styled.overlay(
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .strokeBorder(borderColor ?? Color.primary, lineWidth: borderWidth)
+                )
+            } else {
+                styled
+            }
+        }
             .padding(margin ?? 0)
             .refinelEditSelection(
                 nodeID: node.id,
@@ -865,6 +913,8 @@ private struct RefinelTextFieldView: View {
     let height: CGFloat?
     let bgColor: Color?
     let radius: CGFloat?
+    let borderWidth: CGFloat?
+    let borderColor: Color?
     let isRoot: Bool
     let isEditMode: Bool
     let isSelected: Bool
@@ -890,6 +940,8 @@ private struct RefinelTextFieldView: View {
         height: CGFloat?,
         bgColor: Color?,
         radius: CGFloat?,
+        borderWidth: CGFloat?,
+        borderColor: Color?,
         isRoot: Bool,
         isEditMode: Bool,
         isSelected: Bool,
@@ -910,6 +962,8 @@ private struct RefinelTextFieldView: View {
         self.height = height
         self.bgColor = bgColor
         self.radius = radius
+        self.borderWidth = borderWidth
+        self.borderColor = borderColor
         self.isRoot = isRoot
         self.isEditMode = isEditMode
         self.isSelected = isSelected
@@ -988,11 +1042,21 @@ private struct RefinelTextFieldView: View {
                 backgrounded
             }
         }
-        let spaced = Group {
-            if let margin, margin > 0 {
-                clipped.padding(margin)
+        let bordered = Group {
+            if let borderWidth, borderWidth > 0 {
+                clipped.overlay(
+                    RoundedRectangle(cornerRadius: radius ?? 0, style: .continuous)
+                        .strokeBorder(borderColor ?? Color.primary, lineWidth: borderWidth)
+                )
             } else {
                 clipped
+            }
+        }
+        let spaced = Group {
+            if let margin, margin > 0 {
+                bordered.padding(margin)
+            } else {
+                bordered
             }
         }
 

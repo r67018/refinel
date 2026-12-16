@@ -317,8 +317,10 @@ impl InspectorCategory {
 
     pub fn for_prop(kind: &str, prop_name: &str) -> Self {
         match prop_name {
-            "color" | "bg" => Self::Color,
-            "radius" | "width" | "height" | "padding" | "margin" | "gap" => Self::Layout,
+            "color" | "bg" | "border-color" => Self::Color,
+            "radius" | "border" | "width" | "height" | "padding" | "margin" | "gap" => {
+                Self::Layout
+            }
             "animate" | "duration" | "delay" | "loop" | "easing" | "keyframes" => Self::Motion,
             "align" => {
                 if matches!(kind, "text" | "text-field") {
@@ -1836,7 +1838,7 @@ fn render_literal_editor(
             card_inner_w,
             callbacks,
         ),
-        "bg" | "color" => render_literal_color_editor(
+        "bg" | "color" | "border-color" => render_literal_color_editor(
             node,
             prop_name,
             effective,
@@ -1912,7 +1914,7 @@ fn render_literal_editor(
             inputs,
             callbacks,
         ),
-        "size" | "padding" | "margin" | "gap" | "radius" => {
+        "size" | "padding" | "margin" | "gap" | "radius" | "border" => {
             render_numeric_editor(
                 node,
                 prop_name,
@@ -5216,7 +5218,7 @@ pub fn collect_inspector_input_specs(
                         });
                     }
                 }
-                "size" | "padding" | "margin" | "gap" | "radius" => {
+                "size" | "padding" | "margin" | "gap" | "radius" | "border" => {
                     let val_str = match &effective {
                         ResolvedPropValue::Number { value } => format_number(*value),
                         _ => "0".to_string(),
@@ -5237,7 +5239,7 @@ pub fn collect_inspector_input_specs(
                         max_lines: 1,
                     });
                 }
-                "bg" | "color" => {
+                "bg" | "color" | "border-color" => {
                     let pk = format!("lit_color:{}:{}", spec_node_id, slot.name);
                     if ui_state.expanded_color_pickers.contains(&pk) {
                         let hex = extract_hex(&effective, is_dark)
@@ -5396,7 +5398,7 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
                 0.0
             },
         },
-        "margin" | "gap" | "radius" | "width" | "height" => {
+        "margin" | "gap" | "radius" | "border" | "width" | "height" => {
             ResolvedPropValue::Number { value: 0.0 }
         }
         "align" => ResolvedPropValue::Keyword {
@@ -5428,6 +5430,10 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
             light: "#F1F5F9".to_string(),
             dark: "#1E293B".to_string(),
         },
+        "border-color" => ResolvedPropValue::Color {
+            light: "#0F172A".to_string(),
+            dark: "#F8FAFC".to_string(),
+        },
         _ => ResolvedPropValue::String {
             value: String::new(),
         },
@@ -5441,16 +5447,18 @@ fn standard_category_props(kind: &str, category: InspectorCategory) -> &'static 
         ("text-field", InspectorCategory::Text) => {
             &["placeholder", "font", "weight", "size", "align"]
         }
-        ("text" | "button" | "text-field", InspectorCategory::Color) => &["color", "bg"],
-        ("vstack" | "hstack" | "box", InspectorCategory::Color) => &["bg"],
+        ("text" | "button" | "text-field", InspectorCategory::Color) => {
+            &["color", "bg", "border-color"]
+        }
+        ("vstack" | "hstack" | "box", InspectorCategory::Color) => &["bg", "border-color"],
         ("vstack" | "hstack", InspectorCategory::Layout) => &[
-            "gap", "padding", "margin", "align", "radius", "width", "height",
+            "gap", "padding", "margin", "align", "radius", "border", "width", "height",
         ],
         ("box", InspectorCategory::Layout) => {
-            &["padding", "margin", "align", "radius", "width", "height"]
+            &["padding", "margin", "align", "radius", "border", "width", "height"]
         }
         ("text" | "button" | "text-field", InspectorCategory::Layout) => {
-            &["padding", "margin", "radius", "width", "height"]
+            &["padding", "margin", "radius", "border", "width", "height"]
         }
         (
             "vstack" | "hstack" | "box" | "text" | "button" | "text-field",
@@ -5569,6 +5577,8 @@ fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "size" => "文字サイズ",
         "color" => "文字色",
         "bg" => "背景色",
+        "border" => "外枠",
+        "border-color" => "外枠の色",
         "icon" => "アイコン",
         "padding" => "パディング",
         "margin" => "マージン",
@@ -5637,6 +5647,7 @@ fn slider_range(prop_name: &str) -> (f64, f64) {
         "size" => (8.0, 72.0),
         "padding" | "margin" | "gap" => (0.0, 64.0),
         "radius" => (0.0, 40.0),
+        "border" => (0.0, 24.0),
         "width" | "height" => (0.0, 400.0),
         "duration" => (50.0, 5000.0),
         "delay" => (0.0, 3000.0),
@@ -5646,8 +5657,10 @@ fn slider_range(prop_name: &str) -> (f64, f64) {
 
 fn suggested_token_category(prop_name: &str, tokens: &TokensSnapshot) -> Option<TokenCategory> {
     match prop_name {
-        "bg" | "color" if !tokens.colors.is_empty() => Some(TokenCategory::Color),
-        "padding" | "margin" | "gap" if !tokens.spaces.is_empty() => Some(TokenCategory::Space),
+        "bg" | "color" | "border-color" if !tokens.colors.is_empty() => Some(TokenCategory::Color),
+        "padding" | "margin" | "gap" | "border" if !tokens.spaces.is_empty() => {
+            Some(TokenCategory::Space)
+        }
         "radius" if !tokens.radii.is_empty() => Some(TokenCategory::Radius),
         _ => None,
     }
@@ -5732,7 +5745,7 @@ mod tests {
                 .iter()
                 .map(|s| s.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["color", "bg"]
+            vec!["color", "bg", "border-color"]
         );
         assert!(color_slots.iter().all(|s| s.prop.is_none()));
 
@@ -5742,8 +5755,79 @@ mod tests {
                 .iter()
                 .map(|s| s.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["padding", "margin", "radius", "width", "height"]
+            vec!["padding", "margin", "radius", "border", "width", "height"]
         );
+    }
+
+    #[test]
+    fn border_properties_expose_numeric_and_color_editors() {
+        assert_eq!(
+            InspectorCategory::for_prop("box", "border"),
+            InspectorCategory::Layout
+        );
+        assert_eq!(
+            InspectorCategory::for_prop("box", "border-color"),
+            InspectorCategory::Color
+        );
+
+        let node = sample_node(
+            "box",
+            vec![
+                ResolvedProp {
+                    name: "border".to_string(),
+                    value: ResolvedPropValue::Number { value: 2.0 },
+                    provenance: PropProvenance::Literal {
+                        source: "2".to_string(),
+                    },
+                },
+                ResolvedProp {
+                    name: "border-color".to_string(),
+                    value: ResolvedPropValue::Color {
+                        light: "#EF4444".to_string(),
+                        dark: "#F87171".to_string(),
+                    },
+                    provenance: PropProvenance::Literal {
+                        source: "\"#EF4444\"".to_string(),
+                    },
+                },
+            ],
+        );
+        let mut client = StudioClientState::new("ws://localhost:0/ws".to_string(), true);
+        client.snapshot = Some(refinel_core::RuntimeSnapshot {
+            app_name: "Test".to_string(),
+            screen: "Home".to_string(),
+            tokens: TokensSnapshot {
+                colors: Vec::new(),
+                spaces: Vec::new(),
+                radii: Vec::new(),
+                styles: Vec::new(),
+                usage_counts: std::collections::BTreeMap::new(),
+            },
+            capabilities: Vec::new(),
+            state: std::collections::BTreeMap::new(),
+            tree: node,
+            revision: 1,
+        });
+        client.selected_node_id = Some("sample_box".to_string());
+
+        let mut ui = InspectorUiState::default();
+        ui.set_category(InspectorCategory::Layout);
+        let layout_specs = collect_inspector_input_specs(&client, &ui, false);
+        let border_spec = layout_specs
+            .iter()
+            .find(|s| s.key == "num:sample_box:border")
+            .expect("border numeric input spec");
+        assert_eq!(border_spec.initial_value, "2");
+        assert!(border_spec.monospace);
+
+        ui.set_category(InspectorCategory::Color);
+        ui.expand_color_picker("lit_color:sample_box:border-color");
+        let color_specs = collect_inspector_input_specs(&client, &ui, false);
+        let color_spec = color_specs
+            .iter()
+            .find(|s| s.key == "hex:lit_color:sample_box:border-color")
+            .expect("border color hex input spec");
+        assert_eq!(color_spec.initial_value, "#EF4444");
     }
 
     #[test]
@@ -6221,7 +6305,7 @@ mod tests {
                 .collect();
         assert_eq!(
             root_slot_names,
-            vec!["gap", "padding", "margin", "align", "radius"]
+            vec!["gap", "padding", "margin", "align", "radius", "border"]
         );
 
         let root_specs = collect_inspector_input_specs(&client, &ui, false);

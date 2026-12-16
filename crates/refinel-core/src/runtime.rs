@@ -1196,7 +1196,7 @@ fn resolve_prop(
     env: &BTreeMap<String, RuntimeValue>,
     state: &BTreeMap<String, RuntimeValue>,
 ) -> Result<ResolvedProp, RuntimeError> {
-    let is_color_prop = matches!(prop.name.as_str(), "bg" | "color");
+    let is_color_prop = matches!(prop.name.as_str(), "bg" | "color" | "border-color");
 
     let (value, provenance) = match &prop.value {
         PropValue::Literal(lit) => {

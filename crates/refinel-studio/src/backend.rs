@@ -1349,7 +1349,7 @@ fn is_boxed_list_item(node: &RenderNode) -> bool {
     node.props.iter().any(|prop| {
         matches!(
             prop.name.as_str(),
-            "bg" | "radius" | "width" | "height" | "padding"
+            "bg" | "border" | "border-color" | "radius" | "width" | "height" | "padding"
         )
     })
 }

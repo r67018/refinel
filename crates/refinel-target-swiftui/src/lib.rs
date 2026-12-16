@@ -1328,13 +1328,17 @@ fn emit_view_node(
                 let bg_val = emit_color_prop(app, &bg.value)?;
                 let _ = writeln!(out, "{pad}    .background({bg_val})");
             }
-            if let Some(rad) = node.prop("radius") {
-                let rad_val = emit_dimension_prop(ctx, &rad.value, env)?;
+            let rad_val = match node.prop("radius") {
+                Some(rad) => emit_dimension_prop(ctx, &rad.value, env)?,
+                None => "0".to_string(),
+            };
+            if node.prop("radius").is_some() {
                 let _ = writeln!(
                     out,
                     "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
                 );
             }
+            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), &rad_val)?;
             if let Some(m) = node.prop("margin") {
                 let m_val = emit_dimension_prop(ctx, &m.value, env)?;
                 let _ = writeln!(out, "{pad}    .padding({m_val})");
@@ -1450,6 +1454,7 @@ fn emit_view_node(
                 out,
                 "{mod_pad}.clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
             );
+            emit_border_overlay(out, ctx, node, env, &mod_pad, &rad_val)?;
             if let Some(m) = node.prop("margin") {
                 let m_val = emit_dimension_prop(ctx, &m.value, env)?;
                 let _ = writeln!(out, "{mod_pad}.padding({m_val})");
@@ -1523,6 +1528,7 @@ fn emit_view_node(
                 out,
                 "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
             );
+            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), &rad_val)?;
             if let Some(m) = node.prop("margin") {
                 let m_val = emit_dimension_prop(ctx, &m.value, env)?;
                 let _ = writeln!(out, "{pad}    .padding({m_val})");
@@ -1697,18 +1703,45 @@ fn emit_container_modifiers(
         let _ = writeln!(out, "{pad}.background({bg_val})");
     }
 
-    if let Some(rad) = node.prop("radius") {
-        let rad_val = emit_dimension_prop(ctx, &rad.value, env)?;
+    let rad_val = match node.prop("radius") {
+        Some(rad) => emit_dimension_prop(ctx, &rad.value, env)?,
+        None => "0".to_string(),
+    };
+    if node.prop("radius").is_some() {
         let _ = writeln!(
             out,
             "{pad}.clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
         );
     }
+    emit_border_overlay(out, ctx, node, env, pad, &rad_val)?;
     if let Some(m) = node.prop("margin") {
         let m_val = emit_dimension_prop(ctx, &m.value, env)?;
         let _ = writeln!(out, "{pad}.padding({m_val})");
     }
 
+    Ok(())
+}
+
+fn emit_border_overlay(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+    radius_expr: &str,
+) -> Result<(), CompileError> {
+    let Some(border) = node.prop("border") else {
+        return Ok(());
+    };
+    let width = emit_dimension_prop(ctx, &border.value, env)?;
+    let color = match node.prop("border-color") {
+        Some(c) => emit_color_prop(ctx.app, &c.value)?,
+        None => ".primary".to_string(),
+    };
+    let _ = writeln!(
+        out,
+        "{pad}.overlay(RoundedRectangle(cornerRadius: {radius_expr}, style: .continuous).strokeBorder({color}, lineWidth: {width}))"
+    );
     Ok(())
 }
 

@@ -1,6 +1,26 @@
 use refinel_core::{CompileError, TargetCompiler, TargetId, parse_app};
 use refinel_target_gtk4::{Gtk4Compiler, compile_gtk4};
 
+const BORDER_RFL: &str = r##"(app BorderApp
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :stroke :light "#0F172A" :dark "#F8FAFC")
+    (space :thin 2)
+    (radius :md 10))
+  (screen Home
+    (state memo :string "")
+    (state items (list :int) [1 2])
+    (view
+      (vstack :id "root" :padding 16 :border 1 :border-color :color/stroke
+        (box :id "card" :border :space/thin :border-color :color/stroke :radius :radius/md :bg :color/surface
+          (text :id "label" :value "Framed" :border 2 :radius 6 :border-color "#FF0000"))
+        (button :id "ok" :label "OK" :border 1)
+        (text-field :id "memo" :bind memo :placeholder "Memo" :border :space/thin)
+        (for :id "rows" [item items]
+          (box :id "row" :border 2
+            (text :id "row_label" :value (str item) :border 1 :border-color "#00FF00")))))))
+"##;
+
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
     (use clipboard/copy))
@@ -1701,4 +1721,29 @@ fn named_styles_apply_to_gtk4_views() {
     assert!(css.contains("font-size: 12px"));
     assert!(css.contains("font-size: 18px"));
     assert!(css.contains("font-family: \"Georgia\", sans-serif"));
+}
+
+#[test]
+fn compiles_borders_and_border_colors() {
+    let app = parse_app(BORDER_RFL).expect("parse");
+    let bundle = compile_gtk4(&app).expect("compile");
+    let css = &bundle.files["style.css"];
+
+    assert!(css.contains("@define-color refinel_default_border #0F172A;"));
+    assert!(css.contains("@define-color refinel_default_border #F8FAFC;"));
+    assert!(css.contains(".refinel-node-root {"));
+    assert!(css.contains("border: 1px solid @refinel_color_stroke;"));
+    assert!(css.contains(".refinel-node-card {"));
+    assert!(css.contains("border: 2px solid @refinel_color_stroke;"));
+    assert!(css.contains(".refinel-node-label {"));
+    assert!(css.contains("border: 2px solid #FF0000;"));
+    assert!(css.contains(".refinel-node-ok {"));
+    assert!(css.contains("border: 1px solid @refinel_default_border;"));
+    assert!(css.contains(".refinel-node-memo {"));
+    let memo_rule = gtk_css_rule(css, ".refinel-node-memo");
+    assert!(memo_rule.contains("border: 2px solid @refinel_default_border;"));
+    assert!(css.contains(".refinel-node-row {"));
+    assert!(css.contains("border: 2px solid @refinel_default_border;"));
+    assert!(css.contains(".refinel-node-row-label {"));
+    assert!(css.contains("border: 1px solid #00FF00;"));
 }

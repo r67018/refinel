@@ -5,6 +5,26 @@ use std::process::Command;
 
 const TASKS_EXAMPLE_RFL: &str = include_str!("../../../examples/tasks.rfl");
 
+const BORDER_RFL: &str = r##"(app BorderApp
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :stroke :light "#0F172A" :dark "#F8FAFC")
+    (space :thin 2)
+    (radius :md 10))
+  (screen Home
+    (state memo :string "")
+    (state items (list :int) [1 2])
+    (view
+      (vstack :id "root" :padding 16 :border 1 :border-color :color/stroke
+        (box :id "card" :border :space/thin :border-color :color/stroke :radius :radius/md :bg :color/surface
+          (text :id "label" :value "Framed" :border 2 :radius 6 :border-color "#FF0000"))
+        (button :id "ok" :label "OK" :border 1)
+        (text-field :id "memo" :bind memo :placeholder "Memo" :border :space/thin)
+        (for :id "rows" [item items]
+          (box :id "row" :border 2
+            (text :id "row_label" :value (str item) :border 1 :border-color "#00FF00")))))))
+"##;
+
 const COUNTER_RFL: &str = r##"(app CounterApp
   (capabilities
     (use clipboard/copy))
@@ -951,4 +971,26 @@ fn named_styles_apply_to_swiftui_views() {
     let swift = &bundle.files["HomeView.swift"];
     assert!(swift.contains("Font.custom(\"Georgia\", size: 12)"));
     assert!(swift.contains("Font.custom(\"Georgia\", size: 18)"));
+}
+
+#[test]
+fn compiles_borders_and_border_colors() {
+    let app = parse_app(BORDER_RFL).expect("parse");
+    let bundle = compile_swiftui(&app).expect("compile");
+    let home = &bundle.files["HomeView.swift"];
+    assert!(home.contains(
+        ".overlay(RoundedRectangle(cornerRadius: 0, style: .continuous).strokeBorder(RefinelTokens.colorStroke, lineWidth: 1))"
+    ));
+    assert!(home.contains(
+        ".overlay(RoundedRectangle(cornerRadius: RefinelTokens.radiusMd, style: .continuous).strokeBorder(RefinelTokens.colorStroke, lineWidth: RefinelTokens.spaceThin))"
+    ));
+    assert!(home.contains(
+        ".overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(RefinelTokens.hexColor(\"#FF0000\"), lineWidth: 2))"
+    ));
+    assert!(home.contains(
+        ".overlay(RoundedRectangle(cornerRadius: 0, style: .continuous).strokeBorder(.primary, lineWidth: 1))"
+    ));
+    assert!(home.contains(
+        ".overlay(RoundedRectangle(cornerRadius: 0, style: .continuous).strokeBorder(RefinelTokens.hexColor(\"#00FF00\"), lineWidth: 1))"
+    ));
 }

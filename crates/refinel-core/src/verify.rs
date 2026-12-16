@@ -834,7 +834,7 @@ impl<'a> Verifier<'a> {
             return;
         }
         match prop.name.as_str() {
-            "color" | "bg" => match &prop.value {
+            "color" | "bg" | "border-color" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
                         self.error(
@@ -878,7 +878,7 @@ impl<'a> Verifier<'a> {
                     prop.value_span,
                 ),
             },
-            "gap" | "padding" | "margin" | "width" | "height" | "radius" | "size" => {
+            "gap" | "padding" | "margin" | "width" | "height" | "radius" | "border" | "size" => {
                 let is_radius = prop.name == "radius";
                 let strictly_positive = prop.name == "size";
                 let expected_name = if is_radius { "radius" } else { "space" };
@@ -4456,7 +4456,7 @@ impl<'a> Verifier<'a> {
             "duration" | "delay" => {
                 self.verify_animation_number_prop(prop, env, pure_ctx);
             }
-            "color" | "bg" => match &prop.value {
+            "color" | "bg" | "border-color" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
                         self.error(
@@ -4502,7 +4502,7 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "gap" | "padding" | "margin" => {
+            "gap" | "padding" | "margin" | "border" => {
                 self.verify_dimension_prop(
                     prop,
                     TokenCategory::Space,
@@ -5160,6 +5160,8 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "padding"
                     | "margin"
                     | "bg"
+                    | "border"
+                    | "border-color"
                     | "radius"
                     | "align"
                     | "width"
@@ -5179,6 +5181,8 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                 "padding"
                     | "margin"
                     | "bg"
+                    | "border"
+                    | "border-color"
                     | "radius"
                     | "align"
                     | "width"
@@ -5202,6 +5206,8 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "font"
                     | "color"
                     | "bg"
+                    | "border"
+                    | "border-color"
                     | "padding"
                     | "margin"
                     | "radius"
@@ -5228,6 +5234,8 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "font"
                     | "color"
                     | "bg"
+                    | "border"
+                    | "border-color"
                     | "padding"
                     | "margin"
                     | "radius"
@@ -5253,6 +5261,8 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "size"
                     | "color"
                     | "bg"
+                    | "border"
+                    | "border-color"
                     | "padding"
                     | "margin"
                     | "radius"
@@ -5279,6 +5289,8 @@ fn is_styleable_prop(prop: &str) -> bool {
             | "padding"
             | "margin"
             | "bg"
+            | "border"
+            | "border-color"
             | "radius"
             | "align"
             | "width"

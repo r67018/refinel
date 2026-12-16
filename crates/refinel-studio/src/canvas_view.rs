@@ -1798,6 +1798,7 @@ fn render_node_inner(
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1845,6 +1846,7 @@ fn render_node_inner(
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1889,6 +1891,7 @@ fn render_node_inner(
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1948,6 +1951,7 @@ fn render_node_inner(
                 .text_color(fg);
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             if inline_edit.is_some() && !is_root && number_val(props.get("width")).is_none() {
                 d = d.min_w(px((size_pt * 2.5).max(64.0)));
             }
@@ -2039,6 +2043,7 @@ fn render_node_inner(
                 };
                 d = d.bg(base_bg).hover(move |s| s.bg(hover_bg));
             }
+            d = apply_border(d, &props, theme);
             if is_root {
                 d = d.w_full().min_h_full().flex_shrink_0();
             } else {
@@ -2202,6 +2207,7 @@ fn render_node_inner(
             if let Some(fill_bg) = bg {
                 d = d.bg(fill_bg);
             }
+            d = apply_border(d, &props, theme);
 
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
@@ -2582,6 +2588,19 @@ fn apply_size_and_bg(
     }
     if let Some(bg) = color_val(props.get("bg"), theme) {
         d = d.bg(bg);
+    }
+    d
+}
+
+fn apply_border(
+    mut d: gpui::Stateful<gpui::Div>,
+    props: &HashMap<String, ResolvedPropValue>,
+    theme: &ResolvedTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let width = number_val(props.get("border")).unwrap_or(0.0);
+    if width > 0.0 {
+        let color = color_val(props.get("border-color"), theme).unwrap_or(theme.text_primary);
+        d = d.border(px(width)).border_color(color);
     }
     d
 }
