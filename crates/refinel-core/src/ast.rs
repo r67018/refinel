@@ -966,6 +966,17 @@ pub struct PropEntry {
     pub style_origin: Option<String>,
 }
 
+impl PropEntry {
+    /// Returns true when this property uses the `:fill` keyword (fills the parent on that axis).
+    pub fn is_fill(&self) -> bool {
+        matches!(
+            &self.value,
+            PropValue::Literal(LiteralValue::Keyword(kw))
+                if kw.trim().trim_start_matches(':').eq_ignore_ascii_case("fill")
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForLoop {
     pub item_name: String,

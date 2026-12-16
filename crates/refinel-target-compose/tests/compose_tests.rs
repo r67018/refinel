@@ -486,6 +486,40 @@ fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
 }
 
 #[test]
+fn compile_compose_maps_fill_to_scope_weight_and_parent_axis_fill() {
+    let source = r##"
+(app FillApp
+  (screen Home
+    (view
+      (vstack :id "root" :width :fill :height :fill
+        (box :id "v_fill" :width :fill)
+        (box :id "v_grow" :height :fill)
+        (hstack :id "row"
+          (box :id "h_grow" :width :fill)
+          (box :id "h_fill" :height :fill))
+        (box :id "panel"
+          (box :id "grid_fill" :width :fill :height :fill))))))
+"##;
+
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_compose(&app).expect("compile_compose succeeds");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(screen.contains("Modifier.fillMaxSize().padding(0.dp).testTag(\"root\")"));
+    assert!(screen.contains("Modifier.fillMaxWidth().padding(0.dp).testTag(\"v_fill\")"));
+    assert!(screen.contains("Modifier.weight(1f).padding(0.dp).testTag(\"v_grow\")"));
+    assert!(screen.contains("Modifier.weight(1f).padding(0.dp).testTag(\"h_grow\")"));
+    assert!(screen.contains("Modifier.fillMaxHeight().padding(0.dp).testTag(\"h_fill\")"));
+    assert!(
+        screen.contains(
+            "Modifier.fillMaxWidth().fillMaxHeight().padding(0.dp).testTag(\"grid_fill\")"
+        )
+    );
+    assert!(!screen.contains("width(:fill"));
+    assert!(!screen.contains(".width(:fill)"));
+}
+
+#[test]
 fn text_field_on_submit_emits_compose_keyboard_actions() {
     let source = r##"
 (app SubmitApp

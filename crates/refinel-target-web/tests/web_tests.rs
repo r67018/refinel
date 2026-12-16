@@ -1020,6 +1020,56 @@ fn compile_web_ignores_root_width_and_height_and_fills_viewport() {
 }
 
 #[test]
+fn compile_web_maps_fill_to_stack_axis_and_grid_stretch() {
+    let source = r##"
+(app FillApp
+  (screen Home
+    (view
+      (vstack :id "root" :width :fill :height :fill
+        (box :id "v_fill" :width :fill)
+        (box :id "v_grow" :height :fill)
+        (hstack :id "row"
+          (box :id "h_grow" :width :fill)
+          (box :id "h_fill" :height :fill))
+        (box :id "panel"
+          (box :id "grid_fill" :width :fill :height :fill))))))
+"##;
+    let app = parse_app(source).expect("app parses");
+    let bundle = compile_web(&app).expect("compile_web succeeds");
+    let css = &bundle.files["styles.css"];
+
+    let root_rule = web_css_rule(css, "[data-refinel-id=\"root\"]");
+    assert!(root_rule.contains("min-height: 100vh;"));
+    assert!(root_rule.contains("width: 100%;"));
+    assert!(!root_rule.contains("flex-grow: 1;"));
+
+    let v_fill = web_css_rule(css, "[data-refinel-id=\"v_fill\"]");
+    assert_eq!(web_css_value(v_fill, "width"), "100%");
+    assert!(!v_fill.contains("flex-grow"));
+
+    let v_grow = web_css_rule(css, "[data-refinel-id=\"v_grow\"]");
+    assert_eq!(web_css_value(v_grow, "flex-grow"), "1");
+    assert_eq!(web_css_value(v_grow, "flex-basis"), "0");
+    assert_eq!(web_css_value(v_grow, "min-height"), "0");
+    assert!(!v_grow.contains("height: 100%"));
+
+    let h_grow = web_css_rule(css, "[data-refinel-id=\"h_grow\"]");
+    assert_eq!(web_css_value(h_grow, "flex-grow"), "1");
+    assert_eq!(web_css_value(h_grow, "flex-basis"), "0");
+    assert_eq!(web_css_value(h_grow, "min-width"), "0");
+    assert!(!h_grow.contains("width: 100%"));
+
+    let h_fill = web_css_rule(css, "[data-refinel-id=\"h_fill\"]");
+    assert_eq!(web_css_value(h_fill, "height"), "100%");
+
+    let grid_fill = web_css_rule(css, "[data-refinel-id=\"grid_fill\"]");
+    assert_eq!(web_css_value(grid_fill, "width"), "100%");
+    assert_eq!(web_css_value(grid_fill, "height"), "100%");
+    assert_eq!(web_css_value(grid_fill, "justify-self"), "stretch");
+    assert_eq!(web_css_value(grid_fill, "align-self"), "stretch");
+}
+
+#[test]
 fn compile_web_wires_text_field_on_submit_enter_listener() {
     let source = r##"
 (app SubmitApp

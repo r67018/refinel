@@ -98,6 +98,7 @@ pub struct TextInputStyle {
     pub masked: bool,
     pub multiline: bool,
     pub max_lines: usize,
+    pub line_height: Option<f32>,
     pub intrinsic_content_width: Option<f32>,
 }
 
@@ -119,6 +120,7 @@ impl Default for TextInputStyle {
             masked: false,
             multiline: false,
             max_lines: 1,
+            line_height: None,
             intrinsic_content_width: None,
         }
     }
@@ -210,6 +212,16 @@ impl StudioTextInput {
         } else {
             self.scroll_follow_caret = true;
         }
+        cx.notify();
+    }
+
+    /// Selects the entire content so typing immediately replaces the current text.
+    pub fn select_all_content(&mut self, cx: &mut Context<Self>) {
+        self.preferred_x = None;
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.scroll_follow_caret = true;
         cx.notify();
     }
 
@@ -1388,7 +1400,9 @@ impl Render for StudioTextInput {
 }
 
 fn line_height_px(style: &TextInputStyle) -> f32 {
-    if style.multiline {
+    if let Some(line_height) = style.line_height {
+        line_height.max(1.0)
+    } else if style.multiline {
         (style.font_size * 1.40).max(17.0)
     } else {
         (style.font_size * 1.32).max(16.0)

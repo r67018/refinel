@@ -689,6 +689,16 @@ impl StudioClientState {
         }
     }
 
+    pub fn clear_live_node_override(&mut self, node_id: &str, prop: &str) {
+        let target_id = self.resolve_editable_node_id(node_id);
+        if let Some(props) = self.live_node_overrides.get_mut(&target_id) {
+            props.remove(prop);
+            if props.is_empty() {
+                self.live_node_overrides.remove(&target_id);
+            }
+        }
+    }
+
     pub fn set_live_color_token_override(&mut self, name: &str, light: String, dark: String) {
         self.live_color_token_overrides
             .insert(name.to_string(), ColorPair { light, dark });
