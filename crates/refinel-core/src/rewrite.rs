@@ -10,7 +10,13 @@ fn format_verify_errors(report: &VerifyReport) -> String {
         .diagnostics
         .iter()
         .filter(|d| d.severity == Severity::Error)
-        .map(|d| format!("[{}] {} (line {}, col {})", d.code, d.message, d.line, d.column))
+        .map(|d| {
+            let mut msg = format!("[{}] {} (line {}, col {})", d.code, d.message, d.line, d.column);
+            if !d.line_text.is_empty() {
+                msg.push_str(&format!(" | {}", d.line_text));
+            }
+            msg
+        })
         .collect();
     if msgs.is_empty() {
         "unknown verification error".to_string()

@@ -132,7 +132,9 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
              自律判断ルール:\n\
              - 明確な数値・色・文言・単一プロパティの指示は update_node または replace_screen で直接適用してください。\n\
              - 雰囲気や配色の刷新、モダン化、レイアウト見直しなど方向性の選択肢が複数あり好みが分かれるデザイン依頼では、ユーザーから比較を指定されなくても自律的に propose_variants を使い、方向性の異なる2案または3案を提示してください。\n\
-             - ユーザーが画面の変更を求めたら、変更内容を考えたらすぐ update_node または replace_screen で画面に適用してください。候補のソースを verify で先に確認する手順は不要です。verify は画面を変更せず、検証だけを求められたときに使います。適用は自動で検証されるため、エラーが返った場合だけ修正して再適用し、完了報告してください。出力確認の指示がある場合は compile を使ってください。\n\
+             - ユーザーが画面の変更を求めたら、update_node または replace_screen で画面に適用してください。適用時に検証され、失敗した場合はエラー内容が返ります。verify は画面を変更せず、候補の確認や必要な検証に使えます。出力確認の指示がある場合は compile を使ってください。\n\
+             - 大きな新規画面や大規模な作り直しは、最初から完成形を作らず、まず小さく動く最小構成を replace_screen で適用してください。成功してから update_node や追加の replace_screen で段階的に仕上げてください。\n\
+             - 検証エラーが返ったら、返された行とメッセージを確認し、失敗した候補の関係のない部分は書き換えず、エラー箇所だけを直して再適用してください。エラーに書かれていない制約を推測で決めつけたり、機能を省略したりしないでください。\n\
              S式ルール: 部品は vstack, hstack, box, text, button, text-field, if, for を使用し、全ノードに一意の :id 文字列を付けます。トークンは :color/name :space/name :radius/name、アイコンは :icon/name 形式です。画面のルートノードは常に画面全体を満たすため :width や :height を付けず、コンテンツ幅を制限したい場合は子コンテナに指定します。\n\
              ロジック方針: 入力バリデーション・データ加工・リスト絞り込みや並び替え・次の状態の計算は record, enum, list, option, result, let, match を使った純粋関数 (fn name [param Type] Ret expr) で記述し、副作用や状態更新は action 内の set! と宣言済み capabilities に限定します。\n\
              リスト描画: リスト要素の繰り返し描画は (for :id \"...\" [item expr] :key (. item id) <body>) で記述し、要素単位の操作は :on-tap (call action-name (. item id)) のように引数を渡します。text-field で Enter 送信を扱うときは :on-submit (call action-name ...) を指定します。\n\
@@ -163,7 +165,8 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                  - 画面全体の再構成や比較案の作成は絶対に行わないでください。\n\
                  - 必ず update_node を使い、node_id に {node_id} を指定してそのコンポーネントのプロパティだけを調整してください。\n\
                  - 共有トークン定義を書き換えると他の要素にも影響するため、色や余白や角丸を変更するときはトークン更新ではなく {node_id} への直接プロパティ設定または既存トークン参照の変更を使ってください。\n\
-                 - 変更を求められたら、候補のソースを verify で先に確認せず update_node でそのまま適用してください。verify は画面を変更せず、検証だけを求められたときに使います。適用は自動で検証されるため、エラーが返った場合だけ修正して再適用してください。\n\
+                 - 変更を求められたら update_node で適用してください。適用時に検証され、失敗した場合はエラー内容が返ります。verify は画面を変更せず、候補の確認や必要な検証に使えます。\n\
+                 - 検証エラーが返ったら、返された行とメッセージを確認し、失敗した候補の関係のない部分は書き換えず、エラー箇所だけを直して再適用してください。エラーに書かれていない制約を推測で決めつけたり、機能を省略したりしないでください。\n\
                  S式ルール: トークン参照は :color/name :space/name :radius/name、アイコンは :icon/name 形式です。\n\
                  現在の画面: {}\n\
                  対象コンポーネント: {}\n\
@@ -187,7 +190,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                      - update_node: {\"node_id\":\"...\",\"prop\":\"...\",\"value\":...} または token_ref / icon_ref / toggle_stack_axis / move_node / light / dark / ops\n\
                      - replace_screen: {\"screen_name\":\"...\",\"sexpr\":\"(screen ...)\"}\n\
                      - propose_variants: {\"variants\":[{\"id\":\"...\",\"title\":\"...\",\"sexpr\":\"...\"}]}\n\
-                     - verify: {\"source\":\"...\",\"target\":\"swiftui|web|compose|winui3|gtk4\"} 画面を変更せず検証だけを行う。検証だけを求められたときに使う\n\
+                     - verify: {\"source\":\"...\",\"target\":\"swiftui|web|compose|winui3|gtk4\"} 画面を変更せず、候補の構文や値を確認する\n\
                      - compile: {\"target\":\"swiftui|web|compose|winui3|gtk4\"}\n\
                      ツール結果を受け取った後、エラーがあれば修正して再呼び出しし、完了したらツールタグなしで日本語の短い完了報告だけを返してください。\n",
                 );
@@ -200,7 +203,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                      - get_source: {{}}\n\
                      - get_state: {{}}\n\
                      - update_node: {{\"node_id\":\"{node_id}\",\"prop\":\"...\",\"value\":...}} または token_ref / icon_ref / toggle_stack_axis / remove / ops\n\
-                     - verify: {{\"source\":\"...\",\"target\":\"swiftui|web|compose|winui3|gtk4\"}} 画面を変更せず検証だけを行う。検証だけを求められたときに使う\n\
+                     - verify: {{\"source\":\"...\",\"target\":\"swiftui|web|compose|winui3|gtk4\"}} 画面を変更せず、候補の構文や値を確認する\n\
                      ツール結果を受け取った後、エラーがあれば修正して再呼び出しし、完了したらツールタグなしで日本語の短い完了報告だけを返してください。\n"
                 ));
             }

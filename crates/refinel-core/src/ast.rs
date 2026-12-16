@@ -1695,7 +1695,7 @@ fn parse_state(source: &str, expr: &SExpr) -> Result<StateDecl, ParseError> {
     if items.len() != 4 {
         return Err(ParseError::ast(
             source,
-            "state declaration must be (state <name> <Type> <init>)",
+            "state declaration must be (state <name> <Type> <init>); <Type> can be :int, :float, :bool, :string, :unit, a declared record/enum name, (list T), (option T), or (result T E). Example: (state cells (list :string) [])",
             expr.span,
         ));
     }

@@ -3838,3 +3838,99 @@ fn insert_node_rewrite_creates_valid_icon_text() {
     assert!(updated.contains(":icon/house"));
     assert!(verify_source(&updated).valid);
 }
+
+#[test]
+fn verification_diagnostics_include_line_text_and_valid_animation_values() {
+    let source = r##"(app HintApp
+  (tokens (color :bg :light "#000000" :dark "#000000"))
+  (screen Home
+    (view
+      (box :id "box" :width 10 :height 10 :bg :color/bg :animate :fade))))
+"##;
+    let report = verify_source(source);
+    assert!(!report.valid);
+    let diagnostic = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "invalid_prop_value")
+        .expect("invalid animate diagnostic");
+    assert!(diagnostic.message.contains(":fade-in"));
+    assert!(diagnostic.message.contains(":slide-up"));
+    assert!(diagnostic.message.contains(":custom"));
+    assert!(diagnostic.line_text.contains(":animate :fade"));
+}
+
+#[test]
+fn verification_messages_explain_unsupported_expressions_and_call_syntax() {
+    let color_source = r##"(app ExprColor
+  (screen Home
+    (view
+      (box :id "box" :width 10 :height 10 :bg (if true "#000000" "#111111")))))
+"##;
+    let report = verify_source(color_source);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("expressions are not supported"))
+    );
+
+    let call_source = r#"(app CallHint
+  (screen Home
+    (state x :int 0)
+    (action go [] (call go))
+    (view
+      (button :id "btn" :label "Go" :on-tap (call go)))))
+"#;
+    let report = verify_source(call_source);
+    assert!(
+        report.diagnostics.iter().any(|d| {
+            d.code == "unknown_function"
+                && d.message.contains("action bodies call declared pure functions")
+        }),
+        "got: {:?}",
+        report.diagnostics
+    );
+}
+
+#[test]
+fn parse_and_prop_errors_point_at_the_source_line() {
+    let state_source = r##"(app BadState
+  (screen Home
+    (state cells ["a", "b"])
+    (view (box :id "box" :width 10 :height 10))))
+"##;
+    let report = verify_source(state_source);
+    let diagnostic = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "parse_error")
+        .expect("state parse diagnostic");
+    assert!(diagnostic.message.contains("(list T)"));
+    assert!(diagnostic.line_text.contains("(state cells"));
+
+    let on_tap_source = r#"(app OnTap
+  (screen Home
+    (view (box :id "box" :width 10 :height 10 :on-tap (call noop)))))
+"#;
+    let report = verify_source(on_tap_source);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop" && d.message.contains("only button nodes")),
+        "got: {:?}",
+        report.diagnostics
+    );
+
+    let unclosed_source = "(app Broken";
+    let report = verify_source(unclosed_source);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("add a matching ')'")),
+        "got: {:?}",
+        report.diagnostics
+    );
+}
