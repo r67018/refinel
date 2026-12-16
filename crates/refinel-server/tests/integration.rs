@@ -2571,6 +2571,105 @@ async fn direct_openai_sse_streaming_executes_multi_turn_tool_loop() {
     let _ = mock_server.await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn design_request_automatically_reviews_and_refines_details_before_finishing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("ai-polish-loop");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let counter_file = tmp.file("turn_count.txt");
+    let prompt_log = tmp.file("prompt_log.txt");
+    let script_path = tmp.file("mock_polish_cli.sh");
+
+    let script = format!(
+        r##"#!/bin/sh
+COUNT_FILE="{counter}"
+PROMPT_LOG="{prompt_log}"
+INPUT=$(cat)
+printf '=== TURN ===\n%s\n' "$INPUT" >> "$PROMPT_LOG"
+N=0
+if [ -f "$COUNT_FILE" ]; then
+  N=$(cat "$COUNT_FILE")
+fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+
+if [ "$N" -eq 1 ]; then
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"title","prop":"size","value":40}}}}</refinel_tool>'
+  exit 0
+fi
+
+if [ "$N" -eq 2 ]; then
+  echo '変更を適用しました。'
+  exit 0
+fi
+
+if [ "$N" -eq 3 ]; then
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"inc_btn","prop":"radius","value":20}}}}</refinel_tool>'
+  exit 0
+fi
+
+if [ "$N" -eq 4 ]; then
+  echo '余白と角丸のバランスを整えました。'
+  exit 0
+fi
+
+echo '余計な追加呼び出しです。'
+"##,
+        counter = counter_file.display(),
+        prompt_log = prompt_log.display(),
+    );
+    std::fs::write(&script_path, script).expect("write mock_polish_cli.sh");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod mock_polish_cli.sh");
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let cfg = AiConfig {
+        backend: AiBackendKind::CustomCli,
+        cli_preset: CliPreset::Custom,
+        cli_command: script_path.display().to_string(),
+        ..Default::default()
+    };
+    let chat = AiChatEngine::with_config(Arc::clone(&session), cfg);
+
+    let reply = chat.send_user_message("基本的な画面を作って").await;
+
+    assert_eq!(reply.tool_calls.len(), 2);
+    assert!(
+        reply.tool_calls.iter().all(|t| t.status == ToolRunStatus::Success),
+        "unexpected tool records: {:?}",
+        reply.tool_calls
+    );
+    assert!(
+        reply.content.contains("余白と角丸"),
+        "final reply should keep the polished report, got: {}",
+        reply.content
+    );
+    assert!(
+        !reply.content.contains("余計な追加呼び出し"),
+        "unexpected extra refinement round: {}",
+        reply.content
+    );
+
+    let src = std::fs::read_to_string(&rfl_path).unwrap();
+    assert!(src.contains(":size 40"), "src:\n{src}");
+    assert!(src.contains(":radius 20"), "src:\n{src}");
+
+    let logged = std::fs::read_to_string(&prompt_log).expect("read prompt log");
+    assert!(
+        logged.contains("仕上げ確認に進んでください"),
+        "expected automatic refinement prompt in log:\n{logged}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&counter_file).unwrap().trim(),
+        "4",
+        "expected one refinement round only"
+    );
+}
+
 #[tokio::test]
 async fn openai_verify_probes_are_allowed_and_collapsed_in_work_log() {
     let tmp = TempDirGuard::new("openai-verify-probes");
