@@ -535,16 +535,16 @@ pub fn dispatch_ui_test_left_click(x: f64, y: f64, window_height: f64, alt: bool
 }
 
 #[cfg(target_os = "macos")]
-pub fn dispatch_ui_test_double_click(x: f64, y: f64, window_height: f64) {
-    dispatch_ui_test_left_click_with_count(x, y, window_height, false, 1);
-    dispatch_ui_test_left_click_with_count(x, y, window_height, false, 2);
+pub fn dispatch_ui_test_double_click(x: f64, y: f64, window_height: f64, alt: bool) {
+    dispatch_ui_test_left_click_with_count(x, y, window_height, alt, 1);
+    dispatch_ui_test_left_click_with_count(x, y, window_height, alt, 2);
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn dispatch_ui_test_left_click(_x: f64, _y: f64, _window_height: f64, _alt: bool) {}
 
 #[cfg(not(target_os = "macos"))]
-pub fn dispatch_ui_test_double_click(_x: f64, _y: f64, _window_height: f64) {}
+pub fn dispatch_ui_test_double_click(_x: f64, _y: f64, _window_height: f64, _alt: bool) {}
 
 /// Pointer event kind for synthetic UI tests (`REFINEL_UI_TEST_SCRIPT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

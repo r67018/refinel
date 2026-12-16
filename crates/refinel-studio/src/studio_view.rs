@@ -306,6 +306,7 @@ pub struct StudioView {
     style_search_draft: String,
     style_search_query: String,
     ui_test: Option<UiTestDriver>,
+    ui_test_option_held: bool,
     dev_studio_build_watch: Option<Instant>,
     next_local_chat_id: u64,
 }
@@ -565,7 +566,9 @@ impl StudioView {
         // matching SwiftUI `RefinelDevRootView` macOS behavior.
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                this.set_option_held_state(false, cx);
+                if !this.is_ui_test_active() {
+                    this.set_option_held_state(false, cx);
+                }
             } else {
                 if window.focused(cx).is_none() {
                     window.focus(&this.focus_handle);
@@ -749,6 +752,7 @@ impl StudioView {
             style_search_draft: String::new(),
             style_search_query: String::new(),
             ui_test,
+            ui_test_option_held: false,
             dev_studio_build_watch: None,
             next_local_chat_id: 1000,
         }
@@ -1277,17 +1281,24 @@ impl StudioView {
     }
 
     fn sync_inline_text_edit_state(&mut self, cx: &mut Context<Self>) {
-        let Some(edit) = self.inline_text_edit.as_ref() else {
-            return;
-        };
-        let still_valid = self.client.is_edit_mode()
-            && !self.client.is_comparing_variants()
-            && self.client.selected_node_id.as_deref() == Some(edit.node_id.as_str())
-            && self
+        // An active inline edit persists even after the momentary Option key is released
+        // (and Edit Mode returns to Run Mode), so the user can select text and type normally.
+        let still_valid = {
+            let Some(edit) = self.inline_text_edit.as_ref() else {
+                return;
+            };
+            let node_exists = self
                 .client
                 .snapshot
                 .as_ref()
                 .is_some_and(|snap| snap.tree.find_by_id(&edit.node_id).is_some());
+            inline_text_edit_target_is_valid(
+                self.client.is_comparing_variants(),
+                self.client.selected_node_id.as_deref(),
+                node_exists,
+                &edit.node_id,
+            )
+        };
         if !still_valid {
             self.finish_inline_text_edit(cx);
         }
@@ -2828,7 +2839,7 @@ impl StudioView {
 
     fn resolve_option_held(&self, window: &Window) -> bool {
         if self.is_ui_test_active() {
-            return window.modifiers().alt;
+            return self.ui_test_option_held;
         }
         if !window.is_window_active() {
             return false;
@@ -2879,7 +2890,7 @@ impl StudioView {
         cx: &mut Context<Self>,
     ) {
         let held = if self.is_ui_test_active() {
-            event.modifiers.alt
+            self.ui_test_option_held
         } else if !window.is_window_active() {
             false
         } else if let Some(os_alt) = theme::live_os_option_key_pressed() {
@@ -3056,16 +3067,13 @@ impl StudioView {
                     driver.advance();
                 }
                 TestStep::SimulateModifiers { alt } => {
-                    cx.spawn(async move |_, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(1))
-                            .await;
-                        theme::dispatch_ui_test_option_modifier(alt);
-                    })
-                    .detach();
+                    self.ui_test_option_held = alt;
+                    self.set_option_held_state(alt, cx);
                     driver.advance();
                 }
                 TestStep::SimulateClickNode { node_id, alt } => {
+                    self.ui_test_option_held = alt;
+                    self.set_option_held_state(alt, cx);
                     let maybe_pos = self.bounds_reg.borrow().nodes.get(&node_id).map(|g| {
                         (
                             f32::from(g.bounds.origin.x + g.bounds.size.width * 0.5) as f64,
@@ -3086,7 +3094,9 @@ impl StudioView {
                     }
                     driver.advance();
                 }
-                TestStep::SimulateDoubleClickNode { node_id } => {
+                TestStep::SimulateDoubleClickNode { node_id, alt } => {
+                    self.ui_test_option_held = alt;
+                    self.set_option_held_state(alt, cx);
                     let maybe_pos = self.bounds_reg.borrow().nodes.get(&node_id).map(|g| {
                         (
                             f32::from(g.bounds.origin.x + g.bounds.size.width * 0.5) as f64,
@@ -3099,7 +3109,7 @@ impl StudioView {
                             cx.background_executor()
                                 .timer(Duration::from_millis(1))
                                 .await;
-                            theme::dispatch_ui_test_double_click(x, y, win_h);
+                            theme::dispatch_ui_test_double_click(x, y, win_h, alt);
                         })
                         .detach();
                     } else {
@@ -4325,6 +4335,14 @@ fn find_render_node_by_source<'a>(
     None
 }
 
+fn inline_text_edit_target_is_valid(
+    comparing_variants: bool,
+    selected_node_id: Option<&str>,
+    node_exists: bool,
+    node_id: &str,
+) -> bool {
+    !comparing_variants && selected_node_id == Some(node_id) && node_exists
+}
 
 impl Render for StudioView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4442,7 +4460,8 @@ impl Render for StudioView {
 
             let cbs = CanvasCallbacks {
                 on_invoke_action: Rc::new(move |action, args, _w, cx| {
-                    vh_act.update(cx, |this, _| {
+                    vh_act.update(cx, |this, cx| {
+                        this.finish_inline_text_edit(cx);
                         this.backend.send(ClientMessage::InvokeAction { action, args });
                     });
                 }),
@@ -5629,5 +5648,40 @@ impl Render for StudioView {
 impl Drop for StudioView {
     fn drop(&mut self) {
         self.flush_all_pending_saves(None, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inline_text_edit_target_is_valid;
+
+    #[test]
+    fn inline_text_edit_stays_open_after_edit_mode_ends() {
+        // Releasing the momentary Option key returns to Run Mode, but an active inline edit
+        // must stay open as long as the target node remains selected and exists.
+        assert!(inline_text_edit_target_is_valid(
+            false,
+            Some("title"),
+            true,
+            "title"
+        ));
+        assert!(!inline_text_edit_target_is_valid(
+            false,
+            Some("other"),
+            true,
+            "title"
+        ));
+        assert!(!inline_text_edit_target_is_valid(
+            false,
+            Some("title"),
+            false,
+            "title"
+        ));
+        assert!(!inline_text_edit_target_is_valid(
+            true,
+            Some("title"),
+            true,
+            "title"
+        ));
     }
 }
