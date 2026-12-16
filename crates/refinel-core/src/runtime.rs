@@ -1,6 +1,6 @@
 use crate::ast::{
     App, BinaryOp, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue, Screen, Stmt,
-    TokenCategory, Tokens, UnaryOp, ValueType, ViewKind, ViewNode, is_builtin_pure_fn,
+    StyleDef, TokenCategory, Tokens, UnaryOp, ValueType, ViewKind, ViewNode, is_builtin_pure_fn,
 };
 use crate::sexpr::{escape_string, format_number};
 use serde::{Deserialize, Serialize};
@@ -357,6 +357,8 @@ pub struct TokensSnapshot {
     pub spaces: Vec<NumberTokenSnapshot>,
     pub radii: Vec<NumberTokenSnapshot>,
     #[serde(default)]
+    pub styles: Vec<String>,
+    #[serde(default)]
     pub usage_counts: BTreeMap<String, usize>,
 }
 
@@ -388,12 +390,14 @@ impl TokensSnapshot {
                     value: r.value,
                 })
                 .collect(),
+            styles: Vec::new(),
             usage_counts: BTreeMap::new(),
         }
     }
 
-    pub fn from_tokens_for_view(tokens: &Tokens, root: &ViewNode) -> Self {
+    pub fn from_tokens_for_view(tokens: &Tokens, styles: &[StyleDef], root: &ViewNode) -> Self {
         let mut snap = Self::from_tokens(tokens);
+        snap.styles = styles.iter().map(|style| style.name.clone()).collect();
         snap.usage_counts = compute_token_usage_counts(root);
         snap
     }
@@ -681,13 +685,14 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(app: App) -> Result<Self, RuntimeError> {
+        let app = app.with_resolved_styles();
         let screen = app
             .screens
             .first()
             .ok_or_else(|| RuntimeError::ScreenNotFound("<default>".to_string()))?;
         let active_screen = screen.name.clone();
         let state = init_screen_state(&app, screen)?;
-        let tokens = TokensSnapshot::from_tokens_for_view(&app.tokens, &screen.view);
+        let tokens = TokensSnapshot::from_tokens_for_view(&app.tokens, &app.styles, &screen.view);
         let tree = render_view(&app, screen, &state)?;
 
         Ok(Self {
@@ -761,6 +766,7 @@ impl Runtime {
 
     /// Hot-reloads a new verified `App` AST while preserving all type-compatible live state values.
     pub fn reload(&mut self, new_app: App) -> Result<RenderDiff, RuntimeError> {
+        let new_app = new_app.with_resolved_styles();
         let screen = new_app
             .screens
             .iter()
@@ -785,7 +791,8 @@ impl Runtime {
             new_state.insert(decl.name.clone(), val);
         }
 
-        let new_tokens = TokensSnapshot::from_tokens_for_view(&new_app.tokens, &screen.view);
+        let new_tokens =
+            TokensSnapshot::from_tokens_for_view(&new_app.tokens, &new_app.styles, &screen.view);
         let new_tree = render_view(&new_app, screen, &new_state)?;
 
         let state_changes = diff_state(&self.state, &new_state);
@@ -1247,6 +1254,14 @@ fn resolve_prop(
             };
             (value, provenance)
         }
+        PropValue::StyleRef { name, raw } => (
+            ResolvedPropValue::String {
+                value: name.clone(),
+            },
+            PropProvenance::Literal {
+                source: raw.clone(),
+            },
+        ),
         PropValue::IconRef { name, raw } => (
             ResolvedPropValue::Icon { name: name.clone() },
             PropProvenance::Literal {
@@ -1320,6 +1335,16 @@ fn resolve_prop(
                 },
             )
         }
+    };
+
+    let provenance = if let Some(style_name) = &prop.style_origin {
+        PropProvenance::Token {
+            token_ref: format!(":style/{style_name}"),
+            category: "style".to_string(),
+            token_name: style_name.clone(),
+        }
+    } else {
+        provenance
     };
 
     Ok(ResolvedProp {

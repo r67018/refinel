@@ -1201,3 +1201,23 @@ fn compiles_static_if_branch_animations_from_xaml_names() {
     assert!(motion_spec(cs, "_animOnLabel").contains("durationMs: 250,"));
     assert!(motion_spec(cs, "_animOffLabel").contains("durationMs: 450,"));
 }
+
+#[test]
+fn named_styles_apply_to_winui3_views() {
+    let src = r##"(app StyleWinUi
+  (styles
+    (style :subtitle :font "Georgia" :size 12 :weight :bold))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "s1" :value "A" :style :style/subtitle)
+        (text :id "s2" :value "B" :style :style/subtitle :size 18)))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_winui3(&app).expect("compile");
+    let xaml = &bundle.files["HomePage.xaml"];
+    assert!(xaml.contains("x:Name=\"s1\""));
+    assert!(xaml.contains("FontSize=\"12\""));
+    assert!(xaml.contains("FontSize=\"18\""));
+    assert!(xaml.contains("FontFamily=\"Georgia\""));
+}

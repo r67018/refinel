@@ -4,7 +4,7 @@ use crate::animation::{
 };
 use crate::ast::{
     ActionDecl, App, BinaryOp, EnumDecl, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue,
-    RecordDecl, Screen, Stmt, TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode,
+    RecordDecl, Screen, Stmt, StyleDef, TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode,
     is_builtin_pure_fn, parse_app,
 };
 use crate::icons::is_known_icon;
@@ -653,6 +653,7 @@ impl<'a> Verifier<'a> {
 
         self.verify_capabilities();
         self.verify_tokens();
+        self.verify_styles();
         self.verify_types();
         self.verify_app_functions();
         self.verify_screens();
@@ -784,6 +785,249 @@ impl<'a> Verifier<'a> {
                     radius.value_span,
                 );
             }
+        }
+    }
+
+    fn verify_styles(&mut self) {
+        let mut seen_styles = HashSet::new();
+        for style in &self.app.styles {
+            if style.name.trim().is_empty() {
+                self.error(
+                    "invalid_style_name",
+                    "style name cannot be empty",
+                    style.name_span,
+                );
+            } else if !seen_styles.insert(style.name.as_str()) {
+                self.error(
+                    "duplicate_style",
+                    format!("duplicate named style ':style/{}'", style.name),
+                    style.span,
+                );
+            }
+            let mut seen_props = HashSet::new();
+            for prop in &style.props {
+                if !seen_props.insert(prop.name.as_str()) {
+                    self.error(
+                        "duplicate_style_prop",
+                        format!(
+                            "duplicate property ':{}' on style ':style/{}'",
+                            prop.name, style.name
+                        ),
+                        prop.key_span,
+                    );
+                }
+                self.verify_style_prop(style, prop);
+            }
+        }
+    }
+
+    fn verify_style_prop(&mut self, style: &StyleDef, prop: &PropEntry) {
+        if !is_styleable_prop(&prop.name) {
+            self.error(
+                "invalid_style_prop",
+                format!(
+                    "property ':{}' cannot be defined in style ':style/{}'",
+                    prop.name, style.name
+                ),
+                prop.key_span,
+            );
+            return;
+        }
+        match prop.name.as_str() {
+            "color" | "bg" => match &prop.value {
+                PropValue::Literal(LiteralValue::Str(hex)) => {
+                    if !is_valid_hex_color(hex) {
+                        self.error(
+                            "invalid_color_hex",
+                            format!(
+                                "invalid color literal '{hex}' on ':{}' in style ':style/{}'",
+                                prop.name, style.name
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+                PropValue::TokenRef {
+                    category,
+                    name,
+                    raw,
+                } => {
+                    if *category != TokenCategory::Color {
+                        self.error(
+                            "token_category_mismatch",
+                            format!(
+                                "property ':{}' expects a :color/* token, got '{raw}'",
+                                prop.name
+                            ),
+                            prop.value_span,
+                        );
+                    } else if self.app.tokens.find_color(name).is_none() {
+                        self.error(
+                            "unknown_token_ref",
+                            format!("undefined color token '{raw}'"),
+                            prop.value_span,
+                        );
+                    }
+                }
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':{}' in style ':style/{}' must be a color token or hex string",
+                        prop.name, style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "gap" | "padding" | "margin" | "width" | "height" | "radius" | "size" => {
+                let is_radius = prop.name == "radius";
+                let strictly_positive = prop.name == "size";
+                let expected_name = if is_radius { "radius" } else { "space" };
+                match &prop.value {
+                    PropValue::Literal(LiteralValue::Int(i)) => {
+                        let valid = if strictly_positive { *i > 0 } else { *i >= 0 };
+                        if !valid {
+                            self.error(
+                                "invalid_style_value",
+                                format!(
+                                    "property ':{}' in style ':style/{}' has an invalid numeric value",
+                                    prop.name, style.name
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                    PropValue::Literal(LiteralValue::Float(f)) => {
+                        let valid = f.is_finite()
+                            && if strictly_positive { *f > 0.0 } else { *f >= 0.0 };
+                        if !valid {
+                            self.error(
+                                "invalid_style_value",
+                                format!(
+                                    "property ':{}' in style ':style/{}' has an invalid numeric value",
+                                    prop.name, style.name
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                    PropValue::TokenRef {
+                        category,
+                        name,
+                        raw,
+                    } => {
+                        let expected_cat = if is_radius {
+                            TokenCategory::Radius
+                        } else {
+                            TokenCategory::Space
+                        };
+                        if *category != expected_cat {
+                            self.error(
+                                "token_category_mismatch",
+                                format!(
+                                    "property ':{}' expects a :{expected_name}/* token, got '{raw}'",
+                                    prop.name
+                                ),
+                                prop.value_span,
+                            );
+                        } else {
+                            let exists = if is_radius {
+                                self.app.tokens.find_radius(name).is_some()
+                            } else {
+                                self.app.tokens.find_space(name).is_some()
+                            };
+                            if !exists {
+                                self.error(
+                                    "unknown_token_ref",
+                                    format!(
+                                        "undefined {expected_name} token '{raw}' in style ':style/{}'",
+                                        style.name
+                                    ),
+                                    prop.value_span,
+                                );
+                            }
+                        }
+                    }
+                    _ => self.error(
+                        "invalid_style_value",
+                        format!(
+                            "property ':{}' in style ':style/{}' must be a number or :{expected_name}/* token",
+                            prop.name, style.name
+                        ),
+                        prop.value_span,
+                    ),
+                }
+            }
+            "font" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw)) if is_valid_font_preset(kw) => {}
+                PropValue::Literal(LiteralValue::Str(name)) if !name.trim().is_empty() => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':font' in style ':style/{}' must be a font preset or non-empty string",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "weight" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw)) if is_valid_weight(kw) => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':weight' in style ':style/{}' must be a valid weight keyword",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "align" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if matches!(
+                        kw.as_str(),
+                        "leading"
+                            | "center"
+                            | "trailing"
+                            | "top"
+                            | "bottom"
+                            | "left"
+                            | "right"
+                            | "top-leading"
+                            | "top-trailing"
+                            | "bottom-leading"
+                            | "bottom-trailing"
+                    ) => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':align' in style ':style/{}' must be an alignment keyword",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "icon" => match &prop.value {
+                PropValue::IconRef { name, raw } => {
+                    if !is_known_icon(name) {
+                        self.error(
+                            "unknown_icon",
+                            format!(
+                                "unknown abstract icon '{raw}' in style ':style/{}'",
+                                style.name
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':icon' in style ':style/{}' must be an abstract icon reference",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            _ => {}
         }
     }
 
@@ -4029,6 +4273,37 @@ impl<'a> Verifier<'a> {
         }
 
         match prop.name.as_str() {
+            "style" => match &prop.value {
+                PropValue::StyleRef { name, raw } => {
+                    if let Some(style) = self.app.find_style(name) {
+                        for style_prop in &style.props {
+                            if !is_prop_allowed(kind, &style_prop.name) {
+                                self.error(
+                                    "invalid_style_prop",
+                                    format!(
+                                        "style ':style/{}' defines property ':{}' which is not valid on '{}' nodes",
+                                        name,
+                                        style_prop.name,
+                                        kind.as_str()
+                                    ),
+                                    prop.value_span,
+                                );
+                            }
+                        }
+                    } else {
+                        self.error(
+                            "unknown_style_ref",
+                            format!("undefined named style '{raw}'"),
+                            prop.value_span,
+                        );
+                    }
+                }
+                _ => self.error(
+                    "invalid_prop_value",
+                    "property ':style' must reference a named style like :style/subtitle",
+                    prop.value_span,
+                ),
+            },
             "value" | "label" | "placeholder" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(_)) => {}
                 PropValue::Expr { expr, .. } => {
@@ -4839,6 +5114,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "loop"
                     | "easing"
                     | "keyframes"
+                    | "style"
             )
         }
         ViewKind::Box => {
@@ -4857,6 +5133,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "loop"
                     | "easing"
                     | "keyframes"
+                    | "style"
             )
         }
         ViewKind::Text => {
@@ -4881,6 +5158,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "loop"
                     | "easing"
                     | "keyframes"
+                    | "style"
             )
         }
         ViewKind::Button => {
@@ -4905,6 +5183,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "loop"
                     | "easing"
                     | "keyframes"
+                    | "style"
             )
         }
         ViewKind::TextField => {
@@ -4930,10 +5209,30 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "loop"
                     | "easing"
                     | "keyframes"
+                    | "style"
             )
         }
         ViewKind::If | ViewKind::For => false,
     }
+}
+
+fn is_styleable_prop(prop: &str) -> bool {
+    matches!(
+        prop,
+        "gap"
+            | "padding"
+            | "margin"
+            | "bg"
+            | "radius"
+            | "align"
+            | "width"
+            | "height"
+            | "color"
+            | "icon"
+            | "size"
+            | "weight"
+            | "font"
+    )
 }
 
 fn is_valid_weight(kw: &str) -> bool {

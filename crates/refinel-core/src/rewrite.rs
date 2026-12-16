@@ -65,6 +65,25 @@ pub enum RewriteOp {
         prop: String,
         icon_ref: String,
     },
+    SetStylePropLiteral {
+        style_name: String,
+        prop: String,
+        value: LiteralValue,
+    },
+    SetStylePropToken {
+        style_name: String,
+        prop: String,
+        token_ref: String,
+    },
+    SetStylePropIcon {
+        style_name: String,
+        prop: String,
+        icon_ref: String,
+    },
+    RemoveStyleProp {
+        style_name: String,
+        prop: String,
+    },
     RemoveNodeProp {
         node_id: String,
         prop: String,
@@ -217,6 +236,86 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
                     &format!(" :{prop_name} {normalized_ref}"),
                 ))
             }
+        }
+        RewriteOp::SetStylePropLiteral {
+            style_name,
+            prop,
+            value,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            let clean_style = normalize_style_name(style_name);
+            let style = app
+                .find_style(clean_style)
+                .ok_or_else(|| RewriteError::TokenNotFound(format!(":style/{clean_style}")))?;
+            let formatted = value.to_sexpr_string();
+            if let Some(entry) = style.prop(prop_name) {
+                Ok(replace_span(source, entry.value_span, &formatted))
+            } else {
+                Ok(insert_at(
+                    source,
+                    style.props_insert_offset,
+                    &format!(" :{prop_name} {formatted}"),
+                ))
+            }
+        }
+        RewriteOp::SetStylePropToken {
+            style_name,
+            prop,
+            token_ref,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            let clean_style = normalize_style_name(style_name);
+            if app.find_style(clean_style).is_none() {
+                return Err(RewriteError::TokenNotFound(format!(
+                    ":style/{clean_style}"
+                )));
+            }
+            let normalized_ref = normalize_token_ref(token_ref)?;
+            let style = app
+                .find_style(clean_style)
+                .ok_or_else(|| RewriteError::TokenNotFound(format!(":style/{clean_style}")))?;
+            if let Some(entry) = style.prop(prop_name) {
+                Ok(replace_span(source, entry.value_span, &normalized_ref))
+            } else {
+                Ok(insert_at(
+                    source,
+                    style.props_insert_offset,
+                    &format!(" :{prop_name} {normalized_ref}"),
+                ))
+            }
+        }
+        RewriteOp::SetStylePropIcon {
+            style_name,
+            prop,
+            icon_ref,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            let clean_style = normalize_style_name(style_name);
+            let normalized_ref = normalize_icon_ref(icon_ref)?;
+            let style = app
+                .find_style(clean_style)
+                .ok_or_else(|| RewriteError::TokenNotFound(format!(":style/{clean_style}")))?;
+            if let Some(entry) = style.prop(prop_name) {
+                Ok(replace_span(source, entry.value_span, &normalized_ref))
+            } else {
+                Ok(insert_at(
+                    source,
+                    style.props_insert_offset,
+                    &format!(" :{prop_name} {normalized_ref}"),
+                ))
+            }
+        }
+        RewriteOp::RemoveStyleProp { style_name, prop } => {
+            let prop_name = normalize_prop_name(prop)?;
+            let clean_style = normalize_style_name(style_name);
+            let style = app
+                .find_style(clean_style)
+                .ok_or_else(|| RewriteError::TokenNotFound(format!(":style/{clean_style}")))?;
+            let entry = style.prop(prop_name).ok_or_else(|| RewriteError::PropNotFound {
+                node_id: format!("style/{clean_style}"),
+                prop: prop_name.to_string(),
+            })?;
+            Ok(remove_prop_span_cleanly(source, entry.full_span))
         }
         RewriteOp::RemoveNodeProp { node_id, prop } => {
             let prop_name = normalize_prop_name(prop)?;
@@ -843,6 +942,13 @@ fn normalize_token_name<'a>(raw: &'a str, category: &str) -> &'a str {
     let trimmed = raw.trim().trim_start_matches(':');
     let prefix = format!("{category}/");
     trimmed.strip_prefix(&prefix).unwrap_or(trimmed)
+}
+
+fn normalize_style_name(raw: &str) -> &str {
+    raw.trim()
+        .trim_start_matches(':')
+        .strip_prefix("style/")
+        .unwrap_or_else(|| raw.trim().trim_start_matches(':'))
 }
 
 fn normalize_token_ref(raw: &str) -> Result<String, RewriteError> {

@@ -29,6 +29,8 @@ pub fn compile_web(app: &App) -> Result<CompiledBundle, CompileError> {
     if !report.valid {
         return Err(CompileError::VerificationFailed(report));
     }
+    let resolved = app.with_resolved_styles();
+    let app = &resolved;
 
     if app.screens.is_empty() {
         return Err(CompileError::Internal(

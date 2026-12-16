@@ -1,5 +1,6 @@
 use crate::backend::{
     InspectorPresentation, StudioClientState, display_node_label, editable_node_id,
+    style_target_node_id,
 };
 use crate::chat_panel;
 use crate::fonts::{self, FontCatalog, RefinelWeight};
@@ -687,6 +688,22 @@ pub fn render_inspector(
         ));
     }
 
+    let has_style_binding = node
+        .props
+        .iter()
+        .any(|prop| prop.name == "style" && matches!(prop.value, ResolvedPropValue::String { .. }));
+    if !matches!(node.kind.as_str(), "if" | "for")
+        && (!snapshot.tokens.styles.is_empty() || has_style_binding)
+    {
+        cards_inner = cards_inner.child(render_style_picker_card(
+            node,
+            &snapshot.tokens.styles,
+            theme,
+            card_outer_w,
+            callbacks,
+        ));
+    }
+
     if active_category == InspectorCategory::Motion {
         cards_inner = cards_inner.child(render_motion_editor(
             node,
@@ -1224,6 +1241,149 @@ fn inspector_card(
     build(base).into_any_element()
 }
 
+fn render_style_picker_card(
+    node: &RenderNode,
+    styles: &[String],
+    theme: &ResolvedTheme,
+    card_outer_w: f32,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let current = node.props.iter().find_map(|prop| {
+        if prop.name == "style"
+            && let ResolvedPropValue::String { value } = &prop.value
+        {
+            Some(value.clone())
+        } else {
+            None
+        }
+    });
+    let edit_id = editable_node_id(node).to_string();
+
+    inspector_card(theme, card_outer_w, false, |mut card| {
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .w_full()
+                .min_h(px(24.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if current.is_some() {
+                            theme.text_primary
+                        } else {
+                            theme.text_secondary
+                        })
+                        .child("スタイル"),
+                ),
+        );
+
+        let mut wrap = div().flex().flex_row().flex_wrap().gap(px(5.0)).w_full();
+        let on_commit = Rc::clone(&callbacks.on_commit_ops);
+        let nid = edit_id.clone();
+        let has_current = current.is_some();
+        wrap = wrap.child(widgets::pill_button(
+            format!("style_pick:{}:none", node.id),
+            "なし",
+            None,
+            current.is_none(),
+            true,
+            false,
+            None,
+            26.0,
+            11.5,
+            theme,
+            move |window, cx| {
+                if has_current {
+                    on_commit(
+                        vec![RewriteOp::RemoveNodeProp {
+                            node_id: nid.clone(),
+                            prop: "style".to_string(),
+                        }],
+                        window,
+                        cx,
+                    );
+                }
+            },
+        ));
+
+        for style_name in styles {
+            let is_sel = current.as_deref() == Some(style_name.as_str());
+            let on_commit = Rc::clone(&callbacks.on_commit_ops);
+            let nid = edit_id.clone();
+            let sname = style_name.clone();
+            wrap = wrap.child(widgets::pill_button(
+                format!("style_pick:{}:{}", node.id, style_name),
+                style_name.clone(),
+                None,
+                is_sel,
+                true,
+                false,
+                None,
+                26.0,
+                11.5,
+                theme,
+                move |window, cx| {
+                    on_commit(
+                        vec![RewriteOp::SetNodePropLiteral {
+                            node_id: nid.clone(),
+                            prop: "style".to_string(),
+                            value: LiteralValue::Keyword(format!("style/{sname}")),
+                        }],
+                        window,
+                        cx,
+                    );
+                },
+            ));
+        }
+
+        card.child(wrap)
+    })
+}
+
+fn style_name_for_prop(prop: &ResolvedProp) -> Option<&str> {
+    if let PropProvenance::Token {
+        category,
+        token_name,
+        ..
+    } = &prop.provenance
+        && category == "style"
+    {
+        Some(token_name.as_str())
+    } else {
+        None
+    }
+}
+
+fn style_edit_mode_key(node: &RenderNode, prop_name: &str) -> String {
+    format!("style_mode:{}:{}", node.id, prop_name)
+}
+
+fn style_edit_mode(
+    ui_state: &InspectorUiState,
+    node: &RenderNode,
+    prop_name: &str,
+) -> TokenEditMode {
+    ui_state
+        .token_modes
+        .get(&style_edit_mode_key(node, prop_name))
+        .copied()
+        .unwrap_or(TokenEditMode::EditToken)
+}
+
+fn style_display_node(node: &RenderNode, style_name: &str) -> RenderNode {
+    RenderNode {
+        id: style_target_node_id(style_name),
+        source_id: None,
+        kind: node.kind.clone(),
+        props: Vec::new(),
+        active_branch: None,
+        children: Vec::new(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_property_card(
     node: &RenderNode,
@@ -1240,6 +1400,19 @@ fn render_property_card(
     inputs: &InspectorInputs<'_>,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
+    let style_name = slot.prop.as_ref().and_then(style_name_for_prop);
+    let style_mode = style_name.map(|_| style_edit_mode(ui_state, node, &slot.name));
+    let shared_style = matches!(style_mode, Some(TokenEditMode::EditToken));
+    let style_node_storage;
+    let edit_node = if shared_style {
+        style_node_storage = style_display_node(
+            node,
+            style_name.expect("style name exists when shared style mode is active"),
+        );
+        &style_node_storage
+    } else {
+        node
+    };
     let has_live_override = live_override_value(client, node, &slot.name).is_some();
     let is_set = slot.prop.is_some();
     let is_set_or_live = is_set || has_live_override;
@@ -1272,9 +1445,12 @@ fn render_property_card(
                     .child(prop_display_title(&node.kind, &slot.name).to_string()),
             );
 
-        if is_set && can_remove_prop(&node.kind, &slot.name) {
+        if is_set
+            && can_remove_prop(&node.kind, &slot.name)
+            && !(style_name.is_some() && !shared_style)
+        {
             let on_commit = Rc::clone(&callbacks.on_commit_ops);
-            let nid = editable_node_id(node).to_string();
+            let nid = editable_node_id(edit_node).to_string();
             let pname = slot.name.clone();
             header = header.child(widgets::icon_circle_button(
                 format!("del:{}:{}", node.id, slot.name),
@@ -1301,7 +1477,7 @@ fn render_property_card(
         // Card body
         let body = match slot.prop.as_ref().map(|p| &p.provenance) {
             None | Some(PropProvenance::Literal { .. }) => render_literal_editor(
-                node,
+                edit_node,
                 &slot.name,
                 &effective,
                 is_set_or_live,
@@ -1314,6 +1490,48 @@ fn render_property_card(
                 inputs,
                 callbacks,
             ),
+            Some(PropProvenance::Token { category, .. }) if category == "style" => {
+                let labels = ["この要素だけ変更", "共通スタイルを変更"];
+                let mode = style_mode.unwrap_or(TokenEditMode::EditToken);
+                let mode_key = style_edit_mode_key(node, &slot.name);
+                let on_mode = Rc::clone(&callbacks.on_set_token_mode);
+                let col = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.0))
+                    .w_full()
+                    .child(widgets::segmented_control(
+                        "style_seg",
+                        &format!("style_seg:{mode_key}"),
+                        &labels,
+                        mode.index(),
+                        card_inner_w,
+                        29.0,
+                        10.2,
+                        false,
+                        SegmentStyle::Elevated,
+                        theme,
+                        motion,
+                        move |idx, window, cx| {
+                            on_mode(mode_key.clone(), TokenEditMode::from_index(idx), window, cx);
+                        },
+                    ))
+                    .child(render_literal_editor(
+                        edit_node,
+                        &slot.name,
+                        &effective,
+                        is_set_or_live,
+                        tokens,
+                        ui_state,
+                        theme,
+                        fonts,
+                        motion,
+                        card_inner_w,
+                        inputs,
+                        callbacks,
+                    ));
+                col.into_any_element()
+            }
             Some(PropProvenance::Token {
                 category,
                 token_name,
@@ -4383,16 +4601,29 @@ pub fn collect_inspector_input_specs(
         let has_live = live_override_value(client, node, &slot.name).is_some();
         let is_set_or_live = slot.prop.is_some() || has_live;
         let effective = effective_slot_value(client, node, &slot, is_dark);
+        let style_name = slot.prop.as_ref().and_then(style_name_for_prop);
+        let shared_style = style_name.is_some()
+            && style_edit_mode(ui_state, node, &slot.name) == TokenEditMode::EditToken;
+        let spec_node_id = if shared_style {
+            style_target_node_id(style_name.expect("style name exists"))
+        } else {
+            node.id.clone()
+        };
+        let is_literal_like = match slot.prop.as_ref().map(|p| &p.provenance) {
+            None | Some(PropProvenance::Literal { .. }) => true,
+            Some(PropProvenance::Token { category, .. }) => category == "style",
+            _ => false,
+        };
 
-        match slot.prop.as_ref().map(|p| &p.provenance) {
-            None | Some(PropProvenance::Literal { .. }) => match slot.name.as_str() {
+        match (is_literal_like, slot.prop.as_ref().map(|p| &p.provenance)) {
+            (true, _) => match slot.name.as_str() {
                 "font" => {
                     let custom = match &effective {
                         ResolvedPropValue::String { value } => value.trim().to_string(),
                         _ => String::new(),
                     };
                     specs.push(InspectorInputSpec {
-                        key: format!("font_custom:{}:{}", node.id, slot.name),
+                        key: format!("font_custom:{}:{}", spec_node_id, slot.name),
                         initial_value: custom,
                         placeholder: "フォントを検索".to_string(),
                         monospace: false,
@@ -4404,10 +4635,10 @@ pub fn collect_inspector_input_specs(
                 }
                 "icon" => {
                     if ui_state.icon_menu_open_key.as_deref()
-                        == Some(format!("{}:{}", node.id, slot.name).as_str())
+                        == Some(format!("{}:{}", spec_node_id, slot.name).as_str())
                     {
                         specs.push(InspectorInputSpec {
-                            key: format!("icon_search:{}:{}", node.id, slot.name),
+                            key: format!("icon_search:{}:{}", spec_node_id, slot.name),
                             initial_value: String::new(),
                             placeholder: "アイコンを検索".to_string(),
                             monospace: false,
@@ -4424,7 +4655,7 @@ pub fn collect_inspector_input_specs(
                         _ => "0".to_string(),
                     };
                     specs.push(InspectorInputSpec {
-                        key: format!("num:{}:{}", node.id, slot.name),
+                        key: format!("num:{}:{}", spec_node_id, slot.name),
                         initial_value: if is_set_or_live {
                             val_str
                         } else {
@@ -4453,7 +4684,7 @@ pub fn collect_inspector_input_specs(
                         (String::new(), "自動".to_string())
                     };
                     specs.push(InspectorInputSpec {
-                        key: format!("num:{}:{}", node.id, slot.name),
+                        key: format!("num:{}:{}", spec_node_id, slot.name),
                         initial_value,
                         placeholder,
                         monospace: is_set_or_live,
@@ -4464,7 +4695,7 @@ pub fn collect_inspector_input_specs(
                     });
                 }
                 "bg" | "color" => {
-                    let pk = format!("lit_color:{}:{}", node.id, slot.name);
+                    let pk = format!("lit_color:{}:{}", spec_node_id, slot.name);
                     if ui_state.expanded_color_pickers.contains(&pk) {
                         let hex = extract_hex(&effective, is_dark)
                             .unwrap_or("#2563EB")
@@ -4494,7 +4725,7 @@ pub fn collect_inspector_input_specs(
                             "テキスト"
                         };
                         specs.push(InspectorInputSpec {
-                            key: format!("str:{}:{}", node.id, slot.name),
+                            key: format!("str:{}:{}", spec_node_id, slot.name),
                             initial_value: if is_set_or_live {
                                 value.clone()
                             } else {
@@ -4510,11 +4741,11 @@ pub fn collect_inspector_input_specs(
                     }
                 }
             },
-            Some(PropProvenance::Token {
+            (false, Some(PropProvenance::Token {
                 category,
                 token_name,
                 ..
-            }) => {
+            })) => {
                 let mode_key = format!("tok_mode:{}:{}", node.id, slot.name);
                 let mode = ui_state
                     .token_modes
@@ -4562,7 +4793,7 @@ pub fn collect_inspector_input_specs(
                     _ => {}
                 }
             }
-            Some(PropProvenance::Expression { .. }) => {}
+            _ => {}
         }
     }
 
@@ -4720,7 +4951,7 @@ pub fn category_prop_slots_for_node(
     }
 
     for p in &node.props {
-        if matches!(p.name.as_str(), "bind" | "on-tap" | "on-submit") {
+        if matches!(p.name.as_str(), "bind" | "on-tap" | "on-submit" | "style") {
             continue;
         }
         if is_root && matches!(p.name.as_str(), "width" | "height") {
@@ -5158,6 +5389,7 @@ mod tests {
                 colors: Vec::new(),
                 spaces: Vec::new(),
                 radii: Vec::new(),
+                styles: Vec::new(),
                 usage_counts: std::collections::BTreeMap::new(),
             },
             capabilities: Vec::new(),
@@ -5277,6 +5509,7 @@ mod tests {
                 colors: Vec::new(),
                 spaces: Vec::new(),
                 radii: Vec::new(),
+                styles: Vec::new(),
                 usage_counts: std::collections::BTreeMap::new(),
             },
             capabilities: Vec::new(),
@@ -5351,6 +5584,7 @@ mod tests {
                 colors: Vec::new(),
                 spaces: Vec::new(),
                 radii: Vec::new(),
+                styles: Vec::new(),
                 usage_counts: std::collections::BTreeMap::new(),
             },
             capabilities: Vec::new(),
@@ -5433,6 +5667,7 @@ mod tests {
                 }],
                 spaces: Vec::new(),
                 radii: Vec::new(),
+                styles: Vec::new(),
                 usage_counts: std::collections::BTreeMap::new(),
             },
             capabilities: Vec::new(),
@@ -5703,6 +5938,7 @@ mod tests {
                 colors: Vec::new(),
                 spaces: Vec::new(),
                 radii: Vec::new(),
+                styles: Vec::new(),
                 usage_counts: std::collections::BTreeMap::new(),
             },
             capabilities: Vec::new(),
@@ -5761,5 +5997,51 @@ mod tests {
             InspectorCategory::for_prop("box", "keyframes"),
             InspectorCategory::Motion
         );
+    }
+    #[test]
+    fn named_style_slots_use_style_input_keys_and_can_detach_per_node() {
+        let src = r##"(app StyleInspector
+  (styles
+    (style :subtitle
+      :font "Georgia"
+      :size 12
+      :weight :bold))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (text :id "sub1" :value "COLLECTION" :style :style/subtitle)
+        (text :id "sub2" :value "ATELIER" :style :style/subtitle)))))
+"##;
+        let runtime =
+            refinel_core::Runtime::new(refinel_core::parse_app(src).expect("parse")).expect("rt");
+        let mut client = StudioClientState::new("ws://127.0.0.1:0/ws".to_string(), true);
+        client.apply_server_message(refinel_server::ServerMessage::Snapshot {
+            snapshot: runtime.snapshot(),
+            source: src.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+        client.selected_node_id = Some("sub1".to_string());
+        let mut ui = InspectorUiState::default();
+        ui.set_category(InspectorCategory::Text);
+
+        let specs = collect_inspector_input_specs(&client, &ui, true);
+        assert!(specs.iter().any(|s| {
+            s.key == "num:@style/subtitle:size" && s.initial_value == "12"
+        }));
+        assert!(specs.iter().any(|s| {
+            s.key == "font_custom:@style/subtitle:font" && s.initial_value == "Georgia"
+        }));
+        assert!(!specs.iter().any(|s| s.key.contains(":sub1:size")));
+
+        ui.token_modes.insert(
+            style_edit_mode_key(client.selected_node().expect("selected"), "size"),
+            TokenEditMode::DetachNode,
+        );
+        let specs = collect_inspector_input_specs(&client, &ui, true);
+        assert!(specs.iter().any(|s| {
+            s.key == "num:sub1:size" && s.initial_value == "12"
+        }));
+        assert!(!specs.iter().any(|s| s.key == "num:@style/subtitle:size"));
     }
 }

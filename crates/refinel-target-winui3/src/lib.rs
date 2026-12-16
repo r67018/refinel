@@ -33,6 +33,8 @@ pub fn compile_winui3(app: &App) -> Result<CompiledBundle, CompileError> {
     if !report.valid {
         return Err(CompileError::VerificationFailed(report));
     }
+    let resolved = app.with_resolved_styles();
+    let app = &resolved;
 
     for cap in &app.capabilities {
         if !capability_supported_on(&cap.name, TargetId::WinUi3) {

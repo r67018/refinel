@@ -1618,6 +1618,14 @@ pub(crate) fn validate_node_scoped_tool_call(
                             "個別調整モードのため共有トークンは変更できません。対象コンポーネント {target_node_id} へ直接プロパティを設定してください"
                         ));
                     }
+                    RewriteOp::SetStylePropLiteral { .. }
+                    | RewriteOp::SetStylePropToken { .. }
+                    | RewriteOp::SetStylePropIcon { .. }
+                    | RewriteOp::RemoveStyleProp { .. } => {
+                        return Err(format!(
+                            "個別調整モードのため共有スタイルは変更できません。対象コンポーネント {target_node_id} へ直接プロパティを設定してください"
+                        ));
+                    }
                     RewriteOp::ReplaceScreen { .. } => {
                         return Err(format!(
                             "個別調整モードのため画面全体は置き換えられません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
