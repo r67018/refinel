@@ -221,6 +221,14 @@ struct CanvasTextInputMeta {
     variant_id: Option<String>,
 }
 
+struct InlineTextEditState {
+    node_id: String,
+    edit_node_id: String,
+    prop: String,
+    input: Entity<StudioTextInput>,
+    _sub: Subscription,
+}
+
 pub struct StudioView {
     focus_handle: FocusHandle,
     client: StudioClientState,
@@ -232,6 +240,7 @@ pub struct StudioView {
     canvas_text_inputs: HashMap<String, Entity<StudioTextInput>>,
     canvas_input_subs: HashMap<String, Subscription>,
     canvas_input_meta: HashMap<String, CanvasTextInputMeta>,
+    inline_text_edit: Option<InlineTextEditState>,
     inspector_inputs: HashMap<String, Entity<StudioTextInput>>,
     inspector_input_subs: HashMap<String, Subscription>,
     inspector_drafts: HashMap<String, String>,
@@ -648,6 +657,7 @@ impl StudioView {
             canvas_text_inputs: HashMap::new(),
             canvas_input_subs: HashMap::new(),
             canvas_input_meta: HashMap::new(),
+            inline_text_edit: None,
             inspector_inputs: HashMap::new(),
             inspector_input_subs: HashMap::new(),
             inspector_drafts: HashMap::new(),
@@ -775,6 +785,9 @@ impl StudioView {
 
                     if let Some(reply) = self.client.apply_server_message(*msg) {
                         self.backend.send(reply);
+                    }
+                    if self.inline_text_edit.is_some() {
+                        self.reapply_inline_text_override(cx);
                     }
                     if !main_str_updates.is_empty() {
                         self.reconcile_canvas_text_inputs_for_state_changes(
@@ -1086,6 +1099,194 @@ impl StudioView {
         self.backend.send(msg);
     }
 
+    fn begin_inline_text_edit(
+        &mut self,
+        node_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.client.is_edit_mode() || self.client.is_comparing_variants() {
+            return;
+        }
+        if self.inline_text_edit.is_some() {
+            self.finish_inline_text_edit(cx);
+        }
+        let Some(node) = self
+            .client
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.tree.find_by_id(&node_id))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(prop) = canvas_view::inline_editable_text_prop(&node).map(ToOwned::to_owned)
+        else {
+            return;
+        };
+        let Some(prop_resolved) = node.props.iter().find(|p| p.name == prop) else {
+            return;
+        };
+        if !matches!(prop_resolved.provenance, PropProvenance::Literal { .. }) {
+            return;
+        }
+        let theme = self.resolve_theme(window);
+        let Some(style) =
+            canvas_view::inline_text_edit_style(&node, &self.client, &theme, &self.fonts)
+        else {
+            return;
+        };
+        let current_value = self
+            .client
+            .effective_props(&node)
+            .get(&prop)
+            .and_then(|value| canvas_view::string_val(Some(value)))
+            .unwrap_or_default();
+        if self.client.selected_node_id.as_deref() != Some(node_id.as_str()) {
+            self.select_node(Some(node_id.clone()), None, None);
+        }
+        let edit_node_id = editable_node_id(&node).to_string();
+        let input = cx.new(|cx| {
+            let mut input = StudioTextInput::new(cx, current_value, "", style);
+            input.select_all_content(cx);
+            input
+        });
+        let sub_node_id = node_id.clone();
+        let sub = cx.subscribe(&input, move |this, _entity, ev: &TextInputEvent, cx| {
+            this.handle_inline_text_edit_event(&sub_node_id, ev, cx);
+        });
+        let handle = input.read(cx).focus_handle(cx);
+        self.inline_text_edit = Some(InlineTextEditState {
+            node_id,
+            edit_node_id,
+            prop,
+            input,
+            _sub: sub,
+        });
+        window.focus(&handle);
+        cx.notify();
+    }
+
+    fn apply_inline_text_live_update(&mut self, edit_node_id: &str, prop: &str, text: &str) {
+        self.client.set_live_node_override(
+            edit_node_id,
+            prop,
+            ResolvedPropValue::String {
+                value: text.to_string(),
+            },
+        );
+        if let Some(patch) = self.client.take_throttled_preview_patch() {
+            self.backend.send(patch);
+        }
+    }
+
+    fn handle_inline_text_edit_event(
+        &mut self,
+        node_id: &str,
+        ev: &TextInputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((current_node_id, edit_node_id, prop)) = self
+            .inline_text_edit
+            .as_ref()
+            .map(|e| (e.node_id.clone(), e.edit_node_id.clone(), e.prop.clone()))
+        else {
+            return;
+        };
+        if current_node_id != node_id {
+            return;
+        }
+        match ev {
+            TextInputEvent::Changed(val) => {
+                let key = format!("inline:{edit_node_id}:{prop}");
+                self.apply_inline_text_live_update(&edit_node_id, &prop, val);
+                if self.is_redundant_literal_string(&edit_node_id, &prop, val) {
+                    self.client.cancel_debounced_commit(&key);
+                    self.client.clear_live_node_override(&edit_node_id, &prop);
+                } else {
+                    self.client.schedule_debounced_commit(
+                        key,
+                        350,
+                        vec![RewriteOp::SetNodePropLiteral {
+                            node_id: edit_node_id,
+                            prop,
+                            value: LiteralValue::Str(val.clone()),
+                        }],
+                    );
+                }
+                cx.notify();
+            }
+            TextInputEvent::Submitted(_) | TextInputEvent::Blurred(_) => {
+                self.finish_inline_text_edit(cx);
+            }
+        }
+    }
+
+    fn finish_inline_text_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.inline_text_edit.take() else {
+            return;
+        };
+        let key = format!("inline:{}:{}", edit.edit_node_id, edit.prop);
+        self.client.cancel_debounced_commit(&key);
+        let text = edit.input.read(cx).text().to_string();
+        if self.is_redundant_literal_string(&edit.edit_node_id, &edit.prop, &text) {
+            self.client
+                .clear_live_node_override(&edit.edit_node_id, &edit.prop);
+        } else {
+            self.apply_inline_text_live_update(&edit.edit_node_id, &edit.prop, &text);
+            self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
+                node_id: edit.edit_node_id.clone(),
+                prop: edit.prop.clone(),
+                value: LiteralValue::Str(text),
+            }]);
+        }
+        cx.notify();
+    }
+
+    fn sync_inline_text_edit_state(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.inline_text_edit.as_ref() else {
+            return;
+        };
+        let still_valid = self.client.is_edit_mode()
+            && !self.client.is_comparing_variants()
+            && self.client.selected_node_id.as_deref() == Some(edit.node_id.as_str())
+            && self
+                .client
+                .snapshot
+                .as_ref()
+                .is_some_and(|snap| snap.tree.find_by_id(&edit.node_id).is_some());
+        if !still_valid {
+            self.finish_inline_text_edit(cx);
+        }
+    }
+
+    fn reapply_inline_text_override(&mut self, cx: &Context<Self>) {
+        let Some((node_id, edit_node_id, prop, text)) =
+            self.inline_text_edit.as_ref().map(|edit| {
+                (
+                    edit.node_id.clone(),
+                    edit.edit_node_id.clone(),
+                    edit.prop.clone(),
+                    edit.input.read(cx).text().to_string(),
+                )
+            })
+        else {
+            return;
+        };
+        let node_exists = self
+            .client
+            .snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.tree.find_by_id(&node_id).is_some());
+        if node_exists {
+            self.client.set_live_node_override(
+                &edit_node_id,
+                &prop,
+                ResolvedPropValue::String { value: text },
+            );
+        }
+    }
+
     /// Opens the chat inside the right-hand dock and makes the inspector share that dock so
     /// both panels remain reachable through the tab bar.
     fn open_chat_docked(&mut self) {
@@ -1361,6 +1562,7 @@ impl StudioView {
             masked: false,
             multiline: true,
             max_lines: 5,
+            line_height: None,
             intrinsic_content_width: None,
         };
         self.chat_input.update(cx, |inp, _| {
@@ -1389,6 +1591,7 @@ impl StudioView {
             masked: false,
             multiline: false,
             max_lines: 1,
+            line_height: None,
             intrinsic_content_width: None,
         };
         let mut ai_key_style = ai_mono_style.clone();
@@ -1535,6 +1738,25 @@ impl StudioView {
             }
         }
 
+        // Keep the active on-canvas text editor's appearance aligned with theme/prop updates.
+        if let Some((node_id, input)) = self
+            .inline_text_edit
+            .as_ref()
+            .map(|edit| (edit.node_id.clone(), edit.input.clone()))
+            && let Some(node) = self
+                .client
+                .snapshot
+                .as_ref()
+                .and_then(|snap| snap.tree.find_by_id(&node_id))
+                .cloned()
+            && let Some(style) =
+                canvas_view::inline_text_edit_style(&node, &self.client, theme, &self.fonts)
+        {
+            input.update(cx, |inp, _| {
+                inp.update_style_and_placeholder("", style);
+            });
+        }
+
         // 3) Sync Inspector inputs for the currently selected node
         let insp_specs = inspector::collect_inspector_input_specs(
             &self.client,
@@ -1574,6 +1796,7 @@ impl StudioView {
                 masked: false,
                 multiline: spec.multiline,
                 max_lines: spec.max_lines,
+                line_height: None,
                 intrinsic_content_width: None,
             };
 
@@ -2648,7 +2871,10 @@ impl StudioView {
     }
 
     fn action_escape(&mut self, _: &StudioEscape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.context_menu.is_some() {
+        if self.inline_text_edit.is_some() {
+            self.finish_inline_text_edit(cx);
+            window.focus(&self.focus_handle);
+        } else if self.context_menu.is_some() {
             self.context_menu = None;
         } else if self.inspector_ui.font_menu_open_key.is_some() {
             self.inspector_ui.font_menu_open_key = None;
@@ -2805,6 +3031,27 @@ impl StudioView {
                     }
                     driver.advance();
                 }
+                TestStep::SimulateDoubleClickNode { node_id } => {
+                    let maybe_pos = self.bounds_reg.borrow().nodes.get(&node_id).map(|g| {
+                        (
+                            f32::from(g.bounds.origin.x + g.bounds.size.width * 0.5) as f64,
+                            f32::from(g.bounds.origin.y + g.bounds.size.height * 0.5) as f64,
+                        )
+                    });
+                    if let Some((x, y)) = maybe_pos {
+                        let win_h = f32::from(window.viewport_size().height) as f64;
+                        cx.spawn(async move |_, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(1))
+                                .await;
+                            theme::dispatch_ui_test_double_click(x, y, win_h);
+                        })
+                        .detach();
+                    } else {
+                        eprintln!("[ui-test] node '{node_id}' not found in bounds registry");
+                    }
+                    driver.advance();
+                }
                 TestStep::SimulateClickPoint { x, y } => {
                     let win_h = f32::from(window.viewport_size().height) as f64;
                     cx.spawn(async move |_, cx| {
@@ -2949,6 +3196,8 @@ impl StudioView {
                     is_option_held,
                     is_edit_mode,
                     selected_node_id,
+                    inline_edit_node_id,
+                    inline_edit_text,
                     count,
                     tasks_len,
                     draft_title,
@@ -2989,6 +3238,28 @@ impl StudioView {
                             "selected_node_id expected {expected:?}, got {:?}",
                             self.client.selected_node_id
                         ));
+                    }
+                    if let Some(ref expected) = inline_edit_node_id {
+                        let actual = self
+                            .inline_text_edit
+                            .as_ref()
+                            .map(|edit| edit.node_id.clone());
+                        if &actual != expected {
+                            failures.push(format!(
+                                "inline_edit_node_id expected {expected:?}, got {actual:?}"
+                            ));
+                        }
+                    }
+                    if let Some(ref expected) = inline_edit_text {
+                        let actual = self
+                            .inline_text_edit
+                            .as_ref()
+                            .map(|edit| edit.input.read(cx).text().to_string());
+                        if actual.as_deref() != Some(expected.as_str()) {
+                            failures.push(format!(
+                                "inline_edit_text expected Some({expected:?}), got {actual:?}"
+                            ));
+                        }
                     }
                     if let Some(expected_count) = count {
                         let actual_count = self
@@ -3617,6 +3888,7 @@ impl StudioView {
                         "ai_model" => Some(self.ai_model_input.clone()),
                         "ai_api_key" => Some(self.ai_api_key_input.clone()),
                         "ai_base_url" => Some(self.ai_base_url_input.clone()),
+                        "inline" => self.inline_text_edit.as_ref().map(|edit| edit.input.clone()),
                         other if other.starts_with("tf:") => {
                             self.canvas_text_inputs.get(other).cloned()
                         }
@@ -4011,6 +4283,7 @@ impl Render for StudioView {
         self.update_animation_clock(cx);
         let held = self.resolve_option_held(window);
         self.apply_option_held(held);
+        self.sync_inline_text_edit_state(cx);
         self.step_ui_test(window, cx);
 
         let theme = self.resolve_theme(window);
@@ -4082,6 +4355,7 @@ impl Render for StudioView {
         } else if let Some(ref snap) = self.client.snapshot {
             let vh_act = view_handle.clone();
             let vh_sel = view_handle.clone();
+            let vh_edit = view_handle.clone();
             let vh_rc = view_handle.clone();
             let vh_drag = view_handle.clone();
             let vh_space = view_handle.clone();
@@ -4116,14 +4390,21 @@ impl Render for StudioView {
                 on_select_node: Rc::new(move |nid, window, cx| {
                     vh_sel.update(cx, |this, cx| {
                         this.context_menu = None;
+                        this.finish_inline_text_edit(cx);
                         window.focus(&this.focus_handle);
                         this.select_node(Some(nid), None, None);
                         this.sync_option_modifier(window, cx);
                         cx.notify();
                     });
                 }),
+                on_edit_text_node: Rc::new(move |nid, window, cx| {
+                    vh_edit.update(cx, |this, cx| {
+                        this.begin_inline_text_edit(nid, window, cx);
+                    });
+                }),
                 on_right_click_node: Rc::new(move |nid, pos, _w, cx| {
                     vh_rc.update(cx, |this, cx| {
+                        this.finish_inline_text_edit(cx);
                         this.context_menu = Some(ContextMenuState {
                             node_id: nid,
                             position: pos,
@@ -4168,6 +4449,12 @@ impl Render for StudioView {
                 active_drop_preview: active_drop,
                 animation_now_ms: Some(self.animation_now_ms),
                 animation_starts: Some(&self.animation_node_starts),
+                inline_text_edit: self.inline_text_edit.as_ref().map(|edit| {
+                    canvas_view::InlineTextEditRender {
+                        node_id: edit.node_id.as_str(),
+                        input: &edit.input,
+                    }
+                }),
             };
 
             canvas_view::render_canvas_tree(
@@ -4726,6 +5013,7 @@ impl Render for StudioView {
                 cx.listener(|this, _, window, cx| {
                     this.context_menu = None;
                     this.inspector_ui.font_menu_open_key = None;
+                    this.finish_inline_text_edit(cx);
                     window.focus(&this.focus_handle);
                     cx.notify();
                 }),

@@ -38,6 +38,9 @@ pub enum TestStep {
         node_id: String,
         alt: bool,
     },
+    SimulateDoubleClickNode {
+        node_id: String,
+    },
     SimulateClickPoint {
         x: f64,
         y: f64,
@@ -61,6 +64,8 @@ pub enum TestStep {
         is_option_held: Option<bool>,
         is_edit_mode: Option<bool>,
         selected_node_id: Option<Option<String>>,
+        inline_edit_node_id: Option<Option<String>>,
+        inline_edit_text: Option<String>,
         count: Option<i64>,
         tasks_len: Option<usize>,
         draft_title: Option<String>,
@@ -443,6 +448,13 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .to_string(),
                 alt: item.get("alt").and_then(Value::as_bool).unwrap_or(false),
             },
+            "simulate_double_click_node" => TestStep::SimulateDoubleClickNode {
+                node_id: item
+                    .get("node_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "simulate_double_click_node missing 'node_id'".to_string())?
+                    .to_string(),
+            },
             "simulate_click_point" => TestStep::SimulateClickPoint {
                 x: item
                     .get("x")
@@ -498,6 +510,13 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                 selected_node_id: item
                     .get("selected_node_id")
                     .map(|v| v.as_str().map(ToOwned::to_owned)),
+                inline_edit_node_id: item
+                    .get("inline_edit_node_id")
+                    .map(|v| v.as_str().map(ToOwned::to_owned)),
+                inline_edit_text: item
+                    .get("inline_edit_text")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
                 count: item.get("count").and_then(Value::as_i64),
                 tasks_len: item
                     .get("tasks_len")
@@ -789,10 +808,12 @@ mod tests {
             {"action": "set_presentation", "mode": "side_panel"},
             {"action": "simulate_modifiers", "alt": true},
             {"action": "simulate_click_node", "node_id": "title", "alt": true},
+            {"action": "simulate_double_click_node", "node_id": "title"},
+            {"action": "set_input_text", "target": "inline", "text": "Direct edit"},
             {"action": "focus_inspector_input", "key": "num:title:size"},
             {"action": "simulate_modifiers", "alt": false},
             {"action": "simulate_enter_key"},
-            {"action": "assert_state", "is_option_held": false, "is_edit_mode": false, "selected_node_id": "title", "tasks_len": 3, "draft_title": "", "input_target": "tf:main:task_input", "input_text": ""},
+            {"action": "assert_state", "is_option_held": false, "is_edit_mode": false, "selected_node_id": "title", "inline_edit_node_id": null, "inline_edit_text": "Direct edit", "tasks_len": 3, "draft_title": "", "input_target": "tf:main:task_input", "input_text": ""},
             {"action": "assert_node_size", "node_id": "task_delete_btn#2", "width": 36.0, "height": 36.0},
             {"action": "select_motion_keyframe", "index": 1},
             {"action": "add_motion_keyframe"},
@@ -804,6 +825,6 @@ mod tests {
             {"action": "exit"}
         ]"#;
         let steps = parse_script(json).expect("valid script");
-        assert_eq!(steps.len(), 35);
+        assert_eq!(steps.len(), 37);
     }
 }

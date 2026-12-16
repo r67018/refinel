@@ -51,6 +51,7 @@ pub fn render_comparison_workspace(
                 on_act(vid_act.clone(), action, args, window, cx);
             }),
             on_select_node: Rc::new(|_, _, _| {}),
+            on_edit_text_node: Rc::new(|_, _, _| {}),
             on_right_click_node: Rc::new(|_, _, _, _| {}),
             on_start_node_drag: Rc::new(|_, _, _, _| {}),
             on_start_spacing_drag: Rc::new(|_, _, _, _, _, _| {}),
@@ -68,6 +69,7 @@ pub fn render_comparison_workspace(
             active_drop_preview: None,
             animation_now_ms: None,
             animation_starts: None,
+            inline_text_edit: None,
         };
         let bounds_reg = Rc::new(RefCell::new(NodeBoundsRegistry::default()));
 

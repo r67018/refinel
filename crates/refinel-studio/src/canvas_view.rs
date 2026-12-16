@@ -10,7 +10,7 @@ use gpui::{
     PathBuilder, Pixels, Point, ShapedLine, SharedString, Style, TextRun, Window, canvas, div,
     fill, font, point, prelude::*, px, relative, size,
 };
-use refinel_core::{RenderNode, ResolvedPropValue, RuntimeValue};
+use refinel_core::{PropProvenance, RenderNode, ResolvedPropValue, RuntimeValue};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -265,10 +265,17 @@ struct EditOverlayPrepaint {
 pub struct CanvasCallbacks {
     pub on_invoke_action: Rc<dyn Fn(String, Vec<RuntimeValue>, &mut Window, &mut gpui::App)>,
     pub on_select_node: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_edit_text_node: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_right_click_node: Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut gpui::App)>,
     pub on_start_node_drag: Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut gpui::App)>,
     pub on_start_spacing_drag:
         Rc<dyn Fn(String, SpacingHandleKind, f64, Point<Pixels>, &mut Window, &mut gpui::App)>,
+}
+
+#[derive(Clone, Copy)]
+pub struct InlineTextEditRender<'a> {
+    pub node_id: &'a str,
+    pub input: &'a Entity<StudioTextInput>,
 }
 
 pub struct CanvasRenderOptions<'a> {
@@ -284,6 +291,8 @@ pub struct CanvasRenderOptions<'a> {
     pub animation_now_ms: Option<f64>,
     /// Per-node animation start timestamps in milliseconds keyed by rendered node id.
     pub animation_starts: Option<&'a HashMap<String, f64>>,
+    /// Active on-canvas text editor rendered in place of the matching text/button content.
+    pub inline_text_edit: Option<InlineTextEditRender<'a>>,
 }
 
 impl<'a> CanvasRenderOptions<'a> {
@@ -1736,13 +1745,20 @@ fn render_node_inner(
         if is_edit_mode && !node.id.is_empty() {
             let on_sel = Rc::clone(&callbacks.on_select_node);
             let on_drag = Rc::clone(&callbacks.on_start_node_drag);
+            let on_edit_text = Rc::clone(&callbacks.on_edit_text_node);
+            let can_inline_edit = inline_editable_text_prop(node).is_some();
             let nid = node.id.clone();
+            let nid_for_edit = node.id.clone();
             el = el.cursor_pointer().on_mouse_down(
                 MouseButton::Left,
                 move |ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     on_sel(nid.clone(), window, cx);
-                    if !is_root {
+                    if ev.click_count >= 2 {
+                        if can_inline_edit {
+                            on_edit_text(nid_for_edit.clone(), window, cx);
+                        }
+                    } else if !is_root {
                         on_drag(nid.clone(), ev.position, window, cx);
                     }
                 },
@@ -1898,6 +1914,10 @@ fn render_node_inner(
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
             let icon_name = icon_name_val(props.get("icon"));
+            let inline_edit = opts
+                .inline_text_edit
+                .as_ref()
+                .filter(|edit| edit.node_id == node.id);
 
             let has_text = !text.is_empty();
             let has_icon_present = icon_name.is_some();
@@ -1919,6 +1939,9 @@ fn render_node_inner(
                 .text_color(fg);
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            if inline_edit.is_some() && !is_root && number_val(props.get("width")).is_none() {
+                d = d.min_w(px((size_pt * 2.5).max(64.0)));
+            }
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1926,7 +1949,21 @@ fn render_node_inner(
                 d = d.child(catalog_icon(name, (size_pt * 0.92).clamp(12.0, 36.0), fg));
             }
             if has_text || !has_icon_present {
-                d = d.child(text);
+                d = d.child(
+                    div()
+                        .when(inline_edit.is_some(), |el| el.opacity(0.0))
+                        .child(text),
+                );
+            }
+            if let Some(edit) = inline_edit {
+                d = d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .child(edit.input.clone()),
+                );
             }
             d.into_any_element()
         }
@@ -1945,6 +1982,10 @@ fn render_node_inner(
             let icon_name = icon_name_val(props.get("icon"));
             let action_call = action_val(props.get("on-tap"))
                 .map(|(name, args)| (name.to_string(), args.to_vec()));
+            let inline_edit = opts
+                .inline_text_edit
+                .as_ref()
+                .filter(|edit| edit.node_id == node.id);
 
             let has_label = !label.is_empty();
             let is_icon_only = icon_name.is_some() && !has_label;
@@ -2006,6 +2047,9 @@ fn render_node_inner(
                     d = d.flex_shrink_0();
                 }
             }
+            if inline_edit.is_some() && !is_root && number_val(props.get("width")).is_none() {
+                d = d.min_w(px((size_pt * 2.5).max(64.0)));
+            }
 
             d = wrap_interactive(d);
             if !is_edit_mode && let Some((action, action_args)) = action_call {
@@ -2021,7 +2065,22 @@ fn render_node_inner(
                 d = d.child(catalog_icon(name, (size_pt * 0.92).clamp(12.0, 28.0), fg));
             }
             if has_label || icon_name.is_none() {
-                d = d.child(div().whitespace_nowrap().child(label));
+                d = d.child(
+                    div()
+                        .when(inline_edit.is_some(), |el| el.opacity(0.0))
+                        .whitespace_nowrap()
+                        .child(label),
+                );
+            }
+            if let Some(edit) = inline_edit {
+                d = d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .child(edit.input.clone()),
+                );
             }
             d.into_any_element()
         }
@@ -2262,6 +2321,7 @@ pub fn collect_text_field_specs(
                 masked: false,
                 multiline: false,
                 max_lines: 1,
+                line_height: None,
                 intrinsic_content_width,
             },
         });
@@ -2541,6 +2601,81 @@ pub fn state_bind_val(val: Option<&ResolvedPropValue>) -> Option<(String, String
         }
         _ => None,
     }
+}
+
+/// Returns the literal text property that can be edited directly on the canvas for a node.
+/// Dynamic expressions and icon-bearing nodes stay inspector-editable only.
+pub fn inline_editable_text_prop(node: &RenderNode) -> Option<&'static str> {
+    let prop = match node.kind.as_str() {
+        "text" => "value",
+        "button" => "label",
+        _ => return None,
+    };
+    if let Some(icon) = node.props.iter().find(|p| p.name == "icon") {
+        let has_icon = match &icon.provenance {
+            PropProvenance::Literal { .. } => icon_name_val(Some(&icon.value)).is_some(),
+            _ => true,
+        };
+        if has_icon {
+            return None;
+        }
+    }
+    let value_prop = node.props.iter().find(|p| p.name == prop)?;
+    matches!(value_prop.provenance, PropProvenance::Literal { .. }).then_some(prop)
+}
+
+/// Builds an inline editor style that matches the node's rendered text appearance.
+pub fn inline_text_edit_style(
+    node: &RenderNode,
+    client: &StudioClientState,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+) -> Option<TextInputStyle> {
+    inline_editable_text_prop(node)?;
+    let is_button = node.kind == "button";
+    let props = client.effective_props(node);
+    let size_pt = number_val(props.get("size"))
+        .unwrap_or(16.0)
+        .clamp(6.0, 240.0);
+    let weight = RefinelWeight::from_keyword(
+        keyword_val(props.get("weight")),
+        if is_button {
+            RefinelWeight::Medium
+        } else {
+            RefinelWeight::Regular
+        },
+    );
+    let family = fonts.resolve(props.get("font"));
+    let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
+    let (pad_x, pad_y) = match number_val(props.get("padding")) {
+        Some(p) => (p, p),
+        None if is_button => (16.0, 10.0),
+        None => (0.0, 0.0),
+    };
+    let line_height = if is_button {
+        (size_pt * 1.24).max(18.0)
+    } else {
+        (size_pt * 1.24).max(16.0)
+    };
+    Some(TextInputStyle {
+        font_family: family,
+        font_weight: weight.to_gpui(),
+        font_size: size_pt,
+        text_color: fg,
+        placeholder_color: fg.opacity(0.38),
+        selection_bg: theme.accent.opacity(0.28),
+        caret_color: theme.accent,
+        bg_color: None,
+        radius: 0.0,
+        pad_x,
+        pad_y,
+        align: TextHorizontalAlign::Center,
+        masked: false,
+        multiline: false,
+        max_lines: 1,
+        line_height: Some(line_height),
+        intrinsic_content_width: None,
+    })
 }
 
 #[cfg(test)]
@@ -3187,5 +3322,140 @@ mod tests {
         assert!(!should_prevent_flex_shrink("text", false, false, true));
         assert!(!should_prevent_flex_shrink("text", false, true, true));
         assert!(!should_prevent_flex_shrink("hstack", true, false, false));
+    }
+
+    fn inline_test_node(
+        kind: &str,
+        props: Vec<(&str, ResolvedPropValue, PropProvenance)>,
+    ) -> RenderNode {
+        RenderNode {
+            id: "sample".to_string(),
+            source_id: None,
+            kind: kind.to_string(),
+            props: props
+                .into_iter()
+                .map(|(name, value, provenance)| refinel_core::ResolvedProp {
+                    name: name.to_string(),
+                    value,
+                    provenance,
+                })
+                .collect(),
+            active_branch: None,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn inline_text_edit_only_allows_literal_text_and_button_copy() {
+        let literal = PropProvenance::Literal {
+            source: "\"Hello\"".to_string(),
+        };
+        let text = inline_test_node(
+            "text",
+            vec![(
+                "value",
+                ResolvedPropValue::String {
+                    value: "Hello".to_string(),
+                },
+                literal.clone(),
+            )],
+        );
+        assert_eq!(inline_editable_text_prop(&text), Some("value"));
+
+        let dynamic_text = inline_test_node(
+            "text",
+            vec![(
+                "value",
+                ResolvedPropValue::String {
+                    value: "Hello".to_string(),
+                },
+                PropProvenance::Expression {
+                    source: "(str count)".to_string(),
+                },
+            )],
+        );
+        assert_eq!(inline_editable_text_prop(&dynamic_text), None);
+
+        let button = inline_test_node(
+            "button",
+            vec![(
+                "label",
+                ResolvedPropValue::String {
+                    value: "Save".to_string(),
+                },
+                literal.clone(),
+            )],
+        );
+        assert_eq!(inline_editable_text_prop(&button), Some("label"));
+
+        let icon_button = inline_test_node(
+            "button",
+            vec![
+                (
+                    "label",
+                    ResolvedPropValue::String {
+                        value: "Add".to_string(),
+                    },
+                    literal.clone(),
+                ),
+                (
+                    "icon",
+                    ResolvedPropValue::Icon {
+                        name: "plus".to_string(),
+                    },
+                    literal.clone(),
+                ),
+            ],
+        );
+        assert_eq!(inline_editable_text_prop(&icon_button), None);
+
+        let container = inline_test_node("box", Vec::new());
+        assert_eq!(inline_editable_text_prop(&container), None);
+    }
+
+    #[test]
+    fn inline_text_edit_style_matches_text_typography() {
+        let literal = PropProvenance::Literal {
+            source: "\"Hello\"".to_string(),
+        };
+        let node = inline_test_node(
+            "text",
+            vec![
+                (
+                    "value",
+                    ResolvedPropValue::String {
+                        value: "Hello".to_string(),
+                    },
+                    literal.clone(),
+                ),
+                (
+                    "size",
+                    ResolvedPropValue::Number { value: 24.0 },
+                    literal.clone(),
+                ),
+                (
+                    "weight",
+                    ResolvedPropValue::Keyword {
+                        value: "bold".to_string(),
+                    },
+                    literal.clone(),
+                ),
+                ("padding", ResolvedPropValue::Number { value: 6.0 }, literal),
+            ],
+        );
+        let client = StudioClientState::new("ws://127.0.0.1:0/ws".into(), true);
+        let theme = ResolvedTheme::for_dark(true);
+        let fonts = FontCatalog::from_names(Vec::new());
+        let style = inline_text_edit_style(&node, &client, &theme, &fonts).expect("editable style");
+        assert_eq!(style.font_size, 24.0);
+        assert_eq!(style.font_weight, FontWeight::BOLD);
+        assert_eq!(style.pad_x, 6.0);
+        assert_eq!(style.pad_y, 6.0);
+        let line_height = style.line_height.expect("line height");
+        assert!(
+            (line_height - 29.76).abs() < 0.01,
+            "line_height={line_height}"
+        );
+        assert_eq!(style.align, TextHorizontalAlign::Center);
     }
 }

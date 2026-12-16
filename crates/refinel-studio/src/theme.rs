@@ -483,7 +483,13 @@ pub fn dispatch_ui_test_enter_key() {}
 /// Dispatches synthetic macOS mouse move + left click `NSEvent`s directly to the Refinel Studio
 /// `NSWindow` during opt-in automated UI tests (`REFINEL_UI_TEST_SCRIPT`).
 #[cfg(target_os = "macos")]
-pub fn dispatch_ui_test_left_click(x: f64, y: f64, window_height: f64, alt: bool) {
+fn dispatch_ui_test_left_click_with_count(
+    x: f64,
+    y: f64,
+    window_height: f64,
+    alt: bool,
+    click_count: isize,
+) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
     use objc2_foundation::NSPoint;
@@ -502,10 +508,10 @@ pub fn dispatch_ui_test_left_click(x: f64, y: f64, window_height: f64, alt: bool
     };
     let loc = NSPoint::new(x, (window_height - y).max(0.0));
     let w_num = win.windowNumber();
-    for (ev_type, click_count, pressure) in [
-        (NSEventType::MouseMoved, 0, 0.0_f32),
-        (NSEventType::LeftMouseDown, 1, 1.0_f32),
-        (NSEventType::LeftMouseUp, 1, 0.0_f32),
+    for (ev_type, event_click_count, pressure) in [
+        (NSEventType::MouseMoved, 0_isize, 0.0_f32),
+        (NSEventType::LeftMouseDown, click_count, 1.0_f32),
+        (NSEventType::LeftMouseUp, click_count, 0.0_f32),
     ] {
         if let Some(ev) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
             ev_type,
@@ -515,7 +521,7 @@ pub fn dispatch_ui_test_left_click(x: f64, y: f64, window_height: f64, alt: bool
             w_num,
             None,
             0,
-            click_count,
+            event_click_count,
             pressure,
         ) {
             win.sendEvent(&ev);
@@ -523,8 +529,22 @@ pub fn dispatch_ui_test_left_click(x: f64, y: f64, window_height: f64, alt: bool
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn dispatch_ui_test_left_click(x: f64, y: f64, window_height: f64, alt: bool) {
+    dispatch_ui_test_left_click_with_count(x, y, window_height, alt, 1);
+}
+
+#[cfg(target_os = "macos")]
+pub fn dispatch_ui_test_double_click(x: f64, y: f64, window_height: f64) {
+    dispatch_ui_test_left_click_with_count(x, y, window_height, false, 1);
+    dispatch_ui_test_left_click_with_count(x, y, window_height, false, 2);
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn dispatch_ui_test_left_click(_x: f64, _y: f64, _window_height: f64, _alt: bool) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn dispatch_ui_test_double_click(_x: f64, _y: f64, _window_height: f64) {}
 
 /// Pointer event kind for synthetic UI tests (`REFINEL_UI_TEST_SCRIPT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
