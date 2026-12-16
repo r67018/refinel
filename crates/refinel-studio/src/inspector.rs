@@ -264,7 +264,7 @@ pub enum InspectorCategory {
 
 impl InspectorCategory {
     /// Canonical tab order shared across all editable element kinds.
-    pub const ALL: [Self; 4] = [Self::Text, Self::Layout, Self::Appearance, Self::Motion];
+    pub const ALL: [Self; 4] = [Self::Text, Self::Appearance, Self::Layout, Self::Motion];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -303,7 +303,7 @@ impl InspectorCategory {
     pub fn for_kind(kind: &str) -> &'static [Self] {
         match kind {
             "text" | "button" | "text-field" => &Self::ALL,
-            "vstack" | "hstack" | "box" => &[Self::Layout, Self::Appearance, Self::Motion],
+            "vstack" | "hstack" | "box" => &[Self::Appearance, Self::Layout, Self::Motion],
             _ => &[],
         }
     }
@@ -697,7 +697,7 @@ pub fn render_inspector(
         );
     }
 
-    // Photoshop-style category tab bar (`テキスト` / `レイアウト` / `見た目` / `動き`)
+    // Photoshop-style category tab bar (`テキスト` / `見た目` / `レイアウト` / `動き`)
     let active_category = ui_state.active_category.resolve_for_kind(&node.kind);
     let tabs = InspectorCategory::for_kind(&node.kind);
     if !tabs.is_empty() {
@@ -5928,8 +5928,8 @@ mod tests {
             canonical,
             [
                 InspectorCategory::Text,
-                InspectorCategory::Layout,
                 InspectorCategory::Appearance,
+                InspectorCategory::Layout,
                 InspectorCategory::Motion,
             ]
         );
@@ -5941,8 +5941,8 @@ mod tests {
             assert_eq!(
                 InspectorCategory::for_kind(kind),
                 &[
-                    InspectorCategory::Layout,
                     InspectorCategory::Appearance,
+                    InspectorCategory::Layout,
                     InspectorCategory::Motion,
                 ]
             );
@@ -5969,7 +5969,7 @@ mod tests {
         let mut state = InspectorUiState::default();
         let vstack = sample_node("vstack", Vec::new());
         state.on_selection_changed(Some(&vstack), None);
-        assert_eq!(state.active_category, InspectorCategory::Layout);
+        assert_eq!(state.active_category, InspectorCategory::Appearance);
     }
 
     #[test]
@@ -5986,7 +5986,7 @@ mod tests {
         state.on_selection_changed(Some(&text_a), None);
         assert_eq!(state.active_category, InspectorCategory::Text);
         state.on_selection_changed(Some(&vstack), None);
-        assert_eq!(state.active_category, InspectorCategory::Layout);
+        assert_eq!(state.active_category, InspectorCategory::Appearance);
         state.on_selection_changed(Some(&text_a), None);
         assert_eq!(state.active_category, InspectorCategory::Text);
 
