@@ -20,7 +20,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tracing::warn;
 
-const MAX_AGENT_TURNS: usize = 8;
+const MAX_AGENT_TURNS: usize = 12;
+const MAX_REFINEMENT_ROUNDS: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -726,6 +727,9 @@ impl AiChatEngine {
         let mut final_reply = String::new();
         let mut was_cancelled = false;
         let mut edited_since_last_verify = false;
+        let mut has_applied_edits = false;
+        let mut polish_requested = prompt_requests_design_polish(user_prompt);
+        let mut refinements_done = 0usize;
 
         for turn in 0..MAX_AGENT_TURNS {
             if cancel.is_cancelled() {
@@ -843,6 +847,16 @@ impl AiChatEngine {
                         continue;
                     }
                 }
+                if has_applied_edits
+                    && polish_requested
+                    && refinements_done < MAX_REFINEMENT_ROUNDS
+                    && turn + 1 < MAX_AGENT_TURNS
+                {
+                    refinements_done += 1;
+                    final_reply.clear();
+                    conversation.push(ConversationItem::User(build_refinement_prompt(&scope)));
+                    continue;
+                }
                 break;
             }
 
@@ -926,6 +940,10 @@ impl AiChatEngine {
                     Ok(val) => {
                         if matches!(call.name.as_str(), "update_node" | "replace_screen") {
                             edited_since_last_verify = true;
+                            has_applied_edits = true;
+                            if call.name == "replace_screen" {
+                                polish_requested = true;
+                            }
                         } else if call.name == "verify" {
                             edited_since_last_verify = false;
                         }
@@ -997,7 +1015,11 @@ impl AiChatEngine {
         } else if !final_reply.trim().is_empty() {
             sanitize_reply(&final_reply)
         } else if summary.is_some() {
-            "変更を適用しました。".to_string()
+            if refinements_done > 0 {
+                "変更を適用し、細部まで調整しました。".to_string()
+            } else {
+                "変更を適用しました。".to_string()
+            }
         } else {
             "応答が空でした。設定を確認して再度お試しください。".to_string()
         };
@@ -1099,6 +1121,9 @@ impl AiChatEngine {
         let mut final_reply = String::new();
         let mut was_cancelled = false;
         let mut edited_since_last_verify = false;
+        let mut has_applied_edits = false;
+        let polish_requested = prompt_requests_design_polish(user_prompt);
+        let mut refinements_done = 0usize;
 
         for turn in 0..MAX_AGENT_TURNS {
             if cancel.is_cancelled() {
@@ -1202,6 +1227,16 @@ impl AiChatEngine {
                         continue;
                     }
                 }
+                if has_applied_edits
+                    && polish_requested
+                    && refinements_done < MAX_REFINEMENT_ROUNDS
+                    && turn + 1 < MAX_AGENT_TURNS
+                {
+                    refinements_done += 1;
+                    final_reply.clear();
+                    conversation.push(ConversationItem::User(build_refinement_prompt(&scope)));
+                    continue;
+                }
                 break;
             }
 
@@ -1298,6 +1333,7 @@ impl AiChatEngine {
                     Ok(val) => {
                         if call.name == "update_node" {
                             edited_since_last_verify = true;
+                            has_applied_edits = true;
                         } else if call.name == "verify" {
                             edited_since_last_verify = false;
                         }
@@ -1352,11 +1388,12 @@ impl AiChatEngine {
         } else if !final_reply.trim().is_empty() {
             self.finish_node_ai(node_id.to_string(), Some(final_reply), None)
         } else if summary.is_some() {
-            self.finish_node_ai(
-                node_id.to_string(),
-                Some(format!("{node_id} を調整しました。")),
-                None,
-            )
+            let reply = if refinements_done > 0 {
+                format!("{node_id} を細部まで調整しました。")
+            } else {
+                format!("{node_id} を調整しました。")
+            };
+            self.finish_node_ai(node_id.to_string(), Some(reply), None)
         } else {
             self.finish_node_ai(
                 node_id.to_string(),
@@ -1364,6 +1401,81 @@ impl AiChatEngine {
                 Some("応答が空でした。設定を確認して再度お試しください。".to_string()),
             )
         }
+    }
+}
+
+fn prompt_requests_design_polish(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    const DESIGN_INTENT_KEYWORDS: &[&str] = &[
+        "デザイン",
+        "作って",
+        "作成",
+        "生成",
+        "おしゃれ",
+        "オシャレ",
+        "かっこいい",
+        "かっこよく",
+        "カッコいい",
+        "かわいい",
+        "可愛い",
+        "モダン",
+        "シンプル",
+        "洗練",
+        "整えて",
+        "見やすく",
+        "使いやすく",
+        "改善",
+        "ブラッシュアップ",
+        "刷新",
+        "リニューアル",
+        "レイアウト",
+        "雰囲気",
+        "色合い",
+        "トーン",
+        "センス",
+        "いい感じ",
+        "よくして",
+        "良くして",
+        "きれい",
+        "綺麗",
+        "見た目",
+        "design",
+        "redesign",
+        "modern",
+        "polish",
+        "refine",
+        "layout",
+        "style",
+        "create",
+        "build",
+    ];
+    if DESIGN_INTENT_KEYWORDS
+        .iter()
+        .any(|keyword| lower.contains(keyword))
+    {
+        return true;
+    }
+
+    const BROAD_CONTEXT_KEYWORDS: &[&str] = &["画面", "アプリ", "全体", "ui", "ux"];
+    const SINGLE_EDIT_KEYWORDS: &[&str] = &[
+        "サイズ", "色", "青く", "赤く", "緑", "白く", "黒く", "角丸", "余白", "間隔", "太さ",
+        "フォント", "文言", "ラベル", "幅", "高さ", "アイコン", "丸み", "size", "color", "radius",
+        "padding", "gap", "width", "height", "font", "label", "icon",
+    ];
+    BROAD_CONTEXT_KEYWORDS
+        .iter()
+        .any(|keyword| lower.contains(keyword))
+        && !SINGLE_EDIT_KEYWORDS
+            .iter()
+            .any(|keyword| lower.contains(keyword))
+}
+
+fn build_refinement_prompt(scope: &AiEditScope) -> String {
+    match scope {
+        AiEditScope::Screen => "仕上げ確認に進んでください。変更を適用しただけで終わらせず、現在のソースと状態を確認し、余白、要素間隔、文字サイズと太さ、行揃え、色のコントラスト、角丸、アイコンの有無、状態や文言の抜けを見直してください。不揃いや仮の値があれば update_node または replace_screen で調整し、必要な修正が終わったら日本語で簡潔に完了報告してください。".to_string(),
+        AiEditScope::Node { node_id } => format!(
+            "仕上げ確認に進んでください。対象コンポーネント {node_id} を変更しただけで終わらせず、余白、文字サイズと太さ、色のコントラスト、角丸、配置のバランスを見直し、不揃いがあれば update_node で {node_id} だけを微調整してください。必要な修正が終わったら日本語で簡潔に完了報告してください。"
+        ),
     }
 }
 
@@ -3145,4 +3257,38 @@ fn find_parent_stack<'a>(node: &'a RenderNode, child_id: &str) -> Option<&'a Ren
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn design_polish_request_detection_skips_single_property_edits() {
+        assert!(prompt_requests_design_polish("基本的な画面を作って"));
+        assert!(prompt_requests_design_polish("かっこいいデザインにして"));
+        assert!(prompt_requests_design_polish("もっと見やすく整えて"));
+        assert!(prompt_requests_design_polish("Build a task app"));
+        assert!(!prompt_requests_design_polish("サイズを24にして"));
+        assert!(!prompt_requests_design_polish("タイトルサイズを36にして"));
+        assert!(!prompt_requests_design_polish("画面のタイトルサイズを36にして"));
+        assert!(!prompt_requests_design_polish("全体を青くして"));
+        assert!(!prompt_requests_design_polish("タイトルを調整して"));
+        assert!(!prompt_requests_design_polish("確認だけして"));
+    }
+
+    #[test]
+    fn refinement_prompt_requests_visual_detail_review() {
+        let screen = build_refinement_prompt(&AiEditScope::Screen);
+        assert!(screen.contains("仕上げ確認"));
+        assert!(screen.contains("余白"));
+        assert!(screen.contains("コントラスト"));
+
+        let node = build_refinement_prompt(&AiEditScope::Node {
+            node_id: "title".to_string(),
+        });
+        assert!(node.contains("仕上げ確認"));
+        assert!(node.contains("title"));
+        assert!(node.contains("微調整"));
+    }
 }
