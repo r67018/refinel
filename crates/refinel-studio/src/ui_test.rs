@@ -40,6 +40,7 @@ pub enum TestStep {
     },
     SimulateDoubleClickNode {
         node_id: String,
+        alt: bool,
     },
     SimulateClickPoint {
         x: f64,
@@ -454,6 +455,7 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "simulate_double_click_node missing 'node_id'".to_string())?
                     .to_string(),
+                alt: item.get("alt").and_then(Value::as_bool).unwrap_or(false),
             },
             "simulate_click_point" => TestStep::SimulateClickPoint {
                 x: item
@@ -808,7 +810,7 @@ mod tests {
             {"action": "set_presentation", "mode": "side_panel"},
             {"action": "simulate_modifiers", "alt": true},
             {"action": "simulate_click_node", "node_id": "title", "alt": true},
-            {"action": "simulate_double_click_node", "node_id": "title"},
+            {"action": "simulate_double_click_node", "node_id": "title", "alt": true},
             {"action": "set_input_text", "target": "inline", "text": "Direct edit"},
             {"action": "focus_inspector_input", "key": "num:title:size"},
             {"action": "simulate_modifiers", "alt": false},

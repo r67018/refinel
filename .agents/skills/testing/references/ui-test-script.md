@@ -110,7 +110,7 @@ AIチャットを統合すると、右側ドックで編集とチャットがタ
 | --- | --- | --- |
 | `simulate_modifiers` | `alt` bool | Option キー押下状態を送信する |
 | `simulate_click_node` | `node_id`, `alt` bool | ノード中央への左クリックを送信する |
-| `simulate_double_click_node` | `node_id` | ノード中央へのダブルクリックを送信する |
+| `simulate_double_click_node` | `node_id`, `alt` bool | ノード中央へのダブルクリックを送信する |
 | `simulate_click_point` | `x`, `y` | コンテンツ左上からの座標（ポイント）を左クリックする |
 | `simulate_drag_point` | `x1`, `y1`, `x2`, `y2` | コンテンツ左上からの座標間をドラッグする |
 | `simulate_spacing_handle` | `kind` `"padding"` / `"gap"`, `mode` `"hover"` / `"drag_hold"` / `"release"`, `dx`, `dy` | 余白ハンドル操作を送信する |
