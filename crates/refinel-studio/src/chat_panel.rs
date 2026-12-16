@@ -5,14 +5,14 @@ use crate::motion::MotionStore;
 use crate::text_input::StudioTextInput;
 use crate::theme::ResolvedTheme;
 use crate::widgets::{self, SegmentStyle};
-use refinel_server::{
-    AiBackendKind, AiConfig, ChatRole, CliPreset, STANDARD_EFFORT_LEVELS, ToolExecutionRecord,
-    ToolRunStatus,
-};
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, Entity, FontWeight, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, MouseButton, Pixels, Point, ScrollHandle, SharedString, Size,
     Style, TextAlign, TextRun, Window, WrappedLine, div, point, prelude::*, px, size,
+};
+use refinel_server::{
+    AiBackendKind, AiConfig, ChatRole, CliPreset, STANDARD_EFFORT_LEVELS, ToolExecutionRecord,
+    ToolRunStatus,
 };
 use std::rc::Rc;
 
@@ -168,13 +168,13 @@ pub fn render_chat_panel(
 
     if is_popover {
         let on_drag_title = Rc::clone(&callbacks.on_start_popover_drag);
-        title_area = title_area.cursor_grab().on_mouse_down(
-            MouseButton::Left,
-            move |ev, window, cx| {
-                cx.stop_propagation();
-                on_drag_title(ev.position, window, cx);
-            },
-        );
+        title_area =
+            title_area
+                .cursor_grab()
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    cx.stop_propagation();
+                    on_drag_title(ev.position, window, cx);
+                });
     }
 
     let mut header_actions = div()
@@ -258,9 +258,7 @@ pub fn render_chat_panel(
                 .rounded(px(16.0))
                 .shadow(theme.popover_shadows())
         })
-        .when(!is_popover, |el| {
-            el.flex_1().min_h_0()
-        })
+        .when(!is_popover, |el| el.flex_1().min_h_0())
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
@@ -593,10 +591,7 @@ pub fn render_chat_panel(
         )
         .child(action_btn);
 
-    panel
-        .child(messages_col)
-        .child(send_row)
-        .into_any_element()
+    panel.child(messages_col).child(send_row).into_any_element()
 }
 
 pub(crate) fn render_tool_log(
@@ -935,7 +930,12 @@ fn render_settings_body(
                 .items_center()
                 .gap(px(6.0))
                 .w_full()
-                .child(div().flex_1().min_w_0().child(input_box(inputs.api_key, theme)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(input_box(inputs.api_key, theme)),
+                )
                 .child(action_btn);
 
             content = content
@@ -1339,12 +1339,17 @@ pub(crate) fn format_designer_tool_label(tool: &ToolExecutionRecord) -> String {
                 clean_update_summary(trimmed)
             }
         }
-        _ => "デザインを変更".to_string(),
+        other => designer_label_for_tool_name(other)
+            .unwrap_or("デザインを変更")
+            .to_string(),
     }
 }
 
 fn format_designer_tool_summary(summary: &str) -> String {
     let trimmed = summary.trim();
+    if let Some(cleaned) = format_structured_tool_summary(trimmed) {
+        return cleaned;
+    }
     if let Some(rest) = trimmed.strip_prefix("propose_variants:") {
         let rest = rest.trim();
         return if rest.is_empty() {
@@ -1375,6 +1380,104 @@ fn format_designer_tool_summary(summary: &str) -> String {
         "変更を適用".to_string()
     } else {
         cleaned
+    }
+}
+
+fn designer_label_for_tool_name(name: &str) -> Option<&'static str> {
+    match name {
+        "get_source" | "get_document" | "get_selection" | "get_state" => Some("画面を確認"),
+        "replace_screen" => Some("画面を更新"),
+        "remove_screen" => Some("画面を削除"),
+        "propose_variants" => Some("比較案を作成"),
+        "verify" => Some("整合性を確認"),
+        "compile" => Some("出力を確認"),
+        "update_node" | "insert_node" | "replace_node" | "remove_node" => Some("デザインを変更"),
+        "upsert_token" | "remove_token" => Some("配色を変更"),
+        "upsert_style" | "remove_style" => Some("スタイルを変更"),
+        "upsert_record" | "remove_record" | "upsert_enum" | "remove_enum" => {
+            Some("データ構成を変更")
+        }
+        "upsert_function" | "remove_function" => Some("処理を変更"),
+        "upsert_state" | "remove_state" => Some("状態を変更"),
+        "upsert_action" | "remove_action" => Some("動きを変更"),
+        "set_capabilities" => Some("機能を更新"),
+        "rename_app" => Some("アプリ名を変更"),
+        _ => None,
+    }
+}
+
+const STRUCTURED_TOOL_NAMES: &[&str] = &[
+    "get_document",
+    "insert_node",
+    "replace_node",
+    "remove_node",
+    "remove_screen",
+    "set_capabilities",
+    "upsert_token",
+    "remove_token",
+    "upsert_style",
+    "remove_style",
+    "upsert_record",
+    "remove_record",
+    "upsert_enum",
+    "remove_enum",
+    "upsert_function",
+    "remove_function",
+    "upsert_state",
+    "remove_state",
+    "upsert_action",
+    "remove_action",
+    "rename_app",
+];
+
+fn format_structured_tool_summary(summary: &str) -> Option<String> {
+    let contains_structured = summary.split(',').any(|part| {
+        let part = part.trim();
+        STRUCTURED_TOOL_NAMES
+            .iter()
+            .any(|name| part == *name || part.starts_with(&format!("{name}:")))
+    });
+    if !contains_structured {
+        return None;
+    }
+    let mut labels: Vec<String> = Vec::new();
+    for part in summary.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (name, detail) = match part.split_once(':') {
+            Some((name, detail)) => (name.trim(), detail.trim()),
+            None => (part, ""),
+        };
+        let label = match name {
+            "propose_variants" => {
+                if detail.is_empty() {
+                    "比較案を作成".to_string()
+                } else {
+                    detail.to_string()
+                }
+            }
+            "update_node" => {
+                let cleaned = clean_update_summary(detail);
+                if cleaned.is_empty() {
+                    "デザインを変更".to_string()
+                } else {
+                    cleaned
+                }
+            }
+            other => designer_label_for_tool_name(other)
+                .map(str::to_string)
+                .unwrap_or_else(|| clean_update_summary(part)),
+        };
+        if !label.is_empty() && !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    if labels.is_empty() {
+        Some("変更を適用".to_string())
+    } else {
+        Some(labels.join("・"))
     }
 }
 
@@ -1528,7 +1631,9 @@ impl Element for WrappedMessageText {
     ) {
         let needs_remeasure = match state.as_ref() {
             None => true,
-            Some(layout) => bounds.size.width > px(16.0) && bounds.size.width + px(0.5) < layout.size.width,
+            Some(layout) => {
+                bounds.size.width > px(16.0) && bounds.size.width + px(0.5) < layout.size.width
+            }
         };
         if needs_remeasure {
             let wrap_w = px(f32::from(bounds.size.width)
@@ -1635,11 +1740,7 @@ fn max_wrapped_lines_width(lines: &[WrappedLine]) -> Pixels {
         .fold(px(0.0), Pixels::max)
 }
 
-fn resolve_wrapped_message_width(
-    actual_w: Pixels,
-    wrap_limit: Pixels,
-    fill_width: bool,
-) -> Pixels {
+fn resolve_wrapped_message_width(actual_w: Pixels, wrap_limit: Pixels, fill_width: bool) -> Pixels {
     let limit = f32::from(wrap_limit).max(16.0);
     let measured = f32::from(actual_w);
     if fill_width {
@@ -1802,7 +1903,10 @@ mod tests {
             detail: "update_node: title :icon :icon/copy".to_string(),
             status: ToolRunStatus::Success,
         };
-        assert_eq!(format_designer_tool_label(&offline_rec), "title アイコン copy");
+        assert_eq!(
+            format_designer_tool_label(&offline_rec),
+            "title アイコン copy"
+        );
 
         assert_eq!(
             format_designer_tool_summary("update_node: title :size 24"),
@@ -1812,7 +1916,29 @@ mod tests {
             format_designer_tool_summary("propose_variants: エメラルド案 / バイオレット案"),
             "エメラルド案 / バイオレット案"
         );
-        assert_eq!(format_designer_tool_summary("verify: valid"), "整合性を確認");
+        assert_eq!(
+            format_designer_tool_summary("verify: valid"),
+            "整合性を確認"
+        );
+        assert_eq!(
+            format_designer_tool_summary("upsert_action: reset"),
+            "動きを変更"
+        );
+        assert_eq!(
+            format_designer_tool_summary("upsert_state: bonus, insert_node: extra_btn · 追加"),
+            "状態を変更・デザインを変更"
+        );
+        assert_eq!(
+            format_designer_tool_summary("get_document: get_document"),
+            "画面を確認"
+        );
+        let logic_rec = ToolExecutionRecord {
+            id: "5".to_string(),
+            name: "upsert_function".to_string(),
+            detail: "triple".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(format_designer_tool_label(&logic_rec), "処理を変更");
     }
 
     #[test]
@@ -1896,7 +2022,10 @@ mod tests {
 
     #[test]
     fn normalize_message_text_converts_crlf_and_cr() {
-        assert_eq!(normalize_message_text("a\r\nb\rc\nd").as_ref(), "a\nb\nc\nd");
+        assert_eq!(
+            normalize_message_text("a\r\nb\rc\nd").as_ref(),
+            "a\nb\nc\nd"
+        );
         assert_eq!(
             normalize_message_text("そのまま\nテキスト").as_ref(),
             "そのまま\nテキスト"

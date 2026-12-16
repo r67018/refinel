@@ -2,6 +2,15 @@ use crate::ast::{
     AlignAnchor, App, LiteralValue, ParseError, PropValue, TokenCategory, ViewKind, ViewNode,
     parse_app,
 };
+use crate::document::{
+    ActionSpec, EnumSpec, FnSpec, NodeSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec,
+    StyleSpec,
+};
+use crate::printer::{
+    render_action, render_capabilities, render_color_token, render_enum, render_expr,
+    render_function, render_node, render_number_token, render_prop_value, render_record,
+    render_screen, render_state, render_style, render_styles_section, render_tokens_section,
+};
 use crate::sexpr::{SExpr, SExprKind, escape_string, format_number, parse_sexpr};
 use crate::span::Span;
 use crate::verify::{Severity, VerifyReport, verify_source};
@@ -14,7 +23,10 @@ fn format_verify_errors(report: &VerifyReport) -> String {
         .iter()
         .filter(|d| d.severity == Severity::Error)
         .map(|d| {
-            let mut msg = format!("[{}] {} (line {}, col {})", d.code, d.message, d.line, d.column);
+            let mut msg = format!(
+                "[{}] {} (line {}, col {})",
+                d.code, d.message, d.line, d.column
+            );
             if !d.line_text.is_empty() {
                 msg.push_str(&format!(" | {}", d.line_text));
             }
@@ -120,6 +132,101 @@ pub enum RewriteOp {
         #[serde(default)]
         screen_name: Option<String>,
         new_sexpr: String,
+    },
+    SetNodePropValue {
+        node_id: String,
+        prop: String,
+        value: PropValueSpec,
+    },
+    InsertNodeTree {
+        target_parent_id: String,
+        index: usize,
+        node: NodeSpec,
+    },
+    ReplaceNodeTree {
+        node_id: String,
+        node: NodeSpec,
+    },
+    RemoveNode {
+        node_id: String,
+    },
+    UpsertScreen {
+        #[serde(default)]
+        screen_name: Option<String>,
+        screen: ScreenSpec,
+    },
+    RemoveScreen {
+        name: String,
+    },
+    SetCapabilities {
+        capabilities: Vec<String>,
+    },
+    UpsertColorToken {
+        name: String,
+        #[serde(default)]
+        light: Option<String>,
+        #[serde(default)]
+        dark: Option<String>,
+    },
+    UpsertNumberToken {
+        category: TokenCategory,
+        name: String,
+        value: f64,
+    },
+    RemoveToken {
+        category: TokenCategory,
+        name: String,
+    },
+    UpsertStyle {
+        style: StyleSpec,
+    },
+    RemoveStyle {
+        name: String,
+    },
+    UpsertRecord {
+        record: RecordSpec,
+    },
+    RemoveRecord {
+        name: String,
+    },
+    UpsertEnum {
+        enumeration: EnumSpec,
+    },
+    RemoveEnum {
+        name: String,
+    },
+    UpsertFunction {
+        #[serde(default)]
+        screen_name: Option<String>,
+        function: FnSpec,
+    },
+    RemoveFunction {
+        #[serde(default)]
+        screen_name: Option<String>,
+        name: String,
+    },
+    UpsertState {
+        #[serde(default)]
+        screen_name: Option<String>,
+        state: StateSpec,
+    },
+    RemoveState {
+        #[serde(default)]
+        screen_name: Option<String>,
+        name: String,
+    },
+    UpsertAction {
+        #[serde(default)]
+        screen_name: Option<String>,
+        action: ActionSpec,
+    },
+    RemoveAction {
+        #[serde(default)]
+        screen_name: Option<String>,
+        name: String,
+    },
+    SetAppName {
+        name: String,
     },
 }
 
@@ -269,9 +376,7 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
             let prop_name = normalize_prop_name(prop)?;
             let clean_style = normalize_style_name(style_name);
             if app.find_style(clean_style).is_none() {
-                return Err(RewriteError::TokenNotFound(format!(
-                    ":style/{clean_style}"
-                )));
+                return Err(RewriteError::TokenNotFound(format!(":style/{clean_style}")));
             }
             let normalized_ref = normalize_token_ref(token_ref)?;
             let style = app
@@ -314,10 +419,12 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
             let style = app
                 .find_style(clean_style)
                 .ok_or_else(|| RewriteError::TokenNotFound(format!(":style/{clean_style}")))?;
-            let entry = style.prop(prop_name).ok_or_else(|| RewriteError::PropNotFound {
-                node_id: format!("style/{clean_style}"),
-                prop: prop_name.to_string(),
-            })?;
+            let entry = style
+                .prop(prop_name)
+                .ok_or_else(|| RewriteError::PropNotFound {
+                    node_id: format!("style/{clean_style}"),
+                    prop: prop_name.to_string(),
+                })?;
             Ok(remove_prop_span_cleanly(source, entry.full_span))
         }
         RewriteOp::RemoveNodeProp { node_id, prop } => {
@@ -329,10 +436,12 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
             }
             let node = find_node(&app, node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
-            let entry = node.prop(prop_name).ok_or_else(|| RewriteError::PropNotFound {
-                node_id: node_id.clone(),
-                prop: prop_name.to_string(),
-            })?;
+            let entry = node
+                .prop(prop_name)
+                .ok_or_else(|| RewriteError::PropNotFound {
+                    node_id: node_id.clone(),
+                    prop: prop_name.to_string(),
+                })?;
             Ok(remove_prop_span_cleanly(source, entry.full_span))
         }
         RewriteOp::UpdateColorToken { name, light, dark } => {
@@ -423,10 +532,7 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
                 let current = AlignAnchor::from_keyword(Some(kw.as_str()));
                 let mapped = current.swap_axes();
                 if mapped != current {
-                    edits.push((
-                        align_entry.value_span,
-                        format!(":{}", mapped.keyword()),
-                    ));
+                    edits.push((align_entry.value_span, format!(":{}", mapped.keyword())));
                 }
             }
 
@@ -473,6 +579,81 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
             };
             Ok(replace_span(source, target_screen.span, trimmed))
         }
+        RewriteOp::SetNodePropValue {
+            node_id,
+            prop,
+            value,
+        } => apply_set_node_prop_value(source, &app, node_id, prop, value),
+        RewriteOp::InsertNodeTree {
+            target_parent_id,
+            index,
+            node,
+        } => {
+            let rendered = render_node(node, 0).map_err(RewriteError::InvalidOp)?;
+            apply_insert_node(source, &app, target_parent_id, *index, &rendered)
+        }
+        RewriteOp::ReplaceNodeTree { node_id, node } => {
+            apply_replace_node_tree(source, &app, node_id, node)
+        }
+        RewriteOp::RemoveNode { node_id } => apply_remove_node(source, &app, node_id),
+        RewriteOp::UpsertScreen {
+            screen_name,
+            screen,
+        } => apply_upsert_screen(source, &app, screen_name.as_deref(), screen),
+        RewriteOp::RemoveScreen { name } => {
+            if app.screens.len() <= 1 {
+                return Err(RewriteError::InvalidOp(
+                    "cannot remove the last screen".to_string(),
+                ));
+            }
+            let screen = app
+                .screens
+                .iter()
+                .find(|screen| screen.name == *name)
+                .ok_or_else(|| RewriteError::ScreenNotFound(name.clone()))?;
+            Ok(remove_prop_span_cleanly(source, screen.span))
+        }
+        RewriteOp::SetCapabilities { capabilities } => {
+            apply_set_capabilities(source, &app, capabilities)
+        }
+        RewriteOp::UpsertColorToken { name, light, dark } => {
+            apply_upsert_color_token(source, &app, name, light.as_deref(), dark.as_deref())
+        }
+        RewriteOp::UpsertNumberToken {
+            category,
+            name,
+            value,
+        } => apply_upsert_number_token(source, &app, *category, name, *value),
+        RewriteOp::RemoveToken { category, name } => {
+            apply_remove_token(source, &app, *category, name)
+        }
+        RewriteOp::UpsertStyle { style } => apply_upsert_style(source, &app, style),
+        RewriteOp::RemoveStyle { name } => apply_remove_style(source, &app, name),
+        RewriteOp::UpsertRecord { record } => apply_upsert_record(source, &app, record),
+        RewriteOp::RemoveRecord { name } => apply_remove_record(source, &app, name),
+        RewriteOp::UpsertEnum { enumeration } => apply_upsert_enum(source, &app, enumeration),
+        RewriteOp::RemoveEnum { name } => apply_remove_enum(source, &app, name),
+        RewriteOp::UpsertFunction {
+            screen_name,
+            function,
+        } => apply_upsert_function(source, &app, screen_name.as_deref(), function),
+        RewriteOp::RemoveFunction { screen_name, name } => {
+            apply_remove_function(source, &app, screen_name.as_deref(), name)
+        }
+        RewriteOp::UpsertState { screen_name, state } => {
+            apply_upsert_state(source, &app, screen_name.as_deref(), state)
+        }
+        RewriteOp::RemoveState { screen_name, name } => {
+            apply_remove_state(source, &app, screen_name.as_deref(), name)
+        }
+        RewriteOp::UpsertAction {
+            screen_name,
+            action,
+        } => apply_upsert_action(source, &app, screen_name.as_deref(), action),
+        RewriteOp::RemoveAction { screen_name, name } => {
+            apply_remove_action(source, &app, screen_name.as_deref(), name)
+        }
+        RewriteOp::SetAppName { name } => apply_set_app_name(source, &app, name),
     }
 }
 
@@ -993,6 +1174,613 @@ fn is_full_app_sexpr(trimmed: &str) -> bool {
     } else {
         false
     }
+}
+
+fn invalid_op(message: impl Into<String>) -> RewriteError {
+    RewriteError::InvalidOp(message.into())
+}
+
+fn parse_root(source: &str) -> Result<SExpr, RewriteError> {
+    let root = parse_sexpr(source).map_err(ParseError::from)?;
+    Ok(root)
+}
+
+fn find_root_section_span(root: &SExpr, tag: &str) -> Option<Span> {
+    let items = root.as_list()?;
+    items.iter().skip(2).find_map(|section| {
+        let section_items = section.as_list()?;
+        let head = section_items.first()?.as_symbol()?;
+        (head == tag).then_some(section.span)
+    })
+}
+
+fn root_child_spans(root: &SExpr) -> Vec<Span> {
+    root.as_list()
+        .map(|items| items.iter().skip(2).map(|item| item.span).collect())
+        .unwrap_or_default()
+}
+
+fn child_indent_for(source: &str, parent_span: Span, child_spans: &[Span]) -> String {
+    for span in child_spans {
+        if let Some(indent) = starts_on_own_line(source, span.start) {
+            return indent;
+        }
+    }
+    format!("{}  ", line_indent_at(source, parent_span.start))
+}
+
+fn indent_every_line(text: &str, indent: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!("{indent}{line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn insert_form_into_container(
+    source: &str,
+    close_pos: usize,
+    child_indent: &str,
+    rendered: &str,
+) -> String {
+    let line_start = source[..close_pos]
+        .rfind('\n')
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let before_close = &source[line_start..close_pos];
+    let block = indent_every_line(rendered, child_indent);
+    if before_close.trim().is_empty() {
+        insert_at(source, line_start, &format!("{block}\n"))
+    } else {
+        insert_at(source, close_pos, &format!("\n{block}"))
+    }
+}
+
+fn append_app_form(source: &str, app: &App, rendered: &str) -> Result<String, RewriteError> {
+    let root = parse_root(source)?;
+    let spans = root_child_spans(&root);
+    let indent = child_indent_for(source, app.span, &spans);
+    let close = app
+        .span
+        .end
+        .checked_sub(1)
+        .ok_or_else(|| invalid_op("invalid app source span"))?;
+    Ok(insert_form_into_container(source, close, &indent, rendered))
+}
+
+fn replace_existing_form(source: &str, span: Span, rendered: &str) -> String {
+    let base = line_indent_at(source, span.start);
+    let snippet = reindent_node_source(rendered, 0, &base);
+    replace_span(source, span, &snippet)
+}
+
+fn continuation_indent_for_span(source: &str, span: Span) -> String {
+    let line_start = source[..span.start]
+        .rfind('\n')
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let prefix = &source[line_start..span.start];
+    if prefix.chars().all(|c| c == ' ' || c == '\t') {
+        prefix.to_string()
+    } else {
+        " ".repeat(column_offset_at(source, span.start))
+    }
+}
+
+fn screen_decl_spans(screen: &crate::ast::Screen) -> Vec<Span> {
+    screen
+        .states
+        .iter()
+        .map(|state| state.span)
+        .chain(screen.functions.iter().map(|function| function.span))
+        .chain(screen.actions.iter().map(|action| action.span))
+        .collect()
+}
+
+fn find_screen<'a>(
+    app: &'a App,
+    screen_name: Option<&str>,
+) -> Result<&'a crate::ast::Screen, RewriteError> {
+    match screen_name {
+        Some(name) => app
+            .screens
+            .iter()
+            .find(|screen| screen.name == name)
+            .ok_or_else(|| RewriteError::ScreenNotFound(name.to_string())),
+        None => app
+            .screens
+            .first()
+            .ok_or_else(|| RewriteError::ScreenNotFound("<default>".to_string())),
+    }
+}
+
+fn append_screen_form(
+    source: &str,
+    screen: &crate::ast::Screen,
+    rendered: &str,
+) -> Result<String, RewriteError> {
+    let spans = screen_decl_spans(screen);
+    let indent = child_indent_for(source, screen.span, &spans);
+    let close = screen
+        .span
+        .end
+        .checked_sub(1)
+        .ok_or_else(|| invalid_op("invalid screen span"))?;
+    Ok(insert_form_into_container(source, close, &indent, rendered))
+}
+
+fn apply_set_node_prop_value(
+    source: &str,
+    app: &App,
+    node_id: &str,
+    prop: &str,
+    value: &PropValueSpec,
+) -> Result<String, RewriteError> {
+    let prop_name = normalize_prop_name(prop)?.to_string();
+    let node =
+        find_node(app, node_id).ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+
+    if prop_name == "key" && node.kind == ViewKind::For {
+        let rendered = match value {
+            PropValueSpec::Expr(expr) => render_expr(expr).map_err(invalid_op)?,
+            _ => {
+                return Err(invalid_op(
+                    ":key on a 'for' node requires an expression object",
+                ));
+            }
+        };
+        if let Some(key_span) = node
+            .for_loop
+            .as_ref()
+            .and_then(|for_loop| for_loop.key_span)
+        {
+            return Ok(replace_span(source, key_span, &rendered));
+        }
+        return Ok(insert_at(
+            source,
+            node.props_insert_offset,
+            &format!(" :key {rendered}"),
+        ));
+    }
+
+    if prop_name == "id" {
+        let PropValueSpec::Literal(LiteralValue::Str(id)) = value else {
+            return Err(invalid_op(":id must be a string literal"));
+        };
+        let formatted = escape_string(id);
+        if let Some(id_span) = node.id_span {
+            return Ok(replace_span(source, id_span, &formatted));
+        }
+        return Ok(insert_at(
+            source,
+            node.props_insert_offset,
+            &format!(" :id {formatted}"),
+        ));
+    }
+
+    let rendered = render_prop_value(&prop_name, value).map_err(invalid_op)?;
+    if let Some(entry) = node.prop(&prop_name) {
+        Ok(replace_span(source, entry.value_span, &rendered))
+    } else {
+        Ok(insert_at(
+            source,
+            node.props_insert_offset,
+            &format!(" :{prop_name} {rendered}"),
+        ))
+    }
+}
+
+fn apply_replace_node_tree(
+    source: &str,
+    app: &App,
+    node_id: &str,
+    node: &NodeSpec,
+) -> Result<String, RewriteError> {
+    let location = find_node_location(app, node_id)
+        .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+    let rendered = render_node(node, 0).map_err(invalid_op)?;
+    let base = continuation_indent_for_span(source, location.node.span);
+    let snippet = reindent_node_source(&rendered, 0, &base);
+    Ok(replace_span(source, location.node.span, &snippet))
+}
+
+fn apply_remove_node(source: &str, app: &App, node_id: &str) -> Result<String, RewriteError> {
+    let location = find_node_location(app, node_id)
+        .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+    let Some(parent) = location.parent else {
+        return Err(RewriteError::InvalidMove(
+            "cannot remove the root view node".to_string(),
+        ));
+    };
+    if matches!(parent.kind, ViewKind::If | ViewKind::For) {
+        return Err(RewriteError::InvalidMove(format!(
+            "cannot remove a child of an '{}' node directly; replace the parent node instead",
+            parent.kind.as_str()
+        )));
+    }
+    let delete_span = compute_node_delete_span(source, location.node.span);
+    Ok(replace_span(source, delete_span, ""))
+}
+
+fn apply_upsert_screen(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    screen: &ScreenSpec,
+) -> Result<String, RewriteError> {
+    let rendered = render_screen(screen, 0).map_err(invalid_op)?;
+    let target_name = screen_name.unwrap_or(&screen.name);
+    if let Some(existing) = app.screens.iter().find(|item| item.name == target_name) {
+        return Ok(replace_existing_form(source, existing.span, &rendered));
+    }
+    append_app_form(source, app, &rendered)
+}
+
+fn apply_set_capabilities(
+    source: &str,
+    app: &App,
+    capabilities: &[String],
+) -> Result<String, RewriteError> {
+    let rendered = render_capabilities(capabilities).map_err(invalid_op)?;
+    let root = parse_root(source)?;
+    if let Some(section_span) = find_root_section_span(&root, "capabilities") {
+        return Ok(replace_existing_form(source, section_span, &rendered));
+    }
+    if capabilities.is_empty() {
+        return Ok(source.to_string());
+    }
+    append_app_form(source, app, &rendered)
+}
+
+fn insert_token_entry(source: &str, app: &App, entry: &str) -> Result<String, RewriteError> {
+    let root = parse_root(source)?;
+    if let Some(section_span) = find_root_section_span(&root, "tokens") {
+        let spans: Vec<Span> = app
+            .tokens
+            .colors
+            .iter()
+            .map(|token| token.span)
+            .chain(app.tokens.spaces.iter().map(|token| token.span))
+            .chain(app.tokens.radii.iter().map(|token| token.span))
+            .collect();
+        let indent = child_indent_for(source, section_span, &spans);
+        let close = section_span
+            .end
+            .checked_sub(1)
+            .ok_or_else(|| invalid_op("invalid tokens section span"))?;
+        return Ok(insert_form_into_container(source, close, &indent, entry));
+    }
+    let section = render_tokens_section(&[entry.to_string()]);
+    append_app_form(source, app, &section)
+}
+
+fn apply_upsert_color_token(
+    source: &str,
+    app: &App,
+    name: &str,
+    light: Option<&str>,
+    dark: Option<&str>,
+) -> Result<String, RewriteError> {
+    let clean = normalize_token_name(name, "color").to_string();
+    if let Some(existing) = app.tokens.find_color(&clean) {
+        if light.is_none() && dark.is_none() {
+            return Err(invalid_op(
+                "updating a color token requires 'light' and/or 'dark'",
+            ));
+        }
+        let new_light = light.unwrap_or(&existing.light);
+        let new_dark = dark.unwrap_or(&existing.dark);
+        let rendered = render_color_token(&clean, new_light, new_dark).map_err(invalid_op)?;
+        return Ok(replace_existing_form(source, existing.span, &rendered));
+    }
+    let light_value = light.or(dark).ok_or_else(|| {
+        invalid_op("creating a color token requires 'light' and/or 'dark' hex colors")
+    })?;
+    let dark_value = dark.unwrap_or(light_value);
+    let rendered = render_color_token(&clean, light_value, dark_value).map_err(invalid_op)?;
+    insert_token_entry(source, app, &rendered)
+}
+
+fn apply_upsert_number_token(
+    source: &str,
+    app: &App,
+    category: TokenCategory,
+    name: &str,
+    value: f64,
+) -> Result<String, RewriteError> {
+    let existing_span = match category {
+        TokenCategory::Space => {
+            let clean = normalize_token_name(name, "space");
+            app.tokens.find_space(clean).map(|token| token.span)
+        }
+        TokenCategory::Radius => {
+            let clean = normalize_token_name(name, "radius");
+            app.tokens.find_radius(clean).map(|token| token.span)
+        }
+        TokenCategory::Color => {
+            return Err(invalid_op("use upsert_color_token for color tokens"));
+        }
+    };
+    let rendered = render_number_token(category, name, value).map_err(invalid_op)?;
+    if let Some(span) = existing_span {
+        return Ok(replace_existing_form(source, span, &rendered));
+    }
+    insert_token_entry(source, app, &rendered)
+}
+
+fn apply_remove_token(
+    source: &str,
+    app: &App,
+    category: TokenCategory,
+    name: &str,
+) -> Result<String, RewriteError> {
+    let span = match category {
+        TokenCategory::Color => {
+            let clean = normalize_token_name(name, "color");
+            let token = app
+                .tokens
+                .find_color(clean)
+                .ok_or_else(|| RewriteError::TokenNotFound(format!(":color/{clean}")))?;
+            token.span
+        }
+        TokenCategory::Space => {
+            let clean = normalize_token_name(name, "space");
+            let token = app
+                .tokens
+                .find_space(clean)
+                .ok_or_else(|| RewriteError::TokenNotFound(format!(":space/{clean}")))?;
+            token.span
+        }
+        TokenCategory::Radius => {
+            let clean = normalize_token_name(name, "radius");
+            let token = app
+                .tokens
+                .find_radius(clean)
+                .ok_or_else(|| RewriteError::TokenNotFound(format!(":radius/{clean}")))?;
+            token.span
+        }
+    };
+    Ok(remove_prop_span_cleanly(source, span))
+}
+
+fn apply_upsert_style(source: &str, app: &App, style: &StyleSpec) -> Result<String, RewriteError> {
+    let clean = normalize_style_name(&style.name).to_string();
+    let rendered = render_style(style).map_err(invalid_op)?;
+    if let Some(existing) = app.styles.iter().find(|item| item.name == clean) {
+        return Ok(replace_existing_form(source, existing.span, &rendered));
+    }
+    let root = parse_root(source)?;
+    if let Some(section_span) = find_root_section_span(&root, "styles") {
+        let spans: Vec<Span> = app.styles.iter().map(|style| style.span).collect();
+        let indent = child_indent_for(source, section_span, &spans);
+        let close = section_span
+            .end
+            .checked_sub(1)
+            .ok_or_else(|| invalid_op("invalid styles section span"))?;
+        return Ok(insert_form_into_container(
+            source, close, &indent, &rendered,
+        ));
+    }
+    let section = render_styles_section(std::slice::from_ref(style)).map_err(invalid_op)?;
+    append_app_form(source, app, &section)
+}
+
+fn apply_remove_style(source: &str, app: &App, name: &str) -> Result<String, RewriteError> {
+    let clean = normalize_style_name(name);
+    let style = app
+        .styles
+        .iter()
+        .find(|style| style.name == clean)
+        .ok_or_else(|| RewriteError::TokenNotFound(format!(":style/{clean}")))?;
+    Ok(remove_prop_span_cleanly(source, style.span))
+}
+
+fn apply_upsert_record(
+    source: &str,
+    app: &App,
+    record: &RecordSpec,
+) -> Result<String, RewriteError> {
+    let rendered = render_record(record).map_err(invalid_op)?;
+    if let Some(existing) = app
+        .records
+        .iter()
+        .find(|item| item.span != app.span && item.name == record.name)
+    {
+        return Ok(replace_existing_form(source, existing.span, &rendered));
+    }
+    if app
+        .records
+        .iter()
+        .any(|item| item.span == app.span && item.name == record.name)
+    {
+        return Err(invalid_op(format!(
+            "'{}' is a built-in record and cannot be redefined",
+            record.name
+        )));
+    }
+    append_app_form(source, app, &rendered)
+}
+
+fn apply_remove_record(source: &str, app: &App, name: &str) -> Result<String, RewriteError> {
+    let record = app
+        .records
+        .iter()
+        .find(|item| item.span != app.span && item.name == name)
+        .ok_or_else(|| invalid_op(format!("record '{name}' not found")))?;
+    Ok(remove_prop_span_cleanly(source, record.span))
+}
+
+fn apply_upsert_enum(source: &str, app: &App, decl: &EnumSpec) -> Result<String, RewriteError> {
+    let rendered = render_enum(decl).map_err(invalid_op)?;
+    if let Some(existing) = app
+        .enums
+        .iter()
+        .find(|item| item.span != app.span && item.name == decl.name)
+    {
+        return Ok(replace_existing_form(source, existing.span, &rendered));
+    }
+    if app
+        .enums
+        .iter()
+        .any(|item| item.span == app.span && item.name == decl.name)
+    {
+        return Err(invalid_op(format!(
+            "'{}' is a built-in enum and cannot be redefined",
+            decl.name
+        )));
+    }
+    append_app_form(source, app, &rendered)
+}
+
+fn apply_remove_enum(source: &str, app: &App, name: &str) -> Result<String, RewriteError> {
+    let decl = app
+        .enums
+        .iter()
+        .find(|item| item.span != app.span && item.name == name)
+        .ok_or_else(|| invalid_op(format!("enum '{name}' not found")))?;
+    Ok(remove_prop_span_cleanly(source, decl.span))
+}
+
+fn apply_upsert_function(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    function: &FnSpec,
+) -> Result<String, RewriteError> {
+    let rendered = render_function(function).map_err(invalid_op)?;
+    if let Some(screen_name) = screen_name {
+        let screen = find_screen(app, Some(screen_name))?;
+        if let Some(existing) = screen
+            .functions
+            .iter()
+            .find(|item| item.name == function.name)
+        {
+            return Ok(replace_existing_form(source, existing.span, &rendered));
+        }
+        return append_screen_form(source, screen, &rendered);
+    }
+    if let Some(existing) = app.functions.iter().find(|item| item.name == function.name) {
+        return Ok(replace_existing_form(source, existing.span, &rendered));
+    }
+    append_app_form(source, app, &rendered)
+}
+
+fn apply_remove_function(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    name: &str,
+) -> Result<String, RewriteError> {
+    if let Some(screen_name) = screen_name {
+        let screen = find_screen(app, Some(screen_name))?;
+        let existing = screen
+            .functions
+            .iter()
+            .find(|item| item.name == name)
+            .ok_or_else(|| {
+                invalid_op(format!(
+                    "function '{name}' not found in screen '{}'",
+                    screen.name
+                ))
+            })?;
+        return Ok(remove_prop_span_cleanly(source, existing.span));
+    }
+    let existing = app
+        .functions
+        .iter()
+        .find(|item| item.name == name)
+        .ok_or_else(|| invalid_op(format!("function '{name}' not found")))?;
+    Ok(remove_prop_span_cleanly(source, existing.span))
+}
+
+fn apply_upsert_state(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    state: &StateSpec,
+) -> Result<String, RewriteError> {
+    let rendered = render_state(state).map_err(invalid_op)?;
+    let screen = find_screen(app, screen_name)?;
+    if let Some(existing) = screen.states.iter().find(|item| item.name == state.name) {
+        return Ok(replace_existing_form(source, existing.span, &rendered));
+    }
+    append_screen_form(source, screen, &rendered)
+}
+
+fn apply_remove_state(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    name: &str,
+) -> Result<String, RewriteError> {
+    let screen = find_screen(app, screen_name)?;
+    let existing = screen
+        .states
+        .iter()
+        .find(|item| item.name == name)
+        .ok_or_else(|| {
+            invalid_op(format!(
+                "state '{name}' not found in screen '{}'",
+                screen.name
+            ))
+        })?;
+    Ok(remove_prop_span_cleanly(source, existing.span))
+}
+
+fn apply_upsert_action(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    action: &ActionSpec,
+) -> Result<String, RewriteError> {
+    let rendered = render_action(action, 0).map_err(invalid_op)?;
+    let screen = find_screen(app, screen_name)?;
+    if let Some(existing) = screen.actions.iter().find(|item| item.name == action.name) {
+        return Ok(replace_existing_form(source, existing.span, &rendered));
+    }
+    append_screen_form(source, screen, &rendered)
+}
+
+fn apply_remove_action(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    name: &str,
+) -> Result<String, RewriteError> {
+    let screen = find_screen(app, screen_name)?;
+    let existing = screen
+        .actions
+        .iter()
+        .find(|item| item.name == name)
+        .ok_or_else(|| {
+            invalid_op(format!(
+                "action '{name}' not found in screen '{}'",
+                screen.name
+            ))
+        })?;
+    Ok(remove_prop_span_cleanly(source, existing.span))
+}
+
+fn apply_set_app_name(source: &str, app: &App, name: &str) -> Result<String, RewriteError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '"' | ';' | ','))
+        || trimmed.starts_with(':')
+        || trimmed.contains('/')
+    {
+        return Err(invalid_op(format!("invalid app name '{name}'")));
+    }
+    if app.name == trimmed {
+        return Ok(source.to_string());
+    }
+    Ok(replace_span(source, app.name_span, trimmed))
 }
 
 fn replace_span(source: &str, span: Span, replacement: &str) -> String {
