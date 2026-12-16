@@ -427,7 +427,7 @@ impl StudioClientState {
         let Some(parent) = find_parent_node(tree, &node.id) else {
             return vec![editable_id];
         };
-        if !matches!(parent.kind.as_str(), "vstack" | "hstack" | "box" | "for") {
+        if !matches!(parent.kind.as_str(), "vstack" | "hstack" | "zstack" | "box" | "for") {
             return vec![editable_id];
         }
         if parent.children.len() < 2 {
@@ -1343,7 +1343,7 @@ fn list_item_shape(node: &RenderNode) -> String {
 
 /// A list item counts as boxed when it is a container or carries a surface/size box property.
 fn is_boxed_list_item(node: &RenderNode) -> bool {
-    if matches!(node.kind.as_str(), "vstack" | "hstack" | "box") {
+    if matches!(node.kind.as_str(), "vstack" | "hstack" | "zstack" | "box") {
         return true;
     }
     node.props.iter().any(|prop| {
@@ -1744,7 +1744,8 @@ impl StudioBackend {
                                 | ClientMessage::PreviewPatch { .. }
                                 | ClientMessage::ClearPreview
                                 | ClientMessage::SetDragLock { .. }
-                                | ClientMessage::SetMockMode { .. } => {
+                                | ClientMessage::SetMockMode { .. }
+                                | ClientMessage::SetTickPaused { .. } => {
                                     dispatch_in_process_message(&session, &event_tx, msg).await;
                                 }
                                 other => {
@@ -2299,6 +2300,9 @@ async fn dispatch_in_process_message(
         }
         ClientMessage::SetMockMode { enabled } => {
             session.set_mock_mode(enabled);
+        }
+        ClientMessage::SetTickPaused { paused } => {
+            session.set_ticks_paused(paused);
         }
         ClientMessage::SendAiChat { .. }
         | ClientMessage::CancelAiChat

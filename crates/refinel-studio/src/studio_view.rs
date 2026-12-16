@@ -299,6 +299,7 @@ pub struct StudioView {
     animation_paused: bool,
     animation_paused_at_raw_ms: Option<f64>,
     animation_paused_total_ms: f64,
+    last_ticks_paused: Option<bool>,
     icon_search_input: Entity<StudioTextInput>,
     icon_search_draft: String,
     icon_search_query: String,
@@ -616,6 +617,7 @@ impl StudioView {
                         if view.apply_option_held(held) {
                             dirty = true;
                         }
+                        view.sync_ticks_paused();
                         let now = Instant::now();
                         let prev_toast = view.client.toast.is_some();
                         view.client.expire_toast_if_needed(now);
@@ -745,6 +747,7 @@ impl StudioView {
             animation_paused: false,
             animation_paused_at_raw_ms: None,
             animation_paused_total_ms: 0.0,
+            last_ticks_paused: None,
             icon_search_input,
             icon_search_draft: String::new(),
             icon_search_query: String::new(),
@@ -4131,6 +4134,14 @@ impl StudioView {
         self.animation_now_ms = self.effective_animation_ms(raw);
     }
 
+    fn sync_ticks_paused(&mut self) {
+        let paused = self.client.is_edit_mode() || self.animation_paused;
+        if self.last_ticks_paused != Some(paused) {
+            self.last_ticks_paused = Some(paused);
+            self.backend.send(ClientMessage::SetTickPaused { paused });
+        }
+    }
+
     fn pause_animation(&mut self) {
         if !self.animation_paused {
             let raw = self.raw_animation_ms();
@@ -4360,6 +4371,7 @@ impl Render for StudioView {
         self.update_animation_clock(cx);
         let held = self.resolve_option_held(window);
         self.apply_option_held(held);
+        self.sync_ticks_paused();
         self.sync_inline_text_edit_state(cx);
         self.step_ui_test(window, cx);
 

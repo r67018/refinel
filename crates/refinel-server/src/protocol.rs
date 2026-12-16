@@ -166,6 +166,9 @@ pub enum ClientMessage {
     SetMockMode {
         enabled: bool,
     },
+    SetTickPaused {
+        paused: bool,
+    },
     SendAiChat {
         prompt: String,
     },

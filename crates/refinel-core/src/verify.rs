@@ -216,6 +216,7 @@ const RESERVED_FORMS: &[&str] = &[
     "screen",
     "state",
     "action",
+    "on-tick",
     "view",
     "do",
     "set!",
@@ -1547,6 +1548,62 @@ impl<'a> Verifier<'a> {
                 action_env.insert(param.name.as_str(), param_ty);
             }
             self.check_stmt(&action.body, &state_types, &action_env, &action_ctx);
+        }
+
+        // 5b. Validate on-tick declarations
+        for tick in &screen.ticks {
+            if !tick.every_ms.is_finite() || tick.every_ms <= 0.0 {
+                self.error(
+                    "invalid_tick_interval",
+                    format!(
+                        "on-tick ':every' must be a positive finite number in milliseconds, got {}",
+                        tick.every_ms
+                    ),
+                    tick.every_span,
+                );
+            }
+            if let Some(when_expr) = &tick.when {
+                let when_ty =
+                    self.check_expr(when_expr, &base_env, &pure_ctx, Some(&ValueType::Bool));
+                self.expect_assignable(
+                    &when_ty,
+                    &ValueType::Bool,
+                    when_expr.span(),
+                    "on-tick ':when' condition",
+                );
+            }
+            let Some(action) = actions_by_name.get(tick.action.as_str()) else {
+                self.error(
+                    "unknown_action",
+                    format!("action '{}' is not defined in this screen", tick.action),
+                    tick.call_span,
+                );
+                continue;
+            };
+            if tick.args.len() != action.params.len() {
+                self.error(
+                    "action_arity_mismatch",
+                    format!(
+                        "action '{}' expects {} argument(s), got {}",
+                        tick.action,
+                        action.params.len(),
+                        tick.args.len()
+                    ),
+                    tick.call_span,
+                );
+            }
+            for (idx, arg) in tick.args.iter().enumerate() {
+                let expected_ty = action.params.get(idx).and_then(|p| p.ty.as_ref());
+                let actual = self.check_expr(arg, &base_env, &pure_ctx, expected_ty);
+                if let Some(exp) = expected_ty {
+                    self.expect_assignable(
+                        &actual,
+                        exp,
+                        arg.span(),
+                        &format!("argument {} of action '{}'", idx + 1, tick.action),
+                    );
+                }
+            }
         }
 
         // 6. Validate view tree
@@ -4205,7 +4262,7 @@ impl<'a> Verifier<'a> {
                 }
                 return;
             }
-            ViewKind::VStack | ViewKind::HStack | ViewKind::Box => {}
+            ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {}
         }
 
         for child in &node.children {
@@ -4522,6 +4579,28 @@ impl<'a> Verifier<'a> {
                     pure_ctx,
                 );
             }
+            "offset-x" | "offset-y" => {
+                self.verify_offset_prop(prop, env, pure_ctx);
+            }
+            "clip" => match &prop.value {
+                PropValue::Literal(LiteralValue::Bool(_)) => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::Bool));
+                    self.expect_assignable(
+                        &ty,
+                        &ValueType::Bool,
+                        prop.value_span,
+                        "property ':clip'",
+                    );
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':clip' must be a boolean literal or boolean expression",
+                        prop.value_span,
+                    );
+                }
+            },
             "radius" => {
                 self.verify_dimension_prop(
                     prop,
@@ -4832,13 +4911,84 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
-            _ => {
+                _ => {
                 self.error(
                     "invalid_prop_value",
                     format!(
                         "property ':{}' must be a number or :{}/* token",
                         prop.name,
                         expected_cat.as_str()
+                    ),
+                    prop.value_span,
+                );
+            }
+        }
+    }
+
+    fn verify_offset_prop(
+        &mut self,
+        prop: &'a PropEntry,
+        env: &HashMap<&'a str, InferredType>,
+        pure_ctx: &CheckCtx<'_, 'a>,
+    ) {
+        match &prop.value {
+            PropValue::Literal(LiteralValue::Int(_)) => {}
+            PropValue::Literal(LiteralValue::Float(f)) => {
+                if !f.is_finite() {
+                    self.error(
+                        "invalid_prop_value",
+                        format!("property ':{}' must be a finite number, got {f}", prop.name),
+                        prop.value_span,
+                    );
+                }
+            }
+            PropValue::TokenRef {
+                category,
+                name,
+                raw,
+            } => {
+                if *category != TokenCategory::Space {
+                    self.error(
+                        "token_category_mismatch",
+                        format!(
+                            "property ':{}' expects a :space/* token, got '{raw}'",
+                            prop.name
+                        ),
+                        prop.value_span,
+                    );
+                } else if self.app.tokens.find_space(name).is_none() {
+                    self.error(
+                        "unknown_token_ref",
+                        format!("undefined space token '{raw}'"),
+                        prop.value_span,
+                    );
+                }
+            }
+            PropValue::Expr { expr, .. } => {
+                let ty = self.check_expr(expr, env, pure_ctx, None);
+                match ty {
+                    InferredType::Known(ValueType::Int | ValueType::Float)
+                    | InferredType::Any
+                    | InferredType::Error => {}
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "property ':{}' expects a numeric value, got {}",
+                                prop.name,
+                                other.display()
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+            }
+            _ => {
+                self.error(
+                    "invalid_prop_value",
+                    format!(
+                        "property ':{}' must be a number, numeric expression, or :space/* token",
+                        prop.name
                     ),
                     prop.value_span,
                 );
@@ -5164,6 +5314,9 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "align"
                     | "width"
                     | "height"
+                    | "offset-x"
+                    | "offset-y"
+                    | "clip"
                     | "animate"
                     | "duration"
                     | "delay"
@@ -5173,7 +5326,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "style"
             )
         }
-        ViewKind::Box => {
+        ViewKind::Box | ViewKind::ZStack => {
             matches!(
                 prop,
                 "padding"
@@ -5183,6 +5336,9 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "align"
                     | "width"
                     | "height"
+                    | "offset-x"
+                    | "offset-y"
+                    | "clip"
                     | "animate"
                     | "duration"
                     | "delay"
@@ -5207,6 +5363,8 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "radius"
                     | "width"
                     | "height"
+                    | "offset-x"
+                    | "offset-y"
                     | "align"
                     | "animate"
                     | "duration"
@@ -5233,6 +5391,8 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "radius"
                     | "width"
                     | "height"
+                    | "offset-x"
+                    | "offset-y"
                     | "animate"
                     | "duration"
                     | "delay"
@@ -5258,6 +5418,8 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "radius"
                     | "width"
                     | "height"
+                    | "offset-x"
+                    | "offset-y"
                     | "align"
                     | "animate"
                     | "duration"
@@ -5315,7 +5477,7 @@ fn is_valid_font_preset(kw: &str) -> bool {
 
 fn is_valid_align(kind: ViewKind, kw: &str) -> bool {
     match kind {
-        ViewKind::VStack | ViewKind::HStack | ViewKind::Box => matches!(
+        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => matches!(
             kw,
             "center"
                 | "leading"
@@ -5334,7 +5496,7 @@ fn is_valid_align(kind: ViewKind, kw: &str) -> bool {
 
 fn align_choices(kind: ViewKind) -> &'static str {
     match kind {
-        ViewKind::VStack | ViewKind::HStack | ViewKind::Box => {
+        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
             ":center, :leading, :trailing, :top, :bottom, :top-leading, :top-trailing, :bottom-leading, :bottom-trailing"
         }
         ViewKind::Text | ViewKind::TextField => ":leading, :center, :trailing",

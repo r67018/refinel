@@ -799,7 +799,7 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
     match node.kind {
         ViewKind::VStack => usage.has_column = true,
         ViewKind::HStack => usage.has_row = true,
-        ViewKind::Box => usage.has_box = true,
+        ViewKind::Box | ViewKind::ZStack => usage.has_box = true,
         ViewKind::Text => {
             usage.has_basic_text = true;
             if node.prop("align").is_some() {
@@ -1248,7 +1248,7 @@ fn emit_view_node(
             }
             let _ = writeln!(out, "{pad}}}");
         }
-        ViewKind::Box => {
+        ViewKind::Box | ViewKind::ZStack => {
             let align = compose_box_alignment(AlignAnchor::from_keyword(prop_keyword(
                 node, "align",
             )));

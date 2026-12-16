@@ -12,6 +12,8 @@ use std::sync::Mutex;
 use thiserror::Error;
 
 const MAX_PURE_CALL_DEPTH: usize = 64;
+const MAX_CATCHUP_STEPS_PER_TICK: usize = 4;
+const MIN_TICK_INTERVAL_MS: f64 = 1.0;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
@@ -681,6 +683,7 @@ pub struct Runtime {
     tokens: TokensSnapshot,
     tree: RenderNode,
     revision: u64,
+    tick_accumulators: Vec<f64>,
 }
 
 impl Runtime {
@@ -694,6 +697,7 @@ impl Runtime {
         let state = init_screen_state(&app, screen)?;
         let tokens = TokensSnapshot::from_tokens_for_view(&app.tokens, &app.styles, &screen.view);
         let tree = render_view(&app, screen, &state)?;
+        let tick_accumulators = vec![0.0; screen.ticks.len()];
 
         Ok(Self {
             app,
@@ -702,6 +706,7 @@ impl Runtime {
             tokens,
             tree,
             revision: 0,
+            tick_accumulators,
         })
     }
 
@@ -809,11 +814,18 @@ impl Runtime {
         };
 
         self.revision += 1;
+        let next_tick_count = new_app
+            .screens
+            .iter()
+            .find(|s| s.name == next_screen_name)
+            .map_or(0, |s| s.ticks.len());
         self.app = new_app;
         self.active_screen = next_screen_name;
         self.state = new_state;
         self.tokens = new_tokens;
         self.tree = new_tree;
+        self.tick_accumulators.resize(next_tick_count, 0.0);
+        self.tick_accumulators.fill(0.0);
 
         Ok(RenderDiff {
             revision: self.revision,
@@ -823,6 +835,177 @@ impl Runtime {
             node_patches,
             full_tree,
         })
+    }
+
+    /// Returns true if the active screen declares at least one `(on-tick ...)`.
+    pub fn has_ticks(&self) -> bool {
+        self.app
+            .screens
+            .iter()
+            .find(|s| s.name == self.active_screen)
+            .is_some_and(|s| !s.ticks.is_empty())
+    }
+
+    /// Returns true if any `(on-tick ...)` on the active screen currently satisfies its `:when` condition.
+    pub fn has_active_ticks(&self) -> bool {
+        let Some(screen) = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == self.active_screen)
+        else {
+            return false;
+        };
+        screen.ticks.iter().any(|tick| match &tick.when {
+            None => true,
+            Some(expr) => eval_expr_pure(expr, &self.app, Some(screen), &self.state, 0)
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        })
+    }
+
+    /// Clears pending fixed-timestep accumulators (for example when pausing or exiting Edit Mode).
+    pub fn reset_tick_accumulators(&mut self) {
+        self.tick_accumulators.fill(0.0);
+    }
+
+    /// Advances all `(on-tick ...)` handlers on the active screen using fixed-timestep
+    /// catch-up execution, capped at `MAX_CATCHUP_STEPS_PER_TICK` steps per tick handler.
+    pub async fn advance_ticks<H: CapabilityHost>(
+        &mut self,
+        elapsed_ms: f64,
+        host: &H,
+    ) -> Result<Option<RenderDiff>, RuntimeError> {
+        if !elapsed_ms.is_finite() || elapsed_ms <= 0.0 {
+            return Ok(None);
+        }
+
+        let screen = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == self.active_screen)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(self.active_screen.clone()))?;
+
+        if screen.ticks.is_empty() {
+            return Ok(None);
+        }
+
+        if self.tick_accumulators.len() != screen.ticks.len() {
+            self.tick_accumulators.resize(screen.ticks.len(), 0.0);
+        }
+
+        let mut working_state = self.state.clone();
+        let mut executed_any = false;
+
+        for (idx, tick) in screen.ticks.iter().enumerate() {
+            let is_enabled = match &tick.when {
+                None => true,
+                Some(expr) => eval_expr_pure(expr, &self.app, Some(screen), &working_state, 0)?
+                    .as_bool()
+                    .ok_or_else(|| {
+                        RuntimeError::TypeError("on-tick ':when' must evaluate to :bool".to_string())
+                    })?,
+            };
+            if !is_enabled {
+                self.tick_accumulators[idx] = 0.0;
+                continue;
+            }
+
+            let interval = tick.every_ms.max(MIN_TICK_INTERVAL_MS);
+            let max_accum = interval * (MAX_CATCHUP_STEPS_PER_TICK as f64);
+            let next_accum = (self.tick_accumulators[idx] + elapsed_ms).min(max_accum);
+            self.tick_accumulators[idx] = next_accum;
+
+            let action = screen
+                .actions
+                .iter()
+                .find(|a| a.name == tick.action)
+                .ok_or_else(|| RuntimeError::ActionNotFound(tick.action.clone()))?;
+
+            if tick.args.len() != action.params.len() {
+                return Err(RuntimeError::ArityMismatch {
+                    action: tick.action.clone(),
+                    expected: action.params.len(),
+                    got: tick.args.len(),
+                });
+            }
+
+            let mut steps = 0usize;
+            while self.tick_accumulators[idx] >= interval && steps < MAX_CATCHUP_STEPS_PER_TICK {
+                if steps > 0
+                    && let Some(expr) = &tick.when
+                {
+                    let still_enabled =
+                        eval_expr_pure(expr, &self.app, Some(screen), &working_state, 0)?
+                            .as_bool()
+                            .ok_or_else(|| {
+                                RuntimeError::TypeError(
+                                    "on-tick ':when' must evaluate to :bool".to_string(),
+                                )
+                            })?;
+                    if !still_enabled {
+                        self.tick_accumulators[idx] = 0.0;
+                        break;
+                    }
+                }
+
+                self.tick_accumulators[idx] -= interval;
+                steps += 1;
+
+                let mut locals = BTreeMap::new();
+                for (param, arg_expr) in action.params.iter().zip(tick.args.iter()) {
+                    let arg_val =
+                        eval_expr_pure(arg_expr, &self.app, Some(screen), &working_state, 0)?;
+                    let val = match &param.ty {
+                        Some(ty) => arg_val.coerce_to(ty, &self.app)?,
+                        None => arg_val,
+                    };
+                    locals.insert(param.name.clone(), val);
+                }
+
+                eval_stmt_async(
+                    &action.body,
+                    &self.app,
+                    screen,
+                    &mut working_state,
+                    &locals,
+                    host,
+                )
+                .await?;
+                executed_any = true;
+            }
+        }
+
+        if !executed_any {
+            return Ok(None);
+        }
+
+        let new_tree = render_view(&self.app, screen, &working_state)?;
+        let state_changes = diff_state(&self.state, &working_state);
+
+        let mut node_patches = Vec::new();
+        let structure_changed = diff_trees(&self.tree, &new_tree, &mut node_patches);
+        let full_tree = if structure_changed {
+            node_patches.clear();
+            Some(new_tree.clone())
+        } else {
+            None
+        };
+
+        self.revision += 1;
+        self.state = working_state;
+        self.tree = new_tree;
+
+        Ok(Some(RenderDiff {
+            revision: self.revision,
+            state_changes,
+            tokens_changed: false,
+            tokens: None,
+            node_patches,
+            full_tree,
+        }))
     }
 
     pub async fn dispatch_action<H: CapabilityHost>(

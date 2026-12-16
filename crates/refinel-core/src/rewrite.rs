@@ -655,10 +655,10 @@ fn apply_insert_node(
     let parent = dst_loc.node;
     if !matches!(
         parent.kind,
-        ViewKind::VStack | ViewKind::HStack | ViewKind::Box
+        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box
     ) {
         return Err(RewriteError::InvalidOp(format!(
-            "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, or box)",
+            "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, zstack, or box)",
             parent.kind.as_str()
         )));
     }
@@ -724,10 +724,10 @@ fn apply_move_node(
     let target_parent = dst_loc.node;
     if !matches!(
         target_parent.kind,
-        ViewKind::VStack | ViewKind::HStack | ViewKind::Box
+        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box
     ) {
         return Err(RewriteError::InvalidMove(format!(
-            "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, or box)",
+            "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, zstack, or box)",
             target_parent.kind.as_str()
         )));
     }

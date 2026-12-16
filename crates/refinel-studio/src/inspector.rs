@@ -301,7 +301,7 @@ impl InspectorCategory {
     pub fn for_kind(kind: &str) -> &'static [Self] {
         match kind {
             "text" | "button" | "text-field" => &Self::ALL,
-            "vstack" | "hstack" | "box" => &[Self::Color, Self::Layout, Self::Motion],
+            "vstack" | "hstack" | "zstack" | "box" => &[Self::Color, Self::Layout, Self::Motion],
             _ => &[],
         }
     }
@@ -318,7 +318,8 @@ impl InspectorCategory {
     pub fn for_prop(kind: &str, prop_name: &str) -> Self {
         match prop_name {
             "color" | "bg" => Self::Color,
-            "radius" | "width" | "height" | "padding" | "margin" | "gap" => Self::Layout,
+            "radius" | "width" | "height" | "padding" | "margin" | "gap" | "offset-x"
+            | "offset-y" | "clip" => Self::Layout,
             "animate" | "duration" | "delay" | "loop" | "easing" | "keyframes" => Self::Motion,
             "align" => {
                 if matches!(kind, "text" | "text-field") {
@@ -1926,7 +1927,7 @@ fn render_literal_editor(
                 callbacks,
             )
         }
-        "align" if matches!(node.kind.as_str(), "vstack" | "hstack" | "box") => {
+        "align" if matches!(node.kind.as_str(), "vstack" | "hstack" | "zstack" | "box") => {
             render_align_editor(
                 node,
                 prop_name,
@@ -5442,18 +5443,18 @@ fn standard_category_props(kind: &str, category: InspectorCategory) -> &'static 
             &["placeholder", "font", "weight", "size", "align"]
         }
         ("text" | "button" | "text-field", InspectorCategory::Color) => &["color", "bg"],
-        ("vstack" | "hstack" | "box", InspectorCategory::Color) => &["bg"],
+        ("vstack" | "hstack" | "zstack" | "box", InspectorCategory::Color) => &["bg"],
         ("vstack" | "hstack", InspectorCategory::Layout) => &[
             "gap", "padding", "margin", "align", "radius", "width", "height",
         ],
-        ("box", InspectorCategory::Layout) => {
+        ("box" | "zstack", InspectorCategory::Layout) => {
             &["padding", "margin", "align", "radius", "width", "height"]
         }
         ("text" | "button" | "text-field", InspectorCategory::Layout) => {
             &["padding", "margin", "radius", "width", "height"]
         }
         (
-            "vstack" | "hstack" | "box" | "text" | "button" | "text-field",
+            "vstack" | "hstack" | "zstack" | "box" | "text" | "button" | "text-field",
             InspectorCategory::Motion,
         ) => &["animate", "duration", "delay", "easing", "loop"],
         _ => &[],
@@ -5527,6 +5528,7 @@ pub fn node_kind_display_name(kind: &str) -> &'static str {
     match kind {
         "vstack" => "縦並び",
         "hstack" => "横並び",
+        "zstack" => "重ね合わせ",
         "box" => "ボックス",
         "text" => "テキスト",
         "button" => "ボタン",
@@ -5576,6 +5578,9 @@ fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "radius" => "角丸",
         "width" => "幅",
         "height" => "高さ",
+        "offset-x" => "横オフセット",
+        "offset-y" => "縦オフセット",
+        "clip" => "はみ出しを切り抜く",
         "align" => {
             if matches!(kind, "text" | "text-field") {
                 "テキスト揃え"

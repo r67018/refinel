@@ -583,6 +583,9 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                 Ok(ClientMessage::SetMockMode { enabled }) => {
                     session.set_mock_mode(enabled);
                 }
+                Ok(ClientMessage::SetTickPaused { paused }) => {
+                    session.set_ticks_paused(paused);
+                }
                 Ok(ClientMessage::RequestAiState) => {
                     ai_subscribed.store(true, Ordering::Release);
                     send_direct(

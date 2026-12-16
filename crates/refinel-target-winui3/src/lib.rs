@@ -1477,7 +1477,7 @@ fn emit_xaml_node(
                 let _ = writeln!(xaml, "{pad}</StackPanel>");
             }
         }
-        ViewKind::Box => {
+        ViewKind::Box | ViewKind::ZStack => {
             let mut attrs = vec![format!("x:Name=\"{x_name}\"")];
             let padding = resolve_static_dimension(ctx.app, node.prop("padding"))?;
             attrs.push(format!(
@@ -2762,7 +2762,7 @@ fn emit_dynamic_node_into(
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({var});");
             emit_dynamic_animation(out, dctx, node, &var, &pad)?;
         }
-        ViewKind::Box => {
+        ViewKind::Box | ViewKind::ZStack => {
             let var = dctx.next_var("grid");
             let padding_cs = emit_csharp_dimension(
                 dctx.app,

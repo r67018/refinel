@@ -320,9 +320,6 @@ fn wrap_animated_element(
     theme: &ResolvedTheme,
     child: AnyElement,
 ) -> AnyElement {
-    let Some(elapsed) = opts.animation_elapsed_ms(&node.id) else {
-        return child;
-    };
     let props = if opts.apply_live_overrides {
         client.effective_props(node)
     } else {
@@ -331,39 +328,42 @@ fn wrap_animated_element(
             .map(|p| (p.name.clone(), p.value.clone()))
             .collect::<HashMap<_, _>>()
     };
-    let Some(spec) = animation_spec_from_props(&props) else {
+    let offset_x = number_val(props.get("offset-x")).unwrap_or(0.0);
+    let offset_y = number_val(props.get("offset-y")).unwrap_or(0.0);
+    let anim = opts
+        .animation_elapsed_ms(&node.id)
+        .and_then(|elapsed| animation_spec_from_props(&props).map(|spec| (spec, elapsed)));
+
+    let has_offset = offset_x.abs() > 0.01 || offset_y.abs() > 0.01;
+    if anim.is_none() && !has_offset {
         return child;
-    };
-    // Only animate the outer wrapper when the node itself has animation props.
-    apply_animation_frame(child, spec, elapsed, theme)
+    }
+
+    let frame = anim
+        .map(|(spec, elapsed)| spec.evaluate(elapsed))
+        .unwrap_or_default();
+    let tx = frame.translate_x + offset_x;
+    let ty = frame.translate_y + offset_y;
+    apply_motion_and_offset(child, frame.opacity, tx, ty, theme)
 }
 
-fn apply_animation_frame(
+fn apply_motion_and_offset(
     child: AnyElement,
-    spec: refinel_core::AnimationSpec,
-    elapsed_ms: f32,
+    opacity: f32,
+    translate_x: f32,
+    translate_y: f32,
     theme: &ResolvedTheme,
 ) -> AnyElement {
-    let frame = spec.evaluate(elapsed_ms);
     let mut wrapper = div()
         .flex()
         .flex_col()
         .relative()
-        .when(frame.opacity < 0.999, |d| {
-            d.opacity(frame.opacity.clamp(0.0, 1.0))
-        });
-    // GPUI transforms are supported on paint primitives (SVG/paths) but not arbitrary div trees;
-    // translate/scale are approximated via wrapper insets and opacity so Studio preview stays faithful
-    // for the visual vocabulary available here.
-    if frame.translate_x.abs() > 0.01 || frame.translate_y.abs() > 0.01 {
+        .when(opacity < 0.999, |d| d.opacity(opacity.clamp(0.0, 1.0)));
+    if translate_x.abs() > 0.01 || translate_y.abs() > 0.01 {
         wrapper = wrapper
             .relative()
-            .left(px(frame.translate_x))
-            .top(px(frame.translate_y));
-    }
-    if (frame.scale - 1.0).abs() > 0.01 || frame.rotation_deg.abs() > 0.01 {
-        // GPUI's Div style has no generic transform matrix; scale/rotation presets are
-        // intentionally omitted from Studio presets so preview and compiled output stay aligned.
+            .left(px(translate_x))
+            .top(px(translate_y));
     }
     let _ = theme;
     wrapper.child(child).into_any_element()
@@ -453,7 +453,7 @@ pub fn render_canvas_tree(
         let selected_meta = selected_id.as_deref().map(|sel_id| {
             let pill_label = client.display_label_for_node_id(sel_id);
             let spacing = client.selected_node().and_then(|sel_node| {
-                let is_container = matches!(sel_node.kind.as_str(), "vstack" | "hstack" | "box");
+                let is_container = matches!(sel_node.kind.as_str(), "vstack" | "hstack" | "zstack" | "box");
                 if !is_container {
                     return None;
                 }
@@ -1702,7 +1702,7 @@ fn render_node_inner(
     let node_id = node.id.clone();
     let node_kind = node.kind.clone();
     let parent_owned = parent_id.map(ToOwned::to_owned);
-    let is_container = matches!(node.kind.as_str(), "vstack" | "hstack" | "box");
+    let is_container = matches!(node.kind.as_str(), "vstack" | "hstack" | "zstack" | "box");
     let is_hstack = node.kind == "hstack";
 
     let bounds_tracker = canvas(
@@ -1776,6 +1776,7 @@ fn render_node_inner(
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
             let gap = number_val(props.get("gap")).unwrap_or(0.0);
             let anchor = AlignAnchor::from_keyword(keyword_val(props.get("align")));
+            let clip = bool_val(props.get("clip")).unwrap_or(false);
 
             let mut d = div()
                 .id(elem_id)
@@ -1784,7 +1785,8 @@ fn render_node_inner(
                 .flex_col()
                 .p(px(padding))
                 .gap(px(gap))
-                .rounded(px(radius));
+                .rounded(px(radius))
+                .when(clip, |el| el.overflow_hidden());
 
             d = match anchor.vertical {
                 AxisAlign::Start => d.justify_start(),
@@ -1823,6 +1825,7 @@ fn render_node_inner(
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
             let gap = number_val(props.get("gap")).unwrap_or(0.0);
             let anchor = AlignAnchor::from_keyword(keyword_val(props.get("align")));
+            let clip = bool_val(props.get("clip")).unwrap_or(false);
 
             let mut d = div()
                 .id(elem_id)
@@ -1831,7 +1834,8 @@ fn render_node_inner(
                 .flex_row()
                 .p(px(padding))
                 .gap(px(gap))
-                .rounded(px(radius));
+                .rounded(px(radius))
+                .when(clip, |el| el.overflow_hidden());
 
             d = match anchor.horizontal {
                 AxisAlign::Start => d.justify_start(),
@@ -1869,13 +1873,15 @@ fn render_node_inner(
         "box" => {
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
             let anchor = AlignAnchor::from_keyword(keyword_val(props.get("align")));
+            let clip = bool_val(props.get("clip")).unwrap_or(false);
             let mut d = div()
                 .id(elem_id)
                 .relative()
                 .flex()
                 .flex_col()
                 .p(px(padding))
-                .rounded(px(radius));
+                .rounded(px(radius))
+                .when(clip, |el| el.overflow_hidden());
 
             d = match anchor.vertical {
                 AxisAlign::Start => d.justify_start(),
@@ -1907,6 +1913,57 @@ fn render_node_inner(
                     callbacks,
                     is_edit_mode,
                 ));
+            }
+            d.into_any_element()
+        }
+        "zstack" => {
+            let padding = number_val(props.get("padding")).unwrap_or(0.0);
+            let anchor = AlignAnchor::from_keyword(keyword_val(props.get("align")));
+            let clip = bool_val(props.get("clip")).unwrap_or(false);
+            let mut d = div()
+                .id(elem_id)
+                .relative()
+                .flex()
+                .flex_col()
+                .rounded(px(radius))
+                .when(clip, |el| el.overflow_hidden());
+
+            d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = wrap_interactive(d);
+            d = d.child(bounds_tracker);
+
+            for child in &visible_children {
+                let mut layer = div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .p(px(padding));
+                layer = match anchor.vertical {
+                    AxisAlign::Start => layer.justify_start(),
+                    AxisAlign::End => layer.justify_end(),
+                    AxisAlign::Center => layer.justify_center(),
+                };
+                layer = match anchor.horizontal {
+                    AxisAlign::Start => layer.items_start(),
+                    AxisAlign::End => layer.items_end(),
+                    AxisAlign::Center => layer.items_center(),
+                };
+                layer = layer.child(render_node(
+                    child,
+                    Some(&node.id),
+                    false,
+                    false,
+                    client,
+                    theme,
+                    fonts,
+                    text_inputs,
+                    bounds_reg,
+                    opts,
+                    callbacks,
+                    is_edit_mode,
+                ));
+                d = d.child(layer);
             }
             d.into_any_element()
         }
@@ -2618,6 +2675,13 @@ pub fn string_val(val: Option<&ResolvedPropValue>) -> Option<String> {
 pub fn number_val(val: Option<&ResolvedPropValue>) -> Option<f32> {
     match val? {
         ResolvedPropValue::Number { value } => Some(*value as f32),
+        _ => None,
+    }
+}
+
+pub fn bool_val(val: Option<&ResolvedPropValue>) -> Option<bool> {
+    match val? {
+        ResolvedPropValue::Bool { value } => Some(*value),
         _ => None,
     }
 }

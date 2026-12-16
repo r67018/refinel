@@ -4471,3 +4471,62 @@ async fn http_capabilities_send_custom_headers_and_post_json() {
         .iter()
         .any(|(name, value)| name == "content-type" && value == "application/json"));
 }
+
+#[tokio::test]
+async fn dev_session_tick_loop_advances_state_and_respects_pause() {
+    let source = r#"
+(app TickSessionApp
+  (screen Home
+    (state ticks :int 0)
+    (action step [] (set! ticks (+ ticks 1)))
+    (on-tick :every 16 (call step))
+    (view
+      (box :id "root"
+        (text :id "counter" :value (str ticks))))))
+"#;
+    let session = DevSession::from_source(source.to_string(), None).expect("session");
+    let mut rx = session.subscribe();
+    let tick_handle = session.spawn_tick_loop();
+
+    // Wait for at least one Diff produced by the background tick loop.
+    let mut saw_diff = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ServerMessage::Diff { diff, .. })) =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            && diff
+                .state_changes
+                .get("ticks")
+                .and_then(RuntimeValue::as_i64)
+                .is_some_and(|v| v > 0)
+        {
+            saw_diff = true;
+            break;
+        }
+    }
+    assert!(saw_diff, "expected background tick loop to broadcast state diffs");
+
+    // Pause ticks (as Edit Mode does) and verify ticks stop advancing.
+    session.set_ticks_paused(true);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let paused_val = session
+        .snapshot()
+        .await
+        .0
+        .state
+        .get("ticks")
+        .and_then(RuntimeValue::as_i64)
+        .unwrap_or(0);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let later_val = session
+        .snapshot()
+        .await
+        .0
+        .state
+        .get("ticks")
+        .and_then(RuntimeValue::as_i64)
+        .unwrap_or(0);
+    assert_eq!(paused_val, later_val, "ticks must not advance while paused");
+
+    tick_handle.abort();
+}

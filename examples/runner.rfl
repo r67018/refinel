@@ -1,0 +1,159 @@
+(app RunnerApp
+  (tokens
+    (color :bg        :light "#F4F6FA" :dark "#0F172A")
+    (color :surface   :light "#FFFFFF" :dark "#1E293B")
+    (color :ground    :light "#CBD5E1" :dark "#334155")
+    (color :text      :light "#0F172A" :dark "#F8FAFC")
+    (color :primary   :light "#2563EB" :dark "#60A5FA")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (color :danger    :light "#DC2626" :dark "#F87171")
+    (color :muted-bg  :light "#E2E8F0" :dark "#334155")
+    (space :sm 8)
+    (space :md 16)
+    (space :lg 24)
+    (radius :md 12))
+
+  (record Obstacle (id :int) (x :float) (width :int) (height :int))
+
+  (fn max-obstacle-x [items (list Obstacle)] :float
+    (fold items 480.0 (fn [acc o] (max acc (. o x)))))
+
+  (fn advance-obstacles [items (list Obstacle) speed :float] (list Obstacle)
+    (let [farthest (max-obstacle-x items)]
+      (map items
+        (fn [o]
+          (let [next-x (- (. o x) speed)]
+            (if (< next-x -40.0)
+              (with o :x (+ (max farthest 480.0) (if (= (mod (. o id) 2) 0) 210.0 260.0)))
+              (with o :x next-x)))))))
+
+  (fn collides? [items (list Obstacle) py :float] :bool
+    (any? items
+      (fn [o]
+        (let [px1 56.0
+              px2 88.0
+              ox1 (. o x)
+              ox2 (+ (. o x) (to-float (. o width)))
+              oh (to-float (. o height))]
+          (and (< px1 ox2)
+               (> px2 ox1)
+               (< py oh))))))
+
+  (screen Home
+    (state running :bool true)
+    (state game-over :bool false)
+    (state score :int 0)
+    (state player-y :float 0.0)
+    (state player-vy :float 0.0)
+    (state speed :float 4.2)
+    (state obstacles (list Obstacle)
+      [(Obstacle :id 1 :x 360.0 :width 24 :height 36)
+       (Obstacle :id 2 :x 600.0 :width 28 :height 48)
+       (Obstacle :id 3 :x 850.0 :width 22 :height 30)])
+
+    (action step []
+      (let [next-vy (- player-vy 0.72)
+            raw-y (+ player-y next-vy)
+            next-y (if (<= raw-y 0.0) 0.0 raw-y)
+            clamped-vy (if (<= raw-y 0.0) 0.0 next-vy)
+            next-speed (min 7.5 (+ speed 0.0015))
+            next-obs (advance-obstacles obstacles next-speed)
+            hit (collides? next-obs next-y)]
+        (if hit
+          (do (set! player-y next-y)
+              (set! player-vy 0.0)
+              (set! obstacles next-obs)
+              (set! running false)
+              (set! game-over true))
+          (do (set! player-y next-y)
+              (set! player-vy clamped-vy)
+              (set! speed next-speed)
+              (set! obstacles next-obs)
+              (set! score (+ score 1))))))
+
+    (action jump []
+      (if game-over
+        (do (set! running true)
+            (set! game-over false)
+            (set! score 0)
+            (set! player-y 0.0)
+            (set! player-vy 0.0)
+            (set! speed 4.2)
+            (set! obstacles
+              [(Obstacle :id 1 :x 360.0 :width 24 :height 36)
+               (Obstacle :id 2 :x 600.0 :width 28 :height 48)
+               (Obstacle :id 3 :x 850.0 :width 22 :height 30)]))
+        (if (<= player-y 0.5)
+          (do (set! running true)
+              (set! player-vy 13.0)))))
+
+    (action toggle-run []
+      (if game-over
+        (do (set! running true)
+            (set! game-over false)
+            (set! score 0)
+            (set! player-y 0.0)
+            (set! player-vy 0.0)
+            (set! speed 4.2)
+            (set! obstacles
+              [(Obstacle :id 1 :x 360.0 :width 24 :height 36)
+               (Obstacle :id 2 :x 600.0 :width 28 :height 48)
+               (Obstacle :id 3 :x 850.0 :width 22 :height 30)]))
+        (set! running (not running))))
+
+    (action reset []
+      (do (set! running true)
+          (set! game-over false)
+          (set! score 0)
+          (set! player-y 0.0)
+          (set! player-vy 0.0)
+          (set! speed 4.2)
+          (set! obstacles
+            [(Obstacle :id 1 :x 360.0 :width 24 :height 36)
+             (Obstacle :id 2 :x 600.0 :width 28 :height 48)
+             (Obstacle :id 3 :x 850.0 :width 22 :height 30)])))
+
+    (on-tick :every 16 :when running (call step))
+
+    (view
+      (vstack :id "home" :gap :space/md :padding :space/lg :bg :color/bg
+        (hstack :id "header" :width 480 :gap :space/md :align :center
+          (text :id "score_value" :value (str "SCORE " score)
+                :size 24 :weight :bold :color :color/text))
+
+        (zstack :id "stage" :width 480 :height 200 :bg :color/surface
+                :radius :radius/md :align :bottom-leading :clip true
+          (box :id "ground" :width 480 :height 20 :bg :color/ground)
+          (box :id "player" :width 32 :height 36 :radius 6 :bg :color/primary
+               :offset-x 56 :offset-y (- -20.0 player-y))
+          (for :id "obstacle_list" [obs obstacles] :key (. obs id)
+            (box :id "obstacle_box"
+                 :width (. obs width)
+                 :height (. obs height)
+                 :radius 4
+                 :bg :color/danger
+                 :offset-x (. obs x)
+                 :offset-y -20))
+          (if :id "gameover_switch" game-over
+            (box :id "gameover_badge" :padding :space/md :bg :color/text :radius :radius/md
+                 :offset-x 160 :offset-y -84
+              (text :id "gameover_text" :value "GAME OVER"
+                    :size 18 :weight :bold :color :color/bg))
+            (box :id "gameover_empty" :height 0)))
+
+        (hstack :id "controls" :gap :space/sm
+          (button :id "jump_btn"
+                  :label (if game-over "リトライ" "ジャンプ")
+                  :bg :color/primary :color :color/on-accent :radius :radius/md
+                  :padding :space/md
+                  :on-tap (call jump))
+          (button :id "pause_btn"
+                  :label (if running "一時停止" "再開")
+                  :bg :color/muted-bg :color :color/text :radius :radius/md
+                  :padding :space/md
+                  :on-tap (call toggle-run))
+          (button :id "reset_btn"
+                  :label "リセット"
+                  :bg :color/muted-bg :color :color/text :radius :radius/md
+                  :padding :space/md
+                  :on-tap (call reset)))))))
