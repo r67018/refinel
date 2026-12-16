@@ -613,6 +613,7 @@ pub fn render_inspector(
     client: &StudioClientState,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     animation_paused: bool,
@@ -799,6 +800,7 @@ pub fn render_inspector(
                     client,
                     ui_state,
                     theme,
+                    preview_is_dark,
                     fonts,
                     motion,
                     card_outer_w,
@@ -1642,6 +1644,7 @@ fn render_property_card(
     client: &StudioClientState,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     card_outer_w: f32,
@@ -1667,7 +1670,7 @@ fn render_property_card(
     let has_live_override = live_override_value(client, node, &slot.name).is_some();
     let is_set = slot.prop.is_some();
     let is_set_or_live = is_set || has_live_override;
-    let effective = effective_slot_value(client, node, slot, theme.is_dark);
+    let effective = effective_slot_value(client, node, slot, preview_is_dark);
 
     inspector_card(theme, card_outer_w, focused, |mut card| {
         // Minimal header: title emphasis distinguishes set vs unset, reset button only when set.
@@ -1735,6 +1738,7 @@ fn render_property_card(
                 tokens,
                 ui_state,
                 theme,
+                preview_is_dark,
                 fonts,
                 motion,
                 card_inner_w,
@@ -1775,6 +1779,7 @@ fn render_property_card(
                         tokens,
                         ui_state,
                         theme,
+                        preview_is_dark,
                         fonts,
                         motion,
                         card_inner_w,
@@ -1797,6 +1802,7 @@ fn render_property_card(
                 client,
                 ui_state,
                 theme,
+                preview_is_dark,
                 fonts,
                 motion,
                 card_inner_w,
@@ -1804,7 +1810,7 @@ fn render_property_card(
                 callbacks,
             ),
             Some(PropProvenance::Expression { .. }) => {
-                render_expression_editor(&effective, theme, fonts)
+                render_expression_editor(&effective, theme, preview_is_dark, fonts)
             }
         };
         card.child(body)
@@ -1820,6 +1826,7 @@ fn render_literal_editor(
     tokens: &TokensSnapshot,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     card_inner_w: f32,
@@ -1857,6 +1864,7 @@ fn render_literal_editor(
             tokens,
             ui_state,
             theme,
+            preview_is_dark,
             fonts,
             card_inner_w,
             inputs,
@@ -1889,6 +1897,7 @@ fn render_literal_editor(
             is_set_or_live,
             tokens,
             theme,
+            preview_is_dark,
             fonts,
             card_inner_w,
             inputs,
@@ -1919,6 +1928,7 @@ fn render_literal_editor(
             is_set_or_live,
             tokens,
             theme,
+            preview_is_dark,
             fonts,
             motion,
             card_inner_w,
@@ -1933,6 +1943,7 @@ fn render_literal_editor(
                 is_set_or_live,
                 tokens,
                 theme,
+                preview_is_dark,
                 fonts,
                 card_inner_w,
                 inputs,
@@ -1979,6 +1990,7 @@ fn render_literal_editor(
                 is_set_or_live,
                 tokens,
                 theme,
+                preview_is_dark,
                 fonts,
                 card_inner_w,
                 inputs,
@@ -2023,6 +2035,7 @@ fn render_literal_editor(
                 tokens,
                 ui_state,
                 theme,
+                preview_is_dark,
                 fonts,
                 card_inner_w,
                 inputs,
@@ -2052,7 +2065,7 @@ fn render_literal_editor(
                 )
             }
             ResolvedPropValue::Action { .. } | ResolvedPropValue::StateBind { .. } => {
-                render_expression_editor(effective, theme, fonts)
+                render_expression_editor(effective, theme, preview_is_dark, fonts)
             }
         },
     }
@@ -2468,6 +2481,7 @@ fn render_numeric_editor(
     is_set_or_live: bool,
     tokens: &TokensSnapshot,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     card_inner_w: f32,
     inputs: &InspectorInputs<'_>,
@@ -2572,7 +2586,14 @@ fn render_numeric_editor(
 
     if let Some(cat) = suggested_token_category(prop_name, tokens) {
         col = col.child(render_token_picker_strip(
-            node, prop_name, cat, None, tokens, theme, callbacks,
+            node,
+            prop_name,
+            cat,
+            None,
+            tokens,
+            theme,
+            preview_is_dark,
+            callbacks,
         ));
     }
 
@@ -2641,6 +2662,7 @@ fn render_size_editor(
     is_set_or_live: bool,
     tokens: &TokensSnapshot,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     card_inner_w: f32,
@@ -2691,6 +2713,7 @@ fn render_size_editor(
             true,
             tokens,
             theme,
+            preview_is_dark,
             fonts,
             card_inner_w,
             inputs,
@@ -4490,6 +4513,7 @@ fn render_literal_color_editor(
     tokens: &TokensSnapshot,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     card_inner_w: f32,
     inputs: &InspectorInputs<'_>,
@@ -4506,10 +4530,11 @@ fn render_literal_color_editor(
             None,
             tokens,
             theme,
+            preview_is_dark,
             callbacks,
         ));
     }
-    let current_hex = extract_hex(effective, theme.is_dark)
+    let current_hex = extract_hex(effective, preview_is_dark)
         .unwrap_or("#2563EB")
         .to_string();
     let picker_key = format!("lit_color:{ui_id}:{prop_name}");
@@ -4711,6 +4736,7 @@ fn render_token_editor(
     client: &StudioClientState,
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
     motion: &mut MotionStore,
     card_inner_w: f32,
@@ -4767,7 +4793,7 @@ fn render_token_editor(
                         light: "#2563EB".to_string(),
                         dark: "#60A5FA".to_string(),
                     });
-                let is_dark = theme.is_dark;
+                let is_dark = preview_is_dark;
                 let active_hex = if is_dark { &pair.dark } else { &pair.light };
                 let other_hex = if is_dark { &pair.light } else { &pair.dark };
                 let picker_key = format!("tok_color:{}:{}:{}", node.id, prop.name, token_name);
@@ -4881,11 +4907,12 @@ fn render_token_editor(
                     Some(token_name),
                     tokens,
                     theme,
+                    preview_is_dark,
                     callbacks,
                 ));
             }
             if is_color {
-                let current_hex = extract_hex(effective, theme.is_dark)
+                let current_hex = extract_hex(effective, preview_is_dark)
                     .unwrap_or("#2563EB")
                     .to_string();
                 let picker_key = format!("detach_color:{}:{}", node.id, prop.name);
@@ -4966,9 +4993,11 @@ fn render_token_editor(
 fn render_expression_editor(
     effective: &ResolvedPropValue,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
 ) -> AnyElement {
-    if let Some(preview_row) = render_dynamic_value_preview(effective, theme, fonts) {
+    if let Some(preview_row) = render_dynamic_value_preview(effective, theme, preview_is_dark, fonts)
+    {
         preview_row
     } else {
         let (left_label, right_label) = match effective {
@@ -5004,6 +5033,7 @@ fn render_expression_editor(
 fn render_dynamic_value_preview(
     effective: &ResolvedPropValue,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     fonts: &FontCatalog,
 ) -> Option<AnyElement> {
     let value_el: AnyElement = match effective {
@@ -5043,7 +5073,7 @@ fn render_dynamic_value_preview(
             .child(if *value { "オン" } else { "オフ" })
             .into_any_element(),
         ResolvedPropValue::Color { light, dark } => {
-            let hex = if theme.is_dark { dark } else { light };
+            let hex = if preview_is_dark { dark } else { light };
             let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.accent);
             div()
                 .flex()
@@ -5375,6 +5405,7 @@ fn render_token_picker_strip(
     active_token: Option<&str>,
     tokens: &TokensSnapshot,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
     let ui_id = node.id.as_str();
@@ -5392,7 +5423,7 @@ fn render_token_picker_strip(
         TokenCategory::Color => {
             for tok in &tokens.colors {
                 let is_cur = active_token == Some(tok.name.as_str());
-                let hex = if theme.is_dark { &tok.dark } else { &tok.light };
+                let hex = if preview_is_dark { &tok.dark } else { &tok.light };
                 let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.text_secondary);
                 let fill = if is_cur {
                     theme.accent

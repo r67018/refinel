@@ -378,6 +378,7 @@ pub fn render_canvas_tree(
     root: &RenderNode,
     client: &StudioClientState,
     theme: &ResolvedTheme,
+    chrome_theme: &ResolvedTheme,
     fonts: &FontCatalog,
     text_inputs: &HashMap<String, Entity<StudioTextInput>>,
     bounds_reg: Rc<RefCell<NodeBoundsRegistry>>,
@@ -449,7 +450,7 @@ pub fn render_canvas_tree(
         let hovered_spacing = opts.hovered_spacing_handle;
         let active_spacing = opts.active_spacing_drag;
         let drop_preview = opts.active_drop_preview.cloned();
-        let theme_copy = *theme;
+        let theme_copy = *chrome_theme;
         let on_start_spacing = Rc::clone(&callbacks.on_start_spacing_drag);
 
         let selected_meta = selected_id.as_deref().map(|sel_id| {
