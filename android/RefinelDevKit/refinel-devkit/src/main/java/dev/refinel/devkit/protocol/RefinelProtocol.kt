@@ -521,6 +521,7 @@ data class RenderDiff(
     val nodePatches: List<NodePatch> = emptyList(),
     @SerialName("full_tree")
     val fullTree: RenderNode? = null,
+    val animations: List<String> = emptyList(),
 )
 
 @Serializable

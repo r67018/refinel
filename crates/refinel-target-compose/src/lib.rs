@@ -300,12 +300,13 @@ fun refinelAnimated(
     durationMs: Int,
     delayMs: Int,
     loop: String,
-    curve: RefinelCubicBezier
+    curve: RefinelCubicBezier,
+    replayKey: Int = 0
 ): Modifier {
     val duration = durationMs.coerceAtLeast(1).toDouble()
     val delay = delayMs.coerceAtLeast(0).toDouble()
-    val elapsedMs = remember(keyframes, durationMs, delayMs, loop, curve) { mutableStateOf(0.0) }
-    LaunchedEffect(keyframes, durationMs, delayMs, loop, curve) {
+    val elapsedMs = remember(keyframes, durationMs, delayMs, loop, curve, replayKey) { mutableStateOf(0.0) }
+    LaunchedEffect(keyframes, durationMs, delayMs, loop, curve, replayKey) {
         elapsedMs.value = 0.0
         val startNanos = withFrameNanos { it }
         while (true) {
@@ -787,6 +788,7 @@ struct ScreenUsage {
     has_clickable: bool,
     has_if: bool,
     has_for: bool,
+    has_animation_trigger: bool,
     has_custom_font: bool,
     has_text_align: bool,
     has_async_action: bool,
@@ -880,6 +882,7 @@ fn emit_screen_file(
     let mut usage = ScreenUsage {
         has_async_action: screen.actions.iter().any(action_is_async),
         has_capabilities: !app.capabilities.is_empty(),
+        has_animation_trigger: screen.actions.iter().any(|a| a.body.contains_animate()),
         ..ScreenUsage::default()
     };
     collect_usage(&screen.view, &mut usage);
@@ -910,6 +913,11 @@ fn emit_screen_file(
     if usage.has_async_action {
         out.push_str("    val coroutineScope = rememberCoroutineScope()\n");
     }
+    if usage.has_animation_trigger {
+        out.push_str(
+            "    val __refinelAnimTicks = remember { mutableStateMapOf<String, Int>() }\n",
+        );
+    }
 
     for st in &screen.states {
         let ident = kotlin_ident(&st.name);
@@ -921,7 +929,11 @@ fn emit_screen_file(
         );
     }
 
-    if usage.has_capabilities || usage.has_async_action || !screen.states.is_empty() {
+    if usage.has_capabilities
+        || usage.has_async_action
+        || !screen.states.is_empty()
+        || usage.has_animation_trigger
+    {
         out.push('\n');
     }
 
@@ -1003,6 +1015,12 @@ fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
     if !screen.states.is_empty() {
         out.push_str("import androidx.compose.runtime.mutableStateOf\n");
         out.push_str("import androidx.compose.runtime.remember\n");
+    }
+    if usage.has_animation_trigger {
+        out.push_str("import androidx.compose.runtime.mutableStateMapOf\n");
+        if screen.states.is_empty() {
+            out.push_str("import androidx.compose.runtime.remember\n");
+        }
     }
     if usage.has_async_action {
         out.push_str("import androidx.compose.runtime.rememberCoroutineScope\n");
@@ -1088,6 +1106,14 @@ fn emit_stmt(
         Stmt::Await { expr, .. } => {
             let code = emit_expr(expr, env, None, true, ctx)?;
             let _ = writeln!(out, "{pad}{code}");
+            Ok(())
+        }
+        Stmt::Animate { node_id, .. } => {
+            let key = kotlin_string_literal(node_id);
+            let _ = writeln!(
+                out,
+                "{pad}__refinelAnimTicks[{key}] = (__refinelAnimTicks[{key}] ?: 0) + 1"
+            );
             Ok(())
         }
         Stmt::If {
@@ -1472,7 +1498,7 @@ fn emit_view_node(
                 let m_val = emit_dp_prop(&ctx.emit, &margin.value, env)?;
                 let _ = write!(modifier, ".padding({m_val})");
             }
-            if let Some(anim) = compose_animation_modifier(node) {
+            if let Some(anim) = compose_animation_modifier(node, &ctx.emit) {
                 modifier.push_str(&anim);
             }
             let _ = write!(modifier, ".testTag({test_tag})");
@@ -1765,7 +1791,7 @@ fn emit_view_node(
     Ok(())
 }
 
-fn compose_animation_modifier(node: &ViewNode) -> Option<String> {
+fn compose_animation_modifier(node: &ViewNode, ctx: &EmitCtx<'_>) -> Option<String> {
     let spec = refinel_core::AnimationSpec::from_view_node(node)?;
     let keyframes = spec
         .timeline()
@@ -1782,8 +1808,19 @@ fn compose_animation_modifier(node: &ViewNode) -> Option<String> {
         .collect::<Vec<_>>()
         .join(", ");
     let curve = spec.easing_curve();
+    let replay = ctx
+        .screen
+        .is_some_and(|screen| screen.actions.iter().any(|a| a.body.contains_animate()));
+    let replay_arg = if replay {
+        format!(
+            ", replayKey = __refinelAnimTicks[{}] ?: 0",
+            kotlin_string_literal(node.id.as_deref().unwrap_or(""))
+        )
+    } else {
+        String::new()
+    };
     Some(format!(
-        ".then(refinelAnimated(keyframes = listOf({keyframes}), durationMs = {}, delayMs = {}, loop = \"{}\", curve = RefinelCubicBezier({}f, {}f, {}f, {}f)))",
+        ".then(refinelAnimated(keyframes = listOf({keyframes}), durationMs = {}, delayMs = {}, loop = \"{}\", curve = RefinelCubicBezier({}f, {}f, {}f, {}f){replay_arg}))",
         spec.duration_ms.round() as i64,
         spec.delay_ms.round() as i64,
         spec.loop_mode.keyword(),
@@ -1825,7 +1862,7 @@ fn build_container_modifier(
         let m_val = emit_dp_prop(ctx, &margin.value, env)?;
         let _ = write!(modifier, ".padding({m_val})");
     }
-    if let Some(anim) = compose_animation_modifier(node) {
+    if let Some(anim) = compose_animation_modifier(node, ctx) {
         modifier.push_str(&anim);
     }
     let _ = write!(modifier, ".testTag({test_tag})");
@@ -1869,7 +1906,7 @@ fn build_leaf_modifier(
         let m_val = emit_dp_prop(ctx, &margin.value, env)?;
         let _ = write!(modifier, ".padding({m_val})");
     }
-    if let Some(anim) = compose_animation_modifier(node) {
+    if let Some(anim) = compose_animation_modifier(node, ctx) {
         modifier.push_str(&anim);
     }
     let _ = write!(modifier, ".testTag({test_tag})");

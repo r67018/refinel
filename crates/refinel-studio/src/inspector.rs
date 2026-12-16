@@ -540,7 +540,6 @@ pub enum ColorTarget {
 
 pub struct InspectorCallbacks {
     pub on_toggle_presentation: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
-    pub on_close: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_start_popover_drag: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut gpui::App)>,
     pub on_select_category: Rc<dyn Fn(InspectorCategory, &mut Window, &mut gpui::App)>,
     pub on_toggle_font_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
@@ -626,7 +625,7 @@ pub fn render_inspector(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
 
-    // Header (drag grabber in Popover mode + node icon/name + presentation toggle + close)
+    // Header (drag grabber in Popover mode + node icon/name + presentation toggle)
     root = root.child(render_header(client, theme, is_popover, callbacks));
 
     let Some(snapshot) = client.snapshot.as_ref() else {
@@ -1114,7 +1113,6 @@ fn render_header(
     }
 
     let on_toggle = Rc::clone(&callbacks.on_toggle_presentation);
-    let on_close = Rc::clone(&callbacks.on_close);
     let toggle_icon = if is_popover {
         Icon::SidebarRight
     } else {
@@ -1148,15 +1146,6 @@ fn render_header(
                         true,
                         theme,
                         move |window, cx| on_toggle(window, cx),
-                    ))
-                    .child(widgets::icon_circle_button(
-                        "insp_close",
-                        Icon::CloseX,
-                        26.0,
-                        false,
-                        true,
-                        theme,
-                        move |window, cx| on_close(window, cx),
                     )),
             ),
     )

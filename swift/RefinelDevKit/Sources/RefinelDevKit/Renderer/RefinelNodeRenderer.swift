@@ -278,9 +278,19 @@ public struct RefinelNodeRenderer: View {
             }
         } else {
             #if os(iOS)
-            renderedBody(props: resolvedProps).modifier(RefinelNodeMotion(props: resolvedProps))
+            renderedBody(props: resolvedProps).modifier(
+                RefinelNodeMotion(
+                    props: resolvedProps,
+                    replayToken: client.animationReplayToken(for: node)
+                )
+            )
             #else
-            renderedBody(props: resolvedProps).modifier(RefinelNodeMotion(props: resolvedProps))
+            renderedBody(props: resolvedProps).modifier(
+                RefinelNodeMotion(
+                    props: resolvedProps,
+                    replayToken: client.animationReplayToken(for: node)
+                )
+            )
                 .background {
                     if allowEditing {
                         GeometryReader { proxy in
@@ -1237,13 +1247,15 @@ private struct EditSelectionModifier: ViewModifier {
 /// delay, and loop semantics as the reference runtime.
 struct RefinelNodeMotion: ViewModifier {
     let spec: RefinelAnimationSpec?
+    let replayToken: Int
     @State private var startDate = Date()
     @State private var startedSpec: RefinelAnimationSpec?
     @State private var isFinished = false
     @State private var finishTask: Task<Void, Never>?
 
-    init(props: [String: ResolvedPropValue]) {
+    init(props: [String: ResolvedPropValue], replayToken: Int = 0) {
         self.spec = RefinelAnimationSpec(resolvedProps: props)
+        self.replayToken = replayToken
     }
 
     func body(content: Content) -> some View {
@@ -1261,6 +1273,7 @@ struct RefinelNodeMotion: ViewModifier {
         }
         .onAppear { restart(for: spec) }
         .onChange(of: spec) { _, newSpec in restart(for: newSpec) }
+        .onChange(of: replayToken) { _, _ in restart(for: spec) }
         .onDisappear {
             finishTask?.cancel()
             finishTask = nil

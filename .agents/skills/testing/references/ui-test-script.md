@@ -51,7 +51,7 @@
 | `set_chat_presentation` | `mode`: `"popover"` / `"side_panel"` | チャットパネルの表示方式を切り替える |
 | `set_right_dock_tab` | `tab`: `"edit"` / `"chat"` | 右側ドックの表示タブを切り替える |
 
-AIチャットを統合すると、右側ドックで編集とチャットがタブを共有します。表示タブを指定するときは `set_right_dock_tab` を使います。
+AIチャットは常に右側ドックに表示され、編集とチャットがタブを共有します。表示タブを指定するときは `set_right_dock_tab` を使います。
 
 ### 編集モード・選択・インスペクタ
 
@@ -84,7 +84,6 @@ AIチャットを統合すると、右側ドックで編集とチャットがタ
 
 | action | パラメータ | 説明 |
 | --- | --- | --- |
-| `set_chat_open` | `open` bool | AI チャットパネルを開閉する |
 | `set_ai_settings_open` | `open` bool | AI 設定画面を開閉する |
 | `scroll_chat` | `offset_y` f32 | チャット一覧を縦スクロールする |
 | `set_input_text` | `target`, `text`, `focus` 既定 `true` | 入力欄に文字列を設定する |

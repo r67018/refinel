@@ -1696,3 +1696,51 @@ fn compiles_borders_and_border_colors() {
     let row_label = web_css_rule(css, ".refinel-node-row_label");
     assert_eq!(web_css_value(row_label, "border"), "1px solid #00FF00");
 }
+
+#[test]
+fn compile_web_actions_can_replay_node_animations() {
+    let src = r##"(app AnimateActionWeb
+  (tokens (color :bg :light "#FFFFFF" :dark "#0F172A"))
+  (record Row (id :int) (label :string))
+  (screen Home
+    (state count :int 0)
+    (state rows (list Row) [(Row :id 1 :label "A")])
+    (action bump []
+      (do
+        (set! count (+ count 1))
+        (animate "card")
+        (animate "row_btn")))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (box :id "card" :animate :pulse)
+        (for :id "row_list" [row rows] :key (. row id)
+          (button :id "row_btn" :label (. row label) :animate :fade-in
+                  :on-tap (call bump)))
+        (button :id "cta" :label (str "Go " count) :on-tap (call bump))))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_web(&app).expect("compile web animate action app");
+    let js = &bundle.files["app.js"];
+
+    assert!(js.contains("const __refinelPendingAnimations = [];"));
+    assert!(js.contains("function __refinelFlushAnimations()"));
+    assert!(js.contains("data-refinel-source-id"));
+    assert!(js.contains("el.style.animation = \"none\";"));
+    assert!(js.contains("__refinelPendingAnimations.push(\"card\");"));
+    assert!(js.contains("__refinelPendingAnimations.push(\"row_btn\");"));
+
+    let bump_start = js
+        .find("function action_bump()")
+        .expect("action_bump emitted");
+    let bump_tail = &js[bump_start..];
+    let bump_end = bump_tail.find("\n  }\n").expect("action_bump ends");
+    let bump_body = &bump_tail[..bump_end];
+    assert!(bump_body.contains("state.count = state.count + 1;"));
+    assert!(bump_body.contains("__refinelPendingAnimations.push(\"card\");"));
+    assert!(bump_body.contains("__refinelPendingAnimations.push(\"row_btn\");"));
+    assert!(bump_body.contains("__refinelFlushAnimations();"));
+    assert_valid_js_if_node_available(js);
+
+    let counter = compile_web(&parse_app(COUNTER_RFL).expect("counter")).expect("counter web");
+    assert!(!counter.files["app.js"].contains("__refinelPendingAnimations"));
+}

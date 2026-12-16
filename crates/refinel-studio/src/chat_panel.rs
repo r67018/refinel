@@ -44,7 +44,6 @@ pub struct ChatPanelInputs<'a> {
 }
 
 pub struct ChatPanelCallbacks {
-    pub on_close: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_presentation: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_start_popover_drag: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut gpui::App)>,
     pub on_clear: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
@@ -106,7 +105,6 @@ pub fn render_chat_panel(
         theme.side_panel_surface
     };
 
-    let on_close = Rc::clone(&callbacks.on_close);
     let on_toggle_presentation = Rc::clone(&callbacks.on_toggle_presentation);
     let on_clear = Rc::clone(&callbacks.on_clear);
     let on_toggle_settings_btn = Rc::clone(&callbacks.on_toggle_settings);
@@ -219,16 +217,6 @@ pub fn render_chat_panel(
         true,
         theme,
         move |window, cx| on_toggle_presentation(window, cx),
-    ));
-
-    header_actions = header_actions.child(widgets::icon_circle_button(
-        "chat_close",
-        Icon::CloseX,
-        26.0,
-        false,
-        true,
-        theme,
-        move |window, cx| on_close(window, cx),
     ));
 
     let header = header_col.child(

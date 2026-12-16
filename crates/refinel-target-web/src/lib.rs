@@ -1620,6 +1620,42 @@ fn emit_js_pure_runtime(out: &mut String) {
     out.push_str("}\n\n");
 }
 
+fn emit_js_animation_trigger_runtime(out: &mut String, pad: &str) {
+    let _ = writeln!(out, "{pad}const __refinelPendingAnimations = [];");
+    let _ = writeln!(out, "{pad}function __refinelFlushAnimations() {{");
+    let _ = writeln!(
+        out,
+        "{pad}  const pending = __refinelPendingAnimations.splice(0);"
+    );
+    let _ = writeln!(out, "{pad}  for (const nodeId of pending) {{");
+    let _ = writeln!(
+        out,
+        "{pad}    for (const el of document.querySelectorAll(\"[data-refinel-id], [data-refinel-source-id]\")) {{"
+    );
+    let _ = writeln!(
+        out,
+        "{pad}      if (el.getAttribute(\"data-refinel-id\") !== nodeId && el.getAttribute(\"data-refinel-source-id\") !== nodeId) continue;"
+    );
+    let _ = writeln!(
+        out,
+        "{pad}      const keys = [\"animationName\", \"animationDuration\", \"animationDelay\", \"animationTimingFunction\", \"animationIterationCount\", \"animationDirection\", \"animationFillMode\"];"
+    );
+    let _ = writeln!(
+        out,
+        "{pad}      const saved = keys.map((key) => el.style[key]);"
+    );
+    let _ = writeln!(out, "{pad}      el.style.animation = \"none\";");
+    let _ = writeln!(out, "{pad}      void el.offsetWidth;");
+    let _ = writeln!(
+        out,
+        "{pad}      for (let i = 0; i < keys.length; i++) el.style[keys[i]] = saved[i];"
+    );
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}  }}");
+    let _ = writeln!(out, "{pad}}}");
+    let _ = writeln!(out);
+}
+
 fn pure_fn_js_name(name: &str) -> String {
     format!("fn_{}", raw_camel_ident(name))
 }
@@ -1860,6 +1896,11 @@ fn emit_screen_js(
     }
     let _ = writeln!(out, "{pad}}};\n");
 
+    let has_animation_actions = screen.actions.iter().any(|a| a.body.contains_animate());
+    if has_animation_actions {
+        emit_js_animation_trigger_runtime(out, &pad);
+    }
+
     // Dynamic list renderers (ONLY emitted when screen contains `for` loops)
     let js_ctx = JsEmitCtx {
         app,
@@ -1956,6 +1997,9 @@ fn emit_screen_js(
             &params_set,
             base_indent + 1,
         )?;
+        if action.body.contains_animate() {
+            let _ = writeln!(out, "{pad}  __refinelFlushAnimations();");
+        }
         let _ = writeln!(out, "{pad}}}\n");
     }
 
@@ -2802,6 +2846,14 @@ fn emit_js_stmt(
             } else {
                 let _ = writeln!(out, "{pad}await {code};");
             }
+            Ok(())
+        }
+        Stmt::Animate { node_id, .. } => {
+            let _ = writeln!(
+                out,
+                "{pad}__refinelPendingAnimations.push({});",
+                js_string_literal(node_id)
+            );
             Ok(())
         }
         Stmt::If {

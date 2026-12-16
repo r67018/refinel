@@ -3963,6 +3963,118 @@ fn insert_node_rewrite_creates_valid_icon_text() {
 }
 
 #[test]
+fn action_animate_rejects_unknown_or_unanimated_targets_and_bad_syntax() {
+    let valid = r##"
+(app AnimateActionApp
+  (screen Home
+    (state pressed :bool false)
+    (action press []
+      (do (set! pressed true)
+          (animate "card")))
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse)
+        (button :id "go" :label "Go" :on-tap (call press))))))
+"##;
+    let report = verify_source(valid);
+    assert!(
+        report.valid,
+        "animate statement should verify: {:?}",
+        report.diagnostics
+    );
+
+    let unknown = r##"
+(app UnknownAnimateTarget
+  (screen Home
+    (action press [] (animate "missing"))
+    (view (box :id "card" :animate :pulse))))
+"##;
+    let report = verify_source(unknown);
+    assert!(!report.valid);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "unknown_animation_node")
+    );
+
+    let unanimated = r##"
+(app UnanimatedTarget
+  (screen Home
+    (action press [] (animate "card"))
+    (view (box :id "card"))))
+"##;
+    let report = verify_source(unanimated);
+    assert!(!report.valid);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "node_not_animated")
+    );
+
+    for bad in [
+        r#"(app BadAnimateSyntax
+  (screen Home
+    (action press [] (animate card))
+    (view (box :id "card" :animate :pulse))))"#,
+        r#"(app BadAnimateArity
+  (screen Home
+    (action press [] (animate "card" "extra"))
+    (view (box :id "card" :animate :pulse))))"#,
+        r#"(app EmptyAnimateId
+  (screen Home
+    (action press [] (animate ""))
+    (view (box :id "card" :animate :pulse))))"#,
+    ] {
+        assert!(parse_app(bad).is_err(), "expected parse error for {bad}");
+    }
+}
+
+#[tokio::test]
+async fn runtime_actions_record_animation_triggers_in_statement_order() {
+    let source = r##"
+(app AnimateActionRuntime
+  (screen Home
+    (state pressed :bool false)
+    (action press []
+      (do
+        (set! pressed true)
+        (animate "card")
+        (animate "pulse_btn")
+        (if pressed (animate "card"))))
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse)
+        (button :id "pulse_btn" :label "Go" :animate :bounce :on-tap (call press))))))
+"##;
+    let app = parse_app(source).expect("parse animate action app");
+    let mut runtime = Runtime::new(app).expect("runtime init");
+    let host = MockCapabilityHost::new();
+
+    let diff = runtime
+        .dispatch_action("press", &[], &host)
+        .await
+        .expect("action succeeds");
+    assert_eq!(
+        diff.state_changes.get("pressed"),
+        Some(&RuntimeValue::Bool(true))
+    );
+    assert_eq!(diff.animations, vec!["card", "pulse_btn", "card"]);
+
+    let state_diff = runtime
+        .set_state("pressed", RuntimeValue::Bool(false))
+        .expect("set state succeeds");
+    assert!(state_diff.animations.is_empty());
+
+    let serialized = serde_json::to_string(&diff).expect("serialize diff");
+    assert!(serialized.contains("\"animations\":[\"card\",\"pulse_btn\",\"card\"]"));
+    let roundtrip: refinel_core::RenderDiff =
+        serde_json::from_str(&serialized).expect("deserialize diff");
+    assert_eq!(roundtrip.animations, diff.animations);
+}
+
+#[test]
 fn verification_diagnostics_include_line_text_and_valid_animation_values() {
     let source = r##"(app HintApp
   (tokens (color :bg :light "#000000" :dark "#000000"))

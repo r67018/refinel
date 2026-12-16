@@ -422,6 +422,7 @@ pub fn stmt_contains_async_capability(stmt: &Stmt) -> bool {
         Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
             expr_contains_async_capability(value)
         }
+        Stmt::Animate { .. } => false,
         Stmt::If {
             cond,
             then_branch,
@@ -514,6 +515,7 @@ pub fn stmt_contains_any_capability(stmt: &Stmt) -> bool {
         Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
             expr_contains_any_capability(value)
         }
+        Stmt::Animate { .. } => false,
         Stmt::If {
             cond,
             then_branch,
@@ -1511,6 +1513,8 @@ impl<'a> Verifier<'a> {
             .iter()
             .map(|(k, v)| (*k, InferredType::Known(v.clone())))
             .collect();
+        let mut animation_targets: HashMap<&'a str, bool> = HashMap::new();
+        collect_view_animation_targets(&screen.view, &mut animation_targets);
         let action_ctx = CheckCtx {
             screen_fns: &screen_fns,
             allow_capabilities: true,
@@ -1546,7 +1550,13 @@ impl<'a> Verifier<'a> {
                 };
                 action_env.insert(param.name.as_str(), param_ty);
             }
-            self.check_stmt(&action.body, &state_types, &action_env, &action_ctx);
+            self.check_stmt(
+                &action.body,
+                &state_types,
+                &action_env,
+                &action_ctx,
+                &animation_targets,
+            );
         }
 
         // 6. Validate view tree
@@ -1574,11 +1584,12 @@ impl<'a> Verifier<'a> {
         state_types: &HashMap<&'a str, ValueType>,
         env: &HashMap<&'a str, InferredType>,
         ctx: &CheckCtx<'_, 'a>,
+        animation_targets: &HashMap<&'a str, bool>,
     ) {
         match stmt {
             Stmt::Do { stmts, .. } => {
                 for s in stmts {
-                    self.check_stmt(s, state_types, env, ctx);
+                    self.check_stmt(s, state_types, env, ctx, animation_targets);
                 }
             }
             Stmt::Set {
@@ -1615,6 +1626,29 @@ impl<'a> Verifier<'a> {
                 }
                 self.check_expr(expr, env, ctx, None);
             }
+            Stmt::Animate {
+                node_id,
+                node_id_span,
+                ..
+            } => match animation_targets.get(node_id.as_str()) {
+                Some(true) => {}
+                Some(false) => {
+                    self.error(
+                        "node_not_animated",
+                        format!(
+                            "animate target '{node_id}' has no ':animate' property; add ':animate' to the node"
+                        ),
+                        *node_id_span,
+                    );
+                }
+                None => {
+                    self.error(
+                        "unknown_animation_node",
+                        format!("animate target '{node_id}' is not a view node in this screen"),
+                        *node_id_span,
+                    );
+                }
+            },
             Stmt::If {
                 cond,
                 then_branch,
@@ -1623,9 +1657,9 @@ impl<'a> Verifier<'a> {
             } => {
                 let cond_ty = self.check_expr(cond, env, ctx, Some(&ValueType::Bool));
                 self.expect_assignable(&cond_ty, &ValueType::Bool, cond.span(), "if condition");
-                self.check_stmt(then_branch, state_types, env, ctx);
+                self.check_stmt(then_branch, state_types, env, ctx, animation_targets);
                 if let Some(eb) = else_branch {
-                    self.check_stmt(eb, state_types, env, ctx);
+                    self.check_stmt(eb, state_types, env, ctx, animation_targets);
                 }
             }
             Stmt::Let { bindings, body, .. } => {
@@ -1634,7 +1668,7 @@ impl<'a> Verifier<'a> {
                     let val_ty = self.check_expr(&binding.value, &local_env, ctx, None);
                     local_env.insert(binding.name.as_str(), val_ty);
                 }
-                self.check_stmt(body, state_types, &local_env, ctx);
+                self.check_stmt(body, state_types, &local_env, ctx, animation_targets);
             }
             Stmt::Match {
                 scrutinee,
@@ -1646,7 +1680,7 @@ impl<'a> Verifier<'a> {
                 for arm in arms {
                     let mut arm_env = env.clone();
                     self.check_pattern(&arm.pattern, &scrut_ty, &mut arm_env, &mut tracker);
-                    self.check_stmt(&arm.body, state_types, &arm_env, ctx);
+                    self.check_stmt(&arm.body, state_types, &arm_env, ctx, animation_targets);
                 }
                 self.finish_exhaustiveness(&scrut_ty, &tracker, *span);
             }
@@ -4863,6 +4897,15 @@ fn is_valid_type_name(name: &str) -> bool {
     !name.trim().is_empty()
         && !name.contains('/')
         && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+}
+
+fn collect_view_animation_targets<'a>(node: &'a ViewNode, targets: &mut HashMap<&'a str, bool>) {
+    if let Some(id) = node.id.as_deref() {
+        targets.insert(id, node.prop("animate").is_some());
+    }
+    for child in &node.children {
+        collect_view_animation_targets(child, targets);
+    }
 }
 
 fn collect_direct_type_deps<'a>(ty: &'a ValueType, span: Span, out: &mut Vec<(&'a str, Span)>) {
