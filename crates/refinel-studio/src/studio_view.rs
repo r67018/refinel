@@ -894,7 +894,7 @@ impl StudioView {
     }
 
     fn send_commit_ops(&mut self, ops: Vec<RewriteOp>) {
-        let normalized = self.client.normalize_rewrite_ops(ops);
+        let normalized = self.client.prepare_rewrite_ops(ops);
         if !normalized.is_empty() {
             self.backend
                 .send(ClientMessage::CommitEdit { ops: normalized });

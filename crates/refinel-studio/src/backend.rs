@@ -345,6 +345,103 @@ impl StudioClientState {
         ops.into_iter().map(|op| self.normalize_rewrite_op(op)).collect()
     }
 
+    /// Returns the editable node IDs that should receive edits to `prop` on `node_id`.
+    ///
+    /// When `node_id` is one of multiple boxed sibling list items (for example repeated
+    /// cards in a row), size-related edits are applied to every matching sibling together.
+    pub fn sibling_edit_targets(&self, node_id: &str, prop: &str) -> Vec<String> {
+        let editable_id = self.resolve_editable_node_id(node_id);
+        if !prop_edits_resize_siblings(prop) {
+            return vec![editable_id];
+        }
+        let Some(tree) = self.snapshot.as_ref().map(|snap| &snap.tree) else {
+            return vec![editable_id];
+        };
+        let Some(node) = tree
+            .find_by_id(node_id)
+            .or_else(|| find_node_by_source_id(tree, &editable_id))
+        else {
+            return vec![editable_id];
+        };
+        let Some(parent) = find_parent_node(tree, &node.id) else {
+            return vec![editable_id];
+        };
+        if !matches!(parent.kind.as_str(), "vstack" | "hstack" | "box" | "for") {
+            return vec![editable_id];
+        }
+        if parent.children.len() < 2 {
+            return vec![editable_id];
+        }
+        if !is_boxed_list_item(node) {
+            return vec![editable_id];
+        }
+        let shape = list_item_shape(node);
+        let matching: Vec<&RenderNode> = parent
+            .children
+            .iter()
+            .filter(|sibling| list_item_shape(sibling) == shape && is_boxed_list_item(sibling))
+            .collect();
+        if matching.len() < 2 {
+            return vec![editable_id];
+        }
+        let mut targets = vec![editable_id];
+        for sibling in matching {
+            let sibling_id = editable_node_id(sibling).to_string();
+            if !targets.contains(&sibling_id) {
+                targets.push(sibling_id);
+            }
+        }
+        targets
+    }
+
+    /// Expands size-related property ops across boxed sibling list items and normalizes
+    /// loop instance IDs to their editable template IDs.
+    pub fn prepare_rewrite_ops(&self, ops: Vec<RewriteOp>) -> Vec<RewriteOp> {
+        let mut expanded = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
+                RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop,
+                    value,
+                } if prop_edits_resize_siblings(&prop) => {
+                    for target in self.sibling_edit_targets(&node_id, &prop) {
+                        expanded.push(RewriteOp::SetNodePropLiteral {
+                            node_id: target,
+                            prop: prop.clone(),
+                            value: value.clone(),
+                        });
+                    }
+                }
+                RewriteOp::SetNodePropToken {
+                    node_id,
+                    prop,
+                    token_ref,
+                } if prop_edits_resize_siblings(&prop) => {
+                    for target in self.sibling_edit_targets(&node_id, &prop) {
+                        expanded.push(RewriteOp::SetNodePropToken {
+                            node_id: target,
+                            prop: prop.clone(),
+                            token_ref: token_ref.clone(),
+                        });
+                    }
+                }
+                RewriteOp::RemoveNodeProp { node_id, prop }
+                    if prop_edits_resize_siblings(&prop) =>
+                {
+                    for target in self.sibling_edit_targets(&node_id, &prop) {
+                        expanded.push(RewriteOp::RemoveNodeProp {
+                            node_id: target,
+                            prop: prop.clone(),
+                        });
+                    }
+                }
+                other => expanded.push(other),
+            }
+        }
+        self.normalize_rewrite_ops(expanded)
+    }
+
     pub fn show_toast(&mut self, message: impl Into<String>) {
         self.toast = Some(ToastState::new(message));
     }
@@ -494,11 +591,13 @@ impl StudioClientState {
         prop: &str,
         value: ResolvedPropValue,
     ) {
-        let target_id = self.resolve_editable_node_id(node_id);
-        self.live_node_overrides
-            .entry(target_id)
-            .or_default()
-            .insert(prop.to_string(), value);
+        let targets = self.sibling_edit_targets(node_id, prop);
+        for target_id in targets {
+            self.live_node_overrides
+                .entry(target_id)
+                .or_default()
+                .insert(prop.to_string(), value.clone());
+        }
     }
 
     pub fn set_live_color_token_override(&mut self, name: &str, light: String, dark: String) {
@@ -987,6 +1086,48 @@ impl StudioClientState {
 /// instances such as `"task_row#1"`, falling back to `node.id` for non-loop nodes).
 pub fn editable_node_id(node: &RenderNode) -> &str {
     node.source_id.as_deref().unwrap_or(node.id.as_str())
+}
+
+/// Properties whose edits resize matching boxed sibling list items together.
+pub fn prop_edits_resize_siblings(prop: &str) -> bool {
+    matches!(
+        prop,
+        "width" | "height" | "radius" | "size" | "padding" | "gap" | "margin"
+    )
+}
+
+fn find_parent_node<'a>(node: &'a RenderNode, target_id: &str) -> Option<&'a RenderNode> {
+    if node.children.iter().any(|child| child.id == target_id) {
+        return Some(node);
+    }
+    for child in &node.children {
+        if let Some(found) = find_parent_node(child, target_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Structural kind signature used to detect repeated list items (e.g. cards with the same layout).
+fn list_item_shape(node: &RenderNode) -> String {
+    if node.children.is_empty() {
+        return node.kind.clone();
+    }
+    let children: Vec<String> = node.children.iter().map(list_item_shape).collect();
+    format!("{}({})", node.kind, children.join(","))
+}
+
+/// A list item counts as boxed when it is a container or carries a surface/size box property.
+fn is_boxed_list_item(node: &RenderNode) -> bool {
+    if matches!(node.kind.as_str(), "vstack" | "hstack" | "box") {
+        return true;
+    }
+    node.props.iter().any(|prop| {
+        matches!(
+            prop.name.as_str(),
+            "bg" | "radius" | "width" | "height" | "padding"
+        )
+    })
 }
 
 /// Returns a clean user-facing label without `#...` runtime loop instance suffixes.
@@ -2451,6 +2592,175 @@ mod tests {
             &ready[0][0],
             RewriteOp::SetNodePropLiteral { node_id, prop, .. }
                 if node_id == "item_row" && prop == "padding"
+        ));
+    }
+
+    const TEST_BOXED_SIBLING_LIST_RFL: &str = r##"(app SiblingListApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (view
+      (vstack :id "home" :gap :space/md :padding :space/md :bg :color/bg
+        (hstack :id "cards" :gap :space/md
+          (vstack :id "card_1" :padding :space/md :bg :color/surface :radius :radius/md
+            (text :id "c1_a" :value "A" :size 14 :color :color/text)
+            (text :id "c1_b" :value "B" :size 12 :color :color/text))
+          (vstack :id "card_2" :padding :space/md :bg :color/surface :radius :radius/md
+            (text :id "c2_a" :value "C" :size 14 :color :color/text)
+            (text :id "c2_b" :value "D" :size 12 :color :color/text))
+          (vstack :id "card_3" :padding :space/md :bg :color/surface :radius :radius/md
+            (text :id "c3_a" :value "E" :size 14 :color :color/text)
+            (text :id "c3_b" :value "F" :size 12 :color :color/text)))
+        (hstack :id "mixed" :gap :space/md
+          (text :id "m_label" :value "Mixed" :color :color/text)
+          (button :id "m_btn" :label "Go"))))))"##;
+
+    #[test]
+    fn boxed_list_sibling_size_edits_target_all_matching_siblings() {
+        let app = refinel_core::parse_app(TEST_BOXED_SIBLING_LIST_RFL).expect("parse");
+        let runtime = Runtime::new(app).expect("runtime");
+        let snap = runtime.snapshot();
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client.apply_server_message(ServerMessage::Snapshot {
+            snapshot: snap,
+            source: TEST_BOXED_SIBLING_LIST_RFL.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+
+        assert_eq!(
+            client.sibling_edit_targets("card_1", "width"),
+            vec!["card_1", "card_2", "card_3"]
+        );
+        assert_eq!(
+            client.sibling_edit_targets("card_2", "height"),
+            vec!["card_2", "card_1", "card_3"]
+        );
+        assert_eq!(
+            client.sibling_edit_targets("card_1", "radius"),
+            vec!["card_1", "card_2", "card_3"]
+        );
+        assert_eq!(
+            client.sibling_edit_targets("card_1", "padding"),
+            vec!["card_1", "card_2", "card_3"]
+        );
+        // Non-size properties stay scoped to the selected sibling.
+        assert_eq!(client.sibling_edit_targets("card_1", "bg"), vec!["card_1"]);
+        // Internal text siblings inside a card are not boxed list items.
+        assert_eq!(
+            client.sibling_edit_targets("c1_a", "size"),
+            vec!["c1_a"]
+        );
+        // Mixed containers are not treated as a list.
+        assert_eq!(
+            client.sibling_edit_targets("m_btn", "width"),
+            vec!["m_btn"]
+        );
+        // Unknown / non-size properties stay scoped to the selected sibling.
+        assert_eq!(
+            client.sibling_edit_targets("card_1", "unknown_prop"),
+            vec!["card_1"]
+        );
+
+        // Live preview applies size edits to every sibling immediately.
+        client.set_live_node_override(
+            "card_1",
+            "width",
+            ResolvedPropValue::Number { value: 280.0 },
+        );
+        let tree = client.snapshot.as_ref().unwrap().tree.clone();
+        for id in ["card_1", "card_2", "card_3"] {
+            let node = tree.find_by_id(id).expect("card node");
+            let props = client.effective_props(node);
+            assert_eq!(
+                props.get("width"),
+                Some(&ResolvedPropValue::Number { value: 280.0 }),
+                "width live override missing on {id}"
+            );
+        }
+        let label = tree.find_by_id("m_label").expect("mixed label");
+        assert!(!client.effective_props(label).contains_key("width"));
+
+        // Committing expands size ops to every boxed sibling and preserves other ops.
+        let prepared = client.prepare_rewrite_ops(vec![
+            RewriteOp::SetNodePropLiteral {
+                node_id: "card_1".to_string(),
+                prop: "width".to_string(),
+                value: refinel_core::ast::LiteralValue::Int(280),
+            },
+            RewriteOp::SetNodePropLiteral {
+                node_id: "card_1".to_string(),
+                prop: "bg".to_string(),
+                value: refinel_core::ast::LiteralValue::Str("#112233".to_string()),
+            },
+            RewriteOp::RemoveNodeProp {
+                node_id: "card_1".to_string(),
+                prop: "height".to_string(),
+            },
+        ]);
+        let width_targets: Vec<&str> = prepared
+            .iter()
+            .filter_map(|op| match op {
+                RewriteOp::SetNodePropLiteral {
+                    node_id, prop, ..
+                } if prop == "width" => Some(node_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(width_targets, vec!["card_1", "card_2", "card_3"]);
+        let height_targets: Vec<&str> = prepared
+            .iter()
+            .filter_map(|op| match op {
+                RewriteOp::RemoveNodeProp { node_id, prop } if prop == "height" => {
+                    Some(node_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(height_targets, vec!["card_1", "card_2", "card_3"]);
+        let bg_targets: Vec<&str> = prepared
+            .iter()
+            .filter_map(|op| match op {
+                RewriteOp::SetNodePropLiteral {
+                    node_id, prop, ..
+                } if prop == "bg" => Some(node_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bg_targets, vec!["card_1"]);
+    }
+
+    #[test]
+    fn loop_list_size_edits_stay_on_shared_template() {
+        let app = refinel_core::parse_app(TEST_FOR_RFL).expect("parse");
+        let runtime = Runtime::new(app).expect("runtime");
+        let snap = runtime.snapshot();
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client.apply_server_message(ServerMessage::Snapshot {
+            snapshot: snap,
+            source: TEST_FOR_RFL.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+
+        assert_eq!(
+            client.sibling_edit_targets("item_row#20", "width"),
+            vec!["item_row"]
+        );
+        let prepared = client.prepare_rewrite_ops(vec![RewriteOp::SetNodePropLiteral {
+            node_id: "item_row#20".to_string(),
+            prop: "width".to_string(),
+            value: refinel_core::ast::LiteralValue::Int(300),
+        }]);
+        assert_eq!(prepared.len(), 1);
+        assert!(matches!(
+            &prepared[0],
+            RewriteOp::SetNodePropLiteral { node_id, prop, .. }
+                if node_id == "item_row" && prop == "width"
         ));
     }
 }
