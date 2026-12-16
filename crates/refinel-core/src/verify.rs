@@ -1595,6 +1595,102 @@ impl<'a> Verifier<'a> {
             &pure_ctx,
             &mut seen_ids,
         );
+        self.verify_animation_triggers(&screen.view);
+    }
+
+    fn verify_animation_triggers(&mut self, root: &'a ViewNode) {
+        fn collect<'a>(
+            node: &'a ViewNode,
+            nodes: &mut HashMap<&'a str, &'a ViewNode>,
+        ) {
+            if let Some(id) = node.id.as_deref() {
+                nodes.entry(id).or_insert(node);
+            }
+            for child in &node.children {
+                collect(child, nodes);
+            }
+        }
+
+        let mut nodes: HashMap<&'a str, &'a ViewNode> = HashMap::new();
+        collect(root, &mut nodes);
+        self.check_animation_trigger_nodes(root, &nodes);
+    }
+
+    fn check_animation_trigger_nodes(
+        &mut self,
+        node: &'a ViewNode,
+        nodes: &HashMap<&'a str, &'a ViewNode>,
+    ) {
+        if let Some(prop) = node.prop("animate-on") {
+            if node.prop("animate").is_none() {
+                self.error(
+                    "missing_required_prop",
+                    "property ':animate-on' requires ':animate' on the same node",
+                    prop.key_span,
+                );
+            }
+            match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(raw)) => {
+                    if let Some((event, source_id)) =
+                        crate::ast::parse_animation_trigger_keyword(raw)
+                    {
+                        if !matches!(event, "tap" | "submit") {
+                            self.error(
+                                "invalid_prop_value",
+                                format!(
+                                    "unknown animation trigger event '{event}' in ':animate-on' (use :tap/<button-id> or :submit/<text-field-id>)"
+                                ),
+                                prop.value_span,
+                            );
+                        } else if let Some(source) = nodes.get(source_id) {
+                            let valid_source = matches!(
+                                (event, source.kind),
+                                ("tap", ViewKind::Button)
+                                    | ("submit", ViewKind::TextField)
+                            );
+                            if !valid_source {
+                                let expected = if event == "tap" {
+                                    "a button node"
+                                } else {
+                                    "a text-field node"
+                                };
+                                self.error(
+                                    "invalid_animation_trigger_source",
+                                    format!(
+                                        "animation trigger ':{event}/{source_id}' must reference {expected}"
+                                    ),
+                                    prop.value_span,
+                                );
+                            }
+                        } else {
+                            self.error(
+                                "unknown_animation_trigger_source",
+                                format!(
+                                    "animation trigger source '{source_id}' is not a view node in this screen"
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    } else {
+                        self.error(
+                            "invalid_prop_value",
+                            "property ':animate-on' must be a keyword like :tap/<button-id> or :submit/<text-field-id>",
+                            prop.value_span,
+                        );
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':animate-on' must be a keyword like :tap/<button-id> or :submit/<text-field-id>",
+                        prop.value_span,
+                    );
+                }
+            }
+        }
+        for child in &node.children {
+            self.check_animation_trigger_nodes(child, nodes);
+        }
     }
 
     fn resolve_fn(&self, name: &str, ctx: &CheckCtx<'_, 'a>) -> Option<&'a FnDecl> {
@@ -5288,6 +5384,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "width"
                     | "height"
                     | "animate"
+                    | "animate-on"
                     | "duration"
                     | "delay"
                     | "loop"
@@ -5310,6 +5407,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "width"
                     | "height"
                     | "animate"
+                    | "animate-on"
                     | "duration"
                     | "delay"
                     | "loop"
@@ -5339,6 +5437,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "align"
                     | "wrap"
                     | "animate"
+                    | "animate-on"
                     | "duration"
                     | "delay"
                     | "loop"
@@ -5367,6 +5466,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "width"
                     | "height"
                     | "animate"
+                    | "animate-on"
                     | "duration"
                     | "delay"
                     | "loop"
@@ -5396,6 +5496,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "height"
                     | "align"
                     | "animate"
+                    | "animate-on"
                     | "duration"
                     | "delay"
                     | "loop"

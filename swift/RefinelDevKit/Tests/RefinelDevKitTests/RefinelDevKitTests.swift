@@ -356,6 +356,7 @@ final class RefinelDevKitTests: XCTestCase {
 
         let messages: [ClientMessage] = [
             .invokeAction(action: "increment", args: []),
+            .invokeEvent(event: "tap", sourceId: "press_btn"),
             .selectNode(nodeId: "title", property: "value", aiRequest: "change label format"),
             .commitEdit(ops: ops),
             .capabilityResult(requestId: "req-9", ok: true, value: .unit, error: nil),
@@ -371,6 +372,11 @@ final class RefinelDevKitTests: XCTestCase {
         // Explicitly verify wire discriminator for EVERY ClientMessage variant is "type"
         let invokeJSON = try jsonObject(for: ClientMessage.invokeAction(action: "increment", args: []))
         XCTAssertEqual(invokeJSON["type"] as? String, "invoke_action")
+
+        let invokeEventJSON = try jsonObject(for: ClientMessage.invokeEvent(event: "tap", sourceId: "press_btn"))
+        XCTAssertEqual(invokeEventJSON["type"] as? String, "invoke_event")
+        XCTAssertEqual(invokeEventJSON["event"] as? String, "tap")
+        XCTAssertEqual(invokeEventJSON["source_id"] as? String, "press_btn")
 
         let selectJSON = try jsonObject(for: ClientMessage.selectNode(nodeId: "title", property: "value", aiRequest: "fix"))
         XCTAssertEqual(selectJSON["type"] as? String, "select_node")
@@ -682,6 +688,51 @@ final class RefinelDevKitTests: XCTestCase {
         await client.handleServerMessage(.variants(active: false, variants: [], canUndo: true, canRedo: false))
         XCTAssertFalse(client.variantsActive)
         XCTAssertTrue(client.variants.isEmpty)
+    }
+
+    @MainActor
+    func testClientInvokeEventAndDeclarativeTriggerLookup() async {
+        let client = RefinelDevClient()
+        var sent: [ClientMessage] = []
+        client.outgoingMessageHandler = { message in
+            sent.append(message)
+        }
+
+        let base = makeSampleSnapshot(count: 1)
+        let triggerTree = RenderNode(
+            id: "home",
+            kind: "vstack",
+            children: [
+                RenderNode(
+                    id: "card",
+                    kind: "box",
+                    props: [
+                        ResolvedProp(
+                            name: "animate-on",
+                            value: .keyword(value: "tap/press_btn"),
+                            provenance: .literal(source: ":tap/press_btn")
+                        )
+                    ]
+                )
+            ]
+        )
+        let snapshot = RuntimeSnapshot(
+            appName: base.appName,
+            screen: base.screen,
+            tokens: base.tokens,
+            capabilities: base.capabilities,
+            state: base.state,
+            tree: triggerTree,
+            revision: 1
+        )
+        await client.handleServerMessage(.snapshot(snapshot: snapshot, source: "(app ...)"))
+
+        XCTAssertTrue(client.hasAnimationTrigger(event: "tap", sourceId: "press_btn"))
+        XCTAssertFalse(client.hasAnimationTrigger(event: "submit", sourceId: "press_btn"))
+
+        client.invokeEvent("tap", sourceId: "press_btn")
+        await Task.yield()
+        XCTAssertEqual(sent.last, .invokeEvent(event: "tap", sourceId: "press_btn"))
     }
 
     // MARK: - Hex Color Parsing & Formatting Tests

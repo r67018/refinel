@@ -473,6 +473,7 @@ public struct RefinelNodeRenderer: View {
             .id(node.id)
 
         case "button":
+            let sourceID = node.sourceId ?? node.id
             let labelText = stringValue(props["label"]) ?? ""
             let iconName = iconValue(props["icon"])
             let size = numberValue(props["size"]) ?? 16
@@ -504,6 +505,9 @@ public struct RefinelNodeRenderer: View {
                 if let action {
                     triggerAction(action.name, args: action.args)
                 }
+                if client.hasAnimationTrigger(event: "tap", sourceId: sourceID) {
+                    triggerAnimationEvent(event: "tap", sourceId: sourceID)
+                }
             } label: {
                 buttonLabelView(
                     labelText: labelText,
@@ -525,6 +529,7 @@ public struct RefinelNodeRenderer: View {
             .id(node.id)
 
         case "text-field":
+            let sourceID = node.sourceId ?? node.id
             let placeholder = stringValue(props["placeholder"]) ?? ""
             let bound = stateBindValue(props["bind"])
             let size = numberValue(props["size"]) ?? 16
@@ -546,6 +551,17 @@ public struct RefinelNodeRenderer: View {
             let borderColor = colorValue(props["border-color"])
             let shadowVal = numberValue(props["shadow"])
             let submitAction = actionValue(props["on-submit"])
+            let hasSubmitTrigger = client.hasAnimationTrigger(event: "submit", sourceId: sourceID)
+            let submitHandler: (() -> Void)? = (submitAction != nil || hasSubmitTrigger)
+                ? {
+                    if let action = submitAction {
+                        triggerAction(action.name, args: action.args)
+                    }
+                    if hasSubmitTrigger {
+                        triggerAnimationEvent(event: "submit", sourceId: sourceID)
+                    }
+                }
+                : nil
 
             RefinelTextFieldView(
                 nodeID: node.id,
@@ -571,11 +587,7 @@ public struct RefinelNodeRenderer: View {
                 onSetState: { name, value in
                     triggerSetState(name: name, value: value)
                 },
-                onSubmit: submitAction.map { action in
-                    {
-                        triggerAction(action.name, args: action.args)
-                    }
-                }
+                onSubmit: submitHandler
             )
             .id(node.id)
 
@@ -618,6 +630,10 @@ public struct RefinelNodeRenderer: View {
         } else {
             client.invokeAction(action, args: args)
         }
+    }
+
+    private func triggerAnimationEvent(event: String, sourceId: String) {
+        client.invokeEvent(event, sourceId: sourceId)
     }
 
     private func triggerSetState(name: String, value: RuntimeValue) {
@@ -1338,6 +1354,7 @@ private struct EditSelectionModifier: ViewModifier {
 struct RefinelNodeMotion: ViewModifier {
     let spec: RefinelAnimationSpec?
     let replayToken: Int
+    let triggered: Bool
     @State private var startDate = Date()
     @State private var startedSpec: RefinelAnimationSpec?
     @State private var isFinished = false
@@ -1346,12 +1363,14 @@ struct RefinelNodeMotion: ViewModifier {
     init(props: [String: ResolvedPropValue], replayToken: Int = 0) {
         self.spec = RefinelAnimationSpec(resolvedProps: props)
         self.replayToken = replayToken
+        self.triggered = props["animate-on"] != nil
     }
 
     func body(content: Content) -> some View {
+        let idleTriggered = triggered && startedSpec != spec
         Group {
             if let spec {
-                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isFinished)) { context in
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isFinished || idleTriggered)) { context in
                     let frame = frame(for: spec, at: context.date)
                     content
                         .opacity(frame.opacity)
@@ -1361,7 +1380,11 @@ struct RefinelNodeMotion: ViewModifier {
                 content
             }
         }
-        .onAppear { restart(for: spec) }
+        .onAppear {
+            if !triggered || replayToken > 0 {
+                restart(for: spec)
+            }
+        }
         .onChange(of: spec) { _, newSpec in restart(for: newSpec) }
         .onChange(of: replayToken) { _, _ in restart(for: spec) }
         .onDisappear {
@@ -1377,6 +1400,9 @@ struct RefinelNodeMotion: ViewModifier {
                 ? spec.delayMs + max(spec.durationMs, 1.0)
                 : max(0.0, date.timeIntervalSince(startDate) * 1000.0)
         } else {
+            if triggered {
+                return spec.restingFrame
+            }
             elapsedMs = 0.0
         }
         return spec.evaluate(elapsedMs: elapsedMs)

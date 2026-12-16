@@ -1152,3 +1152,41 @@ fn compiles_shadow_strength_to_swiftui_shadow_modifier() {
     );
     assert!(!home.contains("Color.black.opacity(0), radius: 12"), "zero shadow should be omitted");
 }
+
+#[test]
+fn compile_swiftui_declarative_animation_triggers_and_typecheck() {
+    let source = r##"
+(app SwiftTriggerApp
+  (screen Home
+    (state memo :string "")
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :tap/press_btn)
+        (text :id "result" :value "Done" :animate :fade-in :animate-on :submit/memo_input)
+        (button :id "press_btn" :label "Press")
+        (text-field :id "memo_input" :placeholder "Memo" :bind memo)))))
+"##;
+    let app = parse_app(source).expect("parse swift trigger app");
+    let bundle = compile_swiftui(&app).expect("compile swift trigger app");
+
+    let runtime = &bundle.files["RefinelIcons.swift"];
+    assert!(runtime.contains("let playOnAppear: Bool"));
+    assert!(runtime.contains("playOnAppear: Bool = true"));
+    assert!(runtime.contains("_appeared = State(initialValue: !playOnAppear)"));
+    assert!(runtime.contains("else if replayToken > 0"));
+
+    let home = &bundle.files["HomeView.swift"];
+    assert!(
+        home.contains("loop: .infinite, replayToken: __refinelMotionReplay[\"card\", default: 0], playOnAppear: false"),
+        "triggered node should start idle:\n{home}"
+    );
+    assert!(
+        home.contains("loop: .once, replayToken: __refinelMotionReplay[\"result\", default: 0], playOnAppear: false"),
+        "triggered text should start idle:\n{home}"
+    );
+    assert!(home.contains("__refinelMotionReplay[\"card\", default: 0] += 1"));
+    assert!(home.contains("__refinelMotionReplay[\"result\", default: 0] += 1"));
+    assert!(home.contains(".onSubmit {"), "trigger-only text field should wire onSubmit:\n{home}");
+
+    swiftc_typecheck_bundle(&bundle.files, "animate_triggers");
+}

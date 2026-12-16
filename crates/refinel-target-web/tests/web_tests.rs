@@ -1823,3 +1823,90 @@ fn compiles_shadow_strength_to_css_and_dynamic_js() {
     );
     assert_valid_js_if_node_available(js);
 }
+
+#[test]
+fn compile_web_declarative_animation_triggers_idle_and_replay() {
+    let source = r##"
+(app WebTriggerApp
+  (screen Home
+    (state memo :string "")
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :pulse :animate-on :tap/press_btn)
+        (text :id "result" :value "Done" :animate :fade-in :animate-on :submit/memo_input)
+        (button :id "press_btn" :label "Press")
+        (text-field :id "memo_input" :placeholder "Memo" :bind memo)))))
+"##;
+    let app = parse_app(source).expect("parse web trigger app");
+    let bundle = compile_web(&app).expect("compile web trigger app");
+    let html = &bundle.files["index.html"];
+    let css = &bundle.files["styles.css"];
+    let js = &bundle.files["app.js"];
+
+    assert!(
+        css.contains("[data-refinel-animate-on]:not(.refinel-animate-playing) { animation-name: none !important; }"),
+        "missing trigger idle suppression rule:\n{css}"
+    );
+    assert!(
+        html.contains("data-refinel-animate-on=\"tap/press_btn\""),
+        "missing tap trigger attribute in html:\n{html}"
+    );
+    assert!(
+        html.contains("data-refinel-animate-on=\"submit/memo_input\""),
+        "missing submit trigger attribute in html:\n{html}"
+    );
+    assert!(js.contains("el.classList.remove(\"refinel-animate-playing\");"));
+    assert!(js.contains("el.classList.add(\"refinel-animate-playing\");"));
+    assert!(
+        js.contains("__refinelPendingAnimations.push(\"card\");"),
+        "missing tap animation push:\n{js}"
+    );
+    assert!(
+        js.contains("__refinelPendingAnimations.push(\"result\");"),
+        "missing submit animation push:\n{js}"
+    );
+    assert!(
+        js.contains("document.querySelector('[data-refinel-id=\"press_btn\"]')"),
+        "trigger-only button should be wired in mount:\n{js}"
+    );
+    assert!(
+        js.contains("input_0.addEventListener(\"keydown\""),
+        "trigger-only text field should have enter listener:\n{js}"
+    );
+    assert_valid_js_if_node_available(js);
+}
+
+#[test]
+fn compile_web_dynamic_loop_declarative_animation_triggers() {
+    let source = r##"
+(app WebDynamicTriggerApp
+  (record Item
+    (id :int)
+    (lbl :string))
+  (screen Home
+    (state items (list Item) [(Item :id 1 :lbl "Alpha") (Item :id 2 :lbl "Beta")])
+    (view
+      (vstack :id "root"
+        (for :id "rows" [item items] :key (. item id)
+          (hstack :id "row"
+            (box :id "row_card" :animate :fade-in :animate-on :tap/press_row
+              (text :id "row_label" :value (. item lbl)))
+            (button :id "press_row" :label "Press")))))))
+"##;
+    let app = parse_app(source).expect("parse web dynamic trigger app");
+    let bundle = compile_web(&app).expect("compile web dynamic trigger app");
+    let js = &bundle.files["app.js"];
+    assert!(
+        js.contains("data-refinel-animate-on"),
+        "dynamic triggered node should carry trigger attribute:\n{js}"
+    );
+    assert!(
+        js.contains("__refinelPendingAnimations.push(\"row_card\");"),
+        "dynamic trigger handler should push target:\n{js}"
+    );
+    assert!(
+        js.contains("addEventListener(\"click\""),
+        "dynamic button trigger handler should be wired:\n{js}"
+    );
+    assert_valid_js_if_node_available(js);
+}

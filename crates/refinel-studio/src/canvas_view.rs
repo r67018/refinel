@@ -266,6 +266,7 @@ struct EditOverlayPrepaint {
 /// Callbacks wired from `StudioView` into the canvas tree renderer.
 pub struct CanvasCallbacks {
     pub on_invoke_action: Rc<dyn Fn(String, Vec<RuntimeValue>, &mut Window, &mut gpui::App)>,
+    pub on_invoke_event: Rc<dyn Fn(String, String, &mut Window, &mut gpui::App)>,
     pub on_select_node: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_edit_text_node: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_right_click_node: Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut gpui::App)>,
@@ -301,7 +302,7 @@ impl<'a> CanvasRenderOptions<'a> {
     pub fn animation_elapsed_ms(&self, node_id: &str) -> Option<f32> {
         let now = self.animation_now_ms?;
         let starts = self.animation_starts?;
-        let start = starts.get(node_id).copied().unwrap_or(0.0);
+        let start = *starts.get(node_id)?;
         Some((now - start).max(0.0) as f32)
     }
 }
@@ -320,9 +321,6 @@ fn wrap_animated_element(
     theme: &ResolvedTheme,
     child: AnyElement,
 ) -> AnyElement {
-    let Some(elapsed) = opts.animation_elapsed_ms(&node.id) else {
-        return child;
-    };
     let props = if opts.apply_live_overrides {
         client.effective_props(node)
     } else {
@@ -334,17 +332,21 @@ fn wrap_animated_element(
     let Some(spec) = animation_spec_from_props(&props) else {
         return child;
     };
+    let triggered = props.contains_key("animate-on");
+    let frame = match opts.animation_elapsed_ms(&node.id) {
+        Some(elapsed) => spec.evaluate(elapsed),
+        None if triggered => spec.resting_frame(),
+        None => return child,
+    };
     // Only animate the outer wrapper when the node itself has animation props.
-    apply_animation_frame(child, spec, elapsed, theme)
+    apply_animation_frame(child, frame, theme)
 }
 
 fn apply_animation_frame(
     child: AnyElement,
-    spec: refinel_core::AnimationSpec,
-    elapsed_ms: f32,
+    frame: refinel_core::AnimationFrame,
     theme: &ResolvedTheme,
 ) -> AnyElement {
-    let frame = spec.evaluate(elapsed_ms);
     let mut wrapper = div()
         .flex()
         .flex_col()
@@ -2138,11 +2140,23 @@ fn render_node_inner(
             }
 
             d = wrap_interactive(d);
-            if !is_edit_mode && let Some((action, action_args)) = action_call {
+            let source_id = node
+                .source_id
+                .clone()
+                .unwrap_or_else(|| node.id.clone());
+            let has_tap_trigger = client.has_animation_trigger("tap", &source_id);
+            if !is_edit_mode && (action_call.is_some() || has_tap_trigger) {
                 let on_act = Rc::clone(&callbacks.on_invoke_action);
+                let on_event = Rc::clone(&callbacks.on_invoke_event);
+                let source_for_event = source_id.clone();
                 d = d.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
-                    on_act(action.clone(), action_args.clone(), window, cx);
+                    if let Some((action, action_args)) = &action_call {
+                        on_act(action.clone(), action_args.clone(), window, cx);
+                    }
+                    if has_tap_trigger {
+                        on_event("tap".to_string(), source_for_event.clone(), window, cx);
+                    }
                 });
             }
 
@@ -2411,6 +2425,10 @@ pub fn collect_text_field_specs(
             .then(|| default_text_field_content_width(&placeholder, size_pt, pad_x));
         out.push(TextFieldSyncSpec {
             key: format!("tf:{scope_id}:{}", node.id),
+            source_id: node
+                .source_id
+                .clone()
+                .unwrap_or_else(|| node.id.clone()),
             state_name: bound.as_ref().map(|(n, _)| n.clone()),
             on_submit,
             external_value: bound.map(|(_, v)| v).unwrap_or_default(),
@@ -2452,6 +2470,7 @@ pub fn collect_text_field_specs(
 
 pub struct TextFieldSyncSpec {
     pub key: String,
+    pub source_id: String,
     pub state_name: Option<String>,
     pub on_submit: Option<(String, Vec<RuntimeValue>)>,
     pub external_value: String,

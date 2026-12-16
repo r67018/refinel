@@ -131,6 +131,10 @@ enum WorkItem {
         action: String,
         args: Vec<RuntimeValue>,
     },
+    InvokeEvent {
+        event: String,
+        source_id: String,
+    },
     SetState {
         name: String,
         value: RuntimeValue,
@@ -268,6 +272,16 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
             match item {
                 WorkItem::InvokeAction { action, args } => {
                     if let Err(err) = worker_session.invoke_action(&action, args).await {
+                        send_direct(
+                            &worker_direct_tx,
+                            &ServerMessage::Error {
+                                message: err.to_string(),
+                            },
+                        );
+                    }
+                }
+                WorkItem::InvokeEvent { event, source_id } => {
+                    if let Err(err) = worker_session.invoke_event(&event, &source_id).await {
                         send_direct(
                             &worker_direct_tx,
                             &ServerMessage::Error {
@@ -514,6 +528,9 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
             Ok(Message::Text(text)) => match serde_json::from_str::<ClientMessage>(text.as_str()) {
                 Ok(ClientMessage::InvokeAction { action, args }) => {
                     let _ = work_tx.send(WorkItem::InvokeAction { action, args });
+                }
+                Ok(ClientMessage::InvokeEvent { event, source_id }) => {
+                    let _ = work_tx.send(WorkItem::InvokeEvent { event, source_id });
                 }
                 Ok(ClientMessage::SetState { name, value }) => {
                     let _ = work_tx.send(WorkItem::SetState { name, value });

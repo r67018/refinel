@@ -357,6 +357,10 @@ public final class RefinelDevClient {
         sendClientMessage(.invokeAction(action: action, args: args))
     }
 
+    public func invokeEvent(_ event: String, sourceId: String) {
+        sendClientMessage(.invokeEvent(event: event, sourceId: sourceId))
+    }
+
     public func setState(name: String, value: RuntimeValue) {
         sendClientMessage(.setState(name: name, value: value))
     }
@@ -694,6 +698,29 @@ public final class RefinelDevClient {
 
     public func animationReplayToken(for node: RenderNode) -> Int {
         animationReplayTokens[node.sourceId ?? node.id] ?? 0
+    }
+
+    public func hasAnimationTrigger(event: String, sourceId: String) -> Bool {
+        guard let root = snapshot?.tree else { return false }
+        let expected = "\(event)/\(sourceId)"
+        return Self.nodeHasAnimationTrigger(
+            root,
+            expected: expected,
+            effectiveProps: { [self] node in effectiveProps(for: node) }
+        )
+    }
+
+    private static func nodeHasAnimationTrigger(
+        _ node: RenderNode,
+        expected: String,
+        effectiveProps: (RenderNode) -> [String: ResolvedPropValue]
+    ) -> Bool {
+        if case .keyword(let value)? = effectiveProps(node)["animate-on"], value == expected {
+            return true
+        }
+        return node.children.contains { child in
+            nodeHasAnimationTrigger(child, expected: expected, effectiveProps: effectiveProps)
+        }
     }
 
     private func executeCapabilityRequest(requestId: String, capability: String, args: [RuntimeValue]) async {

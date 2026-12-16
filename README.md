@@ -178,6 +178,16 @@ Actions can replay the `:animate` timeline of any animated node with `(animate "
 
 The target node must define `:animate`; referencing an unknown node or a node without an animation fails verification.
 
+Declarative triggers replay an animated node from a button press or text-field submission. Put `:animate-on` on the animated node with `:tap/<button-id>` or `:submit/<text-field-id>` matching the source control's `:id`. A triggered animation stays at its final resting frame on appearance and replays each time the event fires; the source control can still have its own `:on-tap` or `:on-submit` action. Studio's 動き tab exposes them under トリガー with a separate event selector and a searchable target dropdown that selects the target control's node ID.
+
+```lisp
+(box :id "card"
+  :animate :pulse
+  :animate-on :tap/press_btn)
+
+(button :id "press_btn" :label "Press")
+```
+
 ## MCP Tools
 
 | Tool | Purpose |

@@ -255,6 +255,7 @@ fun RefinelNodeRenderer(
     uiState: RefinelUiState,
     isRoot: Boolean = false,
     onInvokeAction: (String, List<RuntimeValue>) -> Unit = { _, _ -> },
+    onInvokeEvent: (String, String) -> Unit = { _, _ -> },
     onSetState: (String, RuntimeValue) -> Unit = { _, _ -> },
 ) {
     val isDark = isSystemInDarkTheme()
@@ -300,6 +301,7 @@ fun RefinelNodeRenderer(
                             uiState = uiState,
                             isRoot = false,
                             onInvokeAction = onInvokeAction,
+                            onInvokeEvent = onInvokeEvent,
                             onSetState = onSetState,
                         )
                     }
@@ -339,6 +341,7 @@ fun RefinelNodeRenderer(
                             uiState = uiState,
                             isRoot = false,
                             onInvokeAction = onInvokeAction,
+                            onInvokeEvent = onInvokeEvent,
                             onSetState = onSetState,
                         )
                     }
@@ -376,6 +379,7 @@ fun RefinelNodeRenderer(
                             uiState = uiState,
                             isRoot = false,
                             onInvokeAction = onInvokeAction,
+                            onInvokeEvent = onInvokeEvent,
                             onSetState = onSetState,
                         )
                     }
@@ -470,6 +474,8 @@ fun RefinelNodeRenderer(
             val paddingVal = numberValue(props["padding"])
             val marginVal = numberValue(props["margin"]) ?: 0.0
             val action = actionValue(props["on-tap"])
+            val sourceId = node.editableNodeId
+            val hasTapTrigger = uiState.hasAnimationTrigger("tap", sourceId)
 
             var modifier = Modifier
                 .refinelMotion(props, uiState.animationReplayToken(node))
@@ -485,6 +491,9 @@ fun RefinelNodeRenderer(
             modifier = modifier.clickable {
                 if (action != null) {
                     onInvokeAction(action.name, action.args)
+                }
+                if (hasTapTrigger) {
+                    onInvokeEvent("tap", sourceId)
                 }
             }
             if (isRoot) {
@@ -554,6 +563,8 @@ fun RefinelNodeRenderer(
             val fg = colorValue(props["color"], isDark) ?: defaultForeground
             val alignKw = keywordValue(props["align"])
             val submitAction = actionValue(props["on-submit"])
+            val sourceId = node.editableNodeId
+            val hasSubmitTrigger = uiState.hasAnimationTrigger("submit", sourceId)
 
             RefinelTextFieldNode(
                 nodeId = node.id,
@@ -578,8 +589,17 @@ fun RefinelNodeRenderer(
                     color = fg.copy(alpha = 0.5f),
                 ),
                 onSetState = onSetState,
-                onSubmit = submitAction?.let { action ->
-                    { onInvokeAction(action.name, action.args) }
+                onSubmit = if (submitAction != null || hasSubmitTrigger) {
+                    {
+                        if (submitAction != null) {
+                            onInvokeAction(submitAction.name, submitAction.args)
+                        }
+                        if (hasSubmitTrigger) {
+                            onInvokeEvent("submit", sourceId)
+                        }
+                    }
+                } else {
+                    null
                 },
             )
         }
@@ -593,6 +613,7 @@ fun RefinelNodeRenderer(
                         uiState = uiState,
                         isRoot = isRoot,
                         onInvokeAction = onInvokeAction,
+                        onInvokeEvent = onInvokeEvent,
                         onSetState = onSetState,
                     )
                 }
@@ -607,6 +628,7 @@ fun RefinelNodeRenderer(
                         uiState = uiState,
                         isRoot = false,
                         onInvokeAction = onInvokeAction,
+                        onInvokeEvent = onInvokeEvent,
                         onSetState = onSetState,
                     )
                 }
