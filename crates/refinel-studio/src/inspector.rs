@@ -1393,7 +1393,7 @@ fn render_style_picker_card(
                     .h(px(34.0))
                     .px(px(10.0))
                     .rounded(px(9.0))
-                    .bg(theme.control_hover)
+                    .bg(theme.recessed_fill)
                     .child(lucide_icon(Icon::Search, 13.0, theme.text_tertiary))
                     .child(
                         div()
@@ -1421,7 +1421,6 @@ fn render_style_picker_card(
             } else {
                 theme.text_secondary
             };
-            let hover_bg = theme.control_hover;
             let open_key = menu_key.clone();
             card = card.child(
                 div()
@@ -1440,7 +1439,6 @@ fn render_style_picker_card(
                     .rounded(px(9.0))
                     .bg(theme.recessed_fill)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
                         on_toggle(open_key.clone(), window, cx);
