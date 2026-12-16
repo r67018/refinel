@@ -1176,11 +1176,19 @@ impl Element for InputTextElement {
         };
 
         let (selections, cursor_quad) = if selected_range.is_empty() || is_empty {
+            let caret_x = line_x_offset + cursor_x;
+            let caret_x = if max_scroll_x <= 0.0 {
+                caret_x
+                    .max(px(0.0))
+                    .min((bounds.size.width - px(CARET_WIDTH)).max(px(0.0)))
+            } else {
+                caret_x
+            };
             (
                 Vec::new(),
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + line_x_offset + cursor_x, bounds.top() + px(1.0)),
+                        point(bounds.left() + caret_x, bounds.top() + px(1.0)),
                         size(px(CARET_WIDTH), (bounds.size.height - px(2.0)).max(px(10.0))),
                     ),
                     st.caret_color,
@@ -1647,10 +1655,11 @@ fn compute_horizontal_scroll_x(
     avail_w: f32,
     follow_caret: bool,
 ) -> (f32, f32) {
-    let max_scroll = (text_w + CARET_TRAILING_MARGIN - avail_w).max(0.0);
-    if max_scroll <= 0.0 {
+    let overflow = (text_w - avail_w).max(0.0);
+    if overflow <= 0.0 {
         return (0.0, 0.0);
     }
+    let max_scroll = overflow + CARET_TRAILING_MARGIN;
     let mut sx = current_scroll_x.clamp(0.0, max_scroll);
     if follow_caret {
         if cursor_x + CARET_TRAILING_MARGIN > sx + avail_w {
@@ -1753,6 +1762,12 @@ mod tests {
         let (sx, max_sx) = compute_horizontal_scroll_x(20.0, 80.0, 120.0, 200.0, true);
         assert_eq!(sx, 0.0);
         assert_eq!(max_sx, 0.0);
+
+        // Exact-fit centered text (such as an inline canvas editor) must not scroll just to
+        // reserve trailing caret margin, which would shift the text left while editing.
+        let (sx_exact, max_exact) = compute_horizontal_scroll_x(0.0, 100.0, 100.0, 100.0, true);
+        assert_eq!(sx_exact, 0.0);
+        assert_eq!(max_exact, 0.0);
     }
 
     #[test]
