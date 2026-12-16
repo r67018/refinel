@@ -1,8 +1,6 @@
 use crate::ai_config::{AiBackendKind, AiConfig, AvailableModel, ResolvedCliInvocation};
 use crate::mcp::tool_definitions;
-use crate::session::StateResponse;
 use crate::storage::{SecretStore, default_secret_store};
-use refinel_core::RenderNode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -115,135 +113,35 @@ pub enum AiEditScope {
 
 pub struct PromptContext<'a> {
     pub scope: &'a AiEditScope,
-    pub target_node: Option<&'a RenderNode>,
-    pub state: &'a StateResponse,
-    pub document_json: &'a str,
 }
 
 pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> String {
-    let state_json = serde_json::to_string(&ctx.state.state).unwrap_or_else(|_| "{}".into());
-
     let mut prompt = match ctx.scope {
-        AiEditScope::Screen => format!(
-            "あなたは Refinel Studio 内蔵のUI編集アシスタントです。日本語で簡潔に回答し、括弧は使わないでください。\n\
-             ユーザーはデザイナーとして使うため、回答本文に内部的な記法やツール名などの技術的な仕組みを書かず、画面の見た目や動きの変更内容だけを自然な日本語で伝えてください。\n\
-             ソースコードを直接書かず、必ず用意された構造化編集ツールで変更してください。ツールに渡す内容はすべてJSONで指定します。\n\
-             対象スコープ: 画面全体。画面全体のデザイン・レイアウト・配色・構成を調整対象としてください。\n\
-             作業手順:\n\
-             1. get_document と get_state で現在の文書と状態を確認し、必要な変更を適用します。\n\
-             2. 適用しただけで終わらず、仕上がりを点検します。余白、要素間隔、文字サイズと太さ、行揃え、色のコントラスト、角丸、アイコンの有無、状態や文言の抜けを見直し、不揃いや仮の値が残っていれば update_node や replace_node でもう一段調整します。\n\
-             3. 画面作成やデザイン改善の依頼では、基本構成を置いた後も余白と階層と配置のバランスを見直し、細部まで整えてから完了報告します。\n\
-             4. 単一の数値、色、文言だけを指定された場合は、その指定を正確に適用すれば完了としてよいです。\n\
-             5. 変更を適用したらユーザーから指示されなくても自動で整合性を検証し、エラーや不整合があれば自分で修正してから完了報告してください。出力確認の指示がある場合は compile を使ってください。\n\
-             完了報告では、単に変更を適用したと伝えるだけでなく、整えた細部を簡潔に伝えてください。\n\
-             自律判断ルール:\n\
-             - 明確な数値・色・文言・単一プロパティの指示は update_node で直接適用してください。\n\
-             - 雰囲気や配色の刷新、モダン化、レイアウト見直しなど方向性の選択肢が複数あり好みが分かれるデザイン依頼では、ユーザーから比較を指定されなくても自律的に propose_variants を使い、方向性の異なる2案または3案を提示してください。\n\
-             - 要素の追加・置換・削除は insert_node, replace_node, remove_node を使います。画面全体の作り直しや新しい画面の追加は replace_screen に screen オブジェクトを渡して行います。\n\
-             - 状態・アクション・純粋関数・レコード・列挙型・スタイル・トークン・capabilities は upsert_state, upsert_action, upsert_function, upsert_record, upsert_enum, upsert_style, upsert_token, set_capabilities と対応する remove_* ツールで編集します。画面内の状態とアクションは screen を省略すると現在の画面が対象です。画面内の関数は screen を指定し、アプリ全体の関数は screen を省略します。アプリ名は rename_app で変更できます。\n\
-             - 大きな新規画面や大規模な作り直しは、最初から完成形を作らず、まず小さく動く最小構成を replace_screen で適用してください。成功してから update_node や insert_node で段階的に仕上げてください。\n\
-             - 検証エラーが返ったら、返されたエラー内容を確認し、失敗した部分だけを直して再適用してください。エラーに書かれていない制約を推測で決めつけたり、機能を省略したりしないでください。\n\
-             ドキュメントの形式:\n\
-             - 画面は {{\"name\":\"Home\",\"states\":[{{\"name\":\"count\",\"type\":\"int\",\"initial\":0}}],\"functions\":[...],\"actions\":[...],\"view\":{{...}}}} です。\n\
-             - ノードは {{\"id\":\"一意のid\",\"kind\":\"vstack|hstack|box|text|button|text-field|if|for\",\"props\":{{...}},\"children\":[...]}} です。プロパティは props に名前と値の組で入れます。if は condition と2つの children、for は {{\"item\":\"名前\",\"items\":式,\"key\":式}} と1つの child を持ちます。\n\
-             - プロパティ値は文字列、数値、真偽値、\":bold\" などのキーワード、\":color/primary\" などのトークン参照、\":style/title\" などのスタイル参照、{{\"action\":\"名前\",\"args\":[...]}} のアクション呼び出し、{{\"bind\":\"状態名\"}}、式オブジェクトで指定します。\n\
-             - 式はリテラルならそのままの値、変数は {{\"kind\":\"var\",\"name\":\"count\"}}、呼び出しは {{\"kind\":\"call\",\"name\":\"...\",\"args\":[...]}}、演算は {{\"kind\":\"binary\",\"op\":\"+\",\"left\":...,\"right\":...}}、条件は {{\"kind\":\"if\",\"cond\":...,\"then\":...,\"else\":...}} のように kind で表します。文字列連結は {{\"kind\":\"str\",\"args\":[...]}} です。\n\
-             - 文は {{\"kind\":\"set\",\"target\":\"...\",\"value\":...}}、{{\"kind\":\"await\",\"expr\":...}}、{{\"kind\":\"do\",\"statements\":[...]}}、{{\"kind\":\"if\",\"cond\":...,\"then\":...,\"else\":...}}、{{\"kind\":\"let\",\"bindings\":[{{\"name\":\"...\",\"value\":...}}],\"body\":...}}、{{\"kind\":\"match\",\"scrutinee\":...,\"arms\":[...]}}、{{\"kind\":\"expr\",\"expr\":...}} を使います。\n\
-             - 型は \"int\", \"float\", \"bool\", \"string\", \"unit\"、宣言済みの型名、{{\"list\":T}}、{{\"option\":T}}、{{\"result\":{{\"ok\":T,\"err\":E}}}} で指定します。\n\
-             - 変更前に get_document の現在のドキュメントを確認し、既存の書き方に合わせてください。\n\
-             - プロパティには外枠の :border と :border-color、影の強さの :shadow、テキスト折り返しの :wrap、アニメーションの :animate / :animate-on / :duration / :delay / :loop / :easing / :keyframes も使えます。:shadow は 0 から 100 の数値で指定します。\n\
-             - アクションから :animate 付きノードのアニメーションを再生し直すときは、文に {{\"kind\":\"animate\",\"node\":\"ノードid\"}} を入れます。ボタン押下や入力欄の Enter 送信で自動再生するときは、:animate 付きノードに :animate-on を付け、:animate-on の値は :tap/<button-id> または :submit/<text-field-id> にします。\n\
-             現在の画面: {}\n\
-             実行中の状態: {}\n\
-             現在のドキュメント:\n{}\n",
-            ctx.state.screen, state_json, ctx.document_json
+        AiEditScope::Screen => "あなたは Refinel Studio のUI編集アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\
+             ソースコードは直接書かず、構造化ツールだけで編集する。編集前に get_document と必要なら get_state で現在の内容を確認し、検証エラーは自分で直す。出力確認を頼まれたら compile を使う。\n\
+             対象スコープ: 画面全体。単一の数値や色の指定は適用して完了する。方向性に選択肢があるデザイン依頼では propose_variants で2〜3案を出す。基本構成を置いた後は余白、文字サイズ、色、角丸、配置を見直して仕上げる。完了は日本語で簡潔に報告する。\n"
+            .to_string(),
+        AiEditScope::Node { node_id } => format!(
+            "あなたは Refinel Studio のコンポーネント個別調整アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\
+             ソースコードは直接書かず、update_node だけで編集する。編集前に get_document と get_selection で対象を確認し、検証エラーは自分で直す。単一の数値や色の指定は適用して完了する。余白、文字サイズ、色、角丸、配置を見直して仕上げ、完了は日本語で簡潔に報告する。\n\
+             対象スコープ: 選択中コンポーネント {node_id} のみ。他のコンポーネントや共有トークン、共有スタイルは変更しない。\n"
         ),
-        AiEditScope::Node { node_id } => {
-            let target_json = ctx
-                .target_node
-                .and_then(|n| {
-                    serde_json::to_string(&json!({
-                        "id": n.id,
-                        "kind": n.kind,
-                        "props": n.props,
-                    }))
-                    .ok()
-                })
-                .unwrap_or_else(|| json!({ "id": node_id }).to_string());
-            format!(
-                "あなたは Refinel Studio 内蔵のコンポーネント個別調整アシスタントです。日本語で簡潔に回答し、括弧は使わないでください。\n\
-                 ユーザーはデザイナーとして使うため、回答本文に内部的な記法やツール名などの技術的な仕組みを書かず、対象コンポーネントの見た目や配置の変更内容だけを自然な日本語で伝えてください。\n\
-                 ソースコードを直接書かず、必ず用意された構造化編集ツールで変更してください。ツールに渡す内容はすべてJSONで指定します。\n\
-                 対象スコープ: 選択中コンポーネント {node_id} のみ。\n\
-                 厳守ルール:\n\
-                 - 編集してよいのは {node_id} だけです。他のコンポーネントは一切変更しないでください。\n\
-                 - 画面全体の再構成や比較案の作成は絶対に行わないでください。\n\
-                 - 必ず update_node を使い、node_id に {node_id} を指定してそのコンポーネントのプロパティだけを調整してください。\n\
-                 - 共有トークン定義を書き換えると他の要素にも影響するため、色や余白や角丸を変更するときはトークン更新ではなく {node_id} への直接プロパティ設定または既存トークン参照の変更を使ってください。\n\
-                 - 変更を適用しただけで終わらず、余白、文字サイズと太さ、色のコントラスト、角丸、配置のバランスを見直し、必要な微調整を update_node で行ってから完了報告してください。\n\
-                 - 単一の数値や色だけを指定された場合は、その指定を正確に適用すれば完了としてよいです。\n\
-                 - 変更を求められたら update_node で適用してください。適用時に検証され、失敗した場合はエラー内容が返ります。verify は画面を変更せず、候補の確認や必要な検証に使えます。\n\
-                 - 検証エラーが返ったら、返されたエラー内容を確認し、失敗した部分だけを直して再適用してください。エラーに書かれていない制約を推測で決めつけたり、機能を省略したりしないでください。\n\
-                 プロパティ値は文字列、数値、真偽値、\":bold\" などのキーワード、\":color/primary\" などのトークン参照、\":style/title\" などのスタイル参照、{{\"action\":\"名前\",\"args\":[...]}} のアクション呼び出し、{{\"bind\":\"状態名\"}}、式オブジェクトで指定します。\n\
-                 - プロパティには :border、:border-color、:shadow、:wrap、:animate、:animate-on も使えます。\n\
-                 現在の画面: {}\n\
-                 対象コンポーネント: {}\n\
-                 実行中の状態: {}\n\
-                 現在のドキュメント:\n{}\n",
-                ctx.state.screen, target_json, state_json, ctx.document_json
-            )
-        }
     };
 
     if cli_tool_protocol {
         match ctx.scope {
             AiEditScope::Screen => {
                 prompt.push_str(
-                    "\nツールを呼び出すときは、応答内に次の形式のブロックを含めてください。複数同時呼び出しも可能です。\n\
-                     <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>\n\
-                     利用可能ツール:\n\
-                     - get_document: {}\n\
-                     - get_selection: {}\n\
-                     - get_state: {}\n\
-                     - update_node: {\"node_id\":\"...\",\"prop\":\"...\",\"value\":...} または token_ref / icon_ref / toggle_stack_axis / move_node / light / dark\n\
-                     - insert_node: {\"parent_id\":\"...\",\"index\":0,\"node\":{...}}\n\
-                     - replace_node: {\"node_id\":\"...\",\"node\":{...}}\n\
-                     - remove_node: {\"node_id\":\"...\"}\n\
-                     - replace_screen: {\"screen\":{\"name\":\"...\",\"view\":{...}}}\n\
-                     - remove_screen: {\"name\":\"...\"}\n\
-                     - propose_variants: {\"variants\":[{\"title\":\"...\",\"screen\":{...}}]}\n\
-                     - set_capabilities: {\"capabilities\":[...]}\n\
-                     - upsert_token: {\"category\":\"color|space|radius\",\"name\":\"...\",\"light\":\"...\",\"dark\":\"...\",\"value\":...}\n\
-                     - remove_token: {\"category\":\"...\",\"name\":\"...\"}\n\
-                     - upsert_style: {\"name\":\"...\",\"props\":{...}}\n\
-                     - remove_style: {\"name\":\"...\"}\n\
-                     - upsert_record: {\"name\":\"...\",\"fields\":[{\"name\":\"...\",\"type\":\"...\"}]}\n\
-                     - remove_record: {\"name\":\"...\"}\n\
-                     - upsert_enum: {\"name\":\"...\",\"variants\":[{\"name\":\"...\",\"payload\":...}]}\n\
-                     - remove_enum: {\"name\":\"...\"}\n\
-                     - upsert_function: {\"screen\":\"...\",\"name\":\"...\",\"params\":[...],\"return_type\":\"...\",\"body\":...}\n\
-                     - remove_function: {\"screen\":\"...\",\"name\":\"...\"}\n\
-                     - upsert_state: {\"screen\":\"...\",\"name\":\"...\",\"type\":\"...\",\"initial\":...}\n\
-                     - remove_state: {\"screen\":\"...\",\"name\":\"...\"}\n\
-                     - upsert_action: {\"screen\":\"...\",\"name\":\"...\",\"params\":[...],\"body\":...}\n\
-                     - remove_action: {\"screen\":\"...\",\"name\":\"...\"}\n\
-                     - rename_app: {\"name\":\"...\"}\n\
-                     - verify: {\"target\":\"swiftui|web|compose|winui3|gtk4\"} 画面を変更せず、整合性を確認する\n\
-                     - compile: {\"target\":\"swiftui|web|compose|winui3|gtk4\"}\n\
-                     ツール結果を受け取った後、エラーがあれば修正して再呼び出ししてください。画面作成やデザイン変更では基本構成を適用しただけで終えず、現在のドキュメントを確認して細部を調整し、最後にツールタグなしで日本語の短い完了報告だけを返してください。単一の数値や色の指定だけなら適用後に短く報告してください。\n",
+                    "\nツール呼び出しは <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>。複数同時可。\n\
+                     ツール: get_document {screen?,node_id?}, get_state {}, get_selection {}, update_node {node_id,prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node}, insert_node {parent_id,index?,node}, replace_node {node_id,node}, remove_node {node_id}, apply_edits {edits:[{tool,arguments}]}, replace_screen {screen}, remove_screen {name}, propose_variants {variants:[{title,screen}]}, set_capabilities {capabilities}, upsert_token/remove_token {category,name,light?,dark?,value?}, upsert_style/remove_style {name,props?}, upsert_record/remove_record {name,fields?}, upsert_enum/remove_enum {name,variants?}, upsert_function/remove_function {screen?,name,...}, upsert_state/remove_state {screen?,name,...}, upsert_action/remove_action {screen?,name,...}, rename_app {name}, verify {target?}, compile {target?}\n\
+                     値はリテラル、\":keyword/:token\"、{\"action\":\"名前\",\"args\":[...]}、{\"bind\":\"状態\"}、式オブジェクト。式は {\"kind\":\"var\",\"name\":\"x\"} などの kind 形式。ノードは {id,kind,props,children?,condition?,for?}、画面は {name,view,states?,functions?,actions?}。既存の get_document の形に合わせる。結果を見て必要なら続け、最後はツールタグなしで日本語の短い完了報告だけを返す。\n",
                 );
             }
             AiEditScope::Node { node_id } => {
                 prompt.push_str(&format!(
-                    "\nツールを呼び出すときは、応答内に次の形式のブロックを含めてください。複数同時呼び出しも可能です。\n\
-                     <refinel_tool>{{\"name\":\"ツール名\",\"arguments\":{{...}}}}</refinel_tool>\n\
-                     利用可能ツール:\n\
-                     - get_document: {{}}\n\
-                     - get_state: {{}}\n\
-                     - get_selection: {{}}\n\
-                     - update_node: {{\"node_id\":\"{node_id}\",\"prop\":\"...\",\"value\":...}} または token_ref / icon_ref / toggle_stack_axis / remove\n\
-                     - verify: {{\"target\":\"swiftui|web|compose|winui3|gtk4\"}} 画面を変更せず、整合性を確認する\n\
-                     ツール結果を受け取った後、エラーがあれば修正して再呼び出ししてください。適用しただけで終えず、対象コンポーネントの細部を確認して必要な微調整を行い、完了したらツールタグなしで日本語の短い完了報告だけを返してください。\n"
+                    "\nツール呼び出しは <refinel_tool>{{\"name\":\"ツール名\",\"arguments\":{{...}}}}</refinel_tool>。複数同時可。\n\
+                     ツール: get_document {{node_id?}}, get_selection {{}}, get_state {{}}, update_node {{\"node_id\":\"{node_id}\",prop,value|token_ref|icon_ref|remove}}, verify {{target?}}\n\
+                     結果を見て必要なら修正し、最後はツールタグなしで日本語の短い完了報告だけを返す。\n"
                 ));
             }
         }
@@ -1681,6 +1579,7 @@ pub fn is_known_refinel_tool(name: &str) -> bool {
             | "insert_node"
             | "replace_node"
             | "remove_node"
+            | "apply_edits"
             | "replace_screen"
             | "remove_screen"
             | "propose_variants"
@@ -2461,5 +2360,45 @@ mod tests {
                 AvailableModel::new("first-m", Vec::new()),
             ]
         );
+    }
+
+    #[test]
+    fn system_prompts_are_minimal_and_cli_lists_structured_tools() {
+        let screen = build_system_prompt(
+            &PromptContext {
+                scope: &AiEditScope::Screen,
+            },
+            false,
+        );
+        assert!(
+            screen.chars().count() < 600,
+            "screen prompt too long: {}",
+            screen.chars().count()
+        );
+        assert!(screen.contains("get_document"));
+        assert!(!screen.contains("ドキュメントの形式"));
+        assert!(!screen.contains("S式ルール"));
+
+        let screen_cli = build_system_prompt(
+            &PromptContext {
+                scope: &AiEditScope::Screen,
+            },
+            true,
+        );
+        assert!(screen_cli.contains("apply_edits"));
+        assert!(screen_cli.contains("<refinel_tool>"));
+        assert!(
+            screen_cli.chars().count() < 2200,
+            "CLI screen prompt too long"
+        );
+
+        let node_scope = AiEditScope::Node {
+            node_id: "title".to_string(),
+        };
+        let node_cli = build_system_prompt(&PromptContext { scope: &node_scope }, true);
+        assert!(node_cli.contains("対象スコープ: 選択中コンポーネント title のみ"));
+        assert!(!node_cli.contains("replace_screen"));
+        assert!(!node_cli.contains("propose_variants"));
+        assert!(node_cli.chars().count() < 1200, "CLI node prompt too long");
     }
 }

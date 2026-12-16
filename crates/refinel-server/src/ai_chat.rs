@@ -27,7 +27,7 @@ const MAX_CONVERSATION_ITEMS: usize = 28;
 const MAX_VERIFY_ONLY_TURNS: usize = 4;
 const VERIFY_SCREEN_GUIDANCE: &str = "同じ検証をこれ以上繰り返しても画面は変わりません。検証結果を確認して update_node や insert_node、replace_node、replace_screen で変更を適用してください。";
 const VERIFY_NODE_GUIDANCE: &str = "同じ検証をこれ以上繰り返しても画面は変わりません。検証結果を確認して update_node で対象コンポーネントを更新してください。";
-const REPAIR_SCREEN_GUIDANCE: &str = "直前の変更は適用されていません。返されたエラー内容を確認し、失敗した部分だけを update_node、insert_node、replace_node、replace_screen などの構造化編集ツールで再適用してください。";
+const REPAIR_SCREEN_GUIDANCE: &str = "直前の変更は適用されていません。返されたエラー内容を確認し、失敗した部分だけを update_node、insert_node、replace_node、replace_screen、apply_edits などの構造化編集ツールで再適用してください。";
 const REPAIR_NODE_GUIDANCE: &str = "直前の変更は適用されていません。返されたエラーの行と内容を確認し、update_node で再適用してください。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -770,16 +770,7 @@ impl AiChatEngine {
                 break;
             }
 
-            let state = self.session.get_state().await;
-            let document_resp = self.session.get_document().await;
-            let document_json =
-                serde_json::to_string(&document_resp).unwrap_or_else(|_| "{}".into());
-            let prompt_ctx = PromptContext {
-                scope: &scope,
-                target_node: None,
-                state: &state,
-                document_json: &document_json,
-            };
+            let prompt_ctx = PromptContext { scope: &scope };
             let system_prompt = build_system_prompt(&prompt_ctx, cli_tool_protocol);
 
             {
@@ -1047,7 +1038,10 @@ impl AiChatEngine {
                             edited_since_last_verify = true;
                             verify_only_turns = 0;
                             last_verify_signature = None;
-                            if call.name == "replace_screen" {
+                            if call.name == "replace_screen"
+                                || (call.name == "apply_edits"
+                                    && batch_contains_edit(&call.arguments, "replace_screen"))
+                            {
                                 polish_requested = true;
                             }
                         } else if call.name == "verify" && call.arguments.get("source").is_none() {
@@ -1273,10 +1267,6 @@ impl AiChatEngine {
                 break;
             }
 
-            let state = self.session.get_state().await;
-            let document_resp = self.session.get_document().await;
-            let document_json =
-                serde_json::to_string(&document_resp).unwrap_or_else(|_| "{}".into());
             let (snapshot, _) = self.session.snapshot().await;
             let target_node = snapshot.tree.find_by_id(node_id);
             if target_node.is_none() {
@@ -1286,12 +1276,7 @@ impl AiChatEngine {
                     Some(format!("対象の要素 {node_id} が見つかりませんでした。")),
                 );
             }
-            let prompt_ctx = PromptContext {
-                scope: &scope,
-                target_node,
-                state: &state,
-                document_json: &document_json,
-            };
+            let prompt_ctx = PromptContext { scope: &scope };
             let system_prompt = build_system_prompt(&prompt_ctx, cli_tool_protocol);
 
             {
@@ -1674,31 +1659,18 @@ fn prompt_requests_design_polish(prompt: &str) -> bool {
 }
 
 pub(crate) fn is_mutating_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "update_node"
-            | "insert_node"
-            | "replace_node"
-            | "remove_node"
-            | "replace_screen"
-            | "remove_screen"
-            | "set_capabilities"
-            | "upsert_token"
-            | "remove_token"
-            | "upsert_style"
-            | "remove_style"
-            | "upsert_record"
-            | "remove_record"
-            | "upsert_enum"
-            | "remove_enum"
-            | "upsert_function"
-            | "remove_function"
-            | "upsert_state"
-            | "remove_state"
-            | "upsert_action"
-            | "remove_action"
-            | "rename_app"
-    )
+    crate::mcp::is_edit_tool(name) || name == "apply_edits"
+}
+
+fn batch_contains_edit(arguments: &Value, tool_name: &str) -> bool {
+    arguments
+        .get("edits")
+        .and_then(Value::as_array)
+        .is_some_and(|edits| {
+            edits
+                .iter()
+                .any(|edit| edit.get("tool").and_then(Value::as_str) == Some(tool_name))
+        })
 }
 
 fn build_refinement_prompt(scope: &AiEditScope) -> String {
@@ -1920,6 +1892,11 @@ fn format_tool_detail(name: &str, args: &Value) -> String {
             .and_then(Value::as_str)
             .map(|name| format!("画面削除 · {name}"))
             .unwrap_or_else(|| "画面を削除".to_string()),
+        "apply_edits" => args
+            .get("edits")
+            .and_then(Value::as_array)
+            .map(|edits| format!("{}件 · 一括編集", edits.len()))
+            .unwrap_or_else(|| "一括編集".to_string()),
         "propose_variants" => {
             let count = args
                 .get("variants")

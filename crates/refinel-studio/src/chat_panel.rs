@@ -1379,7 +1379,9 @@ fn designer_label_for_tool_name(name: &str) -> Option<&'static str> {
         "propose_variants" => Some("比較案を作成"),
         "verify" => Some("整合性を確認"),
         "compile" => Some("出力を確認"),
-        "update_node" | "insert_node" | "replace_node" | "remove_node" => Some("デザインを変更"),
+        "update_node" | "insert_node" | "replace_node" | "remove_node" | "apply_edits" => {
+            Some("デザインを変更")
+        }
         "upsert_token" | "remove_token" => Some("配色を変更"),
         "upsert_style" | "remove_style" => Some("スタイルを変更"),
         "upsert_record" | "remove_record" | "upsert_enum" | "remove_enum" => {
@@ -1399,6 +1401,7 @@ const STRUCTURED_TOOL_NAMES: &[&str] = &[
     "insert_node",
     "replace_node",
     "remove_node",
+    "apply_edits",
     "remove_screen",
     "set_capabilities",
     "upsert_token",
@@ -1918,6 +1921,10 @@ mod tests {
         assert_eq!(
             format_designer_tool_summary("upsert_state: bonus, insert_node: extra_btn · 追加"),
             "状態を変更・デザインを変更"
+        );
+        assert_eq!(
+            format_designer_tool_summary("apply_edits: 2件 · 一括編集"),
+            "デザインを変更"
         );
         assert_eq!(
             format_designer_tool_summary("get_document: get_document"),

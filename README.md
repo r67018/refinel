@@ -190,11 +190,11 @@ Declarative triggers replay an animated node from a button press or text-field s
 
 ## MCP Tools
 
-AI editing tools read and write a structured JSON document instead of raw `.rfl` source. The server validates every edit and renders canonical S-expressions for only the changed nodes or declarations, so brackets, escaping, and indentation are never authored by the model. Legacy `sexpr` fields on `replace_screen` and `propose_variants` remain accepted for older MCP clients.
+AI editing tools read and write a structured JSON document instead of raw `.rfl` source. The server validates every edit and renders canonical S-expressions for only the changed nodes or declarations, so brackets, escaping, and indentation are never authored by the model. Edit tools return only `ok`, `revision`, and `changed_nodes`; `apply_edits` batches multiple edit tool calls atomically. Legacy `sexpr` fields on `replace_screen` and `propose_variants` remain accepted for older MCP clients.
 
 | Tool | Purpose |
 | --- | --- |
-| `get_document` | Read the semantic app document: capabilities, tokens, styles, records, enums, functions, screens, states, actions, and structured view trees |
+| `get_document` | Read the semantic app document; optional `screen` or `node_id` limits the response to that screen or subtree |
 | `get_source` | Read current `.rfl` source, file path, tokens with usage counts, capabilities, and revision |
 | `get_selection` | Read selected node ID, resolved props, provenance, and user AI note |
 | `get_state` | Read live runtime state, active screen, mock mode, connected clients, undo/redo availability, and capability history |
@@ -202,6 +202,7 @@ AI editing tools read and write a structured JSON document instead of raw `.rfl`
 | `insert_node` | Insert a structured node tree into a container at an index |
 | `replace_node` | Replace an existing node in place with a structured node tree |
 | `remove_node` | Remove a view node from a container |
+| `apply_edits` | Apply multiple edit tool calls atomically in order in one call |
 | `replace_screen` | Create or replace a screen from a structured screen object containing its states, functions, actions, and view tree |
 | `remove_screen` | Remove a screen while keeping at least one screen |
 | `set_capabilities` | Replace the app capability declarations |
