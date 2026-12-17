@@ -10,7 +10,8 @@ use refinel_core::document::{ComponentSpec, DocumentSpec};
 use refinel_core::{
     CapabilityCallRecord, CapabilityHost, CompileError, CompilerRegistry, MockCapabilityHost,
     ParseError, RenderDiff, ResolvedApp, RewriteError, RewriteOp, Runtime, RuntimeError,
-    RuntimeSnapshot, RuntimeValue, TargetId, TokensSnapshot, VerifyReport, apply_rewrites,
+    RuntimeSnapshot, RuntimeValue, TargetId, TokensSnapshot, VerifyReport, apply_rewrite_with_app,
+    apply_rewrites,
     default_component_file_path, http_invalid_url_result, http_ok_result,
     http_request_failed_result, normalize_import_path, remove_component_source, resolve_app,
     resolve_app_from_path, upsert_component_source,
@@ -124,6 +125,7 @@ pub struct StateResponse {
 pub struct CommitResult {
     pub ok: bool,
     pub revision: u64,
+    pub changed: bool,
     pub diff: RenderDiff,
 }
 
@@ -159,6 +161,8 @@ pub struct CompileOutput {
 pub struct ComponentEditResult {
     pub ok: bool,
     pub revision: u64,
+    #[serde(default)]
+    pub changed: bool,
     pub file: String,
     #[serde(default)]
     pub imported: bool,
@@ -737,6 +741,10 @@ impl DevSession {
             .find(|component| component.name == name)
     }
 
+    pub async fn active_screen_name(&self) -> String {
+        self.doc.lock().await.runtime.active_screen().to_string()
+    }
+
     pub fn select_node(
         &self,
         node_id: Option<String>,
@@ -858,7 +866,22 @@ impl DevSession {
                 return Err(SessionError::RevisionConflict { expected, current });
             }
         }
-        let new_source = apply_rewrites(&doc.source, &ops)?;
+        let new_source = if doc.resolved.imports.is_empty() {
+            apply_rewrites(&doc.source, &ops)?
+        } else {
+            let mut current = doc.source.clone();
+            for op in &ops {
+                let resolved = resolve_project_state(
+                    &current,
+                    doc.source_path.as_deref(),
+                    &doc.component_files,
+                )
+                .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
+                current = apply_rewrite_with_app(&current, &resolved.app, op)?;
+            }
+            current
+        };
+        let changed = new_source != doc.source;
         let new_resolved = resolve_and_verify(
             &new_source,
             doc.source_path.as_deref(),
@@ -894,6 +917,7 @@ impl DevSession {
         Ok(CommitResult {
             ok: true,
             revision,
+            changed,
             diff,
         })
     }
@@ -948,11 +972,12 @@ impl DevSession {
         let mut candidate_files = doc.component_files.clone();
         candidate_files.insert(file_key.clone(), new_file_source.clone());
         let new_main = if import {
-            apply_rewrites(
+            apply_rewrite_with_app(
                 &doc.source,
-                &[RewriteOp::AddImport {
+                &doc.resolved.app,
+                &RewriteOp::AddImport {
                     path: file_key.clone(),
-                }],
+                },
             )?
         } else {
             doc.source.clone()
@@ -1004,6 +1029,7 @@ impl DevSession {
         Ok(ComponentEditResult {
             ok: true,
             revision,
+            changed: true,
             file: file_key,
             imported,
             removed_file: false,
@@ -1069,11 +1095,12 @@ impl DevSession {
             }
         }
         let new_main = if removed_file {
-            apply_rewrites(
+            apply_rewrite_with_app(
                 &doc.source,
-                &[RewriteOp::RemoveImport {
+                &doc.resolved.app,
+                &RewriteOp::RemoveImport {
                     path: file_key.clone(),
-                }],
+                },
             )?
         } else {
             doc.source.clone()
@@ -1132,6 +1159,7 @@ impl DevSession {
         Ok(ComponentEditResult {
             ok: true,
             revision,
+            changed: true,
             file: file_key,
             imported,
             removed_file,
@@ -1543,12 +1571,13 @@ impl DevSession {
             let full_source = if starts_with_app_form(trimmed_sexpr) {
                 trimmed_sexpr.to_string()
             } else {
-                apply_rewrites(
+                apply_rewrite_with_app(
                     &doc.source,
-                    &[RewriteOp::ReplaceScreen {
+                    &doc.resolved.app,
+                    &RewriteOp::ReplaceScreen {
                         screen_name: Some(active_screen.clone()),
                         new_sexpr: trimmed_sexpr.to_string(),
-                    }],
+                    },
                 )?
             };
 

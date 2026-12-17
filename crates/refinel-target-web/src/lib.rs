@@ -442,12 +442,6 @@ fn emit_html_node(
             }
             let _ = writeln!(out, "{pad}</div>");
         }
-        ViewKind::Component => {
-            return Err(CompileError::Internal(format!(
-                "unresolved component '{}' in web HTML codegen",
-                node.tag_name()
-            )));
-        }
     }
 
     Ok(())
@@ -972,12 +966,6 @@ fn emit_css_node(
                 )?;
             }
         }
-        ViewKind::Component => {
-            return Err(CompileError::Internal(format!(
-                "unresolved component '{}' in web CSS codegen",
-                node.tag_name()
-            )));
-        }
     }
 
     Ok(())
@@ -1184,6 +1172,9 @@ fn emit_css_dimension_prop(
     match &prop.value {
         PropValue::Literal(LiteralValue::Int(i)) => Ok(Some(format!("{i}px"))),
         PropValue::Literal(LiteralValue::Float(f)) => Ok(Some(format!("{}px", format_number(*f)))),
+        PropValue::Literal(LiteralValue::Percent(p)) => {
+            Ok(Some(format!("{}%", format_number(*p))))
+        }
         PropValue::TokenRef {
             category,
             name,
@@ -1246,8 +1237,8 @@ fn css_font_weight(kw: &str) -> &'static str {
 
 fn css_text_align(kw: &str) -> &'static str {
     match kw {
-        "leading" => "left",
-        "trailing" => "right",
+        "leading" | "left" => "left",
+        "trailing" | "right" => "right",
         _ => "center",
     }
 }
@@ -1638,12 +1629,7 @@ fn collect_view_analysis<'a>(
                 });
             }
         }
-        ViewKind::VStack
-        | ViewKind::HStack
-        | ViewKind::ZStack
-        | ViewKind::Box
-        | ViewKind::For
-        | ViewKind::Component => {}
+        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box | ViewKind::For => {}
     }
 
     let child_is_root = is_root && node.kind == ViewKind::If;
@@ -2883,12 +2869,6 @@ fn emit_js_dynamic_node(
                 el_counter,
             )?;
             let _ = writeln!(out, "{pad}{parent_var}.appendChild({el_var});");
-        }
-        ViewKind::Component => {
-            return Err(CompileError::Internal(format!(
-                "unresolved component '{}' in web runtime codegen",
-                node.tag_name()
-            )));
         }
     }
 

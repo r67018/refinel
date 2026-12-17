@@ -1,54 +1,51 @@
-(app ComponentDemo
-  (import "components/stat_card.rfl")
-
+(app ComponentsDemo
   (tokens
-    (color :bg        :light "#F1F5F9" :dark "#0F172A")
+    (color :bg        :light "#F8FAFC" :dark "#0F172A")
     (color :surface   :light "#FFFFFF" :dark "#1E293B")
     (color :text      :light "#0F172A" :dark "#F8FAFC")
+    (color :muted     :light "#64748B" :dark "#94A3B8")
     (color :primary   :light "#2563EB" :dark "#60A5FA")
+    (color :success   :light "#16A34A" :dark "#4ADE80")
     (color :on-accent :light "#FFFFFF" :dark "#0F172A")
     (space :sm 8)
     (space :md 16)
     (space :lg 24)
-    (radius :sm 4)
-    (radius :md 10)
-    (radius :lg 20))
+    (radius :md 12))
+
+  (component Card [title :string accent :color]
+    (view
+      (vstack :id "root" :gap :space/sm :padding :space/md :bg :color/surface :radius :radius/md :width :fill
+        (text :id "title" :value title :size 13 :weight :bold :color accent)
+        (slot))))
+
+  (component StatRow [label :string value :int]
+    (view
+      (hstack :id "root" :gap :space/sm :width :fill
+        (text :id "label" :value label :size 15 :color :color/muted)
+        (text :id "value" :value (str value) :size 15 :weight :semibold :color :color/text))))
+
+  (component Button [label :string on-press :action]
+    (view
+      (button :id "root" :label label :bg :color/primary :color :color/on-accent :radius :radius/md
+              :on-tap (call on-press))))
 
   (screen Home
-    (state count :int 3)
+    (state count :int 0)
+    (state done :int 0)
 
-    (action add-one []
+    (action increment []
       (set! count (+ count 1)))
 
-    (action add-five []
-      (set! count (+ count 5)))
+    (action finish []
+      (do (set! done (+ done 1))
+          (set! count 0)))
 
     (view
-      (vstack :id "home"
-        :gap :space/lg
-        :padding :space/lg
-        :bg :color/bg
-        :width :fill
-        :height :fill
-        :align :center
-        (text :id "heading"
-          :value "Reusable components"
-          :size 28
-          :weight :bold
-          :color :color/text
-          :align :center)
-        (hstack :id "cards"
-          :gap :space/md
-          :align :center
-          (StatCard :id "live_stat"
-            :label "CURRENT COUNT"
-            :value (str count)
-            :action_label "Add One"
-            :accent :color/primary
-            :on-press (call add-one))
-          (StatCard :id "quick_stat"
-            :label "QUICK JUMP"
-            :value "+5"
-            :action_label "Add Five"
-            :accent :color/primary
-            :on-press (call add-five)))))))
+      (vstack :id "home" :gap :space/lg :padding :space/lg :bg :color/bg :width :fill :height :fill
+        (Card :id "today" :title "TODAY" :accent :color/primary
+          (StatRow :id "count_row" :label "Count" :value count)
+          (StatRow :id "done_row" :label "Finished" :value done))
+        (Card :id "controls" :title "ACTIONS" :accent :color/success
+          (hstack :id "buttons" :gap :space/sm
+            (Button :id "inc_btn" :label "+1" :on-press (call increment) :width 88)
+            (Button :id "finish_btn" :label "Finish" :on-press (call finish) :width 140 :bg :color/success)))))))

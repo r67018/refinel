@@ -1,6 +1,5 @@
-use crate::sexpr::{
-    SExpr, SExprKind, SExprParseError, escape_string, format_number, parse_sexpr, parse_sexprs,
-};
+use crate::component::ViewCtx;
+use crate::sexpr::{SExpr, SExprKind, SExprParseError, escape_string, format_number, parse_sexpr};
 use crate::span::{LineCol, Span, span_to_line_col};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -33,7 +32,7 @@ impl ParseError {
         }
     }
 
-    fn ast(source: &str, message: impl Into<String>, span: Span) -> Self {
+    pub(crate) fn ast(source: &str, message: impl Into<String>, span: Span) -> Self {
         Self::Ast {
             message: message.into(),
             span,
@@ -98,140 +97,17 @@ pub fn is_builtin_pure_fn(name: &str) -> bool {
     BUILTIN_PURE_FUNCTIONS.contains(&name)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionScope {
+    App,
+    Screen,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportDecl {
     pub path: String,
     pub path_span: Span,
     pub span: Span,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ComponentParamType {
-    String,
-    Number,
-    Bool,
-    Keyword,
-    Color,
-    Space,
-    Radius,
-    Style,
-    Icon,
-    Action,
-    Bind,
-    #[default]
-    Any,
-}
-
-impl ComponentParamType {
-    pub const ALL: [ComponentParamType; 12] = [
-        ComponentParamType::String,
-        ComponentParamType::Number,
-        ComponentParamType::Bool,
-        ComponentParamType::Keyword,
-        ComponentParamType::Color,
-        ComponentParamType::Space,
-        ComponentParamType::Radius,
-        ComponentParamType::Style,
-        ComponentParamType::Icon,
-        ComponentParamType::Action,
-        ComponentParamType::Bind,
-        ComponentParamType::Any,
-    ];
-
-    pub fn as_keyword(self) -> &'static str {
-        match self {
-            ComponentParamType::String => "string",
-            ComponentParamType::Number => "number",
-            ComponentParamType::Bool => "bool",
-            ComponentParamType::Keyword => "keyword",
-            ComponentParamType::Color => "color",
-            ComponentParamType::Space => "space",
-            ComponentParamType::Radius => "radius",
-            ComponentParamType::Style => "style",
-            ComponentParamType::Icon => "icon",
-            ComponentParamType::Action => "action",
-            ComponentParamType::Bind => "bind",
-            ComponentParamType::Any => "any",
-        }
-    }
-
-    pub fn from_keyword(raw: &str) -> Option<Self> {
-        match raw.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
-            "string" => Some(ComponentParamType::String),
-            "number" => Some(ComponentParamType::Number),
-            "bool" | "boolean" => Some(ComponentParamType::Bool),
-            "keyword" => Some(ComponentParamType::Keyword),
-            "color" => Some(ComponentParamType::Color),
-            "space" => Some(ComponentParamType::Space),
-            "radius" => Some(ComponentParamType::Radius),
-            "style" => Some(ComponentParamType::Style),
-            "icon" => Some(ComponentParamType::Icon),
-            "action" => Some(ComponentParamType::Action),
-            "bind" => Some(ComponentParamType::Bind),
-            "any" => Some(ComponentParamType::Any),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ComponentParam {
-    pub name: String,
-    pub name_span: Span,
-    pub ty: ComponentParamType,
-    pub ty_span: Option<Span>,
-    pub default: Option<PropValue>,
-    pub default_span: Option<Span>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ComponentDecl {
-    pub name: String,
-    pub name_span: Span,
-    pub params: Vec<ComponentParam>,
-    pub view: ViewNode,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ComponentModule {
-    pub imports: Vec<ImportDecl>,
-    pub components: Vec<ComponentDecl>,
-    pub span: Span,
-}
-
-pub fn is_valid_component_name(raw: &str) -> bool {
-    let mut chars = raw.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !first.is_ascii_uppercase() {
-        return false;
-    }
-    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
-}
-
-pub fn is_valid_component_param_name(raw: &str) -> bool {
-    let mut chars = raw.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !first.is_ascii_lowercase() {
-        return false;
-    }
-    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
-}
-
-pub fn is_component_tag(tag: &str) -> bool {
-    tag == "slot" || is_valid_component_name(tag)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FunctionScope {
-    App,
-    Screen,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -245,11 +121,18 @@ pub struct App {
     pub records: Vec<RecordDecl>,
     pub enums: Vec<EnumDecl>,
     pub functions: Vec<FnDecl>,
+    /// User-defined components. Every instance in `screens` is already expanded
+    /// into plain view nodes, so consumers that only render can ignore this.
+    pub components: Vec<ComponentDecl>,
     pub screens: Vec<Screen>,
     pub span: Span,
 }
 
 impl App {
+    pub fn find_component(&self, name: &str) -> Option<&ComponentDecl> {
+        self.components.iter().find(|c| c.name == name)
+    }
+
     /// Returns a clone of the app where every node has its referenced named style
     /// properties materialized as inherited property entries.
     pub fn with_resolved_styles(&self) -> Self {
@@ -322,6 +205,7 @@ impl App {
             }
             for tick in &screen.ticks {
                 if tick.when.as_ref().is_some_and(expr_needs_logic_support)
+                    || tick.key.as_ref().is_some_and(expr_needs_logic_support)
                     || tick.args.iter().any(expr_needs_logic_support)
                 {
                     return true;
@@ -548,11 +432,112 @@ pub struct FnDecl {
     pub span: Span,
 }
 
+/// What a component parameter accepts.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ComponentParamKind {
+    /// A plain value such as `:string`, `:int`, a record, or a list.
+    Value(ValueType),
+    /// A callback passed as `(call <action> ...)`.
+    Action,
+    /// A color token or hex color string.
+    Color,
+    /// A space token or number.
+    Space,
+    /// A radius token or number.
+    Radius,
+}
+
+impl ComponentParamKind {
+    pub fn display_name(&self) -> String {
+        match self {
+            ComponentParamKind::Value(ty) => ty.display_name(),
+            ComponentParamKind::Action => ":action".to_string(),
+            ComponentParamKind::Color => ":color".to_string(),
+            ComponentParamKind::Space => ":space".to_string(),
+            ComponentParamKind::Radius => ":radius".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickMode {
+    Every,
+    Once,
+}
+
+impl TickMode {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            TickMode::Every => ":every",
+            TickMode::Once => ":once",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComponentParam {
+    pub name: String,
+    pub name_span: Span,
+    pub kind: ComponentParamKind,
+    pub kind_span: Span,
+    /// Optional default used when an instance omits this parameter.
+    pub default: Option<PropValue>,
+    pub default_span: Option<Span>,
+    pub span: Span,
+}
+
+/// `(component <Name> [<param> <Type> ...] (view <node>))`
+///
+/// `view` keeps parameter references unsubstituted and may contain a single
+/// `(slot)` marker node. Nested component instances are already expanded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComponentDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub params: Vec<ComponentParam>,
+    pub view: ViewNode,
+    pub span: Span,
+}
+
+impl ComponentDecl {
+    pub fn find_param(&self, name: &str) -> Option<&ComponentParam> {
+        self.params.iter().find(|p| p.name == name)
+    }
+
+    pub fn has_slot(&self) -> bool {
+        fn visit(node: &ViewNode) -> bool {
+            node.is_slot || node.children.iter().any(visit)
+        }
+        visit(&self.view)
+    }
+}
+
+/// An argument passed at a component call site.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComponentArg {
+    pub name: String,
+    pub kind: ComponentParamKind,
+    pub value: PropValue,
+    pub key_span: Span,
+    pub value_span: Span,
+}
+
+/// Attached to the root node of an expanded component instance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComponentInstance {
+    pub component: String,
+    pub args: Vec<ComponentArg>,
+    /// Span of the `(Name ...)` call site.
+    pub call_span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TickDecl {
-    pub every_ms: f64,
-    pub every_span: Span,
+    pub mode: TickMode,
+    pub interval_ms: f64,
+    pub interval_span: Span,
     pub when: Option<Expr>,
+    pub key: Option<Expr>,
     pub action: String,
     pub args: Vec<Expr>,
     pub call_span: Span,
@@ -1027,7 +1012,6 @@ pub enum ViewKind {
     TextField,
     If,
     For,
-    Component,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1049,6 +1033,13 @@ impl AlignAnchor {
         vertical: AxisAlign::Center,
     };
 
+    /// Default container alignment: children start at the leading (left) edge
+    /// and stay centered on the cross axis.
+    pub const LEADING: Self = Self {
+        horizontal: AxisAlign::Start,
+        vertical: AxisAlign::Center,
+    };
+
     pub const fn new(horizontal: AxisAlign, vertical: AxisAlign) -> Self {
         Self {
             horizontal,
@@ -1058,7 +1049,7 @@ impl AlignAnchor {
 
     pub fn from_keyword(keyword: Option<&str>) -> Self {
         let Some(raw) = keyword else {
-            return Self::CENTER;
+            return Self::LEADING;
         };
         match raw.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
             "leading" | "left" => Self::new(AxisAlign::Start, AxisAlign::Center),
@@ -1069,7 +1060,8 @@ impl AlignAnchor {
             "top-trailing" | "right-top" => Self::new(AxisAlign::End, AxisAlign::Start),
             "bottom-leading" | "left-bottom" => Self::new(AxisAlign::Start, AxisAlign::End),
             "bottom-trailing" | "right-bottom" => Self::new(AxisAlign::End, AxisAlign::End),
-            _ => Self::CENTER,
+            "center" => Self::CENTER,
+            _ => Self::LEADING,
         }
     }
 
@@ -1157,6 +1149,18 @@ impl TextWrap {
 }
 
 impl ViewKind {
+    pub const ALL: [Self; 9] = [
+        Self::VStack,
+        Self::HStack,
+        Self::ZStack,
+        Self::Box,
+        Self::Text,
+        Self::Button,
+        Self::TextField,
+        Self::If,
+        Self::For,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             ViewKind::VStack => "vstack",
@@ -1168,7 +1172,6 @@ impl ViewKind {
             ViewKind::TextField => "text-field",
             ViewKind::If => "if",
             ViewKind::For => "for",
-            ViewKind::Component => "component",
         }
     }
 
@@ -1212,6 +1215,7 @@ pub enum LiteralValue {
     Str(String),
     Int(i64),
     Float(f64),
+    Percent(f64),
     Bool(bool),
     Keyword(String),
 }
@@ -1222,6 +1226,7 @@ impl LiteralValue {
             LiteralValue::Str(s) => escape_string(s),
             LiteralValue::Int(i) => i.to_string(),
             LiteralValue::Float(f) => format_number(*f),
+            LiteralValue::Percent(f) => format!("{}%", format_number(*f)),
             LiteralValue::Bool(b) => b.to_string(),
             LiteralValue::Keyword(k) => {
                 if k.starts_with(':') {
@@ -1283,6 +1288,21 @@ impl PropEntry {
                 if kw.trim().trim_start_matches(':').eq_ignore_ascii_case("fill")
         )
     }
+
+    /// Returns the percentage value when this property uses a percentage literal such as `50%`.
+    pub fn percent(&self) -> Option<f64> {
+        self.value.as_percent()
+    }
+}
+
+impl PropValue {
+    /// Returns the percentage value when this value is a percentage literal such as `50%`.
+    pub fn as_percent(&self) -> Option<f64> {
+        match self {
+            PropValue::Literal(LiteralValue::Percent(value)) => Some(*value),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1299,7 +1319,6 @@ pub struct ViewNode {
     pub id: Option<String>,
     pub id_span: Option<Span>,
     pub kind: ViewKind,
-    pub component_name: Option<String>,
     pub tag_span: Span,
     pub props: Vec<PropEntry>,
     pub condition: Option<Expr>,
@@ -1307,9 +1326,30 @@ pub struct ViewNode {
     pub children: Vec<ViewNode>,
     pub span: Span,
     pub props_insert_offset: usize,
+    /// Name of the component definition that contains this node's source.
+    /// `None` for nodes written directly in a screen. The root of a component
+    /// instance points at its call site, so it carries the component that
+    /// contains the call, not the instantiated one.
+    pub component: Option<String>,
+    /// Set on the root node of an expanded component instance.
+    pub instance: Option<Box<ComponentInstance>>,
+    /// `(slot)` placeholder inside a component definition.
+    pub is_slot: bool,
 }
 
 impl ViewNode {
+    /// True when the node's source lives inside a component definition, so
+    /// structural edits must happen in that definition.
+    pub fn is_component_internal(&self) -> bool {
+        self.component.is_some()
+    }
+
+    /// True when children cannot be inserted or reordered here because they
+    /// come from a component definition.
+    pub fn children_locked(&self) -> bool {
+        self.component.is_some() || self.instance.is_some()
+    }
+
     pub fn find_by_id(&self, id: &str) -> Option<&ViewNode> {
         if self.id.as_deref() == Some(id) {
             return Some(self);
@@ -1324,12 +1364,6 @@ impl ViewNode {
 
     pub fn prop(&self, name: &str) -> Option<&PropEntry> {
         self.props.iter().find(|p| p.name == name)
-    }
-
-    pub fn tag_name(&self) -> &str {
-        self.component_name
-            .as_deref()
-            .unwrap_or_else(|| self.kind.as_str())
     }
 
     pub fn animate_on(&self) -> Option<(&str, &str)> {
@@ -1402,289 +1436,47 @@ pub fn parse_app(source: &str) -> Result<App, ParseError> {
     parse_app_from_sexpr(source, &root)
 }
 
+/// Parses only the `(styles ...)` declarations of an app source without
+/// resolving component imports or parsing screens. Useful for tools that need
+/// style metadata while a project has imported component files.
+pub fn parse_styles_from_source(source: &str) -> Result<Vec<StyleDef>, ParseError> {
+    let root = parse_sexpr(source)?;
+    let items = root
+        .as_list()
+        .ok_or_else(|| ParseError::ast(source, "top-level form must be a list (app ...)", root.span))?;
+    if items.len() < 2 || items[0].as_symbol() != Some("app") {
+        return Err(ParseError::ast(
+            source,
+            "top-level form must start with (app <Name> ...)",
+            root.span,
+        ));
+    }
+    let mut styles = Vec::new();
+    for section in &items[2..] {
+        if let Some(items) = section.as_list()
+            && items.first().and_then(SExpr::as_symbol) == Some("styles")
+        {
+            styles.extend(parse_styles(source, section)?);
+        }
+    }
+    Ok(styles)
+}
+
 pub fn parse_screen_standalone(source: &str) -> Result<Screen, ParseError> {
     let root = parse_sexpr(source)?;
-    parse_screen(source, &root)
+    let components = HashMap::new();
+    parse_screen(source, &root, &ViewCtx::new(&components))
 }
 
-pub fn parse_component_module(source: &str) -> Result<ComponentModule, ParseError> {
-    let forms = parse_sexprs(source)?;
-    parse_component_module_from_sexprs(source, &forms)
+fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
+    parse_app_from_sexpr_with_components(source, expr, &[])
 }
 
-pub fn parse_component_module_from_sexprs(
+pub(crate) fn parse_app_from_sexpr_with_components(
     source: &str,
-    forms: &[SExpr],
-) -> Result<ComponentModule, ParseError> {
-    if forms.is_empty() {
-        return Err(ParseError::ast(
-            source,
-            "component file must define at least one (component ...)",
-            Span::new(0, 0),
-        ));
-    }
-    let mut imports = Vec::new();
-    let mut components = Vec::new();
-    for form in forms {
-        let items = form.as_list().ok_or_else(|| {
-            ParseError::ast(
-                source,
-                "component file form must be a list (import ...) or (component ...)",
-                form.span,
-            )
-        })?;
-        let head = items
-            .first()
-            .and_then(SExpr::as_symbol)
-            .ok_or_else(|| ParseError::ast(source, "expected form tag", form.span))?;
-        match head {
-            "import" => imports.push(parse_import(source, form)?),
-            "component" => components.push(parse_component_decl(source, form)?),
-            other => {
-                return Err(ParseError::ast(
-                    source,
-                    format!("unknown component file form '{other}'"),
-                    items[0].span,
-                ));
-            }
-        }
-    }
-    if components.is_empty() {
-        return Err(ParseError::ast(
-            source,
-            "component file must define at least one (component ...)",
-            forms[0].span,
-        ));
-    }
-    Ok(ComponentModule {
-        imports,
-        components,
-        span: Span::new(
-            forms.first().map(|f| f.span.start).unwrap_or(0),
-            forms.last().map(|f| f.span.end).unwrap_or(0),
-        ),
-    })
-}
-
-fn parse_import(source: &str, expr: &SExpr) -> Result<ImportDecl, ParseError> {
-    let items = expr
-        .as_list()
-        .ok_or_else(|| ParseError::ast(source, "import entry must be (import \"<path>\")", expr.span))?;
-    if items.len() != 2 || items[0].as_symbol() != Some("import") {
-        return Err(ParseError::ast(
-            source,
-            "import entry must have form (import \"<path>\")",
-            expr.span,
-        ));
-    }
-    let path = items[1]
-        .as_str()
-        .ok_or_else(|| ParseError::ast(source, "import path must be a string literal", items[1].span))?
-        .to_string();
-    Ok(ImportDecl {
-        path,
-        path_span: items[1].span,
-        span: expr.span,
-    })
-}
-
-fn parse_component_decl(source: &str, expr: &SExpr) -> Result<ComponentDecl, ParseError> {
-    let items = expr.as_list().unwrap();
-    if items.len() < 3 {
-        return Err(ParseError::ast(
-            source,
-            "component declaration must be (component <Name> [(params ...)] (view ...))",
-            expr.span,
-        ));
-    }
-    let name = items[1]
-        .as_symbol()
-        .ok_or_else(|| ParseError::ast(source, "component name must be a symbol", items[1].span))?
-        .to_string();
-    if !is_valid_component_name(&name) {
-        return Err(ParseError::ast(
-            source,
-            format!(
-                "invalid component name '{name}': use PascalCase starting with an uppercase letter"
-            ),
-            items[1].span,
-        ));
-    }
-    let name_span = items[1].span;
-
-    let mut params: Vec<ComponentParam> = Vec::new();
-    let mut view: Option<ViewNode> = None;
-    let mut saw_params = false;
-    for section in &items[2..] {
-        let sec = section.as_list().ok_or_else(|| {
-            ParseError::ast(source, "component section must be a list", section.span)
-        })?;
-        let head = sec
-            .first()
-            .and_then(SExpr::as_symbol)
-            .ok_or_else(|| ParseError::ast(source, "expected component section tag", section.span))?;
-        match head {
-            "params" => {
-                if saw_params {
-                    return Err(ParseError::ast(
-                        source,
-                        "component cannot define more than one (params ...) section",
-                        section.span,
-                    ));
-                }
-                saw_params = true;
-                for entry in &sec[1..] {
-                    let p_items = entry.as_list().ok_or_else(|| {
-                        ParseError::ast(
-                            source,
-                            "component param must be (name :type [default])",
-                            entry.span,
-                        )
-                    })?;
-                    if p_items.len() != 2 && p_items.len() != 3 {
-                        return Err(ParseError::ast(
-                            source,
-                            "component param must be (name :type [default])",
-                            entry.span,
-                        ));
-                    }
-                    let p_name = p_items[0]
-                        .as_symbol()
-                        .ok_or_else(|| {
-                            ParseError::ast(source, "component param name must be a symbol", p_items[0].span)
-                        })?
-                        .to_string();
-                    if !is_valid_component_param_name(&p_name) {
-                        return Err(ParseError::ast(
-                            source,
-                            format!(
-                                "invalid component param name '{p_name}': use lower-case letters, digits, '_' or '-'"
-                            ),
-                            p_items[0].span,
-                        ));
-                    }
-                    if params.iter().any(|p| p.name == p_name) {
-                        return Err(ParseError::ast(
-                            source,
-                            format!("duplicate component param '{p_name}'"),
-                            p_items[0].span,
-                        ));
-                    }
-                    let ty_raw = p_items[1].as_keyword().ok_or_else(|| {
-                        ParseError::ast(
-                            source,
-                            "component param type must be a keyword like :string",
-                            p_items[1].span,
-                        )
-                    })?;
-                    let ty = ComponentParamType::from_keyword(ty_raw).ok_or_else(|| {
-                        ParseError::ast(
-                            source,
-                            format!(
-                                "unknown component param type ':{ty_raw}' (expected :string, :number, :bool, :keyword, :color, :space, :radius, :style, :icon, :action, :bind, or :any)"
-                            ),
-                            p_items[1].span,
-                        )
-                    })?;
-                    let (default, default_span) = if p_items.len() == 3 {
-                        (
-                            Some(parse_component_default(source, &p_items[2])?),
-                            Some(p_items[2].span),
-                        )
-                    } else {
-                        (None, None)
-                    };
-                    params.push(ComponentParam {
-                        name: p_name,
-                        name_span: p_items[0].span,
-                        ty,
-                        ty_span: Some(p_items[1].span),
-                        default,
-                        default_span,
-                        span: entry.span,
-                    });
-                }
-            }
-            "view" => {
-                if sec.len() != 2 {
-                    return Err(ParseError::ast(
-                        source,
-                        "(view ...) must contain exactly one root view node",
-                        section.span,
-                    ));
-                }
-                if view.is_some() {
-                    return Err(ParseError::ast(
-                        source,
-                        "component cannot define more than one (view ...)",
-                        section.span,
-                    ));
-                }
-                view = Some(parse_view_node(source, &sec[1])?);
-            }
-            other => {
-                return Err(ParseError::ast(
-                    source,
-                    format!("unknown component section '{other}'"),
-                    sec[0].span,
-                ));
-            }
-        }
-    }
-    let view = view.ok_or_else(|| {
-        ParseError::ast(source, "component must contain a (view ...) block", expr.span)
-    })?;
-    Ok(ComponentDecl {
-        name,
-        name_span,
-        params,
-        view,
-        span: expr.span,
-    })
-}
-
-fn parse_component_default(source: &str, val: &SExpr) -> Result<PropValue, ParseError> {
-    if let SExprKind::List(items) = &val.kind
-        && items.first().and_then(SExpr::as_symbol) == Some("call")
-    {
-        return parse_action_call_value(source, "on-tap", val);
-    }
-    if let SExprKind::Keyword(kw) = &val.kind
-        && let Some((cat, name)) = kw.split_once('/')
-    {
-        match cat {
-            "style" if !name.trim().is_empty() => {
-                return Ok(PropValue::StyleRef {
-                    name: name.to_string(),
-                    raw: format!(":style/{name}"),
-                });
-            }
-            "icon" if !name.trim().is_empty() => {
-                return Ok(PropValue::IconRef {
-                    name: name.to_string(),
-                    raw: format!(":icon/{name}"),
-                });
-            }
-            "color" | "space" | "radius" if !name.trim().is_empty() => {
-                let category = match cat {
-                    "color" => TokenCategory::Color,
-                    "space" => TokenCategory::Space,
-                    "radius" => TokenCategory::Radius,
-                    _ => unreachable!(),
-                };
-                return Ok(PropValue::TokenRef {
-                    category,
-                    name: name.to_string(),
-                    raw: format!(":{kw}"),
-                });
-            }
-            _ => {}
-        }
-    }
-    parse_prop_value(source, "_default", val)
-}
-
-pub(crate) fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
+    expr: &SExpr,
+    external_components: &[SExpr],
+) -> Result<App, ParseError> {
     let items = expr
         .as_list()
         .ok_or_else(|| ParseError::ast(source, "top-level form must be a list (app ...)", expr.span))?;
@@ -1701,14 +1493,15 @@ pub(crate) fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, Pa
         .to_string();
     let name_span = items[1].span;
 
-    let mut imports = Vec::new();
     let mut capabilities = Vec::new();
     let mut tokens = Tokens::default();
     let mut styles = Vec::new();
     let mut records = Vec::new();
     let mut enums = Vec::new();
     let mut functions = Vec::new();
-    let mut screens = Vec::new();
+    let mut screen_exprs: Vec<&SExpr> = Vec::new();
+    let mut component_exprs: Vec<&SExpr> = Vec::new();
+    let mut imports = Vec::new();
 
     for section in &items[2..] {
         let sec_items = section
@@ -1743,7 +1536,10 @@ pub(crate) fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, Pa
                 functions.push(parse_fn_decl(source, section)?);
             }
             "screen" => {
-                screens.push(parse_screen(source, section)?);
+                screen_exprs.push(section);
+            }
+            "component" => {
+                component_exprs.push(section);
             }
             other => {
                 return Err(ParseError::ast(
@@ -1753,6 +1549,18 @@ pub(crate) fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, Pa
                 ));
             }
         }
+    }
+
+    component_exprs.extend(external_components.iter());
+    let components = crate::component::parse_components(source, &component_exprs)?;
+    let component_map: HashMap<String, ComponentDecl> = components
+        .iter()
+        .map(|c| (c.name.clone(), c.clone()))
+        .collect();
+    let ctx = ViewCtx::new(&component_map);
+    let mut screens = Vec::with_capacity(screen_exprs.len());
+    for section in screen_exprs {
+        screens.push(parse_screen(source, section, &ctx)?);
     }
 
     if screens.is_empty() {
@@ -1781,7 +1589,30 @@ pub(crate) fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, Pa
         records,
         enums,
         functions,
+        components,
         screens,
+        span: expr.span,
+    })
+}
+
+pub(crate) fn parse_import(source: &str, expr: &SExpr) -> Result<ImportDecl, ParseError> {
+    let items = expr.as_list().ok_or_else(|| {
+        ParseError::ast(source, "import entry must be (import \"<path>\")", expr.span)
+    })?;
+    if items.len() != 2 || items[0].as_symbol() != Some("import") {
+        return Err(ParseError::ast(
+            source,
+            "import entry must have form (import \"<path>\")",
+            expr.span,
+        ));
+    }
+    let path = items[1]
+        .as_str()
+        .ok_or_else(|| ParseError::ast(source, "import path must be a string literal", items[1].span))?
+        .to_string();
+    Ok(ImportDecl {
+        path,
+        path_span: items[1].span,
         span: expr.span,
     })
 }
@@ -2304,7 +2135,7 @@ fn parse_fn_decl(source: &str, expr: &SExpr) -> Result<FnDecl, ParseError> {
     })
 }
 
-fn parse_screen(source: &str, expr: &SExpr) -> Result<Screen, ParseError> {
+fn parse_screen(source: &str, expr: &SExpr, ctx: &ViewCtx) -> Result<Screen, ParseError> {
     let items = expr
         .as_list()
         .ok_or_else(|| ParseError::ast(source, "screen must be a list", expr.span))?;
@@ -2355,7 +2186,7 @@ fn parse_screen(source: &str, expr: &SExpr) -> Result<Screen, ParseError> {
                         item.span,
                     ));
                 }
-                view = Some(parse_view_node(source, &sub[1])?);
+                view = Some(parse_view_node(source, &sub[1], ctx)?);
             }
             other => {
                 return Err(ParseError::ast(
@@ -2388,13 +2219,14 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
     if items.len() < 4 {
         return Err(ParseError::ast(
             source,
-            "on-tick must have form (on-tick :every <ms> [:when <bool-expr>] (call <action> ...))",
+            "on-tick must have form (on-tick (:every|:once) <ms> [:when <bool-expr>] [:key <expr>] (call <action> ...))",
             expr.span,
         ));
     }
 
-    let mut every: Option<(f64, Span)> = None;
+    let mut schedule: Option<(TickMode, f64, Span)> = None;
     let mut when: Option<Expr> = None;
+    let mut key: Option<Expr> = None;
     let mut idx = 1;
     while idx < items.len() {
         let Some(kw) = items[idx].as_keyword() else {
@@ -2409,22 +2241,28 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
         }
         let val = &items[idx + 1];
         match kw {
-            "every" => {
-                if every.is_some() {
-                    return Err(ParseError::ast(
-                        source,
-                        "duplicate ':every' in on-tick",
-                        items[idx].span,
-                    ));
+            "every" | "once" => {
+                let mode = if kw == "every" {
+                    TickMode::Every
+                } else {
+                    TickMode::Once
+                };
+                if let Some((prev_mode, _, _)) = schedule {
+                    let msg = if prev_mode == mode {
+                        format!("duplicate ':{kw}' in on-tick")
+                    } else {
+                        "on-tick cannot specify both ':every' and ':once'".to_string()
+                    };
+                    return Err(ParseError::ast(source, msg, items[idx].span));
                 }
                 let ms = val.as_f64().ok_or_else(|| {
                     ParseError::ast(
                         source,
-                        "on-tick ':every' must be a number in milliseconds",
+                        format!("on-tick ':{kw}' must be a number in milliseconds"),
                         val.span,
                     )
                 })?;
-                every = Some((ms, val.span));
+                schedule = Some((mode, ms, val.span));
             }
             "when" => {
                 if when.is_some() {
@@ -2436,10 +2274,22 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
                 }
                 when = Some(parse_expr(source, val)?);
             }
+            "key" => {
+                if key.is_some() {
+                    return Err(ParseError::ast(
+                        source,
+                        "duplicate ':key' in on-tick",
+                        items[idx].span,
+                    ));
+                }
+                key = Some(parse_expr(source, val)?);
+            }
             other => {
                 return Err(ParseError::ast(
                     source,
-                    format!("unknown on-tick option ':{other}' (expected :every or :when)"),
+                    format!(
+                        "unknown on-tick option ':{other}' (expected :every, :once, :when, or :key)"
+                    ),
                     items[idx].span,
                 ));
             }
@@ -2447,10 +2297,10 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
         idx += 2;
     }
 
-    let (every_ms, every_span) = every.ok_or_else(|| {
+    let (mode, interval_ms, interval_span) = schedule.ok_or_else(|| {
         ParseError::ast(
             source,
-            "on-tick requires ':every <ms>'",
+            "on-tick requires ':every <ms>' or ':once <ms>'",
             expr.span,
         )
     })?;
@@ -2489,9 +2339,11 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
     }
 
     Ok(TickDecl {
-        every_ms,
-        every_span,
+        mode,
+        interval_ms,
+        interval_span,
         when,
+        key,
         action,
         args,
         call_span: call_sexpr.span,
@@ -2499,7 +2351,7 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
     })
 }
 
-fn parse_type(source: &str, expr: &SExpr) -> Result<ValueType, ParseError> {
+pub(crate) fn parse_type(source: &str, expr: &SExpr) -> Result<ValueType, ParseError> {
     match &expr.kind {
         SExprKind::Keyword(kw) => match kw.as_str() {
             "int" => Ok(ValueType::Int),
@@ -3100,7 +2952,7 @@ fn parse_stmt(source: &str, expr: &SExpr) -> Result<Stmt, ParseError> {
     Ok(Stmt::Expr(parse_expr(source, expr)?))
 }
 
-fn parse_expr(source: &str, expr: &SExpr) -> Result<Expr, ParseError> {
+pub(crate) fn parse_expr(source: &str, expr: &SExpr) -> Result<Expr, ParseError> {
     match &expr.kind {
         SExprKind::Int(i) => Ok(Expr::Int(*i, expr.span)),
         SExprKind::Float(f) => Ok(Expr::Float(*f, expr.span)),
@@ -3494,7 +3346,11 @@ fn parse_expr(source: &str, expr: &SExpr) -> Result<Expr, ParseError> {
     }
 }
 
-fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
+pub(crate) fn parse_view_node(
+    source: &str,
+    expr: &SExpr,
+    ctx: &ViewCtx,
+) -> Result<ViewNode, ParseError> {
     let items = expr
         .as_list()
         .ok_or_else(|| ParseError::ast(source, "view node must be a list", expr.span))?;
@@ -3504,16 +3360,16 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
         .ok_or_else(|| {
             ParseError::ast(source, "view node must start with a component symbol", expr.span)
         })?;
-    let (kind, component_name) = if let Some(kind) = ViewKind::from_tag(tag) {
-        (kind, None)
-    } else if is_component_tag(tag) {
-        (ViewKind::Component, Some(tag.to_string()))
-    } else {
+    if tag == "slot" {
+        return crate::component::slot_marker(source, items, expr.span, ctx);
+    }
+    let Some(kind) = ViewKind::from_tag(tag) else {
+        if let Some(decl) = ctx.components.get(tag) {
+            return crate::component::parse_instance(source, expr, items, decl, ctx);
+        }
         return Err(ParseError::ast(
             source,
-            format!(
-                "unknown UI component '{tag}' (built-in tags: vstack, hstack, zstack, box, text, button, text-field, if, for; custom components use a name starting with an uppercase letter)"
-            ),
+            format!("unknown UI component '{tag}' (allowed: vstack, hstack, zstack, box, text, button, text-field, if, for, or a component defined with (component ...))"),
             items[0].span,
         ));
     };
@@ -3559,17 +3415,7 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
             let key_expr = parse_expr(source, val_sexpr)?;
             for_key = Some((key_expr, val_span));
         } else {
-            let value = if kind == ViewKind::Component
-                && val_sexpr
-                    .as_list()
-                    .and_then(|items| items.first())
-                    .and_then(SExpr::as_symbol)
-                    == Some("call")
-            {
-                parse_action_call_value(source, prop_name, val_sexpr)?
-            } else {
-                parse_prop_value(source, prop_name, val_sexpr)?
-            };
+            let value = parse_prop_value(source, prop_name, val_sexpr)?;
             props.push(PropEntry {
                 name: prop_name.to_string(),
                 key_span,
@@ -3592,13 +3438,21 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
             ));
         }
         let cond = parse_expr(source, &remaining[0])?;
-        let then_node = parse_view_node(source, &remaining[1])?;
-        let else_node = parse_view_node(source, &remaining[2])?;
+        let then_node = parse_view_node(source, &remaining[1], ctx)?;
+        let else_node = parse_view_node(source, &remaining[2], ctx)?;
+        for branch in [&then_node, &else_node] {
+            if branch.is_slot {
+                return Err(ParseError::ast(
+                    source,
+                    "(slot) must be placed inside a stack or box, not directly in (if ...)",
+                    branch.span,
+                ));
+            }
+        }
         return Ok(ViewNode {
             id,
             id_span,
             kind,
-            component_name,
             tag_span: items[0].span,
             props,
             condition: Some(cond),
@@ -3606,6 +3460,9 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
             children: vec![then_node, else_node],
             span: expr.span,
             props_insert_offset,
+            component: None,
+            instance: None,
+            is_slot: false,
         });
     }
 
@@ -3713,7 +3570,14 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
                 expr.span,
             ));
         }
-        let body = parse_view_node(source, &body_nodes[0])?;
+        let body = parse_view_node(source, &body_nodes[0], ctx)?;
+        if body.is_slot {
+            return Err(ParseError::ast(
+                source,
+                "(slot) must be placed inside a stack or box, not directly in (for ...)",
+                body.span,
+            ));
+        }
         let (key, key_span) = match for_key {
             Some((k, s)) => (Some(k), Some(s)),
             None => (None, None),
@@ -3722,7 +3586,6 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
             id,
             id_span,
             kind,
-            component_name,
             tag_span: items[0].span,
             props,
             condition: None,
@@ -3736,19 +3599,21 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
             children: vec![body],
             span: expr.span,
             props_insert_offset,
+            component: None,
+            instance: None,
+            is_slot: false,
         });
     }
 
     let mut children = Vec::new();
     for child in &items[idx..] {
-        children.push(parse_view_node(source, child)?);
+        children.push(parse_view_node(source, child, ctx)?);
     }
 
     Ok(ViewNode {
         id,
         id_span,
         kind,
-        component_name,
         tag_span: items[0].span,
         props,
         condition: None,
@@ -3756,10 +3621,13 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
         children,
         span: expr.span,
         props_insert_offset,
+        component: None,
+        instance: None,
+        is_slot: false,
     })
 }
 
-fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Result<PropValue, ParseError> {
+pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Result<PropValue, ParseError> {
     if prop_name == "bind" {
         let state_name = val
             .as_symbol()
@@ -3794,13 +3662,58 @@ fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Result<PropVa
     }
 
     if prop_name == "on-tap" || prop_name == "on-submit" {
-        return parse_action_call_value(source, prop_name, val);
+        let items = val.as_list().ok_or_else(|| {
+            ParseError::ast(
+                source,
+                format!(":{prop_name} must be (call <action> ...)"),
+                val.span,
+            )
+        })?;
+        if items.len() < 2 || items[0].as_symbol() != Some("call") {
+            return Err(ParseError::ast(
+                source,
+                format!(":{prop_name} must be (call <action> ...)"),
+                val.span,
+            ));
+        }
+        let action_name = items[1]
+            .as_symbol()
+            .ok_or_else(|| {
+                ParseError::ast(source, "action name must be a symbol", items[1].span)
+            })?
+            .to_string();
+        let mut args = Vec::new();
+        for arg in &items[2..] {
+            args.push(parse_expr(source, arg)?);
+        }
+        return Ok(PropValue::ActionCall {
+            name: action_name,
+            args,
+        });
     }
 
     match &val.kind {
         SExprKind::Str(s) => Ok(PropValue::Literal(LiteralValue::Str(s.clone()))),
         SExprKind::Int(i) => Ok(PropValue::Literal(LiteralValue::Int(*i))),
         SExprKind::Float(f) => Ok(PropValue::Literal(LiteralValue::Float(*f))),
+        SExprKind::Symbol(sym) if sym.ends_with('%') => {
+            let number = sym[..sym.len() - 1].trim();
+            let value = number.parse::<f64>().map_err(|_| {
+                ParseError::ast(
+                    source,
+                    format!("percentage value '{sym}' must be a number like 50%"),
+                    val.span,
+                )
+            })?;
+            if !value.is_finite() {
+                return Err(ParseError::ast(
+                    source,
+                    format!("percentage value '{sym}' must be a finite number"),
+                    val.span,
+                ));
+            }
+            Ok(PropValue::Literal(LiteralValue::Percent(value)))
+        }
         SExprKind::Bool(b) => Ok(PropValue::Literal(LiteralValue::Bool(*b))),
         SExprKind::Keyword(kw) => {
             if let Some((cat_str, name)) = kw.split_once('/') {
@@ -3839,37 +3752,4 @@ fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Result<PropVa
             val.span,
         )),
     }
-}
-
-fn parse_action_call_value(
-    source: &str,
-    prop_name: &str,
-    val: &SExpr,
-) -> Result<PropValue, ParseError> {
-    let items = val.as_list().ok_or_else(|| {
-        ParseError::ast(
-            source,
-            format!(":{prop_name} must be (call <action> ...)"),
-            val.span,
-        )
-    })?;
-    if items.len() < 2 || items[0].as_symbol() != Some("call") {
-        return Err(ParseError::ast(
-            source,
-            format!(":{prop_name} must be (call <action> ...)"),
-            val.span,
-        ));
-    }
-    let action_name = items[1]
-        .as_symbol()
-        .ok_or_else(|| ParseError::ast(source, "action name must be a symbol", items[1].span))?
-        .to_string();
-    let mut args = Vec::new();
-    for arg in &items[2..] {
-        args.push(parse_expr(source, arg)?);
-    }
-    Ok(PropValue::ActionCall {
-        name: action_name,
-        args,
-    })
 }

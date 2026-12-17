@@ -99,6 +99,14 @@ pub fn compile_winui3(app: &App) -> Result<CompiledBundle, CompileError> {
         );
     }
 
+    // 5b. RefinelPercentSize.cs (ONLY emitted when a screen uses percentage sizing)
+    if app_uses_percent(app) {
+        files.insert(
+            "RefinelPercentSize.cs".to_string(),
+            emit_percent_size_file(&app_namespace),
+        );
+    }
+
     // 6. <Screen>Page.xaml and <Screen>Page.xaml.cs for every screen
     for screen in &app.screens {
         let page_name = screen_page_name(&screen.name)?;
@@ -134,6 +142,73 @@ fn app_uses_shadow(app: &App) -> bool {
 
 fn view_uses_shadow(node: &ViewNode) -> bool {
     node.prop("shadow").is_some() || node.children.iter().any(view_uses_shadow)
+}
+
+fn app_uses_percent(app: &App) -> bool {
+    app.screens
+        .iter()
+        .any(|screen| view_uses_percent(&screen.view))
+}
+
+fn view_uses_percent(node: &ViewNode) -> bool {
+    node.prop("width").and_then(|p| p.percent()).is_some()
+        || node.prop("height").and_then(|p| p.percent()).is_some()
+        || node.children.iter().any(view_uses_percent)
+}
+
+fn emit_percent_size_file(namespace: &str) -> String {
+    let mut out = String::new();
+    out.push_str("using System;\n");
+    out.push_str("using System.Runtime.CompilerServices;\n");
+    out.push_str("using Microsoft.UI.Xaml;\n\n");
+    let _ = writeln!(out, "namespace {namespace}");
+    out.push_str("{\n");
+    out.push_str("    public static class RefinelPercentSize\n");
+    out.push_str("    {\n");
+    out.push_str("        private sealed class BindingState\n");
+    out.push_str("        {\n");
+    out.push_str("            public FrameworkElement Target = null!;\n");
+    out.push_str("            public FrameworkElement? Parent;\n");
+    out.push_str("            public double? WidthPercent;\n");
+    out.push_str("            public double? HeightPercent;\n\n");
+    out.push_str("            public void Update()\n");
+    out.push_str("            {\n");
+    out.push_str("                if (Parent is null) return;\n");
+    out.push_str("                if (WidthPercent is double widthPercent)\n");
+    out.push_str("                {\n");
+    out.push_str("                    double width = Math.Max(0.0, Parent.ActualWidth * widthPercent / 100.0);\n");
+    out.push_str("                    if (Math.Abs(Target.Width - width) > 0.01) Target.Width = width;\n");
+    out.push_str("                }\n");
+    out.push_str("                if (HeightPercent is double heightPercent)\n");
+    out.push_str("                {\n");
+    out.push_str("                    double height = Math.Max(0.0, Parent.ActualHeight * heightPercent / 100.0);\n");
+    out.push_str("                    if (Math.Abs(Target.Height - height) > 0.01) Target.Height = height;\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n\n");
+    out.push_str("        private static readonly ConditionalWeakTable<FrameworkElement, BindingState> States = new();\n\n");
+    out.push_str("        public static void Apply(FrameworkElement element, double? widthPercent, double? heightPercent)\n");
+    out.push_str("        {\n");
+    out.push_str("            if (widthPercent is null && heightPercent is null) return;\n");
+    out.push_str("            BindingState state = States.GetValue(element, _ => new BindingState { Target = element });\n");
+    out.push_str("            state.WidthPercent = widthPercent;\n");
+    out.push_str("            state.HeightPercent = heightPercent;\n");
+    out.push_str("            void Attach()\n");
+    out.push_str("            {\n");
+    out.push_str("                if (state.Parent is not null) return;\n");
+    out.push_str("                if (element.Parent is FrameworkElement parent)\n");
+    out.push_str("                {\n");
+    out.push_str("                    state.Parent = parent;\n");
+    out.push_str("                    parent.SizeChanged += (_, _) => state.Update();\n");
+    out.push_str("                    state.Update();\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
+    out.push_str("            element.Loaded += (_, _) => Attach();\n");
+    out.push_str("            if (element.IsLoaded) Attach();\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
+    out
 }
 
 fn emit_shadow_file(namespace: &str) -> String {
@@ -1244,6 +1319,7 @@ struct ScreenCodegen<'a> {
     static_motion_calls: Vec<MotionCall>,
     uses_animation_triggers: bool,
     static_shadow_calls: Vec<String>,
+    percent_calls: Vec<String>,
     uses_xaml_media: bool,
     uses_xaml_input: bool,
     uses_ui_text: bool,
@@ -1308,6 +1384,7 @@ fn emit_screen_files(
         uses_animation_triggers: screen.actions.iter().any(|a| a.body.contains_animate())
             || refinel_core::view_has_animation_trigger(&screen.view),
         static_shadow_calls: Vec::new(),
+        percent_calls: Vec::new(),
         uses_xaml_media: false,
         uses_xaml_input: false,
         uses_ui_text: false,
@@ -2216,12 +2293,6 @@ fn emit_xaml_node(
             ctx.for_rebuilds
                 .push(ForRebuildHelper { method_name, code });
         }
-        ViewKind::Component => {
-            return Err(CompileError::Internal(format!(
-                "unresolved component '{}' in winui3 XAML codegen",
-                node.tag_name()
-            )));
-        }
     }
 
     // Static XAML nodes are started from the page constructor using their XAML names.
@@ -2356,12 +2427,25 @@ fn append_size_xaml_attrs(
     };
     let width_fill = node.prop("width").is_some_and(|p| p.is_fill());
     let height_fill = node.prop("height").is_some_and(|p| p.is_fill());
-    let width = if width_fill {
+    let width_percent = node.prop("width").and_then(|p| p.percent());
+    let height_percent = node.prop("height").and_then(|p| p.percent());
+    if width_percent.is_some() || height_percent.is_some() {
+        let width_expr = width_percent
+            .map(format_number)
+            .unwrap_or_else(|| "null".to_string());
+        let height_expr = height_percent
+            .map(format_number)
+            .unwrap_or_else(|| "null".to_string());
+        ctx.percent_calls.push(format!(
+            "RefinelPercentSize.Apply({x_name}, {width_expr}, {height_expr});"
+        ));
+    }
+    let width = if width_fill || width_percent.is_some() {
         None
     } else {
         resolve_static_dimension(ctx.app, node.prop("width"))?
     };
-    let height = if height_fill {
+    let height = if height_fill || height_percent.is_some() {
         None
     } else {
         resolve_static_dimension(ctx.app, node.prop("height"))?
@@ -2544,6 +2628,9 @@ fn emit_page_codebehind(
         }
     }
     for call in &ctx.static_shadow_calls {
+        let _ = writeln!(out, "            {call}");
+    }
+    for call in &ctx.percent_calls {
         let _ = writeln!(out, "            {call}");
     }
     out.push_str("        }\n\n");
@@ -3069,6 +3156,7 @@ fn emit_dynamic_node_into(
             for child in &node.children {
                 emit_dynamic_node_into(out, dctx, child, &children_expr, &child_scope, indent)?;
             }
+            emit_dynamic_percent_apply(out, node, &var, &pad);
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({var});");
             emit_dynamic_shadow(out, dctx, node, &var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &var, &pad)?;
@@ -3137,6 +3225,7 @@ fn emit_dynamic_node_into(
             for child in &node.children {
                 emit_dynamic_node_into(out, dctx, child, &children_expr, &child_scope, indent)?;
             }
+            emit_dynamic_percent_apply(out, node, &var, &pad);
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({var});");
             emit_dynamic_shadow(out, dctx, node, &var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &var, &pad)?;
@@ -3192,6 +3281,7 @@ fn emit_dynamic_node_into(
             for child in &node.children {
                 emit_dynamic_node_into(out, dctx, child, &children_expr, &child_scope, indent)?;
             }
+            emit_dynamic_percent_apply(out, node, &var, &pad);
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({var});");
             emit_dynamic_shadow(out, dctx, node, &var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &var, &pad)?;
@@ -3366,6 +3456,7 @@ fn emit_dynamic_node_into(
                 emit_dynamic_common_props(out, dctx, node, scope, &emit_ctx, indent + 1)?;
                 let _ = writeln!(out, "{pad}    Child = {child_var},");
                 let _ = writeln!(out, "{pad}}};");
+                emit_dynamic_percent_apply(out, node, &border_var, &pad);
                 let _ = writeln!(out, "{pad}{parent_children_expr}.Add({border_var});");
                 emit_dynamic_shadow(out, dctx, node, &border_var, scope, &emit_ctx, &pad)?;
                 emit_dynamic_animation(out, dctx, node, &border_var, &pad)?;
@@ -3421,11 +3512,13 @@ fn emit_dynamic_node_into(
                 if let Some(text_var) = text_var {
                     let _ = writeln!(out, "{pad}{row_var}.Children.Add({text_var});");
                 }
+                emit_dynamic_percent_apply(out, node, &row_var, &pad);
                 let _ = writeln!(out, "{pad}{parent_children_expr}.Add({row_var});");
                 emit_dynamic_shadow(out, dctx, node, &row_var, scope, &emit_ctx, &pad)?;
                 emit_dynamic_animation(out, dctx, node, &row_var, &pad)?;
             } else {
                 let text_var = text_var.expect("text_var emitted when icon is absent");
+                emit_dynamic_percent_apply(out, node, &text_var, &pad);
                 let _ = writeln!(out, "{pad}{parent_children_expr}.Add({text_var});");
                 emit_dynamic_shadow(out, dctx, node, &text_var, scope, &emit_ctx, &pad)?;
                 emit_dynamic_animation(out, dctx, node, &text_var, &pad)?;
@@ -3658,6 +3751,7 @@ fn emit_dynamic_node_into(
                 }
             }
 
+            emit_dynamic_percent_apply(out, node, &btn_var, &pad);
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({btn_var});");
             emit_dynamic_shadow(out, dctx, node, &btn_var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &btn_var, &pad)?;
@@ -3848,6 +3942,7 @@ fn emit_dynamic_node_into(
                 let _ = writeln!(out, "{pad}    }}");
                 let _ = writeln!(out, "{pad}}};");
             }
+            emit_dynamic_percent_apply(out, node, &tb_var, &pad);
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({tb_var});");
             emit_dynamic_shadow(out, dctx, node, &tb_var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &tb_var, &pad)?;
@@ -3977,15 +4072,32 @@ fn emit_dynamic_node_into(
                 let _ = writeln!(out, "{pad}{parent_children_expr}.Add({panel_var});");
             }
         }
-        ViewKind::Component => {
-            return Err(CompileError::Internal(format!(
-                "unresolved component '{}' in winui3 dynamic codegen",
-                node.tag_name()
-            )));
-        }
     }
 
     Ok(())
+}
+
+fn emit_dynamic_percent_apply(
+    out: &mut String,
+    node: &ViewNode,
+    target_var: &str,
+    pad: &str,
+) {
+    let width_percent = node.prop("width").and_then(|p| p.percent());
+    let height_percent = node.prop("height").and_then(|p| p.percent());
+    if width_percent.is_none() && height_percent.is_none() {
+        return;
+    }
+    let width_expr = width_percent
+        .map(format_number)
+        .unwrap_or_else(|| "null".to_string());
+    let height_expr = height_percent
+        .map(format_number)
+        .unwrap_or_else(|| "null".to_string());
+    let _ = writeln!(
+        out,
+        "{pad}RefinelPercentSize.Apply({target_var}, {width_expr}, {height_expr});"
+    );
 }
 
 /// Wires an animated dynamically created node right after it is added to its parent.
@@ -4098,13 +4210,15 @@ fn emit_dynamic_size_props(
             out,
             "{pad}HorizontalAlignment = HorizontalAlignment.Stretch,"
         );
-    } else if let Some(w) = emit_csharp_dimension(
-        app,
-        node.prop("width"),
-        scope.env,
-        scope.state_set,
-        emit_ctx,
-    )? {
+    } else if node.prop("width").and_then(|p| p.percent()).is_none()
+        && let Some(w) = emit_csharp_dimension(
+            app,
+            node.prop("width"),
+            scope.env,
+            scope.state_set,
+            emit_ctx,
+        )?
+    {
         let _ = writeln!(out, "{pad}Width = {w},");
     }
     if node.prop("height").is_some_and(|p| p.is_fill()) {
@@ -4112,13 +4226,15 @@ fn emit_dynamic_size_props(
             out,
             "{pad}VerticalAlignment = VerticalAlignment.Stretch,"
         );
-    } else if let Some(h) = emit_csharp_dimension(
-        app,
-        node.prop("height"),
-        scope.env,
-        scope.state_set,
-        emit_ctx,
-    )? {
+    } else if node.prop("height").and_then(|p| p.percent()).is_none()
+        && let Some(h) = emit_csharp_dimension(
+            app,
+            node.prop("height"),
+            scope.env,
+            scope.state_set,
+            emit_ctx,
+        )?
+    {
         let _ = writeln!(out, "{pad}Height = {h},");
     }
     Ok(())
@@ -5742,8 +5858,8 @@ fn winui_font_family(node: &ViewNode) -> String {
 
 fn winui_text_align(kw: &str) -> &'static str {
     match kw {
-        "leading" => "Left",
-        "trailing" => "Right",
+        "leading" | "left" => "Left",
+        "trailing" | "right" => "Right",
         _ => "Center",
     }
 }

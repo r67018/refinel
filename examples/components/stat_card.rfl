@@ -28,4 +28,5 @@
         :bg accent
         :color :color/on-accent
         :radius :radius/md
-        :on-tap (call on-press)))))
+        :on-tap (call on-press))
+      (slot))))

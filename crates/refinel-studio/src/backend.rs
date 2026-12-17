@@ -448,6 +448,8 @@ impl StudioClientState {
             | RewriteOp::RemoveState { .. }
             | RewriteOp::UpsertAction { .. }
             | RewriteOp::RemoveAction { .. }
+            | RewriteOp::UpsertTick { .. }
+            | RewriteOp::RemoveTick { .. }
             | RewriteOp::SetAppName { .. }
             | RewriteOp::AddImport { .. }
             | RewriteOp::RemoveImport { .. }) => other,
@@ -1115,10 +1117,10 @@ impl StudioClientState {
         if self.source_code.trim().is_empty() {
             return;
         }
-        let Ok(app) = refinel_core::parse_app(&self.source_code) else {
+        let Ok(styles) = refinel_core::parse_styles_from_source(&self.source_code) else {
             return;
         };
-        for style in &app.styles {
+        for style in &styles {
             for prop in &style.props {
                 if let PropValue::TokenRef { category, name, .. } = &prop.value {
                     self.style_token_refs.insert(

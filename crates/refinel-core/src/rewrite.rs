@@ -1,16 +1,17 @@
 use crate::ast::{
-    AlignAnchor, App, LiteralValue, ParseError, PropValue, TokenCategory, ViewKind, ViewNode,
-    parse_app,
+    AlignAnchor, App, LiteralValue, ParseError, PropEntry, PropValue, TokenCategory, ViewKind,
+    ViewNode, parse_app,
 };
 use crate::components::normalize_import_path;
 use crate::document::{
     ActionSpec, EnumSpec, FnSpec, NodeSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec,
-    StyleSpec,
+    StyleSpec, TickSpec,
 };
 use crate::printer::{
     render_action, render_capabilities, render_color_token, render_enum, render_expr,
     render_function, render_node, render_number_token, render_prop_value, render_record,
-    render_screen, render_state, render_style, render_styles_section, render_tokens_section,
+    render_screen, render_state, render_style, render_styles_section, render_tick,
+    render_tokens_section,
 };
 use crate::sexpr::{SExpr, SExprKind, escape_string, format_number, parse_sexpr};
 use crate::span::Span;
@@ -226,6 +227,16 @@ pub enum RewriteOp {
         screen_name: Option<String>,
         name: String,
     },
+    UpsertTick {
+        #[serde(default)]
+        screen_name: Option<String>,
+        tick: TickSpec,
+    },
+    RemoveTick {
+        #[serde(default)]
+        screen_name: Option<String>,
+        action: String,
+    },
     SetAppName {
         name: String,
     },
@@ -256,6 +267,15 @@ pub fn apply_and_verify(source: &str, ops: &[RewriteOp]) -> Result<(String, App)
 }
 
 fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteError> {
+    let app = parse_app(source)?;
+    apply_rewrite_with_app(source, &app, op)
+}
+
+pub fn apply_rewrite_with_app(
+    source: &str,
+    app: &App,
+    op: &RewriteOp,
+) -> Result<String, RewriteError> {
     if let RewriteOp::MoveNode {
         node_id,
         target_parent_id,
@@ -265,8 +285,6 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
         check_for_loop_boundary(source, node_id, target_parent_id)?;
     }
 
-    let app = parse_app(source)?;
-
     match op {
         RewriteOp::SetNodePropLiteral {
             node_id,
@@ -274,8 +292,9 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
             value,
         } => {
             let prop_name = normalize_prop_name(prop)?;
-            let node = find_node(&app, node_id)
+            let node = find_node(app, node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            ensure_not_imported_internal(source, node, node_id)?;
             let formatted = value.to_sexpr_string();
 
             if prop_name == "id" {
@@ -284,6 +303,7 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
                         ":id must be a string literal".to_string(),
                     ));
                 }
+                ensure_structure_editable(node, node_id)?;
                 if let Some(id_span) = node.id_span {
                     return Ok(replace_span(source, id_span, &formatted));
                 }
@@ -294,7 +314,7 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
                 ));
             }
 
-            if let Some(entry) = node.prop(prop_name) {
+            if let Some(entry) = editable_node_prop(node, prop_name) {
                 Ok(replace_span(source, entry.value_span, &formatted))
             } else {
                 Ok(insert_at(
@@ -316,10 +336,11 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
                 ));
             }
             let normalized_ref = normalize_token_ref(token_ref)?;
-            let node = find_node(&app, node_id)
+            let node = find_node(app, node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            ensure_not_imported_internal(source, node, node_id)?;
 
-            if let Some(entry) = node.prop(prop_name) {
+            if let Some(entry) = editable_node_prop(node, prop_name) {
                 Ok(replace_span(source, entry.value_span, &normalized_ref))
             } else {
                 Ok(insert_at(
@@ -341,10 +362,11 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
                 ));
             }
             let normalized_ref = normalize_icon_ref(icon_ref)?;
-            let node = find_node(&app, node_id)
+            let node = find_node(app, node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            ensure_not_imported_internal(source, node, node_id)?;
 
-            if let Some(entry) = node.prop(prop_name) {
+            if let Some(entry) = editable_node_prop(node, prop_name) {
                 Ok(replace_span(source, entry.value_span, &normalized_ref))
             } else {
                 Ok(insert_at(
@@ -441,14 +463,28 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
                     "cannot remove mandatory :id property".to_string(),
                 ));
             }
-            let node = find_node(&app, node_id)
+            let node = find_node(app, node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            ensure_not_imported_internal(source, node, node_id)?;
             let entry = node
                 .prop(prop_name)
                 .ok_or_else(|| RewriteError::PropNotFound {
                     node_id: node_id.clone(),
                     prop: prop_name.to_string(),
                 })?;
+            if let Some(instance) = node.instance.as_deref()
+                && !span_within(entry.full_span, instance.call_span)
+            {
+                let reason = if span_within(entry.value_span, instance.call_span) {
+                    "it is a required argument of"
+                } else {
+                    "it is defined in"
+                };
+                return Err(RewriteError::InvalidOp(format!(
+                    "cannot remove ':{prop_name}' from '{node_id}' because {reason} component '{}'",
+                    instance.component
+                )));
+            }
             Ok(remove_prop_span_cleanly(source, entry.full_span))
         }
         RewriteOp::UpdateColorToken { name, light, dark } => {
@@ -519,8 +555,9 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
             Ok(replace_span(source, tok.value_span, &format_number(*value)))
         }
         RewriteOp::ToggleStackAxis { node_id } => {
-            let node = find_node(&app, node_id)
+            let node = find_node(app, node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            ensure_not_imported_internal(source, node, node_id)?;
             let new_tag = match node.kind {
                 ViewKind::VStack => "hstack",
                 ViewKind::HStack => "vstack",
@@ -554,12 +591,12 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
             node_id,
             target_parent_id,
             index,
-        } => apply_move_node(source, &app, node_id, target_parent_id, *index),
+        } => apply_move_node(source, app, node_id, target_parent_id, *index),
         RewriteOp::InsertNode {
             target_parent_id,
             index,
             new_sexpr,
-        } => apply_insert_node(source, &app, target_parent_id, *index, new_sexpr),
+        } => apply_insert_node(source, app, target_parent_id, *index, new_sexpr),
         RewriteOp::ReplaceScreen {
             screen_name,
             new_sexpr,
@@ -590,23 +627,23 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
             node_id,
             prop,
             value,
-        } => apply_set_node_prop_value(source, &app, node_id, prop, value),
+        } => apply_set_node_prop_value(source, app, node_id, prop, value),
         RewriteOp::InsertNodeTree {
             target_parent_id,
             index,
             node,
         } => {
             let rendered = render_node(node, 0).map_err(RewriteError::InvalidOp)?;
-            apply_insert_node(source, &app, target_parent_id, *index, &rendered)
+            apply_insert_node(source, app, target_parent_id, *index, &rendered)
         }
         RewriteOp::ReplaceNodeTree { node_id, node } => {
-            apply_replace_node_tree(source, &app, node_id, node)
+            apply_replace_node_tree(source, app, node_id, node)
         }
-        RewriteOp::RemoveNode { node_id } => apply_remove_node(source, &app, node_id),
+        RewriteOp::RemoveNode { node_id } => apply_remove_node(source, app, node_id),
         RewriteOp::UpsertScreen {
             screen_name,
             screen,
-        } => apply_upsert_screen(source, &app, screen_name.as_deref(), screen),
+        } => apply_upsert_screen(source, app, screen_name.as_deref(), screen),
         RewriteOp::RemoveScreen { name } => {
             if app.screens.len() <= 1 {
                 return Err(RewriteError::InvalidOp(
@@ -621,48 +658,55 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
             Ok(remove_prop_span_cleanly(source, screen.span))
         }
         RewriteOp::SetCapabilities { capabilities } => {
-            apply_set_capabilities(source, &app, capabilities)
+            apply_set_capabilities(source, app, capabilities)
         }
         RewriteOp::UpsertColorToken { name, light, dark } => {
-            apply_upsert_color_token(source, &app, name, light.as_deref(), dark.as_deref())
+            apply_upsert_color_token(source, app, name, light.as_deref(), dark.as_deref())
         }
         RewriteOp::UpsertNumberToken {
             category,
             name,
             value,
-        } => apply_upsert_number_token(source, &app, *category, name, *value),
+        } => apply_upsert_number_token(source, app, *category, name, *value),
         RewriteOp::RemoveToken { category, name } => {
-            apply_remove_token(source, &app, *category, name)
+            apply_remove_token(source, app, *category, name)
         }
-        RewriteOp::UpsertStyle { style } => apply_upsert_style(source, &app, style),
-        RewriteOp::RemoveStyle { name } => apply_remove_style(source, &app, name),
-        RewriteOp::UpsertRecord { record } => apply_upsert_record(source, &app, record),
-        RewriteOp::RemoveRecord { name } => apply_remove_record(source, &app, name),
-        RewriteOp::UpsertEnum { enumeration } => apply_upsert_enum(source, &app, enumeration),
-        RewriteOp::RemoveEnum { name } => apply_remove_enum(source, &app, name),
+        RewriteOp::UpsertStyle { style } => apply_upsert_style(source, app, style),
+        RewriteOp::RemoveStyle { name } => apply_remove_style(source, app, name),
+        RewriteOp::UpsertRecord { record } => apply_upsert_record(source, app, record),
+        RewriteOp::RemoveRecord { name } => apply_remove_record(source, app, name),
+        RewriteOp::UpsertEnum { enumeration } => apply_upsert_enum(source, app, enumeration),
+        RewriteOp::RemoveEnum { name } => apply_remove_enum(source, app, name),
         RewriteOp::UpsertFunction {
             screen_name,
             function,
-        } => apply_upsert_function(source, &app, screen_name.as_deref(), function),
+        } => apply_upsert_function(source, app, screen_name.as_deref(), function),
         RewriteOp::RemoveFunction { screen_name, name } => {
-            apply_remove_function(source, &app, screen_name.as_deref(), name)
+            apply_remove_function(source, app, screen_name.as_deref(), name)
         }
         RewriteOp::UpsertState { screen_name, state } => {
-            apply_upsert_state(source, &app, screen_name.as_deref(), state)
+            apply_upsert_state(source, app, screen_name.as_deref(), state)
         }
         RewriteOp::RemoveState { screen_name, name } => {
-            apply_remove_state(source, &app, screen_name.as_deref(), name)
+            apply_remove_state(source, app, screen_name.as_deref(), name)
         }
         RewriteOp::UpsertAction {
             screen_name,
             action,
-        } => apply_upsert_action(source, &app, screen_name.as_deref(), action),
+        } => apply_upsert_action(source, app, screen_name.as_deref(), action),
         RewriteOp::RemoveAction { screen_name, name } => {
-            apply_remove_action(source, &app, screen_name.as_deref(), name)
+            apply_remove_action(source, app, screen_name.as_deref(), name)
         }
-        RewriteOp::SetAppName { name } => apply_set_app_name(source, &app, name),
-        RewriteOp::AddImport { path } => apply_add_import(source, &app, path),
-        RewriteOp::RemoveImport { path } => apply_remove_import(source, &app, path),
+        RewriteOp::UpsertTick { screen_name, tick } => {
+            apply_upsert_tick(source, app, screen_name.as_deref(), tick)
+        }
+        RewriteOp::RemoveTick {
+            screen_name,
+            action,
+        } => apply_remove_tick(source, app, screen_name.as_deref(), action),
+        RewriteOp::SetAppName { name } => apply_set_app_name(source, app, name),
+        RewriteOp::AddImport { path } => apply_add_import(source, app, path),
+        RewriteOp::RemoveImport { path } => apply_remove_import(source, app, path),
     }
 }
 
@@ -843,13 +887,13 @@ fn apply_insert_node(
     let dst_loc = find_node_location(app, target_parent_id)
         .ok_or_else(|| RewriteError::NodeNotFound(target_parent_id.to_string()))?;
     let parent = dst_loc.node;
+    ensure_children_editable(parent, target_parent_id)?;
     if !matches!(
         parent.kind,
         ViewKind::VStack
             | ViewKind::HStack
             | ViewKind::ZStack
             | ViewKind::Box
-            | ViewKind::Component
     ) {
         return Err(RewriteError::InvalidOp(format!(
             "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, zstack, or box)",
@@ -905,6 +949,8 @@ fn apply_move_node(
             "cannot move node across different screens".to_string(),
         ));
     }
+    ensure_structure_editable(src_loc.node, node_id)?;
+    ensure_children_editable(dst_loc.node, target_parent_id)?;
 
     // Cycle guard: reject moving node into itself or any of its descendants.
     let resolved_src_id = src_loc.node.id.as_deref().unwrap_or(node_id);
@@ -922,7 +968,6 @@ fn apply_move_node(
             | ViewKind::HStack
             | ViewKind::ZStack
             | ViewKind::Box
-            | ViewKind::Component
     ) {
         return Err(RewriteError::InvalidMove(format!(
             "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, zstack, or box)",
@@ -1108,6 +1153,73 @@ fn reindent_node_source(raw: &str, old_col: usize, new_indent: &str) -> String {
         out.push_str(&line[strip..]);
     }
     out
+}
+
+fn span_within(inner: Span, outer: Span) -> bool {
+    inner.start >= outer.start && inner.end <= outer.end
+}
+
+/// The property entry to edit in place. On the root of a component instance,
+/// only values written at the call site are edited in place; a property that
+/// comes from the definition is overridden at the call site instead, so the
+/// change stays local to that instance.
+fn editable_node_prop<'a>(node: &'a ViewNode, prop_name: &str) -> Option<&'a PropEntry> {
+    let entry = node.prop(prop_name)?;
+    match node.instance.as_deref() {
+        Some(instance) if !span_within(entry.value_span, instance.call_span) => None,
+        _ => Some(entry),
+    }
+}
+
+fn component_locked_error(node: &ViewNode, node_id: &str) -> RewriteError {
+    let component = node
+        .component
+        .as_deref()
+        .or_else(|| node.instance.as_ref().map(|i| i.component.as_str()))
+        .unwrap_or("component");
+    RewriteError::InvalidOp(format!(
+        "node '{node_id}' is part of component '{component}'; change its structure in the component definition"
+    ))
+}
+
+/// Rejects structural edits of nodes whose source lives in a component definition.
+fn ensure_structure_editable(node: &ViewNode, node_id: &str) -> Result<(), RewriteError> {
+    if node.is_component_internal() {
+        return Err(component_locked_error(node, node_id));
+    }
+    Ok(())
+}
+
+/// Rejects inserting children into nodes whose children come from a component definition.
+fn ensure_children_editable(parent: &ViewNode, parent_id: &str) -> Result<(), RewriteError> {
+    if parent.children_locked() {
+        return Err(component_locked_error(parent, parent_id));
+    }
+    Ok(())
+}
+
+/// Imported component definitions have spans in the virtual project source,
+/// which lies beyond the main source string. Editing their internals through
+/// main-file rewrites would corrupt the source, so route callers to component
+/// file tools instead.
+fn ensure_not_imported_internal(
+    source: &str,
+    node: &ViewNode,
+    node_id: &str,
+) -> Result<(), RewriteError> {
+    let beyond_main = node.span.end > source.len()
+        || node.props_insert_offset > source.len()
+        || (node.instance.is_none()
+            && node
+                .props
+                .iter()
+                .any(|prop| prop.value_span.end > source.len()));
+    if beyond_main {
+        return Err(RewriteError::InvalidOp(format!(
+            "node '{node_id}' belongs to an imported component; update the component file with upsert_component instead"
+        )));
+    }
+    Ok(())
 }
 
 fn find_node<'a>(app: &'a App, node_id: &str) -> Option<&'a ViewNode> {
@@ -1341,6 +1453,7 @@ fn apply_set_node_prop_value(
     let prop_name = normalize_prop_name(prop)?.to_string();
     let node =
         find_node(app, node_id).ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+    ensure_not_imported_internal(source, node, node_id)?;
 
     if prop_name == "key" && node.kind == ViewKind::For {
         let rendered = match value {
@@ -1369,6 +1482,7 @@ fn apply_set_node_prop_value(
         let PropValueSpec::Literal(LiteralValue::Str(id)) = value else {
             return Err(invalid_op(":id must be a string literal"));
         };
+        ensure_structure_editable(node, node_id)?;
         let formatted = escape_string(id);
         if let Some(id_span) = node.id_span {
             return Ok(replace_span(source, id_span, &formatted));
@@ -1381,7 +1495,7 @@ fn apply_set_node_prop_value(
     }
 
     let rendered = render_prop_value(&prop_name, value).map_err(invalid_op)?;
-    if let Some(entry) = node.prop(&prop_name) {
+    if let Some(entry) = editable_node_prop(node, &prop_name) {
         Ok(replace_span(source, entry.value_span, &rendered))
     } else {
         Ok(insert_at(
@@ -1400,6 +1514,7 @@ fn apply_replace_node_tree(
 ) -> Result<String, RewriteError> {
     let location = find_node_location(app, node_id)
         .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+    ensure_structure_editable(location.node, node_id)?;
     let rendered = render_node(node, 0).map_err(invalid_op)?;
     let base = continuation_indent_for_span(source, location.node.span);
     let snippet = reindent_node_source(&rendered, 0, &base);
@@ -1409,6 +1524,7 @@ fn apply_replace_node_tree(
 fn apply_remove_node(source: &str, app: &App, node_id: &str) -> Result<String, RewriteError> {
     let location = find_node_location(app, node_id)
         .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+    ensure_structure_editable(location.node, node_id)?;
     let Some(parent) = location.parent else {
         return Err(RewriteError::InvalidMove(
             "cannot remove the root view node".to_string(),
@@ -1777,6 +1893,40 @@ fn apply_remove_action(
         .ok_or_else(|| {
             invalid_op(format!(
                 "action '{name}' not found in screen '{}'",
+                screen.name
+            ))
+        })?;
+    Ok(remove_prop_span_cleanly(source, existing.span))
+}
+
+fn apply_upsert_tick(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    tick: &TickSpec,
+) -> Result<String, RewriteError> {
+    let rendered = render_tick(tick).map_err(invalid_op)?;
+    let screen = find_screen(app, screen_name)?;
+    if let Some(existing) = screen.ticks.iter().find(|item| item.action == tick.action) {
+        return Ok(replace_existing_form(source, existing.span, &rendered));
+    }
+    append_screen_form(source, screen, &rendered)
+}
+
+fn apply_remove_tick(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    action: &str,
+) -> Result<String, RewriteError> {
+    let screen = find_screen(app, screen_name)?;
+    let existing = screen
+        .ticks
+        .iter()
+        .find(|item| item.action == action)
+        .ok_or_else(|| {
+            invalid_op(format!(
+                "on-tick calling action '{action}' not found in screen '{}'",
                 screen.name
             ))
         })?;

@@ -1,14 +1,12 @@
 //! Canonical S-expression rendering for structured document specs.
 
-use crate::ast::{
-    LiteralValue, TokenCategory, ViewKind, is_component_tag, is_valid_component_name,
-    is_valid_component_param_name,
-};
+use crate::ast::{LiteralValue, TokenCategory, ViewKind};
 use crate::document::{
-    ActionSpec, BindingSpec, ComponentParamSpec, ComponentSpec, EnumSpec, ExprSpec, FnSpec,
-    NodeSpec, ParamSpec, PatternSpec, PayloadPatternSpec, PropValueSpec, RecordSpec, ScreenSpec,
-    StateSpec, StmtSpec, StyleSpec, TypeSpec,
+    ActionSpec, BindingSpec, ComponentParamSpec, ComponentSpec, DocumentSpec, EnumSpec, ExprSpec,
+    FnSpec, NodeSpec, ParamSpec, PatternSpec, PayloadPatternSpec, PropValueSpec, RecordSpec,
+    ScreenSpec, StateSpec, StmtSpec, StyleSpec, TickSpec, TypeSpec,
 };
+use crate::schema::all_view_kind_tags;
 use crate::sexpr::{escape_string, format_number};
 
 fn spaces(count: usize) -> String {
@@ -562,6 +560,7 @@ pub fn render_prop_value(prop_name: &str, value: &PropValueSpec) -> Result<Strin
             LiteralValue::Str(s) => Ok(escape_string(s)),
             LiteralValue::Int(i) => Ok(i.to_string()),
             LiteralValue::Float(f) => Ok(render_float(*f)),
+            LiteralValue::Percent(f) => Ok(format!("{}%", format_number(*f))),
             LiteralValue::Bool(b) => Ok(b.to_string()),
             LiteralValue::Keyword(k) => {
                 let kw = validate_keyword(k, "keyword value")?;
@@ -615,15 +614,33 @@ fn render_props(
 
 pub fn render_node(node: &NodeSpec, indent: usize) -> Result<String, String> {
     let builtin_kind = ViewKind::from_tag(&node.kind);
-    if builtin_kind.is_none() && !is_component_tag(&node.kind) {
+    let is_slot = node.kind == "slot";
+    let is_custom_component = builtin_kind.is_none()
+        && !is_slot
+        && !node.kind.contains('/')
+        && node
+            .kind
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_uppercase());
+    if builtin_kind.is_none() && !is_slot && !is_custom_component {
         return Err(format!(
-            "unknown view kind '{}' (allowed: vstack, hstack, box, text, button, text-field, if, for, or a component name starting with an uppercase letter)",
-            node.kind
+            "unknown view kind '{}' (allowed: {}, or a component name, or slot)",
+            node.kind,
+            all_view_kind_tags().join(", ")
         ));
     }
-    let tag = builtin_kind
-        .map(|kind| kind.as_str())
-        .unwrap_or(node.kind.as_str());
+    if is_slot {
+        if node.id.is_some()
+            || !node.props.is_empty()
+            || !node.children.is_empty()
+            || node.condition.is_some()
+            || node.for_loop.is_some()
+        {
+            return Err("(slot) takes no id, properties, conditions, loops, or children".to_string());
+        }
+        return Ok("(slot)".to_string());
+    }
     if builtin_kind == Some(ViewKind::For) && node.condition.is_some() {
         return Err("'for' node cannot have a 'condition'".to_string());
     }
@@ -639,6 +656,9 @@ pub fn render_node(node: &NodeSpec, indent: usize) -> Result<String, String> {
         ));
     }
 
+    let tag = builtin_kind
+        .map(|kind| kind.as_str())
+        .unwrap_or(node.kind.as_str());
     let mut out = format!("({tag}");
     if let Some(id) = &node.id {
         out.push_str(&format!(" :id {}", escape_string(id)));
@@ -800,6 +820,35 @@ pub fn render_action(action: &ActionSpec, indent: usize) -> Result<String, Strin
     ))
 }
 
+pub fn render_tick(tick: &TickSpec) -> Result<String, String> {
+    let (kw, ms) = match (tick.every_ms, tick.once_ms) {
+        (Some(ms), None) => (":every", ms),
+        (None, Some(ms)) => (":once", ms),
+        (Some(_), Some(_)) => {
+            return Err("on-tick cannot specify both ':every' and ':once'".to_string());
+        }
+        (None, None) => {
+            return Err("on-tick requires ':every' (every_ms) or ':once' (once_ms)".to_string());
+        }
+    };
+    if !ms.is_finite() || ms <= 0.0 {
+        return Err(format!(
+            "on-tick '{kw}' must be a positive finite number in milliseconds, got {ms}"
+        ));
+    }
+    let mut out = format!("(on-tick {kw} {}", format_number(ms));
+    if let Some(when) = &tick.when {
+        out.push_str(&format!(" :when {}", render_expr(when)?));
+    }
+    if let Some(key) = &tick.key {
+        out.push_str(&format!(" :key {}", render_expr(key)?));
+    }
+    out.push(' ');
+    out.push_str(&render_action_call(&tick.action, &tick.args)?);
+    out.push(')');
+    Ok(out)
+}
+
 pub fn render_screen(screen: &ScreenSpec, indent: usize) -> Result<String, String> {
     let name = validate_ident(&screen.name, "screen name")?;
     let mut out = format!("(screen {name}");
@@ -817,6 +866,11 @@ pub fn render_screen(screen: &ScreenSpec, indent: usize) -> Result<String, Strin
         out.push('\n');
         out.push_str(&spaces(indent + 2));
         out.push_str(&render_action(action, indent + 2)?);
+    }
+    for tick in &screen.ticks {
+        out.push('\n');
+        out.push_str(&spaces(indent + 2));
+        out.push_str(&render_tick(tick)?);
     }
     out.push('\n');
     out.push_str(&spaces(indent + 2));
@@ -905,21 +959,41 @@ pub fn render_node_document(node: &NodeSpec) -> Result<String, String> {
     render_node(node, 0)
 }
 
-pub fn render_param_default(value: &PropValueSpec) -> Result<String, String> {
-    render_prop_value("value", value)
+fn render_component_param_kind(kind: &crate::ast::ComponentParamKind) -> Result<String, String> {
+    use crate::ast::{ComponentParamKind, ValueType};
+    fn render_value_type(ty: &ValueType) -> String {
+        match ty {
+            ValueType::Int => ":int".to_string(),
+            ValueType::Float => ":float".to_string(),
+            ValueType::Bool => ":bool".to_string(),
+            ValueType::String => ":string".to_string(),
+            ValueType::Unit => ":unit".to_string(),
+            ValueType::Named(name) => name.clone(),
+            ValueType::List(inner) => format!("(list {})", render_value_type(inner)),
+            ValueType::Option(inner) => format!("(option {})", render_value_type(inner)),
+            ValueType::Result { ok, err } => {
+                format!("(result {} {})", render_value_type(ok), render_value_type(err))
+            }
+        }
+    }
+    Ok(match kind {
+        ComponentParamKind::Value(ty) => render_value_type(ty),
+        ComponentParamKind::Color => ":color".to_string(),
+        ComponentParamKind::Space => ":space".to_string(),
+        ComponentParamKind::Radius => ":radius".to_string(),
+        ComponentParamKind::Action => ":action".to_string(),
+    })
 }
 
 fn render_component_param(param: &ComponentParamSpec) -> Result<String, String> {
     let name = validate_atom(&param.name, "component param name")?;
-    if !is_valid_component_param_name(&name) {
-        return Err(format!(
-            "component param name '{name}' must use lower-case letters, digits, '_' or '-'"
-        ));
-    }
-    let mut out = format!("({name} :{}", param.ty.as_keyword());
+    let mut out = format!(
+        "({name} {}",
+        render_component_param_kind(&param.kind)?
+    );
     if let Some(default) = &param.default {
         out.push(' ');
-        out.push_str(&render_param_default(default)?);
+        out.push_str(&render_prop_value("value", default)?);
     }
     out.push(')');
     Ok(out)
@@ -931,34 +1005,102 @@ pub fn render_component_document(component: &ComponentSpec) -> Result<String, St
 
 pub fn render_component(component: &ComponentSpec, indent: usize) -> Result<String, String> {
     let name = validate_atom(&component.name, "component name")?;
-    if !is_valid_component_name(&name) {
+    if name.contains('/') || !name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
         return Err(format!(
-            "component name '{name}' must be PascalCase starting with an uppercase letter"
+            "component name '{name}' must start with an uppercase letter, like Card"
         ));
     }
-    let mut seen_params = std::collections::HashSet::new();
-    for param in &component.params {
-        if !seen_params.insert(param.name.as_str()) {
-            return Err(format!("duplicate component param '{}'", param.name));
-        }
+    if ViewKind::from_tag(&name).is_some() || name == "slot" {
+        return Err(format!("component name '{name}' is reserved for a built-in node"));
     }
-    let tap = if component.params.is_empty() {
-        String::new()
-    } else {
+    let mut out = format!("(component {name}");
+    if !component.params.is_empty() {
+        let mut seen = std::collections::HashSet::new();
         let mut section = format!("\n{}(params", spaces(indent + 2));
         for param in &component.params {
+            if !seen.insert(param.name.as_str()) {
+                return Err(format!("duplicate component param '{}'", param.name));
+            }
             section.push('\n');
             section.push_str(&spaces(indent + 4));
             section.push_str(&render_component_param(param)?);
         }
         section.push(')');
-        section
-    };
+        out.push_str(&section);
+    }
     let view = render_node(&component.view, indent + 4)?;
-    Ok(format!(
-        "(component {name}{tap}\n{}(view\n{}{}))",
+    out.push_str(&format!(
+        "\n{}(view\n{}{}))",
         spaces(indent + 2),
         spaces(indent + 4),
         view
-    ))
+    ));
+    Ok(out)
+}
+
+fn indent_multiline(block: &str, indent: usize) -> String {
+    let prefix = spaces(indent);
+    block
+        .lines()
+        .map(|line| format!("{prefix}{line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Renders an entire structured `DocumentSpec` to canonical `.rfl` source text.
+pub fn render_document(doc: &DocumentSpec) -> Result<String, String> {
+    let app_name = validate_ident(&doc.app_name, "app name")?;
+    let mut sections: Vec<String> = Vec::new();
+
+    if !doc.capabilities.is_empty() {
+        sections.push(indent_multiline(&render_capabilities(&doc.capabilities)?, 2));
+    }
+
+    if !doc.tokens.is_empty() {
+        let mut entries = Vec::new();
+        for color in &doc.tokens.colors {
+            entries.push(render_color_token(&color.name, &color.light, &color.dark)?);
+        }
+        for space in &doc.tokens.spaces {
+            entries.push(render_number_token(
+                TokenCategory::Space,
+                &space.name,
+                space.value,
+            )?);
+        }
+        for radius in &doc.tokens.radii {
+            entries.push(render_number_token(
+                TokenCategory::Radius,
+                &radius.name,
+                radius.value,
+            )?);
+        }
+        sections.push(indent_multiline(&render_tokens_section(&entries), 2));
+    }
+
+    if !doc.styles.is_empty() {
+        sections.push(indent_multiline(&render_styles_section(&doc.styles)?, 2));
+    }
+
+    for record in &doc.records {
+        sections.push(indent_multiline(&render_record(record)?, 2));
+    }
+
+    for decl in &doc.enums {
+        sections.push(indent_multiline(&render_enum(decl)?, 2));
+    }
+
+    for function in &doc.functions {
+        sections.push(indent_multiline(&render_function(function)?, 2));
+    }
+
+    for screen in &doc.screens {
+        sections.push(format!("  {}", render_screen(screen, 2)?));
+    }
+
+    if sections.is_empty() {
+        Ok(format!("(app {app_name})\n"))
+    } else {
+        Ok(format!("(app {app_name}\n{})\n", sections.join("\n\n")))
+    }
 }

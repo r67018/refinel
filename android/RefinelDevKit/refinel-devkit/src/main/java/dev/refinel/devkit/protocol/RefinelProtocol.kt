@@ -390,6 +390,10 @@ sealed interface ResolvedPropValue {
     data class Number(val value: Double) : ResolvedPropValue
 
     @Serializable
+    @SerialName("percent")
+    data class Percent(val value: Double) : ResolvedPropValue
+
+    @Serializable
     @SerialName("bool")
     data class Bool(val value: Boolean) : ResolvedPropValue
 
@@ -571,6 +575,10 @@ sealed interface LiteralValue {
     @Serializable
     @SerialName("float")
     data class FloatVal(val value: Double) : LiteralValue
+
+    @Serializable
+    @SerialName("percent")
+    data class Percent(val value: Double) : LiteralValue
 
     @Serializable
     @SerialName("bool")

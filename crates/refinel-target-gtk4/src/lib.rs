@@ -426,12 +426,6 @@ fn emit_node_css(
             }
         }
         ViewKind::If | ViewKind::For => {}
-        ViewKind::Component => {
-            return Err(CompileError::Internal(format!(
-                "unresolved component '{}' in gtk4 stylesheet generation",
-                node.tag_name()
-            )));
-        }
     }
 
     if !matches!(node.kind, ViewKind::If | ViewKind::For)
@@ -1507,8 +1501,8 @@ fn emit_gtk_widget(
                 }
                 if let Some(align_kw) = prop_keyword(node, "align") {
                     let (xalign, justify) = match align_kw {
-                        "leading" => ("0.0", "gtk4::Justification::Left"),
-                        "trailing" => ("1.0", "gtk4::Justification::Right"),
+                        "leading" | "left" => ("0.0", "gtk4::Justification::Left"),
+                        "trailing" | "right" => ("1.0", "gtk4::Justification::Right"),
                         _ => ("0.5", "gtk4::Justification::Center"),
                     };
                     let _ = writeln!(out, "    {var}.set_xalign({xalign});");
@@ -1803,8 +1797,8 @@ fn emit_gtk_widget(
             }
             if let Some(align_kw) = prop_keyword(node, "align") {
                 let xalign = match align_kw {
-                    "leading" => "0.0",
-                    "trailing" => "1.0",
+                    "leading" | "left" => "0.0",
+                    "trailing" | "right" => "1.0",
                     _ => "0.5",
                 };
                 let _ = writeln!(out, "    {var}.set_alignment({xalign});");
@@ -1975,12 +1969,6 @@ fn emit_gtk_widget(
                 reads_state: dyn_reads_state,
             });
             var
-        }
-        ViewKind::Component => {
-            return Err(CompileError::Internal(format!(
-                "unresolved component '{}' in gtk4 widget codegen",
-                node.tag_name()
-            )));
         }
     };
 
@@ -2326,8 +2314,8 @@ fn emit_gtk_dynamic_widget(
                 }
                 if let Some(align_kw) = prop_keyword(node, "align") {
                     let (xalign, justify) = match align_kw {
-                        "leading" => ("0.0", "gtk4::Justification::Left"),
-                        "trailing" => ("1.0", "gtk4::Justification::Right"),
+                        "leading" | "left" => ("0.0", "gtk4::Justification::Left"),
+                        "trailing" | "right" => ("1.0", "gtk4::Justification::Right"),
                         _ => ("0.5", "gtk4::Justification::Center"),
                     };
                     let _ = writeln!(out, "{pad}{var}.set_xalign({xalign});");
@@ -2639,8 +2627,8 @@ fn emit_gtk_dynamic_widget(
             }
             if let Some(align_kw) = prop_keyword(node, "align") {
                 let xalign = match align_kw {
-                    "leading" => "0.0",
-                    "trailing" => "1.0",
+                    "leading" | "left" => "0.0",
+                    "trailing" | "right" => "1.0",
                     _ => "0.5",
                 };
                 let _ = writeln!(out, "{pad}{var}.set_alignment({xalign});");
@@ -2854,12 +2842,6 @@ fn emit_gtk_dynamic_widget(
                 reads_state,
             )?;
             var
-        }
-        ViewKind::Component => {
-            return Err(CompileError::Internal(format!(
-                "unresolved component '{}' in gtk4 dynamic widget codegen",
-                node.tag_name()
-            )));
         }
     };
 
@@ -3501,6 +3483,9 @@ fn resolve_css_dimension(
     match &prop.value {
         PropValue::Literal(LiteralValue::Int(i)) => Ok(Some(format!("{i}px"))),
         PropValue::Literal(LiteralValue::Float(f)) => Ok(Some(format!("{}px", format_number(*f)))),
+        PropValue::Literal(LiteralValue::Percent(p)) => {
+            Ok(Some(format!("{}%", format_number(*p))))
+        }
         PropValue::TokenRef {
             category,
             name,
@@ -3537,6 +3522,7 @@ fn resolve_i32_dimension(
     match &prop.value {
         PropValue::Literal(LiteralValue::Int(i)) => Ok(Some(*i as i32)),
         PropValue::Literal(LiteralValue::Float(f)) => Ok(Some(f.round() as i32)),
+        PropValue::Literal(LiteralValue::Percent(_)) => Ok(None),
         PropValue::TokenRef {
             category,
             name,
