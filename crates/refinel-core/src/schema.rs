@@ -202,18 +202,24 @@ pub const FONT_PRESET_KEYWORDS: &[&str] = &[
 ];
 
 pub const CONTAINER_ALIGN_KEYWORDS: &[&str] = &[
-    "center",
     "leading",
+    "left",
+    "center",
     "trailing",
+    "right",
     "top",
     "bottom",
     "top-leading",
+    "left-top",
     "top-trailing",
+    "right-top",
     "bottom-leading",
+    "left-bottom",
     "bottom-trailing",
+    "right-bottom",
 ];
 
-pub const TEXT_ALIGN_KEYWORDS: &[&str] = &["leading", "center", "trailing"];
+pub const TEXT_ALIGN_KEYWORDS: &[&str] = &["leading", "left", "center", "trailing", "right"];
 
 pub const TEXT_WRAP_KEYWORDS: &[&str] = &["wrap", "nowrap", "ellipsis"];
 
@@ -355,7 +361,7 @@ pub fn prop_description(prop: &str) -> &'static str {
         "border-color" => "Border color: '#RRGGBB'/'#RRGGBBAA' string, ':color/<name>', or string expression.",
         "radius" => "Corner radius: non-negative number or ':radius/<name>'.",
         "shadow" => "Drop shadow elevation strength: number between 0 and 100.",
-        "align" => "Alignment keyword. Containers: :center, :leading, :trailing, :top, :bottom, :top-leading, :top-trailing, :bottom-leading, :bottom-trailing. Text/TextField: :leading, :center, :trailing.",
+        "align" => "Alignment keyword (defaults to :leading). Containers: :leading (:left), :center, :trailing (:right), :top, :bottom, :top-leading (:left-top), :top-trailing (:right-top), :bottom-leading (:left-bottom), :bottom-trailing (:right-bottom). Text/TextField: :leading (:left), :center, :trailing (:right).",
         "width" => "Explicit width: non-negative number or int/float expression.",
         "height" => "Explicit height: non-negative number or int/float expression.",
         "offset-x" => "Horizontal position offset in pixels: finite number or dynamic int/float expression (ideal for game sprites and animated elements inside zstack).",

@@ -933,6 +933,13 @@ impl AlignAnchor {
         vertical: AxisAlign::Center,
     };
 
+    /// Default container alignment: children start at the leading (left) edge
+    /// and stay centered on the cross axis.
+    pub const LEADING: Self = Self {
+        horizontal: AxisAlign::Start,
+        vertical: AxisAlign::Center,
+    };
+
     pub const fn new(horizontal: AxisAlign, vertical: AxisAlign) -> Self {
         Self {
             horizontal,
@@ -942,7 +949,7 @@ impl AlignAnchor {
 
     pub fn from_keyword(keyword: Option<&str>) -> Self {
         let Some(raw) = keyword else {
-            return Self::CENTER;
+            return Self::LEADING;
         };
         match raw.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
             "leading" | "left" => Self::new(AxisAlign::Start, AxisAlign::Center),
@@ -953,7 +960,8 @@ impl AlignAnchor {
             "top-trailing" | "right-top" => Self::new(AxisAlign::End, AxisAlign::Start),
             "bottom-leading" | "left-bottom" => Self::new(AxisAlign::Start, AxisAlign::End),
             "bottom-trailing" | "right-bottom" => Self::new(AxisAlign::End, AxisAlign::End),
-            _ => Self::CENTER,
+            "center" => Self::CENTER,
+            _ => Self::LEADING,
         }
     }
 
