@@ -3,10 +3,12 @@ use crate::animation::{
     parse_keyframes,
 };
 use crate::ast::{
-    ActionDecl, App, BinaryOp, EnumDecl, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue,
-    RecordDecl, Screen, Stmt, StyleDef, TextWrap, TokenCategory, UnaryOp, ValueType, ViewKind,
-    ViewNode, is_builtin_pure_fn, parse_app,
+    ActionDecl, App, BinaryOp, ComponentDecl, ComponentInstance, ComponentParamKind, EnumDecl,
+    Expr, FieldInit, FnDecl, LiteralValue, Pattern, PropEntry, PropValue, RecordDecl, Screen,
+    StateDecl, Stmt, StyleDef, TextWrap, TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode,
+    is_builtin_pure_fn, parse_app,
 };
+use crate::component::component_check_view;
 use crate::icons::is_known_icon;
 use crate::span::{Span, span_to_line_col};
 use crate::target::TargetId;
@@ -305,13 +307,121 @@ pub fn verify_app_for_target(source: &str, app: &App, target: Option<TargetId>) 
         app_fns: HashMap::new(),
     };
     verifier.verify();
-    let valid = !verifier
+    let mut seen = HashSet::new();
+    let diagnostics: Vec<Diagnostic> = verifier
         .diagnostics
+        .into_iter()
+        .filter(|d| {
+            seen.insert((
+                d.severity == Severity::Error,
+                d.code.clone(),
+                d.span.start,
+                d.span.end,
+                d.message.clone(),
+            ))
+        })
+        .collect();
+    let valid = !diagnostics.iter().any(|d| d.severity == Severity::Error);
+    VerifyReport { valid, diagnostics }
+}
+
+/// A copy of `app` whose only screen is the body of `comp`, with value
+/// parameters as states and callbacks as empty actions, so the definition can
+/// be checked even when it has no instance.
+fn component_check_app(app: &App, comp: &ComponentDecl) -> App {
+    let mut synthetic = app.clone();
+    synthetic.components = Vec::new();
+    let states = comp
+        .params
         .iter()
-        .any(|d| d.severity == Severity::Error);
-    VerifyReport {
-        valid,
-        diagnostics: verifier.diagnostics,
+        .filter_map(|p| match &p.kind {
+            ComponentParamKind::Value(ty) => Some(StateDecl {
+                name: p.name.clone(),
+                name_span: p.name_span,
+                ty: ty.clone(),
+                init: placeholder_expr(app, ty, p.span, 0),
+                span: p.span,
+            }),
+            _ => None,
+        })
+        .collect();
+    let actions = comp
+        .params
+        .iter()
+        .filter(|p| p.kind == ComponentParamKind::Action)
+        .map(|p| ActionDecl {
+            name: p.name.clone(),
+            name_span: p.name_span,
+            params: Vec::new(),
+            body: Stmt::Do {
+                stmts: Vec::new(),
+                span: p.span,
+            },
+            span: p.span,
+        })
+        .collect();
+    synthetic.screens = vec![Screen {
+        name: comp.name.clone(),
+        name_span: comp.name_span,
+        states,
+        functions: Vec::new(),
+        actions,
+        ticks: Vec::new(),
+        view: component_check_view(comp),
+        span: comp.span,
+    }];
+    synthetic
+}
+
+fn placeholder_expr(app: &App, ty: &ValueType, span: Span, depth: usize) -> Expr {
+    match ty {
+        ValueType::Int | ValueType::Unit => Expr::Int(0, span),
+        ValueType::Float => Expr::Float(0.0, span),
+        ValueType::Bool => Expr::Bool(false, span),
+        ValueType::String => Expr::Str(String::new(), span),
+        ValueType::List(inner) => Expr::ListLiteral {
+            items: Vec::new(),
+            elem_ty: Some((**inner).clone()),
+            span,
+        },
+        ValueType::Option(inner) => Expr::None {
+            ty: Some((**inner).clone()),
+            span,
+        },
+        ValueType::Result { ok, .. } => {
+            Expr::Ok(Box::new(placeholder_expr(app, ok, span, depth + 1)), span)
+        }
+        ValueType::Named(name) if depth < 8 => {
+            if let Some(record) = app.find_record(name) {
+                Expr::RecordConstruct {
+                    type_name: name.clone(),
+                    fields: record
+                        .fields
+                        .iter()
+                        .map(|f| FieldInit {
+                            name: f.name.clone(),
+                            name_span: span,
+                            value: placeholder_expr(app, &f.ty, span, depth + 1),
+                            span,
+                        })
+                        .collect(),
+                    span,
+                }
+            } else if let Some(variant) = app.find_enum(name).and_then(|e| e.variants.first()) {
+                Expr::EnumConstruct {
+                    enum_name: name.clone(),
+                    variant: variant.name.clone(),
+                    payload: variant
+                        .payload
+                        .as_ref()
+                        .map(|p| Box::new(placeholder_expr(app, p, span, depth + 1))),
+                    span,
+                }
+            } else {
+                Expr::Int(0, span)
+            }
+        }
+        ValueType::Named(_) => Expr::Int(0, span),
     }
 }
 
@@ -659,7 +769,207 @@ impl<'a> Verifier<'a> {
         self.verify_styles();
         self.verify_types();
         self.verify_app_functions();
+        self.verify_components();
         self.verify_screens();
+    }
+
+    fn verify_components(&mut self) {
+        for comp in &self.app.components {
+            for param in &comp.params {
+                if let ComponentParamKind::Value(ty) = &param.kind {
+                    self.verify_value_type(
+                        ty,
+                        param.kind_span,
+                        false,
+                        &format!("parameter '{}' of component '{}'", param.name, comp.name),
+                    );
+                }
+            }
+            // Check the body on its own. Only diagnostics inside the body are
+            // kept; everything else is reported by this verifier already.
+            let synthetic = component_check_app(self.app, comp);
+            let report = verify_app_for_target(self.source, &synthetic, self.target);
+            let body = comp.view.span;
+            self.diagnostics.extend(
+                report
+                    .diagnostics
+                    .into_iter()
+                    .filter(|d| d.span.start >= body.start && d.span.end <= body.end),
+            );
+        }
+    }
+
+    fn verify_component_args(
+        &mut self,
+        instance: &'a ComponentInstance,
+        env: &HashMap<&'a str, InferredType>,
+        actions: &HashMap<&'a str, &'a ActionDecl>,
+        pure_ctx: &CheckCtx<'_, 'a>,
+    ) {
+        for arg in &instance.args {
+            let label = format!(
+                "argument ':{}' of component '{}'",
+                arg.name, instance.component
+            );
+            match &arg.kind {
+                ComponentParamKind::Value(ty) => {
+                    let actual = match &arg.value {
+                        PropValue::Literal(LiteralValue::Str(_)) => {
+                            InferredType::Known(ValueType::String)
+                        }
+                        PropValue::Literal(LiteralValue::Int(_)) if *ty == ValueType::Float => {
+                            InferredType::Known(ValueType::Float)
+                        }
+                        PropValue::Literal(LiteralValue::Int(_)) => {
+                            InferredType::Known(ValueType::Int)
+                        }
+                        PropValue::Literal(LiteralValue::Float(_)) => {
+                            InferredType::Known(ValueType::Float)
+                        }
+                        PropValue::Literal(LiteralValue::Bool(_)) => {
+                            InferredType::Known(ValueType::Bool)
+                        }
+                        PropValue::Expr { expr, .. } => {
+                            self.check_expr(expr, env, pure_ctx, Some(ty))
+                        }
+                        _ => {
+                            self.error(
+                                "invalid_component_arg",
+                                format!("{label} expects a {} value", ty.display_name()),
+                                arg.value_span,
+                            );
+                            continue;
+                        }
+                    };
+                    self.expect_assignable(&actual, ty, arg.value_span, &label);
+                }
+                ComponentParamKind::Color => match &arg.value {
+                    PropValue::Literal(LiteralValue::Str(hex)) => {
+                        if !is_valid_hex_color(hex) {
+                            self.error(
+                                "invalid_color_hex",
+                                format!(
+                                    "invalid color literal '{hex}' for {label} (expected #RRGGBB or #RRGGBBAA)"
+                                ),
+                                arg.value_span,
+                            );
+                        }
+                    }
+                    PropValue::TokenRef {
+                        category: TokenCategory::Color,
+                        name,
+                        raw,
+                    } => {
+                        if self.app.tokens.find_color(name).is_none() {
+                            self.error(
+                                "unknown_token_ref",
+                                format!("undefined color token '{raw}'"),
+                                arg.value_span,
+                            );
+                        }
+                    }
+                    _ => self.error(
+                        "invalid_component_arg",
+                        format!("{label} expects a :color/* token or hex color string"),
+                        arg.value_span,
+                    ),
+                },
+                ComponentParamKind::Space | ComponentParamKind::Radius => {
+                    let expected = if arg.kind == ComponentParamKind::Space {
+                        TokenCategory::Space
+                    } else {
+                        TokenCategory::Radius
+                    };
+                    match &arg.value {
+                        PropValue::Literal(LiteralValue::Int(_) | LiteralValue::Float(_)) => {}
+                        PropValue::TokenRef {
+                            category,
+                            name,
+                            raw,
+                        } if *category == expected => {
+                            let found = match expected {
+                                TokenCategory::Space => self.app.tokens.find_space(name).is_some(),
+                                _ => self.app.tokens.find_radius(name).is_some(),
+                            };
+                            if !found {
+                                self.error(
+                                    "unknown_token_ref",
+                                    format!("undefined {} token '{raw}'", expected.as_str()),
+                                    arg.value_span,
+                                );
+                            }
+                        }
+                        _ => self.error(
+                            "invalid_component_arg",
+                            format!(
+                                "{label} expects a :{}/* token or a number",
+                                expected.as_str()
+                            ),
+                            arg.value_span,
+                        ),
+                    }
+                }
+                ComponentParamKind::Action => match &arg.value {
+                    PropValue::ActionCall { name, args } => {
+                        self.verify_action_call(
+                            name,
+                            args,
+                            arg.value_span,
+                            env,
+                            actions,
+                            pure_ctx,
+                        );
+                    }
+                    _ => self.error(
+                        "invalid_component_arg",
+                        format!("{label} must be (call <action> ...)"),
+                        arg.value_span,
+                    ),
+                },
+            }
+        }
+    }
+
+    fn verify_action_call(
+        &mut self,
+        name: &str,
+        args: &'a [Expr],
+        span: Span,
+        env: &HashMap<&'a str, InferredType>,
+        actions: &HashMap<&'a str, &'a ActionDecl>,
+        pure_ctx: &CheckCtx<'_, 'a>,
+    ) {
+        let Some(action) = actions.get(name) else {
+            self.error(
+                "unknown_action",
+                format!("action '{name}' is not defined in this screen"),
+                span,
+            );
+            return;
+        };
+        if args.len() != action.params.len() {
+            self.error(
+                "action_arity_mismatch",
+                format!(
+                    "action '{name}' expects {} argument(s), got {}",
+                    action.params.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+        for (idx, arg) in args.iter().enumerate() {
+            let expected_ty = action.params.get(idx).and_then(|p| p.ty.as_ref());
+            let actual = self.check_expr(arg, env, pure_ctx, expected_ty);
+            if let Some(exp) = expected_ty {
+                self.expect_assignable(
+                    &actual,
+                    exp,
+                    arg.span(),
+                    &format!("argument {} of action '{name}'", idx + 1),
+                );
+            }
+        }
     }
 
     fn verify_capabilities(&mut self) {
@@ -4269,6 +4579,9 @@ impl<'a> Verifier<'a> {
         }
 
         // 2. Duplicate prop check + per-prop validation
+        if let Some(instance) = node.instance.as_deref() {
+            self.verify_component_args(instance, env, actions, pure_ctx);
+        }
         let mut seen_props = HashSet::new();
         for prop in &node.props {
             if !seen_props.insert(prop.name.as_str()) {
@@ -4847,37 +5160,7 @@ impl<'a> Verifier<'a> {
             },
             "on-tap" | "on-submit" => match &prop.value {
                 PropValue::ActionCall { name, args } => {
-                    let Some(action) = actions.get(name.as_str()) else {
-                        self.error(
-                            "unknown_action",
-                            format!("action '{name}' is not defined in this screen"),
-                            prop.value_span,
-                        );
-                        return;
-                    };
-                    if args.len() != action.params.len() {
-                        self.error(
-                            "action_arity_mismatch",
-                            format!(
-                                "action '{name}' expects {} argument(s), got {}",
-                                action.params.len(),
-                                args.len()
-                            ),
-                            prop.value_span,
-                        );
-                    }
-                    for (idx, arg) in args.iter().enumerate() {
-                        let expected_ty = action.params.get(idx).and_then(|p| p.ty.as_ref());
-                        let actual = self.check_expr(arg, env, pure_ctx, expected_ty);
-                        if let Some(exp) = expected_ty {
-                            self.expect_assignable(
-                                &actual,
-                                exp,
-                                arg.span(),
-                                &format!("argument {} of action '{name}'", idx + 1),
-                            );
-                        }
-                    }
+                    self.verify_action_call(name, args, prop.value_span, env, actions, pure_ctx);
                 }
                 _ => {
                     self.error(
@@ -5517,7 +5800,7 @@ fn unify_inferred(a: &InferredType, b: &InferredType) -> Option<InferredType> {
     }
 }
 
-fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
+pub(crate) fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
     match kind {
         ViewKind::VStack | ViewKind::HStack => {
             matches!(

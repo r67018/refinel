@@ -1,3 +1,4 @@
+use crate::component::ViewCtx;
 use crate::sexpr::{SExpr, SExprKind, SExprParseError, escape_string, format_number, parse_sexpr};
 use crate::span::{LineCol, Span, span_to_line_col};
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,7 @@ impl ParseError {
         }
     }
 
-    fn ast(source: &str, message: impl Into<String>, span: Span) -> Self {
+    pub(crate) fn ast(source: &str, message: impl Into<String>, span: Span) -> Self {
         Self::Ast {
             message: message.into(),
             span,
@@ -112,11 +113,18 @@ pub struct App {
     pub records: Vec<RecordDecl>,
     pub enums: Vec<EnumDecl>,
     pub functions: Vec<FnDecl>,
+    /// User-defined components. Every instance in `screens` is already expanded
+    /// into plain view nodes, so consumers that only render can ignore this.
+    pub components: Vec<ComponentDecl>,
     pub screens: Vec<Screen>,
     pub span: Span,
 }
 
 impl App {
+    pub fn find_component(&self, name: &str) -> Option<&ComponentDecl> {
+        self.components.iter().find(|c| c.name == name)
+    }
+
     /// Returns a clone of the app where every node has its referenced named style
     /// properties materialized as inherited property entries.
     pub fn with_resolved_styles(&self) -> Self {
@@ -413,6 +421,87 @@ pub struct FnDecl {
     pub ret_ty_span: Span,
     pub body: Expr,
     pub span: Span,
+}
+
+/// What a component parameter accepts.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ComponentParamKind {
+    /// A plain value such as `:string`, `:int`, a record, or a list.
+    Value(ValueType),
+    /// A callback passed as `(call <action> ...)`.
+    Action,
+    /// A color token or hex color string.
+    Color,
+    /// A space token or number.
+    Space,
+    /// A radius token or number.
+    Radius,
+}
+
+impl ComponentParamKind {
+    pub fn display_name(&self) -> String {
+        match self {
+            ComponentParamKind::Value(ty) => ty.display_name(),
+            ComponentParamKind::Action => ":action".to_string(),
+            ComponentParamKind::Color => ":color".to_string(),
+            ComponentParamKind::Space => ":space".to_string(),
+            ComponentParamKind::Radius => ":radius".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComponentParam {
+    pub name: String,
+    pub name_span: Span,
+    pub kind: ComponentParamKind,
+    pub kind_span: Span,
+    pub span: Span,
+}
+
+/// `(component <Name> [<param> <Type> ...] (view <node>))`
+///
+/// `view` keeps parameter references unsubstituted and may contain a single
+/// `(slot)` marker node. Nested component instances are already expanded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComponentDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub params: Vec<ComponentParam>,
+    pub view: ViewNode,
+    pub span: Span,
+}
+
+impl ComponentDecl {
+    pub fn find_param(&self, name: &str) -> Option<&ComponentParam> {
+        self.params.iter().find(|p| p.name == name)
+    }
+
+    pub fn has_slot(&self) -> bool {
+        fn visit(node: &ViewNode) -> bool {
+            node.is_slot || node.children.iter().any(visit)
+        }
+        visit(&self.view)
+    }
+}
+
+/// An argument passed at a component call site.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComponentArg {
+    pub name: String,
+    pub kind: ComponentParamKind,
+    pub value: PropValue,
+    pub key_span: Span,
+    pub value_span: Span,
+}
+
+/// Attached to the root node of an expanded component instance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComponentInstance {
+    pub component: String,
+    pub args: Vec<ComponentArg>,
+    /// Span of the `(Name ...)` call site.
+    pub call_span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1171,9 +1260,30 @@ pub struct ViewNode {
     pub children: Vec<ViewNode>,
     pub span: Span,
     pub props_insert_offset: usize,
+    /// Name of the component definition that contains this node's source.
+    /// `None` for nodes written directly in a screen. The root of a component
+    /// instance points at its call site, so it carries the component that
+    /// contains the call, not the instantiated one.
+    pub component: Option<String>,
+    /// Set on the root node of an expanded component instance.
+    pub instance: Option<Box<ComponentInstance>>,
+    /// `(slot)` placeholder inside a component definition.
+    pub is_slot: bool,
 }
 
 impl ViewNode {
+    /// True when the node's source lives inside a component definition, so
+    /// structural edits must happen in that definition.
+    pub fn is_component_internal(&self) -> bool {
+        self.component.is_some()
+    }
+
+    /// True when children cannot be inserted or reordered here because they
+    /// come from a component definition.
+    pub fn children_locked(&self) -> bool {
+        self.component.is_some() || self.instance.is_some()
+    }
+
     pub fn find_by_id(&self, id: &str) -> Option<&ViewNode> {
         if self.id.as_deref() == Some(id) {
             return Some(self);
@@ -1262,7 +1372,8 @@ pub fn parse_app(source: &str) -> Result<App, ParseError> {
 
 pub fn parse_screen_standalone(source: &str) -> Result<Screen, ParseError> {
     let root = parse_sexpr(source)?;
-    parse_screen(source, &root)
+    let components = HashMap::new();
+    parse_screen(source, &root, &ViewCtx::new(&components))
 }
 
 fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
@@ -1288,7 +1399,8 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
     let mut records = Vec::new();
     let mut enums = Vec::new();
     let mut functions = Vec::new();
-    let mut screens = Vec::new();
+    let mut screen_exprs: Vec<&SExpr> = Vec::new();
+    let mut component_exprs: Vec<&SExpr> = Vec::new();
 
     for section in &items[2..] {
         let sec_items = section
@@ -1320,7 +1432,10 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
                 functions.push(parse_fn_decl(source, section)?);
             }
             "screen" => {
-                screens.push(parse_screen(source, section)?);
+                screen_exprs.push(section);
+            }
+            "component" => {
+                component_exprs.push(section);
             }
             other => {
                 return Err(ParseError::ast(
@@ -1330,6 +1445,17 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
                 ));
             }
         }
+    }
+
+    let components = crate::component::parse_components(source, &component_exprs)?;
+    let component_map: HashMap<String, ComponentDecl> = components
+        .iter()
+        .map(|c| (c.name.clone(), c.clone()))
+        .collect();
+    let ctx = ViewCtx::new(&component_map);
+    let mut screens = Vec::with_capacity(screen_exprs.len());
+    for section in screen_exprs {
+        screens.push(parse_screen(source, section, &ctx)?);
     }
 
     if screens.is_empty() {
@@ -1357,6 +1483,7 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
         records,
         enums,
         functions,
+        components,
         screens,
         span: expr.span,
     })
@@ -1880,7 +2007,7 @@ fn parse_fn_decl(source: &str, expr: &SExpr) -> Result<FnDecl, ParseError> {
     })
 }
 
-fn parse_screen(source: &str, expr: &SExpr) -> Result<Screen, ParseError> {
+fn parse_screen(source: &str, expr: &SExpr, ctx: &ViewCtx) -> Result<Screen, ParseError> {
     let items = expr
         .as_list()
         .ok_or_else(|| ParseError::ast(source, "screen must be a list", expr.span))?;
@@ -1931,7 +2058,7 @@ fn parse_screen(source: &str, expr: &SExpr) -> Result<Screen, ParseError> {
                         item.span,
                     ));
                 }
-                view = Some(parse_view_node(source, &sub[1])?);
+                view = Some(parse_view_node(source, &sub[1], ctx)?);
             }
             other => {
                 return Err(ParseError::ast(
@@ -2075,7 +2202,7 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
     })
 }
 
-fn parse_type(source: &str, expr: &SExpr) -> Result<ValueType, ParseError> {
+pub(crate) fn parse_type(source: &str, expr: &SExpr) -> Result<ValueType, ParseError> {
     match &expr.kind {
         SExprKind::Keyword(kw) => match kw.as_str() {
             "int" => Ok(ValueType::Int),
@@ -2676,7 +2803,7 @@ fn parse_stmt(source: &str, expr: &SExpr) -> Result<Stmt, ParseError> {
     Ok(Stmt::Expr(parse_expr(source, expr)?))
 }
 
-fn parse_expr(source: &str, expr: &SExpr) -> Result<Expr, ParseError> {
+pub(crate) fn parse_expr(source: &str, expr: &SExpr) -> Result<Expr, ParseError> {
     match &expr.kind {
         SExprKind::Int(i) => Ok(Expr::Int(*i, expr.span)),
         SExprKind::Float(f) => Ok(Expr::Float(*f, expr.span)),
@@ -3070,7 +3197,11 @@ fn parse_expr(source: &str, expr: &SExpr) -> Result<Expr, ParseError> {
     }
 }
 
-fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
+pub(crate) fn parse_view_node(
+    source: &str,
+    expr: &SExpr,
+    ctx: &ViewCtx,
+) -> Result<ViewNode, ParseError> {
     let items = expr
         .as_list()
         .ok_or_else(|| ParseError::ast(source, "view node must be a list", expr.span))?;
@@ -3080,13 +3211,19 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
         .ok_or_else(|| {
             ParseError::ast(source, "view node must start with a component symbol", expr.span)
         })?;
-    let kind = ViewKind::from_tag(tag).ok_or_else(|| {
-        ParseError::ast(
+    if tag == "slot" {
+        return crate::component::slot_marker(source, items, expr.span, ctx);
+    }
+    let Some(kind) = ViewKind::from_tag(tag) else {
+        if let Some(decl) = ctx.components.get(tag) {
+            return crate::component::parse_instance(source, expr, items, decl, ctx);
+        }
+        return Err(ParseError::ast(
             source,
-            format!("unknown UI component '{tag}' (allowed: vstack, hstack, zstack, box, text, button, text-field, if, for)"),
+            format!("unknown UI component '{tag}' (allowed: vstack, hstack, zstack, box, text, button, text-field, if, for, or a component defined with (component ...))"),
             items[0].span,
-        )
-    })?;
+        ));
+    };
 
     let mut id: Option<String> = None;
     let mut id_span: Option<Span> = None;
@@ -3152,8 +3289,17 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
             ));
         }
         let cond = parse_expr(source, &remaining[0])?;
-        let then_node = parse_view_node(source, &remaining[1])?;
-        let else_node = parse_view_node(source, &remaining[2])?;
+        let then_node = parse_view_node(source, &remaining[1], ctx)?;
+        let else_node = parse_view_node(source, &remaining[2], ctx)?;
+        for branch in [&then_node, &else_node] {
+            if branch.is_slot {
+                return Err(ParseError::ast(
+                    source,
+                    "(slot) must be placed inside a stack or box, not directly in (if ...)",
+                    branch.span,
+                ));
+            }
+        }
         return Ok(ViewNode {
             id,
             id_span,
@@ -3165,6 +3311,9 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
             children: vec![then_node, else_node],
             span: expr.span,
             props_insert_offset,
+            component: None,
+            instance: None,
+            is_slot: false,
         });
     }
 
@@ -3272,7 +3421,14 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
                 expr.span,
             ));
         }
-        let body = parse_view_node(source, &body_nodes[0])?;
+        let body = parse_view_node(source, &body_nodes[0], ctx)?;
+        if body.is_slot {
+            return Err(ParseError::ast(
+                source,
+                "(slot) must be placed inside a stack or box, not directly in (for ...)",
+                body.span,
+            ));
+        }
         let (key, key_span) = match for_key {
             Some((k, s)) => (Some(k), Some(s)),
             None => (None, None),
@@ -3294,12 +3450,15 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
             children: vec![body],
             span: expr.span,
             props_insert_offset,
+            component: None,
+            instance: None,
+            is_slot: false,
         });
     }
 
     let mut children = Vec::new();
     for child in &items[idx..] {
-        children.push(parse_view_node(source, child)?);
+        children.push(parse_view_node(source, child, ctx)?);
     }
 
     Ok(ViewNode {
@@ -3313,10 +3472,13 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
         children,
         span: expr.span,
         props_insert_offset,
+        component: None,
+        instance: None,
+        is_slot: false,
     })
 }
 
-fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Result<PropValue, ParseError> {
+pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Result<PropValue, ParseError> {
     if prop_name == "bind" {
         let state_name = val
             .as_symbol()

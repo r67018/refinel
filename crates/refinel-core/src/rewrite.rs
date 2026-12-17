@@ -1,6 +1,6 @@
 use crate::ast::{
-    AlignAnchor, App, LiteralValue, ParseError, PropValue, TokenCategory, ViewKind, ViewNode,
-    parse_app,
+    AlignAnchor, App, LiteralValue, ParseError, PropEntry, PropValue, TokenCategory, ViewKind,
+    ViewNode, parse_app,
 };
 use crate::document::{
     ActionSpec, EnumSpec, FnSpec, NodeSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec,
@@ -277,6 +277,7 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
                         ":id must be a string literal".to_string(),
                     ));
                 }
+                ensure_structure_editable(node, node_id)?;
                 if let Some(id_span) = node.id_span {
                     return Ok(replace_span(source, id_span, &formatted));
                 }
@@ -287,7 +288,7 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
                 ));
             }
 
-            if let Some(entry) = node.prop(prop_name) {
+            if let Some(entry) = editable_node_prop(node, prop_name) {
                 Ok(replace_span(source, entry.value_span, &formatted))
             } else {
                 Ok(insert_at(
@@ -312,7 +313,7 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
             let node = find_node(&app, node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
 
-            if let Some(entry) = node.prop(prop_name) {
+            if let Some(entry) = editable_node_prop(node, prop_name) {
                 Ok(replace_span(source, entry.value_span, &normalized_ref))
             } else {
                 Ok(insert_at(
@@ -337,7 +338,7 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
             let node = find_node(&app, node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
 
-            if let Some(entry) = node.prop(prop_name) {
+            if let Some(entry) = editable_node_prop(node, prop_name) {
                 Ok(replace_span(source, entry.value_span, &normalized_ref))
             } else {
                 Ok(insert_at(
@@ -442,6 +443,19 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
                     node_id: node_id.clone(),
                     prop: prop_name.to_string(),
                 })?;
+            if let Some(instance) = node.instance.as_deref()
+                && !span_within(entry.full_span, instance.call_span)
+            {
+                let reason = if span_within(entry.value_span, instance.call_span) {
+                    "it is a required argument of"
+                } else {
+                    "it is defined in"
+                };
+                return Err(RewriteError::InvalidOp(format!(
+                    "cannot remove ':{prop_name}' from '{node_id}' because {reason} component '{}'",
+                    instance.component
+                )));
+            }
             Ok(remove_prop_span_cleanly(source, entry.full_span))
         }
         RewriteOp::UpdateColorToken { name, light, dark } => {
@@ -834,6 +848,7 @@ fn apply_insert_node(
     let dst_loc = find_node_location(app, target_parent_id)
         .ok_or_else(|| RewriteError::NodeNotFound(target_parent_id.to_string()))?;
     let parent = dst_loc.node;
+    ensure_children_editable(parent, target_parent_id)?;
     if !matches!(
         parent.kind,
         ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box
@@ -892,6 +907,8 @@ fn apply_move_node(
             "cannot move node across different screens".to_string(),
         ));
     }
+    ensure_structure_editable(src_loc.node, node_id)?;
+    ensure_children_editable(dst_loc.node, target_parent_id)?;
 
     // Cycle guard: reject moving node into itself or any of its descendants.
     let resolved_src_id = src_loc.node.id.as_deref().unwrap_or(node_id);
@@ -1091,6 +1108,49 @@ fn reindent_node_source(raw: &str, old_col: usize, new_indent: &str) -> String {
         out.push_str(&line[strip..]);
     }
     out
+}
+
+fn span_within(inner: Span, outer: Span) -> bool {
+    inner.start >= outer.start && inner.end <= outer.end
+}
+
+/// The property entry to edit in place. On the root of a component instance,
+/// only values written at the call site are edited in place; a property that
+/// comes from the definition is overridden at the call site instead, so the
+/// change stays local to that instance.
+fn editable_node_prop<'a>(node: &'a ViewNode, prop_name: &str) -> Option<&'a PropEntry> {
+    let entry = node.prop(prop_name)?;
+    match node.instance.as_deref() {
+        Some(instance) if !span_within(entry.value_span, instance.call_span) => None,
+        _ => Some(entry),
+    }
+}
+
+fn component_locked_error(node: &ViewNode, node_id: &str) -> RewriteError {
+    let component = node
+        .component
+        .as_deref()
+        .or_else(|| node.instance.as_ref().map(|i| i.component.as_str()))
+        .unwrap_or("component");
+    RewriteError::InvalidOp(format!(
+        "node '{node_id}' is part of component '{component}'; change its structure in the component definition"
+    ))
+}
+
+/// Rejects structural edits of nodes whose source lives in a component definition.
+fn ensure_structure_editable(node: &ViewNode, node_id: &str) -> Result<(), RewriteError> {
+    if node.is_component_internal() {
+        return Err(component_locked_error(node, node_id));
+    }
+    Ok(())
+}
+
+/// Rejects inserting children into nodes whose children come from a component definition.
+fn ensure_children_editable(parent: &ViewNode, parent_id: &str) -> Result<(), RewriteError> {
+    if parent.children_locked() {
+        return Err(component_locked_error(parent, parent_id));
+    }
+    Ok(())
 }
 
 fn find_node<'a>(app: &'a App, node_id: &str) -> Option<&'a ViewNode> {
@@ -1352,6 +1412,7 @@ fn apply_set_node_prop_value(
         let PropValueSpec::Literal(LiteralValue::Str(id)) = value else {
             return Err(invalid_op(":id must be a string literal"));
         };
+        ensure_structure_editable(node, node_id)?;
         let formatted = escape_string(id);
         if let Some(id_span) = node.id_span {
             return Ok(replace_span(source, id_span, &formatted));
@@ -1364,7 +1425,7 @@ fn apply_set_node_prop_value(
     }
 
     let rendered = render_prop_value(&prop_name, value).map_err(invalid_op)?;
-    if let Some(entry) = node.prop(&prop_name) {
+    if let Some(entry) = editable_node_prop(node, &prop_name) {
         Ok(replace_span(source, entry.value_span, &rendered))
     } else {
         Ok(insert_at(
@@ -1383,6 +1444,7 @@ fn apply_replace_node_tree(
 ) -> Result<String, RewriteError> {
     let location = find_node_location(app, node_id)
         .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+    ensure_structure_editable(location.node, node_id)?;
     let rendered = render_node(node, 0).map_err(invalid_op)?;
     let base = continuation_indent_for_span(source, location.node.span);
     let snippet = reindent_node_source(&rendered, 0, &base);
@@ -1392,6 +1454,7 @@ fn apply_replace_node_tree(
 fn apply_remove_node(source: &str, app: &App, node_id: &str) -> Result<String, RewriteError> {
     let location = find_node_location(app, node_id)
         .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+    ensure_structure_editable(location.node, node_id)?;
     let Some(parent) = location.parent else {
         return Err(RewriteError::InvalidMove(
             "cannot remove the root view node".to_string(),

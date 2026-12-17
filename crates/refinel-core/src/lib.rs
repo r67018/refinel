@@ -1,5 +1,6 @@
 pub mod animation;
 pub mod ast;
+pub mod component;
 pub mod document;
 pub mod icons;
 pub mod printer;
@@ -17,7 +18,8 @@ pub use animation::{
     format_decimal, format_keyframes, parse_keyframes,
 };
 pub use ast::{
-    AlignAnchor, App, AxisAlign, BUILTIN_PURE_FUNCTIONS, EnumDecl, EnumVariant, FnDecl, FnParam,
+    AlignAnchor, App, AxisAlign, BUILTIN_PURE_FUNCTIONS, ComponentArg, ComponentDecl,
+    ComponentInstance, ComponentParam, ComponentParamKind, EnumDecl, EnumVariant, FnDecl, FnParam,
     ForLoop, FunctionScope, ParseError, RecordDecl, RecordField, TextWrap, TickDecl,
     collect_animation_trigger_targets, is_builtin_pure_fn, parse_animation_trigger_keyword,
     parse_app, screen_has_animation_trigger, view_has_animation_trigger,

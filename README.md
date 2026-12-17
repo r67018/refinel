@@ -188,6 +188,38 @@ Declarative triggers replay an animated node from a button press or text-field s
 (button :id "press_btn" :label "Press")
 ```
 
+## Components
+
+Define reusable, stateless components at the top level of the app with `(component <Name> [<param> <Type> ...] (view <node>))`. Names start with an uppercase letter. A parameter type is a value type such as `:string`, `:int`, `(list :string)`, or a record, or one of `:color`, `:space`, `:radius`, and `:action`. Put one `(slot)` in the body to receive child nodes from the call site.
+
+```lisp
+(component Card [title :string accent :color on-open :action]
+  (view
+    (vstack :id "root" :gap :space/sm :padding :space/md :bg :color/surface
+      (text :id "title" :value title :color accent)
+      (slot)
+      (button :id "open" :label "Open" :on-tap (call on-open)))))
+
+(Card :id "profile" :title "Ryosei" :accent :color/primary :on-open (call open)
+  (text :id "bio" :value (str count)))
+```
+
+Every instance needs an `:id` and all arguments. Besides its parameters, an instance accepts any built-in property of the component's root node, such as `:width`, `:bg`, `:padding`, or `:on-tap`. These apply to that instance only and replace the same property in the definition, so a base component can be reused with small differences:
+
+```lisp
+(component Button [label :string on-press :action]
+  (view
+    (button :id "root" :label label :bg :color/primary :color :color/on-accent :radius :radius/md
+            :on-tap (call on-press))))
+
+(Button :id "save" :label "Save" :on-press (call save) :width 200)
+(Button :id "delete" :label "Delete" :on-press (call delete) :bg :color/danger)
+```
+
+When a parameter and a property share a name, the parameter wins. Value parameters can be used anywhere an expression is allowed. `:color`, `:space`, and `:radius` parameters accept a token or a literal and can only be used directly as a property value. A callback is called as `(call <param>)` without arguments; the call site supplies the action and its arguments. Component bodies only see their own parameters, so screen state and actions must be passed in.
+
+Instances are expanded while parsing, so the runtime, Studio, and all five compiled targets render plain nodes. Nodes inside an instance get the id `<instance-id>/<inner-id>`, the body's root node takes the instance id, and `:animate-on` references inside the body follow the same naming. In Studio, editing a property of an instance's root node writes it to the call site, so the change stays with that instance, and resetting it brings back the definition's value. On nodes inside an instance, editing a property that came from an argument updates the call site, while other properties update the component definition. The structure inside an instance is edited in the definition.
+
 ## MCP Tools
 
 AI editing tools read and write a structured JSON document instead of raw `.rfl` source. The server validates every edit and renders canonical S-expressions for only the changed nodes or declarations, so brackets, escaping, and indentation are never authored by the model. Edit tools return only `ok`, `revision`, and `changed_nodes`; `apply_edits` batches multiple edit tool calls atomically. Legacy `sexpr` fields on `replace_screen` and `propose_variants` remain accepted for older MCP clients.
