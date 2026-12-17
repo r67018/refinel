@@ -61,6 +61,7 @@ Key GPUI Studio capabilities:
 - Search and place from the bundled Lucide icon catalog (1,848 icons with Japanese keyword search) and design motion in the 動き tab: start from a preset, convert it into editable keyframes, drag the easing curve, tune timing and loop, and replay or pause the live preview
 - Edit typography and colors live at 60fps across preset and custom OS fonts, weights, sizes, abstract `:icon/*` icons, and theme tokens showing active `Light`/`Dark` mode and affected usage count
 - Set text wrapping per text element from the Inspector or with `:wrap` (`:wrap`, `:nowrap`, or `:ellipsis`); Studio, live runtimes, and all compiled targets honor the setting
+- Size elements relative to their parent with percentage `:width` / `:height` values such as `50%`; Studio's Inspector provides a points/percentage unit switch with a live slider, and live runtimes plus all compiled targets honor the setting
 - Edit layouts visually: drag on-canvas container `:padding` and `:gap` handles, toggle `vstack` and `hstack` axes, and drag-and-drop nodes to reorder or move across stacks with safety checks
 - Stream live `PreviewPatch` updates at 60fps to connected iOS and Android devices while holding a drag lock that defers concurrent AI edits until release
 - Keep the In-App AI Chat panel open in the right-hand sidebar, where Inspector editing and chat share tabs, or switch it to a floating popover; apply natural-language design edits, generate comparison variants, verify, or compile directly on the shared `DevSession` and unified `Cmd+Z` / `Cmd+Shift+Z` Undo/Redo stack
@@ -148,6 +149,17 @@ Declare `http/get`, `http/post`, or `http/post-json` to call HTTP from actions. 
 `http/get` takes a URL and optional request headers. `http/post` takes a URL, a body, and optional request headers, and sends the body as `text/plain; charset=utf-8`. `http/post-json` takes a URL, a JSON string, and optional request headers, and sends the body as `application/json`. A `Content-Type` entry in the request headers overrides the default. The JSON string is not validated or encoded by the capability.
 
 HTTP capabilities are available on `swiftui`, `web`, `compose`, and `winui3`; `gtk4` currently rejects them. Android apps need the `android.permission.INTERNET` permission in their manifest. Live preview sends HTTP from the dev server rather than from connected mobile runtimes.
+
+## Percentage Sizing
+
+Use a percentage value from `0%` to `100%` on `:width` or `:height` to size an element relative to its parent's content area on that axis. Plain numbers remain absolute points, and `:fill` still fills the parent on that axis.
+
+```lisp
+(vstack :id "root"
+  (box :id "card" :width 50% :height 25%))
+```
+
+Studio's Inspector switches size units between points and percentages and shows a percentage slider and input. Named styles can also define percentage `:width` and `:height`. Percentages are valid only for `:width` and `:height`; other numeric properties reject them.
 
 ## Animations
 

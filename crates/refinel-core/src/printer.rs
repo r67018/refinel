@@ -559,6 +559,7 @@ pub fn render_prop_value(prop_name: &str, value: &PropValueSpec) -> Result<Strin
             LiteralValue::Str(s) => Ok(escape_string(s)),
             LiteralValue::Int(i) => Ok(i.to_string()),
             LiteralValue::Float(f) => Ok(render_float(*f)),
+            LiteralValue::Percent(f) => Ok(format!("{}%", format_number(*f))),
             LiteralValue::Bool(b) => Ok(b.to_string()),
             LiteralValue::Keyword(k) => {
                 let kw = validate_keyword(k, "keyword value")?;

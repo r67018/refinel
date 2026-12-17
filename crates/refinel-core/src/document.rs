@@ -8,6 +8,7 @@ use crate::ast::{
     ActionDecl, App, EnumDecl, Expr, FnDecl, Pattern, PayloadPattern, PropValue, RecordDecl,
     Screen, StateDecl, Stmt, StyleDef, Tokens, ValueType, ViewNode,
 };
+use crate::sexpr::format_number;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -1442,6 +1443,9 @@ impl PropValueSpec {
                 }
                 crate::ast::LiteralValue::Int(i) => Value::Number((*i).into()),
                 crate::ast::LiteralValue::Float(f) => number_value(*f),
+                crate::ast::LiteralValue::Percent(f) => {
+                    Value::String(format!("{}%", format_number(*f)))
+                }
                 crate::ast::LiteralValue::Bool(b) => Value::Bool(*b),
                 crate::ast::LiteralValue::Keyword(k) => {
                     let trimmed = k.trim_start_matches(':');
@@ -1485,6 +1489,14 @@ impl PropValueSpec {
     pub fn from_json_value(value: &Value) -> Result<Self, String> {
         match value {
             Value::String(raw) => {
+                if let Some(number) = raw.strip_suffix('%')
+                    && let Ok(value) = number.trim().parse::<f64>()
+                    && value.is_finite()
+                {
+                    return Ok(PropValueSpec::Literal(crate::ast::LiteralValue::Percent(
+                        value,
+                    )));
+                }
                 if let Some(kw) = raw.strip_prefix(':') {
                     if kw.is_empty() {
                         return Err("keyword value cannot be empty".to_string());

@@ -1021,3 +1021,22 @@ fn compiles_declarative_animation_triggers_in_compose() {
     assert!(screen.contains("__refinelAnimTicks[\"result\"] = (__refinelAnimTicks[\"result\"] ?: 0) + 1"));
     assert!(screen.contains("KeyboardActions(onDone ="));
 }
+
+#[test]
+fn compile_compose_emits_fractional_fill_for_percent_sizes() {
+    let source = r##"
+(app PercentComposeApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "half" :width 50% :height 25%)))))
+"##;
+    let app = parse_app(source).expect("parse percent app");
+    let bundle = compile_compose(&app).expect("compile_compose succeeds");
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(
+        screen.contains(".fillMaxWidth(0.5f).fillMaxHeight(0.25f)"),
+        "compose percent modifiers missing:\n{screen}"
+    );
+    assert!(!screen.contains(":width 50%"));
+}

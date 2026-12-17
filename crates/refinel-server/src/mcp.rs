@@ -1415,7 +1415,12 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
         let is_legacy_literal = obj
             .get("type")
             .and_then(Value::as_str)
-            .is_some_and(|kind| matches!(kind, "str" | "int" | "float" | "bool" | "keyword"));
+            .is_some_and(|kind| {
+                matches!(
+                    kind,
+                    "str" | "int" | "float" | "percent" | "bool" | "keyword"
+                )
+            });
         if is_legacy_literal {
             let lit: LiteralValue = serde_json::from_value(val.clone())
                 .map_err(|e| format!("invalid LiteralValue object: {e}"))?;
@@ -1455,6 +1460,17 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
             })
         }
         Value::String(s) => {
+            if matches!(prop.as_str(), "width" | "height")
+                && let Some(number) = s.trim().strip_suffix('%')
+                && let Ok(value) = number.trim().parse::<f64>()
+                && value.is_finite()
+            {
+                return Ok(RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop,
+                    value: LiteralValue::Percent(value),
+                });
+            }
             if prop == "bind" {
                 return Ok(RewriteOp::SetNodePropValue {
                     node_id,

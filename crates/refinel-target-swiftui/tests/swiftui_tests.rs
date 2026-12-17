@@ -1190,3 +1190,32 @@ fn compile_swiftui_declarative_animation_triggers_and_typecheck() {
 
     swiftc_typecheck_bundle(&bundle.files, "animate_triggers");
 }
+
+#[test]
+fn compile_swiftui_emits_percent_size_modifier_and_helper() {
+    let source = r##"
+(app PercentSwiftApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "half" :width 50% :height 25%)
+        (box :id "fixed_mixed" :width 120 :height 40%)))))
+"##;
+    let app = parse_app(source).expect("parse percent app");
+    let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
+    let home = &bundle.files["HomeView.swift"];
+    assert!(
+        home.contains(".refinelPercentSize(widthPercent: 50, heightPercent: 25)"),
+        "percent helper call missing:\n{home}"
+    );
+    assert!(
+        home.contains(".frame(width: 120)") && home.contains(".refinelPercentSize(widthPercent: nil, heightPercent: 40)"),
+        "mixed fixed/percent frame missing:\n{home}"
+    );
+    assert!(!home.contains("width: 50"));
+    assert!(!home.contains("height: 25"));
+    let layout = &bundle.files["RefinelLayout.swift"];
+    assert!(layout.contains("struct RefinelPercentSizeModifier"));
+    assert!(layout.contains("struct RefinelProvideParentSizeModifier"));
+    swiftc_typecheck_bundle(&bundle.files, "percent_sizes");
+}

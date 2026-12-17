@@ -913,6 +913,20 @@ impl<'a> Verifier<'a> {
                             );
                         }
                     }
+                    PropValue::Literal(LiteralValue::Percent(p)) => {
+                        let allowed = matches!(prop.name.as_str(), "width" | "height");
+                        let valid = allowed && p.is_finite() && (0.0..=100.0).contains(p);
+                        if !valid {
+                            self.error(
+                                "invalid_style_value",
+                                format!(
+                                    "property ':{}' in style ':style/{}' must be a percentage from 0% to 100% for width or height",
+                                    prop.name, style.name
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
                     PropValue::TokenRef {
                         category,
                         name,
@@ -5012,7 +5026,7 @@ impl<'a> Verifier<'a> {
                 "invalid_prop_value",
                 if allow_fill {
                     format!(
-                        "property ':{}' must be a number, :{}/* token, or :fill",
+                        "property ':{}' must be a number, a percentage from 0% to 100%, :{}/* token, or :fill",
                         prop.name,
                         expected_cat.as_str()
                     )
@@ -5021,6 +5035,27 @@ impl<'a> Verifier<'a> {
                         "property ':{}' must be a number or :{}/* token",
                         prop.name,
                         expected_cat.as_str()
+                    )
+                },
+                prop.value_span,
+            );
+            return;
+        }
+        if let PropValue::Literal(LiteralValue::Percent(p)) = &prop.value {
+            if allow_fill && p.is_finite() && (0.0..=100.0).contains(p) {
+                return;
+            }
+            self.error(
+                "invalid_prop_value",
+                if allow_fill {
+                    format!(
+                        "property ':{}' must be a percentage from 0% to 100%, got {}%",
+                        prop.name, p
+                    )
+                } else {
+                    format!(
+                        "property ':{}' does not accept a percentage value",
+                        prop.name
                     )
                 },
                 prop.value_span,
@@ -5121,11 +5156,19 @@ impl<'a> Verifier<'a> {
                 _ => {
                 self.error(
                     "invalid_prop_value",
-                    format!(
-                        "property ':{}' must be a number or :{}/* token",
-                        prop.name,
-                        expected_cat.as_str()
-                    ),
+                    if allow_fill {
+                        format!(
+                            "property ':{}' must be a number, a percentage from 0% to 100%, :{}/* token, or :fill",
+                            prop.name,
+                            expected_cat.as_str()
+                        )
+                    } else {
+                        format!(
+                            "property ':{}' must be a number or :{}/* token",
+                            prop.name,
+                            expected_cat.as_str()
+                        )
+                    },
                     prop.value_span,
                 );
             }

@@ -2017,6 +2017,7 @@ fn render_node_inner(
                 .text_color(fg);
             if !is_root
                 && number_val(props.get("width")).is_none()
+                && percent_val(props.get("width")).is_none()
                 && !is_fill_val(props.get("width"))
             {
                 d = d.max_w_full().min_w_0();
@@ -2024,7 +2025,11 @@ fn render_node_inner(
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
             d = apply_border(d, &props, theme);
-            if inline_edit.is_some() && !is_root && number_val(props.get("width")).is_none() {
+            if inline_edit.is_some()
+                && !is_root
+                && number_val(props.get("width")).is_none()
+                && percent_val(props.get("width")).is_none()
+            {
                 d = d.min_w(px((size_pt * 2.5).max(64.0)));
             }
             d = wrap_interactive(d);
@@ -2113,9 +2118,13 @@ fn render_node_inner(
             let is_icon_only = icon_name.is_some() && !has_label;
             let has_explicit_size = !is_root
                 && (props.get("width").is_some_and(|v| {
-                    number_val(Some(v)).is_some() || is_fill_val(Some(v))
+                    number_val(Some(v)).is_some()
+                        || percent_val(Some(v)).is_some()
+                        || is_fill_val(Some(v))
                 }) || props.get("height").is_some_and(|v| {
-                    number_val(Some(v)).is_some() || is_fill_val(Some(v))
+                    number_val(Some(v)).is_some()
+                        || percent_val(Some(v)).is_some()
+                        || is_fill_val(Some(v))
                 }));
             let (pad_x, pad_y) = match number_val(props.get("padding")) {
                 Some(p) => (p, p),
@@ -2159,6 +2168,8 @@ fn render_node_inner(
             } else {
                 let explicit_w = number_val(props.get("width"));
                 let explicit_h = number_val(props.get("height"));
+                let width_percent = percent_val(props.get("width"));
+                let height_percent = percent_val(props.get("height"));
                 let width_fill = is_fill_val(props.get("width"));
                 let height_fill = is_fill_val(props.get("height"));
                 if width_fill {
@@ -2167,6 +2178,8 @@ fn render_node_inner(
                     } else {
                         d = d.w_full().min_w_0();
                     }
+                } else if let Some(pct) = width_percent {
+                    d = d.w(relative(pct / 100.0)).min_w_0();
                 } else if let Some(w) = explicit_w {
                     d = d.w(px(w));
                 }
@@ -2176,6 +2189,8 @@ fn render_node_inner(
                     } else {
                         d = d.flex_1().min_h_0();
                     }
+                } else if let Some(pct) = height_percent {
+                    d = d.h(relative(pct / 100.0)).min_h_0();
                 } else if let Some(h) = explicit_h {
                     d = d.h(px(h));
                 }
@@ -2187,15 +2202,19 @@ fn render_node_inner(
                 if !main_axis_fill
                     && should_prevent_flex_shrink(
                         "button",
-                        explicit_w.is_some(),
-                        explicit_h.is_some(),
+                        explicit_w.is_some() || width_percent.is_some(),
+                        explicit_h.is_some() || height_percent.is_some(),
                         parent_is_hstack,
                     )
                 {
                     d = d.flex_shrink_0();
                 }
             }
-            if inline_edit.is_some() && !is_root && number_val(props.get("width")).is_none() {
+            if inline_edit.is_some()
+                && !is_root
+                && number_val(props.get("width")).is_none()
+                && percent_val(props.get("width")).is_none()
+            {
                 d = d.min_w(px((size_pt * 2.5).max(64.0)));
             }
 
@@ -2267,9 +2286,10 @@ fn render_node_inner(
             let input_key = format!("tf:{}:{}", opts.scope_id, node.id);
 
             let explicit_width = number_val(props.get("width"));
+            let width_percent = percent_val(props.get("width"));
             let width_fill = is_fill_val(props.get("width"));
             let height_fill = is_fill_val(props.get("height"));
-            let has_explicit_width = explicit_width.is_some() || width_fill;
+            let has_explicit_width = explicit_width.is_some() || width_percent.is_some() || width_fill;
             let ideal_content_w = default_text_field_content_width(&placeholder, size_pt, pad_x);
 
             let mut d = div()
@@ -2288,12 +2308,15 @@ fn render_node_inner(
                 d = d.w_full().min_h_full().flex_shrink_0();
             } else {
                 let explicit_h = number_val(props.get("height"));
+                let height_percent = percent_val(props.get("height"));
                 if width_fill {
                     if parent_is_hstack {
                         d = d.flex_1().min_w_0();
                     } else {
                         d = d.w_full().max_w_full();
                     }
+                } else if let Some(pct) = width_percent {
+                    d = d.w(relative(pct / 100.0)).min_w_0();
                 } else if let Some(w) = explicit_width {
                     d = d.w(px(w));
                 } else if parent_is_hstack {
@@ -2307,6 +2330,8 @@ fn render_node_inner(
                     } else {
                         d = d.flex_1().min_h_0();
                     }
+                } else if let Some(pct) = height_percent {
+                    d = d.h(relative(pct / 100.0)).min_h_0();
                 } else if let Some(h) = explicit_h {
                     d = d.h(px(h));
                 }
@@ -2318,8 +2343,10 @@ fn render_node_inner(
                 if !main_axis_fill
                     && should_prevent_flex_shrink(
                         "text-field",
-                        explicit_width.is_some(),
-                        explicit_h.is_some(),
+                        explicit_width.is_some()
+                            || width_percent.is_some()
+                            || width_fill,
+                        explicit_h.is_some() || height_percent.is_some() || height_fill,
                         parent_is_hstack,
                     )
                 {
@@ -2480,7 +2507,9 @@ pub fn collect_text_field_specs(
         };
         let radius = number_val(props.get("radius")).unwrap_or(0.0);
         let explicit_width = number_val(props.get("width"));
-        let has_explicit_width = explicit_width.is_some() || is_fill_val(props.get("width"));
+        let has_explicit_width = explicit_width.is_some()
+            || percent_val(props.get("width")).is_some()
+            || is_fill_val(props.get("width"));
         let intrinsic_content_width = (!has_explicit_width)
             .then(|| default_text_field_content_width(&placeholder, size_pt, pad_x));
         out.push(TextFieldSyncSpec {
@@ -2678,6 +2707,8 @@ fn apply_size_and_bg(
     } else {
         let explicit_w = number_val(props.get("width"));
         let explicit_h = number_val(props.get("height"));
+        let width_percent = percent_val(props.get("width"));
+        let height_percent = percent_val(props.get("height"));
         let width_fill = is_fill_val(props.get("width"));
         let height_fill = is_fill_val(props.get("height"));
         if width_fill {
@@ -2686,6 +2717,8 @@ fn apply_size_and_bg(
             } else {
                 d = d.w_full().min_w_0();
             }
+        } else if let Some(pct) = width_percent {
+            d = d.w(relative(pct / 100.0)).min_w_0();
         } else if let Some(w) = explicit_w {
             d = d.w(px(w));
         }
@@ -2695,6 +2728,8 @@ fn apply_size_and_bg(
             } else {
                 d = d.flex_1().min_h_0();
             }
+        } else if let Some(pct) = height_percent {
+            d = d.h(relative(pct / 100.0)).min_h_0();
         } else if let Some(h) = explicit_h {
             d = d.h(px(h));
         }
@@ -2706,8 +2741,8 @@ fn apply_size_and_bg(
         if !main_axis_fill
             && should_prevent_flex_shrink(
                 kind,
-                explicit_w.is_some(),
-                explicit_h.is_some(),
+                explicit_w.is_some() || width_percent.is_some(),
+                explicit_h.is_some() || height_percent.is_some(),
                 parent_is_hstack,
             )
         {
@@ -2926,6 +2961,7 @@ pub fn string_val(val: Option<&ResolvedPropValue>) -> Option<String> {
     match val? {
         ResolvedPropValue::String { value } => Some(value.clone()),
         ResolvedPropValue::Number { value } => Some(format!("{value}")),
+        ResolvedPropValue::Percent { value } => Some(format!("{value}%")),
         ResolvedPropValue::Bool { value } => {
             Some(if *value { "true" } else { "false" }.to_string())
         }
@@ -2939,6 +2975,13 @@ pub fn string_val(val: Option<&ResolvedPropValue>) -> Option<String> {
 pub fn number_val(val: Option<&ResolvedPropValue>) -> Option<f32> {
     match val? {
         ResolvedPropValue::Number { value } => Some(*value as f32),
+        _ => None,
+    }
+}
+
+pub fn percent_val(val: Option<&ResolvedPropValue>) -> Option<f32> {
+    match val? {
+        ResolvedPropValue::Percent { value } => Some(*value as f32),
         _ => None,
     }
 }

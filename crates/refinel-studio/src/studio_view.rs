@@ -1986,6 +1986,59 @@ impl StudioView {
         }
     }
 
+    fn is_redundant_literal_percent(&self, node_id: &str, prop: &str, clamped: f64) -> bool {
+        match self.client.committed_node_prop(node_id, prop) {
+            Some(existing) => {
+                matches!(existing.provenance, PropProvenance::Literal { .. })
+                    && matches!(existing.value, ResolvedPropValue::Percent { value } if (value - clamped).abs() < 1e-6)
+            }
+            None => false,
+        }
+    }
+
+    fn prop_input_is_percent(&self, node_id: &str, prop: &str) -> bool {
+        if let Some(style_name) = node_id.strip_prefix("@style/") {
+            if let Some(existing) = self
+                .client
+                .live_style_overrides
+                .get(style_name)
+                .and_then(|props| props.get(prop))
+            {
+                return matches!(existing, ResolvedPropValue::Percent { .. });
+            }
+            if self.client.source_code.trim().is_empty() {
+                return false;
+            }
+            return refinel_core::parse_app(&self.client.source_code)
+                .ok()
+                .and_then(|app| {
+                    app.styles
+                        .into_iter()
+                        .find(|style| style.name == style_name)
+                        .and_then(|style| style.props.into_iter().find(|p| p.name == prop))
+                })
+                .is_some_and(|p| {
+                    matches!(
+                        p.value,
+                        refinel_core::ast::PropValue::Literal(
+                            refinel_core::ast::LiteralValue::Percent(_)
+                        )
+                    )
+                });
+        }
+        let edit_id = self.client.resolve_editable_node_id(node_id);
+        if self
+            .client
+            .live_node_prop_override(&edit_id, None, prop)
+            .is_some_and(|value| matches!(value, ResolvedPropValue::Percent { .. }))
+        {
+            return true;
+        }
+        self.client
+            .committed_node_prop(&edit_id, prop)
+            .is_some_and(|p| matches!(p.value, ResolvedPropValue::Percent { .. }))
+    }
+
     fn is_redundant_keyframes(&self, edit_id: &str, encoded: &str) -> bool {
         self.client
             .committed_node_prop(edit_id, "keyframes")
@@ -2018,19 +2071,35 @@ impl StudioView {
         Some((edit_id, format_keyframes(&keyframes)))
     }
 
-    fn parse_clamped_inspector_number(prop: &str, raw: &str) -> Option<(f64, LiteralValue)> {
+    fn parse_clamped_inspector_number(
+        prop: &str,
+        raw: &str,
+        percent_mode: bool,
+    ) -> Option<(f64, LiteralValue)> {
         let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed == "-"
-            || trimmed == "."
-            || trimmed == "-."
-            || trimmed.ends_with('.')
+        let (body, explicit_percent) = match trimmed.strip_suffix('%') {
+            Some(rest) => (rest.trim(), true),
+            None => (trimmed, false),
+        };
+        if body.is_empty()
+            || body == "-"
+            || body == "."
+            || body == "-."
+            || body.ends_with('.')
         {
             return None;
         }
-        let parsed = trimmed.parse::<f64>().ok()?;
+        let parsed = body.parse::<f64>().ok()?;
         if !parsed.is_finite() {
             return None;
+        }
+        let is_percent = explicit_percent || (percent_mode && matches!(prop, "width" | "height"));
+        if is_percent {
+            if !matches!(prop, "width" | "height") {
+                return None;
+            }
+            let clamped = parsed.clamp(0.0, 100.0);
+            return Some((clamped, LiteralValue::Percent(clamped)));
         }
         let (lo, hi) = match prop {
             "size" => (1.0, 240.0),
@@ -2205,16 +2274,25 @@ impl StudioView {
                 } else if let Some(rest) = key.strip_prefix("num:")
                     && let Some((nid, prop)) = rest.rsplit_once(':')
                 {
-                    if let Some((clamped, lit)) = Self::parse_clamped_inspector_number(prop, val) {
-                        self.client.set_live_node_override(
-                            nid,
-                            prop,
-                            ResolvedPropValue::Number { value: clamped },
-                        );
+                    let percent_mode = self.prop_input_is_percent(nid, prop);
+                    if let Some((clamped, lit)) =
+                        Self::parse_clamped_inspector_number(prop, val, percent_mode)
+                    {
+                        let live_value = if matches!(lit, LiteralValue::Percent(_)) {
+                            ResolvedPropValue::Percent { value: clamped }
+                        } else {
+                            ResolvedPropValue::Number { value: clamped }
+                        };
+                        self.client.set_live_node_override(nid, prop, live_value);
                         if let Some(patch) = self.client.take_throttled_preview_patch() {
                             self.backend.send(patch);
                         }
-                        if self.is_redundant_literal_number(nid, prop, clamped) {
+                        let redundant = if matches!(lit, LiteralValue::Percent(_)) {
+                            self.is_redundant_literal_percent(nid, prop, clamped)
+                        } else {
+                            self.is_redundant_literal_number(nid, prop, clamped)
+                        };
+                        if redundant {
                             self.client.cancel_debounced_commit(key);
                         } else {
                             self.client.schedule_debounced_commit(
@@ -2372,14 +2450,24 @@ impl StudioView {
                     }
                 } else if let Some(rest) = key.strip_prefix("num:")
                     && let Some((nid, prop)) = rest.rsplit_once(':')
-                    && let Some((clamped, lit)) = Self::parse_clamped_inspector_number(prop, val)
-                    && !self.is_redundant_literal_number(nid, prop, clamped)
                 {
-                    self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
-                        node_id: nid.to_string(),
-                        prop: prop.to_string(),
-                        value: lit,
-                    }]);
+                    let percent_mode = self.prop_input_is_percent(nid, prop);
+                    if let Some((clamped, lit)) =
+                        Self::parse_clamped_inspector_number(prop, val, percent_mode)
+                    {
+                        let redundant = if matches!(lit, LiteralValue::Percent(_)) {
+                            self.is_redundant_literal_percent(nid, prop, clamped)
+                        } else {
+                            self.is_redundant_literal_number(nid, prop, clamped)
+                        };
+                        if !redundant {
+                            self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
+                                node_id: nid.to_string(),
+                                prop: prop.to_string(),
+                                value: lit,
+                            }]);
+                        }
+                    }
                 } else if let Some((nid, kf_index, channel)) = parse_keyframe_input_key(key) {
                     let edit_id = self.client.resolve_editable_node_id(&nid);
                     let draft_key = format!("motion_kf:{edit_id}");
@@ -2456,13 +2544,15 @@ impl StudioView {
                 prop,
                 min,
                 max,
+                percent,
             } => {
                 let val = (min + frac * (max - min)).round().clamp(*min, *max);
-                self.client.set_live_node_override(
-                    node_id,
-                    prop,
-                    ResolvedPropValue::Number { value: val },
-                );
+                let live_value = if *percent {
+                    ResolvedPropValue::Percent { value: val }
+                } else {
+                    ResolvedPropValue::Number { value: val }
+                };
+                self.client.set_live_node_override(node_id, prop, live_value);
                 if let Some(patch) = self.client.take_throttled_preview_patch() {
                     self.backend.send(patch);
                 }
@@ -2526,11 +2616,21 @@ impl StudioView {
                     value: LiteralValue::Keyword(steps[idx].keyword().to_string()),
                 }]
             }
-            SliderTarget::NodeNumber { node_id, prop, .. } => {
+            SliderTarget::NodeNumber {
+                node_id,
+                prop,
+                percent,
+                ..
+            } => {
+                let value = if percent {
+                    LiteralValue::Percent(final_value.clamp(0.0, 100.0))
+                } else {
+                    LiteralValue::Int(final_value.round() as i64)
+                };
                 vec![RewriteOp::SetNodePropLiteral {
                     node_id,
                     prop,
-                    value: LiteralValue::Int(final_value.round() as i64),
+                    value,
                 }]
             }
             SliderTarget::TokenNumber {

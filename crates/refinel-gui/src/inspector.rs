@@ -929,7 +929,7 @@ fn render_literal_editor(
                     out,
                 );
             }
-            ResolvedPropValue::Number { .. } => render_numeric_editor(
+            ResolvedPropValue::Number { .. } | ResolvedPropValue::Percent { .. } => render_numeric_editor(
                 ui,
                 &node.id,
                 prop,

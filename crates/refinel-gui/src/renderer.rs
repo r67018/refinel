@@ -505,8 +505,16 @@ fn apply_explicit_size(
     avail: Vec2,
     is_root: bool,
 ) -> Vec2 {
-    let w = number_val(props.get("width")).unwrap_or(intrinsic.x);
-    let h = number_val(props.get("height")).unwrap_or(intrinsic.y);
+    let percent = |prop: &str| match props.get(prop) {
+        Some(ResolvedPropValue::Percent { value }) => Some(*value as f32 / 100.0),
+        _ => None,
+    };
+    let w = number_val(props.get("width"))
+        .or_else(|| percent("width").map(|p| avail.x * p))
+        .unwrap_or(intrinsic.x);
+    let h = number_val(props.get("height"))
+        .or_else(|| percent("height").map(|p| avail.y * p))
+        .unwrap_or(intrinsic.y);
     let base = if is_root {
         vec2(avail.x.max(w), avail.y.max(h))
     } else {
@@ -901,6 +909,7 @@ fn string_val(val: Option<&ResolvedPropValue>) -> Option<String> {
     match val? {
         ResolvedPropValue::String { value } => Some(value.clone()),
         ResolvedPropValue::Number { value } => Some(format!("{value}")),
+        ResolvedPropValue::Percent { value } => Some(format!("{value}%")),
         ResolvedPropValue::Bool { value } => Some(if *value { "true" } else { "false" }.to_string()),
         ResolvedPropValue::Keyword { value } => Some(value.clone()),
         ResolvedPropValue::StateBind { value, .. } => Some(value.clone()),

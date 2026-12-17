@@ -5780,3 +5780,137 @@ fn structured_document_supports_animate_statement_and_new_props() {
     let reparsed = parse_app(&updated).expect("parse updated animation app");
     assert_eq!(DocumentSpec::from_app(&reparsed), document);
 }
+
+#[test]
+fn percentage_size_props_parse_verify_render_rewrite_and_resolve() {
+    use refinel_core::ast::PropEntry;
+    use refinel_core::document::{DocumentSpec, PropValueSpec};
+    use refinel_core::printer::render_prop_value;
+
+    let source = r##"(app PercentSizeApp
+  (styles
+    (style :half :width 50% :height 25%))
+  (screen Home
+    (view
+      (vstack :id "root" :width 100% :height 100%
+        (box :id "half" :style :style/half :width 50%)
+        (box :id "tall" :height 33.5%)))))
+"##;
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+    let app = parse_app(source).expect("parse percent app");
+    let half = app.screens[0].view.find_by_id("half").expect("half node");
+    assert_eq!(half.prop("width").and_then(PropEntry::percent), Some(50.0));
+    let tall = app.screens[0].view.find_by_id("tall").expect("tall node");
+    assert_eq!(tall.prop("height").and_then(PropEntry::percent), Some(33.5));
+
+    // Runtime resolves percentage literals to a dedicated wire value.
+    let runtime = Runtime::new(app.clone()).expect("runtime");
+    let tree = runtime.tree();
+    let tall = tree.find_by_id("tall").expect("tall");
+    assert_eq!(
+        tall.props
+            .iter()
+            .find(|p| p.name == "height")
+            .map(|p| p.value.clone()),
+        Some(ResolvedPropValue::Percent { value: 33.5 })
+    );
+
+    // Printer and structured JSON document render percentages as `NN%`.
+    let literal = PropValueSpec::Literal(LiteralValue::Percent(50.0));
+    assert_eq!(
+        render_prop_value("width", &literal).expect("render percent literal"),
+        "50%"
+    );
+    let document = DocumentSpec::from_app(&app);
+    let screen_json = serde_json::to_value(&document.screens[0]).expect("screen json");
+    assert_eq!(
+        screen_json["view"]["children"][0]["props"]["width"],
+        json!("50%")
+    );
+    assert_eq!(
+        screen_json["view"]["children"][1]["props"]["height"],
+        json!("33.5%")
+    );
+
+    // Rewrites insert and update percentage literals while preserving verification.
+    let (inserted, _) = apply_and_verify(
+        source,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "tall".to_string(),
+            prop: "width".to_string(),
+            value: LiteralValue::Percent(75.0),
+        }],
+    )
+    .expect("insert percent width");
+    assert!(inserted.contains(":width 75%"));
+    let (updated, updated_app) = apply_and_verify(
+        &inserted,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "half".to_string(),
+            prop: "width".to_string(),
+            value: LiteralValue::Percent(40.5),
+        }],
+    )
+    .expect("update percent width");
+    assert!(updated.contains(":width 40.5%"));
+    assert_eq!(
+        updated_app.screens[0]
+            .view
+            .find_by_id("half")
+            .unwrap()
+            .prop("width")
+            .and_then(PropEntry::percent),
+        Some(40.5)
+    );
+
+    // Percentages are limited to 0%..=100% and only valid for width/height.
+    for bad in ["-1%", "101%"] {
+        let bad_source = source.replace(":width 50%", &format!(":width {bad}"));
+        let report = verify_source(&bad_source);
+        assert!(
+            !report.valid,
+            "expected invalid percentage {bad} to be rejected"
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "invalid_prop_value")
+        );
+    }
+    let malformed = source.replace(":width 50%", ":width 50.5.5%");
+    assert!(
+        parse_app(&malformed).is_err(),
+        "malformed percentage should fail parsing"
+    );
+    let padding = source.replace(":width 50%", ":padding 50%");
+    assert!(
+        !verify_source(&padding).valid,
+        "percent padding must be rejected"
+    );
+    let font_size = source.replace(":height 33.5%", ":size 50%");
+    assert!(
+        !verify_source(&font_size).valid,
+        "percent size must be rejected"
+    );
+    let text_size = r##"(app PercentSizeText
+  (screen Home
+    (view
+      (vstack :id "root" (text :id "label" :value "Hi" :size 50%)))))
+"##;
+    assert!(
+        verify_source(text_size)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value"),
+        "percent text size must be rejected"
+    );
+    let bad_style = source.replace(":width 50% :height 25%", ":width 150%");
+    assert!(
+        verify_source(&bad_style)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_style_value")
+    );
+}
