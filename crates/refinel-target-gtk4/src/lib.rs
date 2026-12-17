@@ -426,6 +426,12 @@ fn emit_node_css(
             }
         }
         ViewKind::If | ViewKind::For => {}
+        ViewKind::Component => {
+            return Err(CompileError::Internal(format!(
+                "unresolved component '{}' in gtk4 stylesheet generation",
+                node.tag_name()
+            )));
+        }
     }
 
     if !matches!(node.kind, ViewKind::If | ViewKind::For)
@@ -1970,6 +1976,12 @@ fn emit_gtk_widget(
             });
             var
         }
+        ViewKind::Component => {
+            return Err(CompileError::Internal(format!(
+                "unresolved component '{}' in gtk4 widget codegen",
+                node.tag_name()
+            )));
+        }
     };
 
     if ctx.uses_animation_trigger && AnimationSpec::from_view_node(node).is_some() {
@@ -2842,6 +2854,12 @@ fn emit_gtk_dynamic_widget(
                 reads_state,
             )?;
             var
+        }
+        ViewKind::Component => {
+            return Err(CompileError::Internal(format!(
+                "unresolved component '{}' in gtk4 dynamic widget codegen",
+                node.tag_name()
+            )));
         }
     };
 

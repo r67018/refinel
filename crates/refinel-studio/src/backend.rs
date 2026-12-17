@@ -448,7 +448,9 @@ impl StudioClientState {
             | RewriteOp::RemoveState { .. }
             | RewriteOp::UpsertAction { .. }
             | RewriteOp::RemoveAction { .. }
-            | RewriteOp::SetAppName { .. }) => other,
+            | RewriteOp::SetAppName { .. }
+            | RewriteOp::AddImport { .. }
+            | RewriteOp::RemoveImport { .. }) => other,
         }
     }
 

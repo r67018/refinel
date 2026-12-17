@@ -853,6 +853,7 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
         }
         ViewKind::If => usage.has_if = true,
         ViewKind::For => usage.has_for = true,
+        ViewKind::Component => usage.has_box = true,
     }
     if let Some(font_prop) = node.prop("font")
         && matches!(font_prop.value, PropValue::Literal(LiteralValue::Str(_)))
@@ -1835,6 +1836,12 @@ fn emit_view_node(
                 let _ = writeln!(out, "{pad}    }}");
                 let _ = writeln!(out, "{pad}}}");
             }
+        }
+        ViewKind::Component => {
+            return Err(CompileError::Internal(format!(
+                "unresolved component '{}' in compose codegen",
+                node.tag_name()
+            )));
         }
     }
 

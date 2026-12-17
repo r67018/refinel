@@ -21,7 +21,7 @@ pub enum Severity {
     Warning,
 }
 
-fn source_line_excerpt(source: &str, line: usize, column: usize) -> String {
+pub(crate) fn source_line_excerpt(source: &str, line: usize, column: usize) -> String {
     let Some(text) = source.lines().nth(line.saturating_sub(1)) else {
         return String::new();
     };
@@ -77,6 +77,8 @@ pub struct Diagnostic {
     pub column: usize,
     #[serde(default)]
     pub line_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +285,7 @@ pub fn verify_source_for_target(source: &str, target: Option<TargetId>) -> Verif
                     line: loc.line,
                     column: loc.column,
                     line_text: source_line_excerpt(source, loc.line, loc.column),
+                    file: None,
                 }],
             }
         }
@@ -629,6 +632,7 @@ impl<'a> Verifier<'a> {
             line: loc.line,
             column: loc.column,
             line_text: source_line_excerpt(self.source, loc.line, loc.column),
+            file: None,
         });
     }
 
@@ -642,6 +646,7 @@ impl<'a> Verifier<'a> {
             line: loc.line,
             column: loc.column,
             line_text: source_line_excerpt(self.source, loc.line, loc.column),
+            file: None,
         });
     }
 
@@ -4419,6 +4424,17 @@ impl<'a> Verifier<'a> {
                 return;
             }
             ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {}
+            ViewKind::Component => {
+                self.error(
+                    "unresolved_component",
+                    format!(
+                        "component '{}' is not resolved; import its file and rebuild the app",
+                        node.tag_name()
+                    ),
+                    node.tag_span,
+                );
+                return;
+            }
         }
 
         for child in &node.children {
@@ -5667,7 +5683,7 @@ fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
                     | "style"
             )
         }
-        ViewKind::If | ViewKind::For => false,
+        ViewKind::If | ViewKind::For | ViewKind::Component => false,
     }
 }
 
@@ -5741,6 +5757,6 @@ fn align_choices(kind: ViewKind) -> &'static str {
             ":center, :leading, :trailing, :top, :bottom, :top-leading, :top-trailing, :bottom-leading, :bottom-trailing"
         }
         ViewKind::Text | ViewKind::TextField => ":leading, :center, :trailing",
-        ViewKind::Button | ViewKind::If | ViewKind::For => "",
+        ViewKind::Button | ViewKind::If | ViewKind::For | ViewKind::Component => "",
     }
 }

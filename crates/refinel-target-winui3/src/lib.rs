@@ -2216,6 +2216,12 @@ fn emit_xaml_node(
             ctx.for_rebuilds
                 .push(ForRebuildHelper { method_name, code });
         }
+        ViewKind::Component => {
+            return Err(CompileError::Internal(format!(
+                "unresolved component '{}' in winui3 XAML codegen",
+                node.tag_name()
+            )));
+        }
     }
 
     // Static XAML nodes are started from the page constructor using their XAML names.
@@ -3970,6 +3976,12 @@ fn emit_dynamic_node_into(
                 let _ = writeln!(out, "{pad}}}");
                 let _ = writeln!(out, "{pad}{parent_children_expr}.Add({panel_var});");
             }
+        }
+        ViewKind::Component => {
+            return Err(CompileError::Internal(format!(
+                "unresolved component '{}' in winui3 dynamic codegen",
+                node.tag_name()
+            )));
         }
     }
 

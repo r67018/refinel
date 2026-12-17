@@ -1,10 +1,13 @@
 //! Canonical S-expression rendering for structured document specs.
 
-use crate::ast::{LiteralValue, TokenCategory, ViewKind};
+use crate::ast::{
+    LiteralValue, TokenCategory, ViewKind, is_component_tag, is_valid_component_name,
+    is_valid_component_param_name,
+};
 use crate::document::{
-    ActionSpec, BindingSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec, ParamSpec, PatternSpec,
-    PayloadPatternSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec, StmtSpec, StyleSpec,
-    TypeSpec,
+    ActionSpec, BindingSpec, ComponentParamSpec, ComponentSpec, EnumSpec, ExprSpec, FnSpec,
+    NodeSpec, ParamSpec, PatternSpec, PayloadPatternSpec, PropValueSpec, RecordSpec, ScreenSpec,
+    StateSpec, StmtSpec, StyleSpec, TypeSpec,
 };
 use crate::sexpr::{escape_string, format_number};
 
@@ -611,19 +614,23 @@ fn render_props(
 }
 
 pub fn render_node(node: &NodeSpec, indent: usize) -> Result<String, String> {
-    let kind = ViewKind::from_tag(&node.kind).ok_or_else(|| {
-        format!(
-            "unknown view kind '{}' (allowed: vstack, hstack, box, text, button, text-field, if, for)",
+    let builtin_kind = ViewKind::from_tag(&node.kind);
+    if builtin_kind.is_none() && !is_component_tag(&node.kind) {
+        return Err(format!(
+            "unknown view kind '{}' (allowed: vstack, hstack, box, text, button, text-field, if, for, or a component name starting with an uppercase letter)",
             node.kind
-        )
-    })?;
-    if kind == ViewKind::For && node.condition.is_some() {
+        ));
+    }
+    let tag = builtin_kind
+        .map(|kind| kind.as_str())
+        .unwrap_or(node.kind.as_str());
+    if builtin_kind == Some(ViewKind::For) && node.condition.is_some() {
         return Err("'for' node cannot have a 'condition'".to_string());
     }
-    if kind == ViewKind::If && node.for_loop.is_some() {
+    if builtin_kind == Some(ViewKind::If) && node.for_loop.is_some() {
         return Err("'if' node cannot have a 'for' object".to_string());
     }
-    if !matches!(kind, ViewKind::If | ViewKind::For)
+    if !matches!(builtin_kind, Some(ViewKind::If) | Some(ViewKind::For))
         && (node.condition.is_some() || node.for_loop.is_some())
     {
         return Err(format!(
@@ -632,14 +639,17 @@ pub fn render_node(node: &NodeSpec, indent: usize) -> Result<String, String> {
         ));
     }
 
-    let mut out = format!("({}", kind.as_str());
+    let mut out = format!("({tag}");
     if let Some(id) = &node.id {
         out.push_str(&format!(" :id {}", escape_string(id)));
     }
-    out.push_str(&render_props(&node.props, kind == ViewKind::For)?);
+    out.push_str(&render_props(
+        &node.props,
+        builtin_kind == Some(ViewKind::For),
+    )?);
 
-    match kind {
-        ViewKind::If => {
+    match builtin_kind {
+        Some(ViewKind::If) => {
             let condition = node
                 .condition
                 .as_ref()
@@ -659,7 +669,7 @@ pub fn render_node(node: &NodeSpec, indent: usize) -> Result<String, String> {
             out.push(')');
             Ok(out)
         }
-        ViewKind::For => {
+        Some(ViewKind::For) => {
             let for_loop = node
                 .for_loop
                 .as_ref()
@@ -893,4 +903,62 @@ pub fn render_screen_document(screen: &ScreenSpec) -> Result<String, String> {
 /// Renders a structured node with two-space canonical indentation starting at column 0.
 pub fn render_node_document(node: &NodeSpec) -> Result<String, String> {
     render_node(node, 0)
+}
+
+pub fn render_param_default(value: &PropValueSpec) -> Result<String, String> {
+    render_prop_value("value", value)
+}
+
+fn render_component_param(param: &ComponentParamSpec) -> Result<String, String> {
+    let name = validate_atom(&param.name, "component param name")?;
+    if !is_valid_component_param_name(&name) {
+        return Err(format!(
+            "component param name '{name}' must use lower-case letters, digits, '_' or '-'"
+        ));
+    }
+    let mut out = format!("({name} :{}", param.ty.as_keyword());
+    if let Some(default) = &param.default {
+        out.push(' ');
+        out.push_str(&render_param_default(default)?);
+    }
+    out.push(')');
+    Ok(out)
+}
+
+pub fn render_component_document(component: &ComponentSpec) -> Result<String, String> {
+    render_component(component, 0)
+}
+
+pub fn render_component(component: &ComponentSpec, indent: usize) -> Result<String, String> {
+    let name = validate_atom(&component.name, "component name")?;
+    if !is_valid_component_name(&name) {
+        return Err(format!(
+            "component name '{name}' must be PascalCase starting with an uppercase letter"
+        ));
+    }
+    let mut seen_params = std::collections::HashSet::new();
+    for param in &component.params {
+        if !seen_params.insert(param.name.as_str()) {
+            return Err(format!("duplicate component param '{}'", param.name));
+        }
+    }
+    let tap = if component.params.is_empty() {
+        String::new()
+    } else {
+        let mut section = format!("\n{}(params", spaces(indent + 2));
+        for param in &component.params {
+            section.push('\n');
+            section.push_str(&spaces(indent + 4));
+            section.push_str(&render_component_param(param)?);
+        }
+        section.push(')');
+        section
+    };
+    let view = render_node(&component.view, indent + 4)?;
+    Ok(format!(
+        "(component {name}{tap}\n{}(view\n{}{}))",
+        spaces(indent + 2),
+        spaces(indent + 4),
+        view
+    ))
 }

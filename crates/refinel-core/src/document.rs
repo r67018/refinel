@@ -5,8 +5,9 @@
 //! rendered to canonical S-expressions by the printer module.
 
 use crate::ast::{
-    ActionDecl, App, EnumDecl, Expr, FnDecl, Pattern, PayloadPattern, PropValue, RecordDecl,
-    Screen, StateDecl, Stmt, StyleDef, Tokens, ValueType, ViewNode,
+    ActionDecl, App, ComponentDecl, ComponentParamType, EnumDecl, Expr, FnDecl, Pattern,
+    PayloadPattern, PropValue, RecordDecl, Screen, StateDecl, Stmt, StyleDef, Tokens, ValueType,
+    ViewNode,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -1819,7 +1820,7 @@ impl NodeSpec {
     pub fn from_ast(node: &ViewNode) -> Self {
         NodeSpec {
             id: node.id.clone(),
-            kind: node.kind.as_str().to_string(),
+            kind: node.tag_name().to_string(),
             props: node
                 .props
                 .iter()
@@ -1832,6 +1833,47 @@ impl NodeSpec {
                 key: fl.key.as_ref().map(ExprSpec::from_ast),
             }),
             children: node.children.iter().map(NodeSpec::from_ast).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComponentParamSpec {
+    pub name: String,
+    #[serde(rename = "type", default)]
+    pub ty: ComponentParamType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<PropValueSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComponentSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ComponentParamSpec>,
+    pub view: NodeSpec,
+}
+
+impl ComponentSpec {
+    pub fn from_decl(decl: &ComponentDecl, file: &str) -> Self {
+        ComponentSpec {
+            name: decl.name.clone(),
+            file: file.to_string(),
+            params: decl
+                .params
+                .iter()
+                .map(|param| ComponentParamSpec {
+                    name: param.name.clone(),
+                    ty: param.ty,
+                    default: param
+                        .default
+                        .as_ref()
+                        .map(PropValueSpec::from_ast),
+                })
+                .collect(),
+            view: NodeSpec::from_ast(&decl.view),
         }
     }
 }
@@ -1865,6 +1907,10 @@ pub struct DocumentSpec {
     #[serde(rename = "app")]
     pub app_name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "TokensSpec::is_empty")]
     pub tokens: TokensSpec,
@@ -1883,6 +1929,8 @@ impl DocumentSpec {
     pub fn from_app(app: &App) -> Self {
         DocumentSpec {
             app_name: app.name.clone(),
+            imports: Vec::new(),
+            components: Vec::new(),
             capabilities: app.capabilities.iter().map(|c| c.name.clone()).collect(),
             tokens: TokensSpec::from_ast(&app.tokens),
             styles: app.styles.iter().map(StyleSpec::from_ast).collect(),

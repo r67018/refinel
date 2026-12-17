@@ -1771,6 +1771,12 @@ fn emit_view_node(
             )?;
             let _ = writeln!(out, "{pad}}}");
         }
+        ViewKind::Component => {
+            return Err(CompileError::Internal(format!(
+                "unresolved component '{}' in swiftui codegen",
+                node.tag_name()
+            )));
+        }
     }
 
     Ok(())

@@ -19,6 +19,7 @@ Direct-editable app development platform built around a single OS-agnostic S-exp
 | `android/RefinelDevKit` | Run-only Android Jetpack Compose live preview runtime library and `sample-counter` dev app with OkHttp WebSocket sync, 60fps `PreviewPatch` rendering, Material Symbols `:icon/*` icons, and zero phone HUD or editing UI |
 | `swift/CounterRelease` | Pure zero-dependency SwiftUI verification package built from compiled output |
 | `examples/counter.rfl` | Counter example with light/dark tokens, `text-field`, conditional view, and `clipboard/copy` |
+| `examples/components.rfl` | Reusable component example importing `examples/components/stat_card.rfl` with params, defaults, action props, and repeated instances |
 
 ## Requirements
 
@@ -213,10 +214,58 @@ AI editing tools read and write a structured JSON document instead of raw `.rfl`
 | `upsert_function` / `remove_function` | Create, replace, or remove app-level or screen-level pure functions |
 | `upsert_state` / `remove_state` | Create, replace, or remove screen state declarations |
 | `upsert_action` / `remove_action` | Create, replace, or remove screen actions with structured statement bodies |
+| `list_components` | List imported component files and reusable components with their params |
+| `get_component` | Read one component definition with its params and structured view |
+| `upsert_component` | Create or replace a component in a separate `.rfl` file and import it into the app |
+| `remove_component` | Remove a component and delete its file and import when the file becomes empty |
 | `rename_app` | Rename the app identifier |
 | `verify` | Run syntax, unique node ID, abstract icon, token, capability, optional target capability compatibility, and type checks |
 | `compile` | Emit zero-dependency source files for `swiftui`, `web`, `compose`, `winui3`, or `gtk4` with no dev runtime or interpreter dependency |
 | `propose_variants` | Propose verified structured screen variants for live side-by-side comparison with shared state sync |
+
+## Components
+
+Reusable UI can live in separate `.rfl` component files and be imported into the app. Imports are resolved relative to the importing file inside the project root, and components may import other component files. `refinel verify`, `refinel compile`, live preview, MCP tools, and AI chat all resolve imports the same way.
+
+```lisp
+;; components/stat_card.rfl
+(component StatCard
+  (params
+    (label :string)
+    (value :string)
+    (action_label :string "Add")
+    (accent :color :color/primary)
+    (on-press :action))
+  (view
+    (vstack :id "card" :gap :space/sm :padding :space/lg :bg :color/surface
+      (text :id "label" :value label :color accent)
+      (text :id "value" :value value :size 40 :weight :bold)
+      (button :id "action" :label action_label :bg accent :on-tap (call on-press))
+      (slot))))
+
+;; app.rfl
+(app Demo
+  (import "components/stat_card.rfl")
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (space :sm 8)
+    (space :lg 24))
+  (screen Home
+    (state count :int 0)
+    (action add-one [] (set! count (+ count 1)))
+    (view
+      (vstack :id "home"
+        (StatCard :id "live_stat"
+          :label "Count"
+          :value (str count)
+          :on-press (call add-one)
+          (text :id "note" :value "Tap Add"))))))
+```
+
+Component params accept `:string`, `:number`, `:bool`, `:keyword`, `:color`, `:space`, `:radius`, `:style`, `:icon`, `:action`, `:bind`, or `:any`, with optional defaults. Reference params by name in prop values or expressions: `:value label` substitutes the passed literal, token, style, icon, action, or expression, and `:on-tap (call on-press)` forwards an action prop. `(slot)` places child nodes passed to the component invocation. Instance IDs are scoped automatically so repeated instances stay unique: `live_stat` is the instance root, `live_stat.value` is a nested node, and children placed into `(slot)` become `live_stat.note`.
+
+Verification diagnostics inside component files report the component file path and local line numbers. `upsert_component` and `remove_component` validate the whole project, update the component file and app import together, and participate in unified Undo/Redo. The built-in AI chat exposes the same component tools so it can create a reusable component file, import it, and place instances on a screen.
 
 ## Verification Commands
 

@@ -1659,7 +1659,9 @@ fn prompt_requests_design_polish(prompt: &str) -> bool {
 }
 
 pub(crate) fn is_mutating_tool(name: &str) -> bool {
-    crate::mcp::is_edit_tool(name) || name == "apply_edits"
+    crate::mcp::is_edit_tool(name)
+        || crate::mcp::is_component_edit_tool(name)
+        || name == "apply_edits"
 }
 
 fn batch_contains_edit(arguments: &Value, tool_name: &str) -> bool {
@@ -1759,7 +1761,9 @@ pub(crate) fn validate_node_scoped_tool_call(
                     | RewriteOp::RemoveState { .. }
                     | RewriteOp::UpsertAction { .. }
                     | RewriteOp::RemoveAction { .. }
-                    | RewriteOp::SetAppName { .. } => {
+                    | RewriteOp::SetAppName { .. }
+                    | RewriteOp::AddImport { .. }
+                    | RewriteOp::RemoveImport { .. } => {
                         return Err(format!(
                             "個別調整モードのため画面構成やロジックは変更できません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
                         ));
@@ -1910,6 +1914,11 @@ fn format_tool_detail(name: &str, args: &Value) -> String {
             }
         }
         "set_capabilities" => "権限を更新".to_string(),
+        "upsert_component" | "remove_component" => args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| format!("コンポーネント · {name}"))
+            .unwrap_or_else(|| "コンポーネント".to_string()),
         "upsert_token" | "remove_token" => {
             let category = args
                 .get("category")

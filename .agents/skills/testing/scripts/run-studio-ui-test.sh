@@ -92,6 +92,10 @@ OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
 WORK_RFL="$OUT_DIR/$(basename "$RFL_SRC")"
 cp "$RFL_SRC" "$WORK_RFL"
+if [[ -d "$(dirname "$RFL_SRC")/components" ]]; then
+  rm -rf "$OUT_DIR/components"
+  cp -R "$(dirname "$RFL_SRC")/components" "$OUT_DIR/components"
+fi
 
 CAPTURE_SWIFT="$REPO_ROOT/scripts/ui_test_capture.swift"
 CAPTURE_BIN="$BASE_TMP/refinel-ui-test-capture-bin"

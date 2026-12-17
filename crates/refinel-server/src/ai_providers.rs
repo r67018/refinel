@@ -119,6 +119,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
     let mut prompt = match ctx.scope {
         AiEditScope::Screen => "あなたは Refinel Studio のUI編集アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\
              ソースコードは直接書かず、構造化ツールだけで編集する。編集前に get_document と必要なら get_state で現在の内容を確認し、検証エラーは自分で直す。出力確認を頼まれたら compile を使う。\n\
+             再利用するUIは upsert_component で別ファイルのコンポーネントにし、get_document で props を確認して画面に置く。\n\
              対象スコープ: 画面全体。単一の数値や色の指定は適用して完了する。方向性に選択肢があるデザイン依頼では propose_variants で2〜3案を出す。基本構成を置いた後は余白、文字サイズ、色、角丸、配置を見直して仕上げる。完了は日本語で簡潔に報告する。\n"
             .to_string(),
         AiEditScope::Node { node_id } => format!(
@@ -133,7 +134,8 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
             AiEditScope::Screen => {
                 prompt.push_str(
                     "\nツール呼び出しは <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>。複数同時可。\n\
-                     ツール: get_document {screen?,node_id?}, get_state {}, get_selection {}, update_node {node_id,prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node}, insert_node {parent_id,index?,node}, replace_node {node_id,node}, remove_node {node_id}, apply_edits {edits:[{tool,arguments}]}, replace_screen {screen}, remove_screen {name}, propose_variants {variants:[{title,screen}]}, set_capabilities {capabilities}, upsert_token/remove_token {category,name,light?,dark?,value?}, upsert_style/remove_style {name,props?}, upsert_record/remove_record {name,fields?}, upsert_enum/remove_enum {name,variants?}, upsert_function/remove_function {screen?,name,...}, upsert_state/remove_state {screen?,name,...}, upsert_action/remove_action {screen?,name,...}, rename_app {name}, verify {target?}, compile {target?}\n\
+                     ツール: get_document {screen?,node_id?}, get_state {}, get_selection {}, update_node {node_id,prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node}, insert_node {parent_id,index?,node}, replace_node {node_id,node}, remove_node {node_id}, apply_edits {edits:[{tool,arguments}]}, replace_screen {screen}, remove_screen {name}, propose_variants {variants:[{title,screen}]}, list_components {}, get_component {name}, upsert_component {name,file?,params?,view,import?}, remove_component {name,file?}, set_capabilities {capabilities}, upsert_token/remove_token {category,name,light?,dark?,value?}, upsert_style/remove_style {name,props?}, upsert_record/remove_record {name,fields?}, upsert_enum/remove_enum {name,variants?}, upsert_function/remove_function {screen?,name,...}, upsert_state/remove_state {screen?,name,...}, upsert_action/remove_action {screen?,name,...}, rename_app {name}, verify {target?}, compile {target?}\n\
+                     コンポーネントは params の名前を view 内の props 値や式の変数として参照し、子要素の位置に kind \"slot\" を置く。画面や他のコンポーネントから kind にコンポーネント名を指定して props を渡す。\n\
                      値はリテラル、\":keyword/:token\"、{\"action\":\"名前\",\"args\":[...]}、{\"bind\":\"状態\"}、式オブジェクト。式は {\"kind\":\"var\",\"name\":\"x\"} などの kind 形式。ノードは {id,kind,props,children?,condition?,for?}、画面は {name,view,states?,functions?,actions?}。既存の get_document の形に合わせる。結果を見て必要なら続け、最後はツールタグなしで日本語の短い完了報告だけを返す。\n",
                 );
             }
@@ -1583,6 +1585,10 @@ pub fn is_known_refinel_tool(name: &str) -> bool {
             | "replace_screen"
             | "remove_screen"
             | "propose_variants"
+            | "list_components"
+            | "get_component"
+            | "upsert_component"
+            | "remove_component"
             | "set_capabilities"
             | "upsert_token"
             | "remove_token"

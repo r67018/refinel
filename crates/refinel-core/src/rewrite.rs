@@ -2,6 +2,7 @@ use crate::ast::{
     AlignAnchor, App, LiteralValue, ParseError, PropValue, TokenCategory, ViewKind, ViewNode,
     parse_app,
 };
+use crate::components::normalize_import_path;
 use crate::document::{
     ActionSpec, EnumSpec, FnSpec, NodeSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec,
     StyleSpec,
@@ -227,6 +228,12 @@ pub enum RewriteOp {
     },
     SetAppName {
         name: String,
+    },
+    AddImport {
+        path: String,
+    },
+    RemoveImport {
+        path: String,
     },
 }
 
@@ -654,6 +661,8 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
             apply_remove_action(source, &app, screen_name.as_deref(), name)
         }
         RewriteOp::SetAppName { name } => apply_set_app_name(source, &app, name),
+        RewriteOp::AddImport { path } => apply_add_import(source, &app, path),
+        RewriteOp::RemoveImport { path } => apply_remove_import(source, &app, path),
     }
 }
 
@@ -836,7 +845,11 @@ fn apply_insert_node(
     let parent = dst_loc.node;
     if !matches!(
         parent.kind,
-        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box
+        ViewKind::VStack
+            | ViewKind::HStack
+            | ViewKind::ZStack
+            | ViewKind::Box
+            | ViewKind::Component
     ) {
         return Err(RewriteError::InvalidOp(format!(
             "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, zstack, or box)",
@@ -905,7 +918,11 @@ fn apply_move_node(
     let target_parent = dst_loc.node;
     if !matches!(
         target_parent.kind,
-        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box
+        ViewKind::VStack
+            | ViewKind::HStack
+            | ViewKind::ZStack
+            | ViewKind::Box
+            | ViewKind::Component
     ) {
         return Err(RewriteError::InvalidMove(format!(
             "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, zstack, or box)",
@@ -1781,6 +1798,37 @@ fn apply_set_app_name(source: &str, app: &App, name: &str) -> Result<String, Rew
         return Ok(source.to_string());
     }
     Ok(replace_span(source, app.name_span, trimmed))
+}
+
+fn apply_add_import(source: &str, app: &App, path: &str) -> Result<String, RewriteError> {
+    let normalized = normalize_import_path(None, path).map_err(invalid_op)?;
+    for existing in &app.imports {
+        if let Ok(existing_key) = normalize_import_path(None, &existing.path)
+            && existing_key == normalized
+        {
+            return Ok(source.to_string());
+        }
+    }
+    let root = parse_sexpr(source).map_err(ParseError::from)?;
+    let items = root.as_list().unwrap();
+    let insert_offset = items
+        .get(1)
+        .map(|name| name.span.end)
+        .unwrap_or(app.span.start);
+    let snippet = format!("\n  (import {})", escape_string(&normalized));
+    Ok(insert_at(source, insert_offset, &snippet))
+}
+
+fn apply_remove_import(source: &str, app: &App, path: &str) -> Result<String, RewriteError> {
+    let normalized = normalize_import_path(None, path).map_err(invalid_op)?;
+    let Some(existing) = app.imports.iter().find(|decl| {
+        normalize_import_path(None, &decl.path)
+            .map(|key| key == normalized)
+            .unwrap_or(false)
+    }) else {
+        return Ok(source.to_string());
+    };
+    Ok(remove_prop_span_cleanly(source, existing.span))
 }
 
 fn replace_span(source: &str, span: Span, replacement: &str) -> String {

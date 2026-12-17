@@ -442,6 +442,12 @@ fn emit_html_node(
             }
             let _ = writeln!(out, "{pad}</div>");
         }
+        ViewKind::Component => {
+            return Err(CompileError::Internal(format!(
+                "unresolved component '{}' in web HTML codegen",
+                node.tag_name()
+            )));
+        }
     }
 
     Ok(())
@@ -965,6 +971,12 @@ fn emit_css_node(
                     parent_stack,
                 )?;
             }
+        }
+        ViewKind::Component => {
+            return Err(CompileError::Internal(format!(
+                "unresolved component '{}' in web CSS codegen",
+                node.tag_name()
+            )));
         }
     }
 
@@ -1626,7 +1638,12 @@ fn collect_view_analysis<'a>(
                 });
             }
         }
-        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box | ViewKind::For => {}
+        ViewKind::VStack
+        | ViewKind::HStack
+        | ViewKind::ZStack
+        | ViewKind::Box
+        | ViewKind::For
+        | ViewKind::Component => {}
     }
 
     let child_is_root = is_root && node.kind == ViewKind::If;
@@ -2866,6 +2883,12 @@ fn emit_js_dynamic_node(
                 el_counter,
             )?;
             let _ = writeln!(out, "{pad}{parent_var}.appendChild({el_var});");
+        }
+        ViewKind::Component => {
+            return Err(CompileError::Internal(format!(
+                "unresolved component '{}' in web runtime codegen",
+                node.tag_name()
+            )));
         }
     }
 

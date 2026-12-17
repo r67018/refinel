@@ -1313,6 +1313,12 @@ fn render_node(
     state: &BTreeMap<String, RuntimeValue>,
     id_suffix: &str,
 ) -> Result<RenderNode, RuntimeError> {
+    if node.kind == ViewKind::Component {
+        return Err(RuntimeError::TypeError(format!(
+            "unresolved component '{}' in view tree",
+            node.tag_name()
+        )));
+    }
     let raw_id = node.id.clone().unwrap_or_default();
     let (id, source_id) = if id_suffix.is_empty() {
         (raw_id, None)

@@ -5780,3 +5780,320 @@ fn structured_document_supports_animate_statement_and_new_props() {
     let reparsed = parse_app(&updated).expect("parse updated animation app");
     assert_eq!(DocumentSpec::from_app(&reparsed), document);
 }
+
+#[test]
+fn imported_components_expand_params_defaults_slots_and_nested_components() {
+    use refinel_core::{resolve_app, resolve_app_from_path};
+    use std::collections::HashMap;
+
+    let main_source = r##"(app ComponentApp
+  (import "components/card.rfl")
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8)
+    (space :md 16))
+  (screen Home
+    (state count :int 1)
+    (action increment [] (set! count (+ count 1)))
+    (view
+      (vstack :id "root"
+        (StatCard :id "stats" :title "Count" :value (str count)
+                  :on-press (call increment) :accent :color/primary
+          (text :id "note" :value "Hello"))))))
+"##;
+    let badge_source = r##"(component Badge
+  (params
+    (label :string)
+    (tone :color :color/primary))
+  (view
+    (box :id "pill" :padding :space/sm :bg tone
+      (text :id "label" :value label :color :color/text))))
+"##;
+    let card_source = r##"(import "./badge.rfl")
+
+(component StatCard
+  (params
+    (title :string)
+    (value :string)
+    (on-press :action)
+    (accent :color :color/primary))
+  (view
+    (vstack :id "card" :gap :space/sm :padding :space/md :bg :color/surface
+      (Badge :id "badge" :label title :tone accent)
+      (text :id "value" :value value :color :color/text)
+      (button :id "button" :label "Add" :color :color/text
+              :on-tap (call on-press))
+      (slot))))
+"##;
+    let files: HashMap<&str, &str> = HashMap::from([
+        ("components/card.rfl", card_source),
+        ("components/badge.rfl", badge_source),
+    ]);
+    let resolved = resolve_app(main_source, Some("app.rfl"), |path| {
+        files
+            .get(path)
+            .map(|source| source.to_string())
+            .ok_or_else(|| format!("missing {path}"))
+    })
+    .expect("resolve components");
+    let report = resolved.verify(None);
+    assert!(report.valid, "expected valid, got: {:?}", report.diagnostics);
+    assert_eq!(resolved.components.len(), 2);
+    assert_eq!(resolved.imports, vec!["components/card.rfl"]);
+
+    let root = &resolved.app.screens[0].view;
+    assert_eq!(root.id.as_deref(), Some("root"));
+    let card = root.find_by_id("stats").expect("stats root id");
+    assert_eq!(card.kind, ViewKind::VStack);
+    let badge = root.find_by_id("stats.badge").expect("nested badge root");
+    assert_eq!(badge.kind, ViewKind::Box);
+    assert!(root.find_by_id("stats.badge.label").is_some());
+    let label = root.find_by_id("stats.badge.label").unwrap();
+    assert_eq!(
+        label.prop("value").unwrap().value,
+        PropValue::Literal(LiteralValue::Str("Count".to_string()))
+    );
+    let button = root.find_by_id("stats.button").unwrap();
+    match &button.prop("on-tap").unwrap().value {
+        PropValue::ActionCall { name, .. } => assert_eq!(name, "increment"),
+        other => panic!("unexpected on-tap: {other:?}"),
+    }
+    assert!(root.find_by_id("stats.note").is_some());
+    assert!(root.find_by_id("note").is_none());
+
+    let runtime = Runtime::new(resolved.app.clone()).expect("runtime");
+    let snapshot = runtime.snapshot();
+    let count_text = snapshot
+        .tree
+        .find_by_id("stats.value")
+        .expect("value text rendered");
+    assert!(
+        count_text
+            .props
+            .iter()
+            .any(|prop| prop.name == "value"
+                && matches!(&prop.value, ResolvedPropValue::String { value } if value == "1"))
+    );
+
+    let _ = resolve_app_from_path;
+}
+
+#[test]
+fn component_resolution_reports_file_scoped_errors_and_rejects_invalid_graphs() {
+    use refinel_core::resolve_app;
+    use std::collections::HashMap;
+
+    let main = r##"(app Bad
+  (import "components/card.rfl")
+  (screen Home
+    (view
+      (vstack :id "root"
+        (Card :id "card" :title "Hi" :tone :color/primary)))))
+"##;
+    let card = "(component Card\n  (params (title :string) (tone :color))\n  (view\n    (box :id \"box\"\n      (text :id \"title\" :value (str title) :color :nope/token))))\n";
+    let files = HashMap::from([("components/card.rfl", card)]);
+    let resolved = resolve_app(main, Some("app.rfl"), |path| {
+        files
+            .get(path)
+            .map(|source| source.to_string())
+            .ok_or_else(|| "missing".to_string())
+    })
+    .expect("component graph loads");
+    let report = resolved.verify(None);
+    assert!(!report.valid);
+    let diag = report
+        .diagnostics
+        .iter()
+        .find(|diag| diag.file.as_deref() == Some("components/card.rfl"))
+        .expect("diagnostic points at component file");
+    assert_eq!(diag.line, 5);
+    assert!(diag.line_text.contains(":nope/token"));
+
+    let missing_prop = r##"(app MissingProp
+  (import "components/card.rfl")
+  (screen Home
+    (view (vstack :id "root" (Card :id "card")))))
+"##;
+    let card = "(component Card\n  (params (title :string))\n  (view (text :id \"title\" :value title)))\n";
+    let files = HashMap::from([("components/card.rfl", card)]);
+    let report = resolve_app(missing_prop, Some("app.rfl"), |path| {
+        files
+            .get(path)
+            .map(|source| source.to_string())
+            .ok_or_else(|| "missing".to_string())
+    })
+    .expect_err("missing required prop must fail");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diag| diag.code == "missing_component_prop")
+    );
+
+    let cyclic = r##"(app Cyclic
+  (import "components/a.rfl")
+  (screen Home (view (box :id "root"))))
+"##;
+    let files = HashMap::from([
+        (
+            "components/a.rfl",
+            "(import \"./b.rfl\")\n(component A (view (box :id \"a\")))\n",
+        ),
+        (
+            "components/b.rfl",
+            "(import \"./a.rfl\")\n(component B (view (box :id \"b\")))\n",
+        ),
+    ]);
+    let report = resolve_app(cyclic, Some("app.rfl"), |path| {
+        files
+            .get(path)
+            .map(|source| source.to_string())
+            .ok_or_else(|| "missing".to_string())
+    })
+    .expect_err("import cycle must fail");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diag| diag.code == "circular_import")
+    );
+
+    let self_recursive = r##"(app Recursive
+  (import "components/node.rfl")
+  (screen Home
+    (view (vstack :id "root" (Node :id "node")))))
+"##;
+    let files = HashMap::from([(
+        "components/node.rfl",
+        "(component Node\n  (view (vstack :id \"node\" (Node :id \"child\"))))\n",
+    )]);
+    let report = resolve_app(self_recursive, Some("app.rfl"), |path| {
+        files
+            .get(path)
+            .map(|source| source.to_string())
+            .ok_or_else(|| "missing".to_string())
+    })
+    .expect_err("recursive component must fail");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diag| diag.code == "recursive_component")
+    );
+}
+
+#[test]
+fn component_source_editing_and_import_rewrites_roundtrip() {
+    use refinel_core::document::{ComponentParamSpec, ComponentSpec, NodeSpec, PropValueSpec};
+    use refinel_core::{
+        ComponentParamType, remove_component_source, upsert_component_source,
+    };
+
+    let mut props = BTreeMap::new();
+    props.insert(
+        "value".to_string(),
+        PropValueSpec::Expr(refinel_core::document::ExprSpec::Var("label".to_string())),
+    );
+    let component = ComponentSpec {
+        name: "Chip".to_string(),
+        file: String::new(),
+        params: vec![
+            ComponentParamSpec {
+                name: "label".to_string(),
+                ty: ComponentParamType::String,
+                default: None,
+            },
+            ComponentParamSpec {
+                name: "tone".to_string(),
+                ty: ComponentParamType::Color,
+                default: Some(PropValueSpec::TokenRef {
+                    category: TokenCategory::Color,
+                    name: "primary".to_string(),
+                }),
+            },
+        ],
+        view: NodeSpec {
+            id: Some("chip".to_string()),
+            kind: "box".to_string(),
+            props: BTreeMap::from([(
+                "bg".to_string(),
+                PropValueSpec::Expr(refinel_core::document::ExprSpec::Var("tone".to_string())),
+            )]),
+            condition: None,
+            for_loop: None,
+            children: vec![NodeSpec {
+                id: Some("label".to_string()),
+                kind: "text".to_string(),
+                props,
+                condition: None,
+                for_loop: None,
+                children: Vec::new(),
+            }],
+        },
+    };
+    let source = upsert_component_source("", &component).expect("create component source");
+    assert!(source.contains("(component Chip"));
+    assert!(source.contains("(tone :color :color/primary)"));
+    assert!(refinel_core::parse_component_module(&source).is_ok());
+
+    let updated = upsert_component_source(
+        &source,
+        &ComponentSpec {
+            name: "Other".to_string(),
+            file: String::new(),
+            params: Vec::new(),
+            view: NodeSpec {
+                id: None,
+                kind: "box".to_string(),
+                props: BTreeMap::new(),
+                condition: None,
+                for_loop: None,
+                children: Vec::new(),
+            },
+        },
+    )
+    .expect("append second component");
+    assert!(updated.contains("(component Chip"));
+    assert!(updated.contains("(component Other"));
+    let removed = remove_component_source(&updated, "Other")
+        .expect("remove one component")
+        .expect("file retains Chip");
+    assert!(!removed.contains("(component Other"));
+    assert!(removed.contains("(component Chip"));
+    assert!(
+        remove_component_source(&removed, "Chip")
+            .expect("remove last component")
+            .is_none()
+    );
+
+    let app = r##"(app Imports
+  (screen Home (view (box :id "root"))))
+"##;
+    let with_import = apply_rewrites(
+        app,
+        &[RewriteOp::AddImport {
+            path: "./components/chip.rfl".to_string(),
+        }],
+    )
+    .expect("add import");
+    assert!(with_import.contains("(import \"components/chip.rfl\")"));
+    let again = apply_rewrites(
+        &with_import,
+        &[RewriteOp::AddImport {
+            path: "components/chip.rfl".to_string(),
+        }],
+    )
+    .expect("idempotent import");
+    assert_eq!(again, with_import);
+    let without = apply_rewrites(
+        &with_import,
+        &[RewriteOp::RemoveImport {
+            path: "components/chip.rfl".to_string(),
+        }],
+    )
+    .expect("remove import");
+    assert!(!without.contains("components/chip.rfl"));
+    assert!(parse_app(&without).is_ok());
+}
