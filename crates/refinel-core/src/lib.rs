@@ -5,6 +5,7 @@ pub mod icons;
 pub mod printer;
 pub mod rewrite;
 pub mod runtime;
+pub mod schema;
 pub mod sexpr;
 pub mod shadow;
 pub mod span;

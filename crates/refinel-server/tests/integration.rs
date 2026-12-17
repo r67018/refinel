@@ -664,11 +664,14 @@ async fn mock_mode_and_http_mcp_endpoint_work() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 30);
+    assert_eq!(tools.len(), 33);
     assert!(tools.iter().any(|t| t["name"] == "propose_variants"));
     assert!(tools.iter().any(|t| t["name"] == "get_document"));
+    assert!(tools.iter().any(|t| t["name"] == "get_language_reference"));
     assert!(tools.iter().any(|t| t["name"] == "insert_node"));
     assert!(tools.iter().any(|t| t["name"] == "upsert_action"));
+    assert!(tools.iter().any(|t| t["name"] == "upsert_tick"));
+    assert!(tools.iter().any(|t| t["name"] == "remove_tick"));
     assert!(tools.iter().any(|t| t["name"] == "replace_screen"));
     assert!(tools.iter().any(|t| t["name"] == "apply_edits"));
     let replace_screen = tools
@@ -5674,6 +5677,134 @@ fn mcp_tool_definitions_stay_compact() {
             .any(|definition| definition["name"] == "apply_edits"),
         "apply_edits must be advertised"
     );
+    assert!(
+        definitions
+            .iter()
+            .any(|definition| definition["name"] == "get_language_reference"),
+        "get_language_reference must be advertised"
+    );
+    assert!(
+        definitions
+            .iter()
+            .any(|definition| definition["name"] == "upsert_tick"),
+        "upsert_tick must be advertised"
+    );
+    assert!(
+        definitions
+            .iter()
+            .any(|definition| definition["name"] == "remove_tick"),
+        "remove_tick must be advertised"
+    );
+
+    // Every ViewKind from refinel-core must appear in insert_node's schema enum.
+    let insert_node = definitions
+        .iter()
+        .find(|def| def["name"] == "insert_node")
+        .expect("insert_node definition");
+    let kind_enum = insert_node["inputSchema"]["properties"]["node"]["properties"]["kind"]["enum"]
+        .as_array()
+        .expect("kind enum");
+    for kind in refinel_core::ast::ViewKind::ALL {
+        assert!(
+            kind_enum.iter().any(|v| v.as_str() == Some(kind.as_str())),
+            "insert_node schema missing view kind '{}'",
+            kind.as_str()
+        );
+    }
+}
+
+#[tokio::test]
+async fn mcp_language_reference_and_tick_tools_work_end_to_end() {
+    let source = r##"(app RunnerMcpTest
+  (screen Home
+    (state running :bool true)
+    (state x :int 0)
+    (action step [] (set! x (+ x 1)))
+    (view
+      (zstack :id "stage" :width 300 :height 160 :clip true
+        (box :id "player" :width 24 :height 24 :offset-x x :offset-y 0)))))
+"##;
+    let session = DevSession::from_source(source.to_string(), None).expect("session");
+    let server = McpServer::new(McpBackend::Local(session.clone()));
+
+    let ref_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "get_language_reference",
+                "arguments": { "topic": "ticks" }
+            }
+        }))
+        .await
+        .expect("reference response");
+    assert_eq!(ref_resp["result"]["isError"], json!(false));
+    assert_eq!(
+        ref_resp["result"]["structuredContent"]["topic"],
+        json!("ticks")
+    );
+    assert!(
+        ref_resp["result"]["structuredContent"]["ticks"]["example_tick"]["every_ms"]
+            .as_f64()
+            .is_some()
+    );
+
+    let upsert_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "upsert_tick",
+                "arguments": {
+                    "every_ms": 16,
+                    "when": { "kind": "var", "name": "running" },
+                    "action": "step"
+                }
+            }
+        }))
+        .await
+        .expect("upsert_tick response");
+    assert_eq!(upsert_resp["result"]["isError"], json!(false));
+
+    let doc_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "get_document", "arguments": {} }
+        }))
+        .await
+        .expect("get_document response");
+    assert_eq!(
+        doc_resp["result"]["structuredContent"]["document"]["screens"][0]["ticks"][0]["action"],
+        json!("step")
+    );
+
+    let remove_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "remove_tick",
+                "arguments": { "action": "step" }
+            }
+        }))
+        .await
+        .expect("remove_tick response");
+    assert_eq!(remove_resp["result"]["isError"], json!(false));
+
+    let prompt = refinel_server::ai_providers::build_system_prompt(
+        &refinel_server::ai_providers::PromptContext {
+            scope: &refinel_server::ai_providers::AiEditScope::Screen,
+        },
+        true,
+    );
+    assert!(prompt.contains("zstack"));
+    assert!(prompt.contains("get_language_reference"));
+    assert!(prompt.contains("upsert_tick"));
 }
 
 #[tokio::test]
