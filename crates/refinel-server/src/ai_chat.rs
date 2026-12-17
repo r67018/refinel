@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tracing::warn;
 
-const MAX_AGENT_TURNS: usize = 8;
+const MAX_AGENT_TURNS: usize = 12;
 const MAX_EDIT_REPAIR_TURNS: usize = 4;
 const MAX_REFINEMENT_ROUNDS: usize = 1;
 const MAX_CONVERSATION_ITEMS: usize = 28;

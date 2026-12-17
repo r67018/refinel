@@ -388,7 +388,7 @@ pub fn prop_description(prop: &str) -> &'static str {
 pub fn prompt_language_summary() -> String {
     let view_kinds = all_view_kind_tags().join(", ");
     format!(
-        "要素: {view_kinds}。画面: states/functions/actions/ticks/view。時間経過やゲームの動きは ticks と offset-x/offset-y、UI遷移は animate を使う。仕様に迷ったら推測せず get_language_reference を呼ぶ。"
+        "要素: {view_kinds}。画面: states/functions/actions/ticks/view。時間経過やゲームの動きは ticks と offset-x/offset-y、UI遷移は animate を使う。get_language_reference は必要な topic だけ呼び、確認したら早めに編集する。"
     )
 }
 

@@ -3511,6 +3511,84 @@ async fn openai_noop_edit_does_not_claim_changes_were_applied() {
 }
 
 #[tokio::test]
+async fn openai_keeps_current_request_read_results_across_tool_turns() {
+    let tmp = TempDirGuard::new("openai-current-read-retention");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let saw_retained_reads = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&saw_retained_reads);
+    let mock_server = tokio::spawn(async move {
+        for turn in 0..6 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let request = read_http_request(&mut socket).await;
+            let body = http_json_body(&request);
+            if turn == 2 {
+                let tool_contents: Vec<&str> = body["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|message| message["role"] == "tool")
+                    .filter_map(|message| message["content"].as_str())
+                    .collect();
+                if tool_contents.len() == 2
+                    && tool_contents[0].contains("\"document\"")
+                    && tool_contents[0].contains("CounterApp")
+                    && tool_contents[1].contains("\"app_name\"")
+                    && tool_contents
+                        .iter()
+                        .all(|content| *content != "{\"truncated\":true}")
+                {
+                    observed.store(1, Ordering::SeqCst);
+                }
+            }
+            let response_body = match turn {
+                0 => sse_tool_call("call_doc", "get_document", "{}"),
+                1 => sse_tool_call("call_state", "get_state", "{}"),
+                2 => {
+                    let arguments =
+                        json!({ "node_id": "title", "prop": "size", "value": 36 }).to_string();
+                    sse_tool_call("call_edit", "update_node", &arguments)
+                }
+                _ => sse_text(""),
+            };
+            write_sse_response(&mut socket, &response_body).await;
+            if turn >= 3 {
+                break;
+            }
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("タイトルサイズを36にして").await;
+
+    assert_eq!(
+        saw_retained_reads.load(Ordering::SeqCst),
+        1,
+        "earlier reads in the same request must remain in provider context"
+    );
+    assert_eq!(reply.content, "変更を適用しました。");
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 36"), "source:\n{source}");
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
 async fn websocket_ai_chat_syncs_config_and_executes_edits() {
     let session = DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source");
     let ai_chat = Arc::new(AiChatEngine::new(Arc::clone(&session)));
