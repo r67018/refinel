@@ -5,8 +5,9 @@ use crate::ai_offline::{
 };
 use crate::ai_providers::{
     AiEditScope, CancelHandle, ConversationItem, PromptContext, ProviderError, ToolResultItem,
-    build_system_prompt, fetch_available_models_with_secrets, is_known_refinel_tool,
-    run_provider_turn, sanitize_conversation_history, trim_conversation_history,
+    build_system_prompt, conversation_window, fetch_available_models_with_secrets,
+    is_known_refinel_tool, run_provider_turn, sanitize_conversation_history,
+    trim_conversation_history,
 };
 use crate::session::{DEFAULT_DRAG_LOCK_TIMEOUT, DevSession};
 use crate::storage::{
@@ -22,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tracing::warn;
 
-const MAX_AGENT_TURNS: usize = 8;
+const MAX_AGENT_TURNS: usize = 12;
 const MAX_EDIT_REPAIR_TURNS: usize = 4;
 const MAX_REFINEMENT_ROUNDS: usize = 1;
 const MAX_CONVERSATION_ITEMS: usize = 28;
@@ -915,7 +916,17 @@ impl AiChatEngine {
         };
         let cli_tool_protocol = cfg.backend == AiBackendKind::CustomCli;
         let scope = target.scope();
-        let system_prompt = build_system_prompt(&PromptContext { scope: &scope }, cli_tool_protocol);
+        let active_screen = match target {
+            AgentTarget::Screen => Some(self.session.active_screen_name().await),
+            AgentTarget::Node { .. } => None,
+        };
+        let system_prompt = build_system_prompt(
+            &PromptContext {
+                scope: &scope,
+                active_screen: active_screen.as_deref(),
+            },
+            cli_tool_protocol,
+        );
         let undo_group_id = Some(self.session.next_undo_group_id());
 
         let mut executed_tools: Vec<ToolExecutionRecord> = Vec::new();
@@ -959,12 +970,13 @@ impl AiChatEngine {
                 self.agent_push_streaming_delta(target, &cleaned);
             };
 
+            let provider_conversation = conversation_window(&conversation, MAX_CONVERSATION_ITEMS);
             let turn_res = run_provider_turn(
                 cfg,
                 self.secret_store.as_ref(),
                 &scope,
                 &system_prompt,
-                &conversation,
+                &provider_conversation,
                 cli_session_id.as_deref(),
                 cancel,
                 &mut on_delta,
@@ -1123,6 +1135,36 @@ impl AiChatEngine {
                 };
                 self.agent_publish(target);
 
+                if matches!(target, AgentTarget::Screen)
+                    && matches!(call.name.as_str(), "replace_screen" | "apply_edits")
+                {
+                    let current_screen = self.session.active_screen_name().await;
+                    if let Err(scope_err) = validate_screen_scoped_tool_call(
+                        &current_screen,
+                        &call.name,
+                        &call.arguments,
+                    ) {
+                        self.agent_set_tool_status(
+                            target,
+                            &mut executed_tools,
+                            &record_id,
+                            ToolRunStatus::Error,
+                        );
+                        self.agent_publish(target);
+                        tool_results.push(ToolResultItem {
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            output_json: json!({
+                                "error": scope_err,
+                                "hint": REPAIR_SCREEN_GUIDANCE
+                            })
+                            .to_string(),
+                            is_error: true,
+                        });
+                        continue;
+                    }
+                }
+
                 let needs_drag_lock = match target {
                     AgentTarget::Screen => is_mutating_tool(&call.name),
                     AgentTarget::Node { .. } => call.name == "update_node",
@@ -1184,7 +1226,7 @@ impl AiChatEngine {
                             AgentTarget::Screen => is_mutating_tool(&call.name),
                             AgentTarget::Node { .. } => call.name == "update_node",
                         };
-                        if is_mutating_call {
+                        if is_mutating_call && tool_result_changed(&val) {
                             applied_edit = true;
                             verify_guard.record_successful_edit();
                             if matches!(target, AgentTarget::Screen)
@@ -1342,7 +1384,7 @@ impl AiChatEngine {
             }
         } else if outcome.proposed_variants {
             "比較案を提示しました。".to_string()
-        } else if summary.is_some() {
+        } else if summary.is_some() || !outcome.executed_tools.is_empty() {
             "画面は変更されていません。".to_string()
         } else {
             "応答が空でした。設定を確認して再度お試しください。".to_string()
@@ -1469,7 +1511,7 @@ impl AiChatEngine {
                 format!("{node_id} を調整しました。")
             };
             self.finish_node_ai(node_id.to_string(), Some(reply), None)
-        } else if summary.is_some() {
+        } else if summary.is_some() || !outcome.executed_tools.is_empty() {
             self.finish_node_ai(
                 node_id.to_string(),
                 Some("変更は適用されていません。".to_string()),
@@ -1544,6 +1586,81 @@ pub(crate) fn is_mutating_tool(name: &str) -> bool {
     crate::mcp::is_edit_tool(name) || name == "apply_edits"
 }
 
+fn tool_result_changed(value: &Value) -> bool {
+    value
+        .get("changed")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// Prevents screen-scope AI edits from landing on a hidden screen while the
+/// visible active screen stays untouched.
+pub(crate) fn validate_screen_scoped_tool_call(
+    active_screen: &str,
+    tool_name: &str,
+    arguments: &Value,
+) -> Result<(), String> {
+    match tool_name {
+        "replace_screen" => validate_replace_screen_arguments(active_screen, arguments),
+        "apply_edits" => {
+            let Some(edits) = arguments.get("edits").and_then(Value::as_array) else {
+                return Ok(());
+            };
+            for (idx, edit) in edits.iter().enumerate() {
+                if edit.get("op").and_then(Value::as_str) == Some("replace_screen") {
+                    validate_replace_screen_arguments(active_screen, edit)
+                        .map_err(|err| format!("edits[{idx}]: {err}"))?;
+                } else if edit.get("tool").and_then(Value::as_str) == Some("replace_screen") {
+                    let args = edit.get("arguments").unwrap_or(&Value::Null);
+                    validate_replace_screen_arguments(active_screen, args)
+                        .map_err(|err| format!("edits[{idx}]: {err}"))?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_replace_screen_arguments(active_screen: &str, arguments: &Value) -> Result<(), String> {
+    let active_screen = active_screen.trim();
+    let screen_name_arg = arguments
+        .get("screen_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let screen_object = arguments.get("screen").filter(|value| !value.is_null());
+    if let Some(screen) = screen_object {
+        let screen_name_field = screen
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if let (Some(target), Some(field)) = (screen_name_arg, screen_name_field)
+            && target != field
+        {
+            return Err(format!(
+                "replace_screen の screen_name と screen.name は同じ名前にしてください。表示中の画面は {active_screen} です"
+            ));
+        }
+        let target = screen_name_arg.or(screen_name_field);
+        if target != Some(active_screen) {
+            return Err(format!(
+                "表示中の画面は {active_screen} です。表示中の画面を更新するには replace_screen の screen_name と screen.name を {active_screen} にしてください。新しい画面は追加しません。"
+            ));
+        }
+        return Ok(());
+    }
+    if let Some(name) = screen_name_arg
+        && name != active_screen
+    {
+        return Err(format!(
+            "表示中の画面は {active_screen} です。表示中の画面を更新するには screen_name に {active_screen} を指定してください。"
+        ));
+    }
+    Ok(())
+}
+
 fn batch_contains_edit(arguments: &Value, tool_name: &str) -> bool {
     arguments
         .get("edits")
@@ -1571,7 +1688,13 @@ pub(crate) fn validate_node_scoped_tool_call(
     arguments: &Value,
 ) -> Result<(), String> {
     match tool_name {
-        "get_source" | "get_document" | "get_selection" | "get_state" | "verify" | "compile" => {
+        "get_source"
+        | "get_document"
+        | "get_selection"
+        | "get_state"
+        | "get_language_reference"
+        | "verify"
+        | "compile" => {
             Ok(())
         }
         "replace_screen" => Err(format!(
@@ -1642,6 +1765,8 @@ pub(crate) fn validate_node_scoped_tool_call(
                     | RewriteOp::RemoveState { .. }
                     | RewriteOp::UpsertAction { .. }
                     | RewriteOp::RemoveAction { .. }
+                    | RewriteOp::UpsertTick { .. }
+                    | RewriteOp::RemoveTick { .. }
                     | RewriteOp::SetAppName { .. } => {
                         return Err(format!(
                             "個別調整モードのため画面構成やロジックは変更できません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
@@ -1834,6 +1959,16 @@ fn format_tool_detail(name: &str, args: &Value) -> String {
             .and_then(Value::as_str)
             .map(String::from)
             .unwrap_or_else(|| "アクション".to_string()),
+        "upsert_tick" | "remove_tick" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| "定期処理".to_string()),
+        "get_language_reference" => args
+            .get("topic")
+            .and_then(Value::as_str)
+            .map(|topic| format!("仕様確認 · {topic}"))
+            .unwrap_or_else(|| "仕様を確認".to_string()),
         "rename_app" => args
             .get("name")
             .and_then(Value::as_str)
@@ -2037,5 +2172,51 @@ mod tests {
             ),
             "update_node · 一括編集"
         );
+    }
+
+    #[test]
+    fn screen_scoped_replace_guard_requires_the_active_screen() {
+        let active = "Game";
+        let hidden = json!({
+            "screen": {
+                "name": "Timers",
+                "view": { "id": "timers_root", "kind": "vstack" }
+            }
+        });
+        let error = validate_screen_scoped_tool_call(active, "replace_screen", &hidden)
+            .expect_err("new hidden screen must be rejected");
+        assert!(error.contains("表示中の画面は Game"));
+        assert!(error.contains("screen_name"));
+
+        let valid = json!({
+            "screen_name": "Game",
+            "screen": {
+                "name": "Game",
+                "view": { "id": "game_root", "kind": "vstack" }
+            }
+        });
+        assert!(validate_screen_scoped_tool_call(active, "replace_screen", &valid).is_ok());
+
+        let mismatched = json!({
+            "screen_name": "Game",
+            "screen": {
+                "name": "Timers",
+                "view": { "id": "timers_root", "kind": "vstack" }
+            }
+        });
+        assert!(validate_screen_scoped_tool_call(active, "replace_screen", &mismatched).is_err());
+
+        let batched = json!({
+            "edits": [{
+                "tool": "replace_screen",
+                "arguments": hidden
+            }]
+        });
+        let error = validate_screen_scoped_tool_call(active, "apply_edits", &batched)
+            .expect_err("nested hidden screen must be rejected");
+        assert!(error.contains("edits[0]"));
+
+        let sexpr_other = json!({ "screen_name": "Timers", "sexpr": "(screen Timers)" });
+        assert!(validate_screen_scoped_tool_call(active, "replace_screen", &sexpr_other).is_err());
     }
 }

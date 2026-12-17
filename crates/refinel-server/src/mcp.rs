@@ -4,9 +4,12 @@ use refinel_core::RewriteOp;
 use refinel_core::ast::{LiteralValue, TokenCategory};
 use refinel_core::document::{
     ActionSpec, EnumSpec, FnSpec, NodeSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec,
-    StyleSpec,
+    StyleSpec, TickSpec,
 };
 use refinel_core::printer::render_screen_document;
+use refinel_core::schema::{
+    LANGUAGE_REFERENCE_TOPICS, all_view_kind_tags, language_reference_json,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -124,8 +127,8 @@ impl McpServer {
                     .unwrap_or_else(|| json!({}));
                 match self.backend.call_tool(tool_name, arguments).await {
                     Ok(value) => {
-                        let text = serde_json::to_string_pretty(&value)
-                            .unwrap_or_else(|_| value.to_string());
+                        let text =
+                            serde_json::to_string(&value).unwrap_or_else(|_| value.to_string());
                         Ok(json!({
                             "content": [
                                 {
@@ -200,14 +203,15 @@ fn expected_revision_schema() -> Value {
 }
 
 fn node_schema() -> Value {
+    let view_kinds = all_view_kind_tags();
     json!({
         "type": "object",
-        "description": "Node {id,kind,props?,condition?,for?,children?}. Props hold JSON literals, ':keyword/:token/:icon/:style', {action,args}, {bind}, or expression objects. if needs condition and 2 children; for uses {item,items,key?} and 1 child.",
+        "description": "View node {id,kind,props?,condition?,for?,children?}. Props hold JSON literals, ':keyword/:token/:icon/:style', {action,args}, {bind}, or expr. if: condition+2 children; for: {item,items,key?}+1 child.",
         "properties": {
             "id": { "type": "string" },
             "kind": {
                 "type": "string",
-                "enum": ["vstack", "hstack", "box", "text", "button", "text-field", "if", "for"]
+                "enum": view_kinds
             },
             "props": { "type": "object", "additionalProperties": true },
             "condition": { "description": "Expression: literal scalar or object with kind such as var, call, binary, if, let, match, field, list, some, ok, err, none, capability_call, record_update, lambda, unary." },
@@ -221,16 +225,33 @@ fn node_schema() -> Value {
 fn screen_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Screen {name,states?,functions?,actions?,view}. State {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}. Types: int, float, bool, string, unit, type name, {list:T}, {option:T}, {result:{ok:T,err:E}}.",
+        "description": "Screen {name,states?,functions?,actions?,ticks?,view}. State {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Types: int, float, bool, string, unit, type name, {list:T}, {option:T}, {result:{ok:T,err:E}}.",
         "properties": {
             "name": { "type": "string" },
             "states": { "type": "array", "items": { "type": "object" } },
             "functions": { "type": "array", "items": { "type": "object" } },
             "actions": { "type": "array", "items": { "type": "object" } },
+            "ticks": { "type": "array", "items": { "type": "object" } },
             "view": node_schema()
         },
         "required": ["name", "view"]
     })
+}
+
+pub fn is_known_tool(name: &str) -> bool {
+    is_edit_tool(name)
+        || matches!(
+            name,
+            "get_source"
+                | "get_document"
+                | "get_selection"
+                | "get_state"
+                | "get_language_reference"
+                | "apply_edits"
+                | "propose_variants"
+                | "verify"
+                | "compile"
+        )
 }
 
 pub fn tool_definitions() -> Vec<Value> {
@@ -244,6 +265,19 @@ pub fn tool_definitions() -> Vec<Value> {
                     "screen": { "type": "string", "description": "Optional screen name filter." },
                     "node_id": { "type": "string", "description": "Optional node id filter." },
                     "summary": { "type": "boolean", "description": "Return a compact outline without full AST bodies." }
+                }
+            }
+        }),
+        json!({
+            "name": "get_language_reference",
+            "description": "Read compiler-generated Refinel DSL reference (views, props, animation, ticks, expressions, statements, types, functions, capabilities).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "enum": LANGUAGE_REFERENCE_TOPICS
+                    }
                 }
             }
         }),
@@ -283,7 +317,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "apply_edits",
-            "description": "Apply 1-50 document edits atomically in order in one commit. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state, remove_state, upsert_action, remove_action, rename_app. Node {id,kind,props?,condition?,for?,children?}; screen {name,view,states?,functions?,actions?}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}. Action statements use kind set, await, animate, do, if, let, match, expr. Nested expected_revision is rejected.",
+            "description": "Apply 1-50 document edits atomically in order in one commit. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state, remove_state, upsert_action, remove_action, upsert_tick, remove_tick, rename_app. Node {id,kind,props?,condition?,for?,children?}; screen {name,view,states?,functions?,actions?,ticks?}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Action statements use kind set, await, animate, do, if, let, match, expr.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -407,6 +441,10 @@ pub(crate) async fn execute_local_tool_with_undo_group(
         "get_state" => {
             let res = session.get_state().await;
             serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "get_language_reference" => {
+            let topic = optional_string_arg(&arguments, "topic")?;
+            language_reference_json(topic.as_deref())
         }
         "apply_edits" => {
             let edits = arguments
@@ -568,27 +606,10 @@ pub(crate) fn is_edit_tool(name: &str) -> bool {
             | "remove_state"
             | "upsert_action"
             | "remove_action"
+            | "upsert_tick"
+            | "remove_tick"
             | "rename_app"
     )
-}
-
-/// Single source of truth for executable MCP/AI tool names.
-///
-/// Covers the advertised core surface plus all legacy individual tool aliases
-/// that remain accepted for backwards compatibility.
-pub fn is_known_tool(name: &str) -> bool {
-    is_edit_tool(name)
-        || matches!(
-            name,
-            "get_document"
-                | "get_source"
-                | "get_selection"
-                | "get_state"
-                | "apply_edits"
-                | "propose_variants"
-                | "verify"
-                | "compile"
-        )
 }
 
 async fn parse_edit_tool_ops(
@@ -778,6 +799,25 @@ async fn parse_edit_tool_ops(
             let name = require_string_arg(arguments, "name")?;
             Ok(vec![RewriteOp::RemoveAction { screen_name, name }])
         }
+        "upsert_tick" => {
+            let screen_name = Some(active_or_arg_screen(session, arguments).await?);
+            let tick: TickSpec = serde_json::from_value(arguments.clone())
+                .map_err(|e| format!("invalid tick: {e}"))?;
+            Ok(vec![RewriteOp::UpsertTick { screen_name, tick }])
+        }
+        "remove_tick" => {
+            let screen_name = Some(active_or_arg_screen(session, arguments).await?);
+            let action = arguments
+                .get("action")
+                .or_else(|| arguments.get("name"))
+                .and_then(Value::as_str)
+                .map(String::from)
+                .ok_or_else(|| "remove_tick requires string 'action'".to_string())?;
+            Ok(vec![RewriteOp::RemoveTick {
+                screen_name,
+                action,
+            }])
+        }
         "rename_app" => {
             let name = require_string_arg(arguments, "name")?;
             Ok(vec![RewriteOp::SetAppName { name }])
@@ -807,6 +847,7 @@ async fn commit_tool_ops(
     let mut payload = serde_json::Map::new();
     payload.insert("ok".to_string(), json!(res.ok));
     payload.insert("revision".to_string(), json!(res.revision));
+    payload.insert("changed".to_string(), json!(res.changed));
     if !changed_nodes.is_empty() {
         payload.insert("changed_nodes".to_string(), json!(changed_nodes));
     }
@@ -883,6 +924,8 @@ fn changed_nodes_for_ops(ops: &[RewriteOp]) -> Vec<String> {
             | RewriteOp::RemoveState { .. }
             | RewriteOp::UpsertAction { .. }
             | RewriteOp::RemoveAction { .. }
+            | RewriteOp::UpsertTick { .. }
+            | RewriteOp::RemoveTick { .. }
             | RewriteOp::SetAppName { .. } => {}
         }
     }

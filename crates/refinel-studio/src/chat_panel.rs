@@ -1378,6 +1378,7 @@ fn format_designer_tool_summary(summary: &str) -> String {
 fn designer_label_for_tool_name(name: &str) -> Option<&'static str> {
     match name {
         "get_source" | "get_document" | "get_selection" | "get_state" => Some("画面を確認"),
+        "get_language_reference" => Some("仕様を確認"),
         "replace_screen" => Some("画面を更新"),
         "remove_screen" => Some("画面を削除"),
         "propose_variants" => Some("比較案を作成"),
@@ -1393,7 +1394,7 @@ fn designer_label_for_tool_name(name: &str) -> Option<&'static str> {
         }
         "upsert_function" | "remove_function" => Some("処理を変更"),
         "upsert_state" | "remove_state" => Some("状態を変更"),
-        "upsert_action" | "remove_action" => Some("動きを変更"),
+        "upsert_action" | "remove_action" | "upsert_tick" | "remove_tick" => Some("動きを変更"),
         "set_capabilities" => Some("機能を更新"),
         "rename_app" => Some("アプリ名を変更"),
         _ => None,
@@ -1405,6 +1406,7 @@ const STRUCTURED_TOOL_NAMES: &[&str] = &[
     "get_document",
     "get_selection",
     "get_state",
+    "get_language_reference",
     "insert_node",
     "replace_node",
     "remove_node",
@@ -1425,6 +1427,8 @@ const STRUCTURED_TOOL_NAMES: &[&str] = &[
     "remove_state",
     "upsert_action",
     "remove_action",
+    "upsert_tick",
+    "remove_tick",
     "rename_app",
 ];
 
@@ -1963,6 +1967,18 @@ mod tests {
         assert_eq!(
             format_designer_tool_summary("get_source: get_source"),
             "画面を確認"
+        );
+        assert_eq!(
+            format_designer_tool_summary("get_language_reference: 仕様確認 · ticks"),
+            "仕様を確認"
+        );
+        assert_eq!(
+            format_designer_tool_summary("upsert_tick: step"),
+            "動きを変更"
+        );
+        assert_eq!(
+            format_designer_tool_summary("remove_tick: step"),
+            "動きを変更"
         );
         let logic_rec = ToolExecutionRecord {
             id: "5".to_string(),

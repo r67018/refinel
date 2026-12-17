@@ -664,9 +664,10 @@ async fn mock_mode_and_http_mcp_endpoint_work() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     for tool in [
         "get_document",
+        "get_language_reference",
         "update_node",
         "apply_edits",
         "propose_variants",
@@ -3312,6 +3313,280 @@ async fn openai_verify_only_turn_does_not_claim_changes_were_applied() {
 }
 
 #[tokio::test]
+async fn openai_hidden_screen_edit_is_rejected_and_recovered() {
+    let tmp = TempDirGuard::new("openai-hidden-screen-repair");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let hidden_screen = json!({
+        "screen": {
+            "name": "Timers",
+            "view": {
+                "id": "timers_root",
+                "kind": "vstack",
+                "children": [
+                    { "id": "timers_title", "kind": "text", "props": { "value": "Timers" } }
+                ]
+            }
+        }
+    })
+    .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let saw_guard = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&saw_guard);
+    let mock_server = tokio::spawn(async move {
+        for turn in 0..6 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let request = read_http_request(&mut socket).await;
+            let body = http_json_body(&request);
+            if body["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["role"] == "tool"
+                        && message["content"].as_str().is_some_and(|content| {
+                            content.contains("表示中の画面は Home")
+                                && content.contains("screen_name")
+                        })
+                })
+            }) {
+                observed.store(1, Ordering::SeqCst);
+            }
+            let response_body = if turn == 0 {
+                sse_tool_call("call_hidden_screen", "replace_screen", &hidden_screen)
+            } else if turn == 1 {
+                let arguments =
+                    json!({ "node_id": "title", "prop": "size", "value": 36 }).to_string();
+                sse_tool_call("call_visible_edit", "update_node", &arguments)
+            } else {
+                sse_text("")
+            };
+            write_sse_response(&mut socket, &response_body).await;
+            if turn >= 2 {
+                break;
+            }
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("タイトルサイズを36にして").await;
+
+    assert_eq!(
+        saw_guard.load(Ordering::SeqCst),
+        1,
+        "the hidden-screen rejection must be returned to the model"
+    );
+    assert_eq!(reply.content, "変更を適用しました。");
+    assert_eq!(session.active_screen_name().await, "Home");
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 36"), "source:\n{source}");
+    assert!(!source.contains("(screen Timers"), "source:\n{source}");
+    assert!(
+        reply.tool_calls.iter().any(|record| {
+            record.name == "replace_screen" && record.status == ToolRunStatus::Error
+        }),
+        "the rejected hidden-screen edit must be logged as an error: {:?}",
+        reply.tool_calls
+    );
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn openai_hidden_screen_edit_without_retry_does_not_claim_changes_were_applied() {
+    let tmp = TempDirGuard::new("openai-hidden-screen-false-success");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let hidden_screen = json!({
+        "screen": {
+            "name": "Timers",
+            "view": {
+                "id": "timers_root",
+                "kind": "vstack",
+                "children": [
+                    { "id": "timers_title", "kind": "text", "props": { "value": "Timers" } }
+                ]
+            }
+        }
+    })
+    .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mock_server = tokio::spawn(async move {
+        for turn in 0..2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let _request = read_http_request(&mut socket).await;
+            let response_body = if turn == 0 {
+                sse_tool_call("call_hidden_screen", "replace_screen", &hidden_screen)
+            } else {
+                sse_text("")
+            };
+            write_sse_response(&mut socket, &response_body).await;
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("デモを作って").await;
+
+    assert_eq!(reply.content, "画面は変更されていません。");
+    assert_eq!(session.active_screen_name().await, "Home");
+    assert_eq!(reply.tool_calls.len(), 1);
+    assert_eq!(reply.tool_calls[0].name, "replace_screen");
+    assert_eq!(reply.tool_calls[0].status, ToolRunStatus::Error);
+    let (_, source) = session.snapshot().await;
+    assert_eq!(source, COUNTER_RFL);
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn openai_noop_edit_does_not_claim_changes_were_applied() {
+    let tmp = TempDirGuard::new("openai-noop-edit");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mock_server = tokio::spawn(async move {
+        for turn in 0..2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let _request = read_http_request(&mut socket).await;
+            let response_body = if turn == 0 {
+                let arguments =
+                    json!({ "node_id": "title", "prop": "size", "value": 28 }).to_string();
+                sse_tool_call("call_noop", "update_node", &arguments)
+            } else {
+                sse_text("")
+            };
+            write_sse_response(&mut socket, &response_body).await;
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("タイトルサイズを28にして").await;
+
+    assert_eq!(reply.content, "画面は変更されていません。");
+    let (_, source) = session.snapshot().await;
+    assert_eq!(source, COUNTER_RFL);
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn openai_keeps_current_request_read_results_across_tool_turns() {
+    let tmp = TempDirGuard::new("openai-current-read-retention");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let saw_retained_reads = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&saw_retained_reads);
+    let mock_server = tokio::spawn(async move {
+        for turn in 0..6 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let request = read_http_request(&mut socket).await;
+            let body = http_json_body(&request);
+            if turn == 2 {
+                let tool_contents: Vec<&str> = body["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|message| message["role"] == "tool")
+                    .filter_map(|message| message["content"].as_str())
+                    .collect();
+                if tool_contents.len() == 2
+                    && tool_contents[0].contains("\"document\"")
+                    && tool_contents[0].contains("CounterApp")
+                    && tool_contents[1].contains("\"app_name\"")
+                    && tool_contents
+                        .iter()
+                        .all(|content| *content != "{\"truncated\":true}")
+                {
+                    observed.store(1, Ordering::SeqCst);
+                }
+            }
+            let response_body = match turn {
+                0 => sse_tool_call("call_doc", "get_document", "{}"),
+                1 => sse_tool_call("call_state", "get_state", "{}"),
+                2 => {
+                    let arguments =
+                        json!({ "node_id": "title", "prop": "size", "value": 36 }).to_string();
+                    sse_tool_call("call_edit", "update_node", &arguments)
+                }
+                _ => sse_text(""),
+            };
+            write_sse_response(&mut socket, &response_body).await;
+            if turn >= 3 {
+                break;
+            }
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("タイトルサイズを36にして").await;
+
+    assert_eq!(
+        saw_retained_reads.load(Ordering::SeqCst),
+        1,
+        "earlier reads in the same request must remain in provider context"
+    );
+    assert_eq!(reply.content, "変更を適用しました。");
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 36"), "source:\n{source}");
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
 async fn websocket_ai_chat_syncs_config_and_executes_edits() {
     let session = DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source");
     let ai_chat = Arc::new(AiChatEngine::new(Arc::clone(&session)));
@@ -5364,6 +5639,7 @@ async fn openai_screen_tools_advertise_structured_editing_only() {
     let req_text = captured_req.lock().unwrap().clone();
     for tool in [
         "get_document",
+        "get_language_reference",
         "update_node",
         "apply_edits",
         "propose_variants",
@@ -5398,6 +5674,10 @@ async fn openai_screen_tools_advertise_structured_editing_only() {
         "system prompt must not embed the semantic document"
     );
     assert!(!req_text.contains("現在のドキュメント"));
+    assert!(
+        !req_text.contains("expected_revision"),
+        "AI tool schemas must omit the repeated revision guard"
+    );
 }
 
 #[tokio::test]
@@ -5910,15 +6190,16 @@ async fn apply_edits_accepts_flat_op_and_legacy_tool_entries() {
 #[test]
 fn mcp_tool_definitions_stay_compact() {
     let definitions = refinel_server::mcp::tool_definitions();
-    assert_eq!(definitions.len(), 6);
+    assert_eq!(definitions.len(), 7);
     let json = serde_json::to_string(&definitions).expect("serialize tool definitions");
     assert!(
-        json.len() < 6500,
+        json.len() < 7000,
         "tool definitions grew too large: {} chars",
         json.len()
     );
     for tool in [
         "get_document",
+        "get_language_reference",
         "update_node",
         "apply_edits",
         "propose_variants",
@@ -5932,12 +6213,127 @@ fn mcp_tool_definitions_stay_compact() {
             "{tool} must be advertised"
         );
     }
+    let apply_edits = definitions
+        .iter()
+        .find(|def| def["name"] == "apply_edits")
+        .expect("apply_edits definition");
+    let apply_desc = apply_edits["description"].as_str().unwrap_or("");
     assert!(
-        definitions
-            .iter()
-            .any(|definition| definition["name"] == "apply_edits"),
-        "apply_edits must be advertised"
+        apply_desc.contains("upsert_tick") && apply_desc.contains("remove_tick"),
+        "apply_edits description must list tick ops: {apply_desc}"
     );
+
+    // Every ViewKind from refinel-core must appear in the structured view schema enum.
+    let propose_variants = definitions
+        .iter()
+        .find(|def| def["name"] == "propose_variants")
+        .expect("propose_variants definition");
+    let kind_enum = propose_variants["inputSchema"]["properties"]["variants"]["items"]
+        ["properties"]["screen"]["properties"]["view"]["properties"]["kind"]["enum"]
+        .as_array()
+        .expect("kind enum");
+    for kind in refinel_core::ast::ViewKind::ALL {
+        assert!(
+            kind_enum.iter().any(|v| v.as_str() == Some(kind.as_str())),
+            "view schema missing view kind '{}'",
+            kind.as_str()
+        );
+    }
+}
+
+#[tokio::test]
+async fn mcp_language_reference_and_tick_tools_work_end_to_end() {
+    let source = r##"(app RunnerMcpTest
+  (screen Home
+    (state running :bool true)
+    (state x :int 0)
+    (action step [] (set! x (+ x 1)))
+    (view
+      (zstack :id "stage" :width 300 :height 160 :clip true
+        (box :id "player" :width 24 :height 24 :offset-x x :offset-y 0)))))
+"##;
+    let session = DevSession::from_source(source.to_string(), None).expect("session");
+    let server = McpServer::new(McpBackend::Local(session.clone()));
+
+    let ref_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "get_language_reference",
+                "arguments": { "topic": "ticks" }
+            }
+        }))
+        .await
+        .expect("reference response");
+    assert_eq!(ref_resp["result"]["isError"], json!(false));
+    assert_eq!(
+        ref_resp["result"]["structuredContent"]["topic"],
+        json!("ticks")
+    );
+    assert!(
+        ref_resp["result"]["structuredContent"]["ticks"]["example_tick"]["every_ms"]
+            .as_f64()
+            .is_some()
+    );
+
+    let upsert_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "upsert_tick",
+                "arguments": {
+                    "every_ms": 16,
+                    "when": { "kind": "var", "name": "running" },
+                    "action": "step"
+                }
+            }
+        }))
+        .await
+        .expect("upsert_tick response");
+    assert_eq!(upsert_resp["result"]["isError"], json!(false));
+
+    let doc_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "get_document", "arguments": {} }
+        }))
+        .await
+        .expect("get_document response");
+    assert_eq!(
+        doc_resp["result"]["structuredContent"]["document"]["screens"][0]["ticks"][0]["action"],
+        json!("step")
+    );
+
+    let remove_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "remove_tick",
+                "arguments": { "action": "step" }
+            }
+        }))
+        .await
+        .expect("remove_tick response");
+    assert_eq!(remove_resp["result"]["isError"], json!(false));
+
+    let prompt = refinel_server::ai_providers::build_system_prompt(
+        &refinel_server::ai_providers::PromptContext {
+            scope: &refinel_server::ai_providers::AiEditScope::Screen,
+            active_screen: Some("Home"),
+        },
+        true,
+    );
+    assert!(prompt.contains("zstack"));
+    assert!(prompt.contains("get_language_reference"));
+    assert!(prompt.contains("upsert_tick"));
 }
 
 #[tokio::test]
@@ -5995,6 +6391,64 @@ async fn dev_session_tick_loop_advances_state_and_respects_pause() {
         .and_then(RuntimeValue::as_i64)
         .unwrap_or(0);
     assert_eq!(paused_val, later_val, "ticks must not advance while paused");
+
+    tick_handle.abort();
+}
+
+#[tokio::test]
+async fn dev_session_on_tick_once_fires_and_extends_with_key() {
+    let source = r#"
+(app OnceSessionApp
+  (screen Home
+    (state copied :bool false)
+    (state copy-seq :int 0)
+    (state hides :int 0)
+
+    (action copy []
+      (do
+        (set! copied true)
+        (set! copy-seq (+ copy-seq 1))))
+
+    (action hide-notice []
+      (do
+        (set! copied false)
+        (set! hides (+ hides 1))))
+
+    (on-tick :once 80 :when copied :key copy-seq (call hide-notice))
+
+    (view
+      (box :id "root"
+        (text :id "badge" :value (if copied "Copied" "Idle"))))))
+"#;
+    let session = DevSession::from_source(source.to_string(), None).expect("session");
+    assert!(!session.has_active_ticks());
+
+    let tick_handle = session.spawn_tick_loop();
+
+    // First tap starts 80ms countdown; another tap after 40ms extends it via :key.
+    session.invoke_action("copy", vec![]).await.expect("copy 1");
+    assert!(session.has_active_ticks());
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    session.invoke_action("copy", vec![]).await.expect("copy 2");
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    assert_eq!(
+        session.snapshot().await.0.state.get("copied"),
+        Some(&RuntimeValue::Bool(true)),
+        "timer should still be active because :key extended the deadline"
+    );
+
+    // Waiting past the extended 80ms deadline fires hide-notice once and goes idle.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if session.snapshot().await.0.state.get("copied") == Some(&RuntimeValue::Bool(false)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(16)).await;
+    }
+    let snap = session.snapshot().await.0;
+    assert_eq!(snap.state.get("copied"), Some(&RuntimeValue::Bool(false)));
+    assert_eq!(snap.state.get("hides"), Some(&RuntimeValue::Int(1)));
+    assert!(!session.has_active_ticks());
 
     tick_handle.abort();
 }

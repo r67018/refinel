@@ -1,6 +1,7 @@
 use crate::ai_config::{AiBackendKind, AiConfig, AvailableModel, ResolvedCliInvocation};
-use crate::mcp::tool_definitions;
+use crate::mcp::{is_known_tool, tool_definitions};
 use crate::storage::{SecretStore, default_secret_store};
+use refinel_core::schema::prompt_language_summary;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -113,18 +114,35 @@ pub enum AiEditScope {
 
 pub struct PromptContext<'a> {
     pub scope: &'a AiEditScope,
+    pub active_screen: Option<&'a str>,
 }
 
 pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> String {
+    let language_summary = prompt_language_summary();
     let mut prompt = match ctx.scope {
-        AiEditScope::Screen => "あなたは Refinel Studio のUI編集アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\
-             ソースコードは直接書かず、構造化ツールだけで編集する。編集前に get_document で現在の内容、状態、選択を確認する。状態確認のためだけに get_state や get_selection を呼ばない。検証エラーは自分で直し、検証を頼まれたら verify、出力確認を頼まれたら compile を使う。\n\
-             対象スコープ: 画面全体。単一の数値や色の指定は update_node で適用して完了する。複数プロパティは update_node の props でまとめて指定し、まとまった変更は apply_edits に {\"op\":\"...\",...} で並べて渡す。方向性に選択肢があるデザイン依頼では propose_variants で2〜3案を出す。基本構成を置いた後は余白、文字サイズ、色、角丸、配置を見直して仕上げる。完了は日本語で簡潔に報告する。\n"
-            .to_string(),
+        AiEditScope::Screen => {
+            let screen_scope = match ctx
+                .active_screen
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                Some(name) => format!(
+                    "対象スコープ: 画面全体。画面は {name}。get_document は screen、replace_screen は screen_name と screen.name に {name}。新規画面は禁止。"
+                ),
+                None => "対象スコープ: 画面全体。".to_string(),
+            };
+            format!(
+                "あなたは Refinel Studio のUI編集アシスタントです。日本語で簡潔に答え、括弧は使わない。内部記法やツール名は書かず見た目の変更だけを伝える。\n\
+                 構造化ツールだけで編集する。編集前に get_document で内容と状態と選択を確認し、検証エラーは自分で直す。出力確認は compile を使う。\n\
+                 {screen_scope}単発は update_node の props、複数は apply_edits を使う。選択肢があれば propose_variants で2〜3案出す。基本構成後は余白、文字サイズ、色、角丸、配置を見直し簡潔に報告する。\n\
+                 {language_summary}\n"
+            )
+        }
         AiEditScope::Node { node_id } => format!(
             "あなたは Refinel Studio のコンポーネント個別調整アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\
-             ソースコードは直接書かず、update_node だけで編集する。編集前に get_document で対象と状態、選択を確認する。複数プロパティは update_node の props でまとめて指定する。検証エラーは自分で直し、検証を頼まれたら verify を使う。単一の数値や色の指定は適用して完了する。余白、文字サイズ、色、角丸、配置を見直して仕上げ、完了は日本語で簡潔に報告する。\n\
-             対象スコープ: 選択中コンポーネント {node_id} のみ。他のコンポーネントや共有トークン、共有スタイルは変更しない。\n"
+             ソースコードは直接書かず、update_node だけで編集する。編集前に get_document で node_id \"{node_id}\" の内容、状態、選択を確認する。複数プロパティは update_node の props でまとめて指定し、検証エラーは自分で直す。単一の数値や色の指定は適用して完了する。余白、文字サイズ、色、角丸、配置を見直して仕上げ、完了は日本語で簡潔に報告する。\n\
+             対象スコープ: 選択中コンポーネント {node_id} のみ。他のコンポーネントや共有トークン、共有スタイルは変更しない。\n\
+             使えるプロパティやアニメーション指定に迷ったら推測せず get_language_reference を呼ぶ。\n"
         ),
     };
 
@@ -133,15 +151,15 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
             AiEditScope::Screen => {
                 prompt.push_str(
                     "\nツール呼び出しは <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>。複数同時可。\n\
-                     ツール: get_document {screen?,node_id?,summary?}, update_node {node_id,props?|prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node,ops?}, apply_edits {edits:[{op,...}]}, propose_variants {variants:[{title,screen}]}, verify {target?}, compile {target?,output_dir?}\n\
-                     apply_edits の op: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state, remove_state, upsert_action, remove_action, rename_app。各 edit は {\"op\":\"名前\",...引数}。複数プロパティは update_node の props で一括指定し、null で削除する。\n\
-                     値はリテラル、\":keyword/:token\"、{\"action\":\"名前\",\"args\":[...]}、{\"bind\":\"状態\"}、式オブジェクト。式は {\"kind\":\"var\",\"name\":\"x\"} などの kind 形式。ノードは {id,kind,props,children?,condition?,for?}、画面は {name,view,states?,functions?,actions?}。既存の get_document の形に合わせる。結果を見て必要なら続け、最後はツールタグなしで日本語の短い完了報告だけを返す。\n",
+                     ツール: get_document {screen?,node_id?,summary?}, get_language_reference {topic?}, update_node {node_id,props?|prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node,ops?}, apply_edits {edits:[{op,...}]}, propose_variants {variants:[{title,screen}]}, verify {target?}, compile {target?,output_dir?}\n\
+                     apply_edits の op: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state, remove_state, upsert_action, remove_action, upsert_tick, remove_tick, rename_app。各 edit は {\"op\":\"名前\",...引数}。複数プロパティは update_node の props で一括指定し、null で削除する。\n\
+                     値はリテラル、\":keyword/:token\"、{\"action\":\"名前\",\"args\":[...]}、{\"bind\":\"状態\"}、式オブジェクト。式は {\"kind\":\"var\",\"name\":\"x\"} などの kind 形式。ノードは {id,kind,props,children?,condition?,for?}、画面は {name,view,states?,functions?,actions?,ticks?}。既存の get_document の形に合わせ、仕様確認は必要な topic だけ get_language_reference で行い、早めに編集する。結果を見て必要なら続け、最後はツールタグなしで日本語の短い完了報告だけを返す。\n",
                 );
             }
             AiEditScope::Node { node_id } => {
                 prompt.push_str(&format!(
                     "\nツール呼び出しは <refinel_tool>{{\"name\":\"ツール名\",\"arguments\":{{...}}}}</refinel_tool>。複数同時可。\n\
-                     ツール: get_document {{node_id?,summary?}}, update_node {{\"node_id\":\"{node_id}\",props?|prop,value|token_ref|icon_ref|remove}}, verify {{target?}}\n\
+                     ツール: get_document {{node_id?,summary?}}, get_language_reference {{topic?}}, update_node {{\"node_id\":\"{node_id}\",props?|prop,value|token_ref|icon_ref|remove}}, verify {{target?}}\n\
                      結果を見て必要なら修正し、最後はツールタグなしで日本語の短い完了報告だけを返す。\n"
                 ));
             }
@@ -260,14 +278,27 @@ pub(crate) fn compact_stale_document_results(history: &mut [ConversationItem]) {
 ///
 /// The latest user request is always retained, even when a long tool loop has
 /// pushed it outside the recent-items budget. A window never starts in the
-/// middle of an assistant tool call and its results.
+/// middle of an assistant tool call and its results. Tool payloads from
+/// earlier user requests are compacted so they do not keep inflating provider
+/// requests, while the current request keeps its accumulated read results.
 pub(crate) fn conversation_window(
+    history: &[ConversationItem],
+    max_items: usize,
+) -> Vec<ConversationItem> {
+    let mut window = window_conversation_items(history, max_items);
+    if !window.is_empty() {
+        compact_stale_document_results(&mut window);
+        compact_conversation_window(&mut window);
+    }
+    window
+}
+
+fn window_conversation_items(
     history: &[ConversationItem],
     max_items: usize,
 ) -> Vec<ConversationItem> {
     let mut sanitized = history.to_vec();
     sanitize_conversation_history(&mut sanitized);
-    compact_stale_document_results(&mut sanitized);
     if max_items == 0 || sanitized.is_empty() {
         return Vec::new();
     }
@@ -298,8 +329,81 @@ pub(crate) fn conversation_window(
     window
 }
 
+const MAX_HISTORY_TOOL_OUTPUT_CHARS: usize = 8_000;
+const MAX_HISTORY_SINGLE_TOOL_OUTPUT_CHARS: usize = 1_500;
+const MAX_HISTORY_TOOL_ARGUMENT_CHARS: usize = 4_000;
+const MAX_HISTORY_SINGLE_TOOL_ARGUMENT_CHARS: usize = 400;
+const MAX_ACTIVE_TOOL_OUTPUT_CHARS: usize = 64_000;
+const MAX_ACTIVE_TOOL_ARGUMENT_CHARS: usize = 24_000;
+const COMPACTED_TOOL_OUTPUT: &str = "{\"truncated\":true}";
+
+fn compact_conversation_window(items: &mut [ConversationItem]) {
+    let latest_user = items
+        .iter()
+        .rposition(|item| matches!(item, ConversationItem::User(_)));
+    let latest_group = items.iter().rposition(|item| {
+        matches!(
+            item,
+            ConversationItem::Assistant { tool_calls, .. } if !tool_calls.is_empty()
+        )
+    });
+    let protect_from =
+        latest_group.filter(|index| latest_user.is_none_or(|user| *index > user));
+    let mut active_output_budget = MAX_ACTIVE_TOOL_OUTPUT_CHARS;
+    let mut active_argument_budget = MAX_ACTIVE_TOOL_ARGUMENT_CHARS;
+    let mut old_output_budget = MAX_HISTORY_TOOL_OUTPUT_CHARS;
+    let mut old_argument_budget = MAX_HISTORY_TOOL_ARGUMENT_CHARS;
+    for (index, item) in items.iter_mut().enumerate().rev() {
+        if protect_from.is_some_and(|protected| index >= protected) {
+            continue;
+        }
+        let active_turn = latest_user.is_some_and(|user| index > user);
+        match item {
+            ConversationItem::ToolResults(results) => {
+                for result in results.iter_mut().rev() {
+                    let chars = result.output_json.chars().count();
+                    if active_turn {
+                        if chars <= active_output_budget {
+                            active_output_budget -= chars;
+                        } else {
+                            result.output_json = COMPACTED_TOOL_OUTPUT.to_string();
+                        }
+                    } else if chars <= MAX_HISTORY_SINGLE_TOOL_OUTPUT_CHARS
+                        && chars <= old_output_budget
+                    {
+                        old_output_budget -= chars;
+                    } else {
+                        result.output_json = COMPACTED_TOOL_OUTPUT.to_string();
+                    }
+                }
+            }
+            ConversationItem::Assistant { tool_calls, .. } => {
+                for call in tool_calls.iter_mut().rev() {
+                    let chars = serde_json::to_string(&call.arguments)
+                        .map(|encoded| encoded.chars().count())
+                        .unwrap_or(usize::MAX);
+                    if active_turn {
+                        if chars <= active_argument_budget {
+                            active_argument_budget -= chars;
+                        } else {
+                            call.arguments = json!({ "truncated": true });
+                        }
+                    } else if chars <= MAX_HISTORY_SINGLE_TOOL_ARGUMENT_CHARS
+                        && chars <= old_argument_budget
+                    {
+                        old_argument_budget -= chars;
+                    } else {
+                        call.arguments = json!({ "truncated": true });
+                    }
+                }
+            }
+            ConversationItem::User(_) => {}
+        }
+    }
+}
+
 pub(crate) fn trim_conversation_history(history: &mut Vec<ConversationItem>, max_items: usize) {
-    *history = conversation_window(history, max_items);
+    *history = window_conversation_items(history, max_items);
 }
 
 pub fn build_cli_turn_input(
@@ -1635,7 +1739,7 @@ fn parse_tool_call_json(raw: &str) -> Option<ProviderToolCall> {
 }
 
 pub fn is_known_refinel_tool(name: &str) -> bool {
-    crate::mcp::is_known_tool(name)
+    is_known_tool(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -2026,7 +2130,7 @@ fn build_openai_tools(scope: &AiEditScope) -> Vec<Value> {
             AiEditScope::Screen => true,
             AiEditScope::Node { .. } => matches!(
                 def["name"].as_str(),
-                Some("get_document" | "update_node" | "verify")
+                Some("get_document" | "get_language_reference" | "update_node" | "verify")
             ),
         })
         .map(|def| {
@@ -2035,11 +2139,21 @@ fn build_openai_tools(scope: &AiEditScope) -> Vec<Value> {
                 "function": {
                     "name": def["name"],
                     "description": def["description"],
-                    "parameters": def["inputSchema"]
+                    "parameters": strip_ai_tool_schema_noise(def["inputSchema"].clone())
                 }
             })
         })
         .collect()
+}
+
+fn strip_ai_tool_schema_noise(mut schema: Value) -> Value {
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.remove("expected_revision");
+    }
+    if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+        required.retain(|value| value.as_str() != Some("expected_revision"));
+    }
+    schema
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -2630,6 +2744,7 @@ mod tests {
         let screen = build_system_prompt(
             &PromptContext {
                 scope: &AiEditScope::Screen,
+                active_screen: Some("Home"),
             },
             false,
         );
@@ -2639,12 +2754,15 @@ mod tests {
             screen.chars().count()
         );
         assert!(screen.contains("get_document"));
+        assert!(screen.contains("画面は Home"));
+        assert!(screen.contains("screen_name と screen.name に Home"));
         assert!(!screen.contains("ドキュメントの形式"));
         assert!(!screen.contains("S式ルール"));
 
         let screen_cli = build_system_prompt(
             &PromptContext {
                 scope: &AiEditScope::Screen,
+                active_screen: Some("Home"),
             },
             true,
         );
@@ -2658,10 +2776,155 @@ mod tests {
         let node_scope = AiEditScope::Node {
             node_id: "title".to_string(),
         };
-        let node_cli = build_system_prompt(&PromptContext { scope: &node_scope }, true);
+        let node_cli = build_system_prompt(
+            &PromptContext {
+                scope: &node_scope,
+                active_screen: None,
+            },
+            true,
+        );
         assert!(node_cli.contains("対象スコープ: 選択中コンポーネント title のみ"));
+        assert!(node_cli.contains("node_id \"title\""));
         assert!(!node_cli.contains("replace_screen"));
         assert!(!node_cli.contains("propose_variants"));
         assert!(node_cli.chars().count() < 1200, "CLI node prompt too long");
+    }
+
+    #[test]
+    fn conversation_window_compacts_old_tool_payloads_and_keeps_latest_group() {
+        let big_arguments = json!({ "screen": { "blob": "x".repeat(5_000) } });
+        let big_output = format!("{{\"payload\":\"{}\"}}", "y".repeat(12_000));
+        let history = vec![
+            user_item("前の依頼"),
+            ConversationItem::Assistant {
+                text: String::new(),
+                tool_calls: vec![ProviderToolCall {
+                    id: "call-big".to_string(),
+                    name: "replace_screen".to_string(),
+                    arguments: big_arguments,
+                }],
+            },
+            ConversationItem::ToolResults(vec![ToolResultItem {
+                tool_call_id: "call-big".to_string(),
+                tool_name: "replace_screen".to_string(),
+                output_json: big_output,
+                is_error: false,
+            }]),
+            user_item("デモを作って"),
+            call_item("call-latest", "get_state"),
+            result_item("call-latest", "get_state"),
+        ];
+
+        let window = conversation_window(&history, 28);
+
+        assert_eq!(window.len(), history.len());
+        assert!(matches!(&window[0], ConversationItem::User(text) if text == "前の依頼"));
+        let ConversationItem::Assistant { tool_calls, .. } = &window[1] else {
+            panic!("expected assistant tool call");
+        };
+        assert_eq!(tool_calls[0].arguments, json!({ "truncated": true }));
+        let ConversationItem::ToolResults(results) = &window[2] else {
+            panic!("expected tool results");
+        };
+        assert_eq!(results[0].output_json, "{\"truncated\":true}");
+        assert!(matches!(&window[3], ConversationItem::User(text) if text == "デモを作って"));
+        let ConversationItem::ToolResults(latest) = &window[5] else {
+            panic!("expected latest tool results");
+        };
+        assert_eq!(latest[0].output_json, "{}");
+        let serialized = serde_json::to_string(&window).expect("serialize window");
+        assert!(
+            serialized.chars().count() < 2_000,
+            "compacted window too large: {} chars",
+            serialized.chars().count()
+        );
+    }
+
+    #[test]
+    fn conversation_window_keeps_current_request_read_results_across_turns() {
+        let big_output = format!("{{\"document\":\"{}\"}}", "z".repeat(20_000));
+        let history = vec![
+            user_item("デモを作って"),
+            ConversationItem::Assistant {
+                text: String::new(),
+                tool_calls: vec![ProviderToolCall {
+                    id: "call-doc".to_string(),
+                    name: "get_document".to_string(),
+                    arguments: json!({}),
+                }],
+            },
+            ConversationItem::ToolResults(vec![ToolResultItem {
+                tool_call_id: "call-doc".to_string(),
+                tool_name: "get_document".to_string(),
+                output_json: big_output.clone(),
+                is_error: false,
+            }]),
+            call_item("call-state", "get_state"),
+            result_item("call-state", "get_state"),
+        ];
+
+        let window = conversation_window(&history, 28);
+
+        let ConversationItem::ToolResults(document) = &window[2] else {
+            panic!("expected get_document results");
+        };
+        assert_eq!(document[0].output_json, big_output);
+        assert!(
+            build_cli_turn_input("system", &history, false).contains(&big_output),
+            "CLI prompt must keep accumulated read results for the current request"
+        );
+    }
+
+    #[test]
+    fn trim_conversation_history_bounds_items_without_compacting_payloads() {
+        let big_output = format!("{{\"payload\":\"{}\"}}", "y".repeat(12_000));
+        let mut history = vec![
+            user_item("前の依頼"),
+            call_item("call-big", "get_document"),
+            ConversationItem::ToolResults(vec![ToolResultItem {
+                tool_call_id: "call-big".to_string(),
+                tool_name: "get_document".to_string(),
+                output_json: big_output.clone(),
+                is_error: false,
+            }]),
+            user_item("次の依頼"),
+        ];
+
+        trim_conversation_history(&mut history, 28);
+
+        assert_eq!(history.len(), 4);
+        let ConversationItem::ToolResults(results) = &history[2] else {
+            panic!("expected tool results");
+        };
+        assert_eq!(results[0].output_json, big_output);
+    }
+
+    #[test]
+    fn openai_tool_schemas_omit_revision_guard_while_mcp_keeps_it() {
+        for scope in [
+            AiEditScope::Screen,
+            AiEditScope::Node {
+                node_id: "title".to_string(),
+            },
+        ] {
+            let tools = build_openai_tools(&scope);
+            assert!(!tools.is_empty());
+            for tool in &tools {
+                assert!(
+                    tool["function"]["parameters"]["properties"]
+                        .get("expected_revision")
+                        .is_none(),
+                    "AI tool schema must omit expected_revision: {tool}"
+                );
+            }
+        }
+        assert!(
+            tool_definitions()
+                .iter()
+                .any(|def| def["inputSchema"]["properties"]
+                    .get("expected_revision")
+                    .is_some()),
+            "MCP tool schemas must keep the revision guard"
+        );
     }
 }
