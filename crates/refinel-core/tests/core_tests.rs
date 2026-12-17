@@ -1909,6 +1909,30 @@ fn rewrite_set_icon_and_toggle_stack_axis() {
 }
 
 #[test]
+fn align_anchor_defaults_to_leading_and_accepts_aliases() {
+    use refinel_core::{AlignAnchor, AxisAlign};
+
+    assert_eq!(AlignAnchor::from_keyword(None), AlignAnchor::LEADING);
+    assert_eq!(
+        AlignAnchor::LEADING,
+        AlignAnchor::new(AxisAlign::Start, AxisAlign::Center)
+    );
+    assert_eq!(AlignAnchor::from_keyword(Some("left")), AlignAnchor::LEADING);
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("right")),
+        AlignAnchor::new(AxisAlign::End, AxisAlign::Center)
+    );
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("right-bottom")),
+        AlignAnchor::new(AxisAlign::End, AxisAlign::End)
+    );
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("center")),
+        AlignAnchor::CENTER
+    );
+}
+
+#[test]
 fn verify_stacks_accept_two_dimensional_align_keywords() {
     let valid = r#"
 (app AlignApp
@@ -1918,7 +1942,13 @@ fn verify_stacks_accept_two_dimensional_align_keywords() {
         (hstack :id "row" :width :fill :align :leading
           (text :id "a" :value "A"))
         (vstack :id "panel" :height 120 :align :bottom-trailing
-          (text :id "b" :value "B"))))))
+          (text :id "b" :value "B"))
+        (vstack :id "left_alias" :align :left
+          (text :id "c" :value "C"))
+        (vstack :id "right_alias" :align :right
+          (text :id "d" :value "D"))
+        (vstack :id "corner_alias" :align :right-bottom
+          (text :id "e" :value "E"))))))
 "#;
     assert!(verify_source(valid).valid);
 

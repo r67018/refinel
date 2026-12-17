@@ -635,7 +635,7 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "size", label: "サイズ", symbol: "textformat.size", defaultValue: .int(16)),
                 AddablePropertySpec(name: "color", label: "文字色", symbol: "paintpalette", defaultValue: .str("#2563EB")),
                 AddablePropertySpec(name: "icon", label: "アイコン", symbol: "sparkles", defaultIconRef: ":icon/sparkles"),
-                AddablePropertySpec(name: "align", label: "テキスト揃え", symbol: "text.alignleft", defaultValue: .keyword("center")),
+                AddablePropertySpec(name: "align", label: "テキスト揃え", symbol: "text.alignleft", defaultValue: .keyword("leading")),
                 AddablePropertySpec(name: "wrap", label: "折り返し", symbol: "text.justify", defaultValue: .keyword("wrap")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#E2E8F0")),
                 AddablePropertySpec(name: "border-color", label: "外枠の色", symbol: "square", defaultValue: .str("#2563EB")),
@@ -666,7 +666,7 @@ private struct AddablePropertySpec: Identifiable {
             return [
                 AddablePropertySpec(name: "gap", label: "要素間隔", symbol: "distribute.vertical.center", defaultValue: .int(12)),
                 AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(16)),
-                AddablePropertySpec(name: "align", label: "整列", symbol: "align.horizontal.center", defaultValue: .keyword("center")),
+                AddablePropertySpec(name: "align", label: "整列", symbol: "align.horizontal.center", defaultValue: .keyword("leading")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#F1F5F9")),
                 AddablePropertySpec(name: "border-color", label: "外枠の色", symbol: "square", defaultValue: .str("#2563EB")),
                 AddablePropertySpec(name: "border", label: "外枠", symbol: "square", defaultValue: .int(1)),
@@ -678,7 +678,7 @@ private struct AddablePropertySpec: Identifiable {
         case "box":
             return [
                 AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(12)),
-                AddablePropertySpec(name: "align", label: "整列", symbol: "align.horizontal.center", defaultValue: .keyword("center")),
+                AddablePropertySpec(name: "align", label: "整列", symbol: "align.horizontal.center", defaultValue: .keyword("leading")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#F1F5F9")),
                 AddablePropertySpec(name: "border-color", label: "外枠の色", symbol: "square", defaultValue: .str("#2563EB")),
                 AddablePropertySpec(name: "border", label: "外枠", symbol: "square", defaultValue: .int(1)),
@@ -909,7 +909,7 @@ private struct PropertyEditorCard: View {
                 client: client
             )
         } else if prop.name == "align" {
-            if ["vstack", "hstack", "box"].contains(node.kind) {
+            if ["vstack", "hstack", "zstack", "box"].contains(node.kind) {
                 alignAxisEditor
             } else {
                 keywordPillEditor(options: alignOptions(for: node.kind))
@@ -1101,7 +1101,7 @@ private struct PropertyEditorCard: View {
         if case .keyword(let raw) = effectiveValue {
             keyword = RefinelTypography.normalizeKeyword(raw) ?? raw
         } else {
-            keyword = "center"
+            keyword = "leading"
         }
         return alignParts(from: keyword)
     }
@@ -1116,7 +1116,8 @@ private struct PropertyEditorCard: View {
         case "top-trailing", "right-top": return ("trailing", "top")
         case "bottom-leading", "left-bottom": return ("leading", "bottom")
         case "bottom-trailing", "right-bottom": return ("trailing", "bottom")
-        default: return ("center", "center")
+        case "center": return ("center", "center")
+        default: return ("leading", "center")
         }
     }
 

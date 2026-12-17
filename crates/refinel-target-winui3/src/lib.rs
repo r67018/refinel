@@ -5858,8 +5858,8 @@ fn winui_font_family(node: &ViewNode) -> String {
 
 fn winui_text_align(kw: &str) -> &'static str {
     match kw {
-        "leading" => "Left",
-        "trailing" => "Right",
+        "leading" | "left" => "Left",
+        "trailing" | "right" => "Right",
         _ => "Center",
     }
 }

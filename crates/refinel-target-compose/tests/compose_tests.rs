@@ -135,8 +135,9 @@ fn compiles_counter_example_to_unstyled_jetpack_compose() {
     ));
     assert!(screen.contains("Row("));
     assert!(screen.contains(
-        "horizontalArrangement = Arrangement.spacedBy(RefinelTokens.spaceSm, alignment = Alignment.CenterHorizontally)"
+        "horizontalArrangement = Arrangement.spacedBy(RefinelTokens.spaceSm, alignment = Alignment.Start)"
     ));
+    assert!(screen.contains("horizontalAlignment = Alignment.Start"));
     assert!(screen.contains(".testTag(\"home\")"));
     assert!(screen.contains(".testTag(\"title\")"));
     assert!(screen.contains(".testTag(\"memo_input\")"));

@@ -1452,8 +1452,8 @@ fn emit_view_node(
 
             if let Some(align_kw) = prop_keyword(node, "align") {
                 let text_align = match align_kw {
-                    "leading" => ".leading",
-                    "trailing" => ".trailing",
+                    "leading" | "left" => ".leading",
+                    "trailing" | "right" => ".trailing",
                     _ => ".center",
                 };
                 let _ = writeln!(out, "{pad}    .multilineTextAlignment({text_align})");
@@ -1668,8 +1668,8 @@ fn emit_view_node(
 
             if let Some(align_kw) = prop_keyword(node, "align") {
                 let text_align = match align_kw {
-                    "leading" => ".leading",
-                    "trailing" => ".trailing",
+                    "leading" | "left" => ".leading",
+                    "trailing" | "right" => ".trailing",
                     _ => ".center",
                 };
                 let _ = writeln!(out, "{pad}    .multilineTextAlignment({text_align})");

@@ -3295,8 +3295,8 @@ fn emit_font_family(node: &ViewNode) -> String {
 
 fn kotlin_text_align(kw: &str) -> &'static str {
     match kw {
-        "leading" => "TextAlign.Start",
-        "trailing" => "TextAlign.End",
+        "leading" | "left" => "TextAlign.Start",
+        "trailing" | "right" => "TextAlign.End",
         _ => "TextAlign.Center",
     }
 }

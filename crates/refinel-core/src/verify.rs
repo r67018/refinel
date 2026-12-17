@@ -1021,6 +1021,10 @@ impl<'a> Verifier<'a> {
                             | "bottom"
                             | "left"
                             | "right"
+                            | "left-top"
+                            | "right-top"
+                            | "left-bottom"
+                            | "right-bottom"
                             | "top-leading"
                             | "top-trailing"
                             | "bottom-leading"
@@ -5603,9 +5607,9 @@ fn is_valid_align(kind: ViewKind, kw: &str) -> bool {
 fn align_choices(kind: ViewKind) -> &'static str {
     match kind {
         ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
-            ":center, :leading, :trailing, :top, :bottom, :top-leading, :top-trailing, :bottom-leading, :bottom-trailing"
+            ":center, :leading, :left, :trailing, :right, :top, :bottom, :top-leading, :left-top, :top-trailing, :right-top, :bottom-leading, :left-bottom, :bottom-trailing, :right-bottom"
         }
-        ViewKind::Text | ViewKind::TextField => ":leading, :center, :trailing",
+        ViewKind::Text | ViewKind::TextField => ":leading, :left, :center, :trailing, :right",
         ViewKind::Button | ViewKind::If | ViewKind::For => "",
     }
 }

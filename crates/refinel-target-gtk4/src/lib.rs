@@ -1501,8 +1501,8 @@ fn emit_gtk_widget(
                 }
                 if let Some(align_kw) = prop_keyword(node, "align") {
                     let (xalign, justify) = match align_kw {
-                        "leading" => ("0.0", "gtk4::Justification::Left"),
-                        "trailing" => ("1.0", "gtk4::Justification::Right"),
+                        "leading" | "left" => ("0.0", "gtk4::Justification::Left"),
+                        "trailing" | "right" => ("1.0", "gtk4::Justification::Right"),
                         _ => ("0.5", "gtk4::Justification::Center"),
                     };
                     let _ = writeln!(out, "    {var}.set_xalign({xalign});");
@@ -1797,8 +1797,8 @@ fn emit_gtk_widget(
             }
             if let Some(align_kw) = prop_keyword(node, "align") {
                 let xalign = match align_kw {
-                    "leading" => "0.0",
-                    "trailing" => "1.0",
+                    "leading" | "left" => "0.0",
+                    "trailing" | "right" => "1.0",
                     _ => "0.5",
                 };
                 let _ = writeln!(out, "    {var}.set_alignment({xalign});");
@@ -2314,8 +2314,8 @@ fn emit_gtk_dynamic_widget(
                 }
                 if let Some(align_kw) = prop_keyword(node, "align") {
                     let (xalign, justify) = match align_kw {
-                        "leading" => ("0.0", "gtk4::Justification::Left"),
-                        "trailing" => ("1.0", "gtk4::Justification::Right"),
+                        "leading" | "left" => ("0.0", "gtk4::Justification::Left"),
+                        "trailing" | "right" => ("1.0", "gtk4::Justification::Right"),
                         _ => ("0.5", "gtk4::Justification::Center"),
                     };
                     let _ = writeln!(out, "{pad}{var}.set_xalign({xalign});");
@@ -2627,8 +2627,8 @@ fn emit_gtk_dynamic_widget(
             }
             if let Some(align_kw) = prop_keyword(node, "align") {
                 let xalign = match align_kw {
-                    "leading" => "0.0",
-                    "trailing" => "1.0",
+                    "leading" | "left" => "0.0",
+                    "trailing" | "right" => "1.0",
                     _ => "0.5",
                 };
                 let _ = writeln!(out, "{pad}{var}.set_alignment({xalign});");

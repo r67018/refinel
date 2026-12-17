@@ -1645,7 +1645,7 @@ fn named_styles_apply_to_matching_nodes_and_keep_local_overrides() {
 }
 
 #[test]
-fn non_root_stacks_center_children_along_main_axis() {
+fn stacks_default_to_leading_alignment() {
     let src = r##"(app CenteredStacks
   (tokens
     (color :bg :light "#FFFFFF" :dark "#111827")
@@ -1662,6 +1662,7 @@ fn non_root_stacks_center_children_along_main_axis() {
     let css = &bundle.files["styles.css"];
 
     let root = web_css_rule(css, "[data-refinel-id=\"root\"]");
+    assert_eq!(web_css_value(root, "align-items"), "flex-start");
     assert_eq!(web_css_value(root, "justify-content"), "center");
 
     let header = web_css_rule(css, "[data-refinel-id=\"header\"]");
@@ -1669,7 +1670,7 @@ fn non_root_stacks_center_children_along_main_axis() {
     assert_eq!(web_css_value(header, "justify-content"), "center");
 
     let panel = web_css_rule(css, "[data-refinel-id=\"panel\"]");
-    assert_eq!(web_css_value(panel, "align-items"), "center");
+    assert_eq!(web_css_value(panel, "align-items"), "flex-start");
     assert_eq!(web_css_value(panel, "justify-content"), "center");
 }
 
@@ -1700,6 +1701,35 @@ fn stacks_map_two_dimensional_align_keywords_to_axes() {
     let panel = web_css_rule(css, "[data-refinel-id=\"panel\"]");
     assert_eq!(web_css_value(panel, "align-items"), "flex-end");
     assert_eq!(web_css_value(panel, "justify-content"), "flex-end");
+}
+
+#[test]
+fn stacks_support_left_and_right_align_aliases() {
+    let src = r##"(app AliasAlignStacks
+  (screen Home
+    (view
+      (vstack :id "root" :align :top-leading
+        (vstack :id "left_stack" :width 200 :align :left
+          (text :id "a" :value "A"))
+        (vstack :id "right_stack" :width 200 :align :right
+          (text :id "b" :value "B"))
+        (hstack :id "right_row" :width 200 :align :right
+          (text :id "c" :value "C"))))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_web(&app).expect("compile");
+    let css = &bundle.files["styles.css"];
+
+    let left_stack = web_css_rule(css, "[data-refinel-id=\"left_stack\"]");
+    assert_eq!(web_css_value(left_stack, "align-items"), "flex-start");
+    assert_eq!(web_css_value(left_stack, "justify-content"), "center");
+
+    let right_stack = web_css_rule(css, "[data-refinel-id=\"right_stack\"]");
+    assert_eq!(web_css_value(right_stack, "align-items"), "flex-end");
+
+    let right_row = web_css_rule(css, "[data-refinel-id=\"right_row\"]");
+    assert_eq!(web_css_value(right_row, "align-items"), "center");
+    assert_eq!(web_css_value(right_row, "justify-content"), "flex-end");
 }
 
 #[test]

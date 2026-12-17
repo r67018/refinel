@@ -116,7 +116,7 @@ fn compile_swiftui_generates_pure_self_contained_bundle() {
     let home = &bundle.files["HomeView.swift"];
     assert!(home.contains("@State private var count: Int = 0"));
     assert!(home.contains("@State private var memo: String = \"\""));
-    assert!(home.contains("VStack(alignment: .center, spacing: RefinelTokens.spaceMd)"));
+    assert!(home.contains("VStack(alignment: .leading, spacing: RefinelTokens.spaceMd)"));
     assert!(home.contains("HStack(alignment: .center, spacing: RefinelTokens.spaceSm)"));
     assert!(home.contains("TextField(\"Type here\", text: $memo)"));
     assert!(home.contains(".textFieldStyle(.plain)"));
@@ -134,7 +134,7 @@ fn compile_swiftui_generates_pure_self_contained_bundle() {
 
     // Root frame MUST come before root background
     let frame_idx = home
-        .find(".frame(maxWidth: .infinity, maxHeight: .infinity)")
+        .find(".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)")
         .expect("root frame missing");
     let bg_idx = home
         .find(".background(RefinelTokens.colorBg)")
@@ -641,10 +641,12 @@ fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
     let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
     let home = &bundle.files["HomeView.swift"];
 
-    assert!(home.contains(".frame(maxWidth: .infinity, maxHeight: .infinity)"));
+    assert!(home.contains(
+        ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)"
+    ));
     assert!(!home.contains(".frame(width: 420"));
     assert!(!home.contains("height: 800"));
-    assert!(home.contains(".frame(width: 388, height: 120)"));
+    assert!(home.contains(".frame(width: 388, height: 120, alignment: .leading)"));
 
     swiftc_typecheck_bundle(&bundle.files, "root_full_viewport");
 }
@@ -670,11 +672,17 @@ fn compile_swiftui_maps_fill_to_infinite_frame_axes() {
     let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
     let home = &bundle.files["HomeView.swift"];
 
-    assert!(home.contains(".frame(maxWidth: .infinity)"));
-    assert!(home.contains(".frame(maxHeight: .infinity)"));
-    assert!(home.contains(".frame(maxWidth: .infinity, maxHeight: .infinity)"));
-    assert!(home.contains(".frame(minWidth: 120, maxWidth: 120, maxHeight: .infinity)"));
-    assert!(home.contains(".frame(maxWidth: .infinity, minHeight: 80, maxHeight: 80)"));
+    assert!(home.contains(".frame(maxWidth: .infinity, alignment: .leading)"));
+    assert!(home.contains(".frame(maxHeight: .infinity, alignment: .leading)"));
+    assert!(home.contains(
+        ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)"
+    ));
+    assert!(home.contains(
+        ".frame(minWidth: 120, maxWidth: 120, maxHeight: .infinity, alignment: .leading)"
+    ));
+    assert!(home.contains(
+        ".frame(maxWidth: .infinity, minHeight: 80, maxHeight: 80, alignment: .leading)"
+    ));
     assert!(!home.contains("width: :fill"));
     assert!(!home.contains("height: :fill"));
 
@@ -1205,11 +1213,12 @@ fn compile_swiftui_emits_percent_size_modifier_and_helper() {
     let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
     let home = &bundle.files["HomeView.swift"];
     assert!(
-        home.contains(".refinelPercentSize(widthPercent: 50, heightPercent: 25)"),
+        home.contains(".refinelPercentSize(widthPercent: 50, heightPercent: 25, alignment: .leading)"),
         "percent helper call missing:\n{home}"
     );
     assert!(
-        home.contains(".frame(width: 120)") && home.contains(".refinelPercentSize(widthPercent: nil, heightPercent: 40)"),
+        home.contains(".frame(width: 120, alignment: .leading)")
+            && home.contains(".refinelPercentSize(widthPercent: nil, heightPercent: 40, alignment: .leading)"),
         "mixed fixed/percent frame missing:\n{home}"
     );
     assert!(!home.contains("width: 50"));

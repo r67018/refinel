@@ -1237,8 +1237,8 @@ fn css_font_weight(kw: &str) -> &'static str {
 
 fn css_text_align(kw: &str) -> &'static str {
     match kw {
-        "leading" => "left",
-        "trailing" => "right",
+        "leading" | "left" => "left",
+        "trailing" | "right" => "right",
         _ => "center",
     }
 }
