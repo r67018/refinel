@@ -18,7 +18,7 @@ pub use animation::{
 };
 pub use ast::{
     AlignAnchor, App, AxisAlign, BUILTIN_PURE_FUNCTIONS, EnumDecl, EnumVariant, FnDecl, FnParam,
-    ForLoop, FunctionScope, ParseError, RecordDecl, RecordField, TextWrap, TickDecl,
+    ForLoop, FunctionScope, ParseError, RecordDecl, RecordField, TextWrap, TickDecl, TickMode,
     collect_animation_trigger_targets, is_builtin_pure_fn, parse_animation_trigger_keyword,
     parse_app, screen_has_animation_trigger, view_has_animation_trigger,
     view_has_animation_trigger_event,

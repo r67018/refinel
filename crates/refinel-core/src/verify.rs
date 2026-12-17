@@ -1588,14 +1588,15 @@ impl<'a> Verifier<'a> {
 
         // 5b. Validate on-tick declarations
         for tick in &screen.ticks {
-            if !tick.every_ms.is_finite() || tick.every_ms <= 0.0 {
+            if !tick.interval_ms.is_finite() || tick.interval_ms <= 0.0 {
                 self.error(
                     "invalid_tick_interval",
                     format!(
-                        "on-tick ':every' must be a positive finite number in milliseconds, got {}",
-                        tick.every_ms
+                        "on-tick '{}' must be a positive finite number in milliseconds, got {}",
+                        tick.mode.keyword(),
+                        tick.interval_ms
                     ),
-                    tick.every_span,
+                    tick.interval_span,
                 );
             }
             if let Some(when_expr) = &tick.when {
@@ -1607,6 +1608,16 @@ impl<'a> Verifier<'a> {
                     when_expr.span(),
                     "on-tick ':when' condition",
                 );
+            }
+            if let Some(key_expr) = &tick.key {
+                let key_ty = self.check_expr(key_expr, &base_env, &pure_ctx, None);
+                if matches!(key_ty, InferredType::Known(ValueType::Unit)) {
+                    self.error(
+                        "type_mismatch",
+                        "on-tick ':key' expression cannot have type :unit",
+                        key_expr.span(),
+                    );
+                }
             }
             let Some(action) = actions_by_name.get(tick.action.as_str()) else {
                 self.error(
