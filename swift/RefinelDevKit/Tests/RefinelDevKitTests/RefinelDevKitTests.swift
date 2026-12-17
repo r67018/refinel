@@ -409,6 +409,43 @@ final class RefinelDevKitTests: XCTestCase {
         XCTAssertEqual(mockModeJSON["enabled"] as? Bool, true)
     }
 
+    func testPercentPropValueAndLiteralWireFormat() throws {
+        let encodedPercent = try jsonObject(for: ResolvedPropValue.percent(value: 50.5))
+        XCTAssertEqual(encodedPercent["type"] as? String, "percent")
+        XCTAssertEqual(encodedPercent["value"] as? Double, 50.5)
+        let decodedPercent = try decoder.decode(
+            ResolvedPropValue.self,
+            from: try encoder.encode(ResolvedPropValue.percent(value: 50.5))
+        )
+        XCTAssertEqual(decodedPercent, .percent(value: 50.5))
+
+        let rawNodeJSON = """
+        {
+            "id": "half",
+            "kind": "box",
+            "props": [
+                {
+                    "name": "width",
+                    "value": { "type": "percent", "value": 50 },
+                    "provenance": { "kind": "literal", "source": "50%" }
+                }
+            ],
+            "children": []
+        }
+        """
+        let node = try decoder.decode(RenderNode.self, from: Data(rawNodeJSON.utf8))
+        XCTAssertEqual(node.prop(named: "width")?.value, .percent(value: 50))
+
+        let encodedLiteral = try jsonObject(for: LiteralValue.percent(33.5))
+        XCTAssertEqual(encodedLiteral["type"] as? String, "percent")
+        XCTAssertEqual(encodedLiteral["value"] as? Double, 33.5)
+        let decodedLiteral = try decoder.decode(
+            LiteralValue.self,
+            from: try encoder.encode(LiteralValue.percent(33.5))
+        )
+        XCTAssertEqual(decodedLiteral, .percent(33.5))
+    }
+
     func testTextFieldStateBindDecodingAndRoundtrip() throws {
         let rawJSON = """
         {

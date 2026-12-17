@@ -4,12 +4,13 @@ use crate::ast::{
 };
 use crate::document::{
     ActionSpec, EnumSpec, FnSpec, NodeSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec,
-    StyleSpec,
+    StyleSpec, TickSpec,
 };
 use crate::printer::{
     render_action, render_capabilities, render_color_token, render_enum, render_expr,
     render_function, render_node, render_number_token, render_prop_value, render_record,
-    render_screen, render_state, render_style, render_styles_section, render_tokens_section,
+    render_screen, render_state, render_style, render_styles_section, render_tick,
+    render_tokens_section,
 };
 use crate::sexpr::{SExpr, SExprKind, escape_string, format_number, parse_sexpr};
 use crate::span::Span;
@@ -224,6 +225,16 @@ pub enum RewriteOp {
         #[serde(default)]
         screen_name: Option<String>,
         name: String,
+    },
+    UpsertTick {
+        #[serde(default)]
+        screen_name: Option<String>,
+        tick: TickSpec,
+    },
+    RemoveTick {
+        #[serde(default)]
+        screen_name: Option<String>,
+        action: String,
     },
     SetAppName {
         name: String,
@@ -667,6 +678,13 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
         RewriteOp::RemoveAction { screen_name, name } => {
             apply_remove_action(source, &app, screen_name.as_deref(), name)
         }
+        RewriteOp::UpsertTick { screen_name, tick } => {
+            apply_upsert_tick(source, &app, screen_name.as_deref(), tick)
+        }
+        RewriteOp::RemoveTick {
+            screen_name,
+            action,
+        } => apply_remove_tick(source, &app, screen_name.as_deref(), action),
         RewriteOp::SetAppName { name } => apply_set_app_name(source, &app, name),
     }
 }
@@ -1823,6 +1841,40 @@ fn apply_remove_action(
         .ok_or_else(|| {
             invalid_op(format!(
                 "action '{name}' not found in screen '{}'",
+                screen.name
+            ))
+        })?;
+    Ok(remove_prop_span_cleanly(source, existing.span))
+}
+
+fn apply_upsert_tick(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    tick: &TickSpec,
+) -> Result<String, RewriteError> {
+    let rendered = render_tick(tick).map_err(invalid_op)?;
+    let screen = find_screen(app, screen_name)?;
+    if let Some(existing) = screen.ticks.iter().find(|item| item.action == tick.action) {
+        return Ok(replace_existing_form(source, existing.span, &rendered));
+    }
+    append_screen_form(source, screen, &rendered)
+}
+
+fn apply_remove_tick(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    action: &str,
+) -> Result<String, RewriteError> {
+    let screen = find_screen(app, screen_name)?;
+    let existing = screen
+        .ticks
+        .iter()
+        .find(|item| item.action == action)
+        .ok_or_else(|| {
+            invalid_op(format!(
+                "on-tick calling action '{action}' not found in screen '{}'",
                 screen.name
             ))
         })?;

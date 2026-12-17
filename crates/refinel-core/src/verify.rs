@@ -1223,6 +1223,20 @@ impl<'a> Verifier<'a> {
                             );
                         }
                     }
+                    PropValue::Literal(LiteralValue::Percent(p)) => {
+                        let allowed = matches!(prop.name.as_str(), "width" | "height");
+                        let valid = allowed && p.is_finite() && (0.0..=100.0).contains(p);
+                        if !valid {
+                            self.error(
+                                "invalid_style_value",
+                                format!(
+                                    "property ':{}' in style ':style/{}' must be a percentage from 0% to 100% for width or height",
+                                    prop.name, style.name
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
                     PropValue::TokenRef {
                         category,
                         name,
@@ -1317,6 +1331,10 @@ impl<'a> Verifier<'a> {
                             | "bottom"
                             | "left"
                             | "right"
+                            | "left-top"
+                            | "right-top"
+                            | "left-bottom"
+                            | "right-bottom"
                             | "top-leading"
                             | "top-trailing"
                             | "bottom-leading"
@@ -1898,14 +1916,15 @@ impl<'a> Verifier<'a> {
 
         // 5b. Validate on-tick declarations
         for tick in &screen.ticks {
-            if !tick.every_ms.is_finite() || tick.every_ms <= 0.0 {
+            if !tick.interval_ms.is_finite() || tick.interval_ms <= 0.0 {
                 self.error(
                     "invalid_tick_interval",
                     format!(
-                        "on-tick ':every' must be a positive finite number in milliseconds, got {}",
-                        tick.every_ms
+                        "on-tick '{}' must be a positive finite number in milliseconds, got {}",
+                        tick.mode.keyword(),
+                        tick.interval_ms
                     ),
-                    tick.every_span,
+                    tick.interval_span,
                 );
             }
             if let Some(when_expr) = &tick.when {
@@ -1917,6 +1936,16 @@ impl<'a> Verifier<'a> {
                     when_expr.span(),
                     "on-tick ':when' condition",
                 );
+            }
+            if let Some(key_expr) = &tick.key {
+                let key_ty = self.check_expr(key_expr, &base_env, &pure_ctx, None);
+                if matches!(key_ty, InferredType::Known(ValueType::Unit)) {
+                    self.error(
+                        "type_mismatch",
+                        "on-tick ':key' expression cannot have type :unit",
+                        key_expr.span(),
+                    );
+                }
             }
             let Some(action) = actions_by_name.get(tick.action.as_str()) else {
                 self.error(
@@ -4780,10 +4809,19 @@ impl<'a> Verifier<'a> {
         pure_ctx: &CheckCtx<'_, 'a>,
     ) {
         if !is_prop_allowed(kind, &prop.name) {
+            let allowed = crate::schema::allowed_props_for_view(kind);
             let hint = match prop.name.as_str() {
-                "on-tap" => " (only button nodes support :on-tap)",
-                "on-submit" | "bind" => " (only text-field nodes support this property)",
-                _ => "",
+                "on-tap" => " (only button nodes support :on-tap)".to_string(),
+                "on-submit" | "bind" => " (only text-field nodes support this property)".to_string(),
+                name if name.contains("animate") || name.contains("tick") => format!(
+                    " (for UI transitions use :animate, :animate-on, :duration, :delay, :loop, :easing, :keyframes, or (animate \"<node-id>\"); for continuous motion/loops use screen on-tick with :offset-x/:offset-y; allowed on '{}': {})",
+                    kind.as_str(),
+                    allowed.join(", ")
+                ),
+                _ if allowed.is_empty() => {
+                    format!(" ('{}' nodes do not accept properties)", kind.as_str())
+                }
+                _ => format!(" (allowed: {})", allowed.join(", ")),
             };
             self.error(
                 "invalid_prop",
@@ -5295,7 +5333,7 @@ impl<'a> Verifier<'a> {
                 "invalid_prop_value",
                 if allow_fill {
                     format!(
-                        "property ':{}' must be a number, :{}/* token, or :fill",
+                        "property ':{}' must be a number, a percentage from 0% to 100%, :{}/* token, or :fill",
                         prop.name,
                         expected_cat.as_str()
                     )
@@ -5304,6 +5342,27 @@ impl<'a> Verifier<'a> {
                         "property ':{}' must be a number or :{}/* token",
                         prop.name,
                         expected_cat.as_str()
+                    )
+                },
+                prop.value_span,
+            );
+            return;
+        }
+        if let PropValue::Literal(LiteralValue::Percent(p)) = &prop.value {
+            if allow_fill && p.is_finite() && (0.0..=100.0).contains(p) {
+                return;
+            }
+            self.error(
+                "invalid_prop_value",
+                if allow_fill {
+                    format!(
+                        "property ':{}' must be a percentage from 0% to 100%, got {}%",
+                        prop.name, p
+                    )
+                } else {
+                    format!(
+                        "property ':{}' does not accept a percentage value",
+                        prop.name
                     )
                 },
                 prop.value_span,
@@ -5404,11 +5463,19 @@ impl<'a> Verifier<'a> {
                 _ => {
                 self.error(
                     "invalid_prop_value",
-                    format!(
-                        "property ':{}' must be a number or :{}/* token",
-                        prop.name,
-                        expected_cat.as_str()
-                    ),
+                    if allow_fill {
+                        format!(
+                            "property ':{}' must be a number, a percentage from 0% to 100%, :{}/* token, or :fill",
+                            prop.name,
+                            expected_cat.as_str()
+                        )
+                    } else {
+                        format!(
+                            "property ':{}' must be a number or :{}/* token",
+                            prop.name,
+                            expected_cat.as_str()
+                        )
+                    },
                     prop.value_span,
                 );
             }
@@ -5801,229 +5868,31 @@ fn unify_inferred(a: &InferredType, b: &InferredType) -> Option<InferredType> {
 }
 
 pub(crate) fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
-    match kind {
-        ViewKind::VStack | ViewKind::HStack => {
-            matches!(
-                prop,
-                "gap"
-                    | "padding"
-                    | "margin"
-                    | "bg"
-                    | "border"
-                    | "border-color"
-                    | "radius"
-                    | "shadow"
-                    | "align"
-                    | "width"
-                    | "height"
-                    | "offset-x"
-                    | "offset-y"
-                    | "clip"
-                    | "animate"
-                    | "animate-on"
-                    | "duration"
-                    | "delay"
-                    | "loop"
-                    | "easing"
-                    | "keyframes"
-                    | "style"
-            )
-        }
-        ViewKind::Box | ViewKind::ZStack => {
-            matches!(
-                prop,
-                "padding"
-                    | "margin"
-                    | "bg"
-                    | "border"
-                    | "border-color"
-                    | "radius"
-                    | "shadow"
-                    | "align"
-                    | "width"
-                    | "height"
-                    | "offset-x"
-                    | "offset-y"
-                    | "clip"
-                    | "animate"
-                    | "animate-on"
-                    | "duration"
-                    | "delay"
-                    | "loop"
-                    | "easing"
-                    | "keyframes"
-                    | "style"
-            )
-        }
-        ViewKind::Text => {
-            matches!(
-                prop,
-                "value"
-                    | "icon"
-                    | "size"
-                    | "weight"
-                    | "font"
-                    | "color"
-                    | "bg"
-                    | "border"
-                    | "border-color"
-                    | "padding"
-                    | "margin"
-                    | "radius"
-                    | "shadow"
-                    | "width"
-                    | "height"
-                    | "offset-x"
-                    | "offset-y"
-                    | "align"
-                    | "wrap"
-                    | "animate"
-                    | "animate-on"
-                    | "duration"
-                    | "delay"
-                    | "loop"
-                    | "easing"
-                    | "keyframes"
-                    | "style"
-            )
-        }
-        ViewKind::Button => {
-            matches!(
-                prop,
-                "label"
-                    | "icon"
-                    | "on-tap"
-                    | "size"
-                    | "weight"
-                    | "font"
-                    | "color"
-                    | "bg"
-                    | "border"
-                    | "border-color"
-                    | "padding"
-                    | "margin"
-                    | "radius"
-                    | "shadow"
-                    | "width"
-                    | "height"
-                    | "offset-x"
-                    | "offset-y"
-                    | "animate"
-                    | "animate-on"
-                    | "duration"
-                    | "delay"
-                    | "loop"
-                    | "easing"
-                    | "keyframes"
-                    | "style"
-            )
-        }
-        ViewKind::TextField => {
-            matches!(
-                prop,
-                "placeholder"
-                    | "bind"
-                    | "on-submit"
-                    | "font"
-                    | "weight"
-                    | "size"
-                    | "color"
-                    | "bg"
-                    | "border"
-                    | "border-color"
-                    | "padding"
-                    | "margin"
-                    | "radius"
-                    | "shadow"
-                    | "width"
-                    | "height"
-                    | "offset-x"
-                    | "offset-y"
-                    | "align"
-                    | "animate"
-                    | "animate-on"
-                    | "duration"
-                    | "delay"
-                    | "loop"
-                    | "easing"
-                    | "keyframes"
-                    | "style"
-            )
-        }
-        ViewKind::If | ViewKind::For => false,
-    }
+    crate::schema::allowed_props_for_view(kind).contains(&prop)
 }
 
 fn is_styleable_prop(prop: &str) -> bool {
-    matches!(
-        prop,
-        "gap"
-            | "padding"
-            | "margin"
-            | "bg"
-            | "border"
-            | "border-color"
-            | "radius"
-            | "shadow"
-            | "align"
-            | "wrap"
-            | "width"
-            | "height"
-            | "color"
-            | "icon"
-            | "size"
-            | "weight"
-            | "font"
-    )
+    crate::schema::STYLEABLE_PROPS.contains(&prop)
 }
 
 fn is_valid_weight(kw: &str) -> bool {
-    matches!(
-        kw,
-        "ultra-light"
-            | "thin"
-            | "light"
-            | "regular"
-            | "medium"
-            | "semibold"
-            | "bold"
-            | "heavy"
-            | "black"
-    )
+    crate::schema::FONT_WEIGHT_KEYWORDS.contains(&kw)
 }
 
 fn is_valid_font_preset(kw: &str) -> bool {
-    matches!(
-        kw,
-        "system" | "default" | "rounded" | "serif" | "mono" | "monospaced"
-    )
+    crate::schema::FONT_PRESET_KEYWORDS.contains(&kw)
 }
 
 fn is_valid_align(kind: ViewKind, kw: &str) -> bool {
-    match kind {
-        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => matches!(
-            kw,
-            "center"
-                | "leading"
-                | "trailing"
-                | "top"
-                | "bottom"
-                | "top-leading"
-                | "top-trailing"
-                | "bottom-leading"
-                | "bottom-trailing"
-        ),
-        ViewKind::Text | ViewKind::TextField => matches!(kw, "leading" | "center" | "trailing"),
-        _ => false,
-    }
+    crate::schema::valid_align_keywords(kind).contains(&kw)
 }
 
 fn align_choices(kind: ViewKind) -> &'static str {
     match kind {
         ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
-            ":center, :leading, :trailing, :top, :bottom, :top-leading, :top-trailing, :bottom-leading, :bottom-trailing"
+            ":center, :leading, :left, :trailing, :right, :top, :bottom, :top-leading, :left-top, :top-trailing, :right-top, :bottom-leading, :left-bottom, :bottom-trailing, :right-bottom"
         }
-        ViewKind::Text | ViewKind::TextField => ":leading, :center, :trailing",
+        ViewKind::Text | ViewKind::TextField => ":leading, :left, :center, :trailing, :right",
         ViewKind::Button | ViewKind::If | ViewKind::For => "",
     }
 }

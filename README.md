@@ -61,6 +61,7 @@ Key GPUI Studio capabilities:
 - Search and place from the bundled Lucide icon catalog (1,848 icons with Japanese keyword search) and design motion in the 動き tab: start from a preset, convert it into editable keyframes, drag the easing curve, tune timing and loop, and replay or pause the live preview
 - Edit typography and colors live at 60fps across preset and custom OS fonts, weights, sizes, abstract `:icon/*` icons, and theme tokens showing active `Light`/`Dark` mode and affected usage count
 - Set text wrapping per text element from the Inspector or with `:wrap` (`:wrap`, `:nowrap`, or `:ellipsis`); Studio, live runtimes, and all compiled targets honor the setting
+- Size elements relative to their parent with percentage `:width` / `:height` values such as `50%`; Studio's Inspector provides a points/percentage unit switch with a live slider, and live runtimes plus all compiled targets honor the setting
 - Edit layouts visually: drag on-canvas container `:padding` and `:gap` handles, toggle `vstack` and `hstack` axes, and drag-and-drop nodes to reorder or move across stacks with safety checks
 - Stream live `PreviewPatch` updates at 60fps to connected iOS and Android devices while holding a drag lock that defers concurrent AI edits until release
 - Keep the In-App AI Chat panel open in the right-hand sidebar, where Inspector editing and chat share tabs, or switch it to a floating popover; apply natural-language design edits, generate comparison variants, verify, or compile directly on the shared `DevSession` and unified `Cmd+Z` / `Cmd+Shift+Z` Undo/Redo stack
@@ -149,6 +150,17 @@ Declare `http/get`, `http/post`, or `http/post-json` to call HTTP from actions. 
 
 HTTP capabilities are available on `swiftui`, `web`, `compose`, and `winui3`; `gtk4` currently rejects them. Android apps need the `android.permission.INTERNET` permission in their manifest. Live preview sends HTTP from the dev server rather than from connected mobile runtimes.
 
+## Percentage Sizing
+
+Use a percentage value from `0%` to `100%` on `:width` or `:height` to size an element relative to its parent's content area on that axis. Plain numbers remain absolute points, and `:fill` still fills the parent on that axis.
+
+```lisp
+(vstack :id "root"
+  (box :id "card" :width 50% :height 25%))
+```
+
+Studio's Inspector switches size units between points and percentages and shows a percentage slider and input. Named styles can also define percentage `:width` and `:height`. Percentages are valid only for `:width` and `:height`; other numeric properties reject them.
+
 ## Animations
 
 Animated nodes on `swiftui`, `web`, `compose`, `winui3`, and `gtk4` share the same timeline model. Use a built-in preset (`:fade-in`, `:slide-up`, `:slide-down`, `:slide-left`, `:slide-right`, `:pulse`, `:float`, `:bounce`, or `:shake`) with `:duration`, `:delay`, `:loop` (`:once`, `:infinite`, or `:alternate`), and `:easing` (`:linear`, `:ease-in`, `:ease-out`, `:ease-in-out`, or `:spring`).
@@ -222,33 +234,19 @@ Instances are expanded while parsing, so the runtime, Studio, and all five compi
 
 ## MCP Tools
 
-AI editing tools read and write a structured JSON document instead of raw `.rfl` source. The server validates every edit and renders canonical S-expressions for only the changed nodes or declarations, so brackets, escaping, and indentation are never authored by the model. Edit tools return only `ok`, `revision`, and `changed_nodes`; `apply_edits` batches multiple edit tool calls atomically. Legacy `sexpr` fields on `replace_screen` and `propose_variants` remain accepted for older MCP clients.
+AI editing tools read and write a structured JSON document instead of raw `.rfl` source. The server validates every edit and renders canonical S-expressions for only the changed nodes or declarations, so brackets, escaping, and indentation are never authored by the model. Edit tools return only `ok`, `revision`, `changed`, and `changed_nodes`; `apply_edits` batches multiple edits atomically. The MCP surface advertises seven core tools to keep tool schemas compact:
 
 | Tool | Purpose |
 | --- | --- |
-| `get_document` | Read the semantic app document; optional `screen` or `node_id` limits the response to that screen or subtree |
-| `get_source` | Read current `.rfl` source, file path, tokens with usage counts, capabilities, and revision |
-| `get_selection` | Read selected node ID, resolved props, provenance, and user AI note |
-| `get_state` | Read live runtime state, active screen, mock mode, connected clients, undo/redo availability, and capability history |
-| `update_node` | Update node properties with structured values, expressions, action calls, token bindings, token definitions, `toggle_stack_axis`, or `move_node` |
-| `insert_node` | Insert a structured node tree into a container at an index |
-| `replace_node` | Replace an existing node in place with a structured node tree |
-| `remove_node` | Remove a view node from a container |
-| `apply_edits` | Apply multiple edit tool calls atomically in order in one call |
-| `replace_screen` | Create or replace a screen from a structured screen object containing its states, functions, actions, and view tree |
-| `remove_screen` | Remove a screen while keeping at least one screen |
-| `set_capabilities` | Replace the app capability declarations |
-| `upsert_token` / `remove_token` | Create, update, or remove color, space, and radius tokens |
-| `upsert_style` / `remove_style` | Create, replace, or remove named styles |
-| `upsert_record` / `remove_record` | Create, replace, or remove record type declarations |
-| `upsert_enum` / `remove_enum` | Create, replace, or remove enum declarations |
-| `upsert_function` / `remove_function` | Create, replace, or remove app-level or screen-level pure functions |
-| `upsert_state` / `remove_state` | Create, replace, or remove screen state declarations |
-| `upsert_action` / `remove_action` | Create, replace, or remove screen actions with structured statement bodies |
-| `rename_app` | Rename the app identifier |
+| `get_document` | Read the app document with path, revision, active screen, runtime `state`, and `selected_node_id` when selected; optional `screen` or `node_id` scopes the result, and `summary: true` returns a compact structural outline |
+| `get_language_reference` | Read compiler-generated Refinel DSL reference by topic (`views`, `props`, `animation`, `ticks`, `expressions`, `statements`, `types`, `functions`, `capabilities`) |
+| `update_node` | Edit one node in a call: set multiple properties with `props` (`null` removes), single `prop`/`value`/`token_ref`/`icon_ref`/`remove`, `toggle_stack_axis`, `move_node`, or low-level `ops`; `token_ref` without `node_id` updates a token definition |
+| `apply_edits` | Apply 1–50 document edits atomically in order, using flat `{"op": ..., ...fields}` edits or legacy `{"tool": ..., "arguments": ...}` edits; supports node, screen, capability, token, style, record, enum, function, state, action, tick, and app-name operations |
+| `propose_variants` | Propose verified structured screen variants for live side-by-side comparison with shared state sync |
 | `verify` | Run syntax, unique node ID, abstract icon, token, capability, optional target capability compatibility, and type checks |
 | `compile` | Emit zero-dependency source files for `swiftui`, `web`, `compose`, `winui3`, or `gtk4` with no dev runtime or interpreter dependency |
-| `propose_variants` | Propose verified structured screen variants for live side-by-side comparison with shared state sync |
+
+Legacy individual tool names (`get_source`, `get_selection`, `get_state`, `insert_node`, `replace_node`, `remove_node`, `replace_screen`, `remove_screen`, `set_capabilities`, `upsert_token`/`remove_token`, `upsert_style`/`remove_style`, `upsert_record`/`remove_record`, `upsert_enum`/`remove_enum`, `upsert_function`/`remove_function`, `upsert_state`/`remove_state`, `upsert_action`/`remove_action`, `upsert_tick`/`remove_tick`, `rename_app`) remain accepted through `tools/call` and the CLI tool protocol for backwards compatibility, and legacy `sexpr` fields on `replace_screen` and `propose_variants` still work for older MCP clients.
 
 ## Verification Commands
 

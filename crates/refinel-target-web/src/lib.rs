@@ -1172,6 +1172,9 @@ fn emit_css_dimension_prop(
     match &prop.value {
         PropValue::Literal(LiteralValue::Int(i)) => Ok(Some(format!("{i}px"))),
         PropValue::Literal(LiteralValue::Float(f)) => Ok(Some(format!("{}px", format_number(*f)))),
+        PropValue::Literal(LiteralValue::Percent(p)) => {
+            Ok(Some(format!("{}%", format_number(*p))))
+        }
         PropValue::TokenRef {
             category,
             name,
@@ -1234,8 +1237,8 @@ fn css_font_weight(kw: &str) -> &'static str {
 
 fn css_text_align(kw: &str) -> &'static str {
     match kw {
-        "leading" => "left",
-        "trailing" => "right",
+        "leading" | "left" => "left",
+        "trailing" | "right" => "right",
         _ => "center",
     }
 }

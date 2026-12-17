@@ -197,6 +197,7 @@ impl App {
             }
             for tick in &screen.ticks {
                 if tick.when.as_ref().is_some_and(expr_needs_logic_support)
+                    || tick.key.as_ref().is_some_and(expr_needs_logic_support)
                     || tick.args.iter().any(expr_needs_logic_support)
                 {
                     return true;
@@ -450,6 +451,21 @@ impl ComponentParamKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickMode {
+    Every,
+    Once,
+}
+
+impl TickMode {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            TickMode::Every => ":every",
+            TickMode::Once => ":once",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComponentParam {
     pub name: String,
@@ -506,9 +522,11 @@ pub struct ComponentInstance {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TickDecl {
-    pub every_ms: f64,
-    pub every_span: Span,
+    pub mode: TickMode,
+    pub interval_ms: f64,
+    pub interval_span: Span,
     pub when: Option<Expr>,
+    pub key: Option<Expr>,
     pub action: String,
     pub args: Vec<Expr>,
     pub call_span: Span,
@@ -1004,6 +1022,13 @@ impl AlignAnchor {
         vertical: AxisAlign::Center,
     };
 
+    /// Default container alignment: children start at the leading (left) edge
+    /// and stay centered on the cross axis.
+    pub const LEADING: Self = Self {
+        horizontal: AxisAlign::Start,
+        vertical: AxisAlign::Center,
+    };
+
     pub const fn new(horizontal: AxisAlign, vertical: AxisAlign) -> Self {
         Self {
             horizontal,
@@ -1013,7 +1038,7 @@ impl AlignAnchor {
 
     pub fn from_keyword(keyword: Option<&str>) -> Self {
         let Some(raw) = keyword else {
-            return Self::CENTER;
+            return Self::LEADING;
         };
         match raw.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
             "leading" | "left" => Self::new(AxisAlign::Start, AxisAlign::Center),
@@ -1024,7 +1049,8 @@ impl AlignAnchor {
             "top-trailing" | "right-top" => Self::new(AxisAlign::End, AxisAlign::Start),
             "bottom-leading" | "left-bottom" => Self::new(AxisAlign::Start, AxisAlign::End),
             "bottom-trailing" | "right-bottom" => Self::new(AxisAlign::End, AxisAlign::End),
-            _ => Self::CENTER,
+            "center" => Self::CENTER,
+            _ => Self::LEADING,
         }
     }
 
@@ -1112,6 +1138,18 @@ impl TextWrap {
 }
 
 impl ViewKind {
+    pub const ALL: [Self; 9] = [
+        Self::VStack,
+        Self::HStack,
+        Self::ZStack,
+        Self::Box,
+        Self::Text,
+        Self::Button,
+        Self::TextField,
+        Self::If,
+        Self::For,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             ViewKind::VStack => "vstack",
@@ -1166,6 +1204,7 @@ pub enum LiteralValue {
     Str(String),
     Int(i64),
     Float(f64),
+    Percent(f64),
     Bool(bool),
     Keyword(String),
 }
@@ -1176,6 +1215,7 @@ impl LiteralValue {
             LiteralValue::Str(s) => escape_string(s),
             LiteralValue::Int(i) => i.to_string(),
             LiteralValue::Float(f) => format_number(*f),
+            LiteralValue::Percent(f) => format!("{}%", format_number(*f)),
             LiteralValue::Bool(b) => b.to_string(),
             LiteralValue::Keyword(k) => {
                 if k.starts_with(':') {
@@ -1236,6 +1276,21 @@ impl PropEntry {
             PropValue::Literal(LiteralValue::Keyword(kw))
                 if kw.trim().trim_start_matches(':').eq_ignore_ascii_case("fill")
         )
+    }
+
+    /// Returns the percentage value when this property uses a percentage literal such as `50%`.
+    pub fn percent(&self) -> Option<f64> {
+        self.value.as_percent()
+    }
+}
+
+impl PropValue {
+    /// Returns the percentage value when this value is a percentage literal such as `50%`.
+    pub fn as_percent(&self) -> Option<f64> {
+        match self {
+            PropValue::Literal(LiteralValue::Percent(value)) => Some(*value),
+            _ => None,
+        }
     }
 }
 
@@ -2091,13 +2146,14 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
     if items.len() < 4 {
         return Err(ParseError::ast(
             source,
-            "on-tick must have form (on-tick :every <ms> [:when <bool-expr>] (call <action> ...))",
+            "on-tick must have form (on-tick (:every|:once) <ms> [:when <bool-expr>] [:key <expr>] (call <action> ...))",
             expr.span,
         ));
     }
 
-    let mut every: Option<(f64, Span)> = None;
+    let mut schedule: Option<(TickMode, f64, Span)> = None;
     let mut when: Option<Expr> = None;
+    let mut key: Option<Expr> = None;
     let mut idx = 1;
     while idx < items.len() {
         let Some(kw) = items[idx].as_keyword() else {
@@ -2112,22 +2168,28 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
         }
         let val = &items[idx + 1];
         match kw {
-            "every" => {
-                if every.is_some() {
-                    return Err(ParseError::ast(
-                        source,
-                        "duplicate ':every' in on-tick",
-                        items[idx].span,
-                    ));
+            "every" | "once" => {
+                let mode = if kw == "every" {
+                    TickMode::Every
+                } else {
+                    TickMode::Once
+                };
+                if let Some((prev_mode, _, _)) = schedule {
+                    let msg = if prev_mode == mode {
+                        format!("duplicate ':{kw}' in on-tick")
+                    } else {
+                        "on-tick cannot specify both ':every' and ':once'".to_string()
+                    };
+                    return Err(ParseError::ast(source, msg, items[idx].span));
                 }
                 let ms = val.as_f64().ok_or_else(|| {
                     ParseError::ast(
                         source,
-                        "on-tick ':every' must be a number in milliseconds",
+                        format!("on-tick ':{kw}' must be a number in milliseconds"),
                         val.span,
                     )
                 })?;
-                every = Some((ms, val.span));
+                schedule = Some((mode, ms, val.span));
             }
             "when" => {
                 if when.is_some() {
@@ -2139,10 +2201,22 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
                 }
                 when = Some(parse_expr(source, val)?);
             }
+            "key" => {
+                if key.is_some() {
+                    return Err(ParseError::ast(
+                        source,
+                        "duplicate ':key' in on-tick",
+                        items[idx].span,
+                    ));
+                }
+                key = Some(parse_expr(source, val)?);
+            }
             other => {
                 return Err(ParseError::ast(
                     source,
-                    format!("unknown on-tick option ':{other}' (expected :every or :when)"),
+                    format!(
+                        "unknown on-tick option ':{other}' (expected :every, :once, :when, or :key)"
+                    ),
                     items[idx].span,
                 ));
             }
@@ -2150,10 +2224,10 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
         idx += 2;
     }
 
-    let (every_ms, every_span) = every.ok_or_else(|| {
+    let (mode, interval_ms, interval_span) = schedule.ok_or_else(|| {
         ParseError::ast(
             source,
-            "on-tick requires ':every <ms>'",
+            "on-tick requires ':every <ms>' or ':once <ms>'",
             expr.span,
         )
     })?;
@@ -2192,9 +2266,11 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
     }
 
     Ok(TickDecl {
-        every_ms,
-        every_span,
+        mode,
+        interval_ms,
+        interval_span,
         when,
+        key,
         action,
         args,
         call_span: call_sexpr.span,
@@ -3547,6 +3623,24 @@ pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Re
         SExprKind::Str(s) => Ok(PropValue::Literal(LiteralValue::Str(s.clone()))),
         SExprKind::Int(i) => Ok(PropValue::Literal(LiteralValue::Int(*i))),
         SExprKind::Float(f) => Ok(PropValue::Literal(LiteralValue::Float(*f))),
+        SExprKind::Symbol(sym) if sym.ends_with('%') => {
+            let number = sym[..sym.len() - 1].trim();
+            let value = number.parse::<f64>().map_err(|_| {
+                ParseError::ast(
+                    source,
+                    format!("percentage value '{sym}' must be a number like 50%"),
+                    val.span,
+                )
+            })?;
+            if !value.is_finite() {
+                return Err(ParseError::ast(
+                    source,
+                    format!("percentage value '{sym}' must be a finite number"),
+                    val.span,
+                ));
+            }
+            Ok(PropValue::Literal(LiteralValue::Percent(value)))
+        }
         SExprKind::Bool(b) => Ok(PropValue::Literal(LiteralValue::Bool(*b))),
         SExprKind::Keyword(kw) => {
             if let Some((cat_str, name)) = kw.split_once('/') {
