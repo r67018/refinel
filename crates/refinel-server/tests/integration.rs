@@ -3315,6 +3315,202 @@ async fn openai_verify_only_turn_does_not_claim_changes_were_applied() {
 }
 
 #[tokio::test]
+async fn openai_hidden_screen_edit_is_rejected_and_recovered() {
+    let tmp = TempDirGuard::new("openai-hidden-screen-repair");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let hidden_screen = json!({
+        "screen": {
+            "name": "Timers",
+            "view": {
+                "id": "timers_root",
+                "kind": "vstack",
+                "children": [
+                    { "id": "timers_title", "kind": "text", "props": { "value": "Timers" } }
+                ]
+            }
+        }
+    })
+    .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let saw_guard = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&saw_guard);
+    let mock_server = tokio::spawn(async move {
+        for turn in 0..6 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let request = read_http_request(&mut socket).await;
+            let body = http_json_body(&request);
+            if body["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["role"] == "tool"
+                        && message["content"].as_str().is_some_and(|content| {
+                            content.contains("表示中の画面は Home")
+                                && content.contains("screen_name")
+                        })
+                })
+            }) {
+                observed.store(1, Ordering::SeqCst);
+            }
+            let response_body = if turn == 0 {
+                sse_tool_call("call_hidden_screen", "replace_screen", &hidden_screen)
+            } else if turn == 1 {
+                let arguments =
+                    json!({ "node_id": "title", "prop": "size", "value": 36 }).to_string();
+                sse_tool_call("call_visible_edit", "update_node", &arguments)
+            } else {
+                sse_text("")
+            };
+            write_sse_response(&mut socket, &response_body).await;
+            if turn >= 2 {
+                break;
+            }
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("タイトルサイズを36にして").await;
+
+    assert_eq!(
+        saw_guard.load(Ordering::SeqCst),
+        1,
+        "the hidden-screen rejection must be returned to the model"
+    );
+    assert_eq!(reply.content, "変更を適用しました。");
+    assert_eq!(session.active_screen_name().await, "Home");
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 36"), "source:\n{source}");
+    assert!(!source.contains("(screen Timers"), "source:\n{source}");
+    assert!(
+        reply.tool_calls.iter().any(|record| {
+            record.name == "replace_screen" && record.status == ToolRunStatus::Error
+        }),
+        "the rejected hidden-screen edit must be logged as an error: {:?}",
+        reply.tool_calls
+    );
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn openai_hidden_screen_edit_without_retry_does_not_claim_changes_were_applied() {
+    let tmp = TempDirGuard::new("openai-hidden-screen-false-success");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let hidden_screen = json!({
+        "screen": {
+            "name": "Timers",
+            "view": {
+                "id": "timers_root",
+                "kind": "vstack",
+                "children": [
+                    { "id": "timers_title", "kind": "text", "props": { "value": "Timers" } }
+                ]
+            }
+        }
+    })
+    .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mock_server = tokio::spawn(async move {
+        for turn in 0..2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let _request = read_http_request(&mut socket).await;
+            let response_body = if turn == 0 {
+                sse_tool_call("call_hidden_screen", "replace_screen", &hidden_screen)
+            } else {
+                sse_text("")
+            };
+            write_sse_response(&mut socket, &response_body).await;
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("デモを作って").await;
+
+    assert_eq!(reply.content, "画面は変更されていません。");
+    assert_eq!(session.active_screen_name().await, "Home");
+    assert_eq!(reply.tool_calls.len(), 1);
+    assert_eq!(reply.tool_calls[0].name, "replace_screen");
+    assert_eq!(reply.tool_calls[0].status, ToolRunStatus::Error);
+    let (_, source) = session.snapshot().await;
+    assert_eq!(source, COUNTER_RFL);
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn openai_noop_edit_does_not_claim_changes_were_applied() {
+    let tmp = TempDirGuard::new("openai-noop-edit");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mock_server = tokio::spawn(async move {
+        for turn in 0..2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let _request = read_http_request(&mut socket).await;
+            let response_body = if turn == 0 {
+                let arguments =
+                    json!({ "node_id": "title", "prop": "size", "value": 28 }).to_string();
+                sse_tool_call("call_noop", "update_node", &arguments)
+            } else {
+                sse_text("")
+            };
+            write_sse_response(&mut socket, &response_body).await;
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("タイトルサイズを28にして").await;
+
+    assert_eq!(reply.content, "画面は変更されていません。");
+    let (_, source) = session.snapshot().await;
+    assert_eq!(source, COUNTER_RFL);
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
 async fn websocket_ai_chat_syncs_config_and_executes_edits() {
     let session = DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source");
     let ai_chat = Arc::new(AiChatEngine::new(Arc::clone(&session)));
@@ -5404,6 +5600,10 @@ async fn openai_screen_tools_advertise_structured_editing_only() {
         "system prompt must not embed the semantic document"
     );
     assert!(!req_text.contains("現在のドキュメント"));
+    assert!(
+        !req_text.contains("expected_revision"),
+        "AI tool schemas must omit the repeated revision guard"
+    );
 }
 
 #[tokio::test]
@@ -5799,6 +5999,7 @@ async fn mcp_language_reference_and_tick_tools_work_end_to_end() {
     let prompt = refinel_server::ai_providers::build_system_prompt(
         &refinel_server::ai_providers::PromptContext {
             scope: &refinel_server::ai_providers::AiEditScope::Screen,
+            active_screen: Some("Home"),
         },
         true,
     );

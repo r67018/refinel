@@ -127,8 +127,8 @@ impl McpServer {
                     .unwrap_or_else(|| json!({}));
                 match self.backend.call_tool(tool_name, arguments).await {
                     Ok(value) => {
-                        let text = serde_json::to_string_pretty(&value)
-                            .unwrap_or_else(|_| value.to_string());
+                        let text =
+                            serde_json::to_string(&value).unwrap_or_else(|_| value.to_string());
                         Ok(json!({
                             "content": [
                                 {
@@ -1136,6 +1136,7 @@ async fn commit_tool_ops(
     let mut payload = serde_json::Map::new();
     payload.insert("ok".to_string(), json!(res.ok));
     payload.insert("revision".to_string(), json!(res.revision));
+    payload.insert("changed".to_string(), json!(res.changed));
     if !changed_nodes.is_empty() {
         payload.insert("changed_nodes".to_string(), json!(changed_nodes));
     }

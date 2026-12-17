@@ -114,20 +114,33 @@ pub enum AiEditScope {
 
 pub struct PromptContext<'a> {
     pub scope: &'a AiEditScope,
+    pub active_screen: Option<&'a str>,
 }
 
 pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> String {
     let language_summary = prompt_language_summary();
     let mut prompt = match ctx.scope {
-        AiEditScope::Screen => format!(
-            "あなたは Refinel Studio のUI編集アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\
-             ソースコードは直接書かず、構造化ツールだけで編集する。編集前に get_document と必要なら get_state で現在の内容を確認し、検証エラーは自分で直す。出力確認を頼まれたら compile を使う。\n\
-             対象スコープ: 画面全体。単一の数値や色の指定は適用して完了する。方向性に選択肢があるデザイン依頼では propose_variants で2〜3案を出す。基本構成を置いた後は余白、文字サイズ、色、角丸、配置を見直して仕上げる。完了は日本語で簡潔に報告する。\n\
-             {language_summary}\n"
-        ),
+        AiEditScope::Screen => {
+            let screen_scope = match ctx
+                .active_screen
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                Some(name) => format!(
+                    "対象スコープ: 画面全体。画面は {name}。get_document は screen、replace_screen は screen_name と screen.name に {name}。新規画面は禁止。"
+                ),
+                None => "対象スコープ: 画面全体。".to_string(),
+            };
+            format!(
+                "あなたは Refinel Studio のUI編集アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\
+                 ソースコードは直接書かず、構造化ツールだけで編集する。編集前に get_document で現在の内容を確認し、検証エラーは自分で直す。出力確認を頼まれたら compile を使う。\n\
+                 {screen_scope}単一の数値や色の指定は適用して完了する。方向性に選択肢があるデザイン依頼では propose_variants で2〜3案を出す。基本構成を置いた後は余白、文字サイズ、色、角丸、配置を見直して仕上げる。完了は日本語で簡潔に報告する。\n\
+                 {language_summary}\n"
+            )
+        }
         AiEditScope::Node { node_id } => format!(
             "あなたは Refinel Studio のコンポーネント個別調整アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\
-             ソースコードは直接書かず、update_node だけで編集する。編集前に get_document と get_selection で対象を確認し、検証エラーは自分で直す。単一の数値や色の指定は適用して完了する。余白、文字サイズ、色、角丸、配置を見直して仕上げ、完了は日本語で簡潔に報告する。\n\
+             ソースコードは直接書かず、update_node だけで編集する。編集前に get_document で node_id \"{node_id}\" を指定し、get_selection で対象を確認し、検証エラーは自分で直す。単一の数値や色の指定は適用して完了する。余白、文字サイズ、色、角丸、配置を見直して仕上げ、完了は日本語で簡潔に報告する。\n\
              対象スコープ: 選択中コンポーネント {node_id} のみ。他のコンポーネントや共有トークン、共有スタイルは変更しない。\n\
              使えるプロパティやアニメーション指定に迷ったら推測せず get_language_reference を呼ぶ。\n"
         ),
@@ -138,7 +151,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
             AiEditScope::Screen => {
                 prompt.push_str(
                     "\nツール呼び出しは <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>。複数同時可。\n\
-                     ツール: get_document {screen?,node_id?}, get_state {}, get_selection {}, get_language_reference {topic?}, update_node {node_id,prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node}, insert_node {parent_id,index?,node}, replace_node {node_id,node}, remove_node {node_id}, apply_edits {edits:[{tool,arguments}]}, replace_screen {screen}, remove_screen {name}, propose_variants {variants:[{title,screen}]}, set_capabilities {capabilities}, upsert_token/remove_token {category,name,light?,dark?,value?}, upsert_style/remove_style {name,props?}, upsert_record/remove_record {name,fields?}, upsert_enum/remove_enum {name,variants?}, upsert_function/remove_function {screen?,name,...}, upsert_state/remove_state {screen?,name,...}, upsert_action/remove_action {screen?,name,...}, upsert_tick {screen?,every_ms?|once_ms?,when?,key?,action,args?}, remove_tick {screen?,action}, rename_app {name}, verify {target?}, compile {target?}\n\
+                     ツール: get_document {screen?,node_id?}, get_state {}, get_selection {}, get_language_reference {topic?}, update_node {node_id,prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node}, insert_node {parent_id,index?,node}, replace_node {node_id,node}, remove_node {node_id}, apply_edits {edits:[{tool,arguments}]}, replace_screen {screen_name?,screen}, remove_screen {name}, propose_variants {variants:[{title,screen}]}, set_capabilities {capabilities}, upsert_token/remove_token {category,name,light?,dark?,value?}, upsert_style/remove_style {name,props?}, upsert_record/remove_record {name,fields?}, upsert_enum/remove_enum {name,variants?}, upsert_function/remove_function {screen?,name,...}, upsert_state/remove_state {screen?,name,...}, upsert_action/remove_action {screen?,name,...}, upsert_tick {screen?,every_ms?|once_ms?,when?,key?,action,args?}, remove_tick {screen?,action}, rename_app {name}, verify {target?}, compile {target?}\n\
                      値はリテラル、\":keyword/:token\"、{\"action\":\"名前\",\"args\":[...]}、{\"bind\":\"状態\"}、式オブジェクト。式は {\"kind\":\"var\",\"name\":\"x\"} などの kind 形式。ノードは {id,kind,props,children?,condition?,for?}、画面は {name,view,states?,functions?,actions?,ticks?}。既存の get_document の形に合わせ、仕様に迷ったら get_language_reference を呼ぶ。結果を見て必要なら続け、最後はツールタグなしで日本語の短い完了報告だけを返す。\n",
                 );
             }
@@ -204,7 +217,8 @@ pub(crate) fn sanitize_conversation_history(history: &mut Vec<ConversationItem>)
 ///
 /// The latest user request is always retained, even when a long tool loop has
 /// pushed it outside the recent-items budget. A window never starts in the
-/// middle of an assistant tool call and its results.
+/// middle of an assistant tool call and its results. Older tool payloads are
+/// compacted so repeated reads do not keep inflating every provider request.
 pub(crate) fn conversation_window(
     history: &[ConversationItem],
     max_items: usize,
@@ -215,6 +229,7 @@ pub(crate) fn conversation_window(
         return Vec::new();
     }
     if sanitized.len() <= max_items {
+        compact_conversation_window(&mut sanitized);
         return sanitized;
     }
 
@@ -238,7 +253,54 @@ pub(crate) fn conversation_window(
         window.push(sanitized[index].clone());
     }
     window.extend(sanitized[start..].iter().cloned());
+    compact_conversation_window(&mut window);
     window
+}
+
+const MAX_HISTORY_TOOL_OUTPUT_CHARS: usize = 8_000;
+const MAX_HISTORY_SINGLE_TOOL_OUTPUT_CHARS: usize = 1_500;
+const MAX_HISTORY_TOOL_ARGUMENT_CHARS: usize = 4_000;
+const MAX_HISTORY_SINGLE_TOOL_ARGUMENT_CHARS: usize = 400;
+const COMPACTED_TOOL_OUTPUT: &str = "{\"truncated\":true}";
+
+fn compact_conversation_window(items: &mut [ConversationItem]) {
+    let Some(protected_from) = items.iter().rposition(|item| {
+        matches!(
+            item,
+            ConversationItem::Assistant { tool_calls, .. } if !tool_calls.is_empty()
+        )
+    }) else {
+        return;
+    };
+    let mut output_budget = MAX_HISTORY_TOOL_OUTPUT_CHARS;
+    let mut argument_budget = MAX_HISTORY_TOOL_ARGUMENT_CHARS;
+    for item in items[..protected_from].iter_mut().rev() {
+        match item {
+            ConversationItem::ToolResults(results) => {
+                for result in results.iter_mut().rev() {
+                    let chars = result.output_json.chars().count();
+                    if chars <= MAX_HISTORY_SINGLE_TOOL_OUTPUT_CHARS && chars <= output_budget {
+                        output_budget -= chars;
+                    } else {
+                        result.output_json = COMPACTED_TOOL_OUTPUT.to_string();
+                    }
+                }
+            }
+            ConversationItem::Assistant { tool_calls, .. } => {
+                for call in tool_calls.iter_mut().rev() {
+                    let chars = serde_json::to_string(&call.arguments)
+                        .map(|encoded| encoded.chars().count())
+                        .unwrap_or(usize::MAX);
+                    if chars <= MAX_HISTORY_SINGLE_TOOL_ARGUMENT_CHARS && chars <= argument_budget {
+                        argument_budget -= chars;
+                    } else {
+                        call.arguments = json!({ "truncated": true });
+                    }
+                }
+            }
+            ConversationItem::User(_) => {}
+        }
+    }
 }
 
 pub(crate) fn trim_conversation_history(history: &mut Vec<ConversationItem>, max_items: usize) {
@@ -1979,11 +2041,21 @@ fn build_openai_tools(scope: &AiEditScope) -> Vec<Value> {
                 "function": {
                     "name": def["name"],
                     "description": def["description"],
-                    "parameters": def["inputSchema"]
+                    "parameters": strip_ai_tool_schema_noise(def["inputSchema"].clone())
                 }
             })
         })
         .collect()
+}
+
+fn strip_ai_tool_schema_noise(mut schema: Value) -> Value {
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.remove("expected_revision");
+    }
+    if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+        required.retain(|value| value.as_str() != Some("expected_revision"));
+    }
+    schema
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -2347,6 +2419,7 @@ mod tests {
         let screen = build_system_prompt(
             &PromptContext {
                 scope: &AiEditScope::Screen,
+                active_screen: Some("Home"),
             },
             false,
         );
@@ -2356,12 +2429,15 @@ mod tests {
             screen.chars().count()
         );
         assert!(screen.contains("get_document"));
+        assert!(screen.contains("画面は Home"));
+        assert!(screen.contains("screen_name と screen.name に Home"));
         assert!(!screen.contains("ドキュメントの形式"));
         assert!(!screen.contains("S式ルール"));
 
         let screen_cli = build_system_prompt(
             &PromptContext {
                 scope: &AiEditScope::Screen,
+                active_screen: Some("Home"),
             },
             true,
         );
@@ -2375,10 +2451,94 @@ mod tests {
         let node_scope = AiEditScope::Node {
             node_id: "title".to_string(),
         };
-        let node_cli = build_system_prompt(&PromptContext { scope: &node_scope }, true);
+        let node_cli = build_system_prompt(
+            &PromptContext {
+                scope: &node_scope,
+                active_screen: None,
+            },
+            true,
+        );
         assert!(node_cli.contains("対象スコープ: 選択中コンポーネント title のみ"));
+        assert!(node_cli.contains("node_id \"title\""));
         assert!(!node_cli.contains("replace_screen"));
         assert!(!node_cli.contains("propose_variants"));
         assert!(node_cli.chars().count() < 1200, "CLI node prompt too long");
+    }
+
+    #[test]
+    fn conversation_window_compacts_old_tool_payloads_and_keeps_latest_group() {
+        let big_arguments = json!({ "screen": { "blob": "x".repeat(5_000) } });
+        let big_output = format!("{{\"payload\":\"{}\"}}", "y".repeat(12_000));
+        let history = vec![
+            user_item("デモを作って"),
+            ConversationItem::Assistant {
+                text: String::new(),
+                tool_calls: vec![ProviderToolCall {
+                    id: "call-big".to_string(),
+                    name: "replace_screen".to_string(),
+                    arguments: big_arguments,
+                }],
+            },
+            ConversationItem::ToolResults(vec![ToolResultItem {
+                tool_call_id: "call-big".to_string(),
+                tool_name: "replace_screen".to_string(),
+                output_json: big_output,
+                is_error: false,
+            }]),
+            call_item("call-latest", "get_state"),
+            result_item("call-latest", "get_state"),
+        ];
+
+        let window = conversation_window(&history, 28);
+
+        assert_eq!(window.len(), history.len());
+        assert!(matches!(&window[0], ConversationItem::User(text) if text == "デモを作って"));
+        let ConversationItem::Assistant { tool_calls, .. } = &window[1] else {
+            panic!("expected assistant tool call");
+        };
+        assert_eq!(tool_calls[0].arguments, json!({ "truncated": true }));
+        let ConversationItem::ToolResults(results) = &window[2] else {
+            panic!("expected tool results");
+        };
+        assert_eq!(results[0].output_json, "{\"truncated\":true}");
+        let ConversationItem::ToolResults(latest) = &window[4] else {
+            panic!("expected latest tool results");
+        };
+        assert_eq!(latest[0].output_json, "{}");
+        let serialized = serde_json::to_string(&window).expect("serialize window");
+        assert!(
+            serialized.chars().count() < 2_000,
+            "compacted window too large: {} chars",
+            serialized.chars().count()
+        );
+    }
+
+    #[test]
+    fn openai_tool_schemas_omit_revision_guard_while_mcp_keeps_it() {
+        for scope in [
+            AiEditScope::Screen,
+            AiEditScope::Node {
+                node_id: "title".to_string(),
+            },
+        ] {
+            let tools = build_openai_tools(&scope);
+            assert!(!tools.is_empty());
+            for tool in &tools {
+                assert!(
+                    tool["function"]["parameters"]["properties"]
+                        .get("expected_revision")
+                        .is_none(),
+                    "AI tool schema must omit expected_revision: {tool}"
+                );
+            }
+        }
+        assert!(
+            tool_definitions()
+                .iter()
+                .any(|def| def["inputSchema"]["properties"]
+                    .get("expected_revision")
+                    .is_some()),
+            "MCP tool schemas must keep the revision guard"
+        );
     }
 }

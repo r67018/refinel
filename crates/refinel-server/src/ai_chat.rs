@@ -1,8 +1,9 @@
 use crate::ai_config::{AiBackendKind, AiConfig, AvailableModel, SecretUpdate};
 use crate::ai_providers::{
     AiEditScope, CancelHandle, ConversationItem, PromptContext, ProviderError, ToolResultItem,
-    build_system_prompt, fetch_available_models_with_secrets, is_known_refinel_tool,
-    run_provider_turn, sanitize_conversation_history, trim_conversation_history,
+    build_system_prompt, conversation_window, fetch_available_models_with_secrets,
+    is_known_refinel_tool, run_provider_turn, sanitize_conversation_history,
+    trim_conversation_history,
 };
 use crate::protocol::{SelectionState, VariantProposalInput};
 use crate::session::{DEFAULT_DRAG_LOCK_TIMEOUT, DevSession, SourceResponse};
@@ -770,7 +771,11 @@ impl AiChatEngine {
                 break;
             }
 
-            let prompt_ctx = PromptContext { scope: &scope };
+            let active_screen = self.session.active_screen_name().await;
+            let prompt_ctx = PromptContext {
+                scope: &scope,
+                active_screen: Some(active_screen.as_str()),
+            };
             let system_prompt = build_system_prompt(&prompt_ctx, cli_tool_protocol);
 
             {
@@ -792,12 +797,13 @@ impl AiChatEngine {
                 let _ = self.state_tx.send(snap);
             };
 
+            let provider_conversation = conversation_window(&conversation, MAX_CONVERSATION_ITEMS);
             let turn_res = run_provider_turn(
                 cfg,
                 self.secret_store.as_ref(),
                 &scope,
                 &system_prompt,
-                &conversation,
+                &provider_conversation,
                 cli_session_id.as_deref(),
                 cancel,
                 &mut on_delta,
@@ -984,6 +990,34 @@ impl AiChatEngine {
                 };
                 self.publish_snapshot();
 
+                if matches!(call.name.as_str(), "replace_screen" | "apply_edits") {
+                    let current_screen = self.session.active_screen_name().await;
+                    if let Err(scope_err) = validate_screen_scoped_tool_call(
+                        &current_screen,
+                        &call.name,
+                        &call.arguments,
+                    ) {
+                        update_tool_status(
+                            &mut executed_tools,
+                            &self.state,
+                            &record_id,
+                            ToolRunStatus::Error,
+                        );
+                        self.publish_snapshot();
+                        tool_results.push(ToolResultItem {
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            output_json: json!({
+                                "error": scope_err,
+                                "hint": REPAIR_SCREEN_GUIDANCE
+                            })
+                            .to_string(),
+                            is_error: true,
+                        });
+                        continue;
+                    }
+                }
+
                 if is_mutating_tool(&call.name) {
                     let unlocked = tokio::select! {
                         biased;
@@ -1034,15 +1068,17 @@ impl AiChatEngine {
                             last_verify_signature = Some(verify_call_signature(&call.arguments));
                         }
                         if is_mutating_tool(&call.name) {
-                            applied_edit = true;
-                            edited_since_last_verify = true;
-                            verify_only_turns = 0;
-                            last_verify_signature = None;
-                            if call.name == "replace_screen"
-                                || (call.name == "apply_edits"
-                                    && batch_contains_edit(&call.arguments, "replace_screen"))
-                            {
-                                polish_requested = true;
+                            if tool_result_changed(&val) {
+                                applied_edit = true;
+                                edited_since_last_verify = true;
+                                verify_only_turns = 0;
+                                last_verify_signature = None;
+                                if call.name == "replace_screen"
+                                    || (call.name == "apply_edits"
+                                        && batch_contains_edit(&call.arguments, "replace_screen"))
+                                {
+                                    polish_requested = true;
+                                }
                             }
                         } else if call.name == "verify" && call.arguments.get("source").is_none() {
                             edited_since_last_verify = false;
@@ -1140,7 +1176,7 @@ impl AiChatEngine {
             }
         } else if proposed_variants {
             "比較案を提示しました。".to_string()
-        } else if summary.is_some() {
+        } else if summary.is_some() || !executed_tools.is_empty() {
             "画面は変更されていません。".to_string()
         } else {
             "応答が空でした。設定を確認して再度お試しください。".to_string()
@@ -1276,7 +1312,10 @@ impl AiChatEngine {
                     Some(format!("対象の要素 {node_id} が見つかりませんでした。")),
                 );
             }
-            let prompt_ctx = PromptContext { scope: &scope };
+            let prompt_ctx = PromptContext {
+                scope: &scope,
+                active_screen: None,
+            };
             let system_prompt = build_system_prompt(&prompt_ctx, cli_tool_protocol);
 
             {
@@ -1298,12 +1337,13 @@ impl AiChatEngine {
                 let _ = self.node_state_tx.send(snap);
             };
 
+            let provider_conversation = conversation_window(&conversation, MAX_CONVERSATION_ITEMS);
             let turn_res = run_provider_turn(
                 cfg,
                 self.secret_store.as_ref(),
                 &scope,
                 &system_prompt,
-                &conversation,
+                &provider_conversation,
                 None,
                 cancel,
                 &mut on_delta,
@@ -1508,10 +1548,12 @@ impl AiChatEngine {
                             last_verify_signature = Some(verify_call_signature(&call.arguments));
                         }
                         if call.name == "update_node" {
-                            applied_edit = true;
-                            edited_since_last_verify = true;
-                            verify_only_turns = 0;
-                            last_verify_signature = None;
+                            if tool_result_changed(&val) {
+                                applied_edit = true;
+                                edited_since_last_verify = true;
+                                verify_only_turns = 0;
+                                last_verify_signature = None;
+                            }
                         } else if call.name == "verify" && call.arguments.get("source").is_none() {
                             edited_since_last_verify = false;
                         }
@@ -1588,7 +1630,7 @@ impl AiChatEngine {
                 format!("{node_id} を調整しました。")
             };
             self.finish_node_ai(node_id.to_string(), Some(reply), None)
-        } else if summary.is_some() {
+        } else if summary.is_some() || !executed_tools.is_empty() {
             self.finish_node_ai(
                 node_id.to_string(),
                 Some("変更は適用されていません。".to_string()),
@@ -1660,6 +1702,78 @@ fn prompt_requests_design_polish(prompt: &str) -> bool {
 
 pub(crate) fn is_mutating_tool(name: &str) -> bool {
     crate::mcp::is_edit_tool(name) || name == "apply_edits"
+}
+
+fn tool_result_changed(value: &Value) -> bool {
+    value
+        .get("changed")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// Prevents screen-scope AI edits from landing on a hidden screen while the
+/// visible active screen stays untouched.
+pub(crate) fn validate_screen_scoped_tool_call(
+    active_screen: &str,
+    tool_name: &str,
+    arguments: &Value,
+) -> Result<(), String> {
+    match tool_name {
+        "replace_screen" => validate_replace_screen_arguments(active_screen, arguments),
+        "apply_edits" => {
+            let Some(edits) = arguments.get("edits").and_then(Value::as_array) else {
+                return Ok(());
+            };
+            for (idx, edit) in edits.iter().enumerate() {
+                if edit.get("tool").and_then(Value::as_str) == Some("replace_screen") {
+                    let args = edit.get("arguments").unwrap_or(&Value::Null);
+                    validate_replace_screen_arguments(active_screen, args)
+                        .map_err(|err| format!("edits[{idx}]: {err}"))?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_replace_screen_arguments(active_screen: &str, arguments: &Value) -> Result<(), String> {
+    let active_screen = active_screen.trim();
+    let screen_name_arg = arguments
+        .get("screen_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let screen_object = arguments.get("screen").filter(|value| !value.is_null());
+    if let Some(screen) = screen_object {
+        let screen_name_field = screen
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if let (Some(target), Some(field)) = (screen_name_arg, screen_name_field)
+            && target != field
+        {
+            return Err(format!(
+                "replace_screen の screen_name と screen.name は同じ名前にしてください。表示中の画面は {active_screen} です"
+            ));
+        }
+        let target = screen_name_arg.or(screen_name_field);
+        if target != Some(active_screen) {
+            return Err(format!(
+                "表示中の画面は {active_screen} です。表示中の画面を更新するには replace_screen の screen_name と screen.name を {active_screen} にしてください。新しい画面は追加しません。"
+            ));
+        }
+        return Ok(());
+    }
+    if let Some(name) = screen_name_arg
+        && name != active_screen
+    {
+        return Err(format!(
+            "表示中の画面は {active_screen} です。表示中の画面を更新するには screen_name に {active_screen} を指定してください。"
+        ));
+    }
+    Ok(())
 }
 
 fn batch_contains_edit(arguments: &Value, tool_name: &str) -> bool {
@@ -4216,5 +4330,51 @@ mod tests {
             Some(TextWrap::Wrap)
         );
         assert_eq!(detect_wrap_intent("角丸を16に", "角丸を16に"), None);
+    }
+
+    #[test]
+    fn screen_scoped_replace_guard_requires_the_active_screen() {
+        let active = "Game";
+        let hidden = json!({
+            "screen": {
+                "name": "Timers",
+                "view": { "id": "timers_root", "kind": "vstack" }
+            }
+        });
+        let error = validate_screen_scoped_tool_call(active, "replace_screen", &hidden)
+            .expect_err("new hidden screen must be rejected");
+        assert!(error.contains("表示中の画面は Game"));
+        assert!(error.contains("screen_name"));
+
+        let valid = json!({
+            "screen_name": "Game",
+            "screen": {
+                "name": "Game",
+                "view": { "id": "game_root", "kind": "vstack" }
+            }
+        });
+        assert!(validate_screen_scoped_tool_call(active, "replace_screen", &valid).is_ok());
+
+        let mismatched = json!({
+            "screen_name": "Game",
+            "screen": {
+                "name": "Timers",
+                "view": { "id": "timers_root", "kind": "vstack" }
+            }
+        });
+        assert!(validate_screen_scoped_tool_call(active, "replace_screen", &mismatched).is_err());
+
+        let batched = json!({
+            "edits": [{
+                "tool": "replace_screen",
+                "arguments": hidden
+            }]
+        });
+        let error = validate_screen_scoped_tool_call(active, "apply_edits", &batched)
+            .expect_err("nested hidden screen must be rejected");
+        assert!(error.contains("edits[0]"));
+
+        let sexpr_other = json!({ "screen_name": "Timers", "sexpr": "(screen Timers)" });
+        assert!(validate_screen_scoped_tool_call(active, "replace_screen", &sexpr_other).is_err());
     }
 }
