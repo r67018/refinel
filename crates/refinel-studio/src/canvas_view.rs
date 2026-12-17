@@ -314,25 +314,22 @@ pub fn animation_spec_from_props(
     refinel_core::AnimationSpec::from_resolved_props(props)
 }
 
-fn wrap_animated_element(
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NodeMotionTransform {
+    opacity: f32,
+    translate_x: f32,
+    translate_y: f32,
+}
+
+fn resolve_motion_and_offset(
     node: &RenderNode,
-    client: &StudioClientState,
+    props: &HashMap<String, ResolvedPropValue>,
     opts: &CanvasRenderOptions<'_>,
-    theme: &ResolvedTheme,
-    child: AnyElement,
-) -> AnyElement {
-    let props = if opts.apply_live_overrides {
-        client.effective_props(node)
-    } else {
-        node.props
-            .iter()
-            .map(|p| (p.name.clone(), p.value.clone()))
-            .collect::<HashMap<_, _>>()
-    };
+) -> Option<NodeMotionTransform> {
     let offset_x = number_val(props.get("offset-x")).unwrap_or(0.0);
     let offset_y = number_val(props.get("offset-y")).unwrap_or(0.0);
     let has_offset = offset_x.abs() > 0.01 || offset_y.abs() > 0.01;
-    let anim_frame = animation_spec_from_props(&props).and_then(|spec| {
+    let anim_frame = animation_spec_from_props(props).and_then(|spec| {
         let triggered = props.contains_key("animate-on");
         match opts.animation_elapsed_ms(&node.id) {
             Some(elapsed) => Some(spec.evaluate(elapsed)),
@@ -342,35 +339,36 @@ fn wrap_animated_element(
     });
 
     if anim_frame.is_none() && !has_offset {
-        return child;
+        return None;
     }
 
     let frame = anim_frame.unwrap_or_default();
-    let tx = frame.translate_x + offset_x;
-    let ty = frame.translate_y + offset_y;
-    apply_motion_and_offset(child, frame.opacity, tx, ty, theme)
+    Some(NodeMotionTransform {
+        opacity: frame.opacity,
+        translate_x: frame.translate_x + offset_x,
+        translate_y: frame.translate_y + offset_y,
+    })
 }
 
 fn apply_motion_and_offset(
-    child: AnyElement,
-    opacity: f32,
-    translate_x: f32,
-    translate_y: f32,
-    theme: &ResolvedTheme,
-) -> AnyElement {
-    let mut wrapper = div()
-        .flex()
-        .flex_col()
-        .relative()
-        .when(opacity < 0.999, |d| d.opacity(opacity.clamp(0.0, 1.0)));
-    if translate_x.abs() > 0.01 || translate_y.abs() > 0.01 {
-        wrapper = wrapper
-            .relative()
-            .left(px(translate_x))
-            .top(px(translate_y));
+    mut d: gpui::Stateful<gpui::Div>,
+    node: &RenderNode,
+    props: &HashMap<String, ResolvedPropValue>,
+    opts: &CanvasRenderOptions<'_>,
+) -> gpui::Stateful<gpui::Div> {
+    let Some(motion) = resolve_motion_and_offset(node, props, opts) else {
+        return d;
+    };
+    if motion.opacity < 0.999 {
+        d = d.opacity(motion.opacity.clamp(0.0, 1.0));
     }
-    let _ = theme;
-    wrapper.child(child).into_any_element()
+    if motion.translate_x.abs() > 0.01 {
+        d = d.left(px(motion.translate_x));
+    }
+    if motion.translate_y.abs() > 0.01 {
+        d = d.top(px(motion.translate_y));
+    }
+    d
 }
 
 /// Renders a Refinel `RenderNode` tree inside GPUI with SwiftUI parity, live bounds tracking,
@@ -1604,38 +1602,6 @@ fn render_node(
     callbacks: &CanvasCallbacks,
     is_edit_mode: bool,
 ) -> AnyElement {
-    let inner = render_node_inner(
-        node,
-        parent_id,
-        is_root,
-        parent_is_hstack,
-        client,
-        theme,
-        fonts,
-        text_inputs,
-        bounds_reg,
-        opts,
-        callbacks,
-        is_edit_mode,
-    );
-    wrap_animated_element(node, client, opts, theme, inner)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_node_inner(
-    node: &RenderNode,
-    parent_id: Option<&str>,
-    is_root: bool,
-    parent_is_hstack: bool,
-    client: &StudioClientState,
-    theme: &ResolvedTheme,
-    fonts: &FontCatalog,
-    text_inputs: &HashMap<String, Entity<StudioTextInput>>,
-    bounds_reg: &Rc<RefCell<NodeBoundsRegistry>>,
-    opts: &CanvasRenderOptions<'_>,
-    callbacks: &CanvasCallbacks,
-    is_edit_mode: bool,
-) -> AnyElement {
     if node.kind == "if" {
         if let Some(active) = node.children.first() {
             return render_node(
@@ -1825,6 +1791,7 @@ fn render_node_inner(
                     is_edit_mode,
                 ));
             }
+            d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
         "hstack" => {
@@ -1875,6 +1842,7 @@ fn render_node_inner(
                     is_edit_mode,
                 ));
             }
+            d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
         "box" => {
@@ -1922,6 +1890,7 @@ fn render_node_inner(
                     is_edit_mode,
                 ));
             }
+            d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
         "zstack" => {
@@ -1973,6 +1942,7 @@ fn render_node_inner(
                 ));
                 d = d.child(layer);
             }
+            d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
         "text" => {
@@ -2091,6 +2061,7 @@ fn render_node_inner(
                         .child(edit.input.clone()),
                 );
             }
+            d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
         "button" => {
@@ -2246,6 +2217,7 @@ fn render_node_inner(
                         .child(edit.input.clone()),
                 );
             }
+            d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
         "text-field" => {
@@ -2420,6 +2392,7 @@ fn render_node_inner(
                 }
                 d = d.child(inner);
             }
+            d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
         other => div()
@@ -3746,6 +3719,159 @@ mod tests {
         assert!(!should_prevent_flex_shrink("text", false, false, true));
         assert!(!should_prevent_flex_shrink("text", false, true, true));
         assert!(!should_prevent_flex_shrink("hstack", true, false, false));
+    }
+
+    fn motion_test_opts<'a>(
+        scope_id: &'a str,
+        animation_now_ms: Option<f64>,
+        animation_starts: Option<&'a HashMap<String, f64>>,
+    ) -> CanvasRenderOptions<'a> {
+        CanvasRenderOptions {
+            scope_id,
+            allow_editing: false,
+            apply_live_overrides: false,
+            root_corner_radius: 0.0,
+            hovered_node_id: None,
+            hovered_spacing_handle: None,
+            active_spacing_drag: None,
+            active_drop_preview: None,
+            animation_now_ms,
+            animation_starts,
+            inline_text_edit: None,
+        }
+    }
+
+    fn motion_test_node(id: &str) -> RenderNode {
+        RenderNode {
+            id: id.to_string(),
+            source_id: None,
+            kind: "text".to_string(),
+            props: Vec::new(),
+            active_branch: None,
+            children: Vec::new(),
+        }
+    }
+
+    fn motion_test_props(
+        props: Vec<(&str, ResolvedPropValue)>,
+    ) -> HashMap<String, ResolvedPropValue> {
+        props
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect()
+    }
+
+    #[test]
+    fn resolve_motion_and_offset_returns_none_for_plain_node() {
+        let node = motion_test_node("hero_title");
+        let props = HashMap::new();
+        let opts = motion_test_opts("variant:v1", None, None);
+        assert_eq!(resolve_motion_and_offset(&node, &props, &opts), None);
+    }
+
+    #[test]
+    fn resolve_motion_and_offset_applies_static_offset_without_animation() {
+        let node = motion_test_node("hero_title");
+        let props = motion_test_props(vec![
+            (
+                "offset-x",
+                ResolvedPropValue::Number { value: 12.0 },
+            ),
+            (
+                "offset-y",
+                ResolvedPropValue::Number { value: -8.0 },
+            ),
+        ]);
+        let opts = motion_test_opts("variant:v1", None, None);
+        let motion = resolve_motion_and_offset(&node, &props, &opts).expect("static offset");
+        assert!((motion.opacity - 1.0).abs() < 1e-3, "opacity={}", motion.opacity);
+        assert!(
+            (motion.translate_x - 12.0).abs() < 1e-3,
+            "translate_x={}",
+            motion.translate_x
+        );
+        assert!(
+            (motion.translate_y + 8.0).abs() < 1e-3,
+            "translate_y={}",
+            motion.translate_y
+        );
+    }
+
+    #[test]
+    fn resolve_motion_and_offset_combines_animation_and_offset() {
+        let node = motion_test_node("hero_title");
+        let props = motion_test_props(vec![
+            (
+                "animate",
+                ResolvedPropValue::Keyword {
+                    value: "slide-up".to_string(),
+                },
+            ),
+            (
+                "duration",
+                ResolvedPropValue::Number { value: 1000.0 },
+            ),
+            (
+                "easing",
+                ResolvedPropValue::Keyword {
+                    value: "linear".to_string(),
+                },
+            ),
+            (
+                "offset-x",
+                ResolvedPropValue::Number { value: 12.0 },
+            ),
+            (
+                "offset-y",
+                ResolvedPropValue::Number { value: -4.0 },
+            ),
+        ]);
+        let mut starts = HashMap::new();
+        starts.insert("hero_title".to_string(), 0.0);
+        let opts = motion_test_opts("variant:v1", Some(500.0), Some(&starts));
+        let motion = resolve_motion_and_offset(&node, &props, &opts).expect("animated offset");
+        assert!((motion.opacity - 0.5).abs() < 1e-3, "opacity={}", motion.opacity);
+        assert!(
+            (motion.translate_x - 12.0).abs() < 1e-3,
+            "translate_x={}",
+            motion.translate_x
+        );
+        assert!(
+            (motion.translate_y - 5.0).abs() < 1e-3,
+            "translate_y={}",
+            motion.translate_y
+        );
+    }
+
+    #[test]
+    fn resolve_motion_and_offset_uses_resting_frame_for_triggered_animation() {
+        let node = motion_test_node("hero_title");
+        let props = motion_test_props(vec![
+            (
+                "keyframes",
+                ResolvedPropValue::String {
+                    value: "0% opacity=0 x=-20 y=20; 100% opacity=60 x=6 y=-10".to_string(),
+                },
+            ),
+            (
+                "animate-on",
+                ResolvedPropValue::Bool { value: true },
+            ),
+        ]);
+        let opts = motion_test_opts("variant:v1", None, None);
+        let motion =
+            resolve_motion_and_offset(&node, &props, &opts).expect("triggered resting frame");
+        assert!((motion.opacity - 0.6).abs() < 1e-3, "opacity={}", motion.opacity);
+        assert!(
+            (motion.translate_x - 6.0).abs() < 1e-3,
+            "translate_x={}",
+            motion.translate_x
+        );
+        assert!(
+            (motion.translate_y + 10.0).abs() < 1e-3,
+            "translate_y={}",
+            motion.translate_y
+        );
     }
 
     fn inline_test_node(

@@ -6,7 +6,7 @@
 
 use crate::ast::{
     ActionDecl, App, EnumDecl, Expr, FnDecl, Pattern, PayloadPattern, PropValue, RecordDecl,
-    Screen, StateDecl, Stmt, StyleDef, Tokens, ValueType, ViewNode,
+    Screen, StateDecl, Stmt, StyleDef, TickDecl, Tokens, ValueType, ViewNode,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -1837,6 +1837,38 @@ impl NodeSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TickSpec {
+    #[serde(default, alias = "every", skip_serializing_if = "Option::is_none")]
+    pub every_ms: Option<f64>,
+    #[serde(default, alias = "once", skip_serializing_if = "Option::is_none")]
+    pub once_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<ExprSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<ExprSpec>,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<ExprSpec>,
+}
+
+impl TickSpec {
+    pub fn from_ast(decl: &TickDecl) -> Self {
+        let (every_ms, once_ms) = match decl.mode {
+            crate::ast::TickMode::Every => (Some(decl.interval_ms), None),
+            crate::ast::TickMode::Once => (None, Some(decl.interval_ms)),
+        };
+        TickSpec {
+            every_ms,
+            once_ms,
+            when: decl.when.as_ref().map(ExprSpec::from_ast),
+            key: decl.key.as_ref().map(ExprSpec::from_ast),
+            action: decl.action.clone(),
+            args: decl.args.iter().map(ExprSpec::from_ast).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScreenSpec {
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1845,6 +1877,8 @@ pub struct ScreenSpec {
     pub functions: Vec<FnSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ActionSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ticks: Vec<TickSpec>,
     pub view: NodeSpec,
 }
 
@@ -1855,6 +1889,7 @@ impl ScreenSpec {
             states: screen.states.iter().map(StateSpec::from_ast).collect(),
             functions: screen.functions.iter().map(FnSpec::from_ast).collect(),
             actions: screen.actions.iter().map(ActionSpec::from_ast).collect(),
+            ticks: screen.ticks.iter().map(TickSpec::from_ast).collect(),
             view: NodeSpec::from_ast(&screen.view),
         }
     }
