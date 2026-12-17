@@ -793,15 +793,27 @@ pub fn render_action(action: &ActionSpec, indent: usize) -> Result<String, Strin
 }
 
 pub fn render_tick(tick: &TickSpec) -> Result<String, String> {
-    if !tick.every_ms.is_finite() || tick.every_ms <= 0.0 {
+    let (kw, ms) = match (tick.every_ms, tick.once_ms) {
+        (Some(ms), None) => (":every", ms),
+        (None, Some(ms)) => (":once", ms),
+        (Some(_), Some(_)) => {
+            return Err("on-tick cannot specify both ':every' and ':once'".to_string());
+        }
+        (None, None) => {
+            return Err("on-tick requires ':every' (every_ms) or ':once' (once_ms)".to_string());
+        }
+    };
+    if !ms.is_finite() || ms <= 0.0 {
         return Err(format!(
-            "on-tick ':every' must be a positive finite number in milliseconds, got {}",
-            tick.every_ms
+            "on-tick '{kw}' must be a positive finite number in milliseconds, got {ms}"
         ));
     }
-    let mut out = format!("(on-tick :every {}", format_number(tick.every_ms));
+    let mut out = format!("(on-tick {kw} {}", format_number(ms));
     if let Some(when) = &tick.when {
         out.push_str(&format!(" :when {}", render_expr(when)?));
+    }
+    if let Some(key) = &tick.key {
+        out.push_str(&format!(" :key {}", render_expr(key)?));
     }
     out.push(' ');
     out.push_str(&render_action_call(&tick.action, &tick.args)?);

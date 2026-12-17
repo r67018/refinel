@@ -1838,10 +1838,14 @@ impl NodeSpec {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TickSpec {
-    #[serde(alias = "every")]
-    pub every_ms: f64,
+    #[serde(default, alias = "every", skip_serializing_if = "Option::is_none")]
+    pub every_ms: Option<f64>,
+    #[serde(default, alias = "once", skip_serializing_if = "Option::is_none")]
+    pub once_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<ExprSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<ExprSpec>,
     pub action: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<ExprSpec>,
@@ -1849,9 +1853,15 @@ pub struct TickSpec {
 
 impl TickSpec {
     pub fn from_ast(decl: &TickDecl) -> Self {
+        let (every_ms, once_ms) = match decl.mode {
+            crate::ast::TickMode::Every => (Some(decl.interval_ms), None),
+            crate::ast::TickMode::Once => (None, Some(decl.interval_ms)),
+        };
         TickSpec {
-            every_ms: decl.every_ms,
+            every_ms,
+            once_ms,
             when: decl.when.as_ref().map(ExprSpec::from_ast),
+            key: decl.key.as_ref().map(ExprSpec::from_ast),
             action: decl.action.clone(),
             args: decl.args.iter().map(ExprSpec::from_ast).collect(),
         }

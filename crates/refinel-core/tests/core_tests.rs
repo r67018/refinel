@@ -5977,8 +5977,10 @@ fn structured_tick_rewrites_and_invalid_prop_hints_work() {
         &[RewriteOp::UpsertTick {
             screen_name: Some("Home".to_string()),
             tick: TickSpec {
-                every_ms: 16.0,
+                every_ms: Some(16.0),
+                once_ms: None,
                 when: Some(ExprSpec::Var("running".to_string())),
+                key: None,
                 action: "step".to_string(),
                 args: Vec::new(),
             },
@@ -5986,7 +5988,7 @@ fn structured_tick_rewrites_and_invalid_prop_hints_work() {
     )
     .expect("upsert tick");
     assert_eq!(app.screens[0].ticks.len(), 1);
-    assert_eq!(app.screens[0].ticks[0].every_ms, 16.0);
+    assert_eq!(app.screens[0].ticks[0].interval_ms, 16.0);
     assert_eq!(DocumentSpec::from_app(&app).screens[0].ticks.len(), 1);
 
     let (updated_tick, app) = apply_and_verify(
@@ -5994,8 +5996,10 @@ fn structured_tick_rewrites_and_invalid_prop_hints_work() {
         &[RewriteOp::UpsertTick {
             screen_name: Some("Home".to_string()),
             tick: TickSpec {
-                every_ms: 33.0,
+                every_ms: None,
+                once_ms: Some(33.0),
                 when: None,
+                key: Some(ExprSpec::Var("x".to_string())),
                 action: "step".to_string(),
                 args: Vec::new(),
             },
@@ -6003,8 +6007,10 @@ fn structured_tick_rewrites_and_invalid_prop_hints_work() {
     )
     .expect("replace existing tick");
     assert_eq!(app.screens[0].ticks.len(), 1);
-    assert_eq!(app.screens[0].ticks[0].every_ms, 33.0);
+    assert_eq!(app.screens[0].ticks[0].mode, refinel_core::TickMode::Once);
+    assert_eq!(app.screens[0].ticks[0].interval_ms, 33.0);
     assert!(app.screens[0].ticks[0].when.is_none());
+    assert!(app.screens[0].ticks[0].key.is_some());
 
     let (_, app) = apply_and_verify(
         &updated_tick,
