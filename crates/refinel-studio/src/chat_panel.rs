@@ -1321,8 +1321,12 @@ pub(crate) fn format_designer_tool_label(tool: &ToolExecutionRecord) -> String {
                 "デザインを変更".to_string()
             } else if let Some((left, right)) = trimmed.split_once(" · ") {
                 let l = strip_internal_syntax(left);
-                let r = humanize_prop_token(&strip_internal_syntax(right));
-                format!("{l} · {r}")
+                let r = clean_update_summary(right);
+                if r.is_empty() {
+                    l
+                } else {
+                    format!("{l} · {r}")
+                }
             } else {
                 clean_update_summary(trimmed)
             }
@@ -1397,7 +1401,10 @@ fn designer_label_for_tool_name(name: &str) -> Option<&'static str> {
 }
 
 const STRUCTURED_TOOL_NAMES: &[&str] = &[
+    "get_source",
     "get_document",
+    "get_selection",
+    "get_state",
     "insert_node",
     "replace_node",
     "remove_node",
@@ -1883,6 +1890,25 @@ mod tests {
         };
         assert_eq!(format_designer_tool_label(&icon_rec), "copy_btn · copy");
 
+        let multi_prop_rec = ToolExecutionRecord {
+            id: "2b".to_string(),
+            name: "update_node".to_string(),
+            detail: "title · size, color".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(
+            format_designer_tool_label(&multi_prop_rec),
+            "title · 文字サイズ・文字色"
+        );
+
+        let batch_rec = ToolExecutionRecord {
+            id: "2c".to_string(),
+            name: "apply_edits".to_string(),
+            detail: "update_node / insert_node · 一括編集".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(format_designer_tool_label(&batch_rec), "デザインを変更");
+
         let src_rec = ToolExecutionRecord {
             id: "3".to_string(),
             name: "get_source".to_string(),
@@ -1927,7 +1953,15 @@ mod tests {
             "デザインを変更"
         );
         assert_eq!(
+            format_designer_tool_summary("apply_edits: update_node / insert_node · 一括編集"),
+            "デザインを変更"
+        );
+        assert_eq!(
             format_designer_tool_summary("get_document: get_document"),
+            "画面を確認"
+        );
+        assert_eq!(
+            format_designer_tool_summary("get_source: get_source"),
             "画面を確認"
         );
         let logic_rec = ToolExecutionRecord {

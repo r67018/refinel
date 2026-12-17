@@ -190,33 +190,18 @@ Declarative triggers replay an animated node from a button press or text-field s
 
 ## MCP Tools
 
-AI editing tools read and write a structured JSON document instead of raw `.rfl` source. The server validates every edit and renders canonical S-expressions for only the changed nodes or declarations, so brackets, escaping, and indentation are never authored by the model. Edit tools return only `ok`, `revision`, and `changed_nodes`; `apply_edits` batches multiple edit tool calls atomically. Legacy `sexpr` fields on `replace_screen` and `propose_variants` remain accepted for older MCP clients.
+AI editing tools read and write a structured JSON document instead of raw `.rfl` source. The server validates every edit and renders canonical S-expressions for only the changed nodes or declarations, so brackets, escaping, and indentation are never authored by the model. Edit tools return only `ok`, `revision`, and `changed_nodes`; `apply_edits` batches multiple edits atomically. The MCP surface advertises six core tools to keep tool schemas compact:
 
 | Tool | Purpose |
 | --- | --- |
-| `get_document` | Read the semantic app document; optional `screen` or `node_id` limits the response to that screen or subtree |
-| `get_source` | Read current `.rfl` source, file path, tokens with usage counts, capabilities, and revision |
-| `get_selection` | Read selected node ID, resolved props, provenance, and user AI note |
-| `get_state` | Read live runtime state, active screen, mock mode, connected clients, undo/redo availability, and capability history |
-| `update_node` | Update node properties with structured values, expressions, action calls, token bindings, token definitions, `toggle_stack_axis`, or `move_node` |
-| `insert_node` | Insert a structured node tree into a container at an index |
-| `replace_node` | Replace an existing node in place with a structured node tree |
-| `remove_node` | Remove a view node from a container |
-| `apply_edits` | Apply multiple edit tool calls atomically in order in one call |
-| `replace_screen` | Create or replace a screen from a structured screen object containing its states, functions, actions, and view tree |
-| `remove_screen` | Remove a screen while keeping at least one screen |
-| `set_capabilities` | Replace the app capability declarations |
-| `upsert_token` / `remove_token` | Create, update, or remove color, space, and radius tokens |
-| `upsert_style` / `remove_style` | Create, replace, or remove named styles |
-| `upsert_record` / `remove_record` | Create, replace, or remove record type declarations |
-| `upsert_enum` / `remove_enum` | Create, replace, or remove enum declarations |
-| `upsert_function` / `remove_function` | Create, replace, or remove app-level or screen-level pure functions |
-| `upsert_state` / `remove_state` | Create, replace, or remove screen state declarations |
-| `upsert_action` / `remove_action` | Create, replace, or remove screen actions with structured statement bodies |
-| `rename_app` | Rename the app identifier |
+| `get_document` | Read the app document with path, revision, active screen, runtime `state`, and `selected_node_id` when selected; optional `screen` or `node_id` scopes the result, and `summary: true` returns a compact structural outline |
+| `update_node` | Edit one node in a call: set multiple properties with `props` (`null` removes), single `prop`/`value`/`token_ref`/`icon_ref`/`remove`, `toggle_stack_axis`, `move_node`, or low-level `ops`; `token_ref` without `node_id` updates a token definition |
+| `apply_edits` | Apply 1–50 document edits atomically in order, using flat `{"op": ..., ...fields}` edits or legacy `{"tool": ..., "arguments": ...}` edits; supports node, screen, capability, token, style, record, enum, function, state, action, and app-name operations |
+| `propose_variants` | Propose verified structured screen variants for live side-by-side comparison with shared state sync |
 | `verify` | Run syntax, unique node ID, abstract icon, token, capability, optional target capability compatibility, and type checks |
 | `compile` | Emit zero-dependency source files for `swiftui`, `web`, `compose`, `winui3`, or `gtk4` with no dev runtime or interpreter dependency |
-| `propose_variants` | Propose verified structured screen variants for live side-by-side comparison with shared state sync |
+
+Legacy individual tool names (`get_source`, `get_selection`, `get_state`, `insert_node`, `replace_node`, `remove_node`, `replace_screen`, `remove_screen`, `set_capabilities`, `upsert_token`/`remove_token`, `upsert_style`/`remove_style`, `upsert_record`/`remove_record`, `upsert_enum`/`remove_enum`, `upsert_function`/`remove_function`, `upsert_state`/`remove_state`, `upsert_action`/`remove_action`, `rename_app`) remain accepted through `tools/call` and the CLI tool protocol for backwards compatibility, and legacy `sexpr` fields on `replace_screen` and `propose_variants` still work for older MCP clients.
 
 ## Verification Commands
 

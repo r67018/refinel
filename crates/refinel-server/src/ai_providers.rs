@@ -118,12 +118,12 @@ pub struct PromptContext<'a> {
 pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> String {
     let mut prompt = match ctx.scope {
         AiEditScope::Screen => "あなたは Refinel Studio のUI編集アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\
-             ソースコードは直接書かず、構造化ツールだけで編集する。編集前に get_document と必要なら get_state で現在の内容を確認し、検証エラーは自分で直す。出力確認を頼まれたら compile を使う。\n\
-             対象スコープ: 画面全体。単一の数値や色の指定は適用して完了する。方向性に選択肢があるデザイン依頼では propose_variants で2〜3案を出す。基本構成を置いた後は余白、文字サイズ、色、角丸、配置を見直して仕上げる。完了は日本語で簡潔に報告する。\n"
+             ソースコードは直接書かず、構造化ツールだけで編集する。編集前に get_document で現在の内容、状態、選択を確認する。状態確認のためだけに get_state や get_selection を呼ばない。検証エラーは自分で直し、検証を頼まれたら verify、出力確認を頼まれたら compile を使う。\n\
+             対象スコープ: 画面全体。単一の数値や色の指定は update_node で適用して完了する。複数プロパティは update_node の props でまとめて指定し、まとまった変更は apply_edits に {\"op\":\"...\",...} で並べて渡す。方向性に選択肢があるデザイン依頼では propose_variants で2〜3案を出す。基本構成を置いた後は余白、文字サイズ、色、角丸、配置を見直して仕上げる。完了は日本語で簡潔に報告する。\n"
             .to_string(),
         AiEditScope::Node { node_id } => format!(
             "あなたは Refinel Studio のコンポーネント個別調整アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\
-             ソースコードは直接書かず、update_node だけで編集する。編集前に get_document と get_selection で対象を確認し、検証エラーは自分で直す。単一の数値や色の指定は適用して完了する。余白、文字サイズ、色、角丸、配置を見直して仕上げ、完了は日本語で簡潔に報告する。\n\
+             ソースコードは直接書かず、update_node だけで編集する。編集前に get_document で対象と状態、選択を確認する。複数プロパティは update_node の props でまとめて指定する。検証エラーは自分で直し、検証を頼まれたら verify を使う。単一の数値や色の指定は適用して完了する。余白、文字サイズ、色、角丸、配置を見直して仕上げ、完了は日本語で簡潔に報告する。\n\
              対象スコープ: 選択中コンポーネント {node_id} のみ。他のコンポーネントや共有トークン、共有スタイルは変更しない。\n"
         ),
     };
@@ -133,14 +133,15 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
             AiEditScope::Screen => {
                 prompt.push_str(
                     "\nツール呼び出しは <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>。複数同時可。\n\
-                     ツール: get_document {screen?,node_id?}, get_state {}, get_selection {}, update_node {node_id,prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node}, insert_node {parent_id,index?,node}, replace_node {node_id,node}, remove_node {node_id}, apply_edits {edits:[{tool,arguments}]}, replace_screen {screen}, remove_screen {name}, propose_variants {variants:[{title,screen}]}, set_capabilities {capabilities}, upsert_token/remove_token {category,name,light?,dark?,value?}, upsert_style/remove_style {name,props?}, upsert_record/remove_record {name,fields?}, upsert_enum/remove_enum {name,variants?}, upsert_function/remove_function {screen?,name,...}, upsert_state/remove_state {screen?,name,...}, upsert_action/remove_action {screen?,name,...}, rename_app {name}, verify {target?}, compile {target?}\n\
+                     ツール: get_document {screen?,node_id?,summary?}, update_node {node_id,props?|prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node,ops?}, apply_edits {edits:[{op,...}]}, propose_variants {variants:[{title,screen}]}, verify {target?}, compile {target?,output_dir?}\n\
+                     apply_edits の op: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state, remove_state, upsert_action, remove_action, rename_app。各 edit は {\"op\":\"名前\",...引数}。複数プロパティは update_node の props で一括指定し、null で削除する。\n\
                      値はリテラル、\":keyword/:token\"、{\"action\":\"名前\",\"args\":[...]}、{\"bind\":\"状態\"}、式オブジェクト。式は {\"kind\":\"var\",\"name\":\"x\"} などの kind 形式。ノードは {id,kind,props,children?,condition?,for?}、画面は {name,view,states?,functions?,actions?}。既存の get_document の形に合わせる。結果を見て必要なら続け、最後はツールタグなしで日本語の短い完了報告だけを返す。\n",
                 );
             }
             AiEditScope::Node { node_id } => {
                 prompt.push_str(&format!(
                     "\nツール呼び出しは <refinel_tool>{{\"name\":\"ツール名\",\"arguments\":{{...}}}}</refinel_tool>。複数同時可。\n\
-                     ツール: get_document {{node_id?}}, get_selection {{}}, get_state {{}}, update_node {{\"node_id\":\"{node_id}\",prop,value|token_ref|icon_ref|remove}}, verify {{target?}}\n\
+                     ツール: get_document {{node_id?,summary?}}, update_node {{\"node_id\":\"{node_id}\",props?|prop,value|token_ref|icon_ref|remove}}, verify {{target?}}\n\
                      結果を見て必要なら修正し、最後はツールタグなしで日本語の短い完了報告だけを返す。\n"
                 ));
             }
@@ -195,6 +196,66 @@ pub(crate) fn sanitize_conversation_history(history: &mut Vec<ConversationItem>)
     *history = cleaned;
 }
 
+fn is_snapshot_tool_result(result: &ToolResultItem) -> bool {
+    !result.is_error && matches!(result.tool_name.as_str(), "get_document" | "get_source")
+}
+
+fn compact_tool_result_output(result: &mut ToolResultItem) {
+    let parsed = serde_json::from_str::<Value>(&result.output_json).ok();
+    if parsed
+        .as_ref()
+        .and_then(|value| value.get("omitted"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return;
+    }
+    let mut stub = serde_json::Map::new();
+    stub.insert("omitted".to_string(), Value::Bool(true));
+    stub.insert(
+        "reason".to_string(),
+        Value::String("superseded".to_string()),
+    );
+    if let Some(obj) = parsed.as_ref().and_then(Value::as_object) {
+        if let Some(revision) = obj.get("revision") {
+            stub.insert("revision".to_string(), revision.clone());
+        }
+        if let Some(active_screen) = obj.get("active_screen") {
+            stub.insert("active_screen".to_string(), active_screen.clone());
+        }
+    }
+    result.output_json = Value::Object(stub).to_string();
+}
+
+/// Replaces stale document/source snapshots with compact stubs.
+///
+/// A snapshot is stale when a later user turn started or a newer non-error
+/// `get_document`/`get_source` result superseded it. The latest snapshot in the
+/// active user turn stays intact so prompt prefix caching remains stable.
+pub(crate) fn compact_stale_document_results(history: &mut [ConversationItem]) {
+    let mut saw_later_user = false;
+    let mut saw_later_snapshot = false;
+    for item in history.iter_mut().rev() {
+        match item {
+            ConversationItem::User(_) => {
+                saw_later_user = true;
+            }
+            ConversationItem::ToolResults(results) => {
+                for result in results.iter_mut().rev() {
+                    if !is_snapshot_tool_result(result) {
+                        continue;
+                    }
+                    if saw_later_user || saw_later_snapshot {
+                        compact_tool_result_output(result);
+                    }
+                    saw_later_snapshot = true;
+                }
+            }
+            ConversationItem::Assistant { .. } => {}
+        }
+    }
+}
+
 /// Returns a bounded, structurally valid slice of conversation history.
 ///
 /// The latest user request is always retained, even when a long tool loop has
@@ -206,6 +267,7 @@ pub(crate) fn conversation_window(
 ) -> Vec<ConversationItem> {
     let mut sanitized = history.to_vec();
     sanitize_conversation_history(&mut sanitized);
+    compact_stale_document_results(&mut sanitized);
     if max_items == 0 || sanitized.is_empty() {
         return Vec::new();
     }
@@ -253,7 +315,11 @@ pub fn build_cli_turn_input(
         out.push_str(system_prompt);
         out.push_str("\n---\n");
         if let Some(last) = history.last() {
-            append_conversation_item_text(&mut out, last);
+            let mut last_items = vec![last.clone()];
+            compact_stale_document_results(&mut last_items);
+            if let Some(last) = last_items.first() {
+                append_conversation_item_text(&mut out, last);
+            }
         }
         return out;
     }
@@ -1569,39 +1635,7 @@ fn parse_tool_call_json(raw: &str) -> Option<ProviderToolCall> {
 }
 
 pub fn is_known_refinel_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "get_source"
-            | "get_document"
-            | "get_selection"
-            | "get_state"
-            | "update_node"
-            | "insert_node"
-            | "replace_node"
-            | "remove_node"
-            | "apply_edits"
-            | "replace_screen"
-            | "remove_screen"
-            | "propose_variants"
-            | "set_capabilities"
-            | "upsert_token"
-            | "remove_token"
-            | "upsert_style"
-            | "remove_style"
-            | "upsert_record"
-            | "remove_record"
-            | "upsert_enum"
-            | "remove_enum"
-            | "upsert_function"
-            | "remove_function"
-            | "upsert_state"
-            | "remove_state"
-            | "upsert_action"
-            | "remove_action"
-            | "rename_app"
-            | "verify"
-            | "compile"
-    )
+    crate::mcp::is_known_tool(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -1939,8 +1973,10 @@ fn extract_http_error_message(body: &str, code: u16) -> String {
 }
 
 fn build_openai_messages(system_prompt: &str, conversation: &[ConversationItem]) -> Vec<Value> {
+    let mut compacted = conversation.to_vec();
+    compact_stale_document_results(&mut compacted);
     let mut out = vec![json!({ "role": "system", "content": system_prompt })];
-    for item in conversation {
+    for item in &compacted {
         match item {
             ConversationItem::User(text) => {
                 out.push(json!({ "role": "user", "content": text }));
@@ -1987,10 +2023,10 @@ fn build_openai_tools(scope: &AiEditScope) -> Vec<Value> {
     tool_definitions()
         .into_iter()
         .filter(|def| match scope {
-            AiEditScope::Screen => !matches!(def["name"].as_str(), Some("get_source")),
+            AiEditScope::Screen => true,
             AiEditScope::Node { .. } => matches!(
                 def["name"].as_str(),
-                Some("get_document" | "get_selection" | "get_state" | "update_node" | "verify")
+                Some("get_document" | "update_node" | "verify")
             ),
         })
         .map(|def| {
@@ -2085,6 +2121,233 @@ mod tests {
             output_json: "{}".to_string(),
             is_error: false,
         }])
+    }
+
+    fn snapshot_result_item(
+        id: &str,
+        name: &str,
+        content: &str,
+        revision: u64,
+        active_screen: &str,
+    ) -> ConversationItem {
+        ConversationItem::ToolResults(vec![ToolResultItem {
+            tool_call_id: id.to_string(),
+            tool_name: name.to_string(),
+            output_json: json!({
+                "path": "counter.rfl",
+                "revision": revision,
+                "active_screen": active_screen,
+                "content": content,
+            })
+            .to_string(),
+            is_error: false,
+        }])
+    }
+
+    fn tool_output_json(history: &[ConversationItem], index: usize) -> Value {
+        let ConversationItem::ToolResults(results) = &history[index] else {
+            panic!("expected tool results at index {index}: {:?}", history[index]);
+        };
+        serde_json::from_str(&results[0].output_json).expect("valid tool output json")
+    }
+
+    #[test]
+    fn compact_stale_document_results_compacts_superseded_snapshots_in_same_turn() {
+        let mut history = vec![
+            user_item("画面を更新して"),
+            call_item("doc-1", "get_document"),
+            snapshot_result_item("doc-1", "get_document", "first-body", 1, "Home"),
+            call_item("src-1", "get_source"),
+            snapshot_result_item("src-1", "get_source", "source-body", 1, "Home"),
+            call_item("doc-2", "get_document"),
+            snapshot_result_item("doc-2", "get_document", "second-body", 2, "Settings"),
+        ];
+
+        compact_stale_document_results(&mut history);
+
+        let first = tool_output_json(&history, 2);
+        assert_eq!(first["omitted"], json!(true));
+        assert_eq!(first["reason"], json!("superseded"));
+        assert_eq!(first["revision"], json!(1));
+        assert_eq!(first["active_screen"], json!("Home"));
+        assert!(first.get("content").is_none());
+
+        let source = tool_output_json(&history, 4);
+        assert_eq!(source["omitted"], json!(true));
+        assert_eq!(source["reason"], json!("superseded"));
+        assert!(source.get("content").is_none());
+
+        let latest = tool_output_json(&history, 6);
+        assert!(latest.get("omitted").is_none());
+        assert_eq!(latest["content"], json!("second-body"));
+    }
+
+    #[test]
+    fn compact_stale_document_results_compacts_previous_turn_after_user_message() {
+        let mut history = vec![
+            user_item("最初の指示"),
+            call_item("doc-1", "get_document"),
+            ConversationItem::ToolResults(vec![ToolResultItem {
+                tool_call_id: "doc-1".to_string(),
+                tool_name: "get_document".to_string(),
+                output_json: json!({
+                    "revision": 4,
+                    "content": "old-turn-body",
+                })
+                .to_string(),
+                is_error: false,
+            }]),
+            user_item("次の指示"),
+        ];
+
+        compact_stale_document_results(&mut history);
+
+        let stale = tool_output_json(&history, 2);
+        assert_eq!(stale["omitted"], json!(true));
+        assert_eq!(stale["reason"], json!("superseded"));
+        assert_eq!(stale["revision"], json!(4));
+        assert!(stale.get("active_screen").is_none());
+        assert!(stale.get("content").is_none());
+    }
+
+    #[test]
+    fn compact_stale_document_results_leaves_existing_stub_untouched() {
+        let original = json!({
+            "omitted": true,
+            "reason": "superseded",
+            "revision": 2,
+        })
+        .to_string();
+        let mut history = vec![
+            user_item("最初の指示"),
+            call_item("doc-1", "get_document"),
+            ConversationItem::ToolResults(vec![ToolResultItem {
+                tool_call_id: "doc-1".to_string(),
+                tool_name: "get_document".to_string(),
+                output_json: original.clone(),
+                is_error: false,
+            }]),
+            user_item("次の指示"),
+        ];
+
+        compact_stale_document_results(&mut history);
+
+        let ConversationItem::ToolResults(results) = &history[2] else {
+            panic!("expected tool results at index 2");
+        };
+        assert_eq!(results[0].output_json, original);
+    }
+
+    #[test]
+    fn compact_stale_document_results_keeps_latest_snapshot_in_active_turn() {
+        let mut history = vec![
+            user_item("タイトルを大きくして"),
+            call_item("doc-1", "get_document"),
+            snapshot_result_item("doc-1", "get_document", "active-body", 5, "Home"),
+            call_item("edit-1", "update_node"),
+            result_item("edit-1", "update_node"),
+            call_item("verify-1", "verify"),
+            result_item("verify-1", "verify"),
+        ];
+        let expected = history[2].clone();
+
+        compact_stale_document_results(&mut history);
+
+        assert_eq!(history[2], expected);
+    }
+
+    #[test]
+    fn compact_stale_document_results_never_compacts_error_results() {
+        let error_result = ConversationItem::ToolResults(vec![ToolResultItem {
+            tool_call_id: "doc-err".to_string(),
+            tool_name: "get_document".to_string(),
+            output_json: json!({
+                "error": "boom",
+                "content": "error-body",
+            })
+            .to_string(),
+            is_error: true,
+        }]);
+        let mut history = vec![
+            user_item("画面を更新して"),
+            call_item("doc-ok", "get_document"),
+            snapshot_result_item("doc-ok", "get_document", "ok-body", 1, "Home"),
+            call_item("doc-err", "get_document"),
+            error_result.clone(),
+        ];
+        let ok_snapshot = history[2].clone();
+
+        compact_stale_document_results(&mut history);
+
+        assert_eq!(
+            history[2], ok_snapshot,
+            "error results must not supersede a successful snapshot"
+        );
+        assert_eq!(history[4], error_result);
+
+        let mut cross_turn = vec![
+            user_item("画面を更新して"),
+            call_item("doc-err", "get_document"),
+            error_result.clone(),
+            call_item("doc-ok", "get_document"),
+            snapshot_result_item("doc-ok", "get_document", "ok-body", 2, "Home"),
+            user_item("次の指示"),
+        ];
+
+        compact_stale_document_results(&mut cross_turn);
+
+        assert_eq!(
+            cross_turn[2], error_result,
+            "stale error results must never be compacted"
+        );
+    }
+
+    #[test]
+    fn build_openai_messages_and_cli_turn_input_emit_compacted_stale_snapshots() {
+        let history = vec![
+            user_item("最初の指示"),
+            call_item("doc-1", "get_document"),
+            snapshot_result_item("doc-1", "get_document", "old-body", 1, "Home"),
+            user_item("次の指示"),
+            call_item("doc-2", "get_document"),
+            snapshot_result_item("doc-2", "get_document", "latest-body", 2, "Home"),
+        ];
+        let original_first = history[2].clone();
+
+        let messages = build_openai_messages("system", &history);
+        let tool_messages: Vec<&Value> = messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .collect();
+        assert_eq!(tool_messages.len(), 2);
+        let stale: Value = serde_json::from_str(
+            tool_messages[0]["content"]
+                .as_str()
+                .expect("stale content"),
+        )
+        .expect("stale json");
+        assert_eq!(stale["omitted"], json!(true));
+        assert_eq!(stale["reason"], json!("superseded"));
+        assert_eq!(stale["revision"], json!(1));
+        assert_eq!(stale["active_screen"], json!("Home"));
+        assert!(stale.get("content").is_none());
+        let latest: Value = serde_json::from_str(
+            tool_messages[1]["content"]
+                .as_str()
+                .expect("latest content"),
+        )
+        .expect("latest json");
+        assert!(latest.get("omitted").is_none());
+        assert_eq!(latest["content"], json!("latest-body"));
+        assert_eq!(
+            history[2], original_first,
+            "compaction must not mutate the input slice"
+        );
+
+        let input = build_cli_turn_input("system", &history, false);
+        assert!(input.contains("\"omitted\":true"));
+        assert!(!input.contains("old-body"));
+        assert!(input.contains("latest-body"));
     }
 
     #[test]
