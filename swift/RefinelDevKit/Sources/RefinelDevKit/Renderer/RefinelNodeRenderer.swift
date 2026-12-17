@@ -958,9 +958,9 @@ public struct RefinelNodeRenderer: View {
 
     private func horizontalAlignment(from keyword: String?) -> HorizontalAlignment {
         switch keyword?.lowercased() {
-        case "leading", "left": return .leading
+        case "center": return .center
         case "trailing", "right": return .trailing
-        default: return .center
+        default: return .leading
         }
     }
 
@@ -974,23 +974,24 @@ public struct RefinelNodeRenderer: View {
 
     private func textAlignment(from keyword: String?) -> TextAlignment {
         switch keyword?.lowercased() {
-        case "leading", "left": return .leading
+        case "center": return .center
         case "trailing", "right": return .trailing
-        default: return .center
+        default: return .leading
         }
     }
 
     private func boxAlignment(from keyword: String?) -> Alignment {
         switch keyword?.lowercased() {
+        case "center": return .center
         case "leading", "left": return .leading
         case "trailing", "right": return .trailing
         case "top": return .top
         case "bottom": return .bottom
-        case "top-leading": return .topLeading
-        case "top-trailing": return .topTrailing
-        case "bottom-leading": return .bottomLeading
-        case "bottom-trailing": return .bottomTrailing
-        default: return .center
+        case "top-leading", "left-top": return .topLeading
+        case "top-trailing", "right-top": return .topTrailing
+        case "bottom-leading", "left-bottom": return .bottomLeading
+        case "bottom-trailing", "right-bottom": return .bottomTrailing
+        default: return .leading
         }
     }
 }

@@ -5976,7 +5976,7 @@ fn render_align_editor(
 ) -> AnyElement {
     let current = match effective {
         ResolvedPropValue::Keyword { value } => fonts::normalize_keyword(value).to_string(),
-        _ => "center".to_string(),
+        _ => "leading".to_string(),
     };
     let anchor = AlignAnchor::from_keyword(Some(current.as_str()));
     let edit_id = editable_node_id(node).to_string();
@@ -6694,11 +6694,7 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
             ResolvedPropValue::Number { value: 0.0 }
         }
         "align" => ResolvedPropValue::Keyword {
-            value: if kind == "text-field" {
-                "leading".to_string()
-            } else {
-                "center".to_string()
-            },
+            value: "leading".to_string(),
         },
         "wrap" => ResolvedPropValue::Keyword {
             value: "wrap".to_string(),
@@ -7330,6 +7326,26 @@ mod tests {
     }
 
     #[test]
+    fn align_defaults_to_leading_for_containers_and_text() {
+        for kind in [
+            "vstack",
+            "hstack",
+            "zstack",
+            "box",
+            "text",
+            "text-field",
+        ] {
+            assert_eq!(
+                default_prop_value(kind, "align", false),
+                ResolvedPropValue::Keyword {
+                    value: "leading".to_string(),
+                },
+                "align default for {kind}"
+            );
+        }
+    }
+
+    #[test]
     fn align_axis_editing_preserves_the_other_axis() {
         assert_eq!(
             align_axis_keyword(Some("top-leading"), Some(AxisAlign::End), None),
@@ -7340,7 +7356,10 @@ mod tests {
             "bottom-leading"
         );
         assert_eq!(align_axis_keyword(None, Some(AxisAlign::Start), None), "leading");
-        assert_eq!(align_axis_keyword(None, None, Some(AxisAlign::Start)), "top");
+        assert_eq!(
+            align_axis_keyword(None, None, Some(AxisAlign::Start)),
+            "top-leading"
+        );
         assert_eq!(
             align_axis_keyword(Some("top"), Some(AxisAlign::Center), None),
             "top"
