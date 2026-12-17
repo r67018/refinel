@@ -239,7 +239,7 @@ fn node_schema() -> Value {
 fn screen_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Screen {name,states?,functions?,actions?,ticks?,view}. State {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms,when?,action,args?}. Types: int, float, bool, string, unit, type name, {list:T}, {option:T}, {result:{ok:T,err:E}}.",
+        "description": "Screen {name,states?,functions?,actions?,ticks?,view}. State {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Types: int, float, bool, string, unit, type name, {list:T}, {option:T}, {result:{ok:T,err:E}}.",
         "properties": {
             "name": { "type": "string" },
             "states": { "type": "array", "items": { "type": "object" } },
@@ -641,18 +641,20 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "upsert_tick",
-            "description": "Create or replace an on-tick timer calling a screen action. Defaults to the active screen.",
+            "description": "Create or replace an on-tick timer (every_ms or once_ms). Defaults to active screen.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "screen": { "type": "string" },
                     "every_ms": { "type": "number", "exclusiveMinimum": 0 },
-                    "when": { "type": ["string", "number", "boolean", "object"], "description": "Optional bool expression." },
+                    "once_ms": { "type": "number", "exclusiveMinimum": 0 },
+                    "when": { "type": ["string", "number", "boolean", "object"] },
+                    "key": { "type": ["string", "number", "boolean", "object"] },
                     "action": { "type": "string" },
                     "args": { "type": "array", "items": { "type": ["string", "number", "boolean", "object"] } },
                     "expected_revision": expected_revision_schema()
                 },
-                "required": ["every_ms", "action"]
+                "required": ["action"]
             }
         }),
         json!({

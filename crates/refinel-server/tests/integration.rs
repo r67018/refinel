@@ -5865,3 +5865,61 @@ async fn dev_session_tick_loop_advances_state_and_respects_pause() {
 
     tick_handle.abort();
 }
+
+#[tokio::test]
+async fn dev_session_on_tick_once_fires_and_extends_with_key() {
+    let source = r#"
+(app OnceSessionApp
+  (screen Home
+    (state copied :bool false)
+    (state copy-seq :int 0)
+    (state hides :int 0)
+
+    (action copy []
+      (do
+        (set! copied true)
+        (set! copy-seq (+ copy-seq 1))))
+
+    (action hide-notice []
+      (do
+        (set! copied false)
+        (set! hides (+ hides 1))))
+
+    (on-tick :once 80 :when copied :key copy-seq (call hide-notice))
+
+    (view
+      (box :id "root"
+        (text :id "badge" :value (if copied "Copied" "Idle"))))))
+"#;
+    let session = DevSession::from_source(source.to_string(), None).expect("session");
+    assert!(!session.has_active_ticks());
+
+    let tick_handle = session.spawn_tick_loop();
+
+    // First tap starts 80ms countdown; another tap after 40ms extends it via :key.
+    session.invoke_action("copy", vec![]).await.expect("copy 1");
+    assert!(session.has_active_ticks());
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    session.invoke_action("copy", vec![]).await.expect("copy 2");
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    assert_eq!(
+        session.snapshot().await.0.state.get("copied"),
+        Some(&RuntimeValue::Bool(true)),
+        "timer should still be active because :key extended the deadline"
+    );
+
+    // Waiting past the extended 80ms deadline fires hide-notice once and goes idle.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if session.snapshot().await.0.state.get("copied") == Some(&RuntimeValue::Bool(false)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(16)).await;
+    }
+    let snap = session.snapshot().await.0;
+    assert_eq!(snap.state.get("copied"), Some(&RuntimeValue::Bool(false)));
+    assert_eq!(snap.state.get("hides"), Some(&RuntimeValue::Int(1)));
+    assert!(!session.has_active_ticks());
+
+    tick_handle.abort();
+}

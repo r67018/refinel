@@ -457,7 +457,7 @@ fn screen_reference() -> Value {
             "states": "[{name, type, initial}]",
             "functions": "[{name, params: [{name, type}], return_type, body}]",
             "actions": "[{name, params?: [{name, type?}], body}]",
-            "ticks": "[{every_ms: number (>0), when?: bool_expr, action: string, args?: [expr]}]",
+            "ticks": "[{every_ms?: number (>0), once_ms?: number (>0), when?: bool_expr, key?: expr, action: string, args?: [expr]}]",
             "view": "{id?, kind, props?, condition?, for?, children?}"
         },
         "notes": [
@@ -470,10 +470,12 @@ fn screen_reference() -> Value {
 
 fn ticks_reference() -> Value {
     json!({
-        "purpose": "Periodic frame/timer loop that repeatedly invokes a screen action every N milliseconds while an optional boolean condition is true.",
+        "purpose": "Time-based timer/frame trigger on a screen. Use 'every_ms' for repeating intervals (e.g. game loops) or 'once_ms' for one-shot delayed callbacks (e.g. auto-dismissing a notice). Optional 'when' gates execution and resets on false; optional 'key' restarts countdown whenever its value changes.",
         "schema": {
-            "every_ms": "positive finite number in milliseconds (e.g. 16 for ~60fps, 1000 for 1s)",
+            "every_ms": "positive finite number in milliseconds for repeating timers (mutually exclusive with once_ms)",
+            "once_ms": "positive finite number in milliseconds for one-shot delayed timers (mutually exclusive with every_ms)",
             "when": "optional boolean expression (e.g. {\"kind\": \"var\", \"name\": \"running\"})",
+            "key": "optional expression whose value change resets the countdown and re-arms once_ms",
             "action": "name of an action defined on the same screen",
             "args": "optional array of argument expressions matching the action parameters"
         },
@@ -482,6 +484,12 @@ fn ticks_reference() -> Value {
             "every_ms": 16,
             "when": { "kind": "var", "name": "running" },
             "action": "step"
+        },
+        "example_once_tick": {
+            "once_ms": 3000,
+            "when": { "kind": "var", "name": "copied" },
+            "key": { "kind": "var", "name": "copy-seq" },
+            "action": "hide-notice"
         },
         "example_stage_pattern": {
             "description": "Use zstack with clip: true and dynamic offset-x / offset-y driven by state updated inside the tick action.",

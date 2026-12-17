@@ -189,6 +189,7 @@ impl App {
             }
             for tick in &screen.ticks {
                 if tick.when.as_ref().is_some_and(expr_needs_logic_support)
+                    || tick.key.as_ref().is_some_and(expr_needs_logic_support)
                     || tick.args.iter().any(expr_needs_logic_support)
                 {
                     return true;
@@ -415,11 +416,28 @@ pub struct FnDecl {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickMode {
+    Every,
+    Once,
+}
+
+impl TickMode {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            TickMode::Every => ":every",
+            TickMode::Once => ":once",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TickDecl {
-    pub every_ms: f64,
-    pub every_span: Span,
+    pub mode: TickMode,
+    pub interval_ms: f64,
+    pub interval_span: Span,
     pub when: Option<Expr>,
+    pub key: Option<Expr>,
     pub action: String,
     pub args: Vec<Expr>,
     pub call_span: Span,
@@ -1976,13 +1994,14 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
     if items.len() < 4 {
         return Err(ParseError::ast(
             source,
-            "on-tick must have form (on-tick :every <ms> [:when <bool-expr>] (call <action> ...))",
+            "on-tick must have form (on-tick (:every|:once) <ms> [:when <bool-expr>] [:key <expr>] (call <action> ...))",
             expr.span,
         ));
     }
 
-    let mut every: Option<(f64, Span)> = None;
+    let mut schedule: Option<(TickMode, f64, Span)> = None;
     let mut when: Option<Expr> = None;
+    let mut key: Option<Expr> = None;
     let mut idx = 1;
     while idx < items.len() {
         let Some(kw) = items[idx].as_keyword() else {
@@ -1997,22 +2016,28 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
         }
         let val = &items[idx + 1];
         match kw {
-            "every" => {
-                if every.is_some() {
-                    return Err(ParseError::ast(
-                        source,
-                        "duplicate ':every' in on-tick",
-                        items[idx].span,
-                    ));
+            "every" | "once" => {
+                let mode = if kw == "every" {
+                    TickMode::Every
+                } else {
+                    TickMode::Once
+                };
+                if let Some((prev_mode, _, _)) = schedule {
+                    let msg = if prev_mode == mode {
+                        format!("duplicate ':{kw}' in on-tick")
+                    } else {
+                        "on-tick cannot specify both ':every' and ':once'".to_string()
+                    };
+                    return Err(ParseError::ast(source, msg, items[idx].span));
                 }
                 let ms = val.as_f64().ok_or_else(|| {
                     ParseError::ast(
                         source,
-                        "on-tick ':every' must be a number in milliseconds",
+                        format!("on-tick ':{kw}' must be a number in milliseconds"),
                         val.span,
                     )
                 })?;
-                every = Some((ms, val.span));
+                schedule = Some((mode, ms, val.span));
             }
             "when" => {
                 if when.is_some() {
@@ -2024,10 +2049,22 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
                 }
                 when = Some(parse_expr(source, val)?);
             }
+            "key" => {
+                if key.is_some() {
+                    return Err(ParseError::ast(
+                        source,
+                        "duplicate ':key' in on-tick",
+                        items[idx].span,
+                    ));
+                }
+                key = Some(parse_expr(source, val)?);
+            }
             other => {
                 return Err(ParseError::ast(
                     source,
-                    format!("unknown on-tick option ':{other}' (expected :every or :when)"),
+                    format!(
+                        "unknown on-tick option ':{other}' (expected :every, :once, :when, or :key)"
+                    ),
                     items[idx].span,
                 ));
             }
@@ -2035,10 +2072,10 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
         idx += 2;
     }
 
-    let (every_ms, every_span) = every.ok_or_else(|| {
+    let (mode, interval_ms, interval_span) = schedule.ok_or_else(|| {
         ParseError::ast(
             source,
-            "on-tick requires ':every <ms>'",
+            "on-tick requires ':every <ms>' or ':once <ms>'",
             expr.span,
         )
     })?;
@@ -2077,9 +2114,11 @@ fn parse_tick(source: &str, expr: &SExpr) -> Result<TickDecl, ParseError> {
     }
 
     Ok(TickDecl {
-        every_ms,
-        every_span,
+        mode,
+        interval_ms,
+        interval_span,
         when,
+        key,
         action,
         args,
         call_span: call_sexpr.span,
