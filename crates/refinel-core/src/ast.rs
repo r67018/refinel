@@ -1115,6 +1115,7 @@ pub enum LiteralValue {
     Str(String),
     Int(i64),
     Float(f64),
+    Percent(f64),
     Bool(bool),
     Keyword(String),
 }
@@ -1125,6 +1126,7 @@ impl LiteralValue {
             LiteralValue::Str(s) => escape_string(s),
             LiteralValue::Int(i) => i.to_string(),
             LiteralValue::Float(f) => format_number(*f),
+            LiteralValue::Percent(f) => format!("{}%", format_number(*f)),
             LiteralValue::Bool(b) => b.to_string(),
             LiteralValue::Keyword(k) => {
                 if k.starts_with(':') {
@@ -1185,6 +1187,21 @@ impl PropEntry {
             PropValue::Literal(LiteralValue::Keyword(kw))
                 if kw.trim().trim_start_matches(':').eq_ignore_ascii_case("fill")
         )
+    }
+
+    /// Returns the percentage value when this property uses a percentage literal such as `50%`.
+    pub fn percent(&self) -> Option<f64> {
+        self.value.as_percent()
+    }
+}
+
+impl PropValue {
+    /// Returns the percentage value when this value is a percentage literal such as `50%`.
+    pub fn as_percent(&self) -> Option<f64> {
+        match self {
+            PropValue::Literal(LiteralValue::Percent(value)) => Some(*value),
+            _ => None,
+        }
     }
 }
 
@@ -3444,6 +3461,24 @@ fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Result<PropVa
         SExprKind::Str(s) => Ok(PropValue::Literal(LiteralValue::Str(s.clone()))),
         SExprKind::Int(i) => Ok(PropValue::Literal(LiteralValue::Int(*i))),
         SExprKind::Float(f) => Ok(PropValue::Literal(LiteralValue::Float(*f))),
+        SExprKind::Symbol(sym) if sym.ends_with('%') => {
+            let number = sym[..sym.len() - 1].trim();
+            let value = number.parse::<f64>().map_err(|_| {
+                ParseError::ast(
+                    source,
+                    format!("percentage value '{sym}' must be a number like 50%"),
+                    val.span,
+                )
+            })?;
+            if !value.is_finite() {
+                return Err(ParseError::ast(
+                    source,
+                    format!("percentage value '{sym}' must be a finite number"),
+                    val.span,
+                ));
+            }
+            Ok(PropValue::Literal(LiteralValue::Percent(value)))
+        }
         SExprKind::Bool(b) => Ok(PropValue::Literal(LiteralValue::Bool(*b))),
         SExprKind::Keyword(kw) => {
             if let Some((cat_str, name)) = kw.split_once('/') {

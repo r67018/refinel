@@ -432,6 +432,7 @@ fn collect_token_usage_counts(node: &ViewNode, counts: &mut BTreeMap<String, usi
 pub enum ResolvedPropValue {
     String { value: String },
     Number { value: f64 },
+    Percent { value: f64 },
     Bool { value: bool },
     Color { light: String, dark: String },
     Keyword { value: String },
@@ -1608,6 +1609,7 @@ fn resolve_prop(
                 LiteralValue::Str(s) => ResolvedPropValue::String { value: s.clone() },
                 LiteralValue::Int(i) => ResolvedPropValue::Number { value: *i as f64 },
                 LiteralValue::Float(f) => ResolvedPropValue::Number { value: *f },
+                LiteralValue::Percent(p) => ResolvedPropValue::Percent { value: *p },
                 LiteralValue::Bool(b) => ResolvedPropValue::Bool { value: *b },
                 LiteralValue::Keyword(kw) => ResolvedPropValue::Keyword { value: kw.clone() },
             };

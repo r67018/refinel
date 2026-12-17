@@ -3483,6 +3483,9 @@ fn resolve_css_dimension(
     match &prop.value {
         PropValue::Literal(LiteralValue::Int(i)) => Ok(Some(format!("{i}px"))),
         PropValue::Literal(LiteralValue::Float(f)) => Ok(Some(format!("{}px", format_number(*f)))),
+        PropValue::Literal(LiteralValue::Percent(p)) => {
+            Ok(Some(format!("{}%", format_number(*p))))
+        }
         PropValue::TokenRef {
             category,
             name,
@@ -3519,6 +3522,7 @@ fn resolve_i32_dimension(
     match &prop.value {
         PropValue::Literal(LiteralValue::Int(i)) => Ok(Some(*i as i32)),
         PropValue::Literal(LiteralValue::Float(f)) => Ok(Some(f.round() as i32)),
+        PropValue::Literal(LiteralValue::Percent(_)) => Ok(None),
         PropValue::TokenRef {
             category,
             name,

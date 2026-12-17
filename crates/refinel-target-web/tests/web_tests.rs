@@ -1940,3 +1940,23 @@ fn compile_web_dynamic_loop_declarative_animation_triggers() {
     );
     assert_valid_js_if_node_available(js);
 }
+
+#[test]
+fn compile_web_emits_css_percent_width_and_height() {
+    let source = r##"
+(app PercentWebApp
+  (screen Home
+    (view
+      (vstack :id "root" :width 100% :height 100%
+        (box :id "half" :width 50% :height 25%)))))
+"##;
+    let app = parse_app(source).expect("parse percent app");
+    let bundle = compile_web(&app).expect("compile_web succeeds");
+    let css = &bundle.files["styles.css"];
+    let half = web_css_rule(css, "[data-refinel-id=\"half\"]");
+    assert_eq!(web_css_value(half, "width"), "50%");
+    assert_eq!(web_css_value(half, "height"), "25%");
+    let root = web_css_rule(css, "[data-refinel-id=\"root\"]");
+    assert_eq!(web_css_value(root, "width"), "100%");
+    assert!(!root.contains("width: 100%;") || root.contains("min-height: 100vh"));
+}

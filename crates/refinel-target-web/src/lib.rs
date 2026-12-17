@@ -1172,6 +1172,9 @@ fn emit_css_dimension_prop(
     match &prop.value {
         PropValue::Literal(LiteralValue::Int(i)) => Ok(Some(format!("{i}px"))),
         PropValue::Literal(LiteralValue::Float(f)) => Ok(Some(format!("{}px", format_number(*f)))),
+        PropValue::Literal(LiteralValue::Percent(p)) => {
+            Ok(Some(format!("{}%", format_number(*p))))
+        }
         PropValue::TokenRef {
             category,
             name,
