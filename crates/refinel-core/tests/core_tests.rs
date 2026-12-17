@@ -5011,6 +5011,7 @@ mod structured_editing_tests {
             }],
             functions: Vec::new(),
             actions: Vec::new(),
+            ticks: Vec::new(),
             view: NodeSpec {
                 id: Some("second_root".to_string()),
                 kind: "vstack".to_string(),
@@ -5363,6 +5364,134 @@ fn on_tick_verify_rejects_invalid_declarations() {
         "got: {:?}",
         report.diagnostics
     );
+
+    let both_modes = r#"
+(app BadTickBoth
+  (screen Home
+    (action step [] (do))
+    (on-tick :every 16 :once 100 (call step))
+    (view (box :id "root"))))
+"#;
+    assert!(parse_app(both_modes).is_err());
+
+    let no_mode = r#"
+(app BadTickNone
+  (screen Home
+    (action step [] (do))
+    (on-tick :when true (call step))
+    (view (box :id "root"))))
+"#;
+    assert!(parse_app(no_mode).is_err());
+
+    let bad_once_interval = r#"
+(app BadOnceInterval
+  (screen Home
+    (action step [] (do))
+    (on-tick :once 0 (call step))
+    (view (box :id "root"))))
+"#;
+    let report = verify_source(bad_once_interval);
+    assert!(
+        report.diagnostics.iter().any(|d| d.code == "invalid_tick_interval"),
+        "got: {:?}",
+        report.diagnostics
+    );
+}
+
+#[tokio::test]
+async fn on_tick_once_fires_once_cancels_and_restarts_on_key_change() {
+    let source = r#"
+(app OnceTickApp
+  (screen Home
+    (state visible :bool false)
+    (state seq :int 0)
+    (state fired-count :int 0)
+    (state always-seq :int 1)
+    (state always-count :int 0)
+
+    (action show []
+      (do
+        (set! visible true)
+        (set! seq (+ seq 1))))
+
+    (action dismiss []
+      (set! visible false))
+
+    (action hide-by-timer []
+      (do
+        (set! visible false)
+        (set! fired-count (+ fired-count 1))))
+
+    (action bump-always []
+      (set! always-seq (+ always-seq 1)))
+
+    (action on-always-done []
+      (set! always-count (+ always-count 1)))
+
+    (on-tick :once 300 :when visible :key seq (call hide-by-timer))
+    (on-tick :once 100 :key always-seq (call on-always-done))
+
+    (view
+      (box :id "root"
+        (text :id "status" :value (str fired-count ":" always-count))))))
+"#;
+
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+    let app = parse_app(source).expect("parse OnceTickApp");
+    let mut runtime = Runtime::new(app).expect("init runtime");
+    let host = MockCapabilityHost::new();
+
+    // Unconditional :once fires once after 100ms, then becomes idle.
+    assert!(runtime.has_active_ticks());
+    assert!(runtime.advance_ticks(50.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(0)));
+
+    runtime.advance_ticks(50.0, &host).await.unwrap().expect("always once fires");
+    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(1)));
+    assert!(!runtime.has_active_ticks());
+
+    // Extra time does not re-fire :once.
+    assert!(runtime.advance_ticks(500.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(1)));
+
+    // Changing :key while :when is still true re-arms :once.
+    runtime.dispatch_action("bump-always", &[], &host).await.unwrap();
+    assert!(runtime.has_active_ticks());
+    runtime.advance_ticks(100.0, &host).await.unwrap().expect("always once re-fires on key");
+    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(2)));
+    assert!(!runtime.has_active_ticks());
+
+    // Show notice (visible=true, seq=1), wait 200ms, then tap again (seq=2) to extend countdown.
+    runtime.dispatch_action("show", &[], &host).await.unwrap();
+    assert!(runtime.has_active_ticks());
+    assert!(runtime.advance_ticks(200.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("visible"), Some(&RuntimeValue::Bool(true)));
+
+    // Repeated tap bumps :key while visible stays true -> countdown resets to 0.
+    runtime.dispatch_action("show", &[], &host).await.unwrap();
+    assert!(runtime.advance_ticks(200.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("visible"), Some(&RuntimeValue::Bool(true)));
+    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(0)));
+
+    // Remaining 100ms completes the 300ms window and fires exactly once.
+    runtime.advance_ticks(100.0, &host).await.unwrap().expect("hide fires");
+    assert_eq!(runtime.state().get("visible"), Some(&RuntimeValue::Bool(false)));
+    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(1)));
+    assert!(!runtime.has_active_ticks());
+
+    // Manual dismiss cancels pending :once timer; showing again restarts from 0.
+    runtime.dispatch_action("show", &[], &host).await.unwrap();
+    assert!(runtime.advance_ticks(250.0, &host).await.unwrap().is_none());
+    runtime.dispatch_action("dismiss", &[], &host).await.unwrap();
+    assert!(!runtime.has_active_ticks());
+    assert!(runtime.advance_ticks(200.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(1)));
+
+    runtime.dispatch_action("show", &[], &host).await.unwrap();
+    assert!(runtime.advance_ticks(250.0, &host).await.unwrap().is_none());
+    runtime.advance_ticks(50.0, &host).await.unwrap().expect("fires after full 300ms");
+    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(2)));
 }
 
 #[tokio::test]
@@ -5913,4 +6042,158 @@ fn percentage_size_props_parse_verify_render_rewrite_and_resolve() {
             .iter()
             .any(|d| d.code == "invalid_style_value")
     );
+}
+
+#[test]
+fn all_examples_roundtrip_through_structured_document_and_printer() {
+    use refinel_core::document::DocumentSpec;
+    use refinel_core::printer::render_document;
+    use std::path::PathBuf;
+
+    let examples_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("examples");
+    let mut rfl_files: Vec<PathBuf> = std::fs::read_dir(&examples_dir)
+        .expect("read examples dir")
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            (path.extension().and_then(|ext| ext.to_str()) == Some("rfl")).then_some(path)
+        })
+        .collect();
+    rfl_files.sort();
+    assert!(!rfl_files.is_empty(), "expected at least one example .rfl");
+
+    for path in rfl_files {
+        let source = std::fs::read_to_string(&path).expect("read example");
+        let app = parse_app(&source)
+            .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()));
+        let doc = DocumentSpec::from_app(&app);
+        let json_val = serde_json::to_value(&doc).expect("serialize DocumentSpec");
+        let decoded: DocumentSpec = serde_json::from_value(json_val)
+            .unwrap_or_else(|err| panic!("failed to decode DocumentSpec for {}: {err}", path.display()));
+        assert_eq!(decoded, doc, "JSON roundtrip mismatch for {}", path.display());
+
+        let printed = render_document(&decoded)
+            .unwrap_or_else(|err| panic!("failed to render DocumentSpec for {}: {err}", path.display()));
+        let report = verify_source(&printed);
+        assert!(
+            report.valid,
+            "rendered {} failed verification:\n{printed}\nerrors: {:?}",
+            path.display(),
+            report.diagnostics
+        );
+        let reparsed = parse_app(&printed).expect("reparse rendered example");
+        assert_eq!(
+            DocumentSpec::from_app(&reparsed),
+            doc,
+            "DocumentSpec roundtrip mismatch for {}:\n{printed}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn structured_tick_rewrites_and_invalid_prop_hints_work() {
+    use refinel_core::document::{DocumentSpec, ExprSpec, TickSpec};
+
+    let source = r##"(app GameDemo
+  (screen Home
+    (state running :bool true)
+    (state x :int 0)
+    (action step [] (set! x (+ x 1)))
+    (view
+      (zstack :id "stage" :width 320 :height 180 :clip true
+        (box :id "player" :width 24 :height 24 :offset-x x :offset-y 0)))))
+"##;
+    let (with_tick, app) = apply_and_verify(
+        source,
+        &[RewriteOp::UpsertTick {
+            screen_name: Some("Home".to_string()),
+            tick: TickSpec {
+                every_ms: Some(16.0),
+                once_ms: None,
+                when: Some(ExprSpec::Var("running".to_string())),
+                key: None,
+                action: "step".to_string(),
+                args: Vec::new(),
+            },
+        }],
+    )
+    .expect("upsert tick");
+    assert_eq!(app.screens[0].ticks.len(), 1);
+    assert_eq!(app.screens[0].ticks[0].interval_ms, 16.0);
+    assert_eq!(DocumentSpec::from_app(&app).screens[0].ticks.len(), 1);
+
+    let (updated_tick, app) = apply_and_verify(
+        &with_tick,
+        &[RewriteOp::UpsertTick {
+            screen_name: Some("Home".to_string()),
+            tick: TickSpec {
+                every_ms: None,
+                once_ms: Some(33.0),
+                when: None,
+                key: Some(ExprSpec::Var("x".to_string())),
+                action: "step".to_string(),
+                args: Vec::new(),
+            },
+        }],
+    )
+    .expect("replace existing tick");
+    assert_eq!(app.screens[0].ticks.len(), 1);
+    assert_eq!(app.screens[0].ticks[0].mode, refinel_core::TickMode::Once);
+    assert_eq!(app.screens[0].ticks[0].interval_ms, 33.0);
+    assert!(app.screens[0].ticks[0].when.is_none());
+    assert!(app.screens[0].ticks[0].key.is_some());
+
+    let (_, app) = apply_and_verify(
+        &updated_tick,
+        &[RewriteOp::RemoveTick {
+            screen_name: Some("Home".to_string()),
+            action: "step".to_string(),
+        }],
+    )
+    .expect("remove tick");
+    assert!(app.screens[0].ticks.is_empty());
+
+    // Invalid animation prop error lists allowed properties and points to on-tick.
+    let bad = r##"(app BadAnim
+  (screen Home
+    (view
+      (box :id "dino" :animate-end "done"))))
+"##;
+    let report = verify_source(bad);
+    assert!(!report.valid);
+    let msg = &report.diagnostics[0].message;
+    assert!(msg.contains("on-tick"), "expected on-tick hint: {msg}");
+    assert!(msg.contains("offset-x"), "expected allowed props in error: {msg}");
+}
+
+#[test]
+fn language_schema_reference_covers_all_view_kinds_and_topics() {
+    use refinel_core::ast::ViewKind;
+    use refinel_core::schema::{
+        LANGUAGE_REFERENCE_TOPICS, language_reference_json, prompt_language_summary,
+    };
+
+    for topic in LANGUAGE_REFERENCE_TOPICS {
+        let value = language_reference_json(Some(topic))
+            .unwrap_or_else(|err| panic!("topic '{topic}' failed: {err}"));
+        assert_eq!(value["topic"], json!(topic));
+    }
+
+    let all = language_reference_json(None).expect("all reference");
+    let views = all["views"].as_array().expect("views array");
+    for kind in ViewKind::ALL {
+        assert!(
+            views.iter().any(|v| v["kind"] == json!(kind.as_str())),
+            "missing view kind '{}' in language reference",
+            kind.as_str()
+        );
+    }
+
+    let summary = prompt_language_summary();
+    assert!(summary.contains("zstack"));
+    assert!(summary.contains("ticks"));
+    assert!(summary.contains("get_language_reference"));
 }

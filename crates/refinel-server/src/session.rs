@@ -117,6 +117,7 @@ pub struct StateResponse {
 pub struct CommitResult {
     pub ok: bool,
     pub revision: u64,
+    pub changed: bool,
     pub diff: RenderDiff,
 }
 
@@ -614,6 +615,10 @@ impl DevSession {
         }
     }
 
+    pub async fn active_screen_name(&self) -> String {
+        self.doc.lock().await.runtime.active_screen().to_string()
+    }
+
     pub fn select_node(
         &self,
         node_id: Option<String>,
@@ -736,6 +741,7 @@ impl DevSession {
             }
         }
         let (new_source, new_app) = apply_and_verify(&doc.source, &ops)?;
+        let changed = new_source != doc.source;
         let diff = doc.runtime.reload(new_app)?;
 
         if let Some(path) = &doc.source_path {
@@ -761,6 +767,7 @@ impl DevSession {
         Ok(CommitResult {
             ok: true,
             revision,
+            changed,
             diff,
         })
     }
@@ -1041,10 +1048,7 @@ impl DevSession {
             loop {
                 interval.tick().await;
                 let now = std::time::Instant::now();
-                let elapsed_ms = now
-                    .saturating_duration_since(last_instant)
-                    .as_secs_f64()
-                    * 1000.0;
+                let elapsed_ms = now.saturating_duration_since(last_instant).as_secs_f64() * 1000.0;
                 last_instant = now;
 
                 if session.are_ticks_paused()
