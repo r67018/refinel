@@ -664,27 +664,25 @@ async fn mock_mode_and_http_mcp_endpoint_work() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 33);
-    assert!(tools.iter().any(|t| t["name"] == "propose_variants"));
-    assert!(tools.iter().any(|t| t["name"] == "get_document"));
-    assert!(tools.iter().any(|t| t["name"] == "get_language_reference"));
-    assert!(tools.iter().any(|t| t["name"] == "insert_node"));
-    assert!(tools.iter().any(|t| t["name"] == "upsert_action"));
-    assert!(tools.iter().any(|t| t["name"] == "upsert_tick"));
-    assert!(tools.iter().any(|t| t["name"] == "remove_tick"));
-    assert!(tools.iter().any(|t| t["name"] == "replace_screen"));
-    assert!(tools.iter().any(|t| t["name"] == "apply_edits"));
-    let replace_screen = tools
-        .iter()
-        .find(|t| t["name"] == "replace_screen")
-        .expect("replace_screen tool");
+    assert_eq!(tools.len(), 7);
+    for tool in [
+        "get_document",
+        "get_language_reference",
+        "update_node",
+        "apply_edits",
+        "propose_variants",
+        "verify",
+        "compile",
+    ] {
+        assert!(
+            tools.iter().any(|t| t["name"] == tool),
+            "missing core tool {tool}"
+        );
+    }
     assert!(
-        replace_screen["inputSchema"]["properties"]
-            .get("sexpr")
-            .is_none(),
-        "AI tool schema must not advertise raw S-expression editing"
+        !tools.iter().any(|t| t["name"] == "get_source"),
+        "legacy get_source must stay executable but not advertised"
     );
-    assert!(replace_screen["inputSchema"]["properties"]["screen"].is_object());
 
     let source_resp = post_json(
         &host_port,
@@ -5641,30 +5639,28 @@ async fn openai_screen_tools_advertise_structured_editing_only() {
     let req_text = captured_req.lock().unwrap().clone();
     for tool in [
         "get_document",
-        "insert_node",
-        "replace_node",
-        "remove_node",
+        "get_language_reference",
+        "update_node",
         "apply_edits",
-        "replace_screen",
         "propose_variants",
-        "upsert_token",
-        "upsert_style",
-        "upsert_record",
-        "upsert_enum",
-        "upsert_function",
-        "upsert_state",
-        "upsert_action",
-        "rename_app",
+        "verify",
+        "compile",
     ] {
         assert!(
             req_text.contains(&format!("\"name\":\"{tool}\"")),
-            "missing structured tool {tool} in request:\n{req_text}"
+            "missing core tool {tool} in request:\n{req_text}"
         );
     }
     assert!(
         !req_text.contains("\"name\":\"get_source\""),
         "screen-scope AI tools must not advertise get_source"
     );
+    for hidden in ["get_selection", "get_state", "insert_node", "replace_screen"] {
+        assert!(
+            !req_text.contains(&format!("\"name\":\"{hidden}\"")),
+            "collapsed screen tools must not advertise {hidden}"
+        );
+    }
     assert!(
         !req_text.contains("\\\"sexpr\\\"") && !req_text.contains("\"sexpr\""),
         "tool schemas must not advertise raw S-expression editing"
@@ -5940,52 +5936,306 @@ async fn structured_edits_are_compact_batched_and_scoped() {
     assert_eq!(session.current_revision().await, revision_before_fail);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn node_scoped_update_node_props_updates_target_and_rejects_other_nodes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("node-props-ai");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let counter_file = tmp.file("turn_count.txt");
+    let script_path = tmp.file("mock_node_props_cli.sh");
+    let script = format!(
+        r##"#!/bin/sh
+COUNT_FILE="{counter}"
+N=0
+if [ -f "$COUNT_FILE" ]; then
+  N=$(cat "$COUNT_FILE")
+fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+
+if [ "$N" -eq 1 ]; then
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"title","props":{{"size":42,"color":"#22AA88","weight":null}}}}}}</refinel_tool>'
+  exit 0
+fi
+
+if [ "$N" -eq 3 ]; then
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"inc_btn","props":{{"radius":22}}}}}}</refinel_tool>'
+  exit 0
+fi
+
+echo '調整しました。'
+"##,
+        counter = counter_file.display(),
+    );
+    std::fs::write(&script_path, script).expect("write mock script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod mock script");
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let cfg = AiConfig {
+        backend: AiBackendKind::CustomCli,
+        cli_preset: CliPreset::Custom,
+        cli_command: script_path.display().to_string(),
+        ..Default::default()
+    };
+    let chat = AiChatEngine::with_config(Arc::clone(&session), cfg);
+
+    let result = chat
+        .send_node_message("title", "色とサイズを調整して")
+        .await;
+    assert!(!result.busy);
+    assert!(result.last_error.is_none(), "err: {:?}", result.last_error);
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 42"), "source:\n{source}");
+    assert!(source.contains(":color \"#22AA88\""), "source:\n{source}");
+    assert!(!source.contains(":weight :bold"), "source:\n{source}");
+
+    let result = chat.send_node_message("title", "ボタンの角丸も変えて").await;
+    assert!(!result.busy);
+    assert!(result.last_error.is_none(), "err: {:?}", result.last_error);
+    let (_, source) = session.snapshot().await;
+    assert!(
+        !source.contains(":radius 22"),
+        "other node must not be modified:\n{source}"
+    );
+    assert!(source.contains(":size 42"), "source:\n{source}");
+}
+
+#[tokio::test]
+async fn get_document_includes_state_selection_and_compact_summary() {
+    let session =
+        Arc::new(DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source"));
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+
+    let (is_err, initial) = call_mcp_tool(&server, 1, "get_document", json!({})).await;
+    assert!(!is_err, "get_document failed: {initial}");
+    assert!(initial.get("selected_node_id").is_none());
+    assert_eq!(
+        initial["state"]["count"],
+        json!({ "type": "int", "value": 0 })
+    );
+
+    session.select_node(Some("title".to_string()), None, None);
+    let (is_err, selected) = call_mcp_tool(&server, 2, "get_document", json!({})).await;
+    assert!(!is_err, "get_document failed: {selected}");
+    assert_eq!(selected["selected_node_id"], json!("title"));
+    assert_eq!(
+        selected["state"]["copied"],
+        json!({ "type": "bool", "value": false })
+    );
+
+    let full_len = selected.to_string().len();
+    let (is_err, summary) =
+        call_mcp_tool(&server, 3, "get_document", json!({ "summary": true })).await;
+    assert!(!is_err, "summary get_document failed: {summary}");
+    assert!(
+        summary.to_string().len() < full_len,
+        "summary document must be smaller than full document: summary={} full={}",
+        summary.to_string().len(),
+        full_len
+    );
+    assert_eq!(summary["document"]["app"], json!("CounterApp"));
+    assert_eq!(summary["document"]["screens"][0]["name"], json!("Home"));
+    assert_eq!(summary["document"]["screens"][0]["view"]["id"], json!("home"));
+    assert_eq!(
+        summary["document"]["screens"][0]["states"][0]["name"],
+        json!("count")
+    );
+    assert_eq!(
+        summary["document"]["screens"][0]["actions"][0]["name"],
+        json!("increment")
+    );
+    assert!(
+        summary["document"]["screens"][0]["actions"][0]
+            .get("body")
+            .is_none(),
+        "summary action entries must omit full statement bodies"
+    );
+    assert!(
+        summary["document"]["tokens"]["colors"]
+            .as_array()
+            .expect("color token names")
+            .iter()
+            .any(|name| name == "primary"),
+        "summary must keep token names"
+    );
+}
+
+#[tokio::test]
+async fn update_node_props_sets_and_removes_properties_atomically() {
+    let session =
+        Arc::new(DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source"));
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+    let revision = session.current_revision().await;
+    let (is_err, result) = call_mcp_tool(
+        &server,
+        1,
+        "update_node",
+        json!({
+            "node_id": "title",
+            "props": {
+                "size": 36,
+                "color": "#112233",
+                "weight": null
+            },
+            "expected_revision": revision
+        }),
+    )
+    .await;
+    assert!(!is_err, "update_node props failed: {result}");
+    assert_eq!(result["ok"], json!(true));
+    assert_eq!(result["revision"], json!(revision + 1));
+    assert_eq!(result["changed_nodes"], json!(["title"]));
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 36"), "source:\n{source}");
+    assert!(source.contains(":color \"#112233\""), "source:\n{source}");
+    assert!(!source.contains(":weight :bold"), "source:\n{source}");
+
+    let (is_err, _) = call_mcp_tool(
+        &server,
+        2,
+        "update_node",
+        json!({ "node_id": "title", "props": {} }),
+    )
+    .await;
+    assert!(is_err, "empty props must be rejected");
+    let (is_err, _) = call_mcp_tool(
+        &server,
+        3,
+        "update_node",
+        json!({ "props": { "size": 20 } }),
+    )
+    .await;
+    assert!(is_err, "props without node_id must be rejected");
+}
+
+#[tokio::test]
+async fn apply_edits_accepts_flat_op_and_legacy_tool_entries() {
+    let session =
+        Arc::new(DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source"));
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+    let revision = session.current_revision().await;
+    let (is_err, result) = call_mcp_tool(
+        &server,
+        1,
+        "apply_edits",
+        json!({
+            "expected_revision": revision,
+            "edits": [
+                {
+                    "op": "update_node",
+                    "node_id": "title",
+                    "props": { "size": 34 }
+                },
+                {
+                    "op": "insert_node",
+                    "parent_id": "buttons",
+                    "index": 0,
+                    "node": {
+                        "id": "reset_btn",
+                        "kind": "button",
+                        "props": { "label": "Reset" }
+                    }
+                }
+            ]
+        }),
+    )
+    .await;
+    assert!(!is_err, "flat apply_edits failed: {result}");
+    assert_eq!(result["ok"], json!(true));
+    assert_eq!(result["revision"], json!(revision + 1));
+    assert_eq!(result["changed_nodes"], json!(["title", "reset_btn"]));
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 34"), "source:\n{source}");
+    assert!(source.contains(":id \"reset_btn\""), "source:\n{source}");
+
+    let (is_err, result) = call_mcp_tool(
+        &server,
+        2,
+        "apply_edits",
+        json!({
+            "edits": [{
+                "tool": "update_node",
+                "arguments": { "node_id": "title", "prop": "size", "value": 38 }
+            }]
+        }),
+    )
+    .await;
+    assert!(!is_err, "legacy apply_edits failed: {result}");
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 38"), "source:\n{source}");
+
+    let (is_err, _) = call_mcp_tool(
+        &server,
+        3,
+        "apply_edits",
+        json!({
+            "edits": [{
+                "op": "update_node",
+                "node_id": "title",
+                "prop": "size",
+                "value": 12,
+                "expected_revision": 0
+            }]
+        }),
+    )
+    .await;
+    assert!(is_err, "flat edit must reject nested expected_revision");
+}
+
 #[test]
 fn mcp_tool_definitions_stay_compact() {
     let definitions = refinel_server::mcp::tool_definitions();
+    assert_eq!(definitions.len(), 7);
     let json = serde_json::to_string(&definitions).expect("serialize tool definitions");
     assert!(
-        json.len() < 16000,
+        json.len() < 7000,
         "tool definitions grew too large: {} chars",
         json.len()
     );
+    for tool in [
+        "get_document",
+        "get_language_reference",
+        "update_node",
+        "apply_edits",
+        "propose_variants",
+        "verify",
+        "compile",
+    ] {
+        assert!(
+            definitions
+                .iter()
+                .any(|definition| definition["name"] == tool),
+            "{tool} must be advertised"
+        );
+    }
+    let apply_edits = definitions
+        .iter()
+        .find(|def| def["name"] == "apply_edits")
+        .expect("apply_edits definition");
+    let apply_desc = apply_edits["description"].as_str().unwrap_or("");
     assert!(
-        definitions
-            .iter()
-            .any(|definition| definition["name"] == "apply_edits"),
-        "apply_edits must be advertised"
-    );
-    assert!(
-        definitions
-            .iter()
-            .any(|definition| definition["name"] == "get_language_reference"),
-        "get_language_reference must be advertised"
-    );
-    assert!(
-        definitions
-            .iter()
-            .any(|definition| definition["name"] == "upsert_tick"),
-        "upsert_tick must be advertised"
-    );
-    assert!(
-        definitions
-            .iter()
-            .any(|definition| definition["name"] == "remove_tick"),
-        "remove_tick must be advertised"
+        apply_desc.contains("upsert_tick") && apply_desc.contains("remove_tick"),
+        "apply_edits description must list tick ops: {apply_desc}"
     );
 
-    // Every ViewKind from refinel-core must appear in insert_node's schema enum.
-    let insert_node = definitions
+    // Every ViewKind from refinel-core must appear in the structured view schema enum.
+    let propose_variants = definitions
         .iter()
-        .find(|def| def["name"] == "insert_node")
-        .expect("insert_node definition");
-    let kind_enum = insert_node["inputSchema"]["properties"]["node"]["properties"]["kind"]["enum"]
+        .find(|def| def["name"] == "propose_variants")
+        .expect("propose_variants definition");
+    let kind_enum = propose_variants["inputSchema"]["properties"]["variants"]["items"]
+        ["properties"]["screen"]["properties"]["view"]["properties"]["kind"]["enum"]
         .as_array()
         .expect("kind enum");
     for kind in refinel_core::ast::ViewKind::ALL {
         assert!(
             kind_enum.iter().any(|v| v.as_str() == Some(kind.as_str())),
-            "insert_node schema missing view kind '{}'",
+            "view schema missing view kind '{}'",
             kind.as_str()
         );
     }
