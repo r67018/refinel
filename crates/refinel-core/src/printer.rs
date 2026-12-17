@@ -2,9 +2,9 @@
 
 use crate::ast::{LiteralValue, TokenCategory, ViewKind};
 use crate::document::{
-    ActionSpec, BindingSpec, DocumentSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec, ParamSpec,
-    PatternSpec, PayloadPatternSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec, StmtSpec,
-    StyleSpec, TickSpec, TypeSpec,
+    ActionSpec, BindingSpec, ComponentParamSpec, ComponentSpec, DocumentSpec, EnumSpec, ExprSpec,
+    FnSpec, NodeSpec, ParamSpec, PatternSpec, PayloadPatternSpec, PropValueSpec, RecordSpec,
+    ScreenSpec, StateSpec, StmtSpec, StyleSpec, TickSpec, TypeSpec,
 };
 use crate::schema::all_view_kind_tags;
 use crate::sexpr::{escape_string, format_number};
@@ -613,20 +613,41 @@ fn render_props(
 }
 
 pub fn render_node(node: &NodeSpec, indent: usize) -> Result<String, String> {
-    let kind = ViewKind::from_tag(&node.kind).ok_or_else(|| {
-        format!(
-            "unknown view kind '{}' (allowed: {})",
+    let builtin_kind = ViewKind::from_tag(&node.kind);
+    let is_slot = node.kind == "slot";
+    let is_custom_component = builtin_kind.is_none()
+        && !is_slot
+        && !node.kind.contains('/')
+        && node
+            .kind
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_uppercase());
+    if builtin_kind.is_none() && !is_slot && !is_custom_component {
+        return Err(format!(
+            "unknown view kind '{}' (allowed: {}, or a component name, or slot)",
             node.kind,
             all_view_kind_tags().join(", ")
-        )
-    })?;
-    if kind == ViewKind::For && node.condition.is_some() {
+        ));
+    }
+    if is_slot {
+        if node.id.is_some()
+            || !node.props.is_empty()
+            || !node.children.is_empty()
+            || node.condition.is_some()
+            || node.for_loop.is_some()
+        {
+            return Err("(slot) takes no id, properties, conditions, loops, or children".to_string());
+        }
+        return Ok("(slot)".to_string());
+    }
+    if builtin_kind == Some(ViewKind::For) && node.condition.is_some() {
         return Err("'for' node cannot have a 'condition'".to_string());
     }
-    if kind == ViewKind::If && node.for_loop.is_some() {
+    if builtin_kind == Some(ViewKind::If) && node.for_loop.is_some() {
         return Err("'if' node cannot have a 'for' object".to_string());
     }
-    if !matches!(kind, ViewKind::If | ViewKind::For)
+    if !matches!(builtin_kind, Some(ViewKind::If) | Some(ViewKind::For))
         && (node.condition.is_some() || node.for_loop.is_some())
     {
         return Err(format!(
@@ -635,14 +656,20 @@ pub fn render_node(node: &NodeSpec, indent: usize) -> Result<String, String> {
         ));
     }
 
-    let mut out = format!("({}", kind.as_str());
+    let tag = builtin_kind
+        .map(|kind| kind.as_str())
+        .unwrap_or(node.kind.as_str());
+    let mut out = format!("({tag}");
     if let Some(id) = &node.id {
         out.push_str(&format!(" :id {}", escape_string(id)));
     }
-    out.push_str(&render_props(&node.props, kind == ViewKind::For)?);
+    out.push_str(&render_props(
+        &node.props,
+        builtin_kind == Some(ViewKind::For),
+    )?);
 
-    match kind {
-        ViewKind::If => {
+    match builtin_kind {
+        Some(ViewKind::If) => {
             let condition = node
                 .condition
                 .as_ref()
@@ -662,7 +689,7 @@ pub fn render_node(node: &NodeSpec, indent: usize) -> Result<String, String> {
             out.push(')');
             Ok(out)
         }
-        ViewKind::For => {
+        Some(ViewKind::For) => {
             let for_loop = node
                 .for_loop
                 .as_ref()
@@ -930,6 +957,85 @@ pub fn render_screen_document(screen: &ScreenSpec) -> Result<String, String> {
 /// Renders a structured node with two-space canonical indentation starting at column 0.
 pub fn render_node_document(node: &NodeSpec) -> Result<String, String> {
     render_node(node, 0)
+}
+
+fn render_component_param_kind(kind: &crate::ast::ComponentParamKind) -> Result<String, String> {
+    use crate::ast::{ComponentParamKind, ValueType};
+    fn render_value_type(ty: &ValueType) -> String {
+        match ty {
+            ValueType::Int => ":int".to_string(),
+            ValueType::Float => ":float".to_string(),
+            ValueType::Bool => ":bool".to_string(),
+            ValueType::String => ":string".to_string(),
+            ValueType::Unit => ":unit".to_string(),
+            ValueType::Named(name) => name.clone(),
+            ValueType::List(inner) => format!("(list {})", render_value_type(inner)),
+            ValueType::Option(inner) => format!("(option {})", render_value_type(inner)),
+            ValueType::Result { ok, err } => {
+                format!("(result {} {})", render_value_type(ok), render_value_type(err))
+            }
+        }
+    }
+    Ok(match kind {
+        ComponentParamKind::Value(ty) => render_value_type(ty),
+        ComponentParamKind::Color => ":color".to_string(),
+        ComponentParamKind::Space => ":space".to_string(),
+        ComponentParamKind::Radius => ":radius".to_string(),
+        ComponentParamKind::Action => ":action".to_string(),
+    })
+}
+
+fn render_component_param(param: &ComponentParamSpec) -> Result<String, String> {
+    let name = validate_atom(&param.name, "component param name")?;
+    let mut out = format!(
+        "({name} {}",
+        render_component_param_kind(&param.kind)?
+    );
+    if let Some(default) = &param.default {
+        out.push(' ');
+        out.push_str(&render_prop_value("value", default)?);
+    }
+    out.push(')');
+    Ok(out)
+}
+
+pub fn render_component_document(component: &ComponentSpec) -> Result<String, String> {
+    render_component(component, 0)
+}
+
+pub fn render_component(component: &ComponentSpec, indent: usize) -> Result<String, String> {
+    let name = validate_atom(&component.name, "component name")?;
+    if name.contains('/') || !name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+        return Err(format!(
+            "component name '{name}' must start with an uppercase letter, like Card"
+        ));
+    }
+    if ViewKind::from_tag(&name).is_some() || name == "slot" {
+        return Err(format!("component name '{name}' is reserved for a built-in node"));
+    }
+    let mut out = format!("(component {name}");
+    if !component.params.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        let mut section = format!("\n{}(params", spaces(indent + 2));
+        for param in &component.params {
+            if !seen.insert(param.name.as_str()) {
+                return Err(format!("duplicate component param '{}'", param.name));
+            }
+            section.push('\n');
+            section.push_str(&spaces(indent + 4));
+            section.push_str(&render_component_param(param)?);
+        }
+        section.push(')');
+        out.push_str(&section);
+    }
+    let view = render_node(&component.view, indent + 4)?;
+    out.push_str(&format!(
+        "\n{}(view\n{}{}))",
+        spaces(indent + 2),
+        spaces(indent + 4),
+        view
+    ));
+    Ok(out)
 }
 
 fn indent_multiline(block: &str, indent: usize) -> String {

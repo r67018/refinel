@@ -5115,9 +5115,7 @@ fn parse_style_defs(client: &StudioClientState) -> Vec<StyleDef> {
     if client.source_code.trim().is_empty() {
         return Vec::new();
     }
-    refinel_core::parse_app(&client.source_code)
-        .map(|app| app.styles)
-        .unwrap_or_default()
+    refinel_core::parse_styles_from_source(&client.source_code).unwrap_or_default()
 }
 
 fn resolve_style_prop(

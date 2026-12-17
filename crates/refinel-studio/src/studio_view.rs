@@ -2009,10 +2009,10 @@ impl StudioView {
             if self.client.source_code.trim().is_empty() {
                 return false;
             }
-            return refinel_core::parse_app(&self.client.source_code)
+            return refinel_core::parse_styles_from_source(&self.client.source_code)
                 .ok()
-                .and_then(|app| {
-                    app.styles
+                .and_then(|styles| {
+                    styles
                         .into_iter()
                         .find(|style| style.name == style_name)
                         .and_then(|style| style.props.into_iter().find(|p| p.name == prop))

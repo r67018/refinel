@@ -664,13 +664,17 @@ async fn mock_mode_and_http_mcp_endpoint_work() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 11);
     for tool in [
         "get_document",
         "get_language_reference",
         "update_node",
         "apply_edits",
         "propose_variants",
+        "list_components",
+        "get_component",
+        "upsert_component",
+        "remove_component",
         "verify",
         "compile",
     ] {
@@ -6190,10 +6194,10 @@ async fn apply_edits_accepts_flat_op_and_legacy_tool_entries() {
 #[test]
 fn mcp_tool_definitions_stay_compact() {
     let definitions = refinel_server::mcp::tool_definitions();
-    assert_eq!(definitions.len(), 7);
+    assert_eq!(definitions.len(), 11);
     let json = serde_json::to_string(&definitions).expect("serialize tool definitions");
     assert!(
-        json.len() < 7000,
+        json.len() < 11000,
         "tool definitions grew too large: {} chars",
         json.len()
     );
@@ -6203,6 +6207,10 @@ fn mcp_tool_definitions_stay_compact() {
         "update_node",
         "apply_edits",
         "propose_variants",
+        "list_components",
+        "get_component",
+        "upsert_component",
+        "remove_component",
         "verify",
         "compile",
     ] {
@@ -6223,18 +6231,19 @@ fn mcp_tool_definitions_stay_compact() {
         "apply_edits description must list tick ops: {apply_desc}"
     );
 
-    // Every ViewKind from refinel-core must appear in the structured view schema enum.
+    // Every ViewKind from refinel-core must appear in the view node description,
+    // which also documents imported component names and slot.
     let propose_variants = definitions
         .iter()
         .find(|def| def["name"] == "propose_variants")
         .expect("propose_variants definition");
-    let kind_enum = propose_variants["inputSchema"]["properties"]["variants"]["items"]
-        ["properties"]["screen"]["properties"]["view"]["properties"]["kind"]["enum"]
-        .as_array()
-        .expect("kind enum");
+    let kind_description = propose_variants["inputSchema"]["properties"]["variants"]["items"]
+        ["properties"]["screen"]["properties"]["view"]["description"]
+        .as_str()
+        .expect("view description");
     for kind in refinel_core::ast::ViewKind::ALL {
         assert!(
-            kind_enum.iter().any(|v| v.as_str() == Some(kind.as_str())),
+            kind_description.contains(kind.as_str()),
             "view schema missing view kind '{}'",
             kind.as_str()
         );
@@ -6451,4 +6460,445 @@ async fn dev_session_on_tick_once_fires_and_extends_with_key() {
     assert!(!session.has_active_ticks());
 
     tick_handle.abort();
+}
+
+#[tokio::test]
+async fn mcp_components_upsert_insert_document_undo_and_remove_roundtrip() {
+    let tmp = TempDirGuard::new("mcp-components");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+
+    let (is_err, listed) = call_mcp_tool(&server, 1, "list_components", json!({})).await;
+    assert!(!is_err, "list_components failed: {listed}");
+    assert_eq!(listed["components"].as_array().unwrap().len(), 0);
+
+    let stat_card_view = json!({
+        "id": "card",
+        "kind": "vstack",
+        "props": {
+            "padding": ":space/md",
+            "bg": ":color/surface",
+            "gap": ":space/sm"
+        },
+        "children": [
+            {
+                "id": "label",
+                "kind": "text",
+                "props": {
+                    "value": { "kind": "var", "name": "title" },
+                    "color": ":color/text",
+                    "size": 16
+                }
+            },
+            {
+                "id": "display",
+                "kind": "text",
+                "props": {
+                    "value": { "kind": "var", "name": "value" },
+                    "color": ":color/text",
+                    "size": 28,
+                    "weight": ":bold"
+                }
+            },
+            {
+                "id": "action",
+                "kind": "button",
+                "props": {
+                    "label": { "kind": "var", "name": "action_label" },
+                    "on-tap": { "action": "on-press", "args": [] },
+                    "bg": ":color/text",
+                    "color": ":color/bg"
+                }
+            },
+            { "kind": "slot" }
+        ]
+    });
+    let (is_err, upserted) = call_mcp_tool(
+        &server,
+        2,
+        "upsert_component",
+        json!({
+            "name": "StatCard",
+            "params": [
+                { "name": "title", "type": "string" },
+                { "name": "value", "type": "string" },
+                { "name": "action_label", "type": "string", "default": "Add" },
+                { "name": "on-press", "type": "action" }
+            ],
+            "view": stat_card_view
+        }),
+    )
+    .await;
+    assert!(!is_err, "upsert_component failed: {upserted}");
+    assert_eq!(upserted["file"], json!("components/stat_card.rfl"));
+    assert_eq!(upserted["imported"], json!(true));
+
+    let component_path = tmp.file("components/stat_card.rfl");
+    let component_source = std::fs::read_to_string(&component_path).expect("component file");
+    assert!(component_source.contains("(component StatCard"));
+    assert!(component_source.contains("(params"));
+    assert!(component_source.contains("(action_label :string \"Add\")"));
+    assert!(component_source.contains("(on-press :action)"));
+    assert!(component_source.contains("(slot)"));
+    let main_source = std::fs::read_to_string(&rfl_path).expect("main source");
+    assert!(main_source.contains("(import \"components/stat_card.rfl\")"));
+
+    let (is_err, component) =
+        call_mcp_tool(&server, 3, "get_component", json!({ "name": "StatCard" })).await;
+    assert!(!is_err, "get_component failed: {component}");
+    assert_eq!(component["file"], json!("components/stat_card.rfl"));
+    assert_eq!(component["params"].as_array().unwrap().len(), 4);
+
+    let (is_err, document) = call_mcp_tool(&server, 4, "get_document", json!({})).await;
+    assert!(!is_err, "get_document failed: {document}");
+    assert_eq!(
+        document["document"]["imports"],
+        json!(["components/stat_card.rfl"])
+    );
+    assert_eq!(
+        document["document"]["components"][0]["name"],
+        json!("StatCard")
+    );
+
+    let (is_err, inserted) = call_mcp_tool(
+        &server,
+        5,
+        "insert_node",
+        json!({
+            "parent_id": "home",
+            "index": 0,
+            "node": {
+                "id": "stats",
+                "kind": "StatCard",
+                "props": {
+                    "title": "Current Count",
+                    "value": {
+                        "kind": "str",
+                        "args": [{ "kind": "var", "name": "count" }]
+                    },
+                    "on-press": { "action": "increment", "args": [] }
+                },
+                "children": [
+                    {
+                        "id": "note",
+                        "kind": "text",
+                        "props": { "value": "Tap Add", "color": ":color/text" }
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert!(!is_err, "insert_node component failed: {inserted}");
+
+    let snapshot = session.snapshot().await.0;
+    assert!(snapshot.tree.find_by_id("stats").is_some());
+    assert!(snapshot.tree.find_by_id("stats/display").is_some());
+    assert!(snapshot.tree.find_by_id("stats/action").is_some());
+    assert!(snapshot.tree.find_by_id("note").is_some());
+    let action_node = snapshot
+        .tree
+        .find_by_id("stats/action")
+        .expect("component action button");
+    assert!(action_node.props.iter().any(|prop| {
+        prop.name == "label"
+            && matches!(&prop.value, ResolvedPropValue::String { value } if value == "Add")
+    }));
+    let display = snapshot
+        .tree
+        .find_by_id("stats/display")
+        .expect("component display text");
+    assert!(display.props.iter().any(|prop| {
+        prop.name == "value"
+            && matches!(&prop.value, ResolvedPropValue::String { value } if value == "0")
+    }));
+
+    session
+        .invoke_action("increment", vec![])
+        .await
+        .expect("increment action");
+    let snapshot = session.snapshot().await.0;
+    let display = snapshot
+        .tree
+        .find_by_id("stats/display")
+        .expect("component display after increment");
+    assert!(display.props.iter().any(|prop| {
+        prop.name == "value"
+            && matches!(&prop.value, ResolvedPropValue::String { value } if value == "1")
+    }));
+
+    let (is_err, remove_err) = call_mcp_tool(
+        &server,
+        6,
+        "remove_component",
+        json!({ "name": "StatCard" }),
+    )
+    .await;
+    assert!(is_err, "remove should fail while component is used: {remove_err}");
+    assert!(component_path.exists());
+
+    session.undo().await.expect("undo insert");
+    let snapshot = session.snapshot().await.0;
+    assert!(snapshot.tree.find_by_id("stats").is_none());
+    session.undo().await.expect("undo component upsert");
+    assert!(session.get_component("StatCard").await.is_none());
+    assert!(
+        !std::fs::read_to_string(&rfl_path)
+            .unwrap()
+            .contains("components/stat_card.rfl")
+    );
+    session.redo().await.expect("redo component upsert");
+    session.redo().await.expect("redo insert");
+    let snapshot = session.snapshot().await.0;
+    assert!(snapshot.tree.find_by_id("stats").is_some());
+
+    let (is_err, removed_node) =
+        call_mcp_tool(&server, 7, "remove_node", json!({ "node_id": "stats" })).await;
+    assert!(!is_err, "remove_node failed: {removed_node}");
+    let (is_err, removed_component) = call_mcp_tool(
+        &server,
+        8,
+        "remove_component",
+        json!({ "name": "StatCard" }),
+    )
+    .await;
+    assert!(
+        !is_err,
+        "remove_component after removing usage failed: {removed_component}"
+    );
+    assert_eq!(removed_component["removed_file"], json!(true));
+    assert!(!component_path.exists());
+    assert!(
+        !std::fs::read_to_string(&rfl_path)
+            .unwrap()
+            .contains("components/stat_card.rfl")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ai_chat_can_add_a_component_file_and_use_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("ai-components");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+    let counter_file = tmp.file("turn_count.txt");
+    let prompt_log = tmp.file("prompt_log.txt");
+    let script_path = tmp.file("mock_component_cli.sh");
+
+    let script = format!(
+        r##"#!/bin/sh
+COUNT_FILE="{counter}"
+PROMPT_LOG="{prompt_log}"
+INPUT=$(cat)
+printf '=== TURN ===\n%s\n' "$INPUT" >> "$PROMPT_LOG"
+N=0
+if [ -f "$COUNT_FILE" ]; then
+  N=$(cat "$COUNT_FILE")
+fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+
+if [ "$N" -eq 1 ]; then
+  echo '<refinel_tool>{{"name":"upsert_component","arguments":{{"name":"Badge","params":[{{"name":"label","type":"string"}}],"view":{{"id":"badge","kind":"box","props":{{"padding":":space/sm","bg":":color/surface","radius":":radius/md"}},"children":[{{"id":"label","kind":"text","props":{{"value":{{"kind":"var","name":"label"}},"color":":color/text"}}}}]}}}}}}</refinel_tool>'
+  echo '<refinel_tool>{{"name":"insert_node","arguments":{{"parent_id":"home","index":0,"node":{{"id":"top_badge","kind":"Badge","props":{{"label":"Reusable"}}}}}}}}</refinel_tool>'
+  exit 0
+fi
+
+echo '再利用できるバッジを追加しました。'
+"##,
+        counter = counter_file.display(),
+        prompt_log = prompt_log.display(),
+    );
+    std::fs::write(&script_path, script).expect("write mock script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod mock script");
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let cfg = AiConfig {
+        backend: AiBackendKind::CustomCli,
+        cli_preset: CliPreset::Custom,
+        cli_command: script_path.display().to_string(),
+        ..Default::default()
+    };
+    let chat = AiChatEngine::with_config(Arc::clone(&session), cfg);
+    let reply = chat
+        .send_user_message("再利用できるバッジをコンポーネントにして")
+        .await;
+    assert!(
+        reply.content.contains("バッジ"),
+        "reply: {}",
+        reply.content
+    );
+    assert!(
+        reply
+            .tool_calls
+            .iter()
+            .any(|record| record.name == "upsert_component"
+                && record.status == ToolRunStatus::Success),
+        "tool calls: {:?}",
+        reply.tool_calls
+    );
+    assert!(
+        reply
+            .tool_calls
+            .iter()
+            .any(|record| record.name == "insert_node"
+                && record.status == ToolRunStatus::Success),
+        "tool calls: {:?}",
+        reply.tool_calls
+    );
+    assert!(tmp.file("components/badge.rfl").exists());
+    let snapshot = session.snapshot().await.0;
+    assert!(snapshot.tree.find_by_id("top_badge").is_some());
+    assert!(snapshot.tree.find_by_id("top_badge/label").is_some());
+
+    let logged = std::fs::read_to_string(&prompt_log).expect("read prompt log");
+    assert!(
+        logged.contains("upsert_component"),
+        "prompt must advertise component tools"
+    );
+    assert!(
+        logged.contains("list_components"),
+        "prompt must advertise component listing"
+    );
+}
+
+#[tokio::test]
+async fn component_file_hot_reload_updates_render_and_rejects_broken_edits() {
+    let tmp = TempDirGuard::new("component-hot-reload");
+    let components_dir = tmp.file("components");
+    std::fs::create_dir_all(&components_dir).expect("components dir");
+    let component_path = components_dir.join("pill.rfl");
+    let write_component = |label: &str| {
+        format!(
+            "(component Pill\n  (params (label :string \"{label}\"))\n  (view (box :id \"pill\" (text :id \"text\" :value label))))\n"
+        )
+    };
+    std::fs::write(&component_path, write_component("Initial")).expect("write component");
+    let main_source = r##"(app HotReload
+  (import "components/pill.rfl")
+  (screen Home
+    (view (vstack :id "root" (Pill :id "first")))))
+"##;
+    let rfl_path = tmp.file("app.rfl");
+    std::fs::write(&rfl_path, main_source).expect("write app");
+    let session = DevSession::load_file(&rfl_path).expect("load app");
+    let assert_label = |snapshot: &refinel_core::RuntimeSnapshot, expected: &str| {
+        let text = snapshot
+            .tree
+            .find_by_id("first/text")
+            .expect("component text node");
+        assert!(text.props.iter().any(|prop| {
+            prop.name == "value"
+                && matches!(&prop.value, ResolvedPropValue::String { value } if value == expected)
+        }));
+    };
+    assert_label(&session.snapshot().await.0, "Initial");
+
+    std::fs::write(&component_path, write_component("Updated")).expect("update component");
+    assert!(
+        session
+            .reload_from_disk_if_changed()
+            .await
+            .expect("reload component change")
+    );
+    assert_label(&session.snapshot().await.0, "Updated");
+
+    std::fs::write(
+        &component_path,
+        "(component Pill\n  (params (label :string \"Broken\"))\n  (view (box :id \"pill\" (text :id \"text\" :value :not-valid))))\n",
+    )
+    .expect("write broken component");
+    let err = session
+        .reload_from_disk_if_changed()
+        .await
+        .expect_err("broken component edit must fail");
+    assert!(
+        err.to_string().contains("components/pill.rfl"),
+        "error should name component file: {err}"
+    );
+    assert_label(&session.snapshot().await.0, "Updated");
+}
+
+#[tokio::test]
+async fn component_edit_undo_history_persists_across_restart() {
+    let tmp = TempDirGuard::new("component-undo-persist");
+    let components_dir = tmp.file("components");
+    std::fs::create_dir_all(&components_dir).expect("components dir");
+    let component_path = components_dir.join("pill.rfl");
+    let component_source = |value: &str| {
+        format!(
+            "(component Pill\n  (view (box :id \"pill\" (text :id \"label\" :value \"{value}\"))))\n"
+        )
+    };
+    let pill_view = |value: &str| {
+        json!({
+            "id": "pill",
+            "kind": "box",
+            "children": [{
+                "id": "label",
+                "kind": "text",
+                "props": { "value": value }
+            }]
+        })
+    };
+    std::fs::write(&component_path, component_source("One")).expect("write component");
+    let rfl_path = tmp.file("app.rfl");
+    std::fs::write(
+        &rfl_path,
+        r##"(app UndoComponents
+  (import "components/pill.rfl")
+  (screen Home (view (vstack :id "root" (Pill :id "first")))))
+"##,
+    )
+    .expect("write app");
+    let storage_paths = StoragePaths::with_base_dir(tmp.file("storage"));
+    let session =
+        DevSession::load_file_with_storage(&rfl_path, &storage_paths).expect("load app");
+    let rendered_value = |snapshot: &refinel_core::RuntimeSnapshot| -> String {
+        snapshot
+            .tree
+            .find_by_id("first/label")
+            .and_then(|node| {
+                node.props.iter().find_map(|prop| match &prop.value {
+                    ResolvedPropValue::String { value } if prop.name == "value" => {
+                        Some(value.clone())
+                    }
+                    _ => None,
+                })
+            })
+            .expect("rendered component text")
+    };
+    assert_eq!(rendered_value(&session.snapshot().await.0), "One");
+
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        1,
+        "upsert_component",
+        json!({ "name": "Pill", "view": pill_view("Two") }),
+    )
+    .await;
+    assert!(!is_err, "upsert_component failed: {res}");
+    assert_eq!(rendered_value(&session.snapshot().await.0), "Two");
+    assert!(std::fs::read_to_string(&component_path).unwrap().contains("\"Two\""));
+    drop(server);
+    drop(session);
+
+    let reopened =
+        DevSession::load_file_with_storage(&rfl_path, &storage_paths).expect("reload app");
+    assert_eq!(rendered_value(&reopened.snapshot().await.0), "Two");
+    let (_, _, can_undo, _) = reopened.snapshot_with_history().await;
+    assert!(can_undo, "component edit history should persist");
+    reopened.undo().await.expect("undo component edit");
+    assert_eq!(rendered_value(&reopened.snapshot().await.0), "One");
+    assert!(
+        std::fs::read_to_string(&component_path)
+            .unwrap()
+            .contains("\"One\"")
+    );
 }

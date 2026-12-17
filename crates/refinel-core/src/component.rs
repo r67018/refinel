@@ -68,8 +68,8 @@ fn is_reserved_component_name(name: &str) -> bool {
 fn parse_header<'s>(source: &str, expr: &'s SExpr) -> Result<ComponentHeader<'s>, ParseError> {
     let items = expr.as_list().unwrap_or(&[]);
     const FORM: &str =
-        "component must have form (component <Name> [<param> <Type> ...] (view <node>))";
-    if items.len() != 4 {
+        "component must have form (component <Name> [<param> <Type> ...] (view <node>)) or (component <Name> (params (<param> <Type> [default]) ...) (view <node>))";
+    if items.len() != 3 && items.len() != 4 {
         return Err(ParseError::ast(source, FORM, expr.span));
     }
     let name = items[1]
@@ -92,64 +92,89 @@ fn parse_header<'s>(source: &str, expr: &'s SExpr) -> Result<ComponentHeader<'s>
         ));
     }
 
-    let param_vec = items[2].as_vector().ok_or_else(|| {
-        ParseError::ast(
-            source,
-            "component parameters must be a vector [<name> <Type> ...]",
-            items[2].span,
-        )
-    })?;
-    if !param_vec.len().is_multiple_of(2) {
-        return Err(ParseError::ast(
-            source,
-            "every component parameter needs a type: [<name> <Type> ...]",
-            items[2].span,
-        ));
-    }
-    let mut params: Vec<ComponentParam> = Vec::with_capacity(param_vec.len() / 2);
-    for pair in param_vec.chunks(2) {
-        let p_name = pair[0]
-            .as_symbol()
-            .ok_or_else(|| {
-                ParseError::ast(source, "parameter name must be a symbol", pair[0].span)
-            })?
-            .to_string();
-        if p_name.contains('/') || matches!(p_name.as_str(), "id" | "none" | "true" | "false") {
+    let (params_expr, view_expr) = if items.len() == 4 {
+        (Some(&items[2]), &items[3])
+    } else {
+        (None, &items[2])
+    };
+    let mut params: Vec<ComponentParam> = Vec::new();
+    if let Some(params_expr) = params_expr {
+        if let Some(param_vec) = params_expr.as_vector() {
+            if !param_vec.len().is_multiple_of(2) {
+                return Err(ParseError::ast(
+                    source,
+                    "every component parameter needs a type: [<name> <Type> ...]",
+                    params_expr.span,
+                ));
+            }
+            for pair in param_vec.chunks(2) {
+                let p_name = parse_param_name(source, &pair[0])?;
+                ensure_unique_param(source, &params, &p_name, &name, pair[0].span)?;
+                let kind = parse_param_kind(source, &pair[1])?;
+                params.push(ComponentParam {
+                    name: p_name,
+                    name_span: pair[0].span,
+                    kind,
+                    kind_span: pair[1].span,
+                    default: None,
+                    default_span: None,
+                    span: Span::new(pair[0].span.start, pair[1].span.end),
+                });
+            }
+        } else if let Some(list) = params_expr.as_list()
+            && list.first().and_then(SExpr::as_symbol) == Some("params")
+        {
+            for entry in &list[1..] {
+                let p_items = entry.as_list().ok_or_else(|| {
+                    ParseError::ast(
+                        source,
+                        "component param must be (<name> <Type> [default])",
+                        entry.span,
+                    )
+                })?;
+                if p_items.len() != 2 && p_items.len() != 3 {
+                    return Err(ParseError::ast(
+                        source,
+                        "component param must be (<name> <Type> [default])",
+                        entry.span,
+                    ));
+                }
+                let p_name = parse_param_name(source, &p_items[0])?;
+                ensure_unique_param(source, &params, &p_name, &name, p_items[0].span)?;
+                let kind = parse_param_kind(source, &p_items[1])?;
+                let (default, default_span) = if p_items.len() == 3 {
+                    (
+                        Some(parse_param_default(source, &p_name, &kind, &p_items[2])?),
+                        Some(p_items[2].span),
+                    )
+                } else {
+                    (None, None)
+                };
+                params.push(ComponentParam {
+                    name: p_name,
+                    name_span: p_items[0].span,
+                    kind,
+                    kind_span: p_items[1].span,
+                    default,
+                    default_span,
+                    span: entry.span,
+                });
+            }
+        } else {
             return Err(ParseError::ast(
                 source,
-                format!("invalid component parameter name '{p_name}'"),
-                pair[0].span,
+                "component parameters must be a vector [<name> <Type> ...] or (params (<name> <Type> [default]) ...)",
+                params_expr.span,
             ));
         }
-        if params.iter().any(|p| p.name == p_name) {
-            return Err(ParseError::ast(
-                source,
-                format!("duplicate parameter '{p_name}' in component '{name}'"),
-                pair[0].span,
-            ));
-        }
-        let kind = match pair[1].as_keyword() {
-            Some("action") => ComponentParamKind::Action,
-            Some("color") => ComponentParamKind::Color,
-            Some("space") => ComponentParamKind::Space,
-            Some("radius") => ComponentParamKind::Radius,
-            _ => ComponentParamKind::Value(parse_type(source, &pair[1])?),
-        };
-        params.push(ComponentParam {
-            name: p_name,
-            name_span: pair[0].span,
-            kind,
-            kind_span: pair[1].span,
-            span: Span::new(pair[0].span.start, pair[1].span.end),
-        });
     }
 
-    let view = items[3].as_list().unwrap_or(&[]);
+    let view = view_expr.as_list().unwrap_or(&[]);
     if view.first().and_then(SExpr::as_symbol) != Some("view") || view.len() != 2 {
         return Err(ParseError::ast(
             source,
             "component body must be (view <node>) with exactly one root node",
-            items[3].span,
+            view_expr.span,
         ));
     }
 
@@ -160,6 +185,107 @@ fn parse_header<'s>(source: &str, expr: &'s SExpr) -> Result<ComponentHeader<'s>
         body: &view[1],
         span: expr.span,
     })
+}
+
+fn parse_param_name(source: &str, expr: &SExpr) -> Result<String, ParseError> {
+    let p_name = expr
+        .as_symbol()
+        .ok_or_else(|| ParseError::ast(source, "parameter name must be a symbol", expr.span))?
+        .to_string();
+    if p_name.contains('/') || matches!(p_name.as_str(), "id" | "none" | "true" | "false") {
+        return Err(ParseError::ast(
+            source,
+            format!("invalid component parameter name '{p_name}'"),
+            expr.span,
+        ));
+    }
+    Ok(p_name)
+}
+
+fn ensure_unique_param(
+    source: &str,
+    params: &[ComponentParam],
+    p_name: &str,
+    component: &str,
+    span: Span,
+) -> Result<(), ParseError> {
+    if params.iter().any(|p| p.name == p_name) {
+        return Err(ParseError::ast(
+            source,
+            format!("duplicate parameter '{p_name}' in component '{component}'"),
+            span,
+        ));
+    }
+    Ok(())
+}
+
+fn parse_param_kind(source: &str, expr: &SExpr) -> Result<ComponentParamKind, ParseError> {
+    Ok(match expr.as_keyword() {
+        Some("action") => ComponentParamKind::Action,
+        Some("color") => ComponentParamKind::Color,
+        Some("space") => ComponentParamKind::Space,
+        Some("radius") => ComponentParamKind::Radius,
+        _ => ComponentParamKind::Value(parse_type(source, expr)?),
+    })
+}
+
+fn parse_param_default(
+    source: &str,
+    name: &str,
+    kind: &ComponentParamKind,
+    expr: &SExpr,
+) -> Result<PropValue, ParseError> {
+    if *kind == ComponentParamKind::Action {
+        return Err(ParseError::ast(
+            source,
+            format!("action parameter '{name}' cannot have a default value"),
+            expr.span,
+        ));
+    }
+    let value = if expr.as_vector().is_some() {
+        PropValue::Expr {
+            expr: parse_expr(source, expr)?,
+            raw_source: expr.span.slice(source).to_string(),
+        }
+    } else {
+        parse_prop_value(source, "component-arg", expr)?
+    };
+    if arg_value_matches(kind, &value) && default_type_matches(kind, &value) {
+        Ok(value)
+    } else {
+        Err(ParseError::ast(
+            source,
+            format!(
+                "default value for parameter '{name}' does not match {}",
+                kind.display_name()
+            ),
+            expr.span,
+        ))
+    }
+}
+
+fn default_type_matches(kind: &ComponentParamKind, value: &PropValue) -> bool {
+    let ComponentParamKind::Value(ty) = kind else {
+        return true;
+    };
+    match (ty, value) {
+        (crate::ast::ValueType::Int, PropValue::Literal(LiteralValue::Int(_))) => true,
+        (
+            crate::ast::ValueType::Float,
+            PropValue::Literal(LiteralValue::Int(_) | LiteralValue::Float(_)),
+        ) => true,
+        (crate::ast::ValueType::Bool, PropValue::Literal(LiteralValue::Bool(_))) => true,
+        (crate::ast::ValueType::String, PropValue::Literal(LiteralValue::Str(_))) => true,
+        (crate::ast::ValueType::Unit, _) => false,
+        (
+            crate::ast::ValueType::Named(_)
+            | crate::ast::ValueType::List(_)
+            | crate::ast::ValueType::Option(_)
+            | crate::ast::ValueType::Result { .. },
+            PropValue::Expr { .. },
+        ) => true,
+        _ => false,
+    }
 }
 
 fn collect_component_refs(expr: &SExpr, names: &HashSet<&str>, out: &mut Vec<(String, Span)>) {
@@ -423,7 +549,32 @@ fn parse_component_arg(
     } else {
         parse_prop_value(source, "component-arg", val)?
     };
-    let ok = match (&param.kind, &value) {
+    let ok = arg_value_matches(&param.kind, &value)
+        || passes_enclosing_param(&value, &param.kind, ctx);
+    if !ok {
+        let expected = match &param.kind {
+            ComponentParamKind::Value(ty) => format!("a {} value", ty.display_name()),
+            ComponentParamKind::Color => {
+                "a color token like :color/primary or a hex color".to_string()
+            }
+            ComponentParamKind::Space => "a space token like :space/md or a number".to_string(),
+            ComponentParamKind::Radius => "a radius token like :radius/md or a number".to_string(),
+            ComponentParamKind::Action => unreachable!(),
+        };
+        return Err(ParseError::ast(
+            source,
+            format!(
+                "argument ':{}' of component '{component}' expects {expected}",
+                param.name
+            ),
+            val.span,
+        ));
+    }
+    Ok(value)
+}
+
+fn arg_value_matches(kind: &ComponentParamKind, value: &PropValue) -> bool {
+    match (kind, value) {
         (ComponentParamKind::Value(_), PropValue::Literal(LiteralValue::Keyword(_))) => false,
         (ComponentParamKind::Value(_), PropValue::Literal(_) | PropValue::Expr { .. }) => true,
         (ComponentParamKind::Color, PropValue::Literal(LiteralValue::Str(_))) => true,
@@ -452,28 +603,9 @@ fn parse_component_arg(
             ComponentParamKind::Space | ComponentParamKind::Radius,
             PropValue::Literal(LiteralValue::Int(_) | LiteralValue::Float(_)),
         ) => true,
-        (kind, value) => passes_enclosing_param(value, kind, ctx),
-    };
-    if !ok {
-        let expected = match &param.kind {
-            ComponentParamKind::Value(ty) => format!("a {} value", ty.display_name()),
-            ComponentParamKind::Color => {
-                "a color token like :color/primary or a hex color".to_string()
-            }
-            ComponentParamKind::Space => "a space token like :space/md or a number".to_string(),
-            ComponentParamKind::Radius => "a radius token like :radius/md or a number".to_string(),
-            ComponentParamKind::Action => unreachable!(),
-        };
-        return Err(ParseError::ast(
-            source,
-            format!(
-                "argument ':{}' of component '{component}' expects {expected}",
-                param.name
-            ),
-            val.span,
-        ));
+        (ComponentParamKind::Action, PropValue::ActionCall { .. }) => true,
+        _ => false,
     }
-    Ok(value)
 }
 
 /// Parses `(<Component> :id "..." :<param> <value> ... <child>...)` and
@@ -586,7 +718,7 @@ pub(crate) fn parse_instance(
     let missing: Vec<String> = decl
         .params
         .iter()
-        .filter(|p| !args.iter().any(|a| a.name == p.name))
+        .filter(|p| p.default.is_none() && !args.iter().any(|a| a.name == p.name))
         .map(|p| format!(":{}", p.name))
         .collect();
     if !missing.is_empty() {
@@ -599,6 +731,19 @@ pub(crate) fn parse_instance(
             ),
             expr.span,
         ));
+    }
+    for param in &decl.params {
+        if !args.iter().any(|arg| arg.name == param.name)
+            && let Some(default) = &param.default
+        {
+            args.push(ComponentArg {
+                name: param.name.clone(),
+                kind: param.kind.clone(),
+                value: default.clone(),
+                key_span: param.name_span,
+                value_span: param.default_span.unwrap_or(param.span),
+            });
+        }
     }
 
     let mut children = Vec::new();

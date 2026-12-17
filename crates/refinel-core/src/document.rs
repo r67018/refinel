@@ -5,8 +5,9 @@
 //! rendered to canonical S-expressions by the printer module.
 
 use crate::ast::{
-    ActionDecl, App, EnumDecl, Expr, FnDecl, Pattern, PayloadPattern, PropValue, RecordDecl,
-    Screen, StateDecl, Stmt, StyleDef, TickDecl, Tokens, ValueType, ViewNode,
+    ActionDecl, App, ComponentDecl, ComponentParamKind, EnumDecl, Expr, FnDecl, Pattern,
+    PayloadPattern, PropValue, RecordDecl, Screen, StateDecl, Stmt, StyleDef, TickDecl, Tokens,
+    ValueType, ViewNode,
 };
 use crate::sexpr::format_number;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1831,7 +1832,11 @@ impl NodeSpec {
     pub fn from_ast(node: &ViewNode) -> Self {
         NodeSpec {
             id: node.id.clone(),
-            kind: node.kind.as_str().to_string(),
+            kind: if node.is_slot {
+                "slot".to_string()
+            } else {
+                node.kind.as_str().to_string()
+            },
             props: node
                 .props
                 .iter()
@@ -1908,9 +1913,118 @@ impl ScreenSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComponentParamSpec {
+    pub name: String,
+    #[serde(
+        rename = "type",
+        serialize_with = "serialize_component_param_kind",
+        deserialize_with = "deserialize_component_param_kind"
+    )]
+    pub kind: ComponentParamKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<PropValueSpec>,
+}
+
+fn component_param_kind_to_json(kind: &ComponentParamKind) -> Value {
+    match kind {
+        ComponentParamKind::Value(ValueType::Int) => Value::String("int".to_string()),
+        ComponentParamKind::Value(ValueType::Float) => Value::String("float".to_string()),
+        ComponentParamKind::Value(ValueType::Bool) => Value::String("bool".to_string()),
+        ComponentParamKind::Value(ValueType::String) => Value::String("string".to_string()),
+        ComponentParamKind::Value(ValueType::Unit) => Value::String("unit".to_string()),
+        ComponentParamKind::Value(ValueType::Named(name)) => Value::String(name.clone()),
+        ComponentParamKind::Value(other) => {
+            serde_json::to_value(other).unwrap_or(Value::String("any".to_string()))
+        }
+        ComponentParamKind::Color => Value::String("color".to_string()),
+        ComponentParamKind::Space => Value::String("space".to_string()),
+        ComponentParamKind::Radius => Value::String("radius".to_string()),
+        ComponentParamKind::Action => Value::String("action".to_string()),
+    }
+}
+
+fn serialize_component_param_kind<S>(
+    kind: &ComponentParamKind,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    component_param_kind_to_json(kind).serialize(serializer)
+}
+
+fn deserialize_component_param_kind<'de, D>(
+    deserializer: D,
+) -> Result<ComponentParamKind, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    component_param_kind_from_json(&value).map_err(serde::de::Error::custom)
+}
+
+pub fn component_param_kind_from_json(value: &Value) -> Result<ComponentParamKind, String> {
+    match value {
+        Value::String(raw) => {
+            let trimmed = raw.trim().trim_start_matches(':');
+            Ok(match trimmed.to_ascii_lowercase().as_str() {
+                "string" => ComponentParamKind::Value(ValueType::String),
+                "int" | "integer" => ComponentParamKind::Value(ValueType::Int),
+                "float" | "number" => ComponentParamKind::Value(ValueType::Float),
+                "bool" | "boolean" => ComponentParamKind::Value(ValueType::Bool),
+                "unit" => ComponentParamKind::Value(ValueType::Unit),
+                "color" => ComponentParamKind::Color,
+                "space" => ComponentParamKind::Space,
+                "radius" => ComponentParamKind::Radius,
+                "action" => ComponentParamKind::Action,
+                _ => ComponentParamKind::Value(ValueType::Named(trimmed.to_string())),
+            })
+        }
+        other => {
+            let ty: ValueType = serde_json::from_value(other.clone())
+                .map_err(|err| format!("invalid component param type: {err}"))?;
+            Ok(ComponentParamKind::Value(ty))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComponentSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ComponentParamSpec>,
+    pub view: NodeSpec,
+}
+
+impl ComponentSpec {
+    pub fn from_decl(decl: &ComponentDecl, file: &str) -> Self {
+        ComponentSpec {
+            name: decl.name.clone(),
+            file: file.to_string(),
+            params: decl
+                .params
+                .iter()
+                .map(|param| ComponentParamSpec {
+                    name: param.name.clone(),
+                    kind: param.kind.clone(),
+                    default: param.default.as_ref().map(PropValueSpec::from_ast),
+                })
+                .collect(),
+            view: NodeSpec::from_ast(&decl.view),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DocumentSpec {
     #[serde(rename = "app")]
     pub app_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "TokensSpec::is_empty")]
@@ -1930,6 +2044,8 @@ impl DocumentSpec {
     pub fn from_app(app: &App) -> Self {
         DocumentSpec {
             app_name: app.name.clone(),
+            imports: Vec::new(),
+            components: Vec::new(),
             capabilities: app.capabilities.iter().map(|c| c.name.clone()).collect(),
             tokens: TokensSpec::from_ast(&app.tokens),
             styles: app.styles.iter().map(StyleSpec::from_ast).collect(),

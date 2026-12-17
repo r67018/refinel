@@ -3,9 +3,10 @@ use crate::session::{DEFAULT_DRAG_LOCK_TIMEOUT, DevSession};
 use refinel_core::RewriteOp;
 use refinel_core::ast::{LiteralValue, TokenCategory};
 use refinel_core::document::{
-    ActionSpec, EnumSpec, FnSpec, NodeSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec,
-    StyleSpec, TickSpec,
+    ActionSpec, ComponentParamSpec, ComponentSpec, EnumSpec, FnSpec, NodeSpec, PropValueSpec,
+    RecordSpec, ScreenSpec, StateSpec, StyleSpec, TickSpec,
 };
+use refinel_core::components::parse_component_param_kind;
 use refinel_core::printer::render_screen_document;
 use refinel_core::schema::{
     LANGUAGE_REFERENCE_TOPICS, all_view_kind_tags, language_reference_json,
@@ -206,13 +207,10 @@ fn node_schema() -> Value {
     let view_kinds = all_view_kind_tags();
     json!({
         "type": "object",
-        "description": "View node {id,kind,props?,condition?,for?,children?}. Props hold JSON literals, ':keyword/:token/:icon/:style', {action,args}, {bind}, or expr. if: condition+2 children; for: {item,items,key?}+1 child.",
+        "description": format!("View node {{id,kind,props?,condition?,for?,children?}}. kind: built-in view kind ({}), an imported component name, or slot inside a component view. Props hold JSON literals, ':keyword/:token/:icon/:style', {{action,args}}, {{bind}}, or expr. if: condition+2 children; for: {{item,items,key?}}+1 child.", view_kinds.join(", ")),
         "properties": {
             "id": { "type": "string" },
-            "kind": {
-                "type": "string",
-                "enum": view_kinds
-            },
+            "kind": { "type": "string" },
             "props": { "type": "object", "additionalProperties": true },
             "condition": { "description": "Expression: literal scalar or object with kind such as var, call, binary, if, let, match, field, list, some, ok, err, none, capability_call, record_update, lambda, unary." },
             "for": { "type": "object", "description": "Loop info for kind 'for': {item,items,key?}." },
@@ -247,6 +245,10 @@ pub fn is_known_tool(name: &str) -> bool {
                 | "get_selection"
                 | "get_state"
                 | "get_language_reference"
+                | "list_components"
+                | "get_component"
+                | "upsert_component"
+                | "remove_component"
                 | "apply_edits"
                 | "propose_variants"
                 | "verify"
@@ -365,6 +367,56 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "list_components",
+            "description": "List imported components with file, params, and defaults. Components keep their own files and are imported into the app.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "get_component",
+            "description": "Read one imported component definition with its structured view, params, and defaults.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "upsert_component",
+            "description": "Create/replace a component in a separate .rfl file and import it. In view, reference params by prop name and use kind 'slot' for children. Params: {name, type?, default?}; types string, int, float, bool, color, space, radius, action, or a record name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "PascalCase component name." },
+                    "file": { "type": "string", "description": "Relative .rfl path; defaults to existing or components/<snake>.rfl." },
+                    "params": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": { "name": { "type": "string" }, "type": { "type": "string" }, "default": {} },
+                            "required": ["name"]
+                        }
+                    },
+                    "view": { "type": "object", "description": "Structured view node; params are vars, action callbacks are (call param)." },
+                    "import": { "type": "boolean", "description": "Add the file to app imports. Defaults to true." },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name", "view"]
+            }
+        }),
+        json!({
+            "name": "remove_component",
+            "description": "Remove a component; delete its file and app import when the file becomes empty.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "file": { "type": "string" },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
             "name": "verify",
             "description": "Verify the current app: syntax, node ids, icons, tokens, capabilities, optional target compatibility, and types. Read-only.",
             "inputSchema": {
@@ -446,6 +498,67 @@ pub(crate) async fn execute_local_tool_with_undo_group(
             let topic = optional_string_arg(&arguments, "topic")?;
             language_reference_json(topic.as_deref())
         }
+        "list_components" => {
+            let res = session.get_document().await;
+            Ok(json!({
+                "imports": res.document.imports,
+                "components": res.document.components.iter().map(|component| {
+                    json!({
+                        "name": component.name,
+                        "file": component.file,
+                        "params": component.params,
+                    })
+                }).collect::<Vec<_>>(),
+            }))
+        }
+        "get_component" => {
+            let name = require_string_arg(&arguments, "name")?;
+            match session.get_component(&name).await {
+                Some(component) => serde_json::to_value(component).map_err(|e| e.to_string()),
+                None => Err(format!("component '{name}' not found")),
+            }
+        }
+        "upsert_component" => {
+            let component = parse_component_arg(&arguments)?;
+            let file = optional_string_arg(&arguments, "file")?;
+            let import = match arguments.get("import") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err("'import' must be a boolean".to_string()),
+            };
+            let expected_revision = parse_expected_revision(&arguments)?;
+            if !session
+                .wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT)
+                .await
+            {
+                return Err(
+                    "timed out waiting for active user drag lock to release".to_string()
+                );
+            }
+            let result = session
+                .upsert_component(component, file, import, expected_revision, undo_group_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
+        "remove_component" => {
+            let name = require_string_arg(&arguments, "name")?;
+            let file = optional_string_arg(&arguments, "file")?;
+            let expected_revision = parse_expected_revision(&arguments)?;
+            if !session
+                .wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT)
+                .await
+            {
+                return Err(
+                    "timed out waiting for active user drag lock to release".to_string()
+                );
+            }
+            let result = session
+                .remove_component(&name, file, expected_revision, undo_group_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
         "apply_edits" => {
             let edits = arguments
                 .get("edits")
@@ -468,6 +581,11 @@ pub(crate) async fn execute_local_tool_with_undo_group(
                     .map(str::trim)
                     .filter(|op| !op.is_empty())
                 {
+                    if is_component_edit_tool(op) {
+                        return Err(format!(
+                            "edits[{idx}].op '{op}' updates separate component files and cannot be batched; call it directly"
+                        ));
+                    }
                     if !is_edit_tool(op) {
                         return Err(format!("edits[{idx}].op '{op}' is not an edit tool"));
                     }
@@ -482,6 +600,11 @@ pub(crate) async fn execute_local_tool_with_undo_group(
                         .filter(|tool| !tool.is_empty())
                         .ok_or_else(|| format!("edits[{idx}] requires a string 'tool' or 'op'"))?
                         .to_string();
+                    if is_component_edit_tool(&tool) {
+                        return Err(format!(
+                            "edits[{idx}].tool '{tool}' updates separate component files and cannot be batched; call it directly"
+                        ));
+                    }
                     if !is_edit_tool(&tool) {
                         return Err(format!("edits[{idx}].tool '{tool}' is not an edit tool"));
                     }
@@ -610,6 +733,61 @@ pub(crate) fn is_edit_tool(name: &str) -> bool {
             | "remove_tick"
             | "rename_app"
     )
+}
+
+pub(crate) fn is_component_edit_tool(name: &str) -> bool {
+    matches!(name, "upsert_component" | "remove_component")
+}
+
+fn parse_component_arg(arguments: &Value) -> Result<ComponentSpec, String> {
+    let name = require_string_arg(arguments, "name")?;
+    let params = match arguments.get("params") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut params = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let param_name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| format!("params[{idx}].name must be a non-empty string"))?
+                    .to_string();
+                let kind = match item.get("type") {
+                    None | Some(Value::Null) => {
+                        parse_component_param_kind(&json!("string"))?
+                    }
+                    Some(Value::String(raw)) => parse_component_param_kind(&json!(raw))?,
+                    Some(other) => parse_component_param_kind(other)?,
+                };
+                let default = match item.get("default") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(PropValueSpec::from_json_value(value).map_err(
+                        |err| format!("params[{idx}].default is invalid: {err}"),
+                    )?),
+                };
+                params.push(ComponentParamSpec {
+                    name: param_name,
+                    kind,
+                    default,
+                });
+            }
+            params
+        }
+        Some(_) => return Err("'params' must be an array".to_string()),
+    };
+    let view_value = arguments
+        .get("view")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| "upsert_component requires a 'view' object".to_string())?;
+    let view: NodeSpec = serde_json::from_value(view_value.clone())
+        .map_err(|err| format!("invalid component view: {err}"))?;
+    Ok(ComponentSpec {
+        name,
+        file: String::new(),
+        params,
+        view,
+    })
 }
 
 async fn parse_edit_tool_ops(
@@ -926,7 +1104,9 @@ fn changed_nodes_for_ops(ops: &[RewriteOp]) -> Vec<String> {
             | RewriteOp::RemoveAction { .. }
             | RewriteOp::UpsertTick { .. }
             | RewriteOp::RemoveTick { .. }
-            | RewriteOp::SetAppName { .. } => {}
+            | RewriteOp::SetAppName { .. }
+            | RewriteOp::AddImport { .. }
+            | RewriteOp::RemoveImport { .. } => {}
         }
     }
     nodes

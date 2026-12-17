@@ -19,6 +19,8 @@ Direct-editable app development platform built around a single OS-agnostic S-exp
 | `android/RefinelDevKit` | Run-only Android Jetpack Compose live preview runtime library and `sample-counter` dev app with OkHttp WebSocket sync, 60fps `PreviewPatch` rendering, Material Symbols `:icon/*` icons, and zero phone HUD or editing UI |
 | `swift/CounterRelease` | Pure zero-dependency SwiftUI verification package built from compiled output |
 | `examples/counter.rfl` | Counter example with light/dark tokens, `text-field`, conditional view, and `clipboard/copy` |
+| `examples/components.rfl` | Inline user-defined component example |
+| `examples/imported_components.rfl` | Component files split into `examples/components/stat_card.rfl` and imported with `(import ...)` |
 
 ## Requirements
 
@@ -232,9 +234,29 @@ When a parameter and a property share a name, the parameter wins. Value paramete
 
 Instances are expanded while parsing, so the runtime, Studio, and all five compiled targets render plain nodes. Nodes inside an instance get the id `<instance-id>/<inner-id>`, the body's root node takes the instance id, and `:animate-on` references inside the body follow the same naming. In Studio, editing a property of an instance's root node writes it to the call site, so the change stays with that instance, and resetting it brings back the definition's value. On nodes inside an instance, editing a property that came from an argument updates the call site, while other properties update the component definition. The structure inside an instance is edited in the definition.
 
+### Imported component files
+
+Components can also live in separate `.rfl` files and be imported into the app with `(import "components/card.rfl")`. Import paths are relative to the importing file and stay inside the project root, and component files may import other component files. A file component can use the `(params ...)` section with typed parameters and optional defaults:
+
+```lisp
+(component Card
+  (params
+    (title :string)
+    (accent :color :color/primary)
+    (action_label :string "Open")
+    (on-open :action))
+  (view
+    (vstack :id "root" :gap :space/sm :padding :space/md :bg :color/surface
+      (text :id "title" :value title :color accent)
+      (slot)
+      (button :id "open" :label action_label :on-tap (call on-open)))))
+```
+
+Supported parameter types are value types such as `:string`, `:int`, `:float`, `:bool`, and record names, plus `:color`, `:space`, `:radius`, and `:action`. The same component can be used from inline definitions or imported files. `refinel verify`, `refinel compile`, Studio live preview, MCP tools, and AI chat all resolve imports the same way. Component file diagnostics report the component file path and local line numbers, and editing an imported component file on disk hot-reloads the preview. `scripts/dev-studio.sh` and the UI test helper work with imported files; the normal dev server and Studio watch all imported component files.
+
 ## MCP Tools
 
-AI editing tools read and write a structured JSON document instead of raw `.rfl` source. The server validates every edit and renders canonical S-expressions for only the changed nodes or declarations, so brackets, escaping, and indentation are never authored by the model. Edit tools return only `ok`, `revision`, `changed`, and `changed_nodes`; `apply_edits` batches multiple edits atomically. The MCP surface advertises seven core tools to keep tool schemas compact:
+AI editing tools read and write a structured JSON document instead of raw `.rfl` source. The server validates every edit and renders canonical S-expressions for only the changed nodes or declarations, so brackets, escaping, and indentation are never authored by the model. Edit tools return only `ok`, `revision`, `changed`, and `changed_nodes`; `apply_edits` batches multiple edits atomically. The MCP surface advertises eleven core tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -243,10 +265,16 @@ AI editing tools read and write a structured JSON document instead of raw `.rfl`
 | `update_node` | Edit one node in a call: set multiple properties with `props` (`null` removes), single `prop`/`value`/`token_ref`/`icon_ref`/`remove`, `toggle_stack_axis`, `move_node`, or low-level `ops`; `token_ref` without `node_id` updates a token definition |
 | `apply_edits` | Apply 1–50 document edits atomically in order, using flat `{"op": ..., ...fields}` edits or legacy `{"tool": ..., "arguments": ...}` edits; supports node, screen, capability, token, style, record, enum, function, state, action, tick, and app-name operations |
 | `propose_variants` | Propose verified structured screen variants for live side-by-side comparison with shared state sync |
+| `list_components` | List imported component files, components, parameters, and defaults |
+| `get_component` | Read one imported component definition with its structured view and parameters |
+| `upsert_component` | Create or replace a component in a separate `.rfl` file, validate the project, and import the file into the app |
+| `remove_component` | Remove a component and delete its file and app import when the file becomes empty |
 | `verify` | Run syntax, unique node ID, abstract icon, token, capability, optional target capability compatibility, and type checks |
 | `compile` | Emit zero-dependency source files for `swiftui`, `web`, `compose`, `winui3`, or `gtk4` with no dev runtime or interpreter dependency |
 
 Legacy individual tool names (`get_source`, `get_selection`, `get_state`, `insert_node`, `replace_node`, `remove_node`, `replace_screen`, `remove_screen`, `set_capabilities`, `upsert_token`/`remove_token`, `upsert_style`/`remove_style`, `upsert_record`/`remove_record`, `upsert_enum`/`remove_enum`, `upsert_function`/`remove_function`, `upsert_state`/`remove_state`, `upsert_action`/`remove_action`, `upsert_tick`/`remove_tick`, `rename_app`) remain accepted through `tools/call` and the CLI tool protocol for backwards compatibility, and legacy `sexpr` fields on `replace_screen` and `propose_variants` still work for older MCP clients.
+
+Component edits through `upsert_component` and `remove_component` update the component file and app import together, validate the whole project before writing, and participate in unified Undo/Redo including persisted history across restarts. The built-in AI chat advertises the same component tools and guidance, so it can split reusable UI into a component file and place instances on a screen.
 
 ## Verification Commands
 

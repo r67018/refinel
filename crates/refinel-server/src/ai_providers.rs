@@ -132,9 +132,10 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                 None => "対象スコープ: 画面全体。".to_string(),
             };
             format!(
-                "あなたは Refinel Studio のUI編集アシスタントです。日本語で簡潔に答え、括弧は使わない。内部記法やツール名は書かず見た目の変更だけを伝える。\n\
-                 構造化ツールだけで編集する。編集前に get_document で内容と状態と選択を確認し、検証エラーは自分で直す。出力確認は compile を使う。\n\
-                 {screen_scope}単発は update_node の props、複数は apply_edits を使う。選択肢があれば propose_variants で2〜3案出す。基本構成後は余白、文字サイズ、色、角丸、配置を見直し簡潔に報告する。\n\
+                "あなたは Refinel Studio のUI編集アシスタントです。日本語で簡潔に答え、括弧は使わない。内部記法やツール名は書かず見た目だけ伝える。\n\
+                 構造化ツールだけで編集する。編集前に get_document で内容・状態・選択を確認し、検証エラーは直す。出力確認は compile。\n\
+                 再利用UIは upsert_component で別ファイル化する。\n\
+                 {screen_scope}単発は update_node の props、複数は apply_edits。選択肢があれば propose_variants で2〜3案。余白、文字サイズ、色、角丸、配置を見直し簡潔に報告する。\n\
                  {language_summary}\n"
             )
         }
@@ -151,8 +152,9 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
             AiEditScope::Screen => {
                 prompt.push_str(
                     "\nツール呼び出しは <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>。複数同時可。\n\
-                     ツール: get_document {screen?,node_id?,summary?}, get_language_reference {topic?}, update_node {node_id,props?|prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node,ops?}, apply_edits {edits:[{op,...}]}, propose_variants {variants:[{title,screen}]}, verify {target?}, compile {target?,output_dir?}\n\
+                     ツール: get_document {screen?,node_id?,summary?}, get_language_reference {topic?}, update_node {node_id,props?|prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node,ops?}, apply_edits {edits:[{op,...}]}, propose_variants {variants:[{title,screen}]}, list_components {}, get_component {name}, upsert_component {name,file?,params?,view,import?}, remove_component {name,file?}, verify {target?}, compile {target?,output_dir?}\n\
                      apply_edits の op: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state, remove_state, upsert_action, remove_action, upsert_tick, remove_tick, rename_app。各 edit は {\"op\":\"名前\",...引数}。複数プロパティは update_node の props で一括指定し、null で削除する。\n\
+                     コンポーネントは params の名前を view 内の props 値や式の変数として参照し、子要素の位置に kind \"slot\" を置く。画面から kind にコンポーネント名を指定して props を渡す。\n\
                      値はリテラル、\":keyword/:token\"、{\"action\":\"名前\",\"args\":[...]}、{\"bind\":\"状態\"}、式オブジェクト。式は {\"kind\":\"var\",\"name\":\"x\"} などの kind 形式。ノードは {id,kind,props,children?,condition?,for?}、画面は {name,view,states?,functions?,actions?,ticks?}。既存の get_document の形に合わせ、仕様確認は必要な topic だけ get_language_reference で行い、早めに編集する。結果を見て必要なら続け、最後はツールタグなしで日本語の短い完了報告だけを返す。\n",
                 );
             }

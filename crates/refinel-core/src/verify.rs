@@ -23,7 +23,7 @@ pub enum Severity {
     Warning,
 }
 
-fn source_line_excerpt(source: &str, line: usize, column: usize) -> String {
+pub(crate) fn source_line_excerpt(source: &str, line: usize, column: usize) -> String {
     let Some(text) = source.lines().nth(line.saturating_sub(1)) else {
         return String::new();
     };
@@ -79,6 +79,8 @@ pub struct Diagnostic {
     pub column: usize,
     #[serde(default)]
     pub line_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +287,7 @@ pub fn verify_source_for_target(source: &str, target: Option<TargetId>) -> Verif
                     line: loc.line,
                     column: loc.column,
                     line_text: source_line_excerpt(source, loc.line, loc.column),
+                    file: None,
                 }],
             }
         }
@@ -739,6 +742,7 @@ impl<'a> Verifier<'a> {
             line: loc.line,
             column: loc.column,
             line_text: source_line_excerpt(self.source, loc.line, loc.column),
+            file: None,
         });
     }
 
@@ -752,6 +756,7 @@ impl<'a> Verifier<'a> {
             line: loc.line,
             column: loc.column,
             line_text: source_line_excerpt(self.source, loc.line, loc.column),
+            file: None,
         });
     }
 

@@ -104,9 +104,17 @@ pub enum FunctionScope {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ImportDecl {
+    pub path: String,
+    pub path_span: Span,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct App {
     pub name: String,
     pub name_span: Span,
+    pub imports: Vec<ImportDecl>,
     pub capabilities: Vec<CapabilityDecl>,
     pub tokens: Tokens,
     pub styles: Vec<StyleDef>,
@@ -472,6 +480,9 @@ pub struct ComponentParam {
     pub name_span: Span,
     pub kind: ComponentParamKind,
     pub kind_span: Span,
+    /// Optional default used when an instance omits this parameter.
+    pub default: Option<PropValue>,
+    pub default_span: Option<Span>,
     pub span: Span,
 }
 
@@ -1425,6 +1436,32 @@ pub fn parse_app(source: &str) -> Result<App, ParseError> {
     parse_app_from_sexpr(source, &root)
 }
 
+/// Parses only the `(styles ...)` declarations of an app source without
+/// resolving component imports or parsing screens. Useful for tools that need
+/// style metadata while a project has imported component files.
+pub fn parse_styles_from_source(source: &str) -> Result<Vec<StyleDef>, ParseError> {
+    let root = parse_sexpr(source)?;
+    let items = root
+        .as_list()
+        .ok_or_else(|| ParseError::ast(source, "top-level form must be a list (app ...)", root.span))?;
+    if items.len() < 2 || items[0].as_symbol() != Some("app") {
+        return Err(ParseError::ast(
+            source,
+            "top-level form must start with (app <Name> ...)",
+            root.span,
+        ));
+    }
+    let mut styles = Vec::new();
+    for section in &items[2..] {
+        if let Some(items) = section.as_list()
+            && items.first().and_then(SExpr::as_symbol) == Some("styles")
+        {
+            styles.extend(parse_styles(source, section)?);
+        }
+    }
+    Ok(styles)
+}
+
 pub fn parse_screen_standalone(source: &str) -> Result<Screen, ParseError> {
     let root = parse_sexpr(source)?;
     let components = HashMap::new();
@@ -1432,6 +1469,14 @@ pub fn parse_screen_standalone(source: &str) -> Result<Screen, ParseError> {
 }
 
 fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
+    parse_app_from_sexpr_with_components(source, expr, &[])
+}
+
+pub(crate) fn parse_app_from_sexpr_with_components(
+    source: &str,
+    expr: &SExpr,
+    external_components: &[SExpr],
+) -> Result<App, ParseError> {
     let items = expr
         .as_list()
         .ok_or_else(|| ParseError::ast(source, "top-level form must be a list (app ...)", expr.span))?;
@@ -1456,6 +1501,7 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
     let mut functions = Vec::new();
     let mut screen_exprs: Vec<&SExpr> = Vec::new();
     let mut component_exprs: Vec<&SExpr> = Vec::new();
+    let mut imports = Vec::new();
 
     for section in &items[2..] {
         let sec_items = section
@@ -1466,6 +1512,9 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
             .and_then(SExpr::as_symbol)
             .ok_or_else(|| ParseError::ast(source, "expected section tag", section.span))?;
         match head {
+            "import" => {
+                imports.push(parse_import(source, section)?);
+            }
             "capabilities" => {
                 for cap_expr in &sec_items[1..] {
                     capabilities.push(parse_capability(source, cap_expr)?);
@@ -1502,6 +1551,7 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
         }
     }
 
+    component_exprs.extend(external_components.iter());
     let components = crate::component::parse_components(source, &component_exprs)?;
     let component_map: HashMap<String, ComponentDecl> = components
         .iter()
@@ -1532,6 +1582,7 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
     Ok(App {
         name,
         name_span,
+        imports,
         capabilities,
         tokens,
         styles,
@@ -1540,6 +1591,28 @@ fn parse_app_from_sexpr(source: &str, expr: &SExpr) -> Result<App, ParseError> {
         functions,
         components,
         screens,
+        span: expr.span,
+    })
+}
+
+pub(crate) fn parse_import(source: &str, expr: &SExpr) -> Result<ImportDecl, ParseError> {
+    let items = expr.as_list().ok_or_else(|| {
+        ParseError::ast(source, "import entry must be (import \"<path>\")", expr.span)
+    })?;
+    if items.len() != 2 || items[0].as_symbol() != Some("import") {
+        return Err(ParseError::ast(
+            source,
+            "import entry must have form (import \"<path>\")",
+            expr.span,
+        ));
+    }
+    let path = items[1]
+        .as_str()
+        .ok_or_else(|| ParseError::ast(source, "import path must be a string literal", items[1].span))?
+        .to_string();
+    Ok(ImportDecl {
+        path,
+        path_span: items[1].span,
         span: expr.span,
     })
 }
