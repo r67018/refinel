@@ -6927,3 +6927,54 @@ fn runtime_snapshot_groups_shared_component_definition_props_for_live_preview() 
         .expect("missing-prop insertion link");
     assert_eq!(a_insert, b_insert);
 }
+
+#[tokio::test]
+async fn japanese_component_state_names_parse_verify_rewrite_and_lower() {
+    let source = r##"
+(app LitBadgeApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#F1F5F9" :dark "#1E293B")
+    (color :amber :light "#F59E0B" :dark "#FBBF24")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A"))
+  (screen Home
+    (state lit :bool false)
+    (action toggle [] (set! lit (not lit)))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (button :id "badge" :label "バッジ" :bg :color/surface :color :color/text :on-tap (call toggle)
+          (when :点灯 lit
+            :bg :color/amber
+            :color :color/on-accent))))))
+"##;
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    let updated = apply_rewrites(
+        source,
+        &[RewriteOp::SetNodeStatePropLiteral {
+            node_id: "badge".to_string(),
+            state_name: "点灯".to_string(),
+            prop: "radius".to_string(),
+            value: LiteralValue::Int(20),
+        }],
+    )
+    .expect("rewrite japanese state prop");
+    assert!(updated.contains("(when :点灯 lit"));
+    assert!(updated.contains(":radius 20"));
+
+    let app = parse_app(&updated).expect("re-parse updated");
+    let mut rt = Runtime::new(app.clone()).expect("runtime");
+    let host = MockCapabilityHost::new();
+    rt.dispatch_action("toggle", &[], &host)
+        .await
+        .expect("toggle");
+    let snap = rt.snapshot();
+    let badge = snap.tree.find_by_id("badge").expect("badge");
+    assert_eq!(badge.states[0].name, "点灯");
+    assert!(badge.states[0].active);
+
+    let lowered = app.prepare_for_compile();
+    assert!(refinel_core::verify::verify_app(&updated, &lowered).valid);
+}

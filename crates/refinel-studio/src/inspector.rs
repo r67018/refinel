@@ -381,7 +381,7 @@ pub struct InspectorUiState {
     pub trigger_target_drawer_scroll: ScrollHandle,
     /// Selected keyframe index for each node's custom motion timeline.
     pub selected_keyframe: HashMap<String, usize>,
-    /// Selected component state per editable node ID (`None` = 基本 / base state).
+    /// Selected component state per editable node ID (`None` = 通常 / base state).
     pub selected_node_state: HashMap<String, Option<String>>,
     /// Whether the overflow state picker dropdown is open when a node has many states.
     pub state_menu_open: bool,
@@ -1624,6 +1624,36 @@ pub fn resolve_editing_node(
     )
 }
 
+fn display_node_state_label(name: &str) -> std::borrow::Cow<'_, str> {
+    let clean = name.trim().trim_start_matches(':');
+    let mapped = match clean.to_ascii_lowercase().as_str() {
+        "on" => Some("オン"),
+        "off" => Some("オフ"),
+        "active" | "selected" => Some("選択中"),
+        "inactive" | "unselected" => Some("未選択"),
+        "disabled" => Some("無効"),
+        "enabled" => Some("有効"),
+        "loading" | "busy" => Some("読込中"),
+        "error" | "invalid" => Some("エラー"),
+        "success" => Some("成功"),
+        "warning" => Some("警告"),
+        "completed" | "done" => Some("完了"),
+        "checked" => Some("チェック済"),
+        "unchecked" => Some("未チェック"),
+        "expanded" | "open" => Some("展開中"),
+        "collapsed" | "closed" => Some("閉"),
+        "pressed" => Some("押下中"),
+        "hover" | "hovered" => Some("ホバー"),
+        "focused" | "focus" => Some("フォーカス"),
+        "lit" | "highlighted" => Some("点灯"),
+        _ => None,
+    };
+    match mapped {
+        Some(label) => std::borrow::Cow::Borrowed(label),
+        None => std::borrow::Cow::Borrowed(clean),
+    }
+}
+
 fn should_use_state_segment_bar(labels: &[&str], width: f32) -> bool {
     if labels.is_empty() || labels.len() > 4 {
         return false;
@@ -1652,11 +1682,10 @@ fn render_node_state_bar(
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
     let edit_id = editable_node_id(node).to_string();
-    let mut labels: Vec<&str> = Vec::with_capacity(node.states.len() + 1);
-    labels.push("基本");
-    for st in &node.states {
-        labels.push(st.name.as_str());
-    }
+    let display_labels: Vec<std::borrow::Cow<'_, str>> = std::iter::once(std::borrow::Cow::Borrowed("通常"))
+        .chain(node.states.iter().map(|st| display_node_state_label(&st.name)))
+        .collect();
+    let labels: Vec<&str> = display_labels.iter().map(|s| s.as_ref()).collect();
     let selected_idx = selected_state
         .and_then(|name| {
             node.states
@@ -1698,7 +1727,9 @@ fn render_node_state_bar(
             .into_any_element();
     }
 
-    let current_label = selected_state.unwrap_or("基本").to_string();
+    let current_label = selected_state
+        .map(|s| display_node_state_label(s).into_owned())
+        .unwrap_or_else(|| "通常".to_string());
     let on_toggle_menu = Rc::clone(&callbacks.on_toggle_state_menu);
     let hover_bg = theme.control_hover;
 
@@ -1761,7 +1792,7 @@ fn render_node_state_bar(
         let base_nid = edit_id.clone();
         list = list.child(render_style_option_row(
             format!("node_state_opt:{edit_id}:base"),
-            "基本".to_string(),
+            "通常".to_string(),
             base_selected,
             theme,
             row_w,
@@ -1777,7 +1808,7 @@ fn render_node_state_bar(
             let sname = st.name.clone();
             list = list.child(render_style_option_row(
                 format!("node_state_opt:{edit_id}:{}", st.name),
-                st.name.clone(),
+                display_node_state_label(&st.name).into_owned(),
                 is_sel,
                 theme,
                 row_w,
@@ -8974,19 +9005,30 @@ mod tests {
 
     #[test]
     fn component_state_bar_layout_and_editing_node_resolution() {
-        assert!(should_use_state_segment_bar(&["基本", "on"], 312.0));
-        assert!(should_use_state_segment_bar(&["基本", "on", "off"], 312.0));
+        assert_eq!(display_node_state_label("on"), "オン");
+        assert_eq!(display_node_state_label("off"), "オフ");
+        assert_eq!(display_node_state_label("active"), "選択中");
+        assert_eq!(display_node_state_label("selected"), "選択中");
+        assert_eq!(display_node_state_label("disabled"), "無効");
+        assert_eq!(display_node_state_label("loading"), "読込中");
+        assert_eq!(display_node_state_label("error"), "エラー");
+        assert_eq!(display_node_state_label("completed"), "完了");
+        assert_eq!(display_node_state_label("点灯"), "点灯");
+        assert_eq!(display_node_state_label("お気に入り"), "お気に入り");
+
+        assert!(should_use_state_segment_bar(&["通常", "点灯"], 312.0));
+        assert!(should_use_state_segment_bar(&["通常", "オン", "オフ"], 312.0));
         assert!(should_use_state_segment_bar(
-            &["基本", "on", "off", "disabled"],
+            &["通常", "オン", "オフ", "無効"],
             312.0
         ));
         // More than 4 segments or very long names fall back to the overflow menu.
         assert!(!should_use_state_segment_bar(
-            &["基本", "on", "off", "hover", "disabled"],
+            &["通常", "オン", "オフ", "ホバー", "無効"],
             312.0
         ));
         assert!(!should_use_state_segment_bar(
-            &["基本", "very-long-component-state-name", "another-long-state"],
+            &["通常", "very-long-component-state-name", "another-long-state"],
             312.0
         ));
 

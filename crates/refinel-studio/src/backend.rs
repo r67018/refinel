@@ -167,7 +167,7 @@ pub struct StudioClientState {
 
     /// Active component-state preview while editing in Edit Mode:
     /// `Some((editable_node_id, Some(state_name)))` previews that state on the canvas;
-    /// `Some((editable_node_id, None))` previews the node's base state (`基本`).
+    /// `Some((editable_node_id, None))` previews the node's base state (`通常`).
     pub preview_node_state: Option<(String, Option<String>)>,
 
     /// Transient remote overrides received from mobile devices via `ServerMessage::PreviewPatch`.
