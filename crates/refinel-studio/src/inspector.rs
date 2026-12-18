@@ -7237,6 +7237,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree: node,
             revision: 1,
+            component_prop_links: Default::default(),
         });
         client.selected_node_id = Some("sample_box".to_string());
 
@@ -7566,6 +7567,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree: root_node,
             revision: 1,
+            component_prop_links: Default::default(),
         });
         client.selected_node_id = Some("sample_box".to_string());
 
@@ -7686,6 +7688,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree: root,
             revision: 1,
+            component_prop_links: Default::default(),
         });
 
         // Apply live override from row #1, then inspect sibling row #2!
@@ -7761,6 +7764,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree: root,
             revision: 1,
+            component_prop_links: Default::default(),
         });
 
         let mut ui = InspectorUiState::default();
@@ -7870,6 +7874,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree: btn,
             revision: 1,
+            component_prop_links: Default::default(),
         });
         client.selected_node_id = Some("sample_button".to_string());
 
@@ -8125,6 +8130,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree: root_node,
             revision: 1,
+            component_prop_links: Default::default(),
         });
         client.selected_node_id = Some("sample_box".to_string());
         let mut ui = InspectorUiState::default();
@@ -8388,6 +8394,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree: root_node,
             revision: 1,
+            component_prop_links: Default::default(),
         });
         client.selected_node_id = Some("sample_box".to_string());
         let mut ui = InspectorUiState::default();
@@ -8486,6 +8493,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree,
             revision: 1,
+            component_prop_links: Default::default(),
         });
         let mut sources = Vec::new();
         let mut seen = std::collections::HashSet::new();

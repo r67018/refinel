@@ -6661,3 +6661,64 @@ fn project_rewrite_routes_component_definition_and_call_site_edits() {
     assert!(resolved.verify(None).valid);
     assert!(component_files.contains_key("components/pill.rfl"));
 }
+
+#[test]
+fn runtime_snapshot_groups_shared_component_definition_props_for_live_preview() {
+    let source = r##"(app ComponentLinks
+  (tokens
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8))
+  (component Card [title :string]
+    (view
+      (vstack :id "root" :gap :space/sm
+        (text :id "value" :value "Fixed" :size 12 :color :color/text)
+        (text :id "title" :value title :size 14 :color :color/text)
+        (slot))))
+  (screen Home
+    (view
+      (vstack :id "home"
+        (Card :id "a" :title "A" (text :id "a_note" :value "Note A"))
+        (Card :id "b" :title "B" (text :id "b_note" :value "Note B"))))))
+"##;
+    let app = parse_app(source).expect("parse");
+    let runtime = Runtime::new(app).expect("runtime");
+    let snapshot = runtime.snapshot();
+    let links = &snapshot.component_prop_links;
+    let a_value = links
+        .get("a/value")
+        .expect("a/value component prop links");
+    let b_value = links
+        .get("b/value")
+        .expect("b/value component prop links");
+    assert_eq!(a_value.get("size"), b_value.get("size"));
+    assert!(a_value.get("size").is_some());
+    // Fixed definition props are shared, while call-site argument-derived props
+    // and slot children are instance-specific.
+    assert_eq!(
+        links
+            .get("a/title")
+            .and_then(|p| p.get("value"))
+            .map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        links
+            .get("b/title")
+            .and_then(|p| p.get("value"))
+            .map(String::as_str),
+        Some("")
+    );
+    assert!(!links.contains_key("a_note"));
+    assert!(!links.contains_key("b_note"));
+    assert!(!links.contains_key("home"));
+    // Missing props inserted on a component template are shared across instances.
+    let a_insert = links
+        .get("a/value")
+        .and_then(|p| p.get("*"))
+        .expect("missing-prop insertion link");
+    let b_insert = links
+        .get("b/value")
+        .and_then(|p| p.get("*"))
+        .expect("missing-prop insertion link");
+    assert_eq!(a_insert, b_insert);
+}
