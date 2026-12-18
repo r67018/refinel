@@ -38,7 +38,8 @@ pub use icons::{
     lookup_icon, normalize_icon_name, search_icons,
 };
 pub use rewrite::{
-    RewriteError, RewriteOp, apply_and_verify, apply_rewrite_with_app, apply_rewrites,
+    ProjectRewriteResult, RewriteError, RewriteOp, apply_and_verify, apply_rewrite_to_project,
+    apply_rewrite_with_app, apply_rewrites,
 };
 pub use runtime::{
     CapabilityCallRecord, CapabilityHost, ColorPair, ColorTokenSnapshot, MockCapabilityHost,

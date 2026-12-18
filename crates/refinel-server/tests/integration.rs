@@ -6902,3 +6902,164 @@ async fn component_edit_undo_history_persists_across_restart() {
             .contains("\"One\"")
     );
 }
+
+#[tokio::test]
+async fn imported_component_internal_elements_are_editable_in_place() {
+    let tmp = TempDirGuard::new("edit-imported-component");
+    let components_dir = tmp.file("components");
+    std::fs::create_dir_all(&components_dir).expect("components dir");
+    let component_path = components_dir.join("pill.rfl");
+    let component_source = r##"(component Pill
+  (params (label :string) (tone :color :color/primary))
+  (view
+    (vstack :id "root" :gap :space/sm :padding :space/md :bg tone
+      (text :id "title" :value label :size 16 :color :color/text)
+      (text :id "fixed" :value "Fixed" :size 12 :color :color/text)
+      (slot))))
+"##;
+    std::fs::write(&component_path, component_source).expect("write component");
+    let main_source = r##"(app EditImported
+  (import "components/pill.rfl")
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (space :sm 8)
+    (space :md 16))
+  (screen Home
+    (view
+      (vstack :id "home"
+        (Pill :id "p" :label "Hello" :tone :color/primary
+          (text :id "note" :value "Note"))))))
+"##;
+    let rfl_path = tmp.file("app.rfl");
+    std::fs::write(&rfl_path, main_source).expect("write app");
+    let session = DevSession::load_file(&rfl_path).expect("load app");
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+
+    // Fixed definition property edits the component file, not the main source.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        1,
+        "update_node",
+        json!({ "node_id": "p/fixed", "prop": "size", "value": 20 }),
+    )
+    .await;
+    assert!(!is_err, "edit fixed component prop failed: {res}");
+    assert_eq!(res["changed"], json!(true));
+    let component_after_size =
+        std::fs::read_to_string(&component_path).expect("read component file");
+    assert!(component_after_size.contains(":size 20"), "{component_after_size}");
+    assert_eq!(
+        std::fs::read_to_string(&rfl_path).expect("read main"),
+        main_source
+    );
+
+    // Argument-derived property edits the call-site argument in the main source.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        2,
+        "update_node",
+        json!({ "node_id": "p/title", "prop": "value", "value": "Updated" }),
+    )
+    .await;
+    assert!(!is_err, "edit argument-derived component prop failed: {res}");
+    assert_eq!(res["changed"], json!(true));
+    let main_after_label = std::fs::read_to_string(&rfl_path).expect("read main");
+    assert!(main_after_label.contains(":label \"Updated\""), "{main_after_label}");
+    assert!(
+        std::fs::read_to_string(&component_path)
+            .unwrap()
+            .contains(":value label")
+    );
+    let snapshot = session.snapshot().await.0;
+    let title = snapshot
+        .tree
+        .find_by_id("p/title")
+        .expect("component title node");
+    assert!(title.props.iter().any(|prop| {
+        prop.name == "value"
+            && matches!(&prop.value, ResolvedPropValue::String { value } if value == "Updated")
+    }));
+
+    // Definition value text edit updates the component file.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        3,
+        "update_node",
+        json!({ "node_id": "p/fixed", "prop": "value", "value": "Changed" }),
+    )
+    .await;
+    assert!(!is_err, "edit component text failed: {res}");
+    let component_after_text =
+        std::fs::read_to_string(&component_path).expect("read component file");
+    assert!(component_after_text.contains(":value \"Changed\""), "{component_after_text}");
+
+    // Slot children authored in the main source remain editable there.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        4,
+        "update_node",
+        json!({ "node_id": "note", "prop": "value", "value": "Note2" }),
+    )
+    .await;
+    assert!(!is_err, "edit slot child failed: {res}");
+    let main_after_note = std::fs::read_to_string(&rfl_path).expect("read main");
+    assert!(main_after_note.contains(":value \"Note2\""), "{main_after_note}");
+
+    // Root override not present in the definition is added at the call site.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        5,
+        "update_node",
+        json!({ "node_id": "p", "prop": "width", "value": 240 }),
+    )
+    .await;
+    assert!(!is_err, "edit component root override failed: {res}");
+    let main_after_width = std::fs::read_to_string(&rfl_path).expect("read main");
+    assert!(main_after_width.contains(":width 240"), "{main_after_width}");
+
+    // Removing a fixed prop edits the component definition and undo restores it.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        6,
+        "update_node",
+        json!({ "node_id": "p/fixed", "prop": "size", "remove": true }),
+    )
+    .await;
+    assert!(!is_err, "remove component prop failed: {res}");
+    let component_after_remove =
+        std::fs::read_to_string(&component_path).expect("read component file");
+    assert!(!component_after_remove.contains(":size 20"), "{component_after_remove}");
+    session.undo().await.expect("undo component prop edit");
+    let component_after_undo =
+        std::fs::read_to_string(&component_path).expect("read component file");
+    assert!(component_after_undo.contains(":size 20"), "{component_after_undo}");
+
+    // Toggling a stack axis on the component root edits the definition root tag.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        7,
+        "update_node",
+        json!({ "node_id": "p", "toggle_stack_axis": true }),
+    )
+    .await;
+    assert!(!is_err, "toggle component root axis failed: {res}");
+    let component_after_toggle =
+        std::fs::read_to_string(&component_path).expect("read component file");
+    assert!(component_after_toggle.contains("(hstack :id \"root\""), "{component_after_toggle}");
+
+    // Structural edits inside component instances stay locked like inline components.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        8,
+        "remove_node",
+        json!({ "node_id": "p/fixed" }),
+    )
+    .await;
+    assert!(is_err, "structural edit should be rejected: {res}");
+    assert!(
+        res.to_string().contains("component 'Pill'"),
+        "error should name component: {res}"
+    );
+}

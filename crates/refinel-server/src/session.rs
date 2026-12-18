@@ -10,8 +10,8 @@ use refinel_core::document::{ComponentSpec, DocumentSpec};
 use refinel_core::{
     CapabilityCallRecord, CapabilityHost, CompileError, CompilerRegistry, MockCapabilityHost,
     ParseError, RenderDiff, ResolvedApp, RewriteError, RewriteOp, Runtime, RuntimeError,
-    RuntimeSnapshot, RuntimeValue, TargetId, TokensSnapshot, VerifyReport, apply_rewrite_with_app,
-    apply_rewrites,
+    RuntimeSnapshot, RuntimeValue, TargetId, TokensSnapshot, VerifyReport,
+    apply_rewrite_to_project, apply_rewrite_with_app,
     default_component_file_path, http_invalid_url_result, http_ok_result,
     http_request_failed_result, normalize_import_path, remove_component_source, resolve_app,
     resolve_app_from_path, upsert_component_source,
@@ -866,33 +866,45 @@ impl DevSession {
                 return Err(SessionError::RevisionConflict { expected, current });
             }
         }
-        let new_source = if doc.resolved.imports.is_empty() {
-            apply_rewrites(&doc.source, &ops)?
-        } else {
-            let mut current = doc.source.clone();
-            for op in &ops {
-                let resolved = resolve_project_state(
-                    &current,
-                    doc.source_path.as_deref(),
-                    &doc.component_files,
-                )
-                .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
-                current = apply_rewrite_with_app(&current, &resolved.app, op)?;
-            }
-            current
-        };
-        let changed = new_source != doc.source;
+        let mut new_source = doc.source.clone();
+        let mut working_files = doc.component_files.clone();
+        for op in &ops {
+            let resolved = resolve_project_state(
+                &new_source,
+                doc.source_path.as_deref(),
+                &working_files,
+            )
+            .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
+            let result =
+                apply_rewrite_to_project(&resolved, &new_source, &working_files, op)?;
+            new_source = result.main_source;
+            working_files = result.component_files;
+        }
         let new_resolved = resolve_and_verify(
             &new_source,
             doc.source_path.as_deref(),
-            &doc.component_files,
+            &working_files,
             None,
         )
         .map_err(SessionError::VerificationFailed)?;
+        let changed = new_source != doc.source
+            || new_resolved.component_files != doc.component_files;
         let diff = doc.runtime.reload(new_resolved.app.clone())?;
 
         if let Some(path) = &doc.source_path {
-            atomic_write_file(path, new_source.as_bytes())?;
+            if new_source != doc.source {
+                atomic_write_file(path, new_source.as_bytes())?;
+            }
+            let root = disk_root_for(Some(path)).unwrap_or_default();
+            for (rel, contents) in &new_resolved.component_files {
+                if doc.component_files.get(rel) != Some(contents) {
+                    let target = root.join(rel);
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    atomic_write_file(&target, contents.as_bytes())?;
+                }
+            }
         }
         let prev_snapshot = doc.snapshot();
         doc.source = new_source;

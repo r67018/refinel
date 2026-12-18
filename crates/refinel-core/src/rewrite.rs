@@ -2,7 +2,7 @@ use crate::ast::{
     AlignAnchor, App, LiteralValue, ParseError, PropEntry, PropValue, TokenCategory, ViewKind,
     ViewNode, parse_app,
 };
-use crate::components::normalize_import_path;
+use crate::components::{ResolvedApp, normalize_import_path};
 use crate::document::{
     ActionSpec, EnumSpec, FnSpec, NodeSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec,
     StyleSpec, TickSpec,
@@ -17,6 +17,7 @@ use crate::sexpr::{SExpr, SExprKind, escape_string, format_number, parse_sexpr};
 use crate::span::Span;
 use crate::verify::{Severity, VerifyReport, verify_source};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 fn format_verify_errors(report: &VerifyReport) -> String {
@@ -707,6 +708,367 @@ pub fn apply_rewrite_with_app(
         RewriteOp::SetAppName { name } => apply_set_app_name(source, app, name),
         RewriteOp::AddImport { path } => apply_add_import(source, app, path),
         RewriteOp::RemoveImport { path } => apply_remove_import(source, app, path),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectRewriteResult {
+    pub main_source: String,
+    pub component_files: BTreeMap<String, String>,
+}
+
+/// Applies one rewrite op to a project with imported component files.
+///
+/// Property edits on nodes inside imported components are routed to the
+/// component file that owns the edited span, or to the main file when the
+/// property came from a call-site argument. This mirrors the span-based
+/// editing behavior of inline components, where argument-derived properties
+/// edit the call site and definition properties edit the definition.
+pub fn apply_rewrite_to_project(
+    resolved: &ResolvedApp,
+    main_source: &str,
+    component_files: &BTreeMap<String, String>,
+    op: &RewriteOp,
+) -> Result<ProjectRewriteResult, RewriteError> {
+    let mut patcher = ProjectPatcher {
+        resolved,
+        main_len: main_source.len(),
+        main_source: main_source.to_string(),
+        component_files: component_files.clone(),
+    };
+    let app = &resolved.app;
+    match op {
+        RewriteOp::SetNodePropLiteral {
+            node_id,
+            prop,
+            value,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let formatted = value.to_sexpr_string();
+            if prop_name == "id" {
+                if !matches!(value, LiteralValue::Str(_)) {
+                    return Err(RewriteError::InvalidOp(
+                        ":id must be a string literal".to_string(),
+                    ));
+                }
+                ensure_structure_editable(node, node_id)?;
+                if let Some(id_span) = node.id_span {
+                    patcher.replace_span(id_span, &formatted)?;
+                } else {
+                    patcher.insert_at(node.props_insert_offset, &format!(" :id {formatted}"))?;
+                }
+            } else if let Some(entry) = editable_node_prop(node, prop_name) {
+                patcher.replace_span(entry.value_span, &formatted)?;
+            } else {
+                patcher.insert_at(
+                    node.props_insert_offset,
+                    &format!(" :{prop_name} {formatted}"),
+                )?;
+            }
+        }
+        RewriteOp::SetNodePropToken {
+            node_id,
+            prop,
+            token_ref,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            if prop_name == "id" {
+                return Err(RewriteError::InvalidOp(
+                    ":id cannot reference a token".to_string(),
+                ));
+            }
+            let normalized_ref = normalize_token_ref(token_ref)?;
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            if let Some(entry) = editable_node_prop(node, prop_name) {
+                patcher.replace_span(entry.value_span, &normalized_ref)?;
+            } else {
+                patcher.insert_at(
+                    node.props_insert_offset,
+                    &format!(" :{prop_name} {normalized_ref}"),
+                )?;
+            }
+        }
+        RewriteOp::SetNodePropIcon {
+            node_id,
+            prop,
+            icon_ref,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            if prop_name == "id" {
+                return Err(RewriteError::InvalidOp(
+                    ":id cannot reference an icon".to_string(),
+                ));
+            }
+            let normalized_ref = normalize_icon_ref(icon_ref)?;
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            if let Some(entry) = editable_node_prop(node, prop_name) {
+                patcher.replace_span(entry.value_span, &normalized_ref)?;
+            } else {
+                patcher.insert_at(
+                    node.props_insert_offset,
+                    &format!(" :{prop_name} {normalized_ref}"),
+                )?;
+            }
+        }
+        RewriteOp::SetNodePropValue {
+            node_id,
+            prop,
+            value,
+        } => {
+            let prop_name = normalize_prop_name(prop)?.to_string();
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+            if prop_name == "key" && node.kind == ViewKind::For {
+                let rendered = match value {
+                    PropValueSpec::Expr(expr) => render_expr(expr).map_err(invalid_op)?,
+                    _ => {
+                        return Err(invalid_op(
+                            ":key on a 'for' node requires an expression object",
+                        ));
+                    }
+                };
+                if let Some(key_span) = node
+                    .for_loop
+                    .as_ref()
+                    .and_then(|for_loop| for_loop.key_span)
+                {
+                    patcher.replace_span(key_span, &rendered)?;
+                } else {
+                    patcher.insert_at(
+                        node.props_insert_offset,
+                        &format!(" :key {rendered}"),
+                    )?;
+                }
+            } else if prop_name == "id" {
+                let PropValueSpec::Literal(LiteralValue::Str(id)) = value else {
+                    return Err(invalid_op(":id must be a string literal"));
+                };
+                ensure_structure_editable(node, node_id)?;
+                let formatted = escape_string(id);
+                if let Some(id_span) = node.id_span {
+                    patcher.replace_span(id_span, &formatted)?;
+                } else {
+                    patcher.insert_at(node.props_insert_offset, &format!(" :id {formatted}"))?;
+                }
+            } else {
+                let rendered = render_prop_value(&prop_name, value).map_err(invalid_op)?;
+                if let Some(entry) = editable_node_prop(node, &prop_name) {
+                    patcher.replace_span(entry.value_span, &rendered)?;
+                } else {
+                    patcher.insert_at(
+                        node.props_insert_offset,
+                        &format!(" :{prop_name} {rendered}"),
+                    )?;
+                }
+            }
+        }
+        RewriteOp::RemoveNodeProp { node_id, prop } => {
+            let prop_name = normalize_prop_name(prop)?;
+            if prop_name == "id" {
+                return Err(RewriteError::InvalidOp(
+                    "cannot remove mandatory :id property".to_string(),
+                ));
+            }
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let entry = node
+                .prop(prop_name)
+                .ok_or_else(|| RewriteError::PropNotFound {
+                    node_id: node_id.clone(),
+                    prop: prop_name.to_string(),
+                })?;
+            if let Some(instance) = node.instance.as_deref()
+                && !span_within(entry.full_span, instance.call_span)
+            {
+                let reason = if span_within(entry.value_span, instance.call_span) {
+                    "it is a required argument of"
+                } else {
+                    "it is defined in"
+                };
+                return Err(RewriteError::InvalidOp(format!(
+                    "cannot remove ':{prop_name}' from '{node_id}' because {reason} component '{}'",
+                    instance.component
+                )));
+            }
+            patcher.remove_span_cleanly(entry.full_span)?;
+        }
+        RewriteOp::ToggleStackAxis { node_id } => {
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let new_tag = match node.kind {
+                ViewKind::VStack => "hstack",
+                ViewKind::HStack => "vstack",
+                other => {
+                    return Err(RewriteError::InvalidOperation(format!(
+                        "node '{node_id}' is '{}'; toggle_stack_axis requires vstack or hstack",
+                        other.as_str()
+                    )));
+                }
+            };
+            let mut edits: Vec<(Span, String)> = vec![(node.tag_span, new_tag.to_string())];
+            if let Some(align_entry) = node.prop("align")
+                && let PropValue::Literal(LiteralValue::Keyword(kw)) = &align_entry.value
+            {
+                let current = AlignAnchor::from_keyword(Some(kw.as_str()));
+                let mapped = current.swap_axes();
+                if mapped != current {
+                    edits.push((align_entry.value_span, format!(":{}", mapped.keyword())));
+                }
+            }
+            patcher.apply_replacements(edits)?;
+        }
+        other => {
+            guard_structural_imported(resolved, main_source, other)?;
+            let new_main = apply_rewrite_with_app(main_source, app, other)?;
+            return Ok(ProjectRewriteResult {
+                main_source: new_main,
+                component_files: component_files.clone(),
+            });
+        }
+    }
+    Ok(patcher.finish())
+}
+
+fn guard_structural_imported(
+    resolved: &ResolvedApp,
+    main_source: &str,
+    op: &RewriteOp,
+) -> Result<(), RewriteError> {
+    let main_len = main_source.len();
+    let check_node = |node_id: &str| -> Result<(), RewriteError> {
+        let node = find_node(&resolved.app, node_id)
+            .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+        if node.span.end > main_len || node.props_insert_offset > main_len {
+            return Err(component_locked_error(node, node_id));
+        }
+        Ok(())
+    };
+    match op {
+        RewriteOp::MoveNode {
+            node_id,
+            target_parent_id,
+            ..
+        } => {
+            check_node(node_id)?;
+            check_node(target_parent_id)?;
+        }
+        RewriteOp::InsertNode {
+            target_parent_id, ..
+        }
+        | RewriteOp::InsertNodeTree {
+            target_parent_id, ..
+        } => check_node(target_parent_id)?,
+        RewriteOp::ReplaceNodeTree { node_id, .. } | RewriteOp::RemoveNode { node_id } => {
+            check_node(node_id)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+struct ProjectPatcher<'a> {
+    resolved: &'a ResolvedApp,
+    main_len: usize,
+    main_source: String,
+    component_files: BTreeMap<String, String>,
+}
+
+impl<'a> ProjectPatcher<'a> {
+    fn finish(self) -> ProjectRewriteResult {
+        ProjectRewriteResult {
+            main_source: self.main_source,
+            component_files: self.component_files,
+        }
+    }
+
+    fn locate_span(&self, span: Span) -> Result<(Option<String>, Span), RewriteError> {
+        if span.end <= self.main_len {
+            return Ok((None, span));
+        }
+        for segment in self.resolved.segments.iter().rev() {
+            if let Some(file) = &segment.file
+                && span.start >= segment.offset
+                && span.end <= segment.end
+            {
+                return Ok((
+                    Some(file.clone()),
+                    Span::new(span.start - segment.offset, span.end - segment.offset),
+                ));
+            }
+        }
+        Err(RewriteError::InvalidOp(
+            "edit target lies outside the app and component sources".to_string(),
+        ))
+    }
+
+    fn locate_point(&self, point: usize) -> Result<(Option<String>, usize), RewriteError> {
+        if point <= self.main_len {
+            return Ok((None, point));
+        }
+        for segment in self.resolved.segments.iter().rev() {
+            if let Some(file) = &segment.file
+                && point >= segment.offset
+                && point <= segment.end
+            {
+                return Ok((Some(file.clone()), point - segment.offset));
+            }
+        }
+        Err(RewriteError::InvalidOp(
+            "edit target lies outside the app and component sources".to_string(),
+        ))
+    }
+
+    fn target_source(&mut self, file: Option<&str>) -> Result<&mut String, RewriteError> {
+        match file {
+            None => Ok(&mut self.main_source),
+            Some(key) => self.component_files.get_mut(key).ok_or_else(|| {
+                RewriteError::InvalidOp(format!("component file '{key}' is not loaded"))
+            }),
+        }
+    }
+
+    fn replace_span(&mut self, virtual_span: Span, replacement: &str) -> Result<(), RewriteError> {
+        let (file, local) = self.locate_span(virtual_span)?;
+        let source = self.target_source(file.as_deref())?;
+        *source = replace_span(source, local, replacement);
+        Ok(())
+    }
+
+    fn insert_at(&mut self, virtual_point: usize, snippet: &str) -> Result<(), RewriteError> {
+        let (file, local) = self.locate_point(virtual_point)?;
+        let source = self.target_source(file.as_deref())?;
+        *source = insert_at(source, local, snippet);
+        Ok(())
+    }
+
+    fn remove_span_cleanly(&mut self, virtual_span: Span) -> Result<(), RewriteError> {
+        let (file, local) = self.locate_span(virtual_span)?;
+        let source = self.target_source(file.as_deref())?;
+        *source = remove_prop_span_cleanly(source, local);
+        Ok(())
+    }
+
+    fn apply_replacements(&mut self, edits: Vec<(Span, String)>) -> Result<(), RewriteError> {
+        let mut per_file: BTreeMap<Option<String>, Vec<(Span, String)>> = BTreeMap::new();
+        for (virtual_span, replacement) in edits {
+            let (file, local) = self.locate_span(virtual_span)?;
+            per_file
+                .entry(file)
+                .or_default()
+                .push((local, replacement));
+        }
+        for (file, mut list) in per_file {
+            list.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+            let source = self.target_source(file.as_deref())?;
+            for (span, replacement) in list {
+                *source = replace_span(source, span, &replacement);
+            }
+        }
+        Ok(())
     }
 }
 
