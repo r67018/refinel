@@ -3,8 +3,8 @@ use crate::session::{DEFAULT_DRAG_LOCK_TIMEOUT, DevSession};
 use refinel_core::RewriteOp;
 use refinel_core::ast::{LiteralValue, TokenCategory};
 use refinel_core::document::{
-    ActionSpec, EnumSpec, FnSpec, NodeSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec,
-    StyleSpec,
+    ActionSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec, NodeStateSpec, PropValueSpec, RecordSpec,
+    ScreenSpec, StateSpec, StyleSpec,
 };
 use refinel_core::printer::render_screen_document;
 use serde::{Deserialize, Serialize};
@@ -216,14 +216,15 @@ fn stmt_schema() -> Value {
 fn node_schema() -> Value {
     json!({
         "type": "object",
-        "description": "View node {id,kind,props?,condition?,for?,children?}. Props hold JSON literals, ':keyword/:token/:icon/:style' strings, {action,args}, {bind}, or expression objects. if needs condition and 2 children; for uses {item,items,key?} and 1 child.",
+        "description": "View node {id,kind,props?,states?,condition?,for?,children?}. Props hold JSON literals, ':keyword/:token/:icon/:style' strings, {action,args}, {bind}, or expression objects. states: [{name,when,props?}] overrides appearance/label on the same node. if needs condition and 2 children; for uses {item,items,key?} and 1 child.",
         "properties": {
             "id": { "type": "string" },
             "kind": {
                 "type": "string",
-                "enum": ["vstack", "hstack", "box", "text", "button", "text-field", "if", "for"]
+                "enum": ["vstack", "hstack", "zstack", "box", "text", "button", "text-field", "if", "for"]
             },
             "props": { "type": "object", "additionalProperties": true },
+            "states": { "type": "array", "items": { "type": "object" } },
             "condition": { "type": ["string", "number", "boolean", "object"], "description": "Expression." },
             "for": { "type": "object", "description": "Loop info for kind 'for': {item,items,key?}." },
             "children": { "type": "array", "items": { "type": "object" } }
@@ -277,11 +278,15 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "update_node",
-            "description": "Update a node property, token definition, stack axis, or node position, or remove a property.",
+            "description": "Update a node prop or component state override, token definition, stack axis, or position, or remove a prop/state.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "string" },
+                    "state": { "type": "string", "description": "Target component state name on node_id." },
+                    "when": { "type": ["string", "number", "boolean", "object"], "description": "Boolean condition for 'state'." },
+                    "upsert_state": { "type": "object", "description": "Add/replace component state {name,when,props?}." },
+                    "remove_state": { "type": "string", "description": "Remove component state by name." },
                     "prop": { "type": "string", "description": "Property name." },
                     "value": { "description": "JSON literal, ':keyword/:token/:icon/:style' string, {action,args}, {bind}, or expression object." },
                     "token_ref": { "type": "string", "description": "Token ref like ':color/primary'; with node_id+prop binds it, without updates definition." },
@@ -1077,6 +1082,14 @@ fn changed_nodes_for_ops(ops: &[RewriteOp]) -> Vec<String> {
             | RewriteOp::SetNodePropIcon { node_id, .. }
             | RewriteOp::SetNodePropValue { node_id, .. }
             | RewriteOp::RemoveNodeProp { node_id, .. }
+            | RewriteOp::SetNodeStatePropLiteral { node_id, .. }
+            | RewriteOp::SetNodeStatePropToken { node_id, .. }
+            | RewriteOp::SetNodeStatePropIcon { node_id, .. }
+            | RewriteOp::SetNodeStatePropValue { node_id, .. }
+            | RewriteOp::RemoveNodeStateProp { node_id, .. }
+            | RewriteOp::SetNodeStateCondition { node_id, .. }
+            | RewriteOp::UpsertNodeState { node_id, .. }
+            | RewriteOp::RemoveNodeState { node_id, .. }
             | RewriteOp::ToggleStackAxis { node_id }
             | RewriteOp::RemoveNode { node_id } => push_unique_node(&mut nodes, node_id),
             RewriteOp::MoveNode {
@@ -1270,6 +1283,16 @@ pub(crate) fn parse_update_node_ops(arguments: &Value) -> Result<Vec<RewriteOp>,
         .get("node_id")
         .and_then(Value::as_str)
         .map(String::from);
+    let state_name = arguments
+        .get("state")
+        .and_then(Value::as_str)
+        .map(|s| {
+            s.trim()
+                .trim_start_matches(':')
+                .trim_start_matches("state/")
+                .to_string()
+        })
+        .filter(|s| !s.is_empty());
     let prop = arguments
         .get("prop")
         .and_then(Value::as_str)
@@ -1282,6 +1305,84 @@ pub(crate) fn parse_update_node_ops(arguments: &Value) -> Result<Vec<RewriteOp>,
         .get("icon_ref")
         .and_then(Value::as_str)
         .map(normalize_icon_ref);
+
+    if let Some(upsert_val) = arguments.get("upsert_state").filter(|v| !v.is_null()) {
+        let node_id = node_id.ok_or_else(|| {
+            "update_node with 'upsert_state' requires 'node_id'".to_string()
+        })?;
+        let state: NodeStateSpec = serde_json::from_value(upsert_val.clone())
+            .map_err(|e| format!("invalid 'upsert_state': {e}"))?;
+        return Ok(vec![RewriteOp::UpsertNodeState { node_id, state }]);
+    }
+
+    if let Some(remove_state_name) = arguments.get("remove_state").and_then(Value::as_str) {
+        let node_id = node_id.ok_or_else(|| {
+            "update_node with 'remove_state' requires 'node_id'".to_string()
+        })?;
+        return Ok(vec![RewriteOp::RemoveNodeState {
+            node_id,
+            state_name: remove_state_name.to_string(),
+        }]);
+    }
+
+    if let (Some(node_id), Some(state_name)) = (node_id.clone(), state_name) {
+        if let Some(when_val) = arguments.get("when").filter(|v| !v.is_null())
+            && prop.is_none()
+            && icon_ref.is_none()
+        {
+            let when = ExprSpec::from_json_value(when_val)
+                .map_err(|e| format!("invalid 'when' expression: {e}"))?;
+            return Ok(vec![RewriteOp::SetNodeStateCondition {
+                node_id,
+                state_name,
+                when,
+            }]);
+        }
+        if let Some(icon_ref) = icon_ref {
+            let prop_name = prop.unwrap_or_else(|| "icon".to_string());
+            return Ok(vec![RewriteOp::SetNodeStatePropIcon {
+                node_id,
+                state_name,
+                prop: prop_name,
+                icon_ref,
+            }]);
+        }
+        let Some(prop) = prop else {
+            return Err(
+                "update_node with 'state' requires 'prop' (with 'value', 'token_ref', 'icon_ref', or 'remove: true') or 'when'"
+                    .to_string(),
+            );
+        };
+        if arguments.get("remove").and_then(Value::as_bool) == Some(true) {
+            return Ok(vec![RewriteOp::RemoveNodeStateProp {
+                node_id,
+                state_name,
+                prop,
+            }]);
+        }
+        if let Some(token_ref) = token_ref {
+            return Ok(vec![RewriteOp::SetNodeStatePropToken {
+                node_id,
+                state_name,
+                prop,
+                token_ref,
+            }]);
+        }
+        if let Some(val) = arguments.get("value").filter(|v| !v.is_null()) {
+            let spec = PropValueSpec::from_json_value(val)
+                .map_err(|e| format!("invalid property value: {e}"))?;
+            return Ok(vec![RewriteOp::SetNodeStatePropValue {
+                node_id,
+                state_name,
+                prop,
+                value: spec,
+            }]);
+        }
+        return Err(
+            "update_node with 'node_id', 'state', and 'prop' requires 'value', 'token_ref', 'icon_ref', or 'remove: true'"
+                .to_string(),
+        );
+    }
 
     if arguments.get("toggle_stack_axis").and_then(Value::as_bool) == Some(true) {
         let node_id = node_id.ok_or_else(|| {

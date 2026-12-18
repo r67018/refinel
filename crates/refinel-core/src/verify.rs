@@ -4285,6 +4285,98 @@ impl<'a> Verifier<'a> {
             self.verify_prop(node.kind, prop, state_types, env, actions, pure_ctx);
         }
 
+        // 2b. Component state overrides `(when :<name> <cond> :prop val ...)`
+        if !node.states.is_empty() {
+            if matches!(node.kind, ViewKind::If | ViewKind::For) {
+                self.error(
+                    "invalid_view_state",
+                    format!(
+                        "'{}' node cannot define component state overrides",
+                        node.kind.as_str()
+                    ),
+                    node.states[0].span,
+                );
+            } else {
+                const MAX_VIEW_STATES_PER_NODE: usize = 8;
+                if node.states.len() > MAX_VIEW_STATES_PER_NODE {
+                    self.error(
+                        "too_many_view_states",
+                        format!(
+                            "node '{}' defines {} states (maximum {MAX_VIEW_STATES_PER_NODE})",
+                            node.id.as_deref().unwrap_or(node.kind.as_str()),
+                            node.states.len()
+                        ),
+                        node.states[MAX_VIEW_STATES_PER_NODE].span,
+                    );
+                }
+                let mut seen_states = HashSet::new();
+                for state_override in &node.states {
+                    if state_override.name.trim().is_empty() || state_override.name.contains('/') {
+                        self.error(
+                            "invalid_view_state_name",
+                            format!(
+                                "invalid component state name '{}' on node '{}'",
+                                state_override.name,
+                                node.id.as_deref().unwrap_or(node.kind.as_str())
+                            ),
+                            state_override.name_span,
+                        );
+                    } else if !seen_states.insert(state_override.name.as_str()) {
+                        self.error(
+                            "duplicate_view_state",
+                            format!(
+                                "duplicate component state ':{}' on node '{}'",
+                                state_override.name,
+                                node.id.as_deref().unwrap_or(node.kind.as_str())
+                            ),
+                            state_override.name_span,
+                        );
+                    }
+
+                    let cond_ty = self.check_expr(
+                        &state_override.condition,
+                        env,
+                        pure_ctx,
+                        Some(&ValueType::Bool),
+                    );
+                    self.expect_assignable(
+                        &cond_ty,
+                        &ValueType::Bool,
+                        state_override.condition.span(),
+                        &format!("state ':{}' condition", state_override.name),
+                    );
+
+                    let mut seen_state_props = HashSet::new();
+                    for prop in &state_override.props {
+                        if !seen_state_props.insert(prop.name.as_str()) {
+                            self.error(
+                                "duplicate_prop",
+                                format!(
+                                    "duplicate property ':{}' in state ':{}' on node '{}'",
+                                    prop.name,
+                                    state_override.name,
+                                    node.id.as_deref().unwrap_or(node.kind.as_str())
+                                ),
+                                prop.key_span,
+                            );
+                        }
+                        if matches!(prop.name.as_str(), "id" | "bind") {
+                            self.error(
+                                "invalid_view_state_prop",
+                                format!(
+                                    "property ':{}' cannot be overridden inside state ':{}'",
+                                    prop.name, state_override.name
+                                ),
+                                prop.key_span,
+                            );
+                            continue;
+                        }
+                        self.verify_prop(node.kind, prop, state_types, env, actions, pure_ctx);
+                    }
+                }
+            }
+        }
+
         self.verify_motion_timeline(node);
 
         // 3. Required props
@@ -4588,7 +4680,7 @@ impl<'a> Verifier<'a> {
                     self.error(
                         "invalid_prop_value",
                         format!(
-                            "property ':animate' must be a static keyword; valid values are {}. Expressions are not supported, so use (if ...) to render different nodes when the animation depends on state",
+                            "property ':animate' must be a static keyword; valid values are {}. Use (when :<state> <cond> :animate ...) on the same node when the animation depends on state",
                             animation_preset_choices()
                         ),
                         prop.value_span,
@@ -4708,8 +4800,8 @@ impl<'a> Verifier<'a> {
                     self.error(
                         "invalid_prop_value",
                         format!(
-                            "property ':{}' must be a :color/* token or hex color string; expressions are not supported. Use (if ...) to render different nodes when the color depends on state",
-                            prop.name,
+                            "property ':{}' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :{} ...) on the same node when the color depends on state",
+                            prop.name, prop.name,
                         ),
                         prop.value_span,
                     );

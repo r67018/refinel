@@ -106,6 +106,15 @@ pub enum TestStep {
     SelectStyle {
         style: String,
     },
+    SelectNodeState {
+        state: Option<String>,
+    },
+    ToggleStateAdd {
+        open: bool,
+    },
+    ToggleStateConditionMenu {
+        open: bool,
+    },
     SelectCategory {
         category: String,
     },
@@ -634,6 +643,19 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
+            },
+            "select_node_state" => TestStep::SelectNodeState {
+                state: item
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("base"))
+                    .map(String::from),
+            },
+            "toggle_state_add" => TestStep::ToggleStateAdd {
+                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "toggle_state_condition_menu" => TestStep::ToggleStateConditionMenu {
+                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
             },
             "select_category" => TestStep::SelectCategory {
                 category: item

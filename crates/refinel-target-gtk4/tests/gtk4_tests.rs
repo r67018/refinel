@@ -1961,3 +1961,35 @@ fn compiles_dynamic_loop_declarative_animation_triggers_in_gtk4() {
     assert!(home.contains("\"refinel-animation-active\"));"));
     assert_gtk4_bundle_compiles_with_rustc("dynamic_triggers", &bundle, &["home"]);
 }
+
+#[test]
+fn compiles_component_states_on_same_button_in_gtk4() {
+    let source = r##"
+(app StateToggleGtk
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#E2E8F0" :dark "#1E293B")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (radius :md 14))
+  (screen Home
+    (state active :bool false)
+    (action toggle []
+      (set! active (not active)))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (button :id "toggle_btn" :label "Off" :bg :color/surface :color :color/text
+                :radius :radius/md :on-tap (call toggle)
+          (when :on active
+            :label "On"
+            :bg :color/primary
+            :color :color/on-accent))))))
+"##;
+    let app = parse_app(source).expect("parse gtk component state app");
+    let bundle = compile_gtk4(&app).expect("compile gtk component state app");
+    let css = &bundle.files["style.css"];
+    assert!(css.contains(".refinel-node-toggle-btn--state-0"));
+    assert!(css.contains(".refinel-node-toggle-btn--state-1"));
+    assert_gtk4_bundle_compiles_with_rustc("component_states", &bundle, &["home"]);
+}

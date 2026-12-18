@@ -422,6 +422,17 @@ fn collect_token_usage_counts(node: &ViewNode, counts: &mut BTreeMap<String, usi
             *counts.entry(key).or_insert(0) += 1;
         }
     }
+    for state in &node.states {
+        for prop in &state.props {
+            if let PropValue::TokenRef {
+                category, name, ..
+            } = &prop.value
+            {
+                let key = format!(":{}/{}", category.as_str(), name);
+                *counts.entry(key).or_insert(0) += 1;
+            }
+        }
+    }
     for child in &node.children {
         collect_token_usage_counts(child, counts);
     }
@@ -482,12 +493,25 @@ pub struct ResolvedProp {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderNodeState {
+    pub name: String,
+    pub active: bool,
+    pub condition_source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub props: Vec<ResolvedProp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderNode {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
     pub kind: String,
     pub props: Vec<ResolvedProp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_props: Vec<ResolvedProp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<RenderNodeState>,
     pub active_branch: Option<bool>,
     pub children: Vec<RenderNode>,
 }
@@ -521,6 +545,10 @@ pub struct RuntimeSnapshot {
 pub struct NodePatch {
     pub id: String,
     pub props: Vec<ResolvedProp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_props: Vec<ResolvedProp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<RenderNodeState>,
     pub active_branch: Option<bool>,
 }
 
@@ -1282,10 +1310,15 @@ fn diff_trees(old: &RenderNode, new: &RenderNode, patches: &mut Vec<NodePatch>) 
     {
         return true;
     }
-    if old.props != new.props {
+    if old.props != new.props
+        || old.base_props != new.base_props
+        || old.states != new.states
+    {
         patches.push(NodePatch {
             id: new.id.clone(),
             props: new.props.clone(),
+            base_props: new.base_props.clone(),
+            states: new.states.clone(),
             active_branch: new.active_branch,
         });
     }
@@ -1320,10 +1353,47 @@ fn render_node(
         (format!("{raw_id}{id_suffix}"), Some(raw_id))
     };
 
-    let mut resolved_props = Vec::with_capacity(node.props.len());
+    let mut base_resolved_props = Vec::with_capacity(node.props.len());
     for prop in &node.props {
-        resolved_props.push(resolve_prop(app, screen, prop, env, state)?);
+        base_resolved_props.push(resolve_prop(app, screen, prop, env, state)?);
     }
+
+    let mut effective_props = base_resolved_props.clone();
+    let mut rendered_states = Vec::with_capacity(node.states.len());
+    for state_override in &node.states {
+        let active = eval_expr_pure(&state_override.condition, app, Some(screen), env, 0)?
+            .as_bool()
+            .ok_or_else(|| {
+                RuntimeError::TypeError(format!(
+                    "state ':{}' condition must evaluate to :bool",
+                    state_override.name
+                ))
+            })?;
+        let mut state_props = Vec::with_capacity(state_override.props.len());
+        for prop in &state_override.props {
+            let resolved = resolve_prop(app, screen, prop, env, state)?;
+            if active {
+                if let Some(existing) = effective_props.iter_mut().find(|p| p.name == resolved.name)
+                {
+                    *existing = resolved.clone();
+                } else {
+                    effective_props.push(resolved.clone());
+                }
+            }
+            state_props.push(resolved);
+        }
+        rendered_states.push(RenderNodeState {
+            name: state_override.name.clone(),
+            active,
+            condition_source: state_override.condition_raw.clone(),
+            props: state_props,
+        });
+    }
+    let stored_base_props = if rendered_states.is_empty() {
+        Vec::new()
+    } else {
+        base_resolved_props
+    };
 
     if node.kind == ViewKind::If {
         let cond_expr = node.condition.as_ref().ok_or_else(|| {
@@ -1345,7 +1415,9 @@ fn render_node(
             id,
             source_id,
             kind: node.kind.as_str().to_string(),
-            props: resolved_props,
+            props: effective_props,
+            base_props: stored_base_props,
+            states: rendered_states,
             active_branch: Some(cond_val),
             children: vec![rendered_branch],
         });
@@ -1407,7 +1479,9 @@ fn render_node(
             id,
             source_id,
             kind: node.kind.as_str().to_string(),
-            props: resolved_props,
+            props: effective_props,
+            base_props: stored_base_props,
+            states: rendered_states,
             active_branch: None,
             children,
         });
@@ -1422,7 +1496,9 @@ fn render_node(
         id,
         source_id,
         kind: node.kind.as_str().to_string(),
-        props: resolved_props,
+        props: effective_props,
+        base_props: stored_base_props,
+        states: rendered_states,
         active_branch: None,
         children,
     })

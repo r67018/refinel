@@ -34,7 +34,7 @@ pub fn compile_compose(app: &App) -> Result<CompiledBundle, CompileError> {
     if !report.valid {
         return Err(CompileError::VerificationFailed(report));
     }
-    let resolved = app.with_resolved_styles();
+    let resolved = app.prepare_for_compile();
     let app = &resolved;
 
     for cap in &app.capabilities {

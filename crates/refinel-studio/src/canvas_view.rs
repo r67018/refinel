@@ -3753,6 +3753,8 @@ mod tests {
                 })
                 .collect(),
             active_branch: None,
+            base_props: Vec::new(),
+            states: Vec::new(),
             children: Vec::new(),
         }
     }

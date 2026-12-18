@@ -117,8 +117,9 @@ pub struct App {
 }
 
 impl App {
-    /// Returns a clone of the app where every node has its referenced named style
-    /// properties materialized as inherited property entries.
+    /// Returns a clone of the app where every node (and each of its component state
+    /// overrides) has its referenced named style properties materialized as inherited
+    /// property entries.
     pub fn with_resolved_styles(&self) -> Self {
         let mut app = self.clone();
         let styles: HashMap<String, StyleDef> = app
@@ -129,6 +130,22 @@ impl App {
             .collect();
         for screen in &mut app.screens {
             apply_styles_to_node(&styles, &mut screen.view);
+        }
+        app
+    }
+
+    /// Resolves named styles and lowers component state overrides `(when ...)` into
+    /// nested conditional `if` view nodes for AOT compilation targets.
+    pub fn prepare_for_compile(&self) -> Self {
+        let mut app = self.with_resolved_styles();
+        for screen in &mut app.screens {
+            let mut animated_expansions: HashMap<String, Vec<String>> = HashMap::new();
+            screen.view = lower_view_states(&screen.view, &mut animated_expansions);
+            if !animated_expansions.is_empty() {
+                for action in &mut screen.actions {
+                    action.body = expand_animate_stmt(&action.body, &animated_expansions);
+                }
+            }
         }
         app
     }
@@ -283,6 +300,22 @@ fn view_needs_logic_support(node: &ViewNode) -> bool {
                 return true;
             }
             _ => {}
+        }
+    }
+    for state in &node.states {
+        if expr_needs_logic_support(&state.condition) {
+            return true;
+        }
+        for prop in &state.props {
+            match &prop.value {
+                PropValue::Expr { expr, .. } if expr_needs_logic_support(expr) => return true,
+                PropValue::ActionCall { args, .. }
+                    if args.iter().any(expr_needs_logic_support) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
         }
     }
     node.children.iter().any(view_needs_logic_support)
@@ -1159,6 +1192,25 @@ pub struct ForLoop {
     pub key_span: Option<Span>,
 }
 
+/// Named conditional property overrides attached directly to a single component `ViewNode`,
+/// written in `.rfl` as `(when :<name> <cond-expr> :prop val ...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewStateOverride {
+    pub name: String,
+    pub name_span: Span,
+    pub condition: Expr,
+    pub condition_raw: String,
+    pub props: Vec<PropEntry>,
+    pub span: Span,
+    pub props_insert_offset: usize,
+}
+
+impl ViewStateOverride {
+    pub fn prop(&self, name: &str) -> Option<&PropEntry> {
+        self.props.iter().find(|p| p.name == name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewNode {
     pub id: Option<String>,
@@ -1166,6 +1218,7 @@ pub struct ViewNode {
     pub kind: ViewKind,
     pub tag_span: Span,
     pub props: Vec<PropEntry>,
+    pub states: Vec<ViewStateOverride>,
     pub condition: Option<Expr>,
     pub for_loop: Option<ForLoop>,
     pub children: Vec<ViewNode>,
@@ -1190,6 +1243,10 @@ impl ViewNode {
         self.props.iter().find(|p| p.name == name)
     }
 
+    pub fn find_state(&self, name: &str) -> Option<&ViewStateOverride> {
+        self.states.iter().find(|s| s.name == name)
+    }
+
     pub fn animate_on(&self) -> Option<(&str, &str)> {
         let prop = self.prop("animate-on")?;
         match &prop.value {
@@ -1198,6 +1255,30 @@ impl ViewNode {
             }
             _ => None,
         }
+    }
+}
+
+/// Strips synthetic branch suffixes added during state lowering (e.g. `"btn__state_0"` -> `"btn"`).
+pub fn strip_state_branch_suffix(id: &str) -> &str {
+    let mut current = id;
+    loop {
+        if let Some((prefix, suffix)) = current.rsplit_once("__state_")
+            && !prefix.is_empty()
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            current = prefix;
+            continue;
+        }
+        if let Some((prefix, suffix)) = current.rsplit_once("__s")
+            && !prefix.is_empty()
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            current = prefix;
+            continue;
+        }
+        return current;
     }
 }
 
@@ -1217,34 +1298,47 @@ pub fn collect_animation_trigger_targets(
     event: &str,
     source_id: &str,
 ) -> Vec<String> {
+    let canonical_source = strip_state_branch_suffix(source_id);
     fn visit(
         node: &ViewNode,
         event: &str,
-        source_id: &str,
+        canonical_source: &str,
         out: &mut Vec<String>,
     ) {
         if let Some(id) = node.id.as_deref()
-            && node.animate_on() == Some((event, source_id))
+            && node
+                .animate_on()
+                .is_some_and(|(ev, src)| ev == event && src == canonical_source)
         {
             out.push(id.to_string());
         }
         for child in &node.children {
-            visit(child, event, source_id, out);
+            visit(child, event, canonical_source, out);
         }
     }
     let mut out = Vec::new();
-    visit(node, event, source_id, &mut out);
+    visit(node, event, canonical_source, &mut out);
     out
 }
 
 pub fn view_has_animation_trigger(node: &ViewNode) -> bool {
     node.animate_on().is_some()
+        || node.states.iter().any(|s| s.prop("animate-on").is_some())
         || node.children.iter().any(view_has_animation_trigger)
 }
 
 pub fn view_has_animation_trigger_event(node: &ViewNode, event: &str) -> bool {
     node.animate_on()
         .is_some_and(|(trigger_event, _)| trigger_event == event)
+        || node.states.iter().any(|s| {
+            s.prop("animate-on").is_some_and(|prop| match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(raw)) => {
+                    parse_animation_trigger_keyword(raw)
+                        .is_some_and(|(trigger_event, _)| trigger_event == event)
+                }
+                _ => false,
+            })
+        })
         || node
             .children
             .iter()
@@ -1653,8 +1747,8 @@ fn parse_styles(source: &str, expr: &SExpr) -> Result<Vec<StyleDef>, ParseError>
     Ok(styles)
 }
 
-fn apply_styles_to_node(styles: &HashMap<String, StyleDef>, node: &mut ViewNode) {
-    let style_name = node.props.iter().find_map(|prop| {
+fn apply_styles_to_props(styles: &HashMap<String, StyleDef>, props: &mut Vec<PropEntry>) {
+    let style_name = props.iter().find_map(|prop| {
         if prop.name == "style" {
             match &prop.value {
                 PropValue::StyleRef { name, .. } => Some(name.clone()),
@@ -1667,17 +1761,469 @@ fn apply_styles_to_node(styles: &HashMap<String, StyleDef>, node: &mut ViewNode)
     if let Some(style_name) = style_name
         && let Some(style) = styles.get(&style_name)
     {
-        let existing: HashSet<String> = node.props.iter().map(|prop| prop.name.clone()).collect();
+        let existing: HashSet<String> = props.iter().map(|prop| prop.name.clone()).collect();
         for style_prop in &style.props {
             if !existing.contains(&style_prop.name) {
                 let mut inherited = style_prop.clone();
                 inherited.style_origin = Some(style_name.clone());
-                node.props.push(inherited);
+                props.push(inherited);
             }
         }
     }
+}
+
+fn apply_styles_to_node(styles: &HashMap<String, StyleDef>, node: &mut ViewNode) {
+    apply_styles_to_props(styles, &mut node.props);
+    for state in &mut node.states {
+        apply_styles_to_props(styles, &mut state.props);
+    }
     for child in &mut node.children {
         apply_styles_to_node(styles, child);
+    }
+}
+
+fn lower_view_states(
+    node: &ViewNode,
+    animated_expansions: &mut HashMap<String, Vec<String>>,
+) -> ViewNode {
+    let lowered_children: Vec<ViewNode> = node
+        .children
+        .iter()
+        .map(|child| lower_view_states(child, animated_expansions))
+        .collect();
+
+    if node.states.is_empty() {
+        let mut out = node.clone();
+        out.children = lowered_children;
+        return out;
+    }
+
+    let base_id = node
+        .id
+        .clone()
+        .unwrap_or_else(|| node.kind.as_str().to_string());
+    let mut base_template = node.clone();
+    base_template.children = lowered_children;
+
+    let mut branch_counter = 0usize;
+    let mut if_counter = 0usize;
+    let mut known_true: Vec<Expr> = Vec::new();
+    let mut known_false: Vec<Expr> = Vec::new();
+    let mut active_indices: Vec<usize> = Vec::new();
+    let mut leaf_ids: Vec<String> = Vec::new();
+    let mut any_leaf_animated = false;
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_branch(
+        template: &ViewNode,
+        base_id: &str,
+        idx: usize,
+        known_true: &mut Vec<Expr>,
+        known_false: &mut Vec<Expr>,
+        active_indices: &mut Vec<usize>,
+        branch_counter: &mut usize,
+        if_counter: &mut usize,
+        leaf_ids: &mut Vec<String>,
+        any_leaf_animated: &mut bool,
+        animated_expansions: &mut HashMap<String, Vec<String>>,
+    ) -> ViewNode {
+        if idx >= template.states.len() {
+            let branch_idx = *branch_counter;
+            *branch_counter += 1;
+            let mut merged_props = template.props.clone();
+            for &state_idx in active_indices.iter() {
+                for override_prop in &template.states[state_idx].props {
+                    if let Some(existing) =
+                        merged_props.iter_mut().find(|p| p.name == override_prop.name)
+                    {
+                        *existing = override_prop.clone();
+                    } else {
+                        merged_props.push(override_prop.clone());
+                    }
+                }
+            }
+            let branch_id = format!("{base_id}__state_{branch_idx}");
+            if merged_props.iter().any(|p| p.name == "animate") {
+                *any_leaf_animated = true;
+            }
+            leaf_ids.push(branch_id.clone());
+            let mut children = template.children.clone();
+            if !children.is_empty() {
+                let suffix = format!("__s{branch_idx}");
+                for child in &mut children {
+                    suffix_node_ids(child, &suffix, animated_expansions);
+                }
+            }
+            return ViewNode {
+                id: Some(branch_id),
+                id_span: template.id_span,
+                kind: template.kind,
+                tag_span: template.tag_span,
+                props: merged_props,
+                states: Vec::new(),
+                condition: template.condition.clone(),
+                for_loop: template.for_loop.clone(),
+                children,
+                span: template.span,
+                props_insert_offset: template.props_insert_offset,
+            };
+        }
+
+        let cond = &template.states[idx].condition;
+        match static_cond_truth(cond, known_true, known_false) {
+            Some(true) => {
+                active_indices.push(idx);
+                let res = build_branch(
+                    template,
+                    base_id,
+                    idx + 1,
+                    known_true,
+                    known_false,
+                    active_indices,
+                    branch_counter,
+                    if_counter,
+                    leaf_ids,
+                    any_leaf_animated,
+                    animated_expansions,
+                );
+                active_indices.pop();
+                res
+            }
+            Some(false) => build_branch(
+                template,
+                base_id,
+                idx + 1,
+                known_true,
+                known_false,
+                active_indices,
+                branch_counter,
+                if_counter,
+                leaf_ids,
+                any_leaf_animated,
+                animated_expansions,
+            ),
+            None => {
+                let if_idx = *if_counter;
+                *if_counter += 1;
+
+                known_true.push(cond.clone());
+                active_indices.push(idx);
+                let then_node = build_branch(
+                    template,
+                    base_id,
+                    idx + 1,
+                    known_true,
+                    known_false,
+                    active_indices,
+                    branch_counter,
+                    if_counter,
+                    leaf_ids,
+                    any_leaf_animated,
+                    animated_expansions,
+                );
+                active_indices.pop();
+                known_true.pop();
+
+                known_false.push(cond.clone());
+                let else_node = build_branch(
+                    template,
+                    base_id,
+                    idx + 1,
+                    known_true,
+                    known_false,
+                    active_indices,
+                    branch_counter,
+                    if_counter,
+                    leaf_ids,
+                    any_leaf_animated,
+                    animated_expansions,
+                );
+                known_false.pop();
+
+                ViewNode {
+                    id: Some(format!("{base_id}__state_if_{if_idx}")),
+                    id_span: template.id_span,
+                    kind: ViewKind::If,
+                    tag_span: template.tag_span,
+                    props: Vec::new(),
+                    states: Vec::new(),
+                    condition: Some(cond.clone()),
+                    for_loop: None,
+                    children: vec![then_node, else_node],
+                    span: template.span,
+                    props_insert_offset: template.props_insert_offset,
+                }
+            }
+        }
+    }
+
+    let lowered = build_branch(
+        &base_template,
+        &base_id,
+        0,
+        &mut known_true,
+        &mut known_false,
+        &mut active_indices,
+        &mut branch_counter,
+        &mut if_counter,
+        &mut leaf_ids,
+        &mut any_leaf_animated,
+        animated_expansions,
+    );
+
+    if any_leaf_animated && !leaf_ids.is_empty() {
+        animated_expansions
+            .entry(base_id)
+            .or_default()
+            .extend(leaf_ids);
+    }
+
+    lowered
+}
+
+fn suffix_node_ids(
+    node: &mut ViewNode,
+    suffix: &str,
+    animated_expansions: &mut HashMap<String, Vec<String>>,
+) {
+    if let Some(old_id) = node.id.clone() {
+        let new_id = format!("{old_id}{suffix}");
+        if node.prop("animate").is_some() {
+            let canonical = strip_state_branch_suffix(&old_id).to_string();
+            let entry = animated_expansions.entry(canonical).or_default();
+            if !entry.contains(&new_id) {
+                entry.push(new_id.clone());
+            }
+        }
+        node.id = Some(new_id);
+    }
+    for child in &mut node.children {
+        suffix_node_ids(child, suffix, animated_expansions);
+    }
+}
+
+fn expand_animate_stmt(stmt: &Stmt, expansions: &HashMap<String, Vec<String>>) -> Stmt {
+    match stmt {
+        Stmt::Animate {
+            node_id,
+            node_id_span,
+            span,
+        } => {
+            if let Some(targets) = expansions.get(node_id)
+                && !targets.is_empty()
+            {
+                if targets.len() == 1 {
+                    return Stmt::Animate {
+                        node_id: targets[0].clone(),
+                        node_id_span: *node_id_span,
+                        span: *span,
+                    };
+                }
+                return Stmt::Do {
+                    stmts: targets
+                        .iter()
+                        .map(|target| Stmt::Animate {
+                            node_id: target.clone(),
+                            node_id_span: *node_id_span,
+                            span: *span,
+                        })
+                        .collect(),
+                    span: *span,
+                };
+            }
+            stmt.clone()
+        }
+        Stmt::Do { stmts, span } => Stmt::Do {
+            stmts: stmts
+                .iter()
+                .map(|s| expand_animate_stmt(s, expansions))
+                .collect(),
+            span: *span,
+        },
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+            span,
+        } => Stmt::If {
+            cond: cond.clone(),
+            then_branch: Box::new(expand_animate_stmt(then_branch, expansions)),
+            else_branch: else_branch
+                .as_deref()
+                .map(|b| Box::new(expand_animate_stmt(b, expansions))),
+            span: *span,
+        },
+        Stmt::Let {
+            bindings,
+            body,
+            span,
+        } => Stmt::Let {
+            bindings: bindings.clone(),
+            body: Box::new(expand_animate_stmt(body, expansions)),
+            span: *span,
+        },
+        Stmt::Match {
+            scrutinee,
+            arms,
+            span,
+        } => Stmt::Match {
+            scrutinee: scrutinee.clone(),
+            arms: arms
+                .iter()
+                .map(|arm| StmtMatchArm {
+                    pattern: arm.pattern.clone(),
+                    body: expand_animate_stmt(&arm.body, expansions),
+                    span: arm.span,
+                })
+                .collect(),
+            span: *span,
+        },
+        Stmt::Set { .. } | Stmt::Await { .. } | Stmt::Expr(_) => stmt.clone(),
+    }
+}
+
+fn static_cond_truth(cond: &Expr, known_true: &[Expr], known_false: &[Expr]) -> Option<bool> {
+    if let Expr::Bool(b, _) = cond {
+        return Some(*b);
+    }
+    if known_true.iter().any(|e| expr_structurally_eq(e, cond)) {
+        return Some(true);
+    }
+    if known_false.iter().any(|e| expr_structurally_eq(e, cond)) {
+        return Some(false);
+    }
+    if let Expr::Unary {
+        op: UnaryOp::Not,
+        expr: inner,
+        ..
+    } = cond
+    {
+        if known_true.iter().any(|e| expr_structurally_eq(e, inner)) {
+            return Some(false);
+        }
+        if known_false.iter().any(|e| expr_structurally_eq(e, inner)) {
+            return Some(true);
+        }
+    }
+    for kt in known_true {
+        if let Expr::Unary {
+            op: UnaryOp::Not,
+            expr: inner,
+            ..
+        } = kt
+            && expr_structurally_eq(inner, cond)
+        {
+            return Some(false);
+        }
+        if eq_contradicts(kt, cond) {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn eq_contradicts(a: &Expr, b: &Expr) -> bool {
+    let (Some((a_target, a_const)), Some((b_target, b_const))) =
+        (extract_eq_const(a), extract_eq_const(b))
+    else {
+        return false;
+    };
+    expr_structurally_eq(a_target, b_target) && !expr_structurally_eq(a_const, b_const)
+}
+
+fn extract_eq_const(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    let Expr::Binary {
+        op: BinaryOp::Eq,
+        left,
+        right,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    if is_constant_tag_expr(right) && !is_constant_tag_expr(left) {
+        Some((left, right))
+    } else if is_constant_tag_expr(left) && !is_constant_tag_expr(right) {
+        Some((right, left))
+    } else {
+        None
+    }
+}
+
+fn is_constant_tag_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Int(_, _)
+            | Expr::Bool(_, _)
+            | Expr::Str(_, _)
+            | Expr::EnumConstruct { payload: None, .. }
+    )
+}
+
+fn expr_structurally_eq(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Int(x, _), Expr::Int(y, _)) => x == y,
+        (Expr::Float(x, _), Expr::Float(y, _)) => x.to_bits() == y.to_bits(),
+        (Expr::Bool(x, _), Expr::Bool(y, _)) => x == y,
+        (Expr::Str(x, _), Expr::Str(y, _)) => x == y,
+        (Expr::Var(x, _), Expr::Var(y, _)) => x == y,
+        (
+            Expr::FieldAccess {
+                target: t1,
+                field: f1,
+                ..
+            },
+            Expr::FieldAccess {
+                target: t2,
+                field: f2,
+                ..
+            },
+        ) => f1 == f2 && expr_structurally_eq(t1, t2),
+        (
+            Expr::EnumConstruct {
+                enum_name: e1,
+                variant: v1,
+                payload: p1,
+                ..
+            },
+            Expr::EnumConstruct {
+                enum_name: e2,
+                variant: v2,
+                payload: p2,
+                ..
+            },
+        ) => {
+            e1 == e2
+                && v1 == v2
+                && match (p1, p2) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => expr_structurally_eq(a, b),
+                    _ => false,
+                }
+        }
+        (
+            Expr::Unary {
+                op: o1, expr: e1, ..
+            },
+            Expr::Unary {
+                op: o2, expr: e2, ..
+            },
+        ) => o1 == o2 && expr_structurally_eq(e1, e2),
+        (
+            Expr::Binary {
+                op: o1,
+                left: l1,
+                right: r1,
+                ..
+            },
+            Expr::Binary {
+                op: o2,
+                left: l2,
+                right: r2,
+                ..
+            },
+        ) => o1 == o2 && expr_structurally_eq(l1, l2) && expr_structurally_eq(r1, r2),
+        _ => false,
     }
 }
 
@@ -3160,6 +3706,7 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
             kind,
             tag_span: items[0].span,
             props,
+            states: Vec::new(),
             condition: Some(cond),
             for_loop: None,
             children: vec![then_node, else_node],
@@ -3283,6 +3830,7 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
             kind,
             tag_span: items[0].span,
             props,
+            states: Vec::new(),
             condition: None,
             for_loop: Some(ForLoop {
                 item_name,
@@ -3297,9 +3845,14 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
         });
     }
 
+    let mut states = Vec::new();
     let mut children = Vec::new();
     for child in &items[idx..] {
-        children.push(parse_view_node(source, child)?);
+        if is_view_state_form(child) {
+            states.push(parse_view_state_override(source, child)?);
+        } else {
+            children.push(parse_view_node(source, child)?);
+        }
     }
 
     Ok(ViewNode {
@@ -3308,9 +3861,99 @@ fn parse_view_node(source: &str, expr: &SExpr) -> Result<ViewNode, ParseError> {
         kind,
         tag_span: items[0].span,
         props,
+        states,
         condition: None,
         for_loop: None,
         children,
+        span: expr.span,
+        props_insert_offset,
+    })
+}
+
+fn is_view_state_form(expr: &SExpr) -> bool {
+    expr.as_list()
+        .and_then(|items| items.first())
+        .and_then(SExpr::as_symbol)
+        == Some("when")
+}
+
+fn parse_view_state_override(source: &str, expr: &SExpr) -> Result<ViewStateOverride, ParseError> {
+    let items = expr.as_list().ok_or_else(|| {
+        ParseError::ast(
+            source,
+            "state override must be a list (when :<name> <cond> :prop value ...)",
+            expr.span,
+        )
+    })?;
+    if items.len() < 3 || items[0].as_symbol() != Some("when") {
+        return Err(ParseError::ast(
+            source,
+            "state override must have form (when :<name> <cond> :prop value ...)",
+            expr.span,
+        ));
+    }
+    let name_raw = items[1]
+        .as_keyword()
+        .ok_or_else(|| {
+            ParseError::ast(
+                source,
+                "state override name must be a keyword like :on or :active",
+                items[1].span,
+            )
+        })?
+        .trim();
+    let name = name_raw.strip_prefix("state/").unwrap_or(name_raw).to_string();
+    let name_span = items[1].span;
+    let condition = parse_expr(source, &items[2])?;
+    let condition_raw = items[2].span.slice(source).to_string();
+    let mut props = Vec::new();
+    let mut props_insert_offset = items[2].span.end;
+    let mut idx = 3;
+    while idx < items.len() {
+        let prop_name = items[idx].as_keyword().ok_or_else(|| {
+            ParseError::ast(
+                source,
+                "state override property must start with a keyword like :bg",
+                items[idx].span,
+            )
+        })?;
+        if idx + 1 >= items.len() {
+            return Err(ParseError::ast(
+                source,
+                format!("state override property ':{prop_name}' is missing a value"),
+                items[idx].span,
+            ));
+        }
+        if prop_name == "id" {
+            return Err(ParseError::ast(
+                source,
+                "state override cannot redefine ':id'",
+                items[idx].span,
+            ));
+        }
+        let key_span = items[idx].span;
+        let val_sexpr = &items[idx + 1];
+        let val_span = val_sexpr.span;
+        let full_span = Span::new(key_span.start, val_span.end);
+        props_insert_offset = val_span.end;
+        let value = parse_prop_value(source, prop_name, val_sexpr)?;
+        props.push(PropEntry {
+            name: prop_name.to_string(),
+            key_span,
+            value_span: val_span,
+            full_span,
+            value,
+            style_origin: None,
+        });
+        idx += 2;
+    }
+
+    Ok(ViewStateOverride {
+        name,
+        name_span,
+        condition,
+        condition_raw,
+        props,
         span: expr.span,
         props_insert_offset,
     })

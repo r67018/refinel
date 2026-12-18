@@ -1,6 +1,6 @@
 use crate::backend::{
     InspectorPresentation, StudioClientState, display_node_label, editable_node_id,
-    style_target_node_id,
+    state_target_node_id, style_target_node_id,
 };
 use crate::canvas_view::inline_editable_text_prop;
 use crate::chat_panel;
@@ -381,6 +381,13 @@ pub struct InspectorUiState {
     pub trigger_target_drawer_scroll: ScrollHandle,
     /// Selected keyframe index for each node's custom motion timeline.
     pub selected_keyframe: HashMap<String, usize>,
+    /// Selected component state per editable node ID (`None` = 基本 / base state).
+    pub selected_node_state: HashMap<String, Option<String>>,
+    /// Whether the inline add-state drawer is open in the 状態 card.
+    pub state_add_open: bool,
+    /// Whether the condition picker dropdown for the selected component state is open.
+    pub state_condition_menu_open: bool,
+    pub state_condition_drawer_scroll: ScrollHandle,
 }
 
 impl InspectorUiState {
@@ -402,6 +409,10 @@ impl InspectorUiState {
         self.trigger_target_menu_open_key = None;
         self.trigger_target_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.state_add_open = false;
+        self.state_condition_menu_open = false;
+        self.state_condition_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         self.selected_keyframe.clear();
         self.expanded_color_pickers.clear();
         self.hsv_cache.clear();
@@ -411,6 +422,18 @@ impl InspectorUiState {
             return;
         };
         let node_key = editable_node_id(n).to_string();
+        let has_valid_state = self
+            .selected_node_state
+            .get(&node_key)
+            .is_some_and(|st| match st {
+                None => true,
+                Some(name) => n.states.iter().any(|s| s.name == *name),
+            });
+        if !has_valid_state {
+            let initial_state = n.states.iter().find(|s| s.active).map(|s| s.name.clone());
+            self.selected_node_state
+                .insert(node_key.clone(), initial_state);
+        }
         let category = if let Some(prop) = selected_property {
             InspectorCategory::for_prop(&n.kind, prop)
         } else {
@@ -428,6 +451,31 @@ impl InspectorUiState {
         self.active_category = category;
         self.category_by_node.insert(node_key.clone(), category);
         self.selected_node_key = Some(node_key);
+    }
+
+    pub fn active_node_state(&self, node: &RenderNode) -> Option<String> {
+        let node_key = editable_node_id(node);
+        match self.selected_node_state.get(node_key) {
+            Some(Some(name)) if node.states.iter().any(|s| s.name == *name) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn set_node_state(&mut self, node_id: &str, state_name: Option<String>) {
+        self.selected_node_state
+            .insert(node_id.to_string(), state_name);
+        self.state_add_open = false;
+        self.state_condition_menu_open = false;
+        self.state_condition_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.font_menu_open_key = None;
+        self.weight_menu_open_key = None;
+        self.icon_menu_open_key = None;
+        self.style_menu_open_key = None;
+        self.trigger_target_menu_open_key = None;
+        self.expanded_color_pickers.clear();
+        self.hsv_cache.clear();
+        self.color_last_synced_hex.clear();
     }
 
     pub fn set_category(&mut self, category: InspectorCategory) {
@@ -586,6 +634,19 @@ pub struct InspectorCallbacks {
     pub on_start_popover_drag: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut gpui::App)>,
     pub on_select_edit_pane: Rc<dyn Fn(EditPane, &mut Window, &mut gpui::App)>,
     pub on_select_category: Rc<dyn Fn(InspectorCategory, &mut Window, &mut gpui::App)>,
+    pub on_select_node_state: Rc<dyn Fn(String, Option<String>, &mut Window, &mut gpui::App)>,
+    pub on_toggle_state_add: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_toggle_state_condition_menu: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_add_node_state: Rc<
+        dyn Fn(
+            String,
+            String,
+            refinel_core::document::ExprSpec,
+            &mut Window,
+            &mut gpui::App,
+        ),
+    >,
+    pub on_remove_node_state: Rc<dyn Fn(String, String, &mut Window, &mut gpui::App)>,
     pub on_edit_style: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_select_style: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_select_theme_color_mode: Rc<dyn Fn(bool, &mut Window, &mut gpui::App)>,
@@ -633,6 +694,8 @@ pub struct InspectorInputs<'a> {
     pub style_search_query: &'a str,
     pub trigger_target_search_input: &'a Entity<StudioTextInput>,
     pub trigger_target_search_query: &'a str,
+    pub state_name_input: &'a Entity<StudioTextInput>,
+    pub state_name_draft: &'a str,
 }
 
 /// Renders the full Inspector body inside either the draggable floating Popover (`336px`)
@@ -788,7 +851,33 @@ pub fn render_inspector(
             .into_any_element();
     };
 
-    let has_style_binding = node
+    let selected_state = ui_state.active_node_state(node);
+    let (edit_node, state_overridden_props) =
+        resolve_editing_node(node, selected_state.as_deref());
+
+    if !matches!(node.kind.as_str(), "if" | "for") {
+        root = root.child(
+            div()
+                .w_full()
+                .px(px(12.0))
+                .pt(px(2.0))
+                .pb(px(6.0))
+                .flex_shrink_0()
+                .child(render_component_state_card(
+                    node,
+                    selected_state.as_deref(),
+                    client,
+                    ui_state,
+                    theme,
+                    card_outer_w,
+                    card_inner_w,
+                    inputs,
+                    callbacks,
+                )),
+        );
+    }
+
+    let has_style_binding = edit_node
         .props
         .iter()
         .any(|prop| prop.name == "style" && matches!(prop.value, ResolvedPropValue::String { .. }));
@@ -803,7 +892,7 @@ pub fn render_inspector(
                 .pb(px(6.0))
                 .flex_shrink_0()
                 .child(render_style_picker_card(
-                    node,
+                    &edit_node,
                     &snapshot.tokens.styles,
                     ui_state,
                     theme,
@@ -843,7 +932,8 @@ pub fn render_inspector(
         .gap(px(10.0));
 
     // Layout axis toggle card (`縦並び` / `横並び`) inside `レイアウト` on `vstack`/`hstack`
-    if active_category == InspectorCategory::Layout
+    if selected_state.is_none()
+        && active_category == InspectorCategory::Layout
         && (node.kind == "vstack" || node.kind == "hstack")
     {
         cards_inner = cards_inner.child(render_stack_axis_card(
@@ -858,7 +948,7 @@ pub fn render_inspector(
 
     if active_category == InspectorCategory::Motion {
         cards_inner = cards_inner.child(render_motion_editor(
-            node,
+            &edit_node,
             client,
             ui_state,
             theme,
@@ -872,9 +962,10 @@ pub fn render_inspector(
         ));
     } else {
         let is_root = client.is_root_node(&node.id);
-        let slots = category_prop_slots_for_node(node, active_category, is_root);
+        let slots = category_prop_slots_for_node(&edit_node, active_category, is_root);
         if slots.is_empty()
-            && !(active_category == InspectorCategory::Layout
+            && !(selected_state.is_none()
+                && active_category == InspectorCategory::Layout
                 && (node.kind == "vstack" || node.kind == "hstack"))
         {
             cards_inner = cards_inner.child(inspector_card(theme, card_outer_w, false, |d| {
@@ -889,8 +980,9 @@ pub fn render_inspector(
             for slot in &slots {
                 let focused = client.selected_property.as_deref() == Some(slot.name.as_str());
                 cards_inner = cards_inner.child(render_property_card(
-                    node,
+                    &edit_node,
                     slot,
+                    state_overridden_props.as_ref(),
                     &snapshot.tokens,
                     client,
                     ui_state,
@@ -1488,6 +1580,729 @@ fn render_style_option_row(
     row.into_any_element()
 }
 
+/// Builds the virtual `RenderNode` edited by property cards when either the base
+/// component (`None`) or a specific component state (`Some(state_name)`) is selected.
+pub fn resolve_editing_node(
+    node: &RenderNode,
+    selected_state: Option<&str>,
+) -> (RenderNode, Option<HashSet<String>>) {
+    let base_props: &[ResolvedProp] = if node.base_props.is_empty() {
+        &node.props
+    } else {
+        &node.base_props
+    };
+    let Some(state_name) = selected_state else {
+        return (
+            RenderNode {
+                id: node.id.clone(),
+                source_id: node.source_id.clone(),
+                kind: node.kind.clone(),
+                props: base_props.to_vec(),
+                base_props: Vec::new(),
+                states: Vec::new(),
+                active_branch: node.active_branch,
+                children: Vec::new(),
+            },
+            None,
+        );
+    };
+    let Some(state_entry) = node.states.iter().find(|s| s.name == state_name) else {
+        return (
+            RenderNode {
+                id: node.id.clone(),
+                source_id: node.source_id.clone(),
+                kind: node.kind.clone(),
+                props: base_props.to_vec(),
+                base_props: Vec::new(),
+                states: Vec::new(),
+                active_branch: node.active_branch,
+                children: Vec::new(),
+            },
+            None,
+        );
+    };
+
+    let mut merged = base_props.to_vec();
+    let mut overridden = HashSet::new();
+    for sp in &state_entry.props {
+        if !prop_is_inherited_style(sp) {
+            overridden.insert(sp.name.clone());
+        }
+        if let Some(existing) = merged.iter_mut().find(|p| p.name == sp.name) {
+            *existing = sp.clone();
+        } else {
+            merged.push(sp.clone());
+        }
+    }
+
+    (
+        RenderNode {
+            id: state_target_node_id(editable_node_id(node), state_name),
+            source_id: None,
+            kind: node.kind.clone(),
+            props: merged,
+            base_props: Vec::new(),
+            states: Vec::new(),
+            active_branch: None,
+            children: Vec::new(),
+        },
+        Some(overridden),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateConditionChoice {
+    pub label: String,
+    pub expr: refinel_core::document::ExprSpec,
+    pub canonical_source: String,
+}
+
+fn find_enclosing_for_record_bool_fields(
+    app: &refinel_core::App,
+    screen: &refinel_core::ast::Screen,
+    target_node_id: &str,
+) -> Vec<(String, String)> {
+    fn visit(
+        app: &refinel_core::App,
+        screen: &refinel_core::ast::Screen,
+        node: &refinel_core::ast::ViewNode,
+        target_node_id: &str,
+        loops: &mut Vec<(String, String)>,
+        out: &mut Vec<(String, String)>,
+    ) -> bool {
+        let mut pushed = false;
+        if node.kind == refinel_core::ast::ViewKind::For
+            && let Some(fl) = &node.for_loop
+            && let refinel_core::ast::Expr::Var(list_var, _) = &fl.items
+            && let Some(state_decl) = screen.states.iter().find(|s| s.name == *list_var)
+            && let refinel_core::ast::ValueType::List(elem_ty) = &state_decl.ty
+            && let refinel_core::ast::ValueType::Named(rec_name) = elem_ty.as_ref()
+            && app.find_record(rec_name).is_some()
+        {
+            loops.push((fl.item_name.clone(), rec_name.clone()));
+            pushed = true;
+        }
+        if node.id.as_deref() == Some(target_node_id) {
+            for (item_var, rec_name) in loops.iter() {
+                if let Some(rec) = app.find_record(rec_name) {
+                    for field in &rec.fields {
+                        if field.ty == refinel_core::ast::ValueType::Bool {
+                            out.push((item_var.clone(), field.name.clone()));
+                        }
+                    }
+                }
+            }
+            if pushed {
+                loops.pop();
+            }
+            return true;
+        }
+        for child in &node.children {
+            if visit(app, screen, child, target_node_id, loops, out) {
+                if pushed {
+                    loops.pop();
+                }
+                return true;
+            }
+        }
+        if pushed {
+            loops.pop();
+        }
+        false
+    }
+    let mut loops = Vec::new();
+    let mut out = Vec::new();
+    visit(app, screen, &screen.view, target_node_id, &mut loops, &mut out);
+    out
+}
+
+pub fn collect_state_condition_choices(
+    client: &StudioClientState,
+    node_id: &str,
+) -> Vec<StateConditionChoice> {
+    use refinel_core::ast::ValueType;
+    use refinel_core::document::ExprSpec;
+
+    let mut choices = Vec::new();
+    if let Ok(app) = refinel_core::parse_app(&client.source_code) {
+        let active_screen_name = client.snapshot.as_ref().map(|s| s.screen.as_str());
+        let screen = active_screen_name
+            .and_then(|name| app.screens.iter().find(|s| s.name == name))
+            .or_else(|| app.screens.first());
+        if let Some(screen) = screen {
+            for (item_var, field) in find_enclosing_for_record_bool_fields(&app, screen, node_id) {
+                let field_expr = ExprSpec::Field {
+                    target: Box::new(ExprSpec::Var(item_var.clone())),
+                    field: field.clone(),
+                };
+                if let Ok(src) = refinel_core::printer::render_expr(&field_expr) {
+                    choices.push(StateConditionChoice {
+                        label: format!("{field} がオン"),
+                        expr: field_expr.clone(),
+                        canonical_source: src,
+                    });
+                }
+                let not_expr = ExprSpec::Unary {
+                    op: "not".to_string(),
+                    expr: Box::new(field_expr),
+                };
+                if let Ok(src) = refinel_core::printer::render_expr(&not_expr) {
+                    choices.push(StateConditionChoice {
+                        label: format!("{field} がオフ"),
+                        expr: not_expr,
+                        canonical_source: src,
+                    });
+                }
+            }
+            for state in &screen.states {
+                match &state.ty {
+                    ValueType::Bool => {
+                        let on_expr = ExprSpec::Var(state.name.clone());
+                        choices.push(StateConditionChoice {
+                            label: format!("{} がオン", state.name),
+                            expr: on_expr.clone(),
+                            canonical_source: state.name.clone(),
+                        });
+                        let off_expr = ExprSpec::Unary {
+                            op: "not".to_string(),
+                            expr: Box::new(on_expr),
+                        };
+                        choices.push(StateConditionChoice {
+                            label: format!("{} がオフ", state.name),
+                            expr: off_expr,
+                            canonical_source: format!("(not {})", state.name),
+                        });
+                    }
+                    ValueType::Named(enum_name) => {
+                        if let Some(en) = app.find_enum(enum_name) {
+                            for variant in &en.variants {
+                                if variant.payload.is_none() {
+                                    let expr = ExprSpec::Binary {
+                                        op: "=".to_string(),
+                                        left: Box::new(ExprSpec::Var(state.name.clone())),
+                                        right: Box::new(ExprSpec::EnumVariant {
+                                            enum_name: en.name.clone(),
+                                            variant: variant.name.clone(),
+                                            payload: None,
+                                        }),
+                                    };
+                                    choices.push(StateConditionChoice {
+                                        label: format!("{} が {}", state.name, variant.name),
+                                        expr,
+                                        canonical_source: format!(
+                                            "(= {} {}/{})",
+                                            state.name, en.name, variant.name
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    choices.push(StateConditionChoice {
+        label: "条件未設定".to_string(),
+        expr: ExprSpec::Bool(false),
+        canonical_source: "false".to_string(),
+    });
+    choices
+}
+
+pub fn format_condition_label(
+    condition_source: &str,
+    choices: &[StateConditionChoice],
+) -> String {
+    let trimmed = condition_source.trim();
+    if let Some(found) = choices
+        .iter()
+        .find(|choice| choice.canonical_source == trimmed)
+    {
+        return found.label.clone();
+    }
+    match trimmed {
+        "false" => "条件未設定".to_string(),
+        "true" => "常にオン".to_string(),
+        _ => "条件設定済み".to_string(),
+    }
+}
+
+pub fn pick_default_condition_for_state(
+    state_name: &str,
+    existing_sources: &[String],
+    choices: &[StateConditionChoice],
+) -> refinel_core::document::ExprSpec {
+    let lower = state_name.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "off" | "inactive" | "open")
+        && let Some(off) = choices
+            .iter()
+            .find(|c| c.canonical_source.starts_with("(not "))
+    {
+        return off.expr.clone();
+    }
+    if let Some(unused) = choices.iter().find(|c| {
+        c.canonical_source != "false"
+            && !existing_sources
+                .iter()
+                .any(|src| src.trim() == c.canonical_source)
+    }) {
+        return unused.expr.clone();
+    }
+    choices
+        .first()
+        .map(|c| c.expr.clone())
+        .unwrap_or(refinel_core::document::ExprSpec::Bool(false))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_component_state_card(
+    node: &RenderNode,
+    selected_state: Option<&str>,
+    client: &StudioClientState,
+    ui_state: &mut InspectorUiState,
+    theme: &ResolvedTheme,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let edit_id = editable_node_id(node).to_string();
+    let choices = collect_state_condition_choices(client, &edit_id);
+    let existing_sources: Vec<String> = node
+        .states
+        .iter()
+        .map(|s| s.condition_source.clone())
+        .collect();
+
+    inspector_card(theme, card_outer_w, false, |mut card| {
+        // Header: 状態 + optional delete button + add (+) button
+        let mut actions_row = div().flex().flex_row().items_center().gap(px(4.0));
+        if let Some(state_name) = selected_state {
+            let on_remove = Rc::clone(&callbacks.on_remove_node_state);
+            let nid = edit_id.clone();
+            let sname = state_name.to_string();
+            actions_row = actions_row.child(widgets::icon_circle_button(
+                format!("state_remove:{}:{state_name}", node.id),
+                Icon::Trash,
+                24.0,
+                false,
+                true,
+                theme,
+                move |window, cx| {
+                    on_remove(nid.clone(), sname.clone(), window, cx);
+                },
+            ));
+        }
+        let on_toggle_add = Rc::clone(&callbacks.on_toggle_state_add);
+        actions_row = actions_row.child(widgets::icon_circle_button(
+            format!("state_add_toggle:{}", node.id),
+            Icon::Plus,
+            24.0,
+            ui_state.state_add_open,
+            true,
+            theme,
+            move |window, cx| {
+                on_toggle_add(window, cx);
+            },
+        ));
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .min_h(px(24.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(if !node.states.is_empty() {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if !node.states.is_empty() {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    })
+                    .child("状態"),
+            )
+            .child(actions_row);
+        card = card.child(header);
+
+        // State pills row: 基本 + defined component states
+        let mut pills = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0))
+            .w_full();
+
+        let base_selected = selected_state.is_none();
+        let on_select_base = Rc::clone(&callbacks.on_select_node_state);
+        let base_nid = edit_id.clone();
+        let hover_bg = theme.control_hover;
+        let mut base_pill = div()
+            .id(SharedString::from(format!("state_pill:{}:base", node.id)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .h(px(26.0))
+            .px(px(10.0))
+            .rounded(px(8.0))
+            .bg(if base_selected {
+                theme.accent
+            } else {
+                theme.control_fill
+            })
+            .text_size(px(11.5))
+            .font_weight(if base_selected {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if base_selected {
+                theme.on_accent
+            } else {
+                theme.text_primary
+            })
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_select_base(base_nid.clone(), None, window, cx);
+            })
+            .child("基本");
+        if !base_selected {
+            base_pill = base_pill.hover(move |s| s.bg(hover_bg));
+        }
+        pills = pills.child(base_pill);
+
+        for st in &node.states {
+            let is_sel = selected_state == Some(st.name.as_str());
+            let on_select = Rc::clone(&callbacks.on_select_node_state);
+            let nid = edit_id.clone();
+            let sname = st.name.clone();
+            let mut pill = div()
+                .id(SharedString::from(format!(
+                    "state_pill:{}:{}",
+                    node.id, st.name
+                )))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded(px(8.0))
+                .bg(if is_sel {
+                    theme.accent
+                } else {
+                    theme.control_fill
+                })
+                .text_size(px(11.5))
+                .font_weight(if is_sel {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if is_sel {
+                    theme.on_accent
+                } else {
+                    theme.text_primary
+                })
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_select(nid.clone(), Some(sname.clone()), window, cx);
+                });
+            if !is_sel {
+                pill = pill.hover(move |s| s.bg(hover_bg));
+            }
+            if st.active {
+                pill = pill.child(
+                    div()
+                        .w(px(5.0))
+                        .h(px(5.0))
+                        .rounded_full()
+                        .bg(if is_sel {
+                            theme.on_accent
+                        } else {
+                            theme.accent
+                        }),
+                );
+            }
+            pill = pill.child(st.name.clone());
+            pills = pills.child(pill);
+        }
+        card = card.child(pills);
+
+        // Inline Add State drawer (borderless recessed block)
+        if ui_state.state_add_open {
+            let mut add_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .w_full()
+                .p(px(8.0))
+                .rounded(px(10.0))
+                .bg(theme.recessed_fill);
+
+            let presets = ["on", "off", "active", "disabled"];
+            let available_presets: Vec<&str> = presets
+                .into_iter()
+                .filter(|name| !node.states.iter().any(|s| s.name == *name))
+                .collect();
+            if !available_presets.is_empty() {
+                let mut preset_row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0))
+                    .w_full();
+                for preset in available_presets {
+                    let on_add = Rc::clone(&callbacks.on_add_node_state);
+                    let nid = edit_id.clone();
+                    let pname = preset.to_string();
+                    let default_cond =
+                        pick_default_condition_for_state(preset, &existing_sources, &choices);
+                    let chip_bg = theme.card_surface;
+                    let chip_hover = theme.control_hover;
+                    preset_row = preset_row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "state_preset:{}:{preset}",
+                                node.id
+                            )))
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .rounded(px(7.0))
+                            .bg(chip_bg)
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(chip_hover))
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_add(
+                                    nid.clone(),
+                                    pname.clone(),
+                                    default_cond.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .child(preset),
+                    );
+                }
+                add_box = add_box.child(preset_row);
+            }
+
+            let draft_clean = inputs.state_name_draft.trim().trim_start_matches(':');
+            let can_submit = !draft_clean.is_empty()
+                && !draft_clean.contains('/')
+                && !draft_clean.chars().any(char::is_whitespace)
+                && !node.states.iter().any(|s| s.name == draft_clean);
+            let on_add_custom = Rc::clone(&callbacks.on_add_node_state);
+            let nid_custom = edit_id.clone();
+            let custom_name = draft_clean.to_string();
+            let custom_cond =
+                pick_default_condition_for_state(draft_clean, &existing_sources, &choices);
+            let mut add_btn = div()
+                .id(SharedString::from(format!("state_add_confirm:{}", node.id)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded(px(8.0))
+                .bg(if can_submit {
+                    theme.accent
+                } else {
+                    theme.control_disabled
+                })
+                .child(lucide_icon(
+                    Icon::Plus,
+                    13.0,
+                    if can_submit {
+                        theme.on_accent
+                    } else {
+                        theme.text_tertiary
+                    },
+                ));
+            if can_submit {
+                let accent_hover = theme.accent_hover;
+                add_btn = add_btn
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(accent_hover))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_add_custom(
+                            nid_custom.clone(),
+                            custom_name.clone(),
+                            custom_cond.clone(),
+                            window,
+                            cx,
+                        );
+                    });
+            }
+
+            add_box = add_box.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(28.0))
+                            .rounded(px(8.0))
+                            .bg(theme.card_surface)
+                            .flex()
+                            .items_center()
+                            .child(inputs.state_name_input.clone()),
+                    )
+                    .child(add_btn),
+            );
+            card = card.child(add_box);
+        }
+
+        // Condition selector row when editing a specific state
+        if let Some(state_name) = selected_state
+            && let Some(active_st) = node.states.iter().find(|s| s.name == state_name)
+        {
+            let cond_label = format_condition_label(&active_st.condition_source, &choices);
+            let on_toggle_cond = Rc::clone(&callbacks.on_toggle_state_condition_menu);
+            let cond_hover = theme.control_hover;
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .flex_shrink_0()
+                            .child("条件"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "state_cond_trigger:{}:{state_name}",
+                                node.id
+                            )))
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(28.0))
+                            .px(px(9.0))
+                            .rounded(px(8.0))
+                            .bg(theme.recessed_fill)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(cond_hover))
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_toggle_cond(window, cx);
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_primary)
+                                    .child(cond_label),
+                            )
+                            .child(lucide_icon(Icon::ChevronUpDown, 13.0, theme.text_tertiary)),
+                    ),
+            );
+
+            if ui_state.state_condition_menu_open {
+                let row_w = (card_inner_w - 12.0).max(120.0);
+                let mut list = div()
+                    .id(SharedString::from(format!(
+                        "state_cond_drawer:{}:{state_name}",
+                        node.id
+                    )))
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .gap(px(3.0))
+                    .w_full()
+                    .max_h(px(150.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&ui_state.state_condition_drawer_scroll)
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+
+                for (idx, choice) in choices.iter().enumerate() {
+                    let selected = active_st.condition_source.trim() == choice.canonical_source;
+                    let on_commit = Rc::clone(&callbacks.on_commit_ops);
+                    let on_close = Rc::clone(&callbacks.on_toggle_state_condition_menu);
+                    let nid = edit_id.clone();
+                    let sname = state_name.to_string();
+                    let expr = choice.expr.clone();
+                    list = list.child(render_style_option_row(
+                        format!("state_cond_pick:{}:{state_name}:{idx}", node.id),
+                        choice.label.clone(),
+                        selected,
+                        theme,
+                        row_w,
+                        move |window, cx| {
+                            if !selected {
+                                on_commit(
+                                    vec![RewriteOp::SetNodeStateCondition {
+                                        node_id: nid.clone(),
+                                        state_name: sname.clone(),
+                                        when: expr.clone(),
+                                    }],
+                                    window,
+                                    cx,
+                                );
+                            }
+                            on_close(window, cx);
+                        },
+                    ));
+                }
+
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .p(px(5.0))
+                        .rounded(px(10.0))
+                        .bg(theme.recessed_fill)
+                        .child(list),
+                );
+            }
+        }
+
+        card
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_style_picker_card(
     node: &RenderNode,
@@ -1755,6 +2570,7 @@ fn prop_is_inherited_style(prop: &ResolvedProp) -> bool {
 fn render_property_card(
     node: &RenderNode,
     slot: &PropertySlot,
+    state_overridden_props: Option<&HashSet<String>>,
     tokens: &TokensSnapshot,
     client: &StudioClientState,
     ui_state: &mut InspectorUiState,
@@ -1773,8 +2589,14 @@ fn render_property_card(
         .as_ref()
         .is_some_and(prop_is_inherited_style);
     let has_live_override = live_override_value(client, node, &slot.name).is_some();
-    let is_local_set = slot.prop.is_some() && !inherited_style;
-    let is_set_or_live = slot.prop.is_some() || has_live_override;
+    let is_local_set = match state_overridden_props {
+        Some(overridden) => overridden.contains(&slot.name),
+        None => slot.prop.is_some() && !inherited_style,
+    };
+    let is_set_or_live = match state_overridden_props {
+        Some(overridden) => overridden.contains(&slot.name) || has_live_override,
+        None => slot.prop.is_some() || has_live_override,
+    };
     let effective = effective_slot_value(client, node, slot, preview_is_dark);
 
     inspector_card(theme, card_outer_w, focused, |mut card| {
@@ -1803,7 +2625,9 @@ fn render_property_card(
                     .child(prop_display_title(&node.kind, &slot.name).to_string()),
             );
 
-        if is_local_set && can_remove_prop(&node.kind, &slot.name) {
+        if is_local_set
+            && (state_overridden_props.is_some() || can_remove_prop(&node.kind, &slot.name))
+        {
             let on_commit = Rc::clone(&callbacks.on_commit_ops);
             let nid = editable_node_id(node).to_string();
             let pname = slot.name.clone();
@@ -5339,6 +6163,8 @@ fn render_style_editor(
         source_id: None,
         kind: "box".to_string(),
         props: Vec::new(),
+        base_props: Vec::new(),
+        states: Vec::new(),
         active_branch: None,
         children: Vec::new(),
     };
@@ -6307,16 +7133,19 @@ pub fn collect_inspector_input_specs(
         }
         EditPane::Element => {}
     }
-    let Some(node) = client.selected_node() else {
+    let Some(raw_node) = client.selected_node() else {
         return specs;
     };
+    let selected_state = ui_state.active_node_state(raw_node);
+    let (edit_node, _) = resolve_editing_node(raw_node, selected_state.as_deref());
+    let node = &edit_node;
 
     let active_cat = ui_state.active_category.resolve_for_kind(&node.kind);
     if active_cat == InspectorCategory::Motion {
         collect_motion_input_specs(client, node, ui_state, &mut specs);
         return specs;
     }
-    let is_root = client.is_root_node(&node.id);
+    let is_root = client.is_root_node(&raw_node.id);
     for slot in category_prop_slots_for_node(node, active_cat, is_root) {
         let has_live = live_override_value(client, node, &slot.name).is_some();
         let is_set_or_live = slot.prop.is_some() || has_live;
@@ -7013,6 +7842,8 @@ mod tests {
             source_id: None,
             kind: kind.to_string(),
             props,
+            base_props: Vec::new(),
+            states: Vec::new(),
             active_branch: None,
             children: Vec::new(),
         }
@@ -7491,6 +8322,8 @@ mod tests {
             source_id: Some("task_row".to_string()),
             kind: "hstack".to_string(),
             props: Vec::new(),
+            base_props: Vec::new(),
+            states: Vec::new(),
             active_branch: None,
             children: Vec::new(),
         };
@@ -7499,6 +8332,8 @@ mod tests {
             source_id: None,
             kind: "for".to_string(),
             props: Vec::new(),
+            base_props: Vec::new(),
+            states: Vec::new(),
             active_branch: None,
             children: vec![row],
         };
@@ -7521,6 +8356,8 @@ mod tests {
             source_id: Some("task_row".to_string()),
             kind: "hstack".to_string(),
             props: Vec::new(),
+            base_props: Vec::new(),
+            states: Vec::new(),
             active_branch: None,
             children: Vec::new(),
         };
@@ -7529,6 +8366,8 @@ mod tests {
             source_id: Some("task_row".to_string()),
             kind: "hstack".to_string(),
             props: Vec::new(),
+            base_props: Vec::new(),
+            states: Vec::new(),
             active_branch: None,
             children: Vec::new(),
         };
@@ -7537,12 +8376,16 @@ mod tests {
             source_id: None,
             kind: "vstack".to_string(),
             props: Vec::new(),
+            base_props: Vec::new(),
+            states: Vec::new(),
             active_branch: None,
             children: vec![RenderNode {
                 id: "task_list".to_string(),
                 source_id: None,
                 kind: "for".to_string(),
                 props: Vec::new(),
+                base_props: Vec::new(),
+                states: Vec::new(),
                 active_branch: None,
                 children: vec![row1, row2],
             }],
@@ -7596,6 +8439,8 @@ mod tests {
                     source: "388".to_string(),
                 },
             }],
+            base_props: Vec::new(),
+            states: Vec::new(),
             active_branch: None,
             children: Vec::new(),
         };
@@ -7619,6 +8464,8 @@ mod tests {
                     },
                 },
             ],
+            base_props: Vec::new(),
+            states: Vec::new(),
             active_branch: None,
             children: vec![child_box],
         };
@@ -8324,6 +9171,8 @@ mod tests {
                 })
                 .collect(),
             active_branch: None,
+            base_props: Vec::new(),
+            states: Vec::new(),
             children,
         }
     }
@@ -8489,6 +9338,84 @@ mod tests {
         assert!(
             motion_trigger_event_selection_ops("card", Some("submit"), None, &sources[..2], true)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn component_state_condition_choices_and_editing_node_hide_raw_dsl() {
+        let src = r##"(app StateUiTest
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#E2E8F0" :dark "#1E293B")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A"))
+  (enum Filter All Active)
+  (screen Home
+    (state active :bool false)
+    (state filter Filter Filter/All)
+    (view
+      (vstack :id "root" :bg :color/bg
+        (button :id "toggle_btn" :label "Off" :bg :color/surface :color :color/text :radius 12
+          (when :on active
+            :label "On"
+            :bg :color/primary
+            :color :color/on-accent))))))
+"##;
+        let app = refinel_core::parse_app(src).expect("parse");
+        let runtime = refinel_core::Runtime::new(app).expect("runtime");
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client.apply_server_message(refinel_server::ServerMessage::Snapshot {
+            snapshot: runtime.snapshot(),
+            source: src.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+
+        let choices = collect_state_condition_choices(&client, "toggle_btn");
+        assert!(choices.iter().any(|c| c.label == "active がオン"));
+        assert!(choices.iter().any(|c| c.label == "active がオフ"));
+        assert!(choices.iter().any(|c| c.label == "filter が All"));
+        assert!(choices.iter().any(|c| c.label == "filter が Active"));
+        assert!(choices.iter().any(|c| c.label == "条件未設定"));
+        // Zero Lisp/S-expr syntax leaks into user-facing labels
+        for choice in &choices {
+            assert!(!choice.label.contains('(') && !choice.label.contains(')'));
+        }
+        assert_eq!(format_condition_label("active", &choices), "active がオン");
+        assert_eq!(
+            format_condition_label("(= filter Filter/All)", &choices),
+            "filter が All"
+        );
+        assert_eq!(format_condition_label("false", &choices), "条件未設定");
+        assert_eq!(
+            format_condition_label("(and active (= filter Filter/All))", &choices),
+            "条件設定済み"
+        );
+
+        let tree = client.snapshot.as_ref().unwrap().tree.clone();
+        let btn = tree.find_by_id("toggle_btn").expect("toggle_btn");
+
+        let (base_edit, base_overridden) = resolve_editing_node(btn, None);
+        assert_eq!(base_edit.id, "toggle_btn");
+        assert!(base_overridden.is_none());
+        assert_eq!(
+            base_edit.props.iter().find(|p| p.name == "label").map(|p| &p.value),
+            Some(&ResolvedPropValue::String {
+                value: "Off".to_string()
+            })
+        );
+
+        let (on_edit, on_overridden) = resolve_editing_node(btn, Some("on"));
+        assert_eq!(on_edit.id, "@state/toggle_btn/on");
+        let overridden = on_overridden.expect("overridden set");
+        assert!(overridden.contains("label"));
+        assert!(overridden.contains("bg"));
+        assert!(overridden.contains("color"));
+        assert!(!overridden.contains("radius"));
+        assert_eq!(
+            on_edit.props.iter().find(|p| p.name == "radius").map(|p| &p.value),
+            Some(&ResolvedPropValue::Number { value: 12.0 })
         );
     }
 

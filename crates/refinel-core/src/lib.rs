@@ -19,10 +19,11 @@ pub use animation::{
 pub use ast::{
     AlignAnchor, App, AxisAlign, BUILTIN_PURE_FUNCTIONS, EnumDecl, EnumVariant, FnDecl, FnParam,
     ForLoop, FunctionScope, ParseError, RecordDecl, RecordField, TextWrap, TickDecl,
-    collect_animation_trigger_targets, is_builtin_pure_fn, parse_animation_trigger_keyword,
-    parse_app, screen_has_animation_trigger, view_has_animation_trigger,
-    view_has_animation_trigger_event,
+    ViewStateOverride, collect_animation_trigger_targets, is_builtin_pure_fn,
+    parse_animation_trigger_keyword, parse_app, screen_has_animation_trigger,
+    strip_state_branch_suffix, view_has_animation_trigger, view_has_animation_trigger_event,
 };
+pub use document::NodeStateSpec;
 pub use icons::{
     IconEntry, IconShape, canonical_icon_name, expand_icon_path, is_known_icon, known_icons,
     lookup_icon, normalize_icon_name, search_icons,
@@ -30,10 +31,10 @@ pub use icons::{
 pub use rewrite::{RewriteError, RewriteOp, apply_and_verify, apply_rewrites};
 pub use runtime::{
     CapabilityCallRecord, CapabilityHost, ColorPair, ColorTokenSnapshot, MockCapabilityHost,
-    NodePatch, NumberTokenSnapshot, PropProvenance, RenderDiff, RenderNode, ResolvedProp,
-    ResolvedPropValue, Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue, TokensSnapshot,
-    compute_token_usage_counts, eval_pure_function, http_invalid_url_result, http_ok_result,
-    http_request_failed_result,
+    NodePatch, NumberTokenSnapshot, PropProvenance, RenderDiff, RenderNode, RenderNodeState,
+    ResolvedProp, ResolvedPropValue, Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue,
+    TokensSnapshot, compute_token_usage_counts, eval_pure_function, http_invalid_url_result,
+    http_ok_result, http_request_failed_result,
 };
 pub use sexpr::{SExpr, SExprKind, parse_sexpr};
 pub use shadow::{

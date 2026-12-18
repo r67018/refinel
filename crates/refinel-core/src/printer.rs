@@ -2,9 +2,9 @@
 
 use crate::ast::{LiteralValue, TokenCategory, ViewKind};
 use crate::document::{
-    ActionSpec, BindingSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec, ParamSpec, PatternSpec,
-    PayloadPatternSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec, StmtSpec, StyleSpec,
-    TypeSpec,
+    ActionSpec, BindingSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec, NodeStateSpec, ParamSpec,
+    PatternSpec, PayloadPatternSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec, StmtSpec,
+    StyleSpec, TypeSpec,
 };
 use crate::sexpr::{escape_string, format_number};
 
@@ -610,10 +610,25 @@ fn render_props(
     Ok(out)
 }
 
+pub fn render_node_state(state: &NodeStateSpec) -> Result<String, String> {
+    let name = state
+        .name
+        .trim()
+        .trim_start_matches(':')
+        .trim_start_matches("state/");
+    let name = validate_keyword(name, "state name")?;
+    if name.contains('/') {
+        return Err(format!("state name '{name}' must not contain '/'"));
+    }
+    let cond = render_expr(&state.when)?;
+    let props = render_props(&state.props, false)?;
+    Ok(format!("(when :{name} {cond}{props})"))
+}
+
 pub fn render_node(node: &NodeSpec, indent: usize) -> Result<String, String> {
     let kind = ViewKind::from_tag(&node.kind).ok_or_else(|| {
         format!(
-            "unknown view kind '{}' (allowed: vstack, hstack, box, text, button, text-field, if, for)",
+            "unknown view kind '{}' (allowed: vstack, hstack, zstack, box, text, button, text-field, if, for)",
             node.kind
         )
     })?;
@@ -622,6 +637,12 @@ pub fn render_node(node: &NodeSpec, indent: usize) -> Result<String, String> {
     }
     if kind == ViewKind::If && node.for_loop.is_some() {
         return Err("'if' node cannot have a 'for' object".to_string());
+    }
+    if matches!(kind, ViewKind::If | ViewKind::For) && !node.states.is_empty() {
+        return Err(format!(
+            "'{}' node cannot define component state overrides",
+            node.kind
+        ));
     }
     if !matches!(kind, ViewKind::If | ViewKind::For)
         && (node.condition.is_some() || node.for_loop.is_some())
@@ -680,6 +701,11 @@ pub fn render_node(node: &NodeSpec, indent: usize) -> Result<String, String> {
             Ok(out)
         }
         _ => {
+            for state in &node.states {
+                out.push('\n');
+                out.push_str(&spaces(indent + 2));
+                out.push_str(&render_node_state(state)?);
+            }
             for child in &node.children {
                 out.push('\n');
                 out.push_str(&spaces(indent + 2));

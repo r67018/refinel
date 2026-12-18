@@ -5734,3 +5734,74 @@ async fn dev_session_tick_loop_advances_state_and_respects_pause() {
 
     tick_handle.abort();
 }
+
+#[tokio::test]
+async fn mcp_update_node_manages_component_states_on_same_component() {
+    let session = DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source");
+    let mcp = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+
+    // Attach :on state to existing copy_btn via update_node upsert_state
+    let (is_err, res) = call_mcp_tool(
+        &mcp,
+        1,
+        "update_node",
+        json!({
+            "node_id": "copy_btn",
+            "upsert_state": {
+                "name": "on",
+                "when": { "kind": "var", "name": "copied" },
+                "props": {
+                    "label": "Copied!",
+                    "bg": ":color/text",
+                    "color": ":color/bg"
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(!is_err, "upsert_state failed: {res}");
+
+    // Update a single property in :on state
+    let (is_err, res) = call_mcp_tool(
+        &mcp,
+        2,
+        "update_node",
+        json!({
+            "node_id": "copy_btn",
+            "state": "on",
+            "prop": "label",
+            "value": "Done"
+        }),
+    )
+    .await;
+    assert!(!is_err, "update state prop failed: {res}");
+
+    // Verify get_document exposes states on copy_btn
+    let (is_err, doc_res) = call_mcp_tool(
+        &mcp,
+        3,
+        "get_document",
+        json!({ "node_id": "copy_btn" }),
+    )
+    .await;
+    assert!(!is_err, "get_document failed: {doc_res}");
+    let btn_view = &doc_res["document"]["screens"][0]["view"];
+    assert_eq!(btn_view["id"], json!("copy_btn"));
+    assert_eq!(btn_view["states"][0]["name"], json!("on"));
+    assert_eq!(btn_view["states"][0]["props"]["label"], json!("Done"));
+
+    // Remove the state cleanly
+    let (is_err, res) = call_mcp_tool(
+        &mcp,
+        4,
+        "update_node",
+        json!({
+            "node_id": "copy_btn",
+            "remove_state": "on"
+        }),
+    )
+    .await;
+    assert!(!is_err, "remove_state failed: {res}");
+    let (_, source) = session.snapshot().await;
+    assert!(!source.contains("(when :on"));
+}

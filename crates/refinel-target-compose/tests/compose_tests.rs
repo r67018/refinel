@@ -1021,3 +1021,35 @@ fn compiles_declarative_animation_triggers_in_compose() {
     assert!(screen.contains("__refinelAnimTicks[\"result\"] = (__refinelAnimTicks[\"result\"] ?: 0) + 1"));
     assert!(screen.contains("KeyboardActions(onDone ="));
 }
+
+#[test]
+fn compiles_component_states_on_same_button_in_compose() {
+    let source = r##"
+(app StateToggleCompose
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#E2E8F0" :dark "#1E293B")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (radius :md 14))
+  (screen Home
+    (state active :bool false)
+    (action toggle []
+      (set! active (not active)))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (button :id "toggle_btn" :label "Off" :bg :color/surface :color :color/text
+                :radius :radius/md :on-tap (call toggle)
+          (when :on active
+            :label "On"
+            :bg :color/primary
+            :color :color/on-accent))))))
+"##;
+    let app = parse_app(source).expect("parse compose component state app");
+    let bundle = compile_compose(&app).expect("compile compose component state app");
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(screen.contains("if (active) {"));
+    assert!(screen.contains("\"On\""));
+    assert!(screen.contains("\"Off\""));
+}

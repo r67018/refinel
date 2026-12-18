@@ -6,7 +6,7 @@
 
 use crate::ast::{
     ActionDecl, App, EnumDecl, Expr, FnDecl, Pattern, PayloadPattern, PropValue, RecordDecl,
-    Screen, StateDecl, Stmt, StyleDef, Tokens, ValueType, ViewNode,
+    Screen, StateDecl, Stmt, StyleDef, Tokens, ValueType, ViewNode, ViewStateOverride,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -1801,12 +1801,36 @@ pub struct ForSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeStateSpec {
+    pub name: String,
+    pub when: ExprSpec,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub props: BTreeMap<String, PropValueSpec>,
+}
+
+impl NodeStateSpec {
+    pub fn from_ast(state: &ViewStateOverride) -> Self {
+        NodeStateSpec {
+            name: state.name.clone(),
+            when: ExprSpec::from_ast(&state.condition),
+            props: state
+                .props
+                .iter()
+                .map(|p| (p.name.clone(), PropValueSpec::from_ast(&p.value)))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub kind: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub props: BTreeMap<String, PropValueSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<NodeStateSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<ExprSpec>,
     #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
@@ -1825,6 +1849,7 @@ impl NodeSpec {
                 .iter()
                 .map(|p| (p.name.clone(), PropValueSpec::from_ast(&p.value)))
                 .collect(),
+            states: node.states.iter().map(NodeStateSpec::from_ast).collect(),
             condition: node.condition.as_ref().map(ExprSpec::from_ast),
             for_loop: node.for_loop.as_ref().map(|fl| ForSpec {
                 item: fl.item_name.clone(),

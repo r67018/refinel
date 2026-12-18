@@ -161,8 +161,14 @@ pub struct StudioClientState {
     /// 60fps local preview overrides (sent live to mobile via `PreviewPatch`).
     pub live_node_overrides: BTreeMap<String, BTreeMap<String, ResolvedPropValue>>,
     pub live_style_overrides: BTreeMap<String, BTreeMap<String, ResolvedPropValue>>,
+    pub live_state_overrides: BTreeMap<(String, String), BTreeMap<String, ResolvedPropValue>>,
     pub live_color_token_overrides: BTreeMap<String, ColorPair>,
     pub live_number_token_overrides: BTreeMap<String, f64>,
+
+    /// Active component-state preview while editing in Edit Mode:
+    /// `Some((editable_node_id, Some(state_name)))` previews that state on the canvas;
+    /// `Some((editable_node_id, None))` previews the node's base state (`基本`).
+    pub preview_node_state: Option<(String, Option<String>)>,
 
     /// Transient remote overrides received from mobile devices via `ServerMessage::PreviewPatch`.
     pub remote_preview: PreviewOverlay,
@@ -224,8 +230,10 @@ impl StudioClientState {
             mock_last_copied: None,
             live_node_overrides: BTreeMap::new(),
             live_style_overrides: BTreeMap::new(),
+            live_state_overrides: BTreeMap::new(),
             live_color_token_overrides: BTreeMap::new(),
             live_number_token_overrides: BTreeMap::new(),
+            preview_node_state: None,
             remote_preview: PreviewOverlay::default(),
             style_token_refs: HashMap::new(),
             pending_debounced_commits: HashMap::new(),
@@ -319,6 +327,13 @@ impl StudioClientState {
     /// Resolves any rendered node ID (e.g. `"task_row#1"`) to its editable source template ID
     /// (`"task_row"`), preferring `RenderNode.source_id` when present in the active tree.
     pub fn resolve_editable_node_id(&self, node_id: &str) -> String {
+        if style_target_name(node_id).is_some() {
+            return node_id.to_string();
+        }
+        if let Some((inner_id, state_name)) = parse_state_target_node_id(node_id) {
+            let resolved_inner = self.resolve_editable_node_id(inner_id);
+            return state_target_node_id(&resolved_inner, state_name);
+        }
         if let Some(node) = self
             .snapshot
             .as_ref()
@@ -422,6 +437,79 @@ impl StudioClientState {
             },
             RewriteOp::RemoveNode { node_id } => RewriteOp::RemoveNode {
                 node_id: self.resolve_editable_node_id(&node_id),
+            },
+            RewriteOp::SetNodeStatePropLiteral {
+                node_id,
+                state_name,
+                prop,
+                value,
+            } => RewriteOp::SetNodeStatePropLiteral {
+                node_id: self.resolve_editable_node_id(&node_id),
+                state_name,
+                prop,
+                value,
+            },
+            RewriteOp::SetNodeStatePropToken {
+                node_id,
+                state_name,
+                prop,
+                token_ref,
+            } => RewriteOp::SetNodeStatePropToken {
+                node_id: self.resolve_editable_node_id(&node_id),
+                state_name,
+                prop,
+                token_ref,
+            },
+            RewriteOp::SetNodeStatePropIcon {
+                node_id,
+                state_name,
+                prop,
+                icon_ref,
+            } => RewriteOp::SetNodeStatePropIcon {
+                node_id: self.resolve_editable_node_id(&node_id),
+                state_name,
+                prop,
+                icon_ref,
+            },
+            RewriteOp::SetNodeStatePropValue {
+                node_id,
+                state_name,
+                prop,
+                value,
+            } => RewriteOp::SetNodeStatePropValue {
+                node_id: self.resolve_editable_node_id(&node_id),
+                state_name,
+                prop,
+                value,
+            },
+            RewriteOp::RemoveNodeStateProp {
+                node_id,
+                state_name,
+                prop,
+            } => RewriteOp::RemoveNodeStateProp {
+                node_id: self.resolve_editable_node_id(&node_id),
+                state_name,
+                prop,
+            },
+            RewriteOp::SetNodeStateCondition {
+                node_id,
+                state_name,
+                when,
+            } => RewriteOp::SetNodeStateCondition {
+                node_id: self.resolve_editable_node_id(&node_id),
+                state_name,
+                when,
+            },
+            RewriteOp::UpsertNodeState { node_id, state } => RewriteOp::UpsertNodeState {
+                node_id: self.resolve_editable_node_id(&node_id),
+                state,
+            },
+            RewriteOp::RemoveNodeState {
+                node_id,
+                state_name,
+            } => RewriteOp::RemoveNodeState {
+                node_id: self.resolve_editable_node_id(&node_id),
+                state_name,
             },
             other @ (RewriteOp::UpdateColorToken { .. }
             | RewriteOp::UpdateNumberToken { .. }
@@ -727,6 +815,14 @@ impl StudioClientState {
                 .insert(prop.to_string(), value);
             return;
         }
+        if let Some((inner_id, state_name)) = parse_state_target_node_id(node_id) {
+            let target_id = self.resolve_editable_node_id(inner_id);
+            self.live_state_overrides
+                .entry((target_id, state_name.to_string()))
+                .or_default()
+                .insert(prop.to_string(), value);
+            return;
+        }
         let targets = self.sibling_edit_targets(node_id, prop);
         for target_id in targets {
             self.live_node_overrides
@@ -737,6 +833,17 @@ impl StudioClientState {
     }
 
     pub fn clear_live_node_override(&mut self, node_id: &str, prop: &str) {
+        if let Some((inner_id, state_name)) = parse_state_target_node_id(node_id) {
+            let target_id = self.resolve_editable_node_id(inner_id);
+            let key = (target_id, state_name.to_string());
+            if let Some(props) = self.live_state_overrides.get_mut(&key) {
+                props.remove(prop);
+                if props.is_empty() {
+                    self.live_state_overrides.remove(&key);
+                }
+            }
+            return;
+        }
         let target_id = self.resolve_editable_node_id(node_id);
         if let Some(props) = self.live_node_overrides.get_mut(&target_id) {
             props.remove(prop);
@@ -764,13 +871,29 @@ impl StudioClientState {
     pub fn clear_all_live_overrides(&mut self) {
         self.live_node_overrides.clear();
         self.live_style_overrides.clear();
+        self.live_state_overrides.clear();
         self.live_color_token_overrides.clear();
         self.live_number_token_overrides.clear();
+    }
+
+    pub fn set_preview_node_state(&mut self, node_id: Option<String>, state_name: Option<String>) {
+        self.preview_node_state =
+            node_id.map(|id| (self.resolve_editable_node_id(&id), state_name));
     }
 
     /// Builds a `PreviewOverlay` from current local live overrides for 60fps relay to mobile devices.
     pub fn build_live_preview_overlay(&self) -> PreviewOverlay {
         let mut node_overrides = self.live_node_overrides.clone();
+        if let Some((ref preview_id, Some(ref state_name))) = self.preview_node_state
+            && let Some(overrides) = self
+                .live_state_overrides
+                .get(&(preview_id.clone(), state_name.clone()))
+        {
+            let entry = node_overrides.entry(preview_id.clone()).or_default();
+            for (k, v) in overrides {
+                entry.insert(k.clone(), v.clone());
+            }
+        }
         if let Some(snapshot) = self.snapshot.as_ref() {
             collect_style_preview_overrides(
                 &snapshot.tree,
@@ -840,6 +963,16 @@ impl StudioClientState {
 
     pub fn committed_node_prop(&self, node_id: &str, prop_name: &str) -> Option<&ResolvedProp> {
         let tree = &self.snapshot.as_ref()?.tree;
+        if let Some((inner_id, state_name)) = parse_state_target_node_id(node_id) {
+            let node = tree
+                .find_by_id(inner_id)
+                .or_else(|| find_node_by_source_id(tree, inner_id))?;
+            return node
+                .states
+                .iter()
+                .find(|s| s.name == state_name)
+                .and_then(|s| s.props.iter().find(|p| p.name == prop_name));
+        }
         let node = tree
             .find_by_id(node_id)
             .or_else(|| {
@@ -849,7 +982,12 @@ impl StudioClientState {
                     .filter(|n| editable_node_id(n) == node_id)
             })
             .or_else(|| find_node_by_source_id(tree, node_id))?;
-        node.props.iter().find(|p| p.name == prop_name)
+        let props = if !node.base_props.is_empty() {
+            &node.base_props
+        } else {
+            &node.props
+        };
+        props.iter().find(|p| p.name == prop_name)
     }
 
     pub fn committed_color_token(&self, name: &str) -> Option<ColorPair> {
@@ -940,6 +1078,13 @@ impl StudioClientState {
         source_id: Option<&str>,
         prop_name: &str,
     ) -> Option<&ResolvedPropValue> {
+        if let Some((inner_id, state_name)) = parse_state_target_node_id(node_id) {
+            let target_id = self.resolve_editable_node_id(inner_id);
+            return self
+                .live_state_overrides
+                .get(&(target_id, state_name.to_string()))
+                .and_then(|props| props.get(prop_name));
+        }
         let fallback_id = source_id
             .or_else(|| {
                 self.snapshot
@@ -1076,11 +1221,49 @@ impl StudioClientState {
     }
 
     pub fn effective_props(&self, node: &RenderNode) -> HashMap<String, ResolvedPropValue> {
-        let mut out = HashMap::with_capacity(node.props.len());
-        for prop in &node.props {
-            out.insert(prop.name.clone(), self.effective_value_for_node(node, prop));
-        }
         let template_id = editable_node_id(node);
+        let preview_state = if self.is_edit_mode() {
+            self.preview_node_state
+                .as_ref()
+                .filter(|(preview_id, _)| preview_id == template_id)
+                .map(|(_, state_opt)| state_opt.as_deref())
+        } else {
+            None
+        };
+
+        let mut out = HashMap::with_capacity(node.props.len());
+        if let Some(state_opt) = preview_state
+            && !node.states.is_empty()
+        {
+            let base = if node.base_props.is_empty() {
+                &node.props
+            } else {
+                &node.base_props
+            };
+            for prop in base {
+                out.insert(prop.name.clone(), self.effective_value_for_node(node, prop));
+            }
+            if let Some(state_name) = state_opt {
+                if let Some(st) = node.states.iter().find(|s| s.name == state_name) {
+                    for prop in &st.props {
+                        out.insert(prop.name.clone(), self.resolve_token_or_prop_value(prop));
+                    }
+                }
+                if let Some(overrides) = self
+                    .live_state_overrides
+                    .get(&(template_id.to_string(), state_name.to_string()))
+                {
+                    for (k, v) in overrides {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+                return out;
+            }
+        } else {
+            for prop in &node.props {
+                out.insert(prop.name.clone(), self.effective_value_for_node(node, prop));
+            }
+        }
         if let Some(overrides) = self.remote_preview.node_overrides.get(template_id) {
             for (k, v) in overrides {
                 out.insert(k.clone(), v.clone());
@@ -1350,63 +1533,135 @@ pub fn style_target_name(node_id: &str) -> Option<&str> {
     node_id.strip_prefix("@style/")
 }
 
+pub fn state_target_node_id(node_id: &str, state_name: &str) -> String {
+    format!("@state/{node_id}/{state_name}")
+}
+
+pub fn parse_state_target_node_id(target_id: &str) -> Option<(&str, &str)> {
+    let rest = target_id.strip_prefix("@state/")?;
+    let (node_id, state_name) = rest.split_once('/')?;
+    if node_id.is_empty() || state_name.is_empty() {
+        return None;
+    }
+    Some((node_id, state_name))
+}
+
 fn translate_style_target_op(op: RewriteOp) -> RewriteOp {
     match op {
         RewriteOp::SetNodePropLiteral {
             node_id,
             prop,
             value,
-        } => match style_target_name(&node_id) {
-            Some(style_name) => RewriteOp::SetStylePropLiteral {
-                style_name: style_name.to_string(),
-                prop,
-                value,
-            },
-            None => RewriteOp::SetNodePropLiteral {
-                node_id,
-                prop,
-                value,
-            },
-        },
+        } => {
+            if let Some(style_name) = style_target_name(&node_id) {
+                RewriteOp::SetStylePropLiteral {
+                    style_name: style_name.to_string(),
+                    prop,
+                    value,
+                }
+            } else if let Some((inner_id, state_name)) = parse_state_target_node_id(&node_id) {
+                RewriteOp::SetNodeStatePropLiteral {
+                    node_id: inner_id.to_string(),
+                    state_name: state_name.to_string(),
+                    prop,
+                    value,
+                }
+            } else {
+                RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop,
+                    value,
+                }
+            }
+        }
         RewriteOp::SetNodePropToken {
             node_id,
             prop,
             token_ref,
-        } => match style_target_name(&node_id) {
-            Some(style_name) => RewriteOp::SetStylePropToken {
-                style_name: style_name.to_string(),
-                prop,
-                token_ref,
-            },
-            None => RewriteOp::SetNodePropToken {
-                node_id,
-                prop,
-                token_ref,
-            },
-        },
+        } => {
+            if let Some(style_name) = style_target_name(&node_id) {
+                RewriteOp::SetStylePropToken {
+                    style_name: style_name.to_string(),
+                    prop,
+                    token_ref,
+                }
+            } else if let Some((inner_id, state_name)) = parse_state_target_node_id(&node_id) {
+                RewriteOp::SetNodeStatePropToken {
+                    node_id: inner_id.to_string(),
+                    state_name: state_name.to_string(),
+                    prop,
+                    token_ref,
+                }
+            } else {
+                RewriteOp::SetNodePropToken {
+                    node_id,
+                    prop,
+                    token_ref,
+                }
+            }
+        }
         RewriteOp::SetNodePropIcon {
             node_id,
             prop,
             icon_ref,
-        } => match style_target_name(&node_id) {
-            Some(style_name) => RewriteOp::SetStylePropIcon {
-                style_name: style_name.to_string(),
-                prop,
-                icon_ref,
-            },
-            None => RewriteOp::SetNodePropIcon {
-                node_id,
-                prop,
-                icon_ref,
-            },
-        },
-        RewriteOp::RemoveNodeProp { node_id, prop } => match style_target_name(&node_id) {
-            Some(style_name) => RewriteOp::RemoveStyleProp {
-                style_name: style_name.to_string(),
-                prop,
-            },
-            None => RewriteOp::RemoveNodeProp { node_id, prop },
-        },
+        } => {
+            if let Some(style_name) = style_target_name(&node_id) {
+                RewriteOp::SetStylePropIcon {
+                    style_name: style_name.to_string(),
+                    prop,
+                    icon_ref,
+                }
+            } else if let Some((inner_id, state_name)) = parse_state_target_node_id(&node_id) {
+                RewriteOp::SetNodeStatePropIcon {
+                    node_id: inner_id.to_string(),
+                    state_name: state_name.to_string(),
+                    prop,
+                    icon_ref,
+                }
+            } else {
+                RewriteOp::SetNodePropIcon {
+                    node_id,
+                    prop,
+                    icon_ref,
+                }
+            }
+        }
+        RewriteOp::SetNodePropValue {
+            node_id,
+            prop,
+            value,
+        } => {
+            if let Some((inner_id, state_name)) = parse_state_target_node_id(&node_id) {
+                RewriteOp::SetNodeStatePropValue {
+                    node_id: inner_id.to_string(),
+                    state_name: state_name.to_string(),
+                    prop,
+                    value,
+                }
+            } else {
+                RewriteOp::SetNodePropValue {
+                    node_id,
+                    prop,
+                    value,
+                }
+            }
+        }
+        RewriteOp::RemoveNodeProp { node_id, prop } => {
+            if let Some(style_name) = style_target_name(&node_id) {
+                RewriteOp::RemoveStyleProp {
+                    style_name: style_name.to_string(),
+                    prop,
+                }
+            } else if let Some((inner_id, state_name)) = parse_state_target_node_id(&node_id) {
+                RewriteOp::RemoveNodeStateProp {
+                    node_id: inner_id.to_string(),
+                    state_name: state_name.to_string(),
+                    prop,
+                }
+            } else {
+                RewriteOp::RemoveNodeProp { node_id, prop }
+            }
+        }
         other => other,
     }
 }
@@ -1534,6 +1789,8 @@ fn apply_diff_to_snapshot(snapshot: &mut RuntimeSnapshot, diff: RenderDiff) {
 fn apply_node_patches(node: &mut RenderNode, patches: &HashMap<&str, &refinel_core::NodePatch>) {
     if let Some(patch) = patches.get(node.id.as_str()) {
         node.props = patch.props.clone();
+        node.base_props = patch.base_props.clone();
+        node.states = patch.states.clone();
         node.active_branch = patch.active_branch;
     }
     for child in &mut node.children {
@@ -3522,6 +3779,108 @@ mod tests {
                 if style_name == "subtitle"
                     && prop == "font"
                     && *value == refinel_core::ast::LiteralValue::Str("Menlo".to_string())
+        ));
+    }
+
+    #[test]
+    fn component_state_preview_and_virtual_target_ops_work_in_edit_mode() {
+        let src = r##"(app StatePreviewStudio
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#E2E8F0" :dark "#1E293B")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A"))
+  (screen Home
+    (state active :bool false)
+    (action toggle [] (set! active (not active)))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (button :id "toggle_btn" :label "Off" :bg :color/surface :color :color/text
+                :radius 12 :on-tap (call toggle)
+          (when :on active
+            :label "On"
+            :bg :color/primary
+            :color :color/on-accent))))))
+"##;
+        let app = refinel_core::parse_app(src).expect("parse");
+        let runtime = refinel_core::Runtime::new(app).expect("runtime");
+        let snap = runtime.snapshot();
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client.apply_server_message(ServerMessage::Snapshot {
+            snapshot: snap,
+            source: src.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+
+        let tree = client.snapshot.as_ref().unwrap().tree.clone();
+        let btn = tree.find_by_id("toggle_btn").expect("toggle_btn");
+
+        // Run mode uses live runtime state (active == false -> Off)
+        assert_eq!(
+            client.effective_props(btn).get("label"),
+            Some(&ResolvedPropValue::String {
+                value: "Off".to_string()
+            })
+        );
+
+        // Edit Mode + previewing `:on` state shows `:on` overrides on canvas even when runtime active == false
+        client.is_pinned_edit_mode = true;
+        client.set_preview_node_state(Some("toggle_btn".to_string()), Some("on".to_string()));
+        let eff_on = client.effective_props(btn);
+        assert_eq!(
+            eff_on.get("label"),
+            Some(&ResolvedPropValue::String {
+                value: "On".to_string()
+            })
+        );
+        assert_eq!(
+            eff_on.get("bg"),
+            Some(&ResolvedPropValue::Color {
+                light: "#2563EB".to_string(),
+                dark: "#60A5FA".to_string()
+            })
+        );
+        // Base radius is inherited while previewing `:on`
+        assert_eq!(
+            eff_on.get("radius"),
+            Some(&ResolvedPropValue::Number { value: 12.0 })
+        );
+
+        // Live drag on virtual state target updates `:on` preview at 60fps
+        let state_target = state_target_node_id("toggle_btn", "on");
+        client.set_live_node_override(
+            &state_target,
+            "radius",
+            ResolvedPropValue::Number { value: 24.0 },
+        );
+        assert_eq!(
+            client.effective_props(btn).get("radius"),
+            Some(&ResolvedPropValue::Number { value: 24.0 })
+        );
+
+        // Translating virtual state target ops produces surgical state rewrite ops
+        let prepared = client.prepare_rewrite_ops(vec![
+            RewriteOp::SetNodePropToken {
+                node_id: state_target.clone(),
+                prop: "bg".to_string(),
+                token_ref: ":color/primary".to_string(),
+            },
+            RewriteOp::RemoveNodeProp {
+                node_id: state_target,
+                prop: "label".to_string(),
+            },
+        ]);
+        assert!(matches!(
+            &prepared[0],
+            RewriteOp::SetNodeStatePropToken { node_id, state_name, prop, token_ref }
+                if node_id == "toggle_btn" && state_name == "on" && prop == "bg" && token_ref == ":color/primary"
+        ));
+        assert!(matches!(
+            &prepared[1],
+            RewriteOp::RemoveNodeStateProp { node_id, state_name, prop }
+                if node_id == "toggle_btn" && state_name == "on" && prop == "label"
         ));
     }
 }

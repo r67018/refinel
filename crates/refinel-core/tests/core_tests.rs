@@ -4535,6 +4535,7 @@ mod structured_editing_tests {
             id: Some(id.to_string()),
             kind: "text".to_string(),
             props: BTreeMap::from([("value".to_string(), prop_str(value))]),
+            states: Vec::new(),
             condition: None,
             for_loop: None,
             children: Vec::new(),
@@ -4596,6 +4597,7 @@ mod structured_editing_tests {
                     },
                 ),
             ]),
+            states: Vec::new(),
             condition: None,
             for_loop: None,
             children: Vec::new(),
@@ -4650,6 +4652,7 @@ mod structured_editing_tests {
                     },
                 ),
             ]),
+            states: Vec::new(),
             condition: None,
             for_loop: None,
             children: Vec::new(),
@@ -4705,6 +4708,7 @@ mod structured_editing_tests {
             id: Some("rows".to_string()),
             kind: "for".to_string(),
             props: BTreeMap::new(),
+            states: Vec::new(),
             condition: None,
             for_loop: Some(ForSpec {
                 item: "row".to_string(),
@@ -5015,6 +5019,7 @@ mod structured_editing_tests {
                 id: Some("second_root".to_string()),
                 kind: "vstack".to_string(),
                 props: BTreeMap::new(),
+                states: Vec::new(),
                 condition: None,
                 for_loop: None,
                 children: vec![simple_text("second_title", "Second")],
@@ -5779,4 +5784,200 @@ fn structured_document_supports_animate_statement_and_new_props() {
     .expect("structured screen replacement with animation features");
     let reparsed = parse_app(&updated).expect("parse updated animation app");
     assert_eq!(DocumentSpec::from_app(&reparsed), document);
+}
+
+#[tokio::test]
+async fn component_states_parse_verify_runtime_rewrite_and_lower() {
+    let source = r##"
+(app ToggleApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#E2E8F0" :dark "#1E293B")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (space :md 16)
+    (radius :md 12))
+
+  (styles
+    (style :pill-on :bg :color/primary :color :color/on-accent))
+
+  (screen Home
+    (state active :bool false)
+    (action toggle []
+      (set! active (not active)))
+    (view
+      (vstack :id "root" :gap :space/md :padding :space/md :bg :color/bg
+        (button :id "toggle_btn" :label "Off" :bg :color/surface :color :color/text
+                :radius :radius/md :padding :space/md :on-tap (call toggle)
+          (when :on active
+            :label "On"
+            :style :style/pill-on))))))
+"##;
+
+    let report = verify_source(source);
+    assert!(report.valid, "valid component state app: {:?}", report.diagnostics);
+
+    let app = parse_app(source).expect("parse toggle app");
+    let mut rt = Runtime::new(app.clone()).expect("init runtime");
+    let host = MockCapabilityHost::new();
+
+    // Initially inactive: base props apply, state :on is inactive
+    let snap = rt.snapshot();
+    let btn = snap.tree.find_by_id("toggle_btn").expect("toggle_btn");
+    assert_eq!(btn.states.len(), 1);
+    assert_eq!(btn.states[0].name, "on");
+    assert!(!btn.states[0].active);
+    assert_eq!(
+        btn.props.iter().find(|p| p.name == "label").map(|p| &p.value),
+        Some(&ResolvedPropValue::String {
+            value: "Off".to_string()
+        })
+    );
+    assert_eq!(
+        btn.props.iter().find(|p| p.name == "bg").map(|p| &p.value),
+        Some(&ResolvedPropValue::Color {
+            light: "#E2E8F0".to_string(),
+            dark: "#1E293B".to_string()
+        })
+    );
+    assert!(!btn.base_props.is_empty());
+
+    // Toggle to active: same component updates label, bg, color while keeping base radius/padding
+    let diff = rt.dispatch_action("toggle", &[], &host).await.expect("toggle");
+    assert!(diff.full_tree.is_none(), "state change patches in place");
+    assert_eq!(diff.node_patches.len(), 1);
+    let btn_on = rt.snapshot().tree.find_by_id("toggle_btn").expect("toggle_btn").clone();
+    assert!(btn_on.states[0].active);
+    assert_eq!(
+        btn_on.props.iter().find(|p| p.name == "label").map(|p| &p.value),
+        Some(&ResolvedPropValue::String {
+            value: "On".to_string()
+        })
+    );
+    assert_eq!(
+        btn_on.props.iter().find(|p| p.name == "bg").map(|p| &p.value),
+        Some(&ResolvedPropValue::Color {
+            light: "#2563EB".to_string(),
+            dark: "#60A5FA".to_string()
+        })
+    );
+    assert_eq!(
+        btn_on.props.iter().find(|p| p.name == "radius").map(|p| &p.value),
+        Some(&ResolvedPropValue::Number { value: 12.0 })
+    );
+
+    // Editing a base property updates BOTH base and active state automatically
+    let (updated_base, updated_app) = apply_and_verify(
+        source,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "toggle_btn".to_string(),
+            prop: "radius".to_string(),
+            value: LiteralValue::Int(24),
+        }],
+    )
+    .expect("edit base radius");
+    let mut rt2 = Runtime::new(updated_app).expect("runtime 2");
+    rt2.dispatch_action("toggle", &[], &host).await.expect("toggle 2");
+    assert_eq!(
+        rt2.snapshot()
+            .tree
+            .find_by_id("toggle_btn")
+            .unwrap()
+            .props
+            .iter()
+            .find(|p| p.name == "radius")
+            .map(|p| &p.value),
+        Some(&ResolvedPropValue::Number { value: 24.0 })
+    );
+
+    // State rewrite ops: set prop, remove prop, upsert new state, update condition, remove state
+    let (with_state_edit, _) = apply_and_verify(
+        &updated_base,
+        &[
+            RewriteOp::SetNodeStatePropLiteral {
+                node_id: "toggle_btn".to_string(),
+                state_name: "on".to_string(),
+                prop: "label".to_string(),
+                value: LiteralValue::Str("Active".to_string()),
+            },
+            RewriteOp::SetNodeStatePropToken {
+                node_id: "toggle_btn".to_string(),
+                state_name: "on".to_string(),
+                prop: "bg".to_string(),
+                token_ref: ":color/primary".to_string(),
+            },
+            RewriteOp::UpsertNodeState {
+                node_id: "toggle_btn".to_string(),
+                state: refinel_core::NodeStateSpec {
+                    name: "off".to_string(),
+                    when: refinel_core::document::ExprSpec::Unary {
+                        op: "not".to_string(),
+                        expr: Box::new(refinel_core::document::ExprSpec::Var("active".to_string())),
+                    },
+                    props: std::collections::BTreeMap::from([(
+                        "label".to_string(),
+                        refinel_core::document::PropValueSpec::Literal(LiteralValue::Str(
+                            "Inactive".to_string(),
+                        )),
+                    )]),
+                },
+            },
+        ],
+    )
+    .expect("apply state rewrite ops");
+    assert!(with_state_edit.contains(":label \"Active\""));
+    assert!(with_state_edit.contains("(when :off (not active) :label \"Inactive\")"));
+
+    // Document JSON round-trip preserves states
+    let doc = refinel_core::document::DocumentSpec::from_app(&parse_app(&with_state_edit).unwrap());
+    let rendered = refinel_core::printer::render_screen_document(&doc.screens[0]).unwrap();
+    assert!(rendered.contains("(when :on active"));
+    assert!(rendered.contains("(when :off (not active)"));
+
+    // Lowering for AOT compilation prunes contradictory (:on active / :off (not active)) into 1 If (2 leaves, not 4)
+    let prepared = parse_app(&with_state_edit).unwrap().prepare_for_compile();
+    let root = &prepared.screens[0].view;
+    assert_eq!(root.children.len(), 1);
+    let lowered_if = &root.children[0];
+    assert_eq!(lowered_if.kind, refinel_core::ast::ViewKind::If);
+    assert_eq!(lowered_if.children[0].kind, refinel_core::ast::ViewKind::Button);
+    assert_eq!(lowered_if.children[1].kind, refinel_core::ast::ViewKind::Button);
+
+    // Removing a state prop & removing a state work cleanly
+    let (after_remove, _) = apply_and_verify(
+        &with_state_edit,
+        &[
+            RewriteOp::RemoveNodeStateProp {
+                node_id: "toggle_btn".to_string(),
+                state_name: "on".to_string(),
+                prop: "bg".to_string(),
+            },
+            RewriteOp::RemoveNodeState {
+                node_id: "toggle_btn".to_string(),
+                state_name: "off".to_string(),
+            },
+        ],
+    )
+    .expect("remove state prop and state");
+    assert!(!after_remove.contains("(when :off"));
+
+    // Verification catches invalid state conditions and duplicate state names
+    let bad_cond = source.replace("(when :on active", "(when :on 42");
+    assert!(
+        verify_source(&bad_cond)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "type_mismatch")
+    );
+    let dup_state = source.replace(
+        ":style :style/pill-on)",
+        ":style :style/pill-on) (when :on active :label \"Dup\")",
+    );
+    assert!(
+        verify_source(&dup_state)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "duplicate_view_state")
+    );
 }

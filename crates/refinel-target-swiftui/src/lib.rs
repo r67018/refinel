@@ -29,7 +29,7 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
     if !report.valid {
         return Err(CompileError::VerificationFailed(report));
     }
-    let resolved = app.with_resolved_styles();
+    let resolved = app.prepare_for_compile();
     let app = &resolved;
 
     if app.screens.is_empty() {

@@ -1706,6 +1706,14 @@ pub(crate) fn validate_node_scoped_tool_call(
                     | RewriteOp::SetNodePropIcon { node_id, .. }
                     | RewriteOp::SetNodePropValue { node_id, .. }
                     | RewriteOp::RemoveNodeProp { node_id, .. }
+                    | RewriteOp::SetNodeStatePropLiteral { node_id, .. }
+                    | RewriteOp::SetNodeStatePropToken { node_id, .. }
+                    | RewriteOp::SetNodeStatePropIcon { node_id, .. }
+                    | RewriteOp::SetNodeStatePropValue { node_id, .. }
+                    | RewriteOp::RemoveNodeStateProp { node_id, .. }
+                    | RewriteOp::SetNodeStateCondition { node_id, .. }
+                    | RewriteOp::UpsertNodeState { node_id, .. }
+                    | RewriteOp::RemoveNodeState { node_id, .. }
                     | RewriteOp::ToggleStackAxis { node_id } => {
                         if node_id != target_node_id {
                             return Err(format!(
