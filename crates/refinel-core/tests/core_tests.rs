@@ -6978,3 +6978,96 @@ async fn japanese_component_state_names_parse_verify_rewrite_and_lower() {
     let lowered = app.prepare_for_compile();
     assert!(refinel_core::verify::verify_app(&updated, &lowered).valid);
 }
+
+#[test]
+fn project_rewrite_edits_component_state_in_imported_component_file() {
+    use refinel_core::{apply_rewrite_to_project, resolve_app};
+    use std::collections::BTreeMap;
+
+    let main_src = r##"(app ChipDemo
+  (tokens
+    (color :bg :light "#0F0F0F" :dark "#0F0F0F")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (radius :pill 999))
+  (import "components/chip.rfl")
+  (screen Home
+    (state selected :int 0)
+    (action pick [idx :int] (set! selected idx))
+    (view
+      (hstack :id "bar" :bg :color/bg
+        (Chip :id "chip_all" :label "すべて" :tap (call pick 0) :active (= selected 0))
+        (Chip :id "chip_music" :label "音楽" :tap (call pick 1) :active (= selected 1))))))
+"##;
+    let chip_src = r##"(component Chip
+  (params
+    (label :string)
+    (tap :action)
+    (active :bool false))
+  (view
+    (button :id "chip_btn" :bg "#272727" :color "#F1F1F1" :label label :on-tap (call tap) :padding 9 :radius :radius/pill :size 13 :weight :medium
+      (when :選択中 active :bg "#F1F1F1" :color "#1A1A1A" :weight :bold))))
+"##;
+
+    let mut files = BTreeMap::from([("components/chip.rfl".to_string(), chip_src.to_string())]);
+    let resolve = |main: &str, fs: &BTreeMap<String, String>| {
+        resolve_app(main, Some("app.rfl"), |p| {
+            fs.get(p).cloned().ok_or_else(|| format!("missing {p}"))
+        })
+        .expect("resolve")
+    };
+
+    // 1. Update existing prop inside imported component's :選択中 state
+    let resolved = resolve(main_src, &files);
+    let res = apply_rewrite_to_project(
+        &resolved,
+        main_src,
+        &files,
+        &RewriteOp::SetNodeStatePropLiteral {
+            node_id: "chip_all".to_string(),
+            state_name: "選択中".to_string(),
+            prop: "bg".to_string(),
+            value: LiteralValue::Str("#2563EB".to_string()),
+        },
+    )
+    .expect("rewrite existing state prop");
+    assert_eq!(res.main_source, main_src);
+    assert!(res.component_files["components/chip.rfl"].contains(":bg \"#2563EB\""));
+    files = res.component_files;
+
+    // 2. Insert new prop into imported component's :選択中 state
+    let resolved = resolve(main_src, &files);
+    let res = apply_rewrite_to_project(
+        &resolved,
+        main_src,
+        &files,
+        &RewriteOp::SetNodeStatePropLiteral {
+            node_id: "chip_all".to_string(),
+            state_name: "選択中".to_string(),
+            prop: "padding".to_string(),
+            value: LiteralValue::Int(14),
+        },
+    )
+    .expect("insert new state prop");
+    assert!(res.component_files["components/chip.rfl"].contains(":padding 14"));
+    files = res.component_files;
+
+    // 3. Remove prop from imported component's :選択中 state
+    let resolved = resolve(main_src, &files);
+    let res = apply_rewrite_to_project(
+        &resolved,
+        main_src,
+        &files,
+        &RewriteOp::RemoveNodeStateProp {
+            node_id: "chip_all".to_string(),
+            state_name: "選択中".to_string(),
+            prop: "padding".to_string(),
+        },
+    )
+    .expect("remove state prop");
+    assert!(!res.component_files["components/chip.rfl"].contains(":padding 14"));
+    files = res.component_files;
+
+    // 4. Re-resolve & verify succeeds cleanly
+    let final_resolved = resolve(main_src, &files);
+    assert!(refinel_core::verify::verify_app(main_src, &final_resolved.app).valid);
+}

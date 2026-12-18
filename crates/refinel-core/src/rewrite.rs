@@ -1176,6 +1176,204 @@ pub fn apply_rewrite_to_project(
             }
             patcher.apply_replacements(edits)?;
         }
+        RewriteOp::SetNodeStatePropLiteral {
+            node_id,
+            state_name,
+            prop,
+            value,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            if matches!(prop_name, "id" | "bind") {
+                return Err(RewriteError::InvalidOp(format!(
+                    ":{prop_name} cannot be overridden inside a component state"
+                )));
+            }
+            let clean_state = normalize_state_override_name(state_name);
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let state = node.find_state(clean_state).ok_or_else(|| {
+                RewriteError::InvalidOp(format!(
+                    "state ':{clean_state}' not found on node '{node_id}'"
+                ))
+            })?;
+            let formatted = value.to_sexpr_string();
+            if let Some(entry) = state.prop(prop_name) {
+                patcher.replace_span(entry.value_span, &formatted)?;
+            } else {
+                patcher.insert_at(
+                    state.props_insert_offset,
+                    &format!(" :{prop_name} {formatted}"),
+                )?;
+            }
+        }
+        RewriteOp::SetNodeStatePropToken {
+            node_id,
+            state_name,
+            prop,
+            token_ref,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            if matches!(prop_name, "id" | "bind") {
+                return Err(RewriteError::InvalidOp(format!(
+                    ":{prop_name} cannot be overridden inside a component state"
+                )));
+            }
+            let clean_state = normalize_state_override_name(state_name);
+            let normalized_ref = normalize_token_ref(token_ref)?;
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let state = node.find_state(clean_state).ok_or_else(|| {
+                RewriteError::InvalidOp(format!(
+                    "state ':{clean_state}' not found on node '{node_id}'"
+                ))
+            })?;
+            if let Some(entry) = state.prop(prop_name) {
+                patcher.replace_span(entry.value_span, &normalized_ref)?;
+            } else {
+                patcher.insert_at(
+                    state.props_insert_offset,
+                    &format!(" :{prop_name} {normalized_ref}"),
+                )?;
+            }
+        }
+        RewriteOp::SetNodeStatePropIcon {
+            node_id,
+            state_name,
+            prop,
+            icon_ref,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            if matches!(prop_name, "id" | "bind") {
+                return Err(RewriteError::InvalidOp(format!(
+                    ":{prop_name} cannot be overridden inside a component state"
+                )));
+            }
+            let clean_state = normalize_state_override_name(state_name);
+            let normalized_ref = normalize_icon_ref(icon_ref)?;
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let state = node.find_state(clean_state).ok_or_else(|| {
+                RewriteError::InvalidOp(format!(
+                    "state ':{clean_state}' not found on node '{node_id}'"
+                ))
+            })?;
+            if let Some(entry) = state.prop(prop_name) {
+                patcher.replace_span(entry.value_span, &normalized_ref)?;
+            } else {
+                patcher.insert_at(
+                    state.props_insert_offset,
+                    &format!(" :{prop_name} {normalized_ref}"),
+                )?;
+            }
+        }
+        RewriteOp::SetNodeStatePropValue {
+            node_id,
+            state_name,
+            prop,
+            value,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            if matches!(prop_name, "id" | "bind") {
+                return Err(RewriteError::InvalidOp(format!(
+                    ":{prop_name} cannot be overridden inside a component state"
+                )));
+            }
+            let clean_state = normalize_state_override_name(state_name);
+            let formatted = render_prop_value(prop_name, value).map_err(RewriteError::InvalidOp)?;
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let state = node.find_state(clean_state).ok_or_else(|| {
+                RewriteError::InvalidOp(format!(
+                    "state ':{clean_state}' not found on node '{node_id}'"
+                ))
+            })?;
+            if let Some(entry) = state.prop(prop_name) {
+                patcher.replace_span(entry.value_span, &formatted)?;
+            } else {
+                patcher.insert_at(
+                    state.props_insert_offset,
+                    &format!(" :{prop_name} {formatted}"),
+                )?;
+            }
+        }
+        RewriteOp::RemoveNodeStateProp {
+            node_id,
+            state_name,
+            prop,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            let clean_state = normalize_state_override_name(state_name);
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let state = node.find_state(clean_state).ok_or_else(|| {
+                RewriteError::InvalidOp(format!(
+                    "state ':{clean_state}' not found on node '{node_id}'"
+                ))
+            })?;
+            let entry = state
+                .prop(prop_name)
+                .ok_or_else(|| RewriteError::PropNotFound {
+                    node_id: format!("{node_id}:{clean_state}"),
+                    prop: prop_name.to_string(),
+                })?;
+            patcher.remove_span_cleanly(entry.full_span)?;
+        }
+        RewriteOp::SetNodeStateCondition {
+            node_id,
+            state_name,
+            when,
+        } => {
+            let clean_state = normalize_state_override_name(state_name);
+            let formatted = render_expr(when).map_err(RewriteError::InvalidOp)?;
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let state = node.find_state(clean_state).ok_or_else(|| {
+                RewriteError::InvalidOp(format!(
+                    "state ':{clean_state}' not found on node '{node_id}'"
+                ))
+            })?;
+            patcher.replace_span(state.condition.span(), &formatted)?;
+        }
+        RewriteOp::UpsertNodeState { node_id, state } => {
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            if matches!(node.kind, ViewKind::If | ViewKind::For) {
+                return Err(RewriteError::InvalidOp(format!(
+                    "'{}' node cannot define component state overrides",
+                    node.kind.as_str()
+                )));
+            }
+            let clean_name = normalize_state_override_name(&state.name);
+            let rendered = render_node_state(state).map_err(RewriteError::InvalidOp)?;
+            if let Some(existing) = node.find_state(clean_name) {
+                patcher.replace_span(existing.span, &rendered)?;
+            } else {
+                let (indent_anchor, insert_offset) = match node.states.last() {
+                    Some(last) => (last.span.start, last.span.end),
+                    None => (node.span.start, node.props_insert_offset),
+                };
+                patcher.insert_node_state(
+                    indent_anchor,
+                    insert_offset,
+                    node.states.is_empty(),
+                    &rendered,
+                )?;
+            }
+        }
+        RewriteOp::RemoveNodeState {
+            node_id,
+            state_name,
+        } => {
+            let clean_state = normalize_state_override_name(state_name);
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let existing = node.find_state(clean_state).ok_or_else(|| {
+                RewriteError::InvalidOp(format!(
+                    "state ':{clean_state}' not found on node '{node_id}'"
+                ))
+            })?;
+            patcher.delete_node_span(existing.span)?;
+        }
         other => {
             guard_structural_imported(resolved, main_source, other)?;
             let new_main = apply_rewrite_with_app(main_source, app, other)?;
@@ -1304,6 +1502,38 @@ impl<'a> ProjectPatcher<'a> {
         let (file, local) = self.locate_span(virtual_span)?;
         let source = self.target_source(file.as_deref())?;
         *source = remove_prop_span_cleanly(source, local);
+        Ok(())
+    }
+
+    fn delete_node_span(&mut self, virtual_span: Span) -> Result<(), RewriteError> {
+        let (file, local) = self.locate_span(virtual_span)?;
+        let source = self.target_source(file.as_deref())?;
+        let delete_span = compute_node_delete_span(source, local);
+        *source = replace_span(source, delete_span, "");
+        Ok(())
+    }
+
+    fn insert_node_state(
+        &mut self,
+        virtual_indent_anchor: usize,
+        virtual_insert_offset: usize,
+        add_child_indent: bool,
+        rendered: &str,
+    ) -> Result<(), RewriteError> {
+        let (file, local_insert) = self.locate_point(virtual_insert_offset)?;
+        let (anchor_file, local_anchor) = self.locate_point(virtual_indent_anchor)?;
+        let source = self.target_source(file.as_deref())?;
+        let base_indent = if anchor_file == file {
+            line_indent_at(source, local_anchor)
+        } else {
+            line_indent_at(source, local_insert)
+        };
+        let state_indent = if add_child_indent {
+            format!("{base_indent}  ")
+        } else {
+            base_indent
+        };
+        *source = insert_at(source, local_insert, &format!("\n{state_indent}{rendered}"));
         Ok(())
     }
 
@@ -1826,6 +2056,11 @@ fn ensure_not_imported_internal(
 ) -> Result<(), RewriteError> {
     let beyond_main = node.span.end > source.len()
         || node.props_insert_offset > source.len()
+        || node.states.iter().any(|st| {
+            st.span.end > source.len()
+                || st.props_insert_offset > source.len()
+                || st.props.iter().any(|prop| prop.value_span.end > source.len())
+        })
         || (node.instance.is_none()
             && node
                 .props

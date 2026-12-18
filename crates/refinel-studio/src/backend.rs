@@ -820,11 +820,12 @@ impl StudioClientState {
             return;
         }
         if let Some((inner_id, state_name)) = parse_state_target_node_id(node_id) {
-            let target_id = self.resolve_editable_node_id(inner_id);
-            self.live_state_overrides
-                .entry((target_id, state_name.to_string()))
-                .or_default()
-                .insert(prop.to_string(), value);
+            for target in self.live_state_override_targets(inner_id, state_name, prop) {
+                self.live_state_overrides
+                    .entry(target)
+                    .or_default()
+                    .insert(prop.to_string(), value.clone());
+            }
             return;
         }
         let targets = self.live_override_targets(node_id, prop);
@@ -838,12 +839,12 @@ impl StudioClientState {
 
     pub fn clear_live_node_override(&mut self, node_id: &str, prop: &str) {
         if let Some((inner_id, state_name)) = parse_state_target_node_id(node_id) {
-            let target_id = self.resolve_editable_node_id(inner_id);
-            let key = (target_id, state_name.to_string());
-            if let Some(props) = self.live_state_overrides.get_mut(&key) {
-                props.remove(prop);
-                if props.is_empty() {
-                    self.live_state_overrides.remove(&key);
+            for key in self.live_state_override_targets(inner_id, state_name, prop) {
+                if let Some(props) = self.live_state_overrides.get_mut(&key) {
+                    props.remove(prop);
+                    if props.is_empty() {
+                        self.live_state_overrides.remove(&key);
+                    }
                 }
             }
             return;
@@ -878,6 +879,37 @@ impl StudioClientState {
                 && !targets.iter().any(|target| target == peer_id)
             {
                 targets.push(peer_id.clone());
+            }
+        }
+        targets
+    }
+
+    pub fn live_state_override_targets(
+        &self,
+        inner_node_id: &str,
+        state_name: &str,
+        prop: &str,
+    ) -> Vec<(String, String)> {
+        let editable_id = self.resolve_editable_node_id(inner_node_id);
+        let mut targets = vec![(editable_id.clone(), state_name.to_string())];
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return targets;
+        };
+        let target_key = state_target_node_id(&editable_id, state_name);
+        let Some(state_links) = snapshot.component_prop_links.get(&target_key) else {
+            return targets;
+        };
+        let Some(shared_key) = shared_prop_key(state_links, prop) else {
+            return targets;
+        };
+        for (peer_key, links) in &snapshot.component_prop_links {
+            if let Some((peer_id, peer_state)) = parse_state_target_node_id(peer_key)
+                && shared_prop_key(links, prop).as_deref() == Some(shared_key.as_str())
+            {
+                let pair = (peer_id.to_string(), peer_state.to_string());
+                if !targets.contains(&pair) {
+                    targets.push(pair);
+                }
             }
         }
         targets
@@ -925,6 +957,22 @@ impl StudioClientState {
             }
         }
         if let Some(snapshot) = self.snapshot.as_ref() {
+            for ((target_id, state_name), overrides) in &self.live_state_overrides {
+                if let Some(node) = snapshot
+                    .tree
+                    .find_by_id(target_id)
+                    .or_else(|| find_node_by_source_id(&snapshot.tree, target_id))
+                    && node
+                        .states
+                        .iter()
+                        .any(|st| st.name == *state_name && st.active)
+                {
+                    let entry = node_overrides.entry(target_id.clone()).or_default();
+                    for (k, v) in overrides {
+                        entry.insert(k.clone(), v.clone());
+                    }
+                }
+            }
             collect_style_preview_overrides(
                 &snapshot.tree,
                 &self.live_style_overrides,
@@ -1262,7 +1310,30 @@ impl StudioClientState {
         };
 
         let mut out = HashMap::with_capacity(node.props.len());
-        if let Some(state_opt) = preview_state
+        let active_live_edit_state = if preview_state.is_none()
+            && !node.states.is_empty()
+            && self
+                .selected_node_id
+                .as_deref()
+                .map(|sel| self.resolve_editable_node_id(sel))
+                .as_deref()
+                == Some(template_id)
+        {
+            node.states
+                .iter()
+                .find(|st| {
+                    self.live_state_overrides
+                        .get(&(template_id.to_string(), st.name.clone()))
+                        .is_some_and(|props| !props.is_empty())
+                })
+                .map(|st| st.name.as_str())
+        } else {
+            None
+        };
+
+        let effective_preview_state = preview_state.or_else(|| active_live_edit_state.map(Some));
+
+        if let Some(state_opt) = effective_preview_state
             && !node.states.is_empty()
         {
             let base = if node.base_props.is_empty() {
@@ -1292,6 +1363,17 @@ impl StudioClientState {
         } else {
             for prop in &node.props {
                 out.insert(prop.name.clone(), self.effective_value_for_node(node, prop));
+            }
+            for st in &node.states {
+                if st.active
+                    && let Some(overrides) = self
+                        .live_state_overrides
+                        .get(&(template_id.to_string(), st.name.clone()))
+                {
+                    for (k, v) in overrides {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
             }
         }
         if let Some(overrides) = self.remote_preview.node_overrides.get(template_id) {
@@ -1577,7 +1659,7 @@ pub fn state_target_node_id(node_id: &str, state_name: &str) -> String {
 
 pub fn parse_state_target_node_id(target_id: &str) -> Option<(&str, &str)> {
     let rest = target_id.strip_prefix("@state/")?;
-    let (node_id, state_name) = rest.split_once('/')?;
+    let (node_id, state_name) = rest.rsplit_once('/')?;
     if node_id.is_empty() || state_name.is_empty() {
         return None;
     }
@@ -4001,5 +4083,72 @@ mod tests {
 
         client.clear_live_node_override("a/value", "size");
         assert!(client.live_node_overrides.is_empty());
+    }
+
+    #[test]
+    fn live_state_overrides_work_for_nested_component_ids_run_mode_and_peer_instances() {
+        assert_eq!(
+            parse_state_target_node_id("@state/card_1/badge/選択中"),
+            Some(("card_1/badge", "選択中"))
+        );
+
+        let source = r##"(app ChipLiveState
+  (tokens
+    (color :bg :light "#0F0F0F" :dark "#0F0F0F"))
+  (component Chip [label :string active :bool]
+    (view
+      (button :id "chip_btn" :label label :bg "#272727" :color "#F1F1F1" :radius 12
+        (when :選択中 active :bg "#F1F1F1" :color "#1A1A1A"))))
+  (screen Home
+    (state selected :int 0)
+    (view
+      (hstack :id "bar" :bg :color/bg
+        (Chip :id "chip_all" :label "すべて" :active (= selected 0))
+        (Chip :id "chip_music" :label "音楽" :active (= selected 1))))))
+"##;
+        let app = refinel_core::parse_app(source).expect("parse");
+        let runtime = Runtime::new(app).expect("runtime");
+        let snap = runtime.snapshot();
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client.apply_server_message(ServerMessage::Snapshot {
+            snapshot: snap,
+            source: source.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+
+        // In Run (`操作`) mode (is_pinned_edit_mode == false), editing `:選択中` on `chip_music`
+        // live-previews BOTH `chip_music` (selected) AND `chip_all` (active peer instance)!
+        client.is_pinned_edit_mode = false;
+        client.selected_node_id = Some("chip_music".to_string());
+        let state_target = state_target_node_id("chip_music", "選択中");
+        client.set_live_node_override(
+            &state_target,
+            "bg",
+            ResolvedPropValue::Color {
+                light: "#2563EB".to_string(),
+                dark: "#2563EB".to_string(),
+            },
+        );
+        let tree = client.snapshot.as_ref().unwrap().tree.clone();
+        let chip_music = tree.find_by_id("chip_music").expect("chip_music");
+        let chip_all = tree.find_by_id("chip_all").expect("chip_all");
+        assert_eq!(
+            client.effective_props(chip_music).get("bg"),
+            Some(&ResolvedPropValue::Color {
+                light: "#2563EB".to_string(),
+                dark: "#2563EB".to_string(),
+            })
+        );
+        assert_eq!(
+            client.effective_props(chip_all).get("bg"),
+            Some(&ResolvedPropValue::Color {
+                light: "#2563EB".to_string(),
+                dark: "#2563EB".to_string(),
+            })
+        );
+
+        client.clear_live_node_override(&state_target, "bg");
+        assert!(client.live_state_overrides.is_empty());
     }
 }

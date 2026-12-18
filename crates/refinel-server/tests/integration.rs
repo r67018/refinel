@@ -7187,3 +7187,89 @@ async fn imported_component_snapshot_links_group_shared_definition_props() {
         Some("")
     );
 }
+
+#[tokio::test]
+async fn dev_session_edits_imported_component_state_and_undoes_cleanly() {
+    let tmp = TempDirGuard::new("imported-state-undo");
+    let comp_dir = tmp.path.join("components");
+    std::fs::create_dir_all(&comp_dir).expect("mkdir components");
+    let chip_path = comp_dir.join("chip.rfl");
+    let main_path = tmp.file("app.rfl");
+
+    let chip_src = r##"(component Chip
+  (params
+    (label :string)
+    (tap :action)
+    (active :bool false))
+  (view
+    (button :id "chip_btn" :bg "#272727" :color "#F1F1F1" :label label :on-tap (call tap) :padding 9 :radius :radius/pill :size 13 :weight :medium
+      (when :選択中 active :bg "#F1F1F1" :color "#1A1A1A" :weight :bold))))
+"##;
+    let main_src = r##"(app ChipUndoDemo
+  (tokens
+    (color :bg :light "#0F0F0F" :dark "#0F0F0F")
+    (radius :pill 999))
+  (import "components/chip.rfl")
+  (screen Home
+    (state selected :int 0)
+    (action pick [idx :int] (set! selected idx))
+    (view
+      (hstack :id "bar" :bg :color/bg
+        (Chip :id "chip_all" :label "すべて" :tap (call pick 0) :active (= selected 0))
+        (Chip :id "chip_music" :label "音楽" :tap (call pick 1) :active (= selected 1))))))
+"##;
+    std::fs::write(&chip_path, chip_src).expect("write chip.rfl");
+    std::fs::write(&main_path, main_src).expect("write app.rfl");
+
+    let session = DevSession::load_file(&main_path).expect("load_file");
+    let commit = session
+        .commit_ops(vec![RewriteOp::SetNodeStatePropLiteral {
+            node_id: "chip_all".to_string(),
+            state_name: "選択中".to_string(),
+            prop: "bg".to_string(),
+            value: LiteralValue::Str("#2563EB".to_string()),
+        }])
+        .await
+        .expect("commit state edit on imported component");
+    assert!(commit.ok);
+    assert!(commit.changed);
+    assert!(
+        std::fs::read_to_string(&chip_path)
+            .expect("read chip")
+            .contains(":bg \"#2563EB\"")
+    );
+
+    let snap = session.snapshot().await.0;
+    let chip_all = snap.tree.find_by_id("chip_all").expect("chip_all");
+    assert_eq!(
+        chip_all
+            .props
+            .iter()
+            .find(|p| p.name == "bg")
+            .map(|p| &p.value),
+        Some(&ResolvedPropValue::Color {
+            light: "#2563EB".to_string(),
+            dark: "#2563EB".to_string(),
+        })
+    );
+
+    // Undo restores components/chip.rfl and runtime snapshot cleanly
+    let undone = session.undo().await.expect("undo").expect("snapshot");
+    let chip_all_after = undone.tree.find_by_id("chip_all").expect("chip_all");
+    assert_eq!(
+        chip_all_after
+            .props
+            .iter()
+            .find(|p| p.name == "bg")
+            .map(|p| &p.value),
+        Some(&ResolvedPropValue::Color {
+            light: "#F1F1F1".to_string(),
+            dark: "#F1F1F1".to_string(),
+        })
+    );
+    assert!(
+        std::fs::read_to_string(&chip_path)
+            .expect("read chip after undo")
+            .contains(":bg \"#F1F1F1\"")
+    );
+}

@@ -605,6 +605,39 @@ fn component_prop_links_for(
             if !node_links.is_empty() {
                 links.insert(node_id.to_string(), node_links);
             }
+            for state in &node.states {
+                let state_insert = state.props_insert_offset;
+                let state_wildcard = components.iter().any(|component| {
+                    state_insert >= component.span.start && state_insert <= component.span.end
+                });
+                let mut state_links: BTreeMap<String, String> = BTreeMap::new();
+                if state_wildcard {
+                    state_links.insert(
+                        "*".to_string(),
+                        format!("{state_insert}:{state_insert}"),
+                    );
+                }
+                for prop in &state.props {
+                    if prop.style_origin.is_some() {
+                        continue;
+                    }
+                    let target = prop.value_span;
+                    let shared = components.iter().any(|component| {
+                        target.start >= component.span.start
+                            && target.start <= component.span.end
+                            && target.end <= component.span.end
+                    });
+                    if shared {
+                        let key = format!("{}:{}:{}", target.start, target.end, prop.name);
+                        state_links.insert(prop.name.clone(), key);
+                    } else if state_wildcard {
+                        state_links.insert(prop.name.clone(), String::new());
+                    }
+                }
+                if !state_links.is_empty() {
+                    links.insert(format!("@state/{node_id}/{}", state.name), state_links);
+                }
+            }
         }
         for child in &node.children {
             visit(child, components, links);
