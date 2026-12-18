@@ -252,7 +252,6 @@ pub struct StudioView {
     _icon_search_sub: Subscription,
     _style_search_sub: Subscription,
     _trigger_target_search_sub: Subscription,
-    _state_name_sub: Subscription,
     ai_cli_cmd_input: Entity<StudioTextInput>,
     _ai_cli_cmd_sub: Subscription,
     ai_cli_resume_input: Entity<StudioTextInput>,
@@ -311,8 +310,6 @@ pub struct StudioView {
     trigger_target_search_input: Entity<StudioTextInput>,
     trigger_target_search_draft: String,
     trigger_target_search_query: String,
-    state_name_input: Entity<StudioTextInput>,
-    state_name_draft: String,
     ui_test: Option<UiTestDriver>,
     ui_test_option_held: bool,
     dev_studio_build_watch: Option<Instant>,
@@ -471,45 +468,6 @@ impl StudioView {
                 TextInputEvent::Blurred(_) => {}
             },
         );
-
-        let state_name_input = cx.new(|cx| {
-            StudioTextInput::new(cx, "", "状態名", TextInputStyle::default())
-        });
-        let state_name_sub =
-            cx.subscribe(&state_name_input, |this, _entity, ev: &TextInputEvent, cx| {
-                match ev {
-                    TextInputEvent::Changed(val) => {
-                        this.state_name_draft = val.clone();
-                        cx.notify();
-                    }
-                    TextInputEvent::Submitted(val) => {
-                        let clean = val.trim().trim_start_matches(':').to_string();
-                        if !clean.is_empty()
-                            && !clean.contains('/')
-                            && !clean.chars().any(char::is_whitespace)
-                            && let Some(node) = this.client.selected_node().cloned()
-                            && !node.states.iter().any(|s| s.name == clean)
-                        {
-                            let edit_id =
-                                crate::backend::editable_node_id(&node).to_string();
-                            let choices =
-                                inspector::collect_state_condition_choices(&this.client, &edit_id);
-                            let existing_sources: Vec<String> = node
-                                .states
-                                .iter()
-                                .map(|s| s.condition_source.clone())
-                                .collect();
-                            let cond = inspector::pick_default_condition_for_state(
-                                &clean,
-                                &existing_sources,
-                                &choices,
-                            );
-                            this.add_component_state(edit_id, clean, cond, cx);
-                        }
-                    }
-                    TextInputEvent::Blurred(_) => {}
-                }
-            });
 
         let init_cli_cmd = ai_config_draft.cli_command.clone();
         let ai_cli_cmd_input = cx.new(|cx| {
@@ -767,7 +725,6 @@ impl StudioView {
             _icon_search_sub: icon_search_sub,
             _style_search_sub: style_search_sub,
             _trigger_target_search_sub: trigger_target_search_sub,
-            _state_name_sub: state_name_sub,
             ai_cli_cmd_input,
             _ai_cli_cmd_sub: ai_cli_cmd_sub,
             ai_cli_resume_input,
@@ -826,8 +783,6 @@ impl StudioView {
             trigger_target_search_input,
             trigger_target_search_draft: String::new(),
             trigger_target_search_query: String::new(),
-            state_name_input,
-            state_name_draft: String::new(),
             ui_test,
             ui_test_option_held: false,
             dev_studio_build_watch: None,
@@ -861,34 +816,6 @@ impl StudioView {
         } else {
             self.client.set_preview_node_state(None, None);
         }
-    }
-
-    fn add_component_state(
-        &mut self,
-        node_id: String,
-        state_name: String,
-        when: refinel_core::document::ExprSpec,
-        cx: &mut Context<Self>,
-    ) {
-        let edit_id = self.client.resolve_editable_node_id(&node_id);
-        let clean = state_name.trim().trim_start_matches(':').to_string();
-        if clean.is_empty() {
-            return;
-        }
-        self.inspector_ui.set_node_state(&edit_id, Some(clean.clone()));
-        self.state_name_draft.clear();
-        self.state_name_input
-            .update(cx, |inp, cx| inp.set_text("", cx));
-        self.send_commit_ops(vec![RewriteOp::UpsertNodeState {
-            node_id: edit_id,
-            state: refinel_core::NodeStateSpec {
-                name: clean,
-                when,
-                props: std::collections::BTreeMap::new(),
-            },
-        }]);
-        self.sync_preview_node_state();
-        cx.notify();
     }
 
     fn drain_backend_events(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
@@ -1778,12 +1705,7 @@ impl StudioView {
             inp.update_style_and_placeholder("スタイルを検索", search_style.clone());
         });
         self.trigger_target_search_input.update(cx, |inp, _| {
-            inp.update_style_and_placeholder("ターゲットを検索", search_style.clone());
-        });
-        let mut state_name_style = search_style;
-        state_name_style.pad_x = 8.0;
-        self.state_name_input.update(cx, |inp, _| {
-            inp.update_style_and_placeholder("状態名", state_name_style);
+            inp.update_style_and_placeholder("ターゲットを検索", search_style);
         });
 
         let ai_mono_style = TextInputStyle {
@@ -3934,18 +3856,11 @@ impl StudioView {
                     }
                     driver.advance();
                 }
-                TestStep::ToggleStateAdd { open } => {
-                    self.inspector_ui.state_add_open = open;
-                    if open {
-                        self.inspector_ui.state_condition_menu_open = false;
-                    }
-                    driver.advance();
-                }
-                TestStep::ToggleStateConditionMenu { open } => {
-                    self.inspector_ui.state_condition_menu_open = open;
-                    if open {
-                        self.inspector_ui.state_add_open = false;
-                    }
+                TestStep::ToggleStateMenu { open } => {
+                    self.inspector_ui.state_menu_open = open;
+                    self.inspector_ui
+                        .state_drawer_scroll
+                        .set_offset(point(px(0.0), px(0.0)));
                     driver.advance();
                 }
                 TestStep::SelectCategory { category } => {
@@ -5192,70 +5107,20 @@ impl Render for StudioView {
                         window.focus(&this.focus_handle);
                         let edit_id = this.client.resolve_editable_node_id(&node_id);
                         this.inspector_ui.set_node_state(&edit_id, state_name);
-                        this.state_name_draft.clear();
-                        this.state_name_input
-                            .update(cx, |inp, cx| inp.set_text("", cx));
                         this.close_trigger_target_menu(cx);
                         this.sync_preview_node_state();
                         cx.notify();
                     });
                 })
             },
-            on_toggle_state_add: {
-                let vh = view_handle.clone();
-                Rc::new(move |window, cx| {
-                    vh.update(cx, |this, cx| {
-                        let opening = !this.inspector_ui.state_add_open;
-                        this.inspector_ui.state_add_open = opening;
-                        this.inspector_ui.state_condition_menu_open = false;
-                        if opening {
-                            let handle = this.state_name_input.read(cx).focus_handle(cx);
-                            window.focus(&handle);
-                        } else {
-                            this.state_name_draft.clear();
-                            this.state_name_input
-                                .update(cx, |inp, cx| inp.set_text("", cx));
-                            window.focus(&this.focus_handle);
-                        }
-                        cx.notify();
-                    });
-                })
-            },
-            on_toggle_state_condition_menu: {
+            on_toggle_state_menu: {
                 let vh = view_handle.clone();
                 Rc::new(move |_window, cx| {
                     vh.update(cx, |this, cx| {
-                        this.inspector_ui.state_condition_menu_open =
-                            !this.inspector_ui.state_condition_menu_open;
-                        this.inspector_ui.state_add_open = false;
+                        this.inspector_ui.state_menu_open = !this.inspector_ui.state_menu_open;
                         this.inspector_ui
-                            .state_condition_drawer_scroll
+                            .state_drawer_scroll
                             .set_offset(point(px(0.0), px(0.0)));
-                        cx.notify();
-                    });
-                })
-            },
-            on_add_node_state: {
-                let vh = view_handle.clone();
-                Rc::new(move |node_id, state_name, when, window, cx| {
-                    vh.update(cx, |this, cx| {
-                        window.focus(&this.focus_handle);
-                        this.add_component_state(node_id, state_name, when, cx);
-                    });
-                })
-            },
-            on_remove_node_state: {
-                let vh = view_handle.clone();
-                Rc::new(move |node_id, state_name, window, cx| {
-                    vh.update(cx, |this, cx| {
-                        window.focus(&this.focus_handle);
-                        let edit_id = this.client.resolve_editable_node_id(&node_id);
-                        this.inspector_ui.set_node_state(&edit_id, None);
-                        this.send_commit_ops(vec![RewriteOp::RemoveNodeState {
-                            node_id: edit_id,
-                            state_name,
-                        }]);
-                        this.sync_preview_node_state();
                         cx.notify();
                     });
                 })
@@ -5649,8 +5514,6 @@ impl Render for StudioView {
             style_search_query: &self.style_search_query,
             trigger_target_search_input: &self.trigger_target_search_input,
             trigger_target_search_query: &self.trigger_target_search_query,
-            state_name_input: &self.state_name_input,
-            state_name_draft: &self.state_name_draft,
         };
 
         // Build Canvas Column (inset inside fixed window size alongside any docked side panels)

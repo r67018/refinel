@@ -23,7 +23,7 @@ pub enum SegmentStyle {
 pub fn segmented_control(
     id_prefix: &'static str,
     anim_key: &str,
-    labels: &[&'static str],
+    labels: &[&str],
     selected_index: usize,
     width: f32,
     height: f32,
@@ -102,6 +102,8 @@ pub fn segmented_control(
                 .justify_center()
                 .w(px(seg_w))
                 .h(px(inner_h))
+                .px(px(4.0))
+                .overflow_hidden()
                 .cursor_pointer()
                 .text_size(px(font_size))
                 .font_weight(if is_selected {
@@ -117,7 +119,7 @@ pub fn segmented_control(
                     cx.stop_propagation();
                     cb_clone(idx, window, cx);
                 })
-                .child(label),
+                .child(div().min_w_0().truncate().child(label.to_string())),
         );
     }
 
