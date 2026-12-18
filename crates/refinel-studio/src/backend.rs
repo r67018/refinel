@@ -731,7 +731,7 @@ impl StudioClientState {
                 .insert(prop.to_string(), value);
             return;
         }
-        let targets = self.sibling_edit_targets(node_id, prop);
+        let targets = self.live_override_targets(node_id, prop);
         for target_id in targets {
             self.live_node_overrides
                 .entry(target_id)
@@ -741,13 +741,39 @@ impl StudioClientState {
     }
 
     pub fn clear_live_node_override(&mut self, node_id: &str, prop: &str) {
-        let target_id = self.resolve_editable_node_id(node_id);
-        if let Some(props) = self.live_node_overrides.get_mut(&target_id) {
-            props.remove(prop);
-            if props.is_empty() {
-                self.live_node_overrides.remove(&target_id);
+        for target_id in self.live_override_targets(node_id, prop) {
+            if let Some(props) = self.live_node_overrides.get_mut(&target_id) {
+                props.remove(prop);
+                if props.is_empty() {
+                    self.live_node_overrides.remove(&target_id);
+                }
             }
         }
+    }
+
+    /// Returns all node ids that should receive a live override for `(node_id, prop)`.
+    /// Includes boxed sibling list items and every rendered node sharing the same
+    /// component definition property so the whole component updates during a drag.
+    pub fn live_override_targets(&self, node_id: &str, prop: &str) -> Vec<String> {
+        let mut targets = self.sibling_edit_targets(node_id, prop);
+        let editable_id = self.resolve_editable_node_id(node_id);
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return targets;
+        };
+        let Some(node_links) = snapshot.component_prop_links.get(&editable_id) else {
+            return targets;
+        };
+        let Some(key) = shared_prop_key(node_links, prop) else {
+            return targets;
+        };
+        for (peer_id, links) in &snapshot.component_prop_links {
+            if shared_prop_key(links, prop).as_deref() == Some(key.as_str())
+                && !targets.iter().any(|target| target == peer_id)
+            {
+                targets.push(peer_id.clone());
+            }
+        }
+        targets
     }
 
     pub fn set_live_color_token_override(&mut self, name: &str, light: String, dark: String) {
@@ -1332,6 +1358,14 @@ impl StudioClientState {
     }
 }
 
+fn shared_prop_key(links: &BTreeMap<String, String>, prop: &str) -> Option<String> {
+    match links.get(prop) {
+        Some(key) if key.is_empty() => None,
+        Some(key) => Some(key.clone()),
+        None => links.get("*").map(|base| format!("{base}:{prop}")),
+    }
+}
+
 /// Returns the editable source template node ID for a rendered node (`source_id` on loop
 /// instances such as `"task_row#1"`, falling back to `node.id` for non-loop nodes).
 pub fn editable_node_id(node: &RenderNode) -> &str {
@@ -1516,6 +1550,7 @@ pub fn number_token_key(category: TokenCategory, name: &str) -> String {
 }
 
 fn apply_diff_to_snapshot(snapshot: &mut RuntimeSnapshot, diff: RenderDiff) {
+    snapshot.component_prop_links = diff.component_prop_links.clone();
     snapshot.revision = diff.revision;
     for (k, v) in diff.state_changes {
         snapshot.state.insert(k, v);
@@ -2562,6 +2597,7 @@ mod tests {
                 node_patches: Vec::new(),
                 full_tree: Some(tree),
                 animations: Vec::new(),
+                component_prop_links: Default::default(),
             },
             source: Some("(app Updated)".to_string()),
             can_undo: true,
@@ -3527,5 +3563,84 @@ mod tests {
                     && prop == "font"
                     && *value == refinel_core::ast::LiteralValue::Str("Menlo".to_string())
         ));
+    }
+
+    #[test]
+    fn live_component_prop_overrides_apply_to_every_instance_during_drag() {
+        let source = r##"(app ComponentLive
+  (tokens
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8))
+  (component Card [title :string]
+    (view
+      (vstack :id "root" :gap :space/sm
+        (text :id "value" :value "Fixed" :size 12 :color :color/text)
+        (text :id "title" :value title :size 14 :color :color/text))))
+  (screen Home
+    (view
+      (vstack :id "home"
+        (Card :id "a" :title "A")
+        (Card :id "b" :title "B")))))
+"##;
+        let app = refinel_core::parse_app(source).expect("parse");
+        let runtime = Runtime::new(app).expect("runtime");
+        let snap = runtime.snapshot();
+        assert!(
+            snap.component_prop_links
+                .get("a/value")
+                .and_then(|props| props.get("size"))
+                .is_some(),
+            "snapshot must expose shared component prop links"
+        );
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client.apply_server_message(ServerMessage::Snapshot {
+            snapshot: snap,
+            source: source.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+
+        let mut targets = client.live_override_targets("a/value", "size");
+        targets.sort();
+        assert_eq!(targets, vec!["a/value", "b/value"]);
+        client.set_live_node_override(
+            "a/value",
+            "size",
+            ResolvedPropValue::Number { value: 28.0 },
+        );
+        let tree = client.snapshot.as_ref().unwrap().tree.clone();
+        for id in ["a/value", "b/value"] {
+            let node = tree.find_by_id(id).expect("component value node");
+            assert_eq!(
+                client.effective_props(node).get("size"),
+                Some(&ResolvedPropValue::Number { value: 28.0 }),
+                "live override missing on {id}"
+            );
+        }
+        let overlay = client.build_live_preview_overlay();
+        for id in ["a/value", "b/value"] {
+            assert_eq!(
+                overlay
+                    .node_overrides
+                    .get(id)
+                    .and_then(|props| props.get("size")),
+                Some(&ResolvedPropValue::Number { value: 28.0 }),
+                "preview overlay missing live override on {id}"
+            );
+        }
+
+        // Call-site argument-derived props and screen-level nodes are instance-specific.
+        assert_eq!(
+            client.live_override_targets("a/title", "value"),
+            vec!["a/title"]
+        );
+        assert_eq!(client.live_override_targets("home", "padding"), vec!["home"]);
+        // Missing props inserted on a component template update all instances live too.
+        let mut missing_targets = client.live_override_targets("a/value", "shadow");
+        missing_targets.sort();
+        assert_eq!(missing_targets, vec!["a/value", "b/value"]);
+
+        client.clear_live_node_override("a/value", "size");
+        assert!(client.live_node_overrides.is_empty());
     }
 }

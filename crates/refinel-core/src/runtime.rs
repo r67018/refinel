@@ -516,6 +516,79 @@ pub struct RuntimeSnapshot {
     pub state: BTreeMap<String, RuntimeValue>,
     pub tree: RenderNode,
     pub revision: u64,
+    /// Maps node id -> property -> shared definition key for component properties.
+    /// Nodes in the same group edit the same component definition property and
+    /// should update together during live preview.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub component_prop_links: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+fn component_prop_links_for(
+    app: &App,
+    screen_name: &str,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let Some(screen) = app.screens.iter().find(|screen| screen.name == screen_name) else {
+        return BTreeMap::new();
+    };
+    if app.components.is_empty() {
+        return BTreeMap::new();
+    }
+    fn visit(
+        node: &ViewNode,
+        components: &[crate::ast::ComponentDecl],
+        links: &mut BTreeMap<String, BTreeMap<String, String>>,
+    ) {
+        if let Some(node_id) = node.id.as_deref().filter(|id| !id.is_empty()) {
+            let insert_target = node.props_insert_offset;
+            let wildcard_shared = components.iter().any(|component| {
+                insert_target >= component.span.start && insert_target <= component.span.end
+            });
+            let mut node_links: BTreeMap<String, String> = BTreeMap::new();
+            if wildcard_shared {
+                node_links.insert(
+                    "*".to_string(),
+                    format!("{insert_target}:{insert_target}"),
+                );
+            }
+            for prop in &node.props {
+                if prop.style_origin.is_some() {
+                    continue;
+                }
+                let target = match node.instance.as_deref() {
+                    Some(instance)
+                        if !(prop.value_span.start >= instance.call_span.start
+                            && prop.value_span.end <= instance.call_span.end) =>
+                    {
+                        crate::span::Span::new(node.props_insert_offset, node.props_insert_offset)
+                    }
+                    _ => prop.value_span,
+                };
+                let shared = components.iter().any(|component| {
+                    target.start >= component.span.start
+                        && target.start <= component.span.end
+                        && target.end <= component.span.end
+                });
+                if shared {
+                    let key = format!("{}:{}:{}", target.start, target.end, prop.name);
+                    node_links.insert(prop.name.clone(), key);
+                } else if wildcard_shared {
+                    // Explicitly mark existing instance-specific props (for example
+                    // call-site argument-derived props) so live preview does not
+                    // fall back to the shared insertion key.
+                    node_links.insert(prop.name.clone(), String::new());
+                }
+            }
+            if !node_links.is_empty() {
+                links.insert(node_id.to_string(), node_links);
+            }
+        }
+        for child in &node.children {
+            visit(child, components, links);
+        }
+    }
+    let mut links = BTreeMap::new();
+    visit(&screen.view, &app.components, &mut links);
+    links
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -535,6 +608,8 @@ pub struct RenderDiff {
     pub full_tree: Option<RenderNode>,
     #[serde(default)]
     pub animations: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub component_prop_links: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -775,6 +850,7 @@ impl Runtime {
             state: self.state.clone(),
             tree: self.tree.clone(),
             revision: self.revision,
+            component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
         }
     }
 
@@ -862,6 +938,7 @@ impl Runtime {
             node_patches,
             full_tree,
             animations: Vec::new(),
+            component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
         })
     }
 
@@ -1182,6 +1259,7 @@ impl Runtime {
             node_patches,
             full_tree,
             animations,
+            component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
         }))
     }
 
@@ -1259,6 +1337,7 @@ impl Runtime {
             node_patches,
             full_tree,
             animations,
+            component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
         })
     }
 
@@ -1288,6 +1367,7 @@ impl Runtime {
             node_patches: Vec::new(),
             full_tree: None,
             animations,
+            component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
         })
     }
 
@@ -1340,6 +1420,7 @@ impl Runtime {
             node_patches,
             full_tree,
             animations: Vec::new(),
+            component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
         })
     }
 
@@ -1375,6 +1456,7 @@ impl Runtime {
                 node_patches: Vec::new(),
                 full_tree: None,
                 animations: Vec::new(),
+                component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
             });
         }
 
@@ -1401,6 +1483,7 @@ impl Runtime {
             node_patches,
             full_tree,
             animations: Vec::new(),
+            component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
         })
     }
 }

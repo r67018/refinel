@@ -7063,3 +7063,56 @@ async fn imported_component_internal_elements_are_editable_in_place() {
         "error should name component: {res}"
     );
 }
+
+#[tokio::test]
+async fn imported_component_snapshot_links_group_shared_definition_props() {
+    let tmp = TempDirGuard::new("component-live-links");
+    let components_dir = tmp.file("components");
+    std::fs::create_dir_all(&components_dir).expect("components dir");
+    let component_source = r##"(component Card
+  (params (title :string))
+  (view
+    (vstack :id "root"
+      (text :id "fixed" :value "Fixed" :size 12 :color :color/text)
+      (text :id "title" :value title :size 14 :color :color/text))))
+"##;
+    std::fs::write(components_dir.join("card.rfl"), component_source).expect("write component");
+    let main_source = r##"(app LiveLinks
+  (import "components/card.rfl")
+  (tokens
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (view
+      (vstack :id "home"
+        (Card :id "a" :title "A")
+        (Card :id "b" :title "B")))))
+"##;
+    let rfl_path = tmp.file("app.rfl");
+    std::fs::write(&rfl_path, main_source).expect("write app");
+    let session = DevSession::load_file(&rfl_path).expect("load app");
+    let snapshot = session.snapshot().await.0;
+    let links = &snapshot.component_prop_links;
+    let a_fixed = links
+        .get("a/fixed")
+        .expect("a/fixed links missing");
+    let b_fixed = links
+        .get("b/fixed")
+        .expect("b/fixed links missing");
+    assert!(a_fixed.get("size").is_some());
+    assert_eq!(a_fixed.get("size"), b_fixed.get("size"));
+    // Argument-derived props edit only their call site, so they are not shared.
+    assert_eq!(
+        links
+            .get("a/title")
+            .and_then(|p| p.get("value"))
+            .map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        links
+            .get("b/title")
+            .and_then(|p| p.get("value"))
+            .map(String::as_str),
+        Some("")
+    );
+}
