@@ -724,16 +724,9 @@ pub fn render_inspector(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
 
-    // Header (drag grabber in Popover mode + node/pane title + presentation toggle)
-    root = root.child(render_header(
-        client,
-        ui_state.edit_pane,
-        theme,
-        is_popover,
-        callbacks,
-    ));
-
+    // Top bar (drag grabber in Popover mode + `要素`/`スタイル`/`テーマ` switcher + presentation toggle)
     let Some(snapshot) = client.snapshot.as_ref() else {
+        root = root.child(render_disconnected_header(theme, is_popover, callbacks));
         return root
             .child(
                 div()
@@ -754,12 +747,13 @@ pub fn render_inspector(
             .into_any_element();
     };
 
-    // Shared editing pane switcher (`要素` / `スタイル` / `テーマ`) stays available without a
-    // selected element so shared styles and theme tokens can be edited directly.
-    root = root.child(render_edit_pane_bar(
+    // Shared editing pane switcher (`要素` / `スタイル` / `テーマ`) sits on the top row
+    // alongside the presentation toggle so styles and theme need no duplicate heading.
+    root = root.child(render_top_pane_header(
         ui_state.edit_pane,
         card_outer_w,
         theme,
+        is_popover,
         motion,
         callbacks,
     ));
@@ -838,6 +832,8 @@ pub fn render_inspector(
     let selected_state = ui_state.active_node_state(node);
     let (edit_node, state_overridden_props) =
         resolve_editing_node(node, selected_state.as_deref());
+
+    root = root.child(render_selected_node_header(node, theme));
 
     if !matches!(node.kind.as_str(), "if" | "for") && !node.states.is_empty() {
         root = root.child(render_node_state_bar(
@@ -992,10 +988,87 @@ pub fn render_inspector(
     root.into_any_element()
 }
 
-fn render_edit_pane_bar(
+fn render_popover_grabber(
+    theme: &ResolvedTheme,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let on_drag = Rc::clone(&callbacks.on_start_popover_drag);
+    div()
+        .id("popover_grabber")
+        .w_full()
+        .h(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_grab()
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            cx.stop_propagation();
+            on_drag(ev.position, window, cx);
+        })
+        .child(
+            div()
+                .w(px(34.0))
+                .h(px(4.0))
+                .rounded_full()
+                .bg(theme.grabber_fill),
+        )
+        .into_any_element()
+}
+
+fn render_presentation_toggle_button(
+    is_popover: bool,
+    theme: &ResolvedTheme,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let on_toggle = Rc::clone(&callbacks.on_toggle_presentation);
+    let toggle_icon = if is_popover {
+        Icon::SidebarRight
+    } else {
+        Icon::FloatPanel
+    };
+    widgets::icon_circle_button(
+        "insp_toggle_pres",
+        toggle_icon,
+        26.0,
+        false,
+        true,
+        theme,
+        move |window, cx| on_toggle(window, cx),
+    )
+    .into_any_element()
+}
+
+fn render_disconnected_header(
+    theme: &ResolvedTheme,
+    is_popover: bool,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let mut col = div().flex().flex_col().w_full().flex_shrink_0();
+    if is_popover {
+        col = col.child(render_popover_grabber(theme, callbacks));
+    }
+    col.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .w_full()
+            .px(px(12.0))
+            .pt(px(if is_popover { 2.0 } else { 10.0 }))
+            .pb(px(6.0))
+            .child(render_presentation_toggle_button(
+                is_popover, theme, callbacks,
+            )),
+    )
+    .into_any_element()
+}
+
+fn render_top_pane_header(
     active: EditPane,
     card_outer_w: f32,
     theme: &ResolvedTheme,
+    is_popover: bool,
     motion: &mut MotionStore,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
@@ -1005,17 +1078,41 @@ fn render_edit_pane_bar(
         EditPane::Theme.label(),
     ];
     let on_pane = Rc::clone(&callbacks.on_select_edit_pane);
-    div()
+    let seg_width = (card_outer_w - 34.0).max(120.0);
+
+    let mut col = div().flex().flex_col().w_full().flex_shrink_0();
+    if is_popover {
+        col = col.child(render_popover_grabber(theme, callbacks));
+    }
+    let on_drag = Rc::clone(&callbacks.on_start_popover_drag);
+    let mut bar = div()
+        .id("inspector_top_bar")
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
         .w_full()
         .px(px(12.0))
+        .pt(px(if is_popover { 2.0 } else { 10.0 }))
         .pb(px(8.0))
-        .flex_shrink_0()
-        .child(widgets::segmented_control(
+        .flex_shrink_0();
+    if is_popover {
+        bar = bar
+            .cursor_grab()
+            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                cx.stop_propagation();
+                on_drag(ev.position, window, cx);
+            });
+    }
+
+    col.child(
+        bar.child(widgets::segmented_control(
             "edit_pane",
             "edit_pane_seg",
             &labels,
             active.index(),
-            card_outer_w,
+            seg_width,
             30.0,
             11.2,
             false,
@@ -1026,6 +1123,47 @@ fn render_edit_pane_bar(
                 on_pane(EditPane::from_index(idx), window, cx);
             },
         ))
+        .child(render_presentation_toggle_button(
+            is_popover, theme, callbacks,
+        )),
+    )
+    .into_any_element()
+}
+
+fn render_selected_node_header(node: &RenderNode, theme: &ResolvedTheme) -> AnyElement {
+    let raw_label = display_node_label(&node.id, node.source_id.as_deref());
+    let label = if raw_label.is_empty() {
+        node_kind_display_name(&node.kind).to_string()
+    } else {
+        raw_label
+    };
+    div()
+        .id("inspector_selected_node_title")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(7.0))
+        .w_full()
+        .px(px(14.0))
+        .pt(px(2.0))
+        .pb(px(6.0))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .child(lucide_icon(
+            Icon::for_node_kind(&node.kind),
+            14.0,
+            theme.text_secondary,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child(label),
+        )
         .into_any_element()
 }
 
@@ -1246,142 +1384,6 @@ fn render_node_ai_footer(
     );
 
     footer.into_any_element()
-}
-
-fn render_header(
-    client: &StudioClientState,
-    edit_pane: EditPane,
-    theme: &ResolvedTheme,
-    is_popover: bool,
-    callbacks: &InspectorCallbacks,
-) -> AnyElement {
-    let mut col = div().flex().flex_col().w_full().flex_shrink_0();
-
-    if is_popover {
-        let on_drag = Rc::clone(&callbacks.on_start_popover_drag);
-        col = col.child(
-            div()
-                .id("popover_grabber")
-                .w_full()
-                .h(px(16.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_grab()
-                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                    cx.stop_propagation();
-                    on_drag(ev.position, window, cx);
-                })
-                .child(
-                    div()
-                        .w(px(34.0))
-                        .h(px(4.0))
-                        .rounded_full()
-                        .bg(theme.grabber_fill),
-                ),
-        );
-    }
-
-    let on_drag_title = Rc::clone(&callbacks.on_start_popover_drag);
-    let mut title_area = div()
-        .id("inspector_header_title")
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(7.0))
-        .flex_1()
-        .min_w_0()
-        .h(px(26.0))
-        .overflow_hidden();
-
-    if is_popover {
-        title_area =
-            title_area
-                .cursor_grab()
-                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                    cx.stop_propagation();
-                    on_drag_title(ev.position, window, cx);
-                });
-    }
-
-    if edit_pane != EditPane::Element {
-        title_area = title_area.child(
-            div()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_primary)
-                .whitespace_nowrap()
-                .child(edit_pane.label()),
-        );
-    } else if let Some(node) = client.selected_node() {
-        let raw_label = display_node_label(&node.id, node.source_id.as_deref());
-        let label = if raw_label.is_empty() {
-            node_kind_display_name(&node.kind).to_string()
-        } else {
-            raw_label
-        };
-        title_area = title_area
-            .child(lucide_icon(
-                Icon::for_node_kind(&node.kind),
-                14.0,
-                theme.text_secondary,
-            ))
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_primary)
-                    .whitespace_nowrap()
-                    .child(label),
-            );
-    } else {
-        title_area = title_area.child(
-            div()
-                .text_size(px(13.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_primary)
-                .child("インスペクタ"),
-        );
-    }
-
-    let on_toggle = Rc::clone(&callbacks.on_toggle_presentation);
-    let toggle_icon = if is_popover {
-        Icon::SidebarRight
-    } else {
-        Icon::FloatPanel
-    };
-
-    col.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .w_full()
-            .px(px(14.0))
-            .pt(px(if is_popover { 2.0 } else { 12.0 }))
-            .pb(px(6.0))
-            .child(title_area)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .flex_shrink_0()
-                    .child(widgets::icon_circle_button(
-                        "insp_toggle_pres",
-                        toggle_icon,
-                        26.0,
-                        false,
-                        true,
-                        theme,
-                        move |window, cx| on_toggle(window, cx),
-                    )),
-            ),
-    )
-    .into_any_element()
 }
 
 fn render_category_bar(
