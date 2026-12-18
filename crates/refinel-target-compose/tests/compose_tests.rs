@@ -135,8 +135,9 @@ fn compiles_counter_example_to_unstyled_jetpack_compose() {
     ));
     assert!(screen.contains("Row("));
     assert!(screen.contains(
-        "horizontalArrangement = Arrangement.spacedBy(RefinelTokens.spaceSm, alignment = Alignment.CenterHorizontally)"
+        "horizontalArrangement = Arrangement.spacedBy(RefinelTokens.spaceSm, alignment = Alignment.Start)"
     ));
+    assert!(screen.contains("horizontalAlignment = Alignment.Start"));
     assert!(screen.contains(".testTag(\"home\")"));
     assert!(screen.contains(".testTag(\"title\")"));
     assert!(screen.contains(".testTag(\"memo_input\")"));
@@ -1052,4 +1053,23 @@ fn compiles_component_states_on_same_button_in_compose() {
     assert!(screen.contains("if (active) {"));
     assert!(screen.contains("\"On\""));
     assert!(screen.contains("\"Off\""));
+}
+
+#[test]
+fn compile_compose_emits_fractional_fill_for_percent_sizes() {
+    let source = r##"
+(app PercentComposeApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "half" :width 50% :height 25%)))))
+"##;
+    let app = parse_app(source).expect("parse percent app");
+    let bundle = compile_compose(&app).expect("compile_compose succeeds");
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(
+        screen.contains(".fillMaxWidth(0.5f).fillMaxHeight(0.25f)"),
+        "compose percent modifiers missing:\n{screen}"
+    );
+    assert!(!screen.contains(":width 50%"));
 }

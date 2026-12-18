@@ -664,24 +664,29 @@ async fn mock_mode_and_http_mcp_endpoint_work() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 30);
-    assert!(tools.iter().any(|t| t["name"] == "propose_variants"));
-    assert!(tools.iter().any(|t| t["name"] == "get_document"));
-    assert!(tools.iter().any(|t| t["name"] == "insert_node"));
-    assert!(tools.iter().any(|t| t["name"] == "upsert_action"));
-    assert!(tools.iter().any(|t| t["name"] == "replace_screen"));
-    assert!(tools.iter().any(|t| t["name"] == "apply_edits"));
-    let replace_screen = tools
-        .iter()
-        .find(|t| t["name"] == "replace_screen")
-        .expect("replace_screen tool");
+    assert_eq!(tools.len(), 11);
+    for tool in [
+        "get_document",
+        "get_language_reference",
+        "update_node",
+        "apply_edits",
+        "propose_variants",
+        "list_components",
+        "get_component",
+        "upsert_component",
+        "remove_component",
+        "verify",
+        "compile",
+    ] {
+        assert!(
+            tools.iter().any(|t| t["name"] == tool),
+            "missing core tool {tool}"
+        );
+    }
     assert!(
-        replace_screen["inputSchema"]["properties"]
-            .get("sexpr")
-            .is_none(),
-        "AI tool schema must not advertise raw S-expression editing"
+        !tools.iter().any(|t| t["name"] == "get_source"),
+        "legacy get_source must stay executable but not advertised"
     );
-    assert!(replace_screen["inputSchema"]["properties"]["screen"].is_object());
 
     let source_resp = post_json(
         &host_port,
@@ -3312,6 +3317,280 @@ async fn openai_verify_only_turn_does_not_claim_changes_were_applied() {
 }
 
 #[tokio::test]
+async fn openai_hidden_screen_edit_is_rejected_and_recovered() {
+    let tmp = TempDirGuard::new("openai-hidden-screen-repair");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let hidden_screen = json!({
+        "screen": {
+            "name": "Timers",
+            "view": {
+                "id": "timers_root",
+                "kind": "vstack",
+                "children": [
+                    { "id": "timers_title", "kind": "text", "props": { "value": "Timers" } }
+                ]
+            }
+        }
+    })
+    .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let saw_guard = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&saw_guard);
+    let mock_server = tokio::spawn(async move {
+        for turn in 0..6 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let request = read_http_request(&mut socket).await;
+            let body = http_json_body(&request);
+            if body["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["role"] == "tool"
+                        && message["content"].as_str().is_some_and(|content| {
+                            content.contains("表示中の画面は Home")
+                                && content.contains("screen_name")
+                        })
+                })
+            }) {
+                observed.store(1, Ordering::SeqCst);
+            }
+            let response_body = if turn == 0 {
+                sse_tool_call("call_hidden_screen", "replace_screen", &hidden_screen)
+            } else if turn == 1 {
+                let arguments =
+                    json!({ "node_id": "title", "prop": "size", "value": 36 }).to_string();
+                sse_tool_call("call_visible_edit", "update_node", &arguments)
+            } else {
+                sse_text("")
+            };
+            write_sse_response(&mut socket, &response_body).await;
+            if turn >= 2 {
+                break;
+            }
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("タイトルサイズを36にして").await;
+
+    assert_eq!(
+        saw_guard.load(Ordering::SeqCst),
+        1,
+        "the hidden-screen rejection must be returned to the model"
+    );
+    assert_eq!(reply.content, "変更を適用しました。");
+    assert_eq!(session.active_screen_name().await, "Home");
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 36"), "source:\n{source}");
+    assert!(!source.contains("(screen Timers"), "source:\n{source}");
+    assert!(
+        reply.tool_calls.iter().any(|record| {
+            record.name == "replace_screen" && record.status == ToolRunStatus::Error
+        }),
+        "the rejected hidden-screen edit must be logged as an error: {:?}",
+        reply.tool_calls
+    );
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn openai_hidden_screen_edit_without_retry_does_not_claim_changes_were_applied() {
+    let tmp = TempDirGuard::new("openai-hidden-screen-false-success");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let hidden_screen = json!({
+        "screen": {
+            "name": "Timers",
+            "view": {
+                "id": "timers_root",
+                "kind": "vstack",
+                "children": [
+                    { "id": "timers_title", "kind": "text", "props": { "value": "Timers" } }
+                ]
+            }
+        }
+    })
+    .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mock_server = tokio::spawn(async move {
+        for turn in 0..2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let _request = read_http_request(&mut socket).await;
+            let response_body = if turn == 0 {
+                sse_tool_call("call_hidden_screen", "replace_screen", &hidden_screen)
+            } else {
+                sse_text("")
+            };
+            write_sse_response(&mut socket, &response_body).await;
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("デモを作って").await;
+
+    assert_eq!(reply.content, "画面は変更されていません。");
+    assert_eq!(session.active_screen_name().await, "Home");
+    assert_eq!(reply.tool_calls.len(), 1);
+    assert_eq!(reply.tool_calls[0].name, "replace_screen");
+    assert_eq!(reply.tool_calls[0].status, ToolRunStatus::Error);
+    let (_, source) = session.snapshot().await;
+    assert_eq!(source, COUNTER_RFL);
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn openai_noop_edit_does_not_claim_changes_were_applied() {
+    let tmp = TempDirGuard::new("openai-noop-edit");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mock_server = tokio::spawn(async move {
+        for turn in 0..2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let _request = read_http_request(&mut socket).await;
+            let response_body = if turn == 0 {
+                let arguments =
+                    json!({ "node_id": "title", "prop": "size", "value": 28 }).to_string();
+                sse_tool_call("call_noop", "update_node", &arguments)
+            } else {
+                sse_text("")
+            };
+            write_sse_response(&mut socket, &response_body).await;
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("タイトルサイズを28にして").await;
+
+    assert_eq!(reply.content, "画面は変更されていません。");
+    let (_, source) = session.snapshot().await;
+    assert_eq!(source, COUNTER_RFL);
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn openai_keeps_current_request_read_results_across_tool_turns() {
+    let tmp = TempDirGuard::new("openai-current-read-retention");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let saw_retained_reads = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&saw_retained_reads);
+    let mock_server = tokio::spawn(async move {
+        for turn in 0..6 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let request = read_http_request(&mut socket).await;
+            let body = http_json_body(&request);
+            if turn == 2 {
+                let tool_contents: Vec<&str> = body["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|message| message["role"] == "tool")
+                    .filter_map(|message| message["content"].as_str())
+                    .collect();
+                if tool_contents.len() == 2
+                    && tool_contents[0].contains("\"document\"")
+                    && tool_contents[0].contains("CounterApp")
+                    && tool_contents[1].contains("\"app_name\"")
+                    && tool_contents
+                        .iter()
+                        .all(|content| *content != "{\"truncated\":true}")
+                {
+                    observed.store(1, Ordering::SeqCst);
+                }
+            }
+            let response_body = match turn {
+                0 => sse_tool_call("call_doc", "get_document", "{}"),
+                1 => sse_tool_call("call_state", "get_state", "{}"),
+                2 => {
+                    let arguments =
+                        json!({ "node_id": "title", "prop": "size", "value": 36 }).to_string();
+                    sse_tool_call("call_edit", "update_node", &arguments)
+                }
+                _ => sse_text(""),
+            };
+            write_sse_response(&mut socket, &response_body).await;
+            if turn >= 3 {
+                break;
+            }
+        }
+    });
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("store sk-test");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    let reply = chat.send_user_message("タイトルサイズを36にして").await;
+
+    assert_eq!(
+        saw_retained_reads.load(Ordering::SeqCst),
+        1,
+        "earlier reads in the same request must remain in provider context"
+    );
+    assert_eq!(reply.content, "変更を適用しました。");
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 36"), "source:\n{source}");
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
 async fn websocket_ai_chat_syncs_config_and_executes_edits() {
     let session = DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source");
     let ai_chat = Arc::new(AiChatEngine::new(Arc::clone(&session)));
@@ -5364,30 +5643,28 @@ async fn openai_screen_tools_advertise_structured_editing_only() {
     let req_text = captured_req.lock().unwrap().clone();
     for tool in [
         "get_document",
-        "insert_node",
-        "replace_node",
-        "remove_node",
+        "get_language_reference",
+        "update_node",
         "apply_edits",
-        "replace_screen",
         "propose_variants",
-        "upsert_token",
-        "upsert_style",
-        "upsert_record",
-        "upsert_enum",
-        "upsert_function",
-        "upsert_state",
-        "upsert_action",
-        "rename_app",
+        "verify",
+        "compile",
     ] {
         assert!(
             req_text.contains(&format!("\"name\":\"{tool}\"")),
-            "missing structured tool {tool} in request:\n{req_text}"
+            "missing core tool {tool} in request:\n{req_text}"
         );
     }
     assert!(
         !req_text.contains("\"name\":\"get_source\""),
         "screen-scope AI tools must not advertise get_source"
     );
+    for hidden in ["get_selection", "get_state", "insert_node", "replace_screen"] {
+        assert!(
+            !req_text.contains(&format!("\"name\":\"{hidden}\"")),
+            "collapsed screen tools must not advertise {hidden}"
+        );
+    }
     assert!(
         !req_text.contains("\\\"sexpr\\\"") && !req_text.contains("\"sexpr\""),
         "tool schemas must not advertise raw S-expression editing"
@@ -5401,6 +5678,10 @@ async fn openai_screen_tools_advertise_structured_editing_only() {
         "system prompt must not embed the semantic document"
     );
     assert!(!req_text.contains("現在のドキュメント"));
+    assert!(
+        !req_text.contains("expected_revision"),
+        "AI tool schemas must omit the repeated revision guard"
+    );
 }
 
 #[tokio::test]
@@ -5659,21 +5940,409 @@ async fn structured_edits_are_compact_batched_and_scoped() {
     assert_eq!(session.current_revision().await, revision_before_fail);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn node_scoped_update_node_props_updates_target_and_rejects_other_nodes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("node-props-ai");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+
+    let counter_file = tmp.file("turn_count.txt");
+    let script_path = tmp.file("mock_node_props_cli.sh");
+    let script = format!(
+        r##"#!/bin/sh
+COUNT_FILE="{counter}"
+N=0
+if [ -f "$COUNT_FILE" ]; then
+  N=$(cat "$COUNT_FILE")
+fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+
+if [ "$N" -eq 1 ]; then
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"title","props":{{"size":42,"color":"#22AA88","weight":null}}}}}}</refinel_tool>'
+  exit 0
+fi
+
+if [ "$N" -eq 3 ]; then
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"inc_btn","props":{{"radius":22}}}}}}</refinel_tool>'
+  exit 0
+fi
+
+echo '調整しました。'
+"##,
+        counter = counter_file.display(),
+    );
+    std::fs::write(&script_path, script).expect("write mock script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod mock script");
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let cfg = AiConfig {
+        backend: AiBackendKind::CustomCli,
+        cli_preset: CliPreset::Custom,
+        cli_command: script_path.display().to_string(),
+        ..Default::default()
+    };
+    let chat = AiChatEngine::with_config(Arc::clone(&session), cfg);
+
+    let result = chat
+        .send_node_message("title", "色とサイズを調整して")
+        .await;
+    assert!(!result.busy);
+    assert!(result.last_error.is_none(), "err: {:?}", result.last_error);
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 42"), "source:\n{source}");
+    assert!(source.contains(":color \"#22AA88\""), "source:\n{source}");
+    assert!(!source.contains(":weight :bold"), "source:\n{source}");
+
+    let result = chat.send_node_message("title", "ボタンの角丸も変えて").await;
+    assert!(!result.busy);
+    assert!(result.last_error.is_none(), "err: {:?}", result.last_error);
+    let (_, source) = session.snapshot().await;
+    assert!(
+        !source.contains(":radius 22"),
+        "other node must not be modified:\n{source}"
+    );
+    assert!(source.contains(":size 42"), "source:\n{source}");
+}
+
+#[tokio::test]
+async fn get_document_includes_state_selection_and_compact_summary() {
+    let session =
+        Arc::new(DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source"));
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+
+    let (is_err, initial) = call_mcp_tool(&server, 1, "get_document", json!({})).await;
+    assert!(!is_err, "get_document failed: {initial}");
+    assert!(initial.get("selected_node_id").is_none());
+    assert_eq!(
+        initial["state"]["count"],
+        json!({ "type": "int", "value": 0 })
+    );
+
+    session.select_node(Some("title".to_string()), None, None);
+    let (is_err, selected) = call_mcp_tool(&server, 2, "get_document", json!({})).await;
+    assert!(!is_err, "get_document failed: {selected}");
+    assert_eq!(selected["selected_node_id"], json!("title"));
+    assert_eq!(
+        selected["state"]["copied"],
+        json!({ "type": "bool", "value": false })
+    );
+
+    let full_len = selected.to_string().len();
+    let (is_err, summary) =
+        call_mcp_tool(&server, 3, "get_document", json!({ "summary": true })).await;
+    assert!(!is_err, "summary get_document failed: {summary}");
+    assert!(
+        summary.to_string().len() < full_len,
+        "summary document must be smaller than full document: summary={} full={}",
+        summary.to_string().len(),
+        full_len
+    );
+    assert_eq!(summary["document"]["app"], json!("CounterApp"));
+    assert_eq!(summary["document"]["screens"][0]["name"], json!("Home"));
+    assert_eq!(summary["document"]["screens"][0]["view"]["id"], json!("home"));
+    assert_eq!(
+        summary["document"]["screens"][0]["states"][0]["name"],
+        json!("count")
+    );
+    assert_eq!(
+        summary["document"]["screens"][0]["actions"][0]["name"],
+        json!("increment")
+    );
+    assert!(
+        summary["document"]["screens"][0]["actions"][0]
+            .get("body")
+            .is_none(),
+        "summary action entries must omit full statement bodies"
+    );
+    assert!(
+        summary["document"]["tokens"]["colors"]
+            .as_array()
+            .expect("color token names")
+            .iter()
+            .any(|name| name == "primary"),
+        "summary must keep token names"
+    );
+}
+
+#[tokio::test]
+async fn update_node_props_sets_and_removes_properties_atomically() {
+    let session =
+        Arc::new(DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source"));
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+    let revision = session.current_revision().await;
+    let (is_err, result) = call_mcp_tool(
+        &server,
+        1,
+        "update_node",
+        json!({
+            "node_id": "title",
+            "props": {
+                "size": 36,
+                "color": "#112233",
+                "weight": null
+            },
+            "expected_revision": revision
+        }),
+    )
+    .await;
+    assert!(!is_err, "update_node props failed: {result}");
+    assert_eq!(result["ok"], json!(true));
+    assert_eq!(result["revision"], json!(revision + 1));
+    assert_eq!(result["changed_nodes"], json!(["title"]));
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 36"), "source:\n{source}");
+    assert!(source.contains(":color \"#112233\""), "source:\n{source}");
+    assert!(!source.contains(":weight :bold"), "source:\n{source}");
+
+    let (is_err, _) = call_mcp_tool(
+        &server,
+        2,
+        "update_node",
+        json!({ "node_id": "title", "props": {} }),
+    )
+    .await;
+    assert!(is_err, "empty props must be rejected");
+    let (is_err, _) = call_mcp_tool(
+        &server,
+        3,
+        "update_node",
+        json!({ "props": { "size": 20 } }),
+    )
+    .await;
+    assert!(is_err, "props without node_id must be rejected");
+}
+
+#[tokio::test]
+async fn apply_edits_accepts_flat_op_and_legacy_tool_entries() {
+    let session =
+        Arc::new(DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source"));
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+    let revision = session.current_revision().await;
+    let (is_err, result) = call_mcp_tool(
+        &server,
+        1,
+        "apply_edits",
+        json!({
+            "expected_revision": revision,
+            "edits": [
+                {
+                    "op": "update_node",
+                    "node_id": "title",
+                    "props": { "size": 34 }
+                },
+                {
+                    "op": "insert_node",
+                    "parent_id": "buttons",
+                    "index": 0,
+                    "node": {
+                        "id": "reset_btn",
+                        "kind": "button",
+                        "props": { "label": "Reset" }
+                    }
+                }
+            ]
+        }),
+    )
+    .await;
+    assert!(!is_err, "flat apply_edits failed: {result}");
+    assert_eq!(result["ok"], json!(true));
+    assert_eq!(result["revision"], json!(revision + 1));
+    assert_eq!(result["changed_nodes"], json!(["title", "reset_btn"]));
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 34"), "source:\n{source}");
+    assert!(source.contains(":id \"reset_btn\""), "source:\n{source}");
+
+    let (is_err, result) = call_mcp_tool(
+        &server,
+        2,
+        "apply_edits",
+        json!({
+            "edits": [{
+                "tool": "update_node",
+                "arguments": { "node_id": "title", "prop": "size", "value": 38 }
+            }]
+        }),
+    )
+    .await;
+    assert!(!is_err, "legacy apply_edits failed: {result}");
+    let (_, source) = session.snapshot().await;
+    assert!(source.contains(":size 38"), "source:\n{source}");
+
+    let (is_err, _) = call_mcp_tool(
+        &server,
+        3,
+        "apply_edits",
+        json!({
+            "edits": [{
+                "op": "update_node",
+                "node_id": "title",
+                "prop": "size",
+                "value": 12,
+                "expected_revision": 0
+            }]
+        }),
+    )
+    .await;
+    assert!(is_err, "flat edit must reject nested expected_revision");
+}
+
 #[test]
 fn mcp_tool_definitions_stay_compact() {
     let definitions = refinel_server::mcp::tool_definitions();
+    assert_eq!(definitions.len(), 11);
     let json = serde_json::to_string(&definitions).expect("serialize tool definitions");
     assert!(
-        json.len() < 16000,
+        json.len() < 11000,
         "tool definitions grew too large: {} chars",
         json.len()
     );
+    for tool in [
+        "get_document",
+        "get_language_reference",
+        "update_node",
+        "apply_edits",
+        "propose_variants",
+        "list_components",
+        "get_component",
+        "upsert_component",
+        "remove_component",
+        "verify",
+        "compile",
+    ] {
+        assert!(
+            definitions
+                .iter()
+                .any(|definition| definition["name"] == tool),
+            "{tool} must be advertised"
+        );
+    }
+    let apply_edits = definitions
+        .iter()
+        .find(|def| def["name"] == "apply_edits")
+        .expect("apply_edits definition");
+    let apply_desc = apply_edits["description"].as_str().unwrap_or("");
     assert!(
-        definitions
-            .iter()
-            .any(|definition| definition["name"] == "apply_edits"),
-        "apply_edits must be advertised"
+        apply_desc.contains("upsert_tick") && apply_desc.contains("remove_tick"),
+        "apply_edits description must list tick ops: {apply_desc}"
     );
+
+    // Every ViewKind from refinel-core must appear in the view node description,
+    // which also documents imported component names and slot.
+    let propose_variants = definitions
+        .iter()
+        .find(|def| def["name"] == "propose_variants")
+        .expect("propose_variants definition");
+    let kind_description = propose_variants["inputSchema"]["properties"]["variants"]["items"]
+        ["properties"]["screen"]["properties"]["view"]["description"]
+        .as_str()
+        .expect("view description");
+    for kind in refinel_core::ast::ViewKind::ALL {
+        assert!(
+            kind_description.contains(kind.as_str()),
+            "view schema missing view kind '{}'",
+            kind.as_str()
+        );
+    }
+}
+
+#[tokio::test]
+async fn mcp_language_reference_and_tick_tools_work_end_to_end() {
+    let source = r##"(app RunnerMcpTest
+  (screen Home
+    (state running :bool true)
+    (state x :int 0)
+    (action step [] (set! x (+ x 1)))
+    (view
+      (zstack :id "stage" :width 300 :height 160 :clip true
+        (box :id "player" :width 24 :height 24 :offset-x x :offset-y 0)))))
+"##;
+    let session = DevSession::from_source(source.to_string(), None).expect("session");
+    let server = McpServer::new(McpBackend::Local(session.clone()));
+
+    let ref_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "get_language_reference",
+                "arguments": { "topic": "ticks" }
+            }
+        }))
+        .await
+        .expect("reference response");
+    assert_eq!(ref_resp["result"]["isError"], json!(false));
+    assert_eq!(
+        ref_resp["result"]["structuredContent"]["topic"],
+        json!("ticks")
+    );
+    assert!(
+        ref_resp["result"]["structuredContent"]["ticks"]["example_tick"]["every_ms"]
+            .as_f64()
+            .is_some()
+    );
+
+    let upsert_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "upsert_tick",
+                "arguments": {
+                    "every_ms": 16,
+                    "when": { "kind": "var", "name": "running" },
+                    "action": "step"
+                }
+            }
+        }))
+        .await
+        .expect("upsert_tick response");
+    assert_eq!(upsert_resp["result"]["isError"], json!(false));
+
+    let doc_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "get_document", "arguments": {} }
+        }))
+        .await
+        .expect("get_document response");
+    assert_eq!(
+        doc_resp["result"]["structuredContent"]["document"]["screens"][0]["ticks"][0]["action"],
+        json!("step")
+    );
+
+    let remove_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "remove_tick",
+                "arguments": { "action": "step" }
+            }
+        }))
+        .await
+        .expect("remove_tick response");
+    assert_eq!(remove_resp["result"]["isError"], json!(false));
+
+    let prompt = refinel_server::ai_providers::build_system_prompt(
+        &refinel_server::ai_providers::PromptContext {
+            scope: &refinel_server::ai_providers::AiEditScope::Screen,
+            active_screen: Some("Home"),
+        },
+        true,
+    );
+    assert!(prompt.contains("zstack"));
+    assert!(prompt.contains("get_language_reference"));
+    assert!(prompt.contains("upsert_tick"));
 }
 
 #[tokio::test]
@@ -5804,4 +6473,717 @@ async fn mcp_update_node_manages_component_states_on_same_component() {
     assert!(!is_err, "remove_state failed: {res}");
     let (_, source) = session.snapshot().await;
     assert!(!source.contains("(when :on"));
+}
+
+#[tokio::test]
+async fn dev_session_on_tick_once_fires_and_extends_with_key() {
+    let source = r#"
+(app OnceSessionApp
+  (screen Home
+    (state copied :bool false)
+    (state copy-seq :int 0)
+    (state hides :int 0)
+
+    (action copy []
+      (do
+        (set! copied true)
+        (set! copy-seq (+ copy-seq 1))))
+
+    (action hide-notice []
+      (do
+        (set! copied false)
+        (set! hides (+ hides 1))))
+
+    (on-tick :once 80 :when copied :key copy-seq (call hide-notice))
+
+    (view
+      (box :id "root"
+        (text :id "badge" :value (if copied "Copied" "Idle"))))))
+"#;
+    let session = DevSession::from_source(source.to_string(), None).expect("session");
+    assert!(!session.has_active_ticks());
+
+    let tick_handle = session.spawn_tick_loop();
+
+    // First tap starts 80ms countdown; another tap after 40ms extends it via :key.
+    session.invoke_action("copy", vec![]).await.expect("copy 1");
+    assert!(session.has_active_ticks());
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    session.invoke_action("copy", vec![]).await.expect("copy 2");
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    assert_eq!(
+        session.snapshot().await.0.state.get("copied"),
+        Some(&RuntimeValue::Bool(true)),
+        "timer should still be active because :key extended the deadline"
+    );
+
+    // Waiting past the extended 80ms deadline fires hide-notice once and goes idle.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if session.snapshot().await.0.state.get("copied") == Some(&RuntimeValue::Bool(false)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(16)).await;
+    }
+    let snap = session.snapshot().await.0;
+    assert_eq!(snap.state.get("copied"), Some(&RuntimeValue::Bool(false)));
+    assert_eq!(snap.state.get("hides"), Some(&RuntimeValue::Int(1)));
+    assert!(!session.has_active_ticks());
+
+    tick_handle.abort();
+}
+
+#[tokio::test]
+async fn mcp_components_upsert_insert_document_undo_and_remove_roundtrip() {
+    let tmp = TempDirGuard::new("mcp-components");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+
+    let (is_err, listed) = call_mcp_tool(&server, 1, "list_components", json!({})).await;
+    assert!(!is_err, "list_components failed: {listed}");
+    assert_eq!(listed["components"].as_array().unwrap().len(), 0);
+
+    let stat_card_view = json!({
+        "id": "card",
+        "kind": "vstack",
+        "props": {
+            "padding": ":space/md",
+            "bg": ":color/surface",
+            "gap": ":space/sm"
+        },
+        "children": [
+            {
+                "id": "label",
+                "kind": "text",
+                "props": {
+                    "value": { "kind": "var", "name": "title" },
+                    "color": ":color/text",
+                    "size": 16
+                }
+            },
+            {
+                "id": "display",
+                "kind": "text",
+                "props": {
+                    "value": { "kind": "var", "name": "value" },
+                    "color": ":color/text",
+                    "size": 28,
+                    "weight": ":bold"
+                }
+            },
+            {
+                "id": "action",
+                "kind": "button",
+                "props": {
+                    "label": { "kind": "var", "name": "action_label" },
+                    "on-tap": { "action": "on-press", "args": [] },
+                    "bg": ":color/text",
+                    "color": ":color/bg"
+                }
+            },
+            { "kind": "slot" }
+        ]
+    });
+    let (is_err, upserted) = call_mcp_tool(
+        &server,
+        2,
+        "upsert_component",
+        json!({
+            "name": "StatCard",
+            "params": [
+                { "name": "title", "type": "string" },
+                { "name": "value", "type": "string" },
+                { "name": "action_label", "type": "string", "default": "Add" },
+                { "name": "on-press", "type": "action" }
+            ],
+            "view": stat_card_view
+        }),
+    )
+    .await;
+    assert!(!is_err, "upsert_component failed: {upserted}");
+    assert_eq!(upserted["file"], json!("components/stat_card.rfl"));
+    assert_eq!(upserted["imported"], json!(true));
+
+    let component_path = tmp.file("components/stat_card.rfl");
+    let component_source = std::fs::read_to_string(&component_path).expect("component file");
+    assert!(component_source.contains("(component StatCard"));
+    assert!(component_source.contains("(params"));
+    assert!(component_source.contains("(action_label :string \"Add\")"));
+    assert!(component_source.contains("(on-press :action)"));
+    assert!(component_source.contains("(slot)"));
+    let main_source = std::fs::read_to_string(&rfl_path).expect("main source");
+    assert!(main_source.contains("(import \"components/stat_card.rfl\")"));
+
+    let (is_err, component) =
+        call_mcp_tool(&server, 3, "get_component", json!({ "name": "StatCard" })).await;
+    assert!(!is_err, "get_component failed: {component}");
+    assert_eq!(component["file"], json!("components/stat_card.rfl"));
+    assert_eq!(component["params"].as_array().unwrap().len(), 4);
+
+    let (is_err, document) = call_mcp_tool(&server, 4, "get_document", json!({})).await;
+    assert!(!is_err, "get_document failed: {document}");
+    assert_eq!(
+        document["document"]["imports"],
+        json!(["components/stat_card.rfl"])
+    );
+    assert_eq!(
+        document["document"]["components"][0]["name"],
+        json!("StatCard")
+    );
+
+    let (is_err, inserted) = call_mcp_tool(
+        &server,
+        5,
+        "insert_node",
+        json!({
+            "parent_id": "home",
+            "index": 0,
+            "node": {
+                "id": "stats",
+                "kind": "StatCard",
+                "props": {
+                    "title": "Current Count",
+                    "value": {
+                        "kind": "str",
+                        "args": [{ "kind": "var", "name": "count" }]
+                    },
+                    "on-press": { "action": "increment", "args": [] }
+                },
+                "children": [
+                    {
+                        "id": "note",
+                        "kind": "text",
+                        "props": { "value": "Tap Add", "color": ":color/text" }
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert!(!is_err, "insert_node component failed: {inserted}");
+
+    let snapshot = session.snapshot().await.0;
+    assert!(snapshot.tree.find_by_id("stats").is_some());
+    assert!(snapshot.tree.find_by_id("stats/display").is_some());
+    assert!(snapshot.tree.find_by_id("stats/action").is_some());
+    assert!(snapshot.tree.find_by_id("note").is_some());
+    let action_node = snapshot
+        .tree
+        .find_by_id("stats/action")
+        .expect("component action button");
+    assert!(action_node.props.iter().any(|prop| {
+        prop.name == "label"
+            && matches!(&prop.value, ResolvedPropValue::String { value } if value == "Add")
+    }));
+    let display = snapshot
+        .tree
+        .find_by_id("stats/display")
+        .expect("component display text");
+    assert!(display.props.iter().any(|prop| {
+        prop.name == "value"
+            && matches!(&prop.value, ResolvedPropValue::String { value } if value == "0")
+    }));
+
+    session
+        .invoke_action("increment", vec![])
+        .await
+        .expect("increment action");
+    let snapshot = session.snapshot().await.0;
+    let display = snapshot
+        .tree
+        .find_by_id("stats/display")
+        .expect("component display after increment");
+    assert!(display.props.iter().any(|prop| {
+        prop.name == "value"
+            && matches!(&prop.value, ResolvedPropValue::String { value } if value == "1")
+    }));
+
+    let (is_err, remove_err) = call_mcp_tool(
+        &server,
+        6,
+        "remove_component",
+        json!({ "name": "StatCard" }),
+    )
+    .await;
+    assert!(is_err, "remove should fail while component is used: {remove_err}");
+    assert!(component_path.exists());
+
+    session.undo().await.expect("undo insert");
+    let snapshot = session.snapshot().await.0;
+    assert!(snapshot.tree.find_by_id("stats").is_none());
+    session.undo().await.expect("undo component upsert");
+    assert!(session.get_component("StatCard").await.is_none());
+    assert!(
+        !std::fs::read_to_string(&rfl_path)
+            .unwrap()
+            .contains("components/stat_card.rfl")
+    );
+    session.redo().await.expect("redo component upsert");
+    session.redo().await.expect("redo insert");
+    let snapshot = session.snapshot().await.0;
+    assert!(snapshot.tree.find_by_id("stats").is_some());
+
+    let (is_err, removed_node) =
+        call_mcp_tool(&server, 7, "remove_node", json!({ "node_id": "stats" })).await;
+    assert!(!is_err, "remove_node failed: {removed_node}");
+    let (is_err, removed_component) = call_mcp_tool(
+        &server,
+        8,
+        "remove_component",
+        json!({ "name": "StatCard" }),
+    )
+    .await;
+    assert!(
+        !is_err,
+        "remove_component after removing usage failed: {removed_component}"
+    );
+    assert_eq!(removed_component["removed_file"], json!(true));
+    assert!(!component_path.exists());
+    assert!(
+        !std::fs::read_to_string(&rfl_path)
+            .unwrap()
+            .contains("components/stat_card.rfl")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ai_chat_can_add_a_component_file_and_use_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("ai-components");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+    let counter_file = tmp.file("turn_count.txt");
+    let prompt_log = tmp.file("prompt_log.txt");
+    let script_path = tmp.file("mock_component_cli.sh");
+
+    let script = format!(
+        r##"#!/bin/sh
+COUNT_FILE="{counter}"
+PROMPT_LOG="{prompt_log}"
+INPUT=$(cat)
+printf '=== TURN ===\n%s\n' "$INPUT" >> "$PROMPT_LOG"
+N=0
+if [ -f "$COUNT_FILE" ]; then
+  N=$(cat "$COUNT_FILE")
+fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+
+if [ "$N" -eq 1 ]; then
+  echo '<refinel_tool>{{"name":"upsert_component","arguments":{{"name":"Badge","params":[{{"name":"label","type":"string"}}],"view":{{"id":"badge","kind":"box","props":{{"padding":":space/sm","bg":":color/surface","radius":":radius/md"}},"children":[{{"id":"label","kind":"text","props":{{"value":{{"kind":"var","name":"label"}},"color":":color/text"}}}}]}}}}}}</refinel_tool>'
+  echo '<refinel_tool>{{"name":"insert_node","arguments":{{"parent_id":"home","index":0,"node":{{"id":"top_badge","kind":"Badge","props":{{"label":"Reusable"}}}}}}}}</refinel_tool>'
+  exit 0
+fi
+
+echo '再利用できるバッジを追加しました。'
+"##,
+        counter = counter_file.display(),
+        prompt_log = prompt_log.display(),
+    );
+    std::fs::write(&script_path, script).expect("write mock script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod mock script");
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let cfg = AiConfig {
+        backend: AiBackendKind::CustomCli,
+        cli_preset: CliPreset::Custom,
+        cli_command: script_path.display().to_string(),
+        ..Default::default()
+    };
+    let chat = AiChatEngine::with_config(Arc::clone(&session), cfg);
+    let reply = chat
+        .send_user_message("再利用できるバッジをコンポーネントにして")
+        .await;
+    assert!(
+        reply.content.contains("バッジ"),
+        "reply: {}",
+        reply.content
+    );
+    assert!(
+        reply
+            .tool_calls
+            .iter()
+            .any(|record| record.name == "upsert_component"
+                && record.status == ToolRunStatus::Success),
+        "tool calls: {:?}",
+        reply.tool_calls
+    );
+    assert!(
+        reply
+            .tool_calls
+            .iter()
+            .any(|record| record.name == "insert_node"
+                && record.status == ToolRunStatus::Success),
+        "tool calls: {:?}",
+        reply.tool_calls
+    );
+    assert!(tmp.file("components/badge.rfl").exists());
+    let snapshot = session.snapshot().await.0;
+    assert!(snapshot.tree.find_by_id("top_badge").is_some());
+    assert!(snapshot.tree.find_by_id("top_badge/label").is_some());
+
+    let logged = std::fs::read_to_string(&prompt_log).expect("read prompt log");
+    assert!(
+        logged.contains("upsert_component"),
+        "prompt must advertise component tools"
+    );
+    assert!(
+        logged.contains("list_components"),
+        "prompt must advertise component listing"
+    );
+}
+
+#[tokio::test]
+async fn component_file_hot_reload_updates_render_and_rejects_broken_edits() {
+    let tmp = TempDirGuard::new("component-hot-reload");
+    let components_dir = tmp.file("components");
+    std::fs::create_dir_all(&components_dir).expect("components dir");
+    let component_path = components_dir.join("pill.rfl");
+    let write_component = |label: &str| {
+        format!(
+            "(component Pill\n  (params (label :string \"{label}\"))\n  (view (box :id \"pill\" (text :id \"text\" :value label))))\n"
+        )
+    };
+    std::fs::write(&component_path, write_component("Initial")).expect("write component");
+    let main_source = r##"(app HotReload
+  (import "components/pill.rfl")
+  (screen Home
+    (view (vstack :id "root" (Pill :id "first")))))
+"##;
+    let rfl_path = tmp.file("app.rfl");
+    std::fs::write(&rfl_path, main_source).expect("write app");
+    let session = DevSession::load_file(&rfl_path).expect("load app");
+    let assert_label = |snapshot: &refinel_core::RuntimeSnapshot, expected: &str| {
+        let text = snapshot
+            .tree
+            .find_by_id("first/text")
+            .expect("component text node");
+        assert!(text.props.iter().any(|prop| {
+            prop.name == "value"
+                && matches!(&prop.value, ResolvedPropValue::String { value } if value == expected)
+        }));
+    };
+    assert_label(&session.snapshot().await.0, "Initial");
+
+    std::fs::write(&component_path, write_component("Updated")).expect("update component");
+    assert!(
+        session
+            .reload_from_disk_if_changed()
+            .await
+            .expect("reload component change")
+    );
+    assert_label(&session.snapshot().await.0, "Updated");
+
+    std::fs::write(
+        &component_path,
+        "(component Pill\n  (params (label :string \"Broken\"))\n  (view (box :id \"pill\" (text :id \"text\" :value :not-valid))))\n",
+    )
+    .expect("write broken component");
+    let err = session
+        .reload_from_disk_if_changed()
+        .await
+        .expect_err("broken component edit must fail");
+    assert!(
+        err.to_string().contains("components/pill.rfl"),
+        "error should name component file: {err}"
+    );
+    assert_label(&session.snapshot().await.0, "Updated");
+}
+
+#[tokio::test]
+async fn component_edit_undo_history_persists_across_restart() {
+    let tmp = TempDirGuard::new("component-undo-persist");
+    let components_dir = tmp.file("components");
+    std::fs::create_dir_all(&components_dir).expect("components dir");
+    let component_path = components_dir.join("pill.rfl");
+    let component_source = |value: &str| {
+        format!(
+            "(component Pill\n  (view (box :id \"pill\" (text :id \"label\" :value \"{value}\"))))\n"
+        )
+    };
+    let pill_view = |value: &str| {
+        json!({
+            "id": "pill",
+            "kind": "box",
+            "children": [{
+                "id": "label",
+                "kind": "text",
+                "props": { "value": value }
+            }]
+        })
+    };
+    std::fs::write(&component_path, component_source("One")).expect("write component");
+    let rfl_path = tmp.file("app.rfl");
+    std::fs::write(
+        &rfl_path,
+        r##"(app UndoComponents
+  (import "components/pill.rfl")
+  (screen Home (view (vstack :id "root" (Pill :id "first")))))
+"##,
+    )
+    .expect("write app");
+    let storage_paths = StoragePaths::with_base_dir(tmp.file("storage"));
+    let session =
+        DevSession::load_file_with_storage(&rfl_path, &storage_paths).expect("load app");
+    let rendered_value = |snapshot: &refinel_core::RuntimeSnapshot| -> String {
+        snapshot
+            .tree
+            .find_by_id("first/label")
+            .and_then(|node| {
+                node.props.iter().find_map(|prop| match &prop.value {
+                    ResolvedPropValue::String { value } if prop.name == "value" => {
+                        Some(value.clone())
+                    }
+                    _ => None,
+                })
+            })
+            .expect("rendered component text")
+    };
+    assert_eq!(rendered_value(&session.snapshot().await.0), "One");
+
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        1,
+        "upsert_component",
+        json!({ "name": "Pill", "view": pill_view("Two") }),
+    )
+    .await;
+    assert!(!is_err, "upsert_component failed: {res}");
+    assert_eq!(rendered_value(&session.snapshot().await.0), "Two");
+    assert!(std::fs::read_to_string(&component_path).unwrap().contains("\"Two\""));
+    drop(server);
+    drop(session);
+
+    let reopened =
+        DevSession::load_file_with_storage(&rfl_path, &storage_paths).expect("reload app");
+    assert_eq!(rendered_value(&reopened.snapshot().await.0), "Two");
+    let (_, _, can_undo, _) = reopened.snapshot_with_history().await;
+    assert!(can_undo, "component edit history should persist");
+    reopened.undo().await.expect("undo component edit");
+    assert_eq!(rendered_value(&reopened.snapshot().await.0), "One");
+    assert!(
+        std::fs::read_to_string(&component_path)
+            .unwrap()
+            .contains("\"One\"")
+    );
+}
+
+#[tokio::test]
+async fn imported_component_internal_elements_are_editable_in_place() {
+    let tmp = TempDirGuard::new("edit-imported-component");
+    let components_dir = tmp.file("components");
+    std::fs::create_dir_all(&components_dir).expect("components dir");
+    let component_path = components_dir.join("pill.rfl");
+    let component_source = r##"(component Pill
+  (params (label :string) (tone :color :color/primary))
+  (view
+    (vstack :id "root" :gap :space/sm :padding :space/md :bg tone
+      (text :id "title" :value label :size 16 :color :color/text)
+      (text :id "fixed" :value "Fixed" :size 12 :color :color/text)
+      (slot))))
+"##;
+    std::fs::write(&component_path, component_source).expect("write component");
+    let main_source = r##"(app EditImported
+  (import "components/pill.rfl")
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (space :sm 8)
+    (space :md 16))
+  (screen Home
+    (view
+      (vstack :id "home"
+        (Pill :id "p" :label "Hello" :tone :color/primary
+          (text :id "note" :value "Note"))))))
+"##;
+    let rfl_path = tmp.file("app.rfl");
+    std::fs::write(&rfl_path, main_source).expect("write app");
+    let session = DevSession::load_file(&rfl_path).expect("load app");
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+
+    // Fixed definition property edits the component file, not the main source.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        1,
+        "update_node",
+        json!({ "node_id": "p/fixed", "prop": "size", "value": 20 }),
+    )
+    .await;
+    assert!(!is_err, "edit fixed component prop failed: {res}");
+    assert_eq!(res["changed"], json!(true));
+    let component_after_size =
+        std::fs::read_to_string(&component_path).expect("read component file");
+    assert!(component_after_size.contains(":size 20"), "{component_after_size}");
+    assert_eq!(
+        std::fs::read_to_string(&rfl_path).expect("read main"),
+        main_source
+    );
+
+    // Argument-derived property edits the call-site argument in the main source.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        2,
+        "update_node",
+        json!({ "node_id": "p/title", "prop": "value", "value": "Updated" }),
+    )
+    .await;
+    assert!(!is_err, "edit argument-derived component prop failed: {res}");
+    assert_eq!(res["changed"], json!(true));
+    let main_after_label = std::fs::read_to_string(&rfl_path).expect("read main");
+    assert!(main_after_label.contains(":label \"Updated\""), "{main_after_label}");
+    assert!(
+        std::fs::read_to_string(&component_path)
+            .unwrap()
+            .contains(":value label")
+    );
+    let snapshot = session.snapshot().await.0;
+    let title = snapshot
+        .tree
+        .find_by_id("p/title")
+        .expect("component title node");
+    assert!(title.props.iter().any(|prop| {
+        prop.name == "value"
+            && matches!(&prop.value, ResolvedPropValue::String { value } if value == "Updated")
+    }));
+
+    // Definition value text edit updates the component file.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        3,
+        "update_node",
+        json!({ "node_id": "p/fixed", "prop": "value", "value": "Changed" }),
+    )
+    .await;
+    assert!(!is_err, "edit component text failed: {res}");
+    let component_after_text =
+        std::fs::read_to_string(&component_path).expect("read component file");
+    assert!(component_after_text.contains(":value \"Changed\""), "{component_after_text}");
+
+    // Slot children authored in the main source remain editable there.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        4,
+        "update_node",
+        json!({ "node_id": "note", "prop": "value", "value": "Note2" }),
+    )
+    .await;
+    assert!(!is_err, "edit slot child failed: {res}");
+    let main_after_note = std::fs::read_to_string(&rfl_path).expect("read main");
+    assert!(main_after_note.contains(":value \"Note2\""), "{main_after_note}");
+
+    // Root override not present in the definition is added at the call site.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        5,
+        "update_node",
+        json!({ "node_id": "p", "prop": "width", "value": 240 }),
+    )
+    .await;
+    assert!(!is_err, "edit component root override failed: {res}");
+    let main_after_width = std::fs::read_to_string(&rfl_path).expect("read main");
+    assert!(main_after_width.contains(":width 240"), "{main_after_width}");
+
+    // Removing a fixed prop edits the component definition and undo restores it.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        6,
+        "update_node",
+        json!({ "node_id": "p/fixed", "prop": "size", "remove": true }),
+    )
+    .await;
+    assert!(!is_err, "remove component prop failed: {res}");
+    let component_after_remove =
+        std::fs::read_to_string(&component_path).expect("read component file");
+    assert!(!component_after_remove.contains(":size 20"), "{component_after_remove}");
+    session.undo().await.expect("undo component prop edit");
+    let component_after_undo =
+        std::fs::read_to_string(&component_path).expect("read component file");
+    assert!(component_after_undo.contains(":size 20"), "{component_after_undo}");
+
+    // Toggling a stack axis on the component root edits the definition root tag.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        7,
+        "update_node",
+        json!({ "node_id": "p", "toggle_stack_axis": true }),
+    )
+    .await;
+    assert!(!is_err, "toggle component root axis failed: {res}");
+    let component_after_toggle =
+        std::fs::read_to_string(&component_path).expect("read component file");
+    assert!(component_after_toggle.contains("(hstack :id \"root\""), "{component_after_toggle}");
+
+    // Structural edits inside component instances stay locked like inline components.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        8,
+        "remove_node",
+        json!({ "node_id": "p/fixed" }),
+    )
+    .await;
+    assert!(is_err, "structural edit should be rejected: {res}");
+    assert!(
+        res.to_string().contains("component 'Pill'"),
+        "error should name component: {res}"
+    );
+}
+
+#[tokio::test]
+async fn imported_component_snapshot_links_group_shared_definition_props() {
+    let tmp = TempDirGuard::new("component-live-links");
+    let components_dir = tmp.file("components");
+    std::fs::create_dir_all(&components_dir).expect("components dir");
+    let component_source = r##"(component Card
+  (params (title :string))
+  (view
+    (vstack :id "root"
+      (text :id "fixed" :value "Fixed" :size 12 :color :color/text)
+      (text :id "title" :value title :size 14 :color :color/text))))
+"##;
+    std::fs::write(components_dir.join("card.rfl"), component_source).expect("write component");
+    let main_source = r##"(app LiveLinks
+  (import "components/card.rfl")
+  (tokens
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (view
+      (vstack :id "home"
+        (Card :id "a" :title "A")
+        (Card :id "b" :title "B")))))
+"##;
+    let rfl_path = tmp.file("app.rfl");
+    std::fs::write(&rfl_path, main_source).expect("write app");
+    let session = DevSession::load_file(&rfl_path).expect("load app");
+    let snapshot = session.snapshot().await.0;
+    let links = &snapshot.component_prop_links;
+    let a_fixed = links
+        .get("a/fixed")
+        .expect("a/fixed links missing");
+    let b_fixed = links
+        .get("b/fixed")
+        .expect("b/fixed links missing");
+    assert!(a_fixed.get("size").is_some());
+    assert_eq!(a_fixed.get("size"), b_fixed.get("size"));
+    // Argument-derived props edit only their call site, so they are not shared.
+    assert_eq!(
+        links
+            .get("a/title")
+            .and_then(|p| p.get("value"))
+            .map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        links
+            .get("b/title")
+            .and_then(|p| p.get("value"))
+            .map(String::as_str),
+        Some("")
+    );
 }

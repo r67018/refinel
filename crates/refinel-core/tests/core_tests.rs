@@ -1909,6 +1909,30 @@ fn rewrite_set_icon_and_toggle_stack_axis() {
 }
 
 #[test]
+fn align_anchor_defaults_to_leading_and_accepts_aliases() {
+    use refinel_core::{AlignAnchor, AxisAlign};
+
+    assert_eq!(AlignAnchor::from_keyword(None), AlignAnchor::LEADING);
+    assert_eq!(
+        AlignAnchor::LEADING,
+        AlignAnchor::new(AxisAlign::Start, AxisAlign::Center)
+    );
+    assert_eq!(AlignAnchor::from_keyword(Some("left")), AlignAnchor::LEADING);
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("right")),
+        AlignAnchor::new(AxisAlign::End, AxisAlign::Center)
+    );
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("right-bottom")),
+        AlignAnchor::new(AxisAlign::End, AxisAlign::End)
+    );
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("center")),
+        AlignAnchor::CENTER
+    );
+}
+
+#[test]
 fn verify_stacks_accept_two_dimensional_align_keywords() {
     let valid = r#"
 (app AlignApp
@@ -1918,7 +1942,13 @@ fn verify_stacks_accept_two_dimensional_align_keywords() {
         (hstack :id "row" :width :fill :align :leading
           (text :id "a" :value "A"))
         (vstack :id "panel" :height 120 :align :bottom-trailing
-          (text :id "b" :value "B"))))))
+          (text :id "b" :value "B"))
+        (vstack :id "left_alias" :align :left
+          (text :id "c" :value "C"))
+        (vstack :id "right_alias" :align :right
+          (text :id "d" :value "D"))
+        (vstack :id "corner_alias" :align :right-bottom
+          (text :id "e" :value "E"))))))
 "#;
     assert!(verify_source(valid).valid);
 
@@ -5015,6 +5045,7 @@ mod structured_editing_tests {
             }],
             functions: Vec::new(),
             actions: Vec::new(),
+            ticks: Vec::new(),
             view: NodeSpec {
                 id: Some("second_root".to_string()),
                 kind: "vstack".to_string(),
@@ -5368,6 +5399,134 @@ fn on_tick_verify_rejects_invalid_declarations() {
         "got: {:?}",
         report.diagnostics
     );
+
+    let both_modes = r#"
+(app BadTickBoth
+  (screen Home
+    (action step [] (do))
+    (on-tick :every 16 :once 100 (call step))
+    (view (box :id "root"))))
+"#;
+    assert!(parse_app(both_modes).is_err());
+
+    let no_mode = r#"
+(app BadTickNone
+  (screen Home
+    (action step [] (do))
+    (on-tick :when true (call step))
+    (view (box :id "root"))))
+"#;
+    assert!(parse_app(no_mode).is_err());
+
+    let bad_once_interval = r#"
+(app BadOnceInterval
+  (screen Home
+    (action step [] (do))
+    (on-tick :once 0 (call step))
+    (view (box :id "root"))))
+"#;
+    let report = verify_source(bad_once_interval);
+    assert!(
+        report.diagnostics.iter().any(|d| d.code == "invalid_tick_interval"),
+        "got: {:?}",
+        report.diagnostics
+    );
+}
+
+#[tokio::test]
+async fn on_tick_once_fires_once_cancels_and_restarts_on_key_change() {
+    let source = r#"
+(app OnceTickApp
+  (screen Home
+    (state visible :bool false)
+    (state seq :int 0)
+    (state fired-count :int 0)
+    (state always-seq :int 1)
+    (state always-count :int 0)
+
+    (action show []
+      (do
+        (set! visible true)
+        (set! seq (+ seq 1))))
+
+    (action dismiss []
+      (set! visible false))
+
+    (action hide-by-timer []
+      (do
+        (set! visible false)
+        (set! fired-count (+ fired-count 1))))
+
+    (action bump-always []
+      (set! always-seq (+ always-seq 1)))
+
+    (action on-always-done []
+      (set! always-count (+ always-count 1)))
+
+    (on-tick :once 300 :when visible :key seq (call hide-by-timer))
+    (on-tick :once 100 :key always-seq (call on-always-done))
+
+    (view
+      (box :id "root"
+        (text :id "status" :value (str fired-count ":" always-count))))))
+"#;
+
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+    let app = parse_app(source).expect("parse OnceTickApp");
+    let mut runtime = Runtime::new(app).expect("init runtime");
+    let host = MockCapabilityHost::new();
+
+    // Unconditional :once fires once after 100ms, then becomes idle.
+    assert!(runtime.has_active_ticks());
+    assert!(runtime.advance_ticks(50.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(0)));
+
+    runtime.advance_ticks(50.0, &host).await.unwrap().expect("always once fires");
+    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(1)));
+    assert!(!runtime.has_active_ticks());
+
+    // Extra time does not re-fire :once.
+    assert!(runtime.advance_ticks(500.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(1)));
+
+    // Changing :key while :when is still true re-arms :once.
+    runtime.dispatch_action("bump-always", &[], &host).await.unwrap();
+    assert!(runtime.has_active_ticks());
+    runtime.advance_ticks(100.0, &host).await.unwrap().expect("always once re-fires on key");
+    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(2)));
+    assert!(!runtime.has_active_ticks());
+
+    // Show notice (visible=true, seq=1), wait 200ms, then tap again (seq=2) to extend countdown.
+    runtime.dispatch_action("show", &[], &host).await.unwrap();
+    assert!(runtime.has_active_ticks());
+    assert!(runtime.advance_ticks(200.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("visible"), Some(&RuntimeValue::Bool(true)));
+
+    // Repeated tap bumps :key while visible stays true -> countdown resets to 0.
+    runtime.dispatch_action("show", &[], &host).await.unwrap();
+    assert!(runtime.advance_ticks(200.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("visible"), Some(&RuntimeValue::Bool(true)));
+    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(0)));
+
+    // Remaining 100ms completes the 300ms window and fires exactly once.
+    runtime.advance_ticks(100.0, &host).await.unwrap().expect("hide fires");
+    assert_eq!(runtime.state().get("visible"), Some(&RuntimeValue::Bool(false)));
+    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(1)));
+    assert!(!runtime.has_active_ticks());
+
+    // Manual dismiss cancels pending :once timer; showing again restarts from 0.
+    runtime.dispatch_action("show", &[], &host).await.unwrap();
+    assert!(runtime.advance_ticks(250.0, &host).await.unwrap().is_none());
+    runtime.dispatch_action("dismiss", &[], &host).await.unwrap();
+    assert!(!runtime.has_active_ticks());
+    assert!(runtime.advance_ticks(200.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(1)));
+
+    runtime.dispatch_action("show", &[], &host).await.unwrap();
+    assert!(runtime.advance_ticks(250.0, &host).await.unwrap().is_none());
+    runtime.advance_ticks(50.0, &host).await.unwrap().expect("fires after full 300ms");
+    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(2)));
 }
 
 #[tokio::test]
@@ -5980,4 +6139,791 @@ async fn component_states_parse_verify_runtime_rewrite_and_lower() {
             .iter()
             .any(|d| d.code == "duplicate_view_state")
     );
+}
+
+#[test]
+fn percentage_size_props_parse_verify_render_rewrite_and_resolve() {
+    use refinel_core::ast::PropEntry;
+    use refinel_core::document::{DocumentSpec, PropValueSpec};
+    use refinel_core::printer::render_prop_value;
+
+    let source = r##"(app PercentSizeApp
+  (styles
+    (style :half :width 50% :height 25%))
+  (screen Home
+    (view
+      (vstack :id "root" :width 100% :height 100%
+        (box :id "half" :style :style/half :width 50%)
+        (box :id "tall" :height 33.5%)))))
+"##;
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+    let app = parse_app(source).expect("parse percent app");
+    let half = app.screens[0].view.find_by_id("half").expect("half node");
+    assert_eq!(half.prop("width").and_then(PropEntry::percent), Some(50.0));
+    let tall = app.screens[0].view.find_by_id("tall").expect("tall node");
+    assert_eq!(tall.prop("height").and_then(PropEntry::percent), Some(33.5));
+
+    // Runtime resolves percentage literals to a dedicated wire value.
+    let runtime = Runtime::new(app.clone()).expect("runtime");
+    let tree = runtime.tree();
+    let tall = tree.find_by_id("tall").expect("tall");
+    assert_eq!(
+        tall.props
+            .iter()
+            .find(|p| p.name == "height")
+            .map(|p| p.value.clone()),
+        Some(ResolvedPropValue::Percent { value: 33.5 })
+    );
+
+    // Printer and structured JSON document render percentages as `NN%`.
+    let literal = PropValueSpec::Literal(LiteralValue::Percent(50.0));
+    assert_eq!(
+        render_prop_value("width", &literal).expect("render percent literal"),
+        "50%"
+    );
+    let document = DocumentSpec::from_app(&app);
+    let screen_json = serde_json::to_value(&document.screens[0]).expect("screen json");
+    assert_eq!(
+        screen_json["view"]["children"][0]["props"]["width"],
+        json!("50%")
+    );
+    assert_eq!(
+        screen_json["view"]["children"][1]["props"]["height"],
+        json!("33.5%")
+    );
+
+    // Rewrites insert and update percentage literals while preserving verification.
+    let (inserted, _) = apply_and_verify(
+        source,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "tall".to_string(),
+            prop: "width".to_string(),
+            value: LiteralValue::Percent(75.0),
+        }],
+    )
+    .expect("insert percent width");
+    assert!(inserted.contains(":width 75%"));
+    let (updated, updated_app) = apply_and_verify(
+        &inserted,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "half".to_string(),
+            prop: "width".to_string(),
+            value: LiteralValue::Percent(40.5),
+        }],
+    )
+    .expect("update percent width");
+    assert!(updated.contains(":width 40.5%"));
+    assert_eq!(
+        updated_app.screens[0]
+            .view
+            .find_by_id("half")
+            .unwrap()
+            .prop("width")
+            .and_then(PropEntry::percent),
+        Some(40.5)
+    );
+
+    // Percentages are limited to 0%..=100% and only valid for width/height.
+    for bad in ["-1%", "101%"] {
+        let bad_source = source.replace(":width 50%", &format!(":width {bad}"));
+        let report = verify_source(&bad_source);
+        assert!(
+            !report.valid,
+            "expected invalid percentage {bad} to be rejected"
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "invalid_prop_value")
+        );
+    }
+    let malformed = source.replace(":width 50%", ":width 50.5.5%");
+    assert!(
+        parse_app(&malformed).is_err(),
+        "malformed percentage should fail parsing"
+    );
+    let padding = source.replace(":width 50%", ":padding 50%");
+    assert!(
+        !verify_source(&padding).valid,
+        "percent padding must be rejected"
+    );
+    let font_size = source.replace(":height 33.5%", ":size 50%");
+    assert!(
+        !verify_source(&font_size).valid,
+        "percent size must be rejected"
+    );
+    let text_size = r##"(app PercentSizeText
+  (screen Home
+    (view
+      (vstack :id "root" (text :id "label" :value "Hi" :size 50%)))))
+"##;
+    assert!(
+        verify_source(text_size)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value"),
+        "percent text size must be rejected"
+    );
+    let bad_style = source.replace(":width 50% :height 25%", ":width 150%");
+    assert!(
+        verify_source(&bad_style)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_style_value")
+    );
+}
+
+#[test]
+fn all_examples_roundtrip_through_structured_document_and_printer() {
+    use refinel_core::document::DocumentSpec;
+    use refinel_core::printer::render_document;
+    use std::path::PathBuf;
+
+    let examples_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("examples");
+    let mut rfl_files: Vec<PathBuf> = std::fs::read_dir(&examples_dir)
+        .expect("read examples dir")
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            (path.extension().and_then(|ext| ext.to_str()) == Some("rfl")).then_some(path)
+        })
+        .collect();
+    rfl_files.sort();
+    assert!(!rfl_files.is_empty(), "expected at least one example .rfl");
+
+    for path in rfl_files {
+        let source = std::fs::read_to_string(&path).expect("read example");
+        let app = refinel_core::resolve_app_from_path(&source, &path)
+            .map(|resolved| resolved.app)
+            .unwrap_or_else(|err| panic!("failed to parse {}: {err:?}", path.display()));
+        let doc = DocumentSpec::from_app(&app);
+        let json_val = serde_json::to_value(&doc).expect("serialize DocumentSpec");
+        let decoded: DocumentSpec = serde_json::from_value(json_val)
+            .unwrap_or_else(|err| panic!("failed to decode DocumentSpec for {}: {err}", path.display()));
+        assert_eq!(decoded, doc, "JSON roundtrip mismatch for {}", path.display());
+
+        let printed = render_document(&decoded)
+            .unwrap_or_else(|err| panic!("failed to render DocumentSpec for {}: {err}", path.display()));
+        let report = verify_source(&printed);
+        assert!(
+            report.valid,
+            "rendered {} failed verification:\n{printed}\nerrors: {:?}",
+            path.display(),
+            report.diagnostics
+        );
+        let reparsed = parse_app(&printed).expect("reparse rendered example");
+        assert_eq!(
+            DocumentSpec::from_app(&reparsed),
+            doc,
+            "DocumentSpec roundtrip mismatch for {}:\n{printed}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn structured_tick_rewrites_and_invalid_prop_hints_work() {
+    use refinel_core::document::{DocumentSpec, ExprSpec, TickSpec};
+
+    let source = r##"(app GameDemo
+  (screen Home
+    (state running :bool true)
+    (state x :int 0)
+    (action step [] (set! x (+ x 1)))
+    (view
+      (zstack :id "stage" :width 320 :height 180 :clip true
+        (box :id "player" :width 24 :height 24 :offset-x x :offset-y 0)))))
+"##;
+    let (with_tick, app) = apply_and_verify(
+        source,
+        &[RewriteOp::UpsertTick {
+            screen_name: Some("Home".to_string()),
+            tick: TickSpec {
+                every_ms: Some(16.0),
+                once_ms: None,
+                when: Some(ExprSpec::Var("running".to_string())),
+                key: None,
+                action: "step".to_string(),
+                args: Vec::new(),
+            },
+        }],
+    )
+    .expect("upsert tick");
+    assert_eq!(app.screens[0].ticks.len(), 1);
+    assert_eq!(app.screens[0].ticks[0].interval_ms, 16.0);
+    assert_eq!(DocumentSpec::from_app(&app).screens[0].ticks.len(), 1);
+
+    let (updated_tick, app) = apply_and_verify(
+        &with_tick,
+        &[RewriteOp::UpsertTick {
+            screen_name: Some("Home".to_string()),
+            tick: TickSpec {
+                every_ms: None,
+                once_ms: Some(33.0),
+                when: None,
+                key: Some(ExprSpec::Var("x".to_string())),
+                action: "step".to_string(),
+                args: Vec::new(),
+            },
+        }],
+    )
+    .expect("replace existing tick");
+    assert_eq!(app.screens[0].ticks.len(), 1);
+    assert_eq!(app.screens[0].ticks[0].mode, refinel_core::TickMode::Once);
+    assert_eq!(app.screens[0].ticks[0].interval_ms, 33.0);
+    assert!(app.screens[0].ticks[0].when.is_none());
+    assert!(app.screens[0].ticks[0].key.is_some());
+
+    let (_, app) = apply_and_verify(
+        &updated_tick,
+        &[RewriteOp::RemoveTick {
+            screen_name: Some("Home".to_string()),
+            action: "step".to_string(),
+        }],
+    )
+    .expect("remove tick");
+    assert!(app.screens[0].ticks.is_empty());
+
+    // Invalid animation prop error lists allowed properties and points to on-tick.
+    let bad = r##"(app BadAnim
+  (screen Home
+    (view
+      (box :id "dino" :animate-end "done"))))
+"##;
+    let report = verify_source(bad);
+    assert!(!report.valid);
+    let msg = &report.diagnostics[0].message;
+    assert!(msg.contains("on-tick"), "expected on-tick hint: {msg}");
+    assert!(msg.contains("offset-x"), "expected allowed props in error: {msg}");
+}
+
+#[test]
+fn language_schema_reference_covers_all_view_kinds_and_topics() {
+    use refinel_core::ast::ViewKind;
+    use refinel_core::schema::{
+        LANGUAGE_REFERENCE_TOPICS, language_reference_json, prompt_language_summary,
+    };
+
+    for topic in LANGUAGE_REFERENCE_TOPICS {
+        let value = language_reference_json(Some(topic))
+            .unwrap_or_else(|err| panic!("topic '{topic}' failed: {err}"));
+        assert_eq!(value["topic"], json!(topic));
+    }
+
+    let all = language_reference_json(None).expect("all reference");
+    let views = all["views"].as_array().expect("views array");
+    for kind in ViewKind::ALL {
+        assert!(
+            views.iter().any(|v| v["kind"] == json!(kind.as_str())),
+            "missing view kind '{}' in language reference",
+            kind.as_str()
+        );
+    }
+
+    let summary = prompt_language_summary();
+    assert!(summary.contains("zstack"));
+    assert!(summary.contains("ticks"));
+    assert!(summary.contains("get_language_reference"));
+}
+
+#[test]
+fn imported_components_expand_params_defaults_slots_and_nested_components() {
+    use refinel_core::resolve_app;
+    use std::collections::HashMap;
+
+    let main_source = r##"(app ComponentApp
+  (import "components/card.rfl")
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8)
+    (space :md 16))
+  (screen Home
+    (state count :int 1)
+    (action increment [] (set! count (+ count 1)))
+    (view
+      (vstack :id "root"
+        (StatCard :id "stats" :title "Count" :value (str count)
+                  :on-press (call increment) :accent :color/primary
+          (text :id "note" :value "Hello"))))))
+"##;
+    let badge_source = r##"(component Badge
+  (params
+    (label :string)
+    (tone :color :color/primary))
+  (view
+    (box :id "pill" :padding :space/sm :bg tone
+      (text :id "label" :value label :color :color/text))))
+"##;
+    let card_source = r##"(import "./badge.rfl")
+
+(component StatCard
+  (params
+    (title :string)
+    (value :string)
+    (on-press :action)
+    (accent :color :color/primary))
+  (view
+    (vstack :id "card" :gap :space/sm :padding :space/md :bg :color/surface
+      (Badge :id "badge" :label title :tone accent)
+      (text :id "value" :value value :color :color/text)
+      (button :id "button" :label "Add" :color :color/text
+              :on-tap (call on-press))
+      (slot))))
+"##;
+    let files: HashMap<&str, &str> = HashMap::from([
+        ("components/card.rfl", card_source),
+        ("components/badge.rfl", badge_source),
+    ]);
+    let resolved = resolve_app(main_source, Some("app.rfl"), |path| {
+        files
+            .get(path)
+            .map(|source| source.to_string())
+            .ok_or_else(|| format!("missing {path}"))
+    })
+    .expect("resolve components");
+    let report = resolved.verify(None);
+    assert!(report.valid, "expected valid, got: {:?}", report.diagnostics);
+    assert_eq!(resolved.components.len(), 2);
+    assert_eq!(resolved.imports, vec!["components/card.rfl"]);
+
+    let root = &resolved.app.screens[0].view;
+    assert_eq!(root.id.as_deref(), Some("root"));
+    let card = root.find_by_id("stats").expect("stats root id");
+    assert_eq!(card.kind, ViewKind::VStack);
+    let badge = root.find_by_id("stats/badge").expect("nested badge root");
+    assert_eq!(badge.kind, ViewKind::Box);
+    let label = root
+        .find_by_id("stats/badge/label")
+        .expect("nested badge label");
+    assert_eq!(
+        label.prop("value").unwrap().value,
+        PropValue::Literal(LiteralValue::Str("Count".to_string()))
+    );
+    let button = root.find_by_id("stats/button").unwrap();
+    match &button.prop("on-tap").unwrap().value {
+        PropValue::ActionCall { name, .. } => assert_eq!(name, "increment"),
+        other => panic!("unexpected on-tap: {other:?}"),
+    }
+    assert!(root.find_by_id("note").is_some());
+    assert!(root.find_by_id("stats/note").is_none());
+
+    let runtime = Runtime::new(resolved.app.clone()).expect("runtime");
+    let snapshot = runtime.snapshot();
+    let count_text = snapshot
+        .tree
+        .find_by_id("stats/value")
+        .expect("value text rendered");
+    assert!(
+        count_text
+            .props
+            .iter()
+            .any(|prop| prop.name == "value"
+                && matches!(&prop.value, ResolvedPropValue::String { value } if value == "1"))
+    );
+}
+
+#[test]
+fn component_resolution_reports_file_scoped_errors_and_rejects_invalid_graphs() {
+    use refinel_core::resolve_app;
+    use std::collections::HashMap;
+
+    let main = r##"(app Bad
+  (import "components/card.rfl")
+  (screen Home
+    (view
+      (vstack :id "root"
+        (Card :id "card" :title "Hi" :tone :color/primary)))))
+"##;
+    let card = "(component Card\n  (params (title :string) (tone :color))\n  (view\n    (box :id \"box\"\n      (text :id \"title\" :value (str title) :color :nope/token))))\n";
+    let files = HashMap::from([("components/card.rfl", card)]);
+    let resolved = resolve_app(main, Some("app.rfl"), |path| {
+        files
+            .get(path)
+            .map(|source| source.to_string())
+            .ok_or_else(|| "missing".to_string())
+    })
+    .expect("component graph loads");
+    let report = resolved.verify(None);
+    assert!(!report.valid);
+    let diag = report
+        .diagnostics
+        .iter()
+        .find(|diag| diag.file.as_deref() == Some("components/card.rfl"))
+        .expect("diagnostic points at component file");
+    assert_eq!(diag.line, 5);
+    assert!(diag.line_text.contains(":nope/token"));
+
+    let missing_prop = r##"(app MissingProp
+  (import "components/card.rfl")
+  (screen Home
+    (view (vstack :id "root" (Card :id "card")))))
+"##;
+    let card = "(component Card\n  (params (title :string))\n  (view (text :id \"title\" :value title)))\n";
+    let files = HashMap::from([("components/card.rfl", card)]);
+    let report = resolve_app(missing_prop, Some("app.rfl"), |path| {
+        files
+            .get(path)
+            .map(|source| source.to_string())
+            .ok_or_else(|| "missing".to_string())
+    })
+    .expect_err("missing required prop must fail");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diag| diag.message.contains("missing argument"))
+    );
+
+    let cyclic = r##"(app Cyclic
+  (import "components/a.rfl")
+  (screen Home (view (box :id "root"))))
+"##;
+    let files = HashMap::from([
+        (
+            "components/a.rfl",
+            "(import \"./b.rfl\")\n(component A (view (box :id \"a\")))\n",
+        ),
+        (
+            "components/b.rfl",
+            "(import \"./a.rfl\")\n(component B (view (box :id \"b\")))\n",
+        ),
+    ]);
+    let report = resolve_app(cyclic, Some("app.rfl"), |path| {
+        files
+            .get(path)
+            .map(|source| source.to_string())
+            .ok_or_else(|| "missing".to_string())
+    })
+    .expect_err("import cycle must fail");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diag| diag.code == "circular_import")
+    );
+
+    let self_recursive = r##"(app Recursive
+  (import "components/node.rfl")
+  (screen Home
+    (view (vstack :id "root" (Node :id "node")))))
+"##;
+    let files = HashMap::from([(
+        "components/node.rfl",
+        "(component Node\n  (view (vstack :id \"node\" (Node :id \"child\"))))\n",
+    )]);
+    let report = resolve_app(self_recursive, Some("app.rfl"), |path| {
+        files
+            .get(path)
+            .map(|source| source.to_string())
+            .ok_or_else(|| "missing".to_string())
+    })
+    .expect_err("recursive component must fail");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diag| diag.message.contains("cannot contain itself"))
+    );
+}
+
+#[test]
+fn component_source_editing_and_import_rewrites_roundtrip() {
+    use refinel_core::document::{ComponentParamSpec, ComponentSpec, ExprSpec, NodeSpec, PropValueSpec};
+    use refinel_core::ast::ValueType;
+    use refinel_core::{
+        ComponentParamKind, remove_component_source, upsert_component_source,
+    };
+
+    let mut props = BTreeMap::new();
+    props.insert(
+        "value".to_string(),
+        PropValueSpec::Expr(ExprSpec::Var("label".to_string())),
+    );
+    let component = ComponentSpec {
+        name: "Chip".to_string(),
+        file: String::new(),
+        params: vec![
+            ComponentParamSpec {
+                name: "label".to_string(),
+                kind: ComponentParamKind::Value(ValueType::String),
+                default: None,
+            },
+            ComponentParamSpec {
+                name: "tone".to_string(),
+                kind: ComponentParamKind::Color,
+                default: Some(PropValueSpec::TokenRef {
+                    category: TokenCategory::Color,
+                    name: "primary".to_string(),
+                }),
+            },
+        ],
+        view: NodeSpec {
+            id: Some("chip".to_string()),
+            kind: "box".to_string(),
+            props: BTreeMap::from([(
+                "bg".to_string(),
+                PropValueSpec::Expr(ExprSpec::Var("tone".to_string())),
+            )]),
+            states: Vec::new(),
+            condition: None,
+            for_loop: None,
+            children: vec![
+                NodeSpec {
+                    id: Some("label".to_string()),
+                    kind: "text".to_string(),
+                    props,
+                    states: Vec::new(),
+                    condition: None,
+                    for_loop: None,
+                    children: Vec::new(),
+                },
+                NodeSpec {
+                    id: None,
+                    kind: "slot".to_string(),
+                    props: BTreeMap::new(),
+                    states: Vec::new(),
+                    condition: None,
+                    for_loop: None,
+                    children: Vec::new(),
+                },
+            ],
+        },
+    };
+    let source = upsert_component_source("", &component).expect("create component source");
+    assert!(source.contains("(component Chip"));
+    assert!(source.contains("(label :string)"));
+    assert!(source.contains("(tone :color :color/primary)"));
+    assert!(source.contains("(slot)"));
+    let files = std::collections::HashMap::from([("components/chip.rfl", source.as_str())]);
+    let resolved = refinel_core::resolve_app(
+        "(app Demo\n  (tokens (color :surface :light \"#FFFFFF\" :dark \"#1E293B\") (color :primary :light \"#2563EB\" :dark \"#60A5FA\") (color :text :light \"#0F172A\" :dark \"#F8FAFC\"))\n  (import \"components/chip.rfl\")\n  (screen Home (view (vstack :id \"root\" (Chip :id \"c\" :label \"Hi\")))))\n",
+        Some("app.rfl"),
+        |path| {
+            files
+                .get(path)
+                .map(|source| source.to_string())
+                .ok_or_else(|| "missing".to_string())
+        },
+    );
+    assert!(resolved.is_ok());
+
+    let updated = upsert_component_source(
+        &source,
+        &ComponentSpec {
+            name: "Other".to_string(),
+            file: String::new(),
+            params: Vec::new(),
+            view: NodeSpec {
+                id: None,
+                kind: "box".to_string(),
+                props: BTreeMap::new(),
+                states: Vec::new(),
+                condition: None,
+                for_loop: None,
+                children: Vec::new(),
+            },
+        },
+    )
+    .expect("append second component");
+    assert!(updated.contains("(component Chip"));
+    assert!(updated.contains("(component Other"));
+    let removed = remove_component_source(&updated, "Other")
+        .expect("remove one component")
+        .expect("file retains Chip");
+    assert!(!removed.contains("(component Other"));
+    assert!(removed.contains("(component Chip"));
+    assert!(
+        remove_component_source(&removed, "Chip")
+            .expect("remove last component")
+            .is_none()
+    );
+
+    let app = r##"(app Imports
+  (screen Home (view (box :id "root"))))
+"##;
+    let with_import = apply_rewrites(
+        app,
+        &[RewriteOp::AddImport {
+            path: "./components/chip.rfl".to_string(),
+        }],
+    )
+    .expect("add import");
+    assert!(with_import.contains("(import \"components/chip.rfl\")"));
+    let again = apply_rewrites(
+        &with_import,
+        &[RewriteOp::AddImport {
+            path: "components/chip.rfl".to_string(),
+        }],
+    )
+    .expect("idempotent import");
+    assert_eq!(again, with_import);
+    let without = apply_rewrites(
+        &with_import,
+        &[RewriteOp::RemoveImport {
+            path: "components/chip.rfl".to_string(),
+        }],
+    )
+    .expect("remove import");
+    assert!(!without.contains("components/chip.rfl"));
+    assert!(parse_app(&without).is_ok());
+}
+
+#[test]
+fn project_rewrite_routes_component_definition_and_call_site_edits() {
+    use refinel_core::{apply_rewrite_to_project, resolve_app};
+    use std::collections::BTreeMap;
+
+    let main_source = r##"(app Edit
+  (import "components/pill.rfl")
+  (tokens
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (space :sm 8)
+    (space :md 16))
+  (screen Home
+    (view
+      (vstack :id "home"
+        (Pill :id "p" :label "Hello")))))
+"##;
+    let component_source = r##"(component Pill
+  (params (label :string))
+  (view
+    (vstack :id "root" :gap :space/sm :padding :space/md
+      (text :id "title" :value label :size 16 :color :color/text)
+      (text :id "fixed" :value "Fixed" :size 12 :color :color/text))))
+"##;
+    let component_files = BTreeMap::from([(
+        "components/pill.rfl".to_string(),
+        component_source.to_string(),
+    )]);
+    let resolve_with = |main: &str, files: &BTreeMap<String, String>| {
+        resolve_app(main, Some("app.rfl"), |path| {
+            files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| "missing".to_string())
+        })
+        .expect("resolve")
+    };
+
+    let resolved = resolve_with(main_source, &component_files);
+    let result = apply_rewrite_to_project(
+        &resolved,
+        main_source,
+        &component_files,
+        &RewriteOp::SetNodePropLiteral {
+            node_id: "p/fixed".to_string(),
+            prop: "size".to_string(),
+            value: LiteralValue::Int(18),
+        },
+    )
+    .expect("edit definition prop");
+    assert_eq!(result.main_source, main_source);
+    assert!(
+        result.component_files["components/pill.rfl"].contains(":size 18"),
+        "{:?}",
+        result.component_files
+    );
+
+    let resolved = resolve_with(&result.main_source, &result.component_files);
+    let result = apply_rewrite_to_project(
+        &resolved,
+        &result.main_source,
+        &result.component_files,
+        &RewriteOp::SetNodePropLiteral {
+            node_id: "p/title".to_string(),
+            prop: "value".to_string(),
+            value: LiteralValue::Str("Updated".to_string()),
+        },
+    )
+    .expect("edit argument-derived prop");
+    assert!(result.main_source.contains(":label \"Updated\""), "{}", result.main_source);
+    assert!(
+        result.component_files["components/pill.rfl"].contains(":value label"),
+        "{:?}",
+        result.component_files
+    );
+
+    let resolved = resolve_with(&result.main_source, &result.component_files);
+    let result = apply_rewrite_to_project(
+        &resolved,
+        &result.main_source,
+        &result.component_files,
+        &RewriteOp::RemoveNodeProp {
+            node_id: "p/fixed".to_string(),
+            prop: "size".to_string(),
+        },
+    )
+    .expect("remove definition prop");
+    assert!(!result.component_files["components/pill.rfl"].contains(":size 18"));
+    let resolved = resolve_with(&result.main_source, &result.component_files);
+    assert!(resolved.verify(None).valid);
+    assert!(component_files.contains_key("components/pill.rfl"));
+}
+
+#[test]
+fn runtime_snapshot_groups_shared_component_definition_props_for_live_preview() {
+    let source = r##"(app ComponentLinks
+  (tokens
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8))
+  (component Card [title :string]
+    (view
+      (vstack :id "root" :gap :space/sm
+        (text :id "value" :value "Fixed" :size 12 :color :color/text)
+        (text :id "title" :value title :size 14 :color :color/text)
+        (slot))))
+  (screen Home
+    (view
+      (vstack :id "home"
+        (Card :id "a" :title "A" (text :id "a_note" :value "Note A"))
+        (Card :id "b" :title "B" (text :id "b_note" :value "Note B"))))))
+"##;
+    let app = parse_app(source).expect("parse");
+    let runtime = Runtime::new(app).expect("runtime");
+    let snapshot = runtime.snapshot();
+    let links = &snapshot.component_prop_links;
+    let a_value = links
+        .get("a/value")
+        .expect("a/value component prop links");
+    let b_value = links
+        .get("b/value")
+        .expect("b/value component prop links");
+    assert_eq!(a_value.get("size"), b_value.get("size"));
+    assert!(a_value.get("size").is_some());
+    // Fixed definition props are shared, while call-site argument-derived props
+    // and slot children are instance-specific.
+    assert_eq!(
+        links
+            .get("a/title")
+            .and_then(|p| p.get("value"))
+            .map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        links
+            .get("b/title")
+            .and_then(|p| p.get("value"))
+            .map(String::as_str),
+        Some("")
+    );
+    assert!(!links.contains_key("a_note"));
+    assert!(!links.contains_key("b_note"));
+    assert!(!links.contains_key("home"));
+    // Missing props inserted on a component template are shared across instances.
+    let a_insert = links
+        .get("a/value")
+        .and_then(|p| p.get("*"))
+        .expect("missing-prop insertion link");
+    let b_insert = links
+        .get("b/value")
+        .and_then(|p| p.get("*"))
+        .expect("missing-prop insertion link");
+    assert_eq!(a_insert, b_insert);
 }

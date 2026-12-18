@@ -597,6 +597,7 @@ pub enum SliderTarget {
         prop: String,
         min: f64,
         max: f64,
+        percent: bool,
     },
     TokenNumber {
         category: TokenCategory,
@@ -2853,6 +2854,7 @@ fn render_literal_editor(
             prop_name,
             effective,
             is_set_or_live,
+            node.props.iter().any(|p| p.name == prop_name),
             tokens,
             theme,
             preview_is_dark,
@@ -2911,20 +2913,22 @@ fn render_literal_editor(
             ResolvedPropValue::String { .. } => {
                 render_literal_string_editor(&node.id, prop_name, theme, inputs)
             }
-            ResolvedPropValue::Number { .. } => render_numeric_editor(
-                node,
-                prop_name,
-                effective,
-                is_set_or_live,
-                tokens,
-                None,
-                theme,
-                preview_is_dark,
-                fonts,
-                card_inner_w,
-                inputs,
-                callbacks,
-            ),
+            ResolvedPropValue::Number { .. } | ResolvedPropValue::Percent { .. } => {
+                render_numeric_editor(
+                    node,
+                    prop_name,
+                    effective,
+                    is_set_or_live,
+                    tokens,
+                    None,
+                    theme,
+                    preview_is_dark,
+                    fonts,
+                    card_inner_w,
+                    inputs,
+                    callbacks,
+                )
+            }
             ResolvedPropValue::Bool { value } => {
                 let current = *value;
                 let on_commit = Rc::clone(&callbacks.on_commit_ops);
@@ -3513,9 +3517,15 @@ fn render_numeric_editor(
 ) -> AnyElement {
     let ui_id = node.id.as_str();
     let edit_id = editable_node_id(node);
-    let (min_v, max_v) = slider_range(prop_name);
+    let is_percent_dimension =
+        matches!(prop_name, "width" | "height") && size_unit_is_percent(effective);
+    let (min_v, max_v) = if is_percent_dimension {
+        (0.0, 100.0)
+    } else {
+        slider_range(prop_name)
+    };
     let current = match effective {
-        ResolvedPropValue::Number { value } => *value,
+        ResolvedPropValue::Number { value } | ResolvedPropValue::Percent { value } => *value,
         _ => 0.0,
     };
     let clamped = current.clamp(min_v, max_v);
@@ -3531,6 +3541,7 @@ fn render_numeric_editor(
         prop: prop_name.to_string(),
         min: min_v,
         max: max_v,
+        percent: is_percent_dimension,
     };
 
     let input_key = format!("num:{key}");
@@ -3572,7 +3583,7 @@ fn render_numeric_editor(
     if !is_auto || prop_name == "shadow" {
         let unit = if matches!(prop_name, "duration" | "delay") {
             "ms"
-        } else if prop_name == "shadow" {
+        } else if prop_name == "shadow" || is_percent_dimension {
             "%"
         } else {
             "pt"
@@ -3636,9 +3647,49 @@ fn size_mode_index(effective: &ResolvedPropValue, is_set_or_live: bool) -> usize
         {
             1
         }
-        ResolvedPropValue::Number { .. } if is_set_or_live => 2,
+        ResolvedPropValue::Number { .. } | ResolvedPropValue::Percent { .. } if is_set_or_live => 2,
         _ => 0,
     }
+}
+
+fn size_unit_is_percent(effective: &ResolvedPropValue) -> bool {
+    matches!(effective, ResolvedPropValue::Percent { .. })
+}
+
+fn size_unit_ops(
+    node_id: &str,
+    prop_name: &str,
+    to_percent: bool,
+    effective: &ResolvedPropValue,
+) -> Vec<RewriteOp> {
+    if size_unit_is_percent(effective) == to_percent {
+        return Vec::new();
+    }
+    let current = match effective {
+        ResolvedPropValue::Number { value } | ResolvedPropValue::Percent { value } => *value,
+        _ => {
+            if to_percent {
+                50.0
+            } else {
+                DEFAULT_FIXED_SIZE as f64
+            }
+        }
+    };
+    let value = if to_percent {
+        LiteralValue::Percent(current.clamp(0.0, 100.0))
+    } else {
+        let clamped = current.clamp(0.0, 1200.0);
+        if (clamped - clamped.round()).abs() < 1e-6 {
+            LiteralValue::Int(clamped.round() as i64)
+        } else {
+            LiteralValue::Float(clamped)
+        }
+    };
+    vec![RewriteOp::SetNodePropLiteral {
+        node_id: node_id.to_string(),
+        prop: prop_name.to_string(),
+        value,
+    }]
 }
 
 fn size_mode_ops(
@@ -3684,6 +3735,7 @@ fn render_size_editor(
     prop_name: &str,
     effective: &ResolvedPropValue,
     is_set_or_live: bool,
+    has_source_prop: bool,
     tokens: &TokensSnapshot,
     theme: &ResolvedTheme,
     preview_is_dark: bool,
@@ -3694,7 +3746,6 @@ fn render_size_editor(
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
     let edit_id = editable_node_id(node);
-    let has_source_prop = node.props.iter().any(|p| p.name == prop_name);
     let mode = size_mode_index(effective, is_set_or_live);
     let seg_w = ((card_inner_w - 5.0) / 3.0).max(1.0);
     let font_size = ((seg_w - 4.0) / 8.0).clamp(8.0, 10.5);
@@ -3706,7 +3757,7 @@ fn render_size_editor(
     col = col.child(widgets::segmented_control(
         "size_mode",
         &format!("size_mode:{}:{}", node.id, prop_name),
-        &["中身に合わせる", "親要素に合わせる", "固定"],
+        &["中身に合わせる", "親要素に合わせる", "サイズ指定"],
         mode,
         card_inner_w,
         29.0,
@@ -3730,6 +3781,30 @@ fn render_size_editor(
         },
     ));
     if mode == 2 {
+        let is_percent = size_unit_is_percent(effective);
+        let on_commit_unit = Rc::clone(&callbacks.on_commit_ops);
+        let unit_nid = edit_id.to_string();
+        let unit_pname = prop_name.to_string();
+        let unit_effective = effective.clone();
+        col = col.child(widgets::segmented_control(
+            "size_unit",
+            &format!("size_unit:{}:{}", node.id, prop_name),
+            &["ポイント", "割合"],
+            usize::from(is_percent),
+            card_inner_w,
+            27.0,
+            11.0,
+            false,
+            SegmentStyle::Accent,
+            theme,
+            motion,
+            move |idx, window, cx| {
+                let ops = size_unit_ops(&unit_nid, &unit_pname, idx == 1, &unit_effective);
+                if !ops.is_empty() {
+                    on_commit_unit(ops, window, cx);
+                }
+            },
+        ));
         col = col.child(render_numeric_editor(
             node,
             prop_name,
@@ -4823,6 +4898,7 @@ fn render_motion_timing_card(
             prop: "duration".to_string(),
             min: 50.0,
             max: 5000.0,
+            percent: false,
         };
         Rc::new(move |ev, bounds, window, cx| {
             on_drag(target.clone(), bounds, ev, window, cx);
@@ -4834,6 +4910,7 @@ fn render_motion_timing_card(
             prop: "delay".to_string(),
             min: 0.0,
             max: 3000.0,
+            percent: false,
         };
         Rc::new(move |ev, bounds, window, cx| {
             on_drag(target.clone(), bounds, ev, window, cx);
@@ -5821,6 +5898,7 @@ fn render_token_editor(
             prop: prop_name.to_string(),
             min: min_v,
             max: max_v,
+            percent: false,
         };
         col = col.child(
             div()
@@ -5861,9 +5939,7 @@ fn parse_style_defs(client: &StudioClientState) -> Vec<StyleDef> {
     if client.source_code.trim().is_empty() {
         return Vec::new();
     }
-    refinel_core::parse_app(&client.source_code)
-        .map(|app| app.styles)
-        .unwrap_or_default()
+    refinel_core::parse_styles_from_source(&client.source_code).unwrap_or_default()
 }
 
 fn resolve_style_prop(
@@ -5889,6 +5965,7 @@ fn resolve_style_prop(
             LiteralValue::Str(s) => ResolvedPropValue::String { value: s.clone() },
             LiteralValue::Int(i) => ResolvedPropValue::Number { value: *i as f64 },
             LiteralValue::Float(f) => ResolvedPropValue::Number { value: *f },
+            LiteralValue::Percent(p) => ResolvedPropValue::Percent { value: *p },
             LiteralValue::Bool(b) => ResolvedPropValue::Bool { value: *b },
             LiteralValue::Keyword(kw) => ResolvedPropValue::Keyword { value: kw.clone() },
         },
@@ -6319,21 +6396,37 @@ fn render_style_property_card(
             card_inner_w,
             callbacks,
         ),
-        "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" | "width"
-        | "height" => render_numeric_editor(
+        "width" | "height" => render_size_editor(
             style_node,
             prop_name,
             effective,
             true,
+            true,
             tokens,
-            active_token,
             theme,
             preview_is_dark,
             fonts,
+            motion,
             card_inner_w,
             inputs,
             callbacks,
         ),
+        "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" => {
+            render_numeric_editor(
+                style_node,
+                prop_name,
+                effective,
+                true,
+                tokens,
+                active_token,
+                theme,
+                preview_is_dark,
+                fonts,
+                card_inner_w,
+                inputs,
+                callbacks,
+            )
+        }
         _ => render_literal_editor(
             style_node,
             prop_name,
@@ -6604,6 +6697,13 @@ fn render_dynamic_value_preview(
             .whitespace_nowrap()
             .child(format!("{} pt", format_number(*value)))
             .into_any_element(),
+        ResolvedPropValue::Percent { value } => div()
+            .font_family(fonts.mono())
+            .text_size(px(11.5))
+            .text_color(theme.text_primary)
+            .whitespace_nowrap()
+            .child(format!("{}%", format_number(*value)))
+            .into_any_element(),
         ResolvedPropValue::Bool { value } => div()
             .text_size(px(11.5))
             .font_weight(FontWeight::MEDIUM)
@@ -6802,7 +6902,7 @@ fn render_align_editor(
 ) -> AnyElement {
     let current = match effective {
         ResolvedPropValue::Keyword { value } => fonts::normalize_keyword(value).to_string(),
-        _ => "center".to_string(),
+        _ => "leading".to_string(),
     };
     let anchor = AlignAnchor::from_keyword(Some(current.as_str()));
     let edit_id = editable_node_id(node).to_string();
@@ -7216,19 +7316,24 @@ pub fn collect_inspector_input_specs(
                     });
                 }
                 "width" | "height" => {
-                    if is_set_or_live
-                        && let ResolvedPropValue::Number { value } = &effective
-                    {
-                        specs.push(InspectorInputSpec {
-                            key: format!("num:{}:{}", spec_node_id, slot.name),
-                            initial_value: format_number(*value),
-                            placeholder: "0".to_string(),
-                            monospace: true,
-                            align_right: true,
-                            sync_from_external: true,
-                            multiline: false,
-                            max_lines: 1,
-                        });
+                    if is_set_or_live {
+                        let value = match &effective {
+                            ResolvedPropValue::Number { value }
+                            | ResolvedPropValue::Percent { value } => Some(*value),
+                            _ => None,
+                        };
+                        if let Some(value) = value {
+                            specs.push(InspectorInputSpec {
+                                key: format!("num:{}:{}", spec_node_id, slot.name),
+                                initial_value: format_number(value),
+                                placeholder: "0".to_string(),
+                                monospace: true,
+                                align_right: true,
+                                sync_from_external: true,
+                                multiline: false,
+                                max_lines: 1,
+                            });
+                        }
                     }
                 }
                 "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" => {
@@ -7389,7 +7494,8 @@ fn collect_style_input_specs(
             "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" | "width"
             | "height" => {
                 let initial_value = match &effective {
-                    ResolvedPropValue::Number { value } => format_number(*value),
+                    ResolvedPropValue::Number { value }
+                    | ResolvedPropValue::Percent { value } => format_number(*value),
                     _ => "0".to_string(),
                 };
                 specs.push(InspectorInputSpec {
@@ -7523,11 +7629,7 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
             ResolvedPropValue::Number { value: 0.0 }
         }
         "align" => ResolvedPropValue::Keyword {
-            value: if kind == "text-field" {
-                "leading".to_string()
-            } else {
-                "center".to_string()
-            },
+            value: "leading".to_string(),
         },
         "wrap" => ResolvedPropValue::Keyword {
             value: "wrap".to_string(),
@@ -7966,6 +8068,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree: node,
             revision: 1,
+            component_prop_links: Default::default(),
         });
         client.selected_node_id = Some("sample_box".to_string());
 
@@ -8161,6 +8264,26 @@ mod tests {
     }
 
     #[test]
+    fn align_defaults_to_leading_for_containers_and_text() {
+        for kind in [
+            "vstack",
+            "hstack",
+            "zstack",
+            "box",
+            "text",
+            "text-field",
+        ] {
+            assert_eq!(
+                default_prop_value(kind, "align", false),
+                ResolvedPropValue::Keyword {
+                    value: "leading".to_string(),
+                },
+                "align default for {kind}"
+            );
+        }
+    }
+
+    #[test]
     fn align_axis_editing_preserves_the_other_axis() {
         assert_eq!(
             align_axis_keyword(Some("top-leading"), Some(AxisAlign::End), None),
@@ -8171,7 +8294,10 @@ mod tests {
             "bottom-leading"
         );
         assert_eq!(align_axis_keyword(None, Some(AxisAlign::Start), None), "leading");
-        assert_eq!(align_axis_keyword(None, None, Some(AxisAlign::Start)), "top");
+        assert_eq!(
+            align_axis_keyword(None, None, Some(AxisAlign::Start)),
+            "top-leading"
+        );
         assert_eq!(
             align_axis_keyword(Some("top"), Some(AxisAlign::Center), None),
             "top"
@@ -8272,6 +8398,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree: root_node,
             revision: 1,
+            component_prop_links: Default::default(),
         });
         client.selected_node_id = Some("sample_box".to_string());
 
@@ -8404,6 +8531,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree: root,
             revision: 1,
+            component_prop_links: Default::default(),
         });
 
         // Apply live override from row #1, then inspect sibling row #2!
@@ -8483,6 +8611,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree: root,
             revision: 1,
+            component_prop_links: Default::default(),
         });
 
         let mut ui = InspectorUiState::default();
@@ -8592,6 +8721,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree: btn,
             revision: 1,
+            component_prop_links: Default::default(),
         });
         client.selected_node_id = Some("sample_button".to_string());
 
@@ -8847,6 +8977,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree: root_node,
             revision: 1,
+            component_prop_links: Default::default(),
         });
         client.selected_node_id = Some("sample_box".to_string());
         let mut ui = InspectorUiState::default();
@@ -9110,6 +9241,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree: root_node,
             revision: 1,
+            component_prop_links: Default::default(),
         });
         client.selected_node_id = Some("sample_box".to_string());
         let mut ui = InspectorUiState::default();
@@ -9210,6 +9342,7 @@ mod tests {
             state: std::collections::BTreeMap::new(),
             tree,
             revision: 1,
+            component_prop_links: Default::default(),
         });
         let mut sources = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -9419,4 +9552,88 @@ mod tests {
         );
     }
 
+    #[test]
+    fn size_mode_recognizes_percent_and_switches_units() {
+        let fixed = ResolvedPropValue::Number { value: 388.0 };
+        let percent = ResolvedPropValue::Percent { value: 50.0 };
+        let fill = ResolvedPropValue::Keyword {
+            value: "fill".to_string(),
+        };
+        assert_eq!(size_mode_index(&percent, true), 2);
+        assert_eq!(size_mode_index(&percent, false), 0);
+        assert_eq!(size_mode_index(&fill, true), 1);
+        assert!(size_unit_is_percent(&percent));
+        assert!(!size_unit_is_percent(&fixed));
+
+        let to_percent = size_unit_ops("card", "width", true, &fixed);
+        assert_eq!(
+            to_percent.as_slice(),
+            [RewriteOp::SetNodePropLiteral {
+                node_id: "card".to_string(),
+                prop: "width".to_string(),
+                value: LiteralValue::Percent(100.0),
+            }]
+        );
+        let to_points = size_unit_ops("card", "width", false, &percent);
+        assert_eq!(
+            to_points.as_slice(),
+            [RewriteOp::SetNodePropLiteral {
+                node_id: "card".to_string(),
+                prop: "width".to_string(),
+                value: LiteralValue::Int(50),
+            }]
+        );
+        assert!(size_unit_ops("card", "width", true, &percent).is_empty());
+        assert!(size_unit_ops("card", "width", false, &fixed).is_empty());
+        let fallback = size_unit_ops("card", "height", true, &fill);
+        assert_eq!(
+            fallback.as_slice(),
+            [RewriteOp::SetNodePropLiteral {
+                node_id: "card".to_string(),
+                prop: "height".to_string(),
+                value: LiteralValue::Percent(50.0),
+            }]
+        );
+    }
+
+    #[test]
+    fn percent_width_produces_percent_input_spec_and_preview() {
+        let src = r##"(app PercentInspector
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "half" :width 50% :height 25%)))))
+"##;
+        let runtime =
+            refinel_core::Runtime::new(refinel_core::parse_app(src).expect("parse")).expect("rt");
+        let mut client = StudioClientState::new("ws://127.0.0.1:0/ws".to_string(), true);
+        client.apply_server_message(refinel_server::ServerMessage::Snapshot {
+            snapshot: runtime.snapshot(),
+            source: src.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+        client.selected_node_id = Some("half".to_string());
+        let mut ui = InspectorUiState::default();
+        ui.set_category(InspectorCategory::Layout);
+        let specs = collect_inspector_input_specs(&client, &ui, true);
+        let width = specs
+            .iter()
+            .find(|s| s.key == "num:half:width")
+            .expect("percent width input spec");
+        assert_eq!(width.initial_value, "50");
+        let height = specs
+            .iter()
+            .find(|s| s.key == "num:half:height")
+            .expect("percent height input spec");
+        assert_eq!(height.initial_value, "25");
+        let node = client.selected_node().expect("selected node");
+        let width_prop = node
+            .props
+            .iter()
+            .find(|p| p.name == "width")
+            .expect("width prop");
+        let effective = client.effective_value_for_node(node, width_prop);
+        assert_eq!(effective, ResolvedPropValue::Percent { value: 50.0 });
+    }
 }

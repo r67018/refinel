@@ -1993,3 +1993,23 @@ fn compiles_component_states_on_same_button_in_gtk4() {
     assert!(css.contains(".refinel-node-toggle-btn--state-1"));
     assert_gtk4_bundle_compiles_with_rustc("component_states", &bundle, &["home"]);
 }
+
+#[test]
+fn compile_gtk4_emits_css_percent_min_dimensions() {
+    let source = r##"
+(app PercentGtkApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "half" :width 50% :height 25%)))))
+"##;
+    let app = parse_app(source).expect("parse percent app");
+    let bundle = compile_gtk4(&app).expect("compile_gtk4 succeeds");
+    let css = &bundle.files["style.css"];
+    let half = gtk_css_rule(css, ".refinel-node-half {");
+    assert!(half.contains("min-width: 50%;"), "half css:\n{half}");
+    assert!(half.contains("min-height: 25%;"), "half css:\n{half}");
+    let home = &bundle.files["home.rs"];
+    assert!(!home.contains("box_half.set_size_request(50"));
+    assert!(home.contains("box_half.add_css_class(\"refinel-node-half\");"));
+}

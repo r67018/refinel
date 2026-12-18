@@ -1,6 +1,6 @@
 use crate::ast::{
     App, BinaryOp, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue, Screen, Stmt,
-    StyleDef, TextWrap, TokenCategory, Tokens, UnaryOp, ValueType, ViewKind, ViewNode,
+    StyleDef, TextWrap, TickMode, TokenCategory, Tokens, UnaryOp, ValueType, ViewKind, ViewNode,
     is_builtin_pure_fn,
 };
 use crate::sexpr::{escape_string, format_number};
@@ -443,6 +443,7 @@ fn collect_token_usage_counts(node: &ViewNode, counts: &mut BTreeMap<String, usi
 pub enum ResolvedPropValue {
     String { value: String },
     Number { value: f64 },
+    Percent { value: f64 },
     Bool { value: bool },
     Color { light: String, dark: String },
     Keyword { value: String },
@@ -539,6 +540,79 @@ pub struct RuntimeSnapshot {
     pub state: BTreeMap<String, RuntimeValue>,
     pub tree: RenderNode,
     pub revision: u64,
+    /// Maps node id -> property -> shared definition key for component properties.
+    /// Nodes in the same group edit the same component definition property and
+    /// should update together during live preview.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub component_prop_links: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+fn component_prop_links_for(
+    app: &App,
+    screen_name: &str,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let Some(screen) = app.screens.iter().find(|screen| screen.name == screen_name) else {
+        return BTreeMap::new();
+    };
+    if app.components.is_empty() {
+        return BTreeMap::new();
+    }
+    fn visit(
+        node: &ViewNode,
+        components: &[crate::ast::ComponentDecl],
+        links: &mut BTreeMap<String, BTreeMap<String, String>>,
+    ) {
+        if let Some(node_id) = node.id.as_deref().filter(|id| !id.is_empty()) {
+            let insert_target = node.props_insert_offset;
+            let wildcard_shared = components.iter().any(|component| {
+                insert_target >= component.span.start && insert_target <= component.span.end
+            });
+            let mut node_links: BTreeMap<String, String> = BTreeMap::new();
+            if wildcard_shared {
+                node_links.insert(
+                    "*".to_string(),
+                    format!("{insert_target}:{insert_target}"),
+                );
+            }
+            for prop in &node.props {
+                if prop.style_origin.is_some() {
+                    continue;
+                }
+                let target = match node.instance.as_deref() {
+                    Some(instance)
+                        if !(prop.value_span.start >= instance.call_span.start
+                            && prop.value_span.end <= instance.call_span.end) =>
+                    {
+                        crate::span::Span::new(node.props_insert_offset, node.props_insert_offset)
+                    }
+                    _ => prop.value_span,
+                };
+                let shared = components.iter().any(|component| {
+                    target.start >= component.span.start
+                        && target.start <= component.span.end
+                        && target.end <= component.span.end
+                });
+                if shared {
+                    let key = format!("{}:{}:{}", target.start, target.end, prop.name);
+                    node_links.insert(prop.name.clone(), key);
+                } else if wildcard_shared {
+                    // Explicitly mark existing instance-specific props (for example
+                    // call-site argument-derived props) so live preview does not
+                    // fall back to the shared insertion key.
+                    node_links.insert(prop.name.clone(), String::new());
+                }
+            }
+            if !node_links.is_empty() {
+                links.insert(node_id.to_string(), node_links);
+            }
+        }
+        for child in &node.children {
+            visit(child, components, links);
+        }
+    }
+    let mut links = BTreeMap::new();
+    visit(&screen.view, &app.components, &mut links);
+    links
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -562,6 +636,8 @@ pub struct RenderDiff {
     pub full_tree: Option<RenderNode>,
     #[serde(default)]
     pub animations: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub component_prop_links: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -720,6 +796,13 @@ pub fn eval_pure_function(
     invoke_fn_decl(fn_decl, args, app, screen, 0)
 }
 
+#[derive(Debug, Clone, Default)]
+struct TickRuntimeState {
+    accum_ms: f64,
+    fired: bool,
+    last_key: Option<RuntimeValue>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Runtime {
     app: App,
@@ -728,7 +811,7 @@ pub struct Runtime {
     tokens: TokensSnapshot,
     tree: RenderNode,
     revision: u64,
-    tick_accumulators: Vec<f64>,
+    tick_states: Vec<TickRuntimeState>,
 }
 
 impl Runtime {
@@ -742,17 +825,19 @@ impl Runtime {
         let state = init_screen_state(&app, screen)?;
         let tokens = TokensSnapshot::from_tokens_for_view(&app.tokens, &app.styles, &screen.view);
         let tree = render_view(&app, screen, &state)?;
-        let tick_accumulators = vec![0.0; screen.ticks.len()];
+        let tick_states = vec![TickRuntimeState::default(); screen.ticks.len()];
 
-        Ok(Self {
+        let mut runtime = Self {
             app,
             active_screen,
             state,
             tokens,
             tree,
             revision: 0,
-            tick_accumulators,
-        })
+            tick_states,
+        };
+        runtime.sync_tick_states();
+        Ok(runtime)
     }
 
     pub fn app(&self) -> &App {
@@ -793,6 +878,7 @@ impl Runtime {
             state: self.state.clone(),
             tree: self.tree.clone(),
             revision: self.revision,
+            component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
         }
     }
 
@@ -869,8 +955,8 @@ impl Runtime {
         self.state = new_state;
         self.tokens = new_tokens;
         self.tree = new_tree;
-        self.tick_accumulators.resize(next_tick_count, 0.0);
-        self.tick_accumulators.fill(0.0);
+        self.tick_states = vec![TickRuntimeState::default(); next_tick_count];
+        self.sync_tick_states();
 
         Ok(RenderDiff {
             revision: self.revision,
@@ -880,7 +966,48 @@ impl Runtime {
             node_patches,
             full_tree,
             animations: Vec::new(),
+            component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
         })
+    }
+
+    /// Reconciles tick timers against the current screen state so `:when` transitions and `:key`
+    /// changes reset immediately even between frames.
+    fn sync_tick_states(&mut self) {
+        let Some(screen) = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == self.active_screen)
+        else {
+            self.tick_states.clear();
+            return;
+        };
+        if self.tick_states.len() != screen.ticks.len() {
+            self.tick_states
+                .resize(screen.ticks.len(), TickRuntimeState::default());
+        }
+        for (idx, tick) in screen.ticks.iter().enumerate() {
+            let is_enabled = match &tick.when {
+                None => true,
+                Some(expr) => eval_expr_pure(expr, &self.app, Some(screen), &self.state, 0)
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            if !is_enabled {
+                self.tick_states[idx] = TickRuntimeState::default();
+                continue;
+            }
+            if let Some(key_expr) = &tick.key {
+                let current_key =
+                    eval_expr_pure(key_expr, &self.app, Some(screen), &self.state, 0).ok();
+                if self.tick_states[idx].last_key != current_key {
+                    self.tick_states[idx].last_key = current_key;
+                    self.tick_states[idx].accum_ms = 0.0;
+                    self.tick_states[idx].fired = false;
+                }
+            }
+        }
     }
 
     /// Returns true if the active screen declares at least one `(on-tick ...)`.
@@ -892,7 +1019,8 @@ impl Runtime {
             .is_some_and(|s| !s.ticks.is_empty())
     }
 
-    /// Returns true if any `(on-tick ...)` on the active screen currently satisfies its `:when` condition.
+    /// Returns true if any `(on-tick ...)` on the active screen currently has pending work
+    /// (repeating `:every` while `:when` is true, or unfired / key-reset `:once` while `:when` is true).
     pub fn has_active_ticks(&self) -> bool {
         let Some(screen) = self
             .app
@@ -902,22 +1030,60 @@ impl Runtime {
         else {
             return false;
         };
-        screen.ticks.iter().any(|tick| match &tick.when {
-            None => true,
-            Some(expr) => eval_expr_pure(expr, &self.app, Some(screen), &self.state, 0)
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+        screen.ticks.iter().enumerate().any(|(idx, tick)| {
+            let is_enabled = match &tick.when {
+                None => true,
+                Some(expr) => eval_expr_pure(expr, &self.app, Some(screen), &self.state, 0)
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            if !is_enabled {
+                return false;
+            }
+            match tick.mode {
+                TickMode::Every => true,
+                TickMode::Once => {
+                    let Some(st) = self.tick_states.get(idx) else {
+                        return true;
+                    };
+                    if !st.fired {
+                        return true;
+                    }
+                    if let Some(key_expr) = &tick.key {
+                        let current_key =
+                            eval_expr_pure(key_expr, &self.app, Some(screen), &self.state, 0).ok();
+                        return st.last_key != current_key;
+                    }
+                    false
+                }
+            }
         })
     }
 
-    /// Clears pending fixed-timestep accumulators (for example when pausing or exiting Edit Mode).
+    /// Clears pending fixed-timestep accumulators for repeating `:every` ticks
+    /// (while preserving countdown progress on `:once` timers across pause/resume).
     pub fn reset_tick_accumulators(&mut self) {
-        self.tick_accumulators.fill(0.0);
+        let Some(screen) = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == self.active_screen)
+        else {
+            return;
+        };
+        for (idx, tick) in screen.ticks.iter().enumerate() {
+            if tick.mode == TickMode::Every
+                && let Some(st) = self.tick_states.get_mut(idx)
+            {
+                st.accum_ms = 0.0;
+            }
+        }
     }
 
-    /// Advances all `(on-tick ...)` handlers on the active screen using fixed-timestep
-    /// catch-up execution, capped at `MAX_CATCHUP_STEPS_PER_TICK` steps per tick handler.
+    /// Advances all `(on-tick ...)` handlers on the active screen.
+    /// `:every` uses fixed-timestep catch-up execution (capped at `MAX_CATCHUP_STEPS_PER_TICK`),
+    /// while `:once` fires once after `interval_ms` and resets when `:when` turns false or `:key` changes.
     pub async fn advance_ticks<H: CapabilityHost>(
         &mut self,
         elapsed_ms: f64,
@@ -938,8 +1104,9 @@ impl Runtime {
             return Ok(None);
         }
 
-        if self.tick_accumulators.len() != screen.ticks.len() {
-            self.tick_accumulators.resize(screen.ticks.len(), 0.0);
+        if self.tick_states.len() != screen.ticks.len() {
+            self.tick_states
+                .resize(screen.ticks.len(), TickRuntimeState::default());
         }
 
         let mut working_state = self.state.clone();
@@ -956,15 +1123,26 @@ impl Runtime {
                     })?,
             };
             if !is_enabled {
-                self.tick_accumulators[idx] = 0.0;
+                self.tick_states[idx] = TickRuntimeState::default();
                 continue;
             }
 
-            let interval = tick.every_ms.max(MIN_TICK_INTERVAL_MS);
-            let max_accum = interval * (MAX_CATCHUP_STEPS_PER_TICK as f64);
-            let next_accum = (self.tick_accumulators[idx] + elapsed_ms).min(max_accum);
-            self.tick_accumulators[idx] = next_accum;
+            if let Some(key_expr) = &tick.key {
+                let current_key = Some(eval_expr_pure(
+                    key_expr,
+                    &self.app,
+                    Some(screen),
+                    &working_state,
+                    0,
+                )?);
+                if self.tick_states[idx].last_key != current_key {
+                    self.tick_states[idx].last_key = current_key;
+                    self.tick_states[idx].accum_ms = 0.0;
+                    self.tick_states[idx].fired = false;
+                }
+            }
 
+            let interval = tick.interval_ms.max(MIN_TICK_INTERVAL_MS);
             let action = screen
                 .actions
                 .iter()
@@ -979,50 +1157,104 @@ impl Runtime {
                 });
             }
 
-            let mut steps = 0usize;
-            while self.tick_accumulators[idx] >= interval && steps < MAX_CATCHUP_STEPS_PER_TICK {
-                if steps > 0
-                    && let Some(expr) = &tick.when
-                {
-                    let still_enabled =
-                        eval_expr_pure(expr, &self.app, Some(screen), &working_state, 0)?
+            match tick.mode {
+                TickMode::Once => {
+                    if self.tick_states[idx].fired {
+                        continue;
+                    }
+                    self.tick_states[idx].accum_ms += elapsed_ms;
+                    if self.tick_states[idx].accum_ms < interval {
+                        continue;
+                    }
+                    self.tick_states[idx].fired = true;
+                    self.tick_states[idx].accum_ms = 0.0;
+
+                    let mut locals = BTreeMap::new();
+                    for (param, arg_expr) in action.params.iter().zip(tick.args.iter()) {
+                        let arg_val =
+                            eval_expr_pure(arg_expr, &self.app, Some(screen), &working_state, 0)?;
+                        let val = match &param.ty {
+                            Some(ty) => arg_val.coerce_to(ty, &self.app)?,
+                            None => arg_val,
+                        };
+                        locals.insert(param.name.clone(), val);
+                    }
+
+                    eval_stmt_async(
+                        &action.body,
+                        &self.app,
+                        screen,
+                        &mut working_state,
+                        &locals,
+                        host,
+                        &mut animations,
+                    )
+                    .await?;
+                    executed_any = true;
+                }
+                TickMode::Every => {
+                    let max_accum = interval * (MAX_CATCHUP_STEPS_PER_TICK as f64);
+                    let next_accum = (self.tick_states[idx].accum_ms + elapsed_ms).min(max_accum);
+                    self.tick_states[idx].accum_ms = next_accum;
+
+                    let mut steps = 0usize;
+                    while self.tick_states[idx].accum_ms >= interval
+                        && steps < MAX_CATCHUP_STEPS_PER_TICK
+                    {
+                        if steps > 0
+                            && let Some(expr) = &tick.when
+                        {
+                            let still_enabled = eval_expr_pure(
+                                expr,
+                                &self.app,
+                                Some(screen),
+                                &working_state,
+                                0,
+                            )?
                             .as_bool()
                             .ok_or_else(|| {
                                 RuntimeError::TypeError(
                                     "on-tick ':when' must evaluate to :bool".to_string(),
                                 )
                             })?;
-                    if !still_enabled {
-                        self.tick_accumulators[idx] = 0.0;
-                        break;
+                            if !still_enabled {
+                                self.tick_states[idx] = TickRuntimeState::default();
+                                break;
+                            }
+                        }
+
+                        self.tick_states[idx].accum_ms -= interval;
+                        steps += 1;
+
+                        let mut locals = BTreeMap::new();
+                        for (param, arg_expr) in action.params.iter().zip(tick.args.iter()) {
+                            let arg_val = eval_expr_pure(
+                                arg_expr,
+                                &self.app,
+                                Some(screen),
+                                &working_state,
+                                0,
+                            )?;
+                            let val = match &param.ty {
+                                Some(ty) => arg_val.coerce_to(ty, &self.app)?,
+                                None => arg_val,
+                            };
+                            locals.insert(param.name.clone(), val);
+                        }
+
+                        eval_stmt_async(
+                            &action.body,
+                            &self.app,
+                            screen,
+                            &mut working_state,
+                            &locals,
+                            host,
+                            &mut animations,
+                        )
+                        .await?;
+                        executed_any = true;
                     }
                 }
-
-                self.tick_accumulators[idx] -= interval;
-                steps += 1;
-
-                let mut locals = BTreeMap::new();
-                for (param, arg_expr) in action.params.iter().zip(tick.args.iter()) {
-                    let arg_val =
-                        eval_expr_pure(arg_expr, &self.app, Some(screen), &working_state, 0)?;
-                    let val = match &param.ty {
-                        Some(ty) => arg_val.coerce_to(ty, &self.app)?,
-                        None => arg_val,
-                    };
-                    locals.insert(param.name.clone(), val);
-                }
-
-                eval_stmt_async(
-                    &action.body,
-                    &self.app,
-                    screen,
-                    &mut working_state,
-                    &locals,
-                    host,
-                    &mut animations,
-                )
-                .await?;
-                executed_any = true;
             }
         }
 
@@ -1045,6 +1277,7 @@ impl Runtime {
         self.revision += 1;
         self.state = working_state;
         self.tree = new_tree;
+        self.sync_tick_states();
 
         Ok(Some(RenderDiff {
             revision: self.revision,
@@ -1054,6 +1287,7 @@ impl Runtime {
             node_patches,
             full_tree,
             animations,
+            component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
         }))
     }
 
@@ -1121,6 +1355,7 @@ impl Runtime {
         self.revision += 1;
         self.state = working_state;
         self.tree = new_tree;
+        self.sync_tick_states();
 
         Ok(RenderDiff {
             revision: self.revision,
@@ -1130,6 +1365,7 @@ impl Runtime {
             node_patches,
             full_tree,
             animations,
+            component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
         })
     }
 
@@ -1159,6 +1395,7 @@ impl Runtime {
             node_patches: Vec::new(),
             full_tree: None,
             animations,
+            component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
         })
     }
 
@@ -1201,6 +1438,7 @@ impl Runtime {
         self.revision += 1;
         self.state = working_state;
         self.tree = new_tree;
+        self.sync_tick_states();
 
         Ok(RenderDiff {
             revision: self.revision,
@@ -1210,6 +1448,7 @@ impl Runtime {
             node_patches,
             full_tree,
             animations: Vec::new(),
+            component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
         })
     }
 
@@ -1245,6 +1484,7 @@ impl Runtime {
                 node_patches: Vec::new(),
                 full_tree: None,
                 animations: Vec::new(),
+                component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
             });
         }
 
@@ -1261,6 +1501,7 @@ impl Runtime {
         self.revision += 1;
         self.state = working_state;
         self.tree = new_tree;
+        self.sync_tick_states();
 
         Ok(RenderDiff {
             revision: self.revision,
@@ -1270,6 +1511,7 @@ impl Runtime {
             node_patches,
             full_tree,
             animations: Vec::new(),
+            component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
         })
     }
 }
@@ -1526,6 +1768,7 @@ fn resolve_prop(
                 LiteralValue::Str(s) => ResolvedPropValue::String { value: s.clone() },
                 LiteralValue::Int(i) => ResolvedPropValue::Number { value: *i as f64 },
                 LiteralValue::Float(f) => ResolvedPropValue::Number { value: *f },
+                LiteralValue::Percent(p) => ResolvedPropValue::Percent { value: *p },
                 LiteralValue::Bool(b) => ResolvedPropValue::Bool { value: *b },
                 LiteralValue::Keyword(kw) => ResolvedPropValue::Keyword { value: kw.clone() },
             };
