@@ -252,7 +252,7 @@ Components can also live in separate `.rfl` files and be imported into the app w
       (button :id "open" :label action_label :on-tap (call on-open)))))
 ```
 
-Supported parameter types are value types such as `:string`, `:int`, `:float`, `:bool`, and record names, plus `:color`, `:space`, `:radius`, and `:action`. The same component can be used from inline definitions or imported files. `refinel verify`, `refinel compile`, Studio live preview, MCP tools, and AI chat all resolve imports the same way. Component file diagnostics report the component file path and local line numbers, and editing an imported component file on disk hot-reloads the preview. `scripts/dev-studio.sh` and the UI test helper work with imported files; the normal dev server and Studio watch all imported component files.
+Supported parameter types are value types such as `:string`, `:int`, `:float`, `:bool`, and record names, plus `:color`, `:space`, `:radius`, and `:action`. The same component can be used from inline definitions or imported files. `refinel verify`, `refinel compile`, Studio live preview, MCP tools, and AI chat all resolve imports the same way. Component file diagnostics report the component file path and local line numbers, and editing an imported component file on disk hot-reloads the preview. `scripts/dev-studio.sh` and the UI test helper work with imported files; the normal dev server and Studio watch all imported component files. Editing a property of an element inside an imported component instance updates the call-site argument when the property came from an argument, or the component definition file otherwise, and unified Undo/Redo restores both files.
 
 ## MCP Tools
 

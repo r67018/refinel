@@ -6568,3 +6568,96 @@ fn component_source_editing_and_import_rewrites_roundtrip() {
     assert!(!without.contains("components/chip.rfl"));
     assert!(parse_app(&without).is_ok());
 }
+
+#[test]
+fn project_rewrite_routes_component_definition_and_call_site_edits() {
+    use refinel_core::{apply_rewrite_to_project, resolve_app};
+    use std::collections::BTreeMap;
+
+    let main_source = r##"(app Edit
+  (import "components/pill.rfl")
+  (tokens
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (space :sm 8)
+    (space :md 16))
+  (screen Home
+    (view
+      (vstack :id "home"
+        (Pill :id "p" :label "Hello")))))
+"##;
+    let component_source = r##"(component Pill
+  (params (label :string))
+  (view
+    (vstack :id "root" :gap :space/sm :padding :space/md
+      (text :id "title" :value label :size 16 :color :color/text)
+      (text :id "fixed" :value "Fixed" :size 12 :color :color/text))))
+"##;
+    let component_files = BTreeMap::from([(
+        "components/pill.rfl".to_string(),
+        component_source.to_string(),
+    )]);
+    let resolve_with = |main: &str, files: &BTreeMap<String, String>| {
+        resolve_app(main, Some("app.rfl"), |path| {
+            files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| "missing".to_string())
+        })
+        .expect("resolve")
+    };
+
+    let resolved = resolve_with(main_source, &component_files);
+    let result = apply_rewrite_to_project(
+        &resolved,
+        main_source,
+        &component_files,
+        &RewriteOp::SetNodePropLiteral {
+            node_id: "p/fixed".to_string(),
+            prop: "size".to_string(),
+            value: LiteralValue::Int(18),
+        },
+    )
+    .expect("edit definition prop");
+    assert_eq!(result.main_source, main_source);
+    assert!(
+        result.component_files["components/pill.rfl"].contains(":size 18"),
+        "{:?}",
+        result.component_files
+    );
+
+    let resolved = resolve_with(&result.main_source, &result.component_files);
+    let result = apply_rewrite_to_project(
+        &resolved,
+        &result.main_source,
+        &result.component_files,
+        &RewriteOp::SetNodePropLiteral {
+            node_id: "p/title".to_string(),
+            prop: "value".to_string(),
+            value: LiteralValue::Str("Updated".to_string()),
+        },
+    )
+    .expect("edit argument-derived prop");
+    assert!(result.main_source.contains(":label \"Updated\""), "{}", result.main_source);
+    assert!(
+        result.component_files["components/pill.rfl"].contains(":value label"),
+        "{:?}",
+        result.component_files
+    );
+
+    let resolved = resolve_with(&result.main_source, &result.component_files);
+    let result = apply_rewrite_to_project(
+        &resolved,
+        &result.main_source,
+        &result.component_files,
+        &RewriteOp::RemoveNodeProp {
+            node_id: "p/fixed".to_string(),
+            prop: "size".to_string(),
+        },
+    )
+    .expect("remove definition prop");
+    assert!(!result.component_files["components/pill.rfl"].contains(":size 18"));
+    let resolved = resolve_with(&result.main_source, &result.component_files);
+    assert!(resolved.verify(None).valid);
+    assert!(component_files.contains_key("components/pill.rfl"));
+}
