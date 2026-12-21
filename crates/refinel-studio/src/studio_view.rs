@@ -4183,10 +4183,6 @@ impl StudioView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.on_accent)
                     .cursor_pointer()
-                    .hover({
-                        let hover_bg = theme.accent_hover;
-                        move |s| s.bg(hover_bg)
-                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _window, cx| {

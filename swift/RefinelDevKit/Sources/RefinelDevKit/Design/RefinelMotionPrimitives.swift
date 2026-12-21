@@ -95,15 +95,11 @@ private struct RefinelSpringButtonBody<HoverShape: Shape>: View {
     let pressedScale: CGFloat
 
     @Environment(\.isEnabled) private var isEnabled
-    @State private var isHovered: Bool = false
 
     private var interactiveOverlayColor: Color {
         guard isEnabled else { return .clear }
         if configuration.isPressed {
             return isAccent ? Color.black.opacity(0.08) : Color.primary.opacity(0.09)
-        }
-        if isHovered {
-            return isAccent ? Color.white.opacity(0.11) : Color.primary.opacity(0.06)
         }
         return .clear
     }
@@ -118,10 +114,6 @@ private struct RefinelSpringButtonBody<HoverShape: Shape>: View {
             .contentShape(shape)
             .scaleEffect((isEnabled && configuration.isPressed) ? pressedScale : 1.0)
             .animation(RefinelMotion.pressSpring, value: configuration.isPressed)
-            .animation(RefinelMotion.hoverTransition, value: isHovered)
-            .onHover { hovering in
-                isHovered = hovering
-            }
     }
 }
 
@@ -132,30 +124,14 @@ public struct RefinelHoverSurfaceModifier<SurfaceShape: Shape>: ViewModifier {
     public let shape: SurfaceShape
     public let isAccent: Bool
 
-    @State private var isHovered: Bool = false
-
     public init(shape: SurfaceShape, isAccent: Bool = false) {
         self.shape = shape
         self.isAccent = isAccent
     }
 
-    private var hoverColor: Color {
-        guard isHovered else { return .clear }
-        return isAccent ? Color.white.opacity(0.11) : Color.primary.opacity(0.06)
-    }
-
     public func body(content: Content) -> some View {
         content
-            .overlay {
-                shape
-                    .fill(hoverColor)
-                    .allowsHitTesting(false)
-            }
             .contentShape(shape)
-            .animation(RefinelMotion.hoverTransition, value: isHovered)
-            .onHover { hovering in
-                isHovered = hovering
-            }
     }
 }
 
@@ -198,7 +174,6 @@ public struct RefinelSegmentedControl<Value: Hashable & Sendable>: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Namespace private var thumbNamespace
-    @State private var hoveredValue: Value?
 
     public init(
         options: [RefinelSegmentedOption<Value>],
@@ -241,12 +216,6 @@ public struct RefinelSegmentedControl<Value: Hashable & Sendable>: View {
             : Color.white
     }
 
-    private var hoverFill: Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.06)
-            : Color.primary.opacity(0.045)
-    }
-
     public var body: some View {
         HStack(spacing: 2) {
             ForEach(options) { option in
@@ -264,7 +233,6 @@ public struct RefinelSegmentedControl<Value: Hashable & Sendable>: View {
     @ViewBuilder
     private func segmentButton(for option: RefinelSegmentedOption<Value>) -> some View {
         let isSelected = selection == option.value
-        let isHovered = hoveredValue == option.value
 
         Button {
             withAnimation(RefinelMotion.segmentedSpring) {
@@ -275,7 +243,7 @@ public struct RefinelSegmentedControl<Value: Hashable & Sendable>: View {
                 .font(.system(size: fontSize, weight: isSelected ? .semibold : .medium))
                 .lineLimit(1)
                 .minimumScaleFactor(minimumScaleFactor)
-                .foregroundStyle(isSelected ? AnyShapeStyle(.primary) : (isHovered ? AnyShapeStyle(.primary.opacity(0.84)) : AnyShapeStyle(.secondary)))
+                .foregroundStyle(isSelected ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                 .frame(maxWidth: expandsEqually ? .infinity : nil)
                 .padding(.horizontal, horizontalPadding)
                 .padding(.vertical, verticalPadding)
@@ -284,12 +252,6 @@ public struct RefinelSegmentedControl<Value: Hashable & Sendable>: View {
         .buttonStyle(RefinelSegmentedItemButtonStyle())
         .background {
             ZStack {
-                if !isSelected && isHovered {
-                    thumbShape
-                        .fill(hoverFill)
-                        .transition(.opacity)
-                }
-
                 if isSelected {
                     thumbShape
                         .fill(thumbFill)
@@ -305,14 +267,6 @@ public struct RefinelSegmentedControl<Value: Hashable & Sendable>: View {
                         )
                         .matchedGeometryEffect(id: "thumb", in: thumbNamespace)
                 }
-            }
-        }
-        .animation(RefinelMotion.hoverTransition, value: isHovered)
-        .onHover { hovering in
-            if hovering {
-                hoveredValue = option.value
-            } else if hoveredValue == option.value {
-                hoveredValue = nil
             }
         }
     }
@@ -358,7 +312,6 @@ public struct RefinelSteppedTrackSlider: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var dragFraction: Double?
     @State private var lastDraggedIndex: Int?
-    @State private var isHovered: Bool = false
 
     private let trackHeight: CGFloat = 4
     private let thumbDiameter: CGFloat = 16
@@ -403,9 +356,6 @@ public struct RefinelSteppedTrackSlider: View {
         if dragFraction != nil {
             return 1.08
         }
-        if isHovered {
-            return 1.04
-        }
         return 1.0
     }
 
@@ -437,10 +387,6 @@ public struct RefinelSteppedTrackSlider: View {
             .contentShape(Rectangle())
             .animation(dragFraction == nil ? RefinelMotion.selectionSnappy : nil, value: activeFraction)
             .animation(RefinelMotion.pressSpring, value: dragFraction != nil)
-            .animation(RefinelMotion.hoverTransition, value: isHovered)
-            .onHover { hovering in
-                isHovered = hovering
-            }
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in

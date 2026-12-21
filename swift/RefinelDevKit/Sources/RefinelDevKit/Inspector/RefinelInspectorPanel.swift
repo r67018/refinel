@@ -27,7 +27,6 @@ public struct RefinelInspectorPanel: View {
 
     @Environment(\.colorScheme) private var environmentColorScheme
     @State private var nodeAINote: String = ""
-    @State private var isGrabberHovered: Bool = false
 
     public init(
         client: RefinelDevClient,
@@ -145,15 +144,11 @@ public struct RefinelInspectorPanel: View {
         VStack(spacing: 6) {
             if chromeStyle == .popover {
                 Capsule()
-                    .fill(Color.primary.opacity(isGrabberHovered ? 0.30 : 0.18))
+                    .fill(Color.primary.opacity(0.18))
                     .frame(width: 34, height: 4)
                     .padding(.top, 7)
                     .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
-                    .animation(RefinelMotion.hoverTransition, value: isGrabberHovered)
-                    .onHover { hovering in
-                        isGrabberHovered = hovering
-                    }
                     .gesture(popoverDragGesture)
             }
 
