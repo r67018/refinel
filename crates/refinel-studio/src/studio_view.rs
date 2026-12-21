@@ -3119,6 +3119,7 @@ impl StudioView {
         if self.client.can_undo {
             self.client.cancel_pending_debounced_commits();
             self.inspector_ui.armed_state_overrides.clear();
+            self.inspector_ui.state_prop_menu_open = false;
             self.backend.send(ClientMessage::Undo);
             cx.notify();
         }
@@ -3128,34 +3129,9 @@ impl StudioView {
         if self.client.can_redo {
             self.client.cancel_pending_debounced_commits();
             self.inspector_ui.armed_state_overrides.clear();
+            self.inspector_ui.state_prop_menu_open = false;
             self.backend.send(ClientMessage::Redo);
             cx.notify();
-        }
-    }
-
-    fn transfer_prop_ui_keys(&mut self, from_id: &str, to_id: &str, prop: &str) {
-        for prefix in ["lit_color", "detach_color"] {
-            let old_key = format!("{prefix}:{from_id}:{prop}");
-            if self.inspector_ui.expanded_color_pickers.remove(&old_key) {
-                let new_key = format!("{prefix}:{to_id}:{prop}");
-                self.inspector_ui.color_last_synced_hex.remove(&old_key);
-                self.inspector_ui.color_last_synced_hex.remove(&new_key);
-                self.inspector_ui.expanded_color_pickers.insert(new_key);
-            }
-        }
-        let old_menu = format!("{from_id}:{prop}");
-        let new_menu = format!("{to_id}:{prop}");
-        if self.inspector_ui.font_menu_open_key.as_deref() == Some(old_menu.as_str()) {
-            self.inspector_ui.font_menu_open_key = Some(new_menu.clone());
-        }
-        if self.inspector_ui.weight_menu_open_key.as_deref() == Some(old_menu.as_str()) {
-            self.inspector_ui.weight_menu_open_key = Some(new_menu.clone());
-        }
-        if self.inspector_ui.icon_menu_open_key.as_deref() == Some(old_menu.as_str()) {
-            self.inspector_ui.icon_menu_open_key = Some(new_menu);
-        }
-        if prop == "style" && self.inspector_ui.style_menu_open_key.as_deref() == Some(from_id) {
-            self.inspector_ui.style_menu_open_key = Some(to_id.to_string());
         }
     }
 
@@ -3167,24 +3143,38 @@ impl StudioView {
         enabled: bool,
     ) {
         let edit_id = self.client.resolve_editable_node_id(node_id);
-        let base_node_id = self
-            .client
-            .selected_node()
-            .filter(|n| crate::backend::editable_node_id(n) == edit_id)
-            .map(|n| n.id.clone())
-            .unwrap_or_else(|| edit_id.clone());
         let state_target = crate::backend::state_target_node_id(&edit_id, state_name);
         let arm_key = (edit_id, state_name.to_string(), prop.to_string());
 
         if enabled {
+            self.inspector_ui.state_prop_menu_open = false;
             self.inspector_ui.armed_state_overrides.insert(arm_key);
-            self.transfer_prop_ui_keys(&base_node_id, &state_target, prop);
         } else {
             self.inspector_ui.armed_state_overrides.remove(&arm_key);
             self.client.clear_live_node_override(&state_target, prop);
             for prefix in ["num", "str", "hex", "slider", "color", "font_custom"] {
                 self.client
                     .cancel_debounced_commit(&format!("{prefix}:{state_target}:{prop}"));
+            }
+            for prefix in ["lit_color", "detach_color"] {
+                let key = format!("{prefix}:{state_target}:{prop}");
+                self.inspector_ui.expanded_color_pickers.remove(&key);
+                self.inspector_ui.color_last_synced_hex.remove(&key);
+            }
+            let menu_key = format!("{state_target}:{prop}");
+            if self.inspector_ui.font_menu_open_key.as_deref() == Some(menu_key.as_str()) {
+                self.inspector_ui.font_menu_open_key = None;
+            }
+            if self.inspector_ui.weight_menu_open_key.as_deref() == Some(menu_key.as_str()) {
+                self.inspector_ui.weight_menu_open_key = None;
+            }
+            if self.inspector_ui.icon_menu_open_key.as_deref() == Some(menu_key.as_str()) {
+                self.inspector_ui.icon_menu_open_key = None;
+            }
+            if prop == "style"
+                && self.inspector_ui.style_menu_open_key.as_deref() == Some(state_target.as_str())
+            {
+                self.inspector_ui.style_menu_open_key = None;
             }
             let is_persisted = self
                 .client
@@ -3197,11 +3187,10 @@ impl StudioView {
                 });
             if is_persisted {
                 self.send_commit_ops(vec![RewriteOp::RemoveNodeProp {
-                    node_id: state_target.clone(),
+                    node_id: state_target,
                     prop: prop.to_string(),
                 }]);
             }
-            self.transfer_prop_ui_keys(&state_target, &base_node_id, prop);
         }
     }
 
@@ -3946,6 +3935,10 @@ impl StudioView {
                         .set_offset(point(px(0.0), px(0.0)));
                     driver.advance();
                 }
+                TestStep::ToggleStatePropMenu { open } => {
+                    self.inspector_ui.state_prop_menu_open = open;
+                    driver.advance();
+                }
                 TestStep::SelectCategory { category } => {
                     if let Some(cat) = InspectorCategory::parse(&category) {
                         self.inspector_ui.set_category(cat);
@@ -3956,23 +3949,9 @@ impl StudioView {
                 TestStep::ExpandColorPicker { prop } => {
                     if let Some(raw_node) = self.client.selected_node() {
                         let selected_state = self.inspector_ui.active_node_state(raw_node);
-                        let (base_node, _) = inspector::resolve_editing_node(raw_node, None);
-                        let (state_node, state_overridden) = if selected_state.is_some() {
-                            let (snode, ov) = inspector::resolve_editing_node(
-                                raw_node,
-                                selected_state.as_deref(),
-                            );
-                            (Some(snode), ov)
-                        } else {
-                            (None, None)
-                        };
-                        let (node, _, _) = inspector::resolve_prop_editing_target(
-                            &base_node,
-                            state_node.as_ref(),
-                            state_overridden.as_ref(),
-                            &self.inspector_ui.armed_state_overrides,
+                        let (node, _) = inspector::resolve_editing_node(
+                            raw_node,
                             selected_state.as_deref(),
-                            &prop,
                         );
                         let picker_key = match node.props.iter().find(|p| p.name == prop) {
                             Some(resolved_prop) => match &resolved_prop.provenance {
@@ -4973,6 +4952,7 @@ impl Render for StudioView {
                     vh.update(cx, |this, cx| {
                         this.client.cancel_pending_debounced_commits();
                         this.inspector_ui.armed_state_overrides.clear();
+                        this.inspector_ui.state_prop_menu_open = false;
                         this.backend.send(ClientMessage::Undo);
                         cx.notify();
                     });
@@ -4984,6 +4964,7 @@ impl Render for StudioView {
                     vh.update(cx, |this, cx| {
                         this.client.cancel_pending_debounced_commits();
                         this.inspector_ui.armed_state_overrides.clear();
+                        this.inspector_ui.state_prop_menu_open = false;
                         this.backend.send(ClientMessage::Redo);
                         cx.notify();
                     });
@@ -5218,6 +5199,16 @@ impl Render for StudioView {
                     vh.update(cx, |this, cx| {
                         window.focus(&this.focus_handle);
                         this.toggle_prop_state_override(&node_id, &state_name, &prop, enabled);
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_state_prop_menu: {
+                let vh = view_handle.clone();
+                Rc::new(move |_window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.inspector_ui.state_prop_menu_open =
+                            !this.inspector_ui.state_prop_menu_open;
                         cx.notify();
                     });
                 })

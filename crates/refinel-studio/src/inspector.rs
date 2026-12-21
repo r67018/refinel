@@ -385,6 +385,8 @@ pub struct InspectorUiState {
     pub selected_node_state: HashMap<String, Option<String>>,
     /// Properties explicitly armed for state-specific override (`(editable_node_id, state_name, prop)`).
     pub armed_state_overrides: HashSet<(String, String, String)>,
+    /// Whether the inline `+ 項目を追加` picker is open on a component state tab.
+    pub state_prop_menu_open: bool,
     /// Whether the overflow state picker dropdown is open when a node has many states.
     pub state_menu_open: bool,
     pub state_drawer_scroll: ScrollHandle,
@@ -410,6 +412,7 @@ impl InspectorUiState {
         self.trigger_target_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.state_menu_open = false;
+        self.state_prop_menu_open = false;
         self.state_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.armed_state_overrides.clear();
@@ -465,6 +468,7 @@ impl InspectorUiState {
         self.selected_node_state
             .insert(node_id.to_string(), state_name);
         self.state_menu_open = false;
+        self.state_prop_menu_open = false;
         self.state_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.armed_state_overrides.clear();
@@ -638,6 +642,7 @@ pub struct InspectorCallbacks {
     pub on_select_node_state: Rc<dyn Fn(String, Option<String>, &mut Window, &mut gpui::App)>,
     pub on_toggle_prop_state_override:
         Rc<dyn Fn(String, String, String, bool, &mut Window, &mut gpui::App)>,
+    pub on_toggle_state_prop_menu: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_state_menu: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_edit_style: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_select_style: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
@@ -859,15 +864,112 @@ pub fn render_inspector(
         ));
     }
 
-    let (style_edit_node, style_targeting_state, _) = resolve_prop_editing_target(
-        &base_edit_node,
-        state_edit_node.as_ref(),
-        state_overridden_props.as_ref(),
-        &ui_state.armed_state_overrides,
-        selected_state.as_deref(),
-        "style",
-    );
-    let has_style_binding = style_edit_node
+    if let (Some(sname), Some(snode)) = (selected_state.as_deref(), state_edit_node.as_ref()) {
+        // State tab shows ONLY properties overridden for this state plus a `+ 項目を追加` button.
+        root = root.child(div().h(px(10.0)).flex_shrink_0());
+
+        let mut cards_inner = div()
+            .flex()
+            .flex_col()
+            .w(px(panel_width))
+            .px(px(12.0))
+            .pb(px(16.0))
+            .gap(px(10.0));
+
+        let empty_overridden = HashSet::new();
+        let overridden_set = state_overridden_props.as_ref().unwrap_or(&empty_overridden);
+        let style_active = state_prop_is_active(
+            overridden_set,
+            &ui_state.armed_state_overrides,
+            &base_edit_id,
+            sname,
+            "style",
+        );
+        if style_active && !matches!(node.kind.as_str(), "if" | "for") {
+            cards_inner = cards_inner.child(render_style_picker_card(
+                snode,
+                &base_edit_id,
+                Some(sname),
+                &snapshot.tokens.styles,
+                ui_state,
+                theme,
+                card_outer_w,
+                card_inner_w,
+                inputs,
+                callbacks,
+            ));
+        }
+
+        let is_root = client.is_root_node(&node.id);
+        let active_slots = state_override_slots(
+            snode,
+            overridden_set,
+            &ui_state.armed_state_overrides,
+            &base_edit_id,
+            sname,
+            is_root,
+        );
+        for slot in &active_slots {
+            let focused = client.selected_property.as_deref() == Some(slot.name.as_str());
+            cards_inner = cards_inner.child(render_property_card(
+                snode,
+                &base_edit_id,
+                Some(sname),
+                slot,
+                &snapshot.tokens,
+                client,
+                ui_state,
+                theme,
+                preview_is_dark,
+                fonts,
+                motion,
+                card_outer_w,
+                card_inner_w,
+                focused,
+                inputs,
+                callbacks,
+            ));
+        }
+
+        let available_groups = available_state_override_groups(
+            &base_edit_node,
+            overridden_set,
+            &ui_state.armed_state_overrides,
+            &base_edit_id,
+            sname,
+            is_root,
+            !snapshot.tokens.styles.is_empty(),
+        );
+        if !available_groups.is_empty() {
+            cards_inner = cards_inner.child(render_add_state_prop_section(
+                &node.kind,
+                &base_edit_id,
+                sname,
+                &available_groups,
+                ui_state.state_prop_menu_open,
+                card_outer_w,
+                theme,
+                callbacks,
+            ));
+        }
+
+        let cards_col = div()
+            .id("refinel_inspector_scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(scroll_handle)
+            .child(cards_inner);
+
+        root = root.child(cards_col);
+        root = root.child(render_node_ai_footer(
+            node, client, theme, fonts, inputs, callbacks,
+        ));
+        return root.into_any_element();
+    }
+
+    let has_style_binding = base_edit_node
         .props
         .iter()
         .any(|prop| prop.name == "style" && matches!(prop.value, ResolvedPropValue::String { .. }));
@@ -882,10 +984,9 @@ pub fn render_inspector(
                 .pb(px(6.0))
                 .flex_shrink_0()
                 .child(render_style_picker_card(
-                    style_edit_node,
+                    &base_edit_node,
                     &base_edit_id,
-                    selected_state.as_deref(),
-                    style_targeting_state,
+                    None,
                     &snapshot.tokens.styles,
                     ui_state,
                     theme,
@@ -925,8 +1026,7 @@ pub fn render_inspector(
         .gap(px(10.0));
 
     // Layout axis toggle card (`縦並び` / `横並び`) inside `レイアウト` on `vstack`/`hstack`
-    if selected_state.is_none()
-        && active_category == InspectorCategory::Layout
+    if active_category == InspectorCategory::Layout
         && (node.kind == "vstack" || node.kind == "hstack")
     {
         cards_inner = cards_inner.child(render_stack_axis_card(
@@ -940,13 +1040,8 @@ pub fn render_inspector(
     }
 
     if active_category == InspectorCategory::Motion {
-        let motion_edit_node = resolve_motion_editing_node(
-            &base_edit_node,
-            state_edit_node.as_ref(),
-            state_overridden_props.as_ref(),
-        );
         cards_inner = cards_inner.child(render_motion_editor(
-            motion_edit_node,
+            &base_edit_node,
             client,
             ui_state,
             theme,
@@ -960,11 +1055,9 @@ pub fn render_inspector(
         ));
     } else {
         let is_root = client.is_root_node(&node.id);
-        let slot_source_node = state_edit_node.as_ref().unwrap_or(&base_edit_node);
-        let slots = category_prop_slots_for_node(slot_source_node, active_category, is_root);
+        let slots = category_prop_slots_for_node(&base_edit_node, active_category, is_root);
         if slots.is_empty()
-            && !(selected_state.is_none()
-                && active_category == InspectorCategory::Layout
+            && !(active_category == InspectorCategory::Layout
                 && (node.kind == "vstack" || node.kind == "hstack"))
         {
             cards_inner = cards_inner.child(inspector_card(theme, card_outer_w, false, |d| {
@@ -977,29 +1070,12 @@ pub fn render_inspector(
             }));
         } else {
             for slot in &slots {
-                let (card_node, is_targeting_state, _) = resolve_prop_editing_target(
-                    &base_edit_node,
-                    state_edit_node.as_ref(),
-                    state_overridden_props.as_ref(),
-                    &ui_state.armed_state_overrides,
-                    selected_state.as_deref(),
-                    &slot.name,
-                );
-                let card_slot = PropertySlot {
-                    name: slot.name.clone(),
-                    prop: card_node
-                        .props
-                        .iter()
-                        .find(|p| p.name == slot.name)
-                        .cloned(),
-                };
                 let focused = client.selected_property.as_deref() == Some(slot.name.as_str());
                 cards_inner = cards_inner.child(render_property_card(
-                    card_node,
+                    &base_edit_node,
                     &base_edit_id,
-                    selected_state.as_deref(),
-                    is_targeting_state,
-                    &card_slot,
+                    None,
+                    slot,
                     &snapshot.tokens,
                     client,
                     ui_state,
@@ -1673,92 +1749,249 @@ pub fn resolve_editing_node(
     )
 }
 
-/// Resolves whether a specific property edits the state override or the shared base node.
-/// Returns `(target_node, is_targeting_state, is_persisted_in_state)`.
-pub fn resolve_prop_editing_target<'a>(
-    base_node: &'a RenderNode,
-    state_node: Option<&'a RenderNode>,
-    state_overridden_props: Option<&HashSet<String>>,
+fn state_prop_is_active(
+    state_overridden_props: &HashSet<String>,
     armed_state_overrides: &HashSet<(String, String, String)>,
-    selected_state: Option<&str>,
+    base_edit_id: &str,
+    state_name: &str,
     prop_name: &str,
-) -> (&'a RenderNode, bool, bool) {
-    if let (Some(sname), Some(snode)) = (selected_state, state_node) {
-        let is_persisted = state_overridden_props.is_some_and(|set| set.contains(prop_name));
-        let is_armed = armed_state_overrides.contains(&(
-            editable_node_id(base_node).to_string(),
-            sname.to_string(),
+) -> bool {
+    state_overridden_props.contains(prop_name)
+        || armed_state_overrides.contains(&(
+            base_edit_id.to_string(),
+            state_name.to_string(),
             prop_name.to_string(),
-        ));
-        if is_persisted || is_armed {
-            return (snode, true, is_persisted);
+        ))
+}
+
+/// Returns only the properties overridden or armed for a component state, in deterministic order
+/// (`見た目` -> `テキスト` -> `レイアウト` -> any extra state overrides).
+pub fn state_override_slots(
+    state_node: &RenderNode,
+    state_overridden_props: &HashSet<String>,
+    armed_state_overrides: &HashSet<(String, String, String)>,
+    base_edit_id: &str,
+    state_name: &str,
+    is_root: bool,
+) -> Vec<PropertySlot> {
+    if state_node.kind == "if" || state_node.kind == "for" {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for category in [
+        InspectorCategory::Appearance,
+        InspectorCategory::Text,
+        InspectorCategory::Layout,
+    ] {
+        for &name in standard_category_props(&state_node.kind, category) {
+            if is_root && matches!(name, "width" | "height") {
+                continue;
+            }
+            if state_prop_is_active(
+                state_overridden_props,
+                armed_state_overrides,
+                base_edit_id,
+                state_name,
+                name,
+            ) && seen.insert(name.to_string())
+            {
+                let prop = state_node.props.iter().find(|p| p.name == name).cloned();
+                out.push(PropertySlot {
+                    name: name.to_string(),
+                    prop,
+                });
+            }
         }
     }
-    (base_node, false, false)
-}
-
-fn resolve_motion_editing_node<'a>(
-    base_node: &'a RenderNode,
-    state_node: Option<&'a RenderNode>,
-    state_overridden_props: Option<&HashSet<String>>,
-) -> &'a RenderNode {
-    let motion_overridden = state_overridden_props.is_some_and(|set| {
-        [
-            "animate",
-            "duration",
-            "delay",
-            "easing",
-            "loop",
-            "keyframes",
-            "animate-on",
-        ]
-        .iter()
-        .any(|p| set.contains(*p))
-    });
-    if motion_overridden {
-        state_node.unwrap_or(base_node)
-    } else {
-        base_node
+    for p in &state_node.props {
+        if matches!(
+            p.name.as_str(),
+            "bind" | "on-tap" | "on-submit" | "style" | "animate-on"
+        ) {
+            continue;
+        }
+        if is_root && matches!(p.name.as_str(), "width" | "height") {
+            continue;
+        }
+        if state_prop_is_active(
+            state_overridden_props,
+            armed_state_overrides,
+            base_edit_id,
+            state_name,
+            &p.name,
+        ) && seen.insert(p.name.clone())
+        {
+            out.push(PropertySlot {
+                name: p.name.clone(),
+                prop: Some(p.clone()),
+            });
+        }
     }
+    out
 }
 
-fn render_state_override_pill(
-    id: String,
-    base_edit_id: String,
-    state_name: String,
-    prop_name: String,
+/// Groups remaining addable properties for a component state's `+ 項目を追加` menu.
+pub fn available_state_override_groups(
+    base_node: &RenderNode,
+    state_overridden_props: &HashSet<String>,
+    armed_state_overrides: &HashSet<(String, String, String)>,
+    base_edit_id: &str,
+    state_name: &str,
+    is_root: bool,
+    has_styles: bool,
+) -> Vec<(&'static str, Vec<&'static str>)> {
+    if base_node.kind == "if" || base_node.kind == "for" {
+        return Vec::new();
+    }
+    let is_expression_prop = |prop_name: &str| {
+        base_node
+            .props
+            .iter()
+            .find(|p| p.name == prop_name)
+            .is_some_and(|p| matches!(p.provenance, PropProvenance::Expression { .. }))
+    };
+    let mut groups: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
+    for (label, category) in [
+        ("見た目", InspectorCategory::Appearance),
+        ("テキスト", InspectorCategory::Text),
+        ("レイアウト", InspectorCategory::Layout),
+    ] {
+        let mut names = Vec::new();
+        if category == InspectorCategory::Appearance
+            && has_styles
+            && !state_prop_is_active(
+                state_overridden_props,
+                armed_state_overrides,
+                base_edit_id,
+                state_name,
+                "style",
+            )
+        {
+            names.push("style");
+        }
+        for &name in standard_category_props(&base_node.kind, category) {
+            if is_root && matches!(name, "width" | "height") {
+                continue;
+            }
+            if is_expression_prop(name) {
+                continue;
+            }
+            if !state_prop_is_active(
+                state_overridden_props,
+                armed_state_overrides,
+                base_edit_id,
+                state_name,
+                name,
+            ) {
+                names.push(name);
+            }
+        }
+        if !names.is_empty() {
+            groups.push((label, names));
+        }
+    }
+    groups
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_add_state_prop_section(
+    kind: &str,
+    base_edit_id: &str,
+    state_name: &str,
+    groups: &[(&'static str, Vec<&'static str>)],
+    menu_open: bool,
+    card_outer_w: f32,
     theme: &ResolvedTheme,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
-    let on_toggle = Rc::clone(&callbacks.on_toggle_prop_state_override);
-    div()
-        .id(SharedString::from(id))
-        .flex()
-        .items_center()
-        .justify_center()
-        .h(px(22.0))
-        .px(px(8.0))
-        .rounded(px(7.0))
-        .bg(theme.control_fill)
-        .hover(|el| el.bg(theme.control_hover).text_color(theme.text_primary))
-        .text_size(px(10.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme.text_secondary)
-        .whitespace_nowrap()
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            cx.stop_propagation();
-            on_toggle(
-                base_edit_id.clone(),
-                state_name.clone(),
-                prop_name.clone(),
-                true,
-                window,
-                cx,
-            );
-        })
-        .child("この状態だけ")
-        .into_any_element()
+    let mut col = div().flex().flex_col().w(px(card_outer_w)).gap(px(8.0));
+
+    let on_toggle_menu = Rc::clone(&callbacks.on_toggle_state_prop_menu);
+    col = col.child(
+        div()
+            .id(SharedString::from(format!(
+                "state_add_prop_btn:{base_edit_id}:{state_name}"
+            )))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .w(px(card_outer_w))
+            .h(px(36.0))
+            .rounded(px(12.0))
+            .bg(if menu_open {
+                theme.control_hover
+            } else {
+                theme.control_fill
+            })
+            .hover(|el| el.bg(theme.control_hover))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_toggle_menu(window, cx);
+            })
+            .child(lucide_icon(Icon::Plus, 13.0, theme.text_primary))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .child("項目を追加"),
+            ),
+    );
+
+    if menu_open {
+        col = col.child(inspector_card(theme, card_outer_w, false, |mut card| {
+            for (group_label, prop_names) in groups {
+                let mut group_col = div().flex().flex_col().w_full().gap(px(6.0));
+                group_col = group_col.child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child(*group_label),
+                );
+                let mut pills = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
+                for &prop_name in prop_names {
+                    let on_add = Rc::clone(&callbacks.on_toggle_prop_state_override);
+                    let bid = base_edit_id.to_string();
+                    let st = state_name.to_string();
+                    let pname = prop_name.to_string();
+                    pills = pills.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "state_add_opt:{base_edit_id}:{state_name}:{prop_name}"
+                            )))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(theme.control_fill)
+                            .hover(|el| el.bg(theme.control_hover))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_add(bid.clone(), st.clone(), pname.clone(), true, window, cx);
+                            })
+                            .child(prop_display_title(kind, prop_name).to_string()),
+                    );
+                }
+                group_col = group_col.child(pills);
+                card = card.child(group_col);
+            }
+            card
+        }));
+    }
+
+    col.into_any_element()
 }
 
 fn display_node_state_label(name: &str) -> String {
@@ -1950,7 +2183,6 @@ fn render_style_picker_card(
     node: &RenderNode,
     base_edit_id: &str,
     selected_state: Option<&str>,
-    is_targeting_state: bool,
     styles: &[String],
     ui_state: &mut InspectorUiState,
     theme: &ResolvedTheme,
@@ -1973,41 +2205,20 @@ fn render_style_picker_card(
     let is_open = ui_state.style_menu_open_key.as_deref() == Some(menu_key.as_str());
 
     inspector_card(theme, card_outer_w, false, |mut card| {
-        let mut title_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0));
-        if selected_state.is_some() && is_targeting_state {
-            title_row = title_row.child(
-                div()
-                    .w(px(5.0))
-                    .h(px(5.0))
-                    .rounded(px(999.0))
-                    .bg(theme.accent)
-                    .flex_shrink_0(),
-            );
-        }
-        let title_active = if selected_state.is_some() {
-            is_targeting_state
-        } else {
-            current.is_some()
-        };
-        title_row = title_row.child(
-            div()
-                .text_size(px(13.0))
-                .font_weight(if title_active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if title_active {
-                    theme.text_primary
-                } else {
-                    theme.text_secondary
-                })
-                .child("スタイル"),
-        );
+        let title_active = selected_state.is_some() || current.is_some();
+        let title_row = div()
+            .text_size(px(13.0))
+            .font_weight(if title_active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if title_active {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            })
+            .child("スタイル");
 
         let mut actions = div().flex().flex_row().items_center().gap(px(4.0));
         if let Some(style_name) = current.clone() {
@@ -2029,31 +2240,20 @@ fn render_style_picker_card(
             ));
         }
         if let Some(sname) = selected_state {
-            if is_targeting_state {
-                let on_toggle = Rc::clone(&callbacks.on_toggle_prop_state_override);
-                let bid = base_edit_id.to_string();
-                let st = sname.to_string();
-                actions = actions.child(widgets::icon_circle_button(
-                    format!("state_reset:{bid}:{st}:style"),
-                    Icon::RotateCcw,
-                    24.0,
-                    false,
-                    true,
-                    theme,
-                    move |window, cx| {
-                        on_toggle(bid.clone(), st.clone(), "style".to_string(), false, window, cx);
-                    },
-                ));
-            } else {
-                actions = actions.child(render_state_override_pill(
-                    format!("state_only:{base_edit_id}:{sname}:style"),
-                    base_edit_id.to_string(),
-                    sname.to_string(),
-                    "style".to_string(),
-                    theme,
-                    callbacks,
-                ));
-            }
+            let on_toggle = Rc::clone(&callbacks.on_toggle_prop_state_override);
+            let bid = base_edit_id.to_string();
+            let st = sname.to_string();
+            actions = actions.child(widgets::icon_circle_button(
+                format!("state_remove:{bid}:{st}:style"),
+                Icon::CloseX,
+                24.0,
+                false,
+                true,
+                theme,
+                move |window, cx| {
+                    on_toggle(bid.clone(), st.clone(), "style".to_string(), false, window, cx);
+                },
+            ));
         }
 
         let style_header = div()
@@ -2273,7 +2473,6 @@ fn render_property_card(
     node: &RenderNode,
     base_edit_id: &str,
     selected_state: Option<&str>,
-    is_targeting_state: bool,
     slot: &PropertySlot,
     tokens: &TokensSnapshot,
     client: &StudioClientState,
@@ -2292,49 +2491,13 @@ fn render_property_card(
         .prop
         .as_ref()
         .is_some_and(prop_is_inherited_style);
-    let is_expression = matches!(
-        slot.prop.as_ref().map(|p| &p.provenance),
-        Some(PropProvenance::Expression { .. })
-    );
     let has_live_override = live_override_value(client, node, &slot.name).is_some();
     let is_local_set = slot.prop.is_some() && !inherited_style;
     let is_set_or_live = slot.prop.is_some() || has_live_override;
-    let title_highlighted = if selected_state.is_some() {
-        is_targeting_state
-    } else {
-        is_set_or_live
-    };
+    let title_highlighted = selected_state.is_some() || is_set_or_live;
     let effective = effective_slot_value(client, node, slot, preview_is_dark);
 
     inspector_card(theme, card_outer_w, focused, |mut card| {
-        let mut title_row = div().flex().flex_row().items_center().gap(px(6.0));
-        if selected_state.is_some() && is_targeting_state {
-            title_row = title_row.child(
-                div()
-                    .w(px(5.0))
-                    .h(px(5.0))
-                    .rounded(px(999.0))
-                    .bg(theme.accent)
-                    .flex_shrink_0(),
-            );
-        }
-        title_row = title_row.child(
-            div()
-                .text_size(px(13.0))
-                .font_weight(if title_highlighted {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if title_highlighted {
-                    theme.text_primary
-                } else {
-                    theme.text_secondary
-                })
-                .whitespace_nowrap()
-                .child(prop_display_title(&node.kind, &slot.name).to_string()),
-        );
-
         let mut header = div()
             .flex()
             .flex_row()
@@ -2343,35 +2506,39 @@ fn render_property_card(
             .gap(px(6.0))
             .w_full()
             .min_h(px(24.0))
-            .child(title_row);
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(if title_highlighted {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if title_highlighted {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    })
+                    .whitespace_nowrap()
+                    .child(prop_display_title(&node.kind, &slot.name).to_string()),
+            );
 
         if let Some(sname) = selected_state {
-            if is_targeting_state {
-                let on_toggle = Rc::clone(&callbacks.on_toggle_prop_state_override);
-                let bid = base_edit_id.to_string();
-                let st = sname.to_string();
-                let pname = slot.name.clone();
-                header = header.child(widgets::icon_circle_button(
-                    format!("state_reset:{bid}:{st}:{}", slot.name),
-                    Icon::RotateCcw,
-                    24.0,
-                    false,
-                    true,
-                    theme,
-                    move |window, cx| {
-                        on_toggle(bid.clone(), st.clone(), pname.clone(), false, window, cx);
-                    },
-                ));
-            } else if !is_expression {
-                header = header.child(render_state_override_pill(
-                    format!("state_only:{base_edit_id}:{sname}:{}", slot.name),
-                    base_edit_id.to_string(),
-                    sname.to_string(),
-                    slot.name.clone(),
-                    theme,
-                    callbacks,
-                ));
-            }
+            let on_toggle = Rc::clone(&callbacks.on_toggle_prop_state_override);
+            let bid = base_edit_id.to_string();
+            let st = sname.to_string();
+            let pname = slot.name.clone();
+            header = header.child(widgets::icon_circle_button(
+                format!("state_remove:{bid}:{st}:{}", slot.name),
+                Icon::CloseX,
+                24.0,
+                false,
+                true,
+                theme,
+                move |window, cx| {
+                    on_toggle(bid.clone(), st.clone(), pname.clone(), false, window, cx);
+                },
+            ));
         } else if is_local_set && can_remove_prop(&node.kind, &slot.name) {
             let on_commit = Rc::clone(&callbacks.on_commit_ops);
             let nid = editable_node_id(node).to_string();
@@ -6981,6 +7148,7 @@ pub fn collect_inspector_input_specs(
         return specs;
     };
     let selected_state = ui_state.active_node_state(raw_node);
+    let base_edit_id = editable_node_id(raw_node).to_string();
     let (base_edit_node, _) = resolve_editing_node(raw_node, None);
     let (state_edit_node, state_overridden_props) = if selected_state.is_some() {
         let (snode, overridden) = resolve_editing_node(raw_node, selected_state.as_deref());
@@ -6988,32 +7156,37 @@ pub fn collect_inspector_input_specs(
     } else {
         (None, None)
     };
-
-    let active_cat = ui_state.active_category.resolve_for_kind(&raw_node.kind);
-    if active_cat == InspectorCategory::Motion {
-        let motion_node = resolve_motion_editing_node(
-            &base_edit_node,
-            state_edit_node.as_ref(),
-            state_overridden_props.as_ref(),
-        );
-        collect_motion_input_specs(client, motion_node, ui_state, &mut specs);
-        return specs;
-    }
     let is_root = client.is_root_node(&raw_node.id);
-    let slot_source_node = state_edit_node.as_ref().unwrap_or(&base_edit_node);
-    for raw_slot in category_prop_slots_for_node(slot_source_node, active_cat, is_root) {
-        let (node, _, _) = resolve_prop_editing_target(
+
+    let (node, slots) = if let (Some(sname), Some(snode)) =
+        (selected_state.as_deref(), state_edit_node.as_ref())
+    {
+        let empty = HashSet::new();
+        let overridden_set = state_overridden_props.as_ref().unwrap_or(&empty);
+        (
+            snode,
+            state_override_slots(
+                snode,
+                overridden_set,
+                &ui_state.armed_state_overrides,
+                &base_edit_id,
+                sname,
+                is_root,
+            ),
+        )
+    } else {
+        let active_cat = ui_state.active_category.resolve_for_kind(&raw_node.kind);
+        if active_cat == InspectorCategory::Motion {
+            collect_motion_input_specs(client, &base_edit_node, ui_state, &mut specs);
+            return specs;
+        }
+        (
             &base_edit_node,
-            state_edit_node.as_ref(),
-            state_overridden_props.as_ref(),
-            &ui_state.armed_state_overrides,
-            selected_state.as_deref(),
-            &raw_slot.name,
-        );
-        let slot = PropertySlot {
-            name: raw_slot.name.clone(),
-            prop: node.props.iter().find(|p| p.name == raw_slot.name).cloned(),
-        };
+            category_prop_slots_for_node(&base_edit_node, active_cat, is_root),
+        )
+    };
+
+    for slot in slots {
         let has_live = live_override_value(client, node, &slot.name).is_some();
         let is_set_or_live = slot.prop.is_some() || has_live;
         let effective = effective_slot_value(client, node, &slot, is_dark);
@@ -7574,6 +7747,7 @@ fn can_remove_prop(kind: &str, prop: &str) -> bool {
 fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
     match name {
         "font" => "フォント",
+        "style" => "スタイル",
         "weight" => "ウェイト",
         "size" => "文字サイズ",
         "color" => "文字色",
@@ -9420,8 +9594,8 @@ mod tests {
     }
 
     #[test]
-    fn resolve_prop_editing_target_splits_inherited_base_and_state_overrides() {
-        let src = r##"(app StateSplitTest
+    fn state_tab_lists_only_overridden_or_armed_props_and_offers_remaining_in_add_menu() {
+        let src = r##"(app StateOverrideListTest
   (tokens
     (color :bg :light "#FFFFFF" :dark "#0F172A")
     (color :surface :light "#F1F5F9" :dark "#1E293B")
@@ -9452,64 +9626,81 @@ mod tests {
         let node = client.selected_node().expect("toggle_btn").clone();
         let (base_node, _) = resolve_editing_node(&node, None);
         let (state_node, state_overridden) = resolve_editing_node(&node, Some("selected"));
+        let overridden = state_overridden.expect("overridden props");
         let mut ui = InspectorUiState::default();
         ui.set_node_state("toggle_btn", Some("selected".to_string()));
-        ui.set_category(InspectorCategory::Appearance);
 
-        // Overridden prop (`bg`) targets `@state/toggle_btn/selected`.
-        let (bg_node, bg_state, bg_persisted) = resolve_prop_editing_target(
-            &base_node,
-            Some(&state_node),
-            state_overridden.as_ref(),
+        // Only overridden props (`color`, `bg`, `label`) appear on the state tab initially.
+        let initial_slots = state_override_slots(
+            &state_node,
+            &overridden,
             &ui.armed_state_overrides,
-            Some("selected"),
-            "bg",
+            "toggle_btn",
+            "selected",
+            false,
         );
-        assert_eq!(bg_node.id, "@state/toggle_btn/selected");
-        assert!(bg_state);
-        assert!(bg_persisted);
+        let initial_names: Vec<&str> = initial_slots.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(initial_names, vec!["color", "bg", "label"]);
 
-        // Inherited prop (`radius`) targets base `toggle_btn` until armed.
-        let (rad_node, rad_state, rad_persisted) = resolve_prop_editing_target(
+        // Remaining props (`radius`, etc.) are offered in `+ 項目を追加`, excluding already-active ones.
+        let groups_before = available_state_override_groups(
             &base_node,
-            Some(&state_node),
-            state_overridden.as_ref(),
+            &overridden,
             &ui.armed_state_overrides,
-            Some("selected"),
-            "radius",
+            "toggle_btn",
+            "selected",
+            false,
+            false,
         );
-        assert_eq!(rad_node.id, "toggle_btn");
-        assert!(!rad_state);
-        assert!(!rad_persisted);
+        let all_addable_before: Vec<&str> = groups_before
+            .iter()
+            .flat_map(|(_, props)| props.iter().copied())
+            .collect();
+        assert!(all_addable_before.contains(&"radius"));
+        assert!(!all_addable_before.contains(&"bg"));
+        assert!(!all_addable_before.contains(&"color"));
+        assert!(!all_addable_before.contains(&"label"));
 
         let specs_before = collect_inspector_input_specs(&client, &ui, false);
-        assert!(specs_before.iter().any(|s| s.key == "num:toggle_btn:radius"));
-        assert!(!specs_before
+        assert!(specs_before
             .iter()
-            .any(|s| s.key == "num:@state/toggle_btn/selected:radius"));
+            .any(|s| s.key == "str:@state/toggle_btn/selected:label"));
+        assert!(!specs_before.iter().any(|s| s.key.ends_with(":radius")));
 
-        // Arming `radius` switches ONLY `radius` to target `@state/toggle_btn/selected`.
+        // Adding `radius` via `+ 項目を追加` exposes its card + state-targeted input spec.
         ui.armed_state_overrides.insert((
             "toggle_btn".to_string(),
             "selected".to_string(),
             "radius".to_string(),
         ));
-        let (rad_node2, rad_state2, rad_persisted2) = resolve_prop_editing_target(
-            &base_node,
-            Some(&state_node),
-            state_overridden.as_ref(),
+        let slots_after = state_override_slots(
+            &state_node,
+            &overridden,
             &ui.armed_state_overrides,
-            Some("selected"),
-            "radius",
+            "toggle_btn",
+            "selected",
+            false,
         );
-        assert_eq!(rad_node2.id, "@state/toggle_btn/selected");
-        assert!(rad_state2);
-        assert!(!rad_persisted2);
+        let names_after: Vec<&str> = slots_after.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names_after, vec!["color", "bg", "radius", "label"]);
+
+        let groups_after = available_state_override_groups(
+            &base_node,
+            &overridden,
+            &ui.armed_state_overrides,
+            "toggle_btn",
+            "selected",
+            false,
+            false,
+        );
+        assert!(!groups_after
+            .iter()
+            .flat_map(|(_, props)| props.iter().copied())
+            .any(|p| p == "radius"));
 
         let specs_after = collect_inspector_input_specs(&client, &ui, false);
         assert!(specs_after
             .iter()
             .any(|s| s.key == "num:@state/toggle_btn/selected:radius"));
-        assert!(!specs_after.iter().any(|s| s.key == "num:toggle_btn:radius"));
     }
 }
