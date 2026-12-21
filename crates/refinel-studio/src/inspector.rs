@@ -1918,7 +1918,6 @@ fn render_add_state_prop_section(
             .w(px(card_outer_w))
             .h(px(32.0))
             .rounded(px(8.0))
-            .hover(|el| el.bg(theme.control_fill).text_color(theme.text_primary))
             .text_color(label_color)
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -1963,7 +1962,6 @@ fn render_add_state_prop_section(
                             .px(px(10.0))
                             .rounded(px(8.0))
                             .bg(theme.control_fill)
-                            .hover(|el| el.bg(theme.control_hover))
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
@@ -2068,7 +2066,6 @@ fn render_node_state_bar(
         .map(display_node_state_label)
         .unwrap_or_else(|| base_label.to_string());
     let on_toggle_menu = Rc::clone(&callbacks.on_toggle_state_menu);
-    let hover_bg = theme.control_hover;
 
     let mut wrapper = div()
         .flex()
@@ -2092,7 +2089,6 @@ fn render_node_state_bar(
                 .justify_between()
                 .gap(px(6.0))
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
                     on_toggle_menu(window, cx);
