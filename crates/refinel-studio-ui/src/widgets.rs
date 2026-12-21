@@ -742,7 +742,7 @@ pub fn hsv_hue_bar(
         )
 }
 
-pub(crate) fn paint_concentric_knob(
+pub fn paint_concentric_knob(
     window: &mut Window,
     cx: f32,
     cy: f32,

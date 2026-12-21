@@ -16,10 +16,15 @@ use refinel_core::{
     http_request_failed_result, normalize_import_path, remove_component_source, resolve_app,
     resolve_app_from_path, upsert_component_source,
 };
+#[cfg(feature = "target-compose")]
 use refinel_target_compose::ComposeCompiler;
+#[cfg(feature = "target-gtk4")]
 use refinel_target_gtk4::Gtk4Compiler;
+#[cfg(feature = "target-swiftui")]
 use refinel_target_swiftui::SwiftUiCompiler;
+#[cfg(feature = "target-web")]
 use refinel_target_web::WebCompiler;
+#[cfg(feature = "target-winui3")]
 use refinel_target_winui3::WinUi3Compiler;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -272,11 +277,17 @@ struct PendingCapability {
 }
 
 pub fn default_compiler_registry() -> CompilerRegistry {
+    #[allow(unused_mut)]
     let mut registry = CompilerRegistry::new();
+    #[cfg(feature = "target-swiftui")]
     registry.register(SwiftUiCompiler);
+    #[cfg(feature = "target-web")]
     registry.register(WebCompiler);
+    #[cfg(feature = "target-compose")]
     registry.register(ComposeCompiler);
+    #[cfg(feature = "target-winui3")]
     registry.register(WinUi3Compiler);
+    #[cfg(feature = "target-gtk4")]
     registry.register(Gtk4Compiler);
     registry
 }
