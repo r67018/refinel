@@ -29,7 +29,7 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
     if !report.valid {
         return Err(CompileError::VerificationFailed(report));
     }
-    let resolved = app.with_resolved_styles();
+    let resolved = app.prepare_for_compile();
     let app = &resolved;
 
     if app.screens.is_empty() {
@@ -43,6 +43,9 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
 
     // 1. RefinelTokens.swift
     files.insert("RefinelTokens.swift".to_string(), emit_tokens_file(app));
+
+    // 1a. RefinelLayout.swift (parent-relative sizing support)
+    files.insert("RefinelLayout.swift".to_string(), emit_layout_file());
 
     // 1b. RefinelIcons.swift vector fallback for arbitrary Lucide icons
     files.insert("RefinelIcons.swift".to_string(), emit_icons_file());
@@ -85,6 +88,76 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
         files,
         permissions,
     })
+}
+
+fn emit_layout_file() -> String {
+    r#"import SwiftUI
+
+private struct RefinelParentSizeKey: EnvironmentKey {
+    static let defaultValue: CGSize = .zero
+}
+
+extension EnvironmentValues {
+    var refinelParentSize: CGSize {
+        get { self[RefinelParentSizeKey.self] }
+        set { self[RefinelParentSizeKey.self] = newValue }
+    }
+}
+
+private struct RefinelProvideParentSizeModifier: ViewModifier {
+    let alignment: Alignment
+
+    func body(content: Content) -> some View {
+        GeometryReader { proxy in
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                .environment(\.refinelParentSize, proxy.size)
+        }
+    }
+}
+
+private struct RefinelPercentSizeModifier: ViewModifier {
+    let widthPercent: Double?
+    let heightPercent: Double?
+    let alignment: Alignment
+
+    @Environment(\.refinelParentSize) private var parentSize
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if widthPercent == nil && heightPercent == nil {
+            content
+        } else {
+            content.frame(
+                width: widthPercent.map { parentSize.width * CGFloat($0) / 100.0 },
+                height: heightPercent.map { parentSize.height * CGFloat($0) / 100.0 },
+                alignment: alignment
+            )
+        }
+    }
+}
+
+extension View {
+    func refinelProvideParentSize(alignment: Alignment = .center) -> some View {
+        modifier(RefinelProvideParentSizeModifier(alignment: alignment))
+    }
+
+    func refinelPercentSize(
+        widthPercent: Double?,
+        heightPercent: Double?,
+        alignment: Alignment = .center
+    ) -> some View {
+        modifier(
+            RefinelPercentSizeModifier(
+                widthPercent: widthPercent,
+                heightPercent: heightPercent,
+                alignment: alignment
+            )
+        )
+    }
+}
+"#
+    .to_string()
 }
 
 fn emit_icons_file() -> String {
@@ -1205,6 +1278,16 @@ fn swift_animation_modifier(node: &ViewNode, replay_animations: bool) -> String 
     )
 }
 
+fn view_has_percent_size(node: &ViewNode) -> bool {
+    node.prop("width").and_then(|p| p.percent()).is_some()
+        || node.prop("height").and_then(|p| p.percent()).is_some()
+        || node.children.iter().any(view_has_percent_size)
+}
+
+fn container_needs_parent_size(node: &ViewNode) -> bool {
+    node.children.iter().any(view_has_percent_size)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_view_node(
     out: &mut String,
@@ -1369,8 +1452,8 @@ fn emit_view_node(
 
             if let Some(align_kw) = prop_keyword(node, "align") {
                 let text_align = match align_kw {
-                    "leading" => ".leading",
-                    "trailing" => ".trailing",
+                    "leading" | "left" => ".leading",
+                    "trailing" | "right" => ".trailing",
                     _ => ".center",
                 };
                 let _ = writeln!(out, "{pad}    .multilineTextAlignment({text_align})");
@@ -1585,8 +1668,8 @@ fn emit_view_node(
 
             if let Some(align_kw) = prop_keyword(node, "align") {
                 let text_align = match align_kw {
-                    "leading" => ".leading",
-                    "trailing" => ".trailing",
+                    "leading" | "left" => ".leading",
+                    "trailing" | "right" => ".trailing",
                     _ => ".center",
                 };
                 let _ = writeln!(out, "{pad}    .multilineTextAlignment({text_align})");
@@ -1797,6 +1880,22 @@ fn emit_container_modifiers(
     pad: &str,
     is_root: bool,
 ) -> Result<(), CompileError> {
+    if container_needs_parent_size(node) {
+        let frame_alignment = match node.kind {
+            ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
+                Some(AlignAnchor::from_keyword(prop_keyword(node, "align")))
+            }
+            _ => None,
+        };
+        let alignment = frame_alignment
+            .map(|anchor| format!("alignment: {}", swift_alignment(anchor)))
+            .unwrap_or_default();
+        if alignment.is_empty() {
+            let _ = writeln!(out, "{pad}.refinelProvideParentSize()");
+        } else {
+            let _ = writeln!(out, "{pad}.refinelProvideParentSize({alignment})");
+        }
+    }
     let padding = match node.prop("padding") {
         Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
         None => "0".to_string(),
@@ -1926,14 +2025,16 @@ fn emit_frame_modifier(
 
     let width_fill = node.prop("width").is_some_and(|p| p.is_fill());
     let height_fill = node.prop("height").is_some_and(|p| p.is_fill());
-    let width = if width_fill {
+    let width_percent = node.prop("width").and_then(|p| p.percent());
+    let height_percent = node.prop("height").and_then(|p| p.percent());
+    let width = if width_fill || width_percent.is_some() {
         None
     } else {
         node.prop("width")
             .map(|p| emit_dimension_prop(ctx, &p.value, env))
             .transpose()?
     };
-    let height = if height_fill {
+    let height = if height_fill || height_percent.is_some() {
         None
     } else {
         node.prop("height")
@@ -1970,8 +2071,21 @@ fn emit_frame_modifier(
         }
     }
     if !frame_args.is_empty() {
-        let alignment = alignment_arg.unwrap_or_default();
+        let alignment = alignment_arg.clone().unwrap_or_default();
         let _ = writeln!(out, "{pad}.frame({}{alignment})", frame_args.join(", "));
+    }
+    if width_percent.is_some() || height_percent.is_some() {
+        let width_expr = width_percent
+            .map(format_number)
+            .unwrap_or_else(|| "nil".to_string());
+        let height_expr = height_percent
+            .map(format_number)
+            .unwrap_or_else(|| "nil".to_string());
+        let alignment = alignment_arg.unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "{pad}.refinelPercentSize(widthPercent: {width_expr}, heightPercent: {height_expr}{alignment})"
+        );
     }
     Ok(())
 }

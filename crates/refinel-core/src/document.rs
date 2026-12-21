@@ -5,9 +5,11 @@
 //! rendered to canonical S-expressions by the printer module.
 
 use crate::ast::{
-    ActionDecl, App, EnumDecl, Expr, FnDecl, Pattern, PayloadPattern, PropValue, RecordDecl,
-    Screen, StateDecl, Stmt, StyleDef, Tokens, ValueType, ViewNode,
+    ActionDecl, App, ComponentDecl, ComponentParamKind, EnumDecl, Expr, FnDecl, Pattern,
+    PayloadPattern, PropValue, RecordDecl, Screen, StateDecl, Stmt, StyleDef, TickDecl, Tokens,
+    ValueType, ViewNode, ViewStateOverride,
 };
+use crate::sexpr::format_number;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -1442,6 +1444,9 @@ impl PropValueSpec {
                 }
                 crate::ast::LiteralValue::Int(i) => Value::Number((*i).into()),
                 crate::ast::LiteralValue::Float(f) => number_value(*f),
+                crate::ast::LiteralValue::Percent(f) => {
+                    Value::String(format!("{}%", format_number(*f)))
+                }
                 crate::ast::LiteralValue::Bool(b) => Value::Bool(*b),
                 crate::ast::LiteralValue::Keyword(k) => {
                     let trimmed = k.trim_start_matches(':');
@@ -1485,6 +1490,14 @@ impl PropValueSpec {
     pub fn from_json_value(value: &Value) -> Result<Self, String> {
         match value {
             Value::String(raw) => {
+                if let Some(number) = raw.strip_suffix('%')
+                    && let Ok(value) = number.trim().parse::<f64>()
+                    && value.is_finite()
+                {
+                    return Ok(PropValueSpec::Literal(crate::ast::LiteralValue::Percent(
+                        value,
+                    )));
+                }
                 if let Some(kw) = raw.strip_prefix(':') {
                     if kw.is_empty() {
                         return Err("keyword value cannot be empty".to_string());
@@ -1801,12 +1814,36 @@ pub struct ForSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeStateSpec {
+    pub name: String,
+    pub when: ExprSpec,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub props: BTreeMap<String, PropValueSpec>,
+}
+
+impl NodeStateSpec {
+    pub fn from_ast(state: &ViewStateOverride) -> Self {
+        NodeStateSpec {
+            name: state.name.clone(),
+            when: ExprSpec::from_ast(&state.condition),
+            props: state
+                .props
+                .iter()
+                .map(|p| (p.name.clone(), PropValueSpec::from_ast(&p.value)))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub kind: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub props: BTreeMap<String, PropValueSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<NodeStateSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<ExprSpec>,
     #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
@@ -1819,12 +1856,17 @@ impl NodeSpec {
     pub fn from_ast(node: &ViewNode) -> Self {
         NodeSpec {
             id: node.id.clone(),
-            kind: node.kind.as_str().to_string(),
+            kind: if node.is_slot {
+                "slot".to_string()
+            } else {
+                node.kind.as_str().to_string()
+            },
             props: node
                 .props
                 .iter()
                 .map(|p| (p.name.clone(), PropValueSpec::from_ast(&p.value)))
                 .collect(),
+            states: node.states.iter().map(NodeStateSpec::from_ast).collect(),
             condition: node.condition.as_ref().map(ExprSpec::from_ast),
             for_loop: node.for_loop.as_ref().map(|fl| ForSpec {
                 item: fl.item_name.clone(),
@@ -1832,6 +1874,38 @@ impl NodeSpec {
                 key: fl.key.as_ref().map(ExprSpec::from_ast),
             }),
             children: node.children.iter().map(NodeSpec::from_ast).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TickSpec {
+    #[serde(default, alias = "every", skip_serializing_if = "Option::is_none")]
+    pub every_ms: Option<f64>,
+    #[serde(default, alias = "once", skip_serializing_if = "Option::is_none")]
+    pub once_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<ExprSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<ExprSpec>,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<ExprSpec>,
+}
+
+impl TickSpec {
+    pub fn from_ast(decl: &TickDecl) -> Self {
+        let (every_ms, once_ms) = match decl.mode {
+            crate::ast::TickMode::Every => (Some(decl.interval_ms), None),
+            crate::ast::TickMode::Once => (None, Some(decl.interval_ms)),
+        };
+        TickSpec {
+            every_ms,
+            once_ms,
+            when: decl.when.as_ref().map(ExprSpec::from_ast),
+            key: decl.key.as_ref().map(ExprSpec::from_ast),
+            action: decl.action.clone(),
+            args: decl.args.iter().map(ExprSpec::from_ast).collect(),
         }
     }
 }
@@ -1845,6 +1919,8 @@ pub struct ScreenSpec {
     pub functions: Vec<FnSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ActionSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ticks: Vec<TickSpec>,
     pub view: NodeSpec,
 }
 
@@ -1855,7 +1931,113 @@ impl ScreenSpec {
             states: screen.states.iter().map(StateSpec::from_ast).collect(),
             functions: screen.functions.iter().map(FnSpec::from_ast).collect(),
             actions: screen.actions.iter().map(ActionSpec::from_ast).collect(),
+            ticks: screen.ticks.iter().map(TickSpec::from_ast).collect(),
             view: NodeSpec::from_ast(&screen.view),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComponentParamSpec {
+    pub name: String,
+    #[serde(
+        rename = "type",
+        serialize_with = "serialize_component_param_kind",
+        deserialize_with = "deserialize_component_param_kind"
+    )]
+    pub kind: ComponentParamKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<PropValueSpec>,
+}
+
+fn component_param_kind_to_json(kind: &ComponentParamKind) -> Value {
+    match kind {
+        ComponentParamKind::Value(ValueType::Int) => Value::String("int".to_string()),
+        ComponentParamKind::Value(ValueType::Float) => Value::String("float".to_string()),
+        ComponentParamKind::Value(ValueType::Bool) => Value::String("bool".to_string()),
+        ComponentParamKind::Value(ValueType::String) => Value::String("string".to_string()),
+        ComponentParamKind::Value(ValueType::Unit) => Value::String("unit".to_string()),
+        ComponentParamKind::Value(ValueType::Named(name)) => Value::String(name.clone()),
+        ComponentParamKind::Value(other) => {
+            serde_json::to_value(other).unwrap_or(Value::String("any".to_string()))
+        }
+        ComponentParamKind::Color => Value::String("color".to_string()),
+        ComponentParamKind::Space => Value::String("space".to_string()),
+        ComponentParamKind::Radius => Value::String("radius".to_string()),
+        ComponentParamKind::Action => Value::String("action".to_string()),
+    }
+}
+
+fn serialize_component_param_kind<S>(
+    kind: &ComponentParamKind,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    component_param_kind_to_json(kind).serialize(serializer)
+}
+
+fn deserialize_component_param_kind<'de, D>(
+    deserializer: D,
+) -> Result<ComponentParamKind, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    component_param_kind_from_json(&value).map_err(serde::de::Error::custom)
+}
+
+pub fn component_param_kind_from_json(value: &Value) -> Result<ComponentParamKind, String> {
+    match value {
+        Value::String(raw) => {
+            let trimmed = raw.trim().trim_start_matches(':');
+            Ok(match trimmed.to_ascii_lowercase().as_str() {
+                "string" => ComponentParamKind::Value(ValueType::String),
+                "int" | "integer" => ComponentParamKind::Value(ValueType::Int),
+                "float" | "number" => ComponentParamKind::Value(ValueType::Float),
+                "bool" | "boolean" => ComponentParamKind::Value(ValueType::Bool),
+                "unit" => ComponentParamKind::Value(ValueType::Unit),
+                "color" => ComponentParamKind::Color,
+                "space" => ComponentParamKind::Space,
+                "radius" => ComponentParamKind::Radius,
+                "action" => ComponentParamKind::Action,
+                _ => ComponentParamKind::Value(ValueType::Named(trimmed.to_string())),
+            })
+        }
+        other => {
+            let ty: ValueType = serde_json::from_value(other.clone())
+                .map_err(|err| format!("invalid component param type: {err}"))?;
+            Ok(ComponentParamKind::Value(ty))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComponentSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ComponentParamSpec>,
+    pub view: NodeSpec,
+}
+
+impl ComponentSpec {
+    pub fn from_decl(decl: &ComponentDecl, file: &str) -> Self {
+        ComponentSpec {
+            name: decl.name.clone(),
+            file: file.to_string(),
+            params: decl
+                .params
+                .iter()
+                .map(|param| ComponentParamSpec {
+                    name: param.name.clone(),
+                    kind: param.kind.clone(),
+                    default: param.default.as_ref().map(PropValueSpec::from_ast),
+                })
+                .collect(),
+            view: NodeSpec::from_ast(&decl.view),
         }
     }
 }
@@ -1864,6 +2046,10 @@ impl ScreenSpec {
 pub struct DocumentSpec {
     #[serde(rename = "app")]
     pub app_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "TokensSpec::is_empty")]
@@ -1883,6 +2069,8 @@ impl DocumentSpec {
     pub fn from_app(app: &App) -> Self {
         DocumentSpec {
             app_name: app.name.clone(),
+            imports: Vec::new(),
+            components: Vec::new(),
             capabilities: app.capabilities.iter().map(|c| c.name.clone()).collect(),
             tokens: TokensSpec::from_ast(&app.tokens),
             styles: app.styles.iter().map(StyleSpec::from_ast).collect(),

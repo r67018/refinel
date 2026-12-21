@@ -1,10 +1,13 @@
 pub mod animation;
 pub mod ast;
+pub mod component;
+pub mod components;
 pub mod document;
 pub mod icons;
 pub mod printer;
 pub mod rewrite;
 pub mod runtime;
+pub mod schema;
 pub mod sexpr;
 pub mod shadow;
 pub mod span;
@@ -17,23 +20,34 @@ pub use animation::{
     format_decimal, format_keyframes, parse_keyframes,
 };
 pub use ast::{
-    AlignAnchor, App, AxisAlign, BUILTIN_PURE_FUNCTIONS, EnumDecl, EnumVariant, FnDecl, FnParam,
-    ForLoop, FunctionScope, ParseError, RecordDecl, RecordField, TextWrap, TickDecl,
-    collect_animation_trigger_targets, is_builtin_pure_fn, parse_animation_trigger_keyword,
-    parse_app, screen_has_animation_trigger, view_has_animation_trigger,
+    AlignAnchor, App, AxisAlign, BUILTIN_PURE_FUNCTIONS, ComponentArg, ComponentDecl,
+    ComponentInstance, ComponentParam, ComponentParamKind, EnumDecl, EnumVariant, FnDecl, FnParam,
+    ForLoop, FunctionScope, ImportDecl, ParseError, RecordDecl, RecordField, TextWrap, TickDecl,
+    TickMode, ViewStateOverride, collect_animation_trigger_targets, is_builtin_pure_fn,
+    parse_animation_trigger_keyword, parse_app, parse_styles_from_source,
+    screen_has_animation_trigger, strip_state_branch_suffix, view_has_animation_trigger,
     view_has_animation_trigger_event,
 };
+pub use components::{
+    LoadedComponent, ResolvedApp, SourceSegment, default_component_file_path, normalize_import_path,
+    parse_component_param_kind, remove_component_source, render_component_spec, resolve_app,
+    resolve_app_from_path, upsert_component_source, validate_component_spec,
+};
+pub use document::NodeStateSpec;
 pub use icons::{
     IconEntry, IconShape, canonical_icon_name, expand_icon_path, is_known_icon, known_icons,
     lookup_icon, normalize_icon_name, search_icons,
 };
-pub use rewrite::{RewriteError, RewriteOp, apply_and_verify, apply_rewrites};
+pub use rewrite::{
+    ProjectRewriteResult, RewriteError, RewriteOp, apply_and_verify, apply_rewrite_to_project,
+    apply_rewrite_with_app, apply_rewrites,
+};
 pub use runtime::{
     CapabilityCallRecord, CapabilityHost, ColorPair, ColorTokenSnapshot, MockCapabilityHost,
-    NodePatch, NumberTokenSnapshot, PropProvenance, RenderDiff, RenderNode, ResolvedProp,
-    ResolvedPropValue, Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue, TokensSnapshot,
-    compute_token_usage_counts, eval_pure_function, http_invalid_url_result, http_ok_result,
-    http_request_failed_result,
+    NodePatch, NumberTokenSnapshot, PropProvenance, RenderDiff, RenderNode, RenderNodeState,
+    ResolvedProp, ResolvedPropValue, Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue,
+    TokensSnapshot, compute_token_usage_counts, eval_pure_function, http_invalid_url_result,
+    http_ok_result, http_request_failed_result,
 };
 pub use sexpr::{SExpr, SExprKind, parse_sexpr};
 pub use shadow::{

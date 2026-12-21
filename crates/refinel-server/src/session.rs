@@ -6,13 +6,15 @@ use crate::storage::{
     canonical_project_path, current_unix_ms,
 };
 use refinel_core::ast::{Screen, ValueType, ViewNode};
-use refinel_core::document::DocumentSpec;
+use refinel_core::document::{ComponentSpec, DocumentSpec};
 use refinel_core::{
     CapabilityCallRecord, CapabilityHost, CompileError, CompilerRegistry, MockCapabilityHost,
-    ParseError, RenderDiff, RewriteError, RewriteOp, Runtime, RuntimeError, RuntimeSnapshot,
-    RuntimeValue, TargetId, TokensSnapshot, VerifyReport, apply_and_verify, apply_rewrites,
-    http_invalid_url_result, http_ok_result, http_request_failed_result, parse_app, verify_source,
-    verify_source_for_target,
+    ParseError, RenderDiff, ResolvedApp, RewriteError, RewriteOp, Runtime, RuntimeError,
+    RuntimeSnapshot, RuntimeValue, TargetId, TokensSnapshot, VerifyReport,
+    apply_rewrite_to_project, apply_rewrite_with_app,
+    default_component_file_path, http_invalid_url_result, http_ok_result,
+    http_request_failed_result, normalize_import_path, remove_component_source, resolve_app,
+    resolve_app_from_path, upsert_component_source,
 };
 use refinel_target_compose::ComposeCompiler;
 use refinel_target_gtk4::Gtk4Compiler;
@@ -59,6 +61,8 @@ pub enum SessionError {
     UnsupportedTarget(String),
     #[error("unsafe output file path '{0}'")]
     UnsafeOutputPath(String),
+    #[error("invalid component: {0}")]
+    InvalidComponent(String),
     #[error("revision conflict: expected {expected}, current {current}")]
     RevisionConflict { expected: u64, current: u64 },
 }
@@ -71,7 +75,11 @@ fn format_diagnostics(report: &VerifyReport) -> String {
         .diagnostics
         .iter()
         .map(|d| {
-            let mut msg = format!("[{}] {}:{} {}", d.code, d.line, d.column, d.message);
+            let location = match d.file.as_deref() {
+                Some(file) => format!("{file}:{}:{}", d.line, d.column),
+                None => format!("{}:{}", d.line, d.column),
+            };
+            let mut msg = format!("[{}] {} {}", d.code, location, d.message);
             if !d.line_text.is_empty() {
                 msg.push_str(&format!(" | {}", d.line_text));
             }
@@ -117,6 +125,7 @@ pub struct StateResponse {
 pub struct CommitResult {
     pub ok: bool,
     pub revision: u64,
+    pub changed: bool,
     pub diff: RenderDiff,
 }
 
@@ -148,6 +157,19 @@ pub struct CompileOutput {
     pub permissions: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComponentEditResult {
+    pub ok: bool,
+    pub revision: u64,
+    #[serde(default)]
+    pub changed: bool,
+    pub file: String,
+    #[serde(default)]
+    pub imported: bool,
+    #[serde(default)]
+    pub removed_file: bool,
+}
+
 #[derive(Debug, Clone)]
 struct SelectionContext {
     node_id: String,
@@ -171,16 +193,24 @@ struct ComparisonState {
 
 #[derive(Debug, Clone)]
 struct UndoEntry {
-    source: String,
+    snapshot: ProjectSnapshot,
     group_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ProjectSnapshot {
+    main_source: String,
+    component_files: BTreeMap<String, String>,
 }
 
 struct SessionDoc {
     source_path: Option<PathBuf>,
     source: String,
+    component_files: BTreeMap<String, String>,
+    resolved: ResolvedApp,
     runtime: Runtime,
     undo_stack: Vec<UndoEntry>,
-    redo_stack: Vec<String>,
+    redo_stack: Vec<ProjectSnapshot>,
     comparison: Option<ComparisonState>,
 }
 
@@ -193,8 +223,15 @@ impl SessionDoc {
         !self.redo_stack.is_empty()
     }
 
-    fn record_undo(&mut self, prev_source: String, group_id: Option<u64>) {
-        if prev_source == self.source {
+    fn snapshot(&self) -> ProjectSnapshot {
+        ProjectSnapshot {
+            main_source: self.source.clone(),
+            component_files: self.component_files.clone(),
+        }
+    }
+
+    fn record_undo(&mut self, prev: ProjectSnapshot, group_id: Option<u64>) {
+        if prev == self.snapshot() {
             return;
         }
         self.redo_stack.clear();
@@ -202,13 +239,13 @@ impl SessionDoc {
             && let Some(top) = self.undo_stack.last()
             && top.group_id == Some(gid)
         {
-            if top.source == self.source {
+            if top.snapshot == self.snapshot() {
                 self.undo_stack.pop();
             }
             return;
         }
         self.undo_stack.push(UndoEntry {
-            source: prev_source,
+            snapshot: prev,
             group_id,
         });
     }
@@ -242,6 +279,79 @@ pub fn default_compiler_registry() -> CompilerRegistry {
     registry.register(WinUi3Compiler);
     registry.register(Gtk4Compiler);
     registry
+}
+
+fn disk_root_for(source_path: Option<&Path>) -> Option<PathBuf> {
+    source_path.map(|path| {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    })
+}
+
+fn resolve_project_state(
+    source: &str,
+    source_path: Option<&Path>,
+    component_files: &BTreeMap<String, String>,
+) -> Result<ResolvedApp, VerifyReport> {
+    let main_file_name = source_path
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str());
+    let disk_root = disk_root_for(source_path);
+    resolve_app(source, main_file_name, |rel| {
+        if let Some(known) = component_files.get(rel) {
+            return Ok(known.clone());
+        }
+        let Some(root) = &disk_root else {
+            return Err(format!(
+                "component import '{rel}' cannot be resolved without a project file path"
+            ));
+        };
+        std::fs::read_to_string(root.join(rel))
+            .map_err(|err| format!("failed to read component file '{rel}': {err}"))
+    })
+}
+
+fn resolve_project_from_disk(
+    source: &str,
+    source_path: Option<&Path>,
+) -> Result<ResolvedApp, VerifyReport> {
+    match source_path {
+        Some(path) => resolve_app_from_path(source, path),
+        None => resolve_app(source, None, |rel| {
+            Err(format!(
+                "component import '{rel}' cannot be resolved without a project file path"
+            ))
+        }),
+    }
+}
+
+fn resolve_and_verify(
+    source: &str,
+    source_path: Option<&Path>,
+    component_files: &BTreeMap<String, String>,
+    target: Option<TargetId>,
+) -> Result<ResolvedApp, VerifyReport> {
+    let resolved = resolve_project_state(source, source_path, component_files)?;
+    let report = resolved.verify(target);
+    if !report.valid {
+        return Err(report);
+    }
+    Ok(resolved)
+}
+
+fn resolve_and_verify_from_disk(
+    source: &str,
+    source_path: Option<&Path>,
+    target: Option<TargetId>,
+) -> Result<ResolvedApp, VerifyReport> {
+    let resolved = resolve_project_from_disk(source, source_path)?;
+    let report = resolved.verify(target);
+    if !report.valid {
+        return Err(report);
+    }
+    Ok(resolved)
 }
 
 struct CachedView {
@@ -311,18 +421,22 @@ impl DevSession {
         source_path: Option<PathBuf>,
         history_store: Option<UndoHistoryStore>,
     ) -> Result<Arc<Self>, SessionError> {
-        let report = verify_source(&source);
-        if !report.valid {
-            return Err(SessionError::VerificationFailed(report));
-        }
-        let app = parse_app(&source)?;
-        let runtime = Runtime::new(app)?;
+        let resolved = resolve_and_verify_from_disk(
+            &source,
+            source_path.as_deref(),
+            None,
+        )
+        .map_err(SessionError::VerificationFailed)?;
+        let component_files = resolved.component_files.clone();
+        let runtime = Runtime::new(resolved.app.clone())?;
         let initial_has_active_ticks = runtime.has_active_ticks();
         let initial_cached = build_cached_view(&runtime);
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let history_store = history_store.filter(|_| source_path.is_some());
         let (undo_stack, redo_stack) = match (&history_store, &source_path) {
-            (Some(store), Some(path)) => restore_undo_history(store, path, &source),
+            (Some(store), Some(path)) => {
+                restore_undo_history(store, path, &source, &component_files)
+            }
             _ => (Vec::new(), Vec::new()),
         };
 
@@ -331,6 +445,8 @@ impl DevSession {
             doc: AsyncMutex::new(SessionDoc {
                 source_path,
                 source,
+                component_files,
+                resolved,
                 runtime,
                 undo_stack,
                 redo_stack,
@@ -603,6 +719,9 @@ impl DevSession {
     pub async fn get_document(&self) -> DocumentResponse {
         let doc = self.doc.lock().await;
         let revision = doc.runtime.revision();
+        let mut document = DocumentSpec::from_app(doc.runtime.app());
+        document.imports = doc.resolved.imports.clone();
+        document.components = doc.resolved.component_specs();
         DocumentResponse {
             path: doc
                 .source_path
@@ -610,8 +729,20 @@ impl DevSession {
                 .map(|p| p.to_string_lossy().into_owned()),
             revision,
             active_screen: doc.runtime.active_screen().to_string(),
-            document: DocumentSpec::from_app(doc.runtime.app()),
+            document,
         }
+    }
+
+    pub async fn get_component(&self, name: &str) -> Option<ComponentSpec> {
+        let doc = self.doc.lock().await;
+        doc.resolved
+            .component_specs()
+            .into_iter()
+            .find(|component| component.name == name)
+    }
+
+    pub async fn active_screen_name(&self) -> String {
+        self.doc.lock().await.runtime.active_screen().to_string()
     }
 
     pub fn select_node(
@@ -735,14 +866,51 @@ impl DevSession {
                 return Err(SessionError::RevisionConflict { expected, current });
             }
         }
-        let (new_source, new_app) = apply_and_verify(&doc.source, &ops)?;
-        let diff = doc.runtime.reload(new_app)?;
+        let mut new_source = doc.source.clone();
+        let mut working_files = doc.component_files.clone();
+        for op in &ops {
+            let resolved = resolve_project_state(
+                &new_source,
+                doc.source_path.as_deref(),
+                &working_files,
+            )
+            .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
+            let result =
+                apply_rewrite_to_project(&resolved, &new_source, &working_files, op)?;
+            new_source = result.main_source;
+            working_files = result.component_files;
+        }
+        let new_resolved = resolve_and_verify(
+            &new_source,
+            doc.source_path.as_deref(),
+            &working_files,
+            None,
+        )
+        .map_err(SessionError::VerificationFailed)?;
+        let changed = new_source != doc.source
+            || new_resolved.component_files != doc.component_files;
+        let diff = doc.runtime.reload(new_resolved.app.clone())?;
 
         if let Some(path) = &doc.source_path {
-            atomic_write_file(path, new_source.as_bytes())?;
+            if new_source != doc.source {
+                atomic_write_file(path, new_source.as_bytes())?;
+            }
+            let root = disk_root_for(Some(path)).unwrap_or_default();
+            for (rel, contents) in &new_resolved.component_files {
+                if doc.component_files.get(rel) != Some(contents) {
+                    let target = root.join(rel);
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    atomic_write_file(&target, contents.as_bytes())?;
+                }
+            }
         }
-        let prev_source = std::mem::replace(&mut doc.source, new_source);
-        doc.record_undo(prev_source, undo_group_id);
+        let prev_snapshot = doc.snapshot();
+        doc.source = new_source;
+        doc.component_files = new_resolved.component_files.clone();
+        doc.resolved = new_resolved;
+        doc.record_undo(prev_snapshot, undo_group_id);
         self.persist_history(&doc);
         self.refresh_cached_view(&doc.runtime);
 
@@ -761,7 +929,252 @@ impl DevSession {
         Ok(CommitResult {
             ok: true,
             revision,
+            changed,
             diff,
+        })
+    }
+
+    pub async fn upsert_component(
+        &self,
+        component: ComponentSpec,
+        file: Option<String>,
+        import: bool,
+        expected_revision: Option<u64>,
+        undo_group_id: Option<u64>,
+    ) -> Result<ComponentEditResult, SessionError> {
+        let mut doc = self.doc.lock().await;
+        if let Some(expected) = expected_revision {
+            let current = doc.runtime.revision();
+            if current != expected {
+                return Err(SessionError::RevisionConflict { expected, current });
+            }
+        }
+        let file_key = match file.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+            Some(raw) => {
+                normalize_import_path(None, raw).map_err(SessionError::InvalidComponent)?
+            }
+            None => doc
+                .resolved
+                .components
+                .iter()
+                .find(|existing| existing.name == component.name)
+                .map(|existing| existing.file.clone())
+                .unwrap_or_else(|| default_component_file_path(&component.name)),
+        };
+        let main_file_name = doc
+            .source_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str());
+        if main_file_name == Some(file_key.as_str()) {
+            return Err(SessionError::InvalidComponent(format!(
+                "component file '{file_key}' cannot overwrite the main app file"
+            )));
+        }
+        let root = disk_root_for(doc.source_path.as_deref());
+        let old_file_source = if let Some(known) = doc.component_files.get(&file_key) {
+            known.clone()
+        } else if let Some(root) = &root {
+            std::fs::read_to_string(root.join(&file_key)).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let new_file_source = upsert_component_source(&old_file_source, &component)
+            .map_err(SessionError::InvalidComponent)?;
+        let mut candidate_files = doc.component_files.clone();
+        candidate_files.insert(file_key.clone(), new_file_source.clone());
+        let new_main = if import {
+            apply_rewrite_with_app(
+                &doc.source,
+                &doc.resolved.app,
+                &RewriteOp::AddImport {
+                    path: file_key.clone(),
+                },
+            )?
+        } else {
+            doc.source.clone()
+        };
+        let new_resolved = resolve_and_verify(
+            &new_main,
+            doc.source_path.as_deref(),
+            &candidate_files,
+            None,
+        )
+        .map_err(SessionError::VerificationFailed)?;
+
+        if let Some(path) = &doc.source_path {
+            if new_main != doc.source {
+                atomic_write_file(path, new_main.as_bytes())?;
+            }
+            let root = disk_root_for(Some(path)).unwrap_or_default();
+            let target = root.join(&file_key);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if new_file_source != old_file_source || !target.exists() {
+                atomic_write_file(&target, new_file_source.as_bytes())?;
+            }
+        }
+
+        let diff = doc.runtime.reload(new_resolved.app.clone())?;
+        let imported = new_resolved.imports.contains(&file_key);
+        let prev_snapshot = doc.snapshot();
+        doc.source = new_main;
+        doc.component_files = new_resolved.component_files.clone();
+        doc.resolved = new_resolved;
+        doc.record_undo(prev_snapshot, undo_group_id);
+        self.persist_history(&doc);
+        self.refresh_cached_view(&doc.runtime);
+
+        let revision = diff.revision;
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let source = doc.source.clone();
+        let _ = self.tx.send(ServerMessage::Diff {
+            diff,
+            source: Some(source),
+            can_undo,
+            can_redo,
+        });
+        self.clear_active_preview_if_present();
+
+        Ok(ComponentEditResult {
+            ok: true,
+            revision,
+            changed: true,
+            file: file_key,
+            imported,
+            removed_file: false,
+        })
+    }
+
+    pub async fn remove_component(
+        &self,
+        name: &str,
+        file: Option<String>,
+        expected_revision: Option<u64>,
+        undo_group_id: Option<u64>,
+    ) -> Result<ComponentEditResult, SessionError> {
+        let mut doc = self.doc.lock().await;
+        if let Some(expected) = expected_revision {
+            let current = doc.runtime.revision();
+            if current != expected {
+                return Err(SessionError::RevisionConflict { expected, current });
+            }
+        }
+        let requested_file = match file.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+            Some(raw) => Some(
+                normalize_import_path(None, raw).map_err(SessionError::InvalidComponent)?,
+            ),
+            None => None,
+        };
+        let component = doc
+            .resolved
+            .components
+            .iter()
+            .find(|component| {
+                component.name == name
+                    && requested_file
+                        .as_deref()
+                        .is_none_or(|file| component.file == file)
+            })
+            .cloned()
+            .ok_or_else(|| {
+                SessionError::InvalidComponent(format!("component '{name}' not found"))
+            })?;
+        let file_key = component.file.clone();
+        let root = disk_root_for(doc.source_path.as_deref());
+        let old_file_source = if let Some(known) = doc.component_files.get(&file_key) {
+            known.clone()
+        } else if let Some(root) = &root {
+            std::fs::read_to_string(root.join(&file_key))
+                .map_err(|err| SessionError::InvalidComponent(err.to_string()))?
+        } else {
+            return Err(SessionError::InvalidComponent(format!(
+                "component file '{file_key}' is unavailable"
+            )));
+        };
+        let new_file_source = remove_component_source(&old_file_source, name)
+            .map_err(SessionError::InvalidComponent)?;
+        let removed_file = new_file_source.is_none();
+        let mut candidate_files = doc.component_files.clone();
+        match &new_file_source {
+            Some(source) => {
+                candidate_files.insert(file_key.clone(), source.clone());
+            }
+            None => {
+                candidate_files.remove(&file_key);
+            }
+        }
+        let new_main = if removed_file {
+            apply_rewrite_with_app(
+                &doc.source,
+                &doc.resolved.app,
+                &RewriteOp::RemoveImport {
+                    path: file_key.clone(),
+                },
+            )?
+        } else {
+            doc.source.clone()
+        };
+        let new_resolved = resolve_and_verify(
+            &new_main,
+            doc.source_path.as_deref(),
+            &candidate_files,
+            None,
+        )
+        .map_err(SessionError::VerificationFailed)?;
+
+        if let Some(path) = &doc.source_path {
+            if new_main != doc.source {
+                atomic_write_file(path, new_main.as_bytes())?;
+            }
+            let root = disk_root_for(Some(path)).unwrap_or_default();
+            let target = root.join(&file_key);
+            match &new_file_source {
+                Some(source) => {
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    atomic_write_file(&target, source.as_bytes())?;
+                }
+                None => match std::fs::remove_file(&target) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                },
+            }
+        }
+
+        let diff = doc.runtime.reload(new_resolved.app.clone())?;
+        let imported = new_resolved.imports.contains(&file_key);
+        let prev_snapshot = doc.snapshot();
+        doc.source = new_main;
+        doc.component_files = new_resolved.component_files.clone();
+        doc.resolved = new_resolved;
+        doc.record_undo(prev_snapshot, undo_group_id);
+        self.persist_history(&doc);
+        self.refresh_cached_view(&doc.runtime);
+
+        let revision = diff.revision;
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let source = doc.source.clone();
+        let _ = self.tx.send(ServerMessage::Diff {
+            diff,
+            source: Some(source),
+            can_undo,
+            can_redo,
+        });
+        self.clear_active_preview_if_present();
+
+        Ok(ComponentEditResult {
+            ok: true,
+            revision,
+            changed: true,
+            file: file_key,
+            imported,
+            removed_file,
         })
     }
 
@@ -777,11 +1190,31 @@ impl DevSession {
         };
 
         let disk_source = tokio::fs::read_to_string(&path).await?;
-        {
+        let root = disk_root_for(Some(&path)).unwrap_or_default();
+        let changed_on_disk = {
             let doc = self.doc.lock().await;
-            if doc.source == disk_source {
-                return Ok(false);
+            if doc.source != disk_source {
+                true
+            } else {
+                let mut changed = false;
+                for (rel, known) in &doc.component_files {
+                    match tokio::fs::read_to_string(root.join(rel)).await {
+                        Ok(disk) if disk != *known => {
+                            changed = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                changed
             }
+        };
+        if !changed_on_disk {
+            return Ok(false);
         }
 
         if !self
@@ -792,19 +1225,16 @@ impl DevSession {
         }
 
         let mut doc = self.doc.lock().await;
-        if doc.source == disk_source {
-            return Ok(false);
-        }
+        let disk_source = std::fs::read_to_string(&path)?;
+        let resolved = resolve_and_verify_from_disk(&disk_source, Some(&path), None)
+            .map_err(SessionError::VerificationFailed)?;
+        doc.runtime.reload(resolved.app.clone())?;
 
-        let report = verify_source(&disk_source);
-        if !report.valid {
-            return Err(SessionError::VerificationFailed(report));
-        }
-        let new_app = parse_app(&disk_source)?;
-        doc.runtime.reload(new_app)?;
-
-        let prev_source = std::mem::replace(&mut doc.source, disk_source);
-        doc.record_undo(prev_source, None);
+        let prev_snapshot = doc.snapshot();
+        doc.source = disk_source;
+        doc.component_files = resolved.component_files.clone();
+        doc.resolved = resolved;
+        doc.record_undo(prev_snapshot, None);
         self.persist_history(&doc);
         self.refresh_cached_view(&doc.runtime);
 
@@ -828,15 +1258,15 @@ impl DevSession {
     pub fn spawn_file_watcher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let session = Arc::clone(self);
         tokio::spawn(async move {
-            let mut last_failed_source: Option<String> = None;
+            let mut last_failed_signature: Option<String> = None;
             let mut interval = tokio::time::interval(Duration::from_millis(500));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
                 interval.tick().await;
-                let source_path = {
+                let (source_path, tracked_files) = {
                     let doc = session.doc.lock().await;
-                    doc.source_path.clone()
+                    (doc.source_path.clone(), doc.component_files.clone())
                 };
                 let Some(path) = source_path else {
                     break;
@@ -844,18 +1274,28 @@ impl DevSession {
                 let Ok(disk_source) = tokio::fs::read_to_string(&path).await else {
                     continue;
                 };
-                if last_failed_source.as_deref() == Some(disk_source.as_str()) {
+                let root = disk_root_for(Some(&path)).unwrap_or_default();
+                let mut signature = disk_source.clone();
+                for rel in tracked_files.keys() {
+                    signature.push('\u{1f}');
+                    if let Ok(source) = tokio::fs::read_to_string(root.join(rel)).await {
+                        signature.push_str(&source);
+                    } else {
+                        signature.push_str("<missing>");
+                    }
+                }
+                if last_failed_signature.as_deref() == Some(signature.as_str()) {
                     continue;
                 }
                 match session.reload_from_disk_if_changed().await {
                     Ok(true) => {
-                        last_failed_source = None;
+                        last_failed_signature = None;
                     }
                     Ok(false) => {
-                        last_failed_source = None;
+                        last_failed_signature = None;
                     }
                     Err(err) => {
-                        last_failed_source = Some(disk_source);
+                        last_failed_signature = Some(signature);
                         let _ = session.tx.send(ServerMessage::Error {
                             message: format!("外部編集の検証に失敗しました: {err}"),
                         });
@@ -867,28 +1307,17 @@ impl DevSession {
 
     pub async fn undo(&self) -> Result<Option<RuntimeSnapshot>, SessionError> {
         let mut doc = self.doc.lock().await;
-        let Some(target_source) = doc.undo_stack.last().map(|e| e.source.clone()) else {
+        let Some(target) = doc.undo_stack.last().map(|entry| entry.snapshot.clone()) else {
             return Ok(None);
         };
-
-        let report = verify_source(&target_source);
-        if !report.valid {
-            return Err(SessionError::VerificationFailed(report));
-        }
-        let app = parse_app(&target_source)?;
-        doc.runtime.reload(app)?;
-
-        if let Some(path) = &doc.source_path {
-            atomic_write_file(path, target_source.as_bytes())?;
-        }
-
+        let current_snapshot = doc.snapshot();
+        let snapshot = self
+            .restore_project_snapshot(&mut doc, target)
+            .await?;
         doc.undo_stack.pop();
-        let prev_source = std::mem::replace(&mut doc.source, target_source);
-        doc.redo_stack.push(prev_source);
+        doc.redo_stack.push(current_snapshot);
         self.persist_history(&doc);
-        self.refresh_cached_view(&doc.runtime);
 
-        let snapshot = doc.runtime.snapshot();
         let source = doc.source.clone();
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
@@ -905,31 +1334,20 @@ impl DevSession {
 
     pub async fn redo(&self) -> Result<Option<RuntimeSnapshot>, SessionError> {
         let mut doc = self.doc.lock().await;
-        let Some(target_source) = doc.redo_stack.last().cloned() else {
+        let Some(target) = doc.redo_stack.last().cloned() else {
             return Ok(None);
         };
-
-        let report = verify_source(&target_source);
-        if !report.valid {
-            return Err(SessionError::VerificationFailed(report));
-        }
-        let app = parse_app(&target_source)?;
-        doc.runtime.reload(app)?;
-
-        if let Some(path) = &doc.source_path {
-            atomic_write_file(path, target_source.as_bytes())?;
-        }
-
+        let current_snapshot = doc.snapshot();
+        let snapshot = self
+            .restore_project_snapshot(&mut doc, target)
+            .await?;
         doc.redo_stack.pop();
-        let prev_source = std::mem::replace(&mut doc.source, target_source);
         doc.undo_stack.push(UndoEntry {
-            source: prev_source,
+            snapshot: current_snapshot,
             group_id: None,
         });
         self.persist_history(&doc);
-        self.refresh_cached_view(&doc.runtime);
 
-        let snapshot = doc.runtime.snapshot();
         let source = doc.source.clone();
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
@@ -942,6 +1360,42 @@ impl DevSession {
         self.clear_active_preview_if_present();
 
         Ok(Some(snapshot))
+    }
+
+    async fn restore_project_snapshot(
+        &self,
+        doc: &mut SessionDoc,
+        target: ProjectSnapshot,
+    ) -> Result<RuntimeSnapshot, SessionError> {
+        let resolved = resolve_and_verify(
+            &target.main_source,
+            doc.source_path.as_deref(),
+            &target.component_files,
+            None,
+        )
+        .map_err(SessionError::VerificationFailed)?;
+        doc.runtime.reload(resolved.app.clone())?;
+        if let Some(path) = &doc.source_path {
+            if target.main_source != doc.source {
+                atomic_write_file(path, target.main_source.as_bytes())?;
+            }
+            let root = disk_root_for(Some(path)).unwrap_or_default();
+            for (rel, content) in &target.component_files {
+                if doc.component_files.get(rel) == Some(content) {
+                    continue;
+                }
+                let target_path = root.join(rel);
+                if let Some(parent) = target_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                atomic_write_file(&target_path, content.as_bytes())?;
+            }
+        }
+        doc.source = target.main_source;
+        doc.component_files = target.component_files;
+        doc.resolved = resolved;
+        self.refresh_cached_view(&doc.runtime);
+        Ok(doc.runtime.snapshot())
     }
 
     pub async fn set_state(
@@ -1129,22 +1583,27 @@ impl DevSession {
             let full_source = if starts_with_app_form(trimmed_sexpr) {
                 trimmed_sexpr.to_string()
             } else {
-                apply_rewrites(
+                apply_rewrite_with_app(
                     &doc.source,
-                    &[RewriteOp::ReplaceScreen {
+                    &doc.resolved.app,
+                    &RewriteOp::ReplaceScreen {
                         screen_name: Some(active_screen.clone()),
                         new_sexpr: trimmed_sexpr.to_string(),
-                    }],
+                    },
                 )?
             };
 
-            let report = verify_source(&full_source);
-            if !report.valid {
-                return Err(SessionError::VariantVerificationFailed { id, report });
-            }
-
-            let app = parse_app(&full_source)?;
-            let runtime = Runtime::new(app)?;
+            let resolved = resolve_and_verify(
+                &full_source,
+                doc.source_path.as_deref(),
+                &doc.component_files,
+                None,
+            )
+            .map_err(|report| SessionError::VariantVerificationFailed {
+                id: id.clone(),
+                report,
+            })?;
+            let runtime = Runtime::new(resolved.app)?;
 
             built_variants.push(ComparisonVariant {
                 id,
@@ -1410,13 +1869,15 @@ impl DevSession {
             (variant.source.clone(), variant.runtime.state().clone())
         };
 
-        let report = verify_source(&adopted_source);
-        if !report.valid {
-            return Err(SessionError::VerificationFailed(report));
-        }
-        let adopted_app = parse_app(&adopted_source)?;
+        let adopted_resolved = resolve_and_verify(
+            &adopted_source,
+            doc.source_path.as_deref(),
+            &doc.component_files,
+            None,
+        )
+        .map_err(SessionError::VerificationFailed)?;
 
-        doc.runtime.reload(adopted_app)?;
+        doc.runtime.reload(adopted_resolved.app.clone())?;
         if !adopted_live_state.is_empty() {
             doc.runtime.sync_shared_state(&adopted_live_state)?;
         }
@@ -1425,8 +1886,11 @@ impl DevSession {
             atomic_write_file(path, adopted_source.as_bytes())?;
         }
 
-        let prev_source = std::mem::replace(&mut doc.source, adopted_source);
-        doc.record_undo(prev_source, None);
+        let prev_snapshot = doc.snapshot();
+        doc.source = adopted_source;
+        doc.component_files = adopted_resolved.component_files.clone();
+        doc.resolved = adopted_resolved;
+        doc.record_undo(prev_snapshot, None);
         doc.comparison = None;
         self.persist_history(&doc);
         self.refresh_cached_view(&doc.runtime);
@@ -1486,12 +1950,15 @@ impl DevSession {
             ),
             None => None,
         };
+        let doc = self.doc.lock().await;
         let report = match candidate_source {
-            Some(src) => verify_source_for_target(&src, target_id),
-            None => {
-                let doc = self.doc.lock().await;
-                verify_source_for_target(&doc.source, target_id)
+            Some(src) => {
+                match resolve_project_state(&src, doc.source_path.as_deref(), &doc.component_files) {
+                    Ok(resolved) => resolved.verify(target_id),
+                    Err(report) => report,
+                }
             }
+            None => doc.resolved.verify(target_id),
         };
         Ok(report)
     }
@@ -1506,21 +1973,23 @@ impl DevSession {
             return Err(SessionError::UnsupportedTarget(target));
         };
 
-        let source = match candidate_source {
-            Some(src) => src,
-            None => {
-                let doc = self.doc.lock().await;
-                doc.source.clone()
-            }
+        let (source, source_path, component_files) = {
+            let doc = self.doc.lock().await;
+            (
+                candidate_source.unwrap_or_else(|| doc.source.clone()),
+                doc.source_path.clone(),
+                doc.component_files.clone(),
+            )
         };
 
-        let report = verify_source_for_target(&source, Some(target_id));
-        if !report.valid {
-            return Err(SessionError::VerificationFailed(report));
-        }
-
-        let app = parse_app(&source)?;
-        let bundle = self.registry.compile_by_name(&target, &app)?;
+        let resolved = resolve_and_verify(
+            &source,
+            source_path.as_deref(),
+            &component_files,
+            Some(target_id),
+        )
+        .map_err(SessionError::VerificationFailed)?;
+        let bundle = self.registry.compile_by_name(&target, &resolved.app)?;
 
         if let Some(dir) = &output_dir {
             std::fs::create_dir_all(dir)?;
@@ -1919,7 +2388,8 @@ fn restore_undo_history(
     store: &UndoHistoryStore,
     project_path: &Path,
     current_source: &str,
-) -> (Vec<UndoEntry>, Vec<String>) {
+    component_files: &BTreeMap<String, String>,
+) -> (Vec<UndoEntry>, Vec<ProjectSnapshot>) {
     let persisted = match store.load(project_path) {
         Ok(Some(persisted)) => persisted,
         Ok(None) => return (Vec::new(), Vec::new()),
@@ -1948,13 +2418,28 @@ fn restore_undo_history(
     }
 
     let mut had_invalid = false;
+    let has_component_snapshots = !persisted.undo_component_files.is_empty()
+        || !persisted.redo_component_files.is_empty();
     let undo_stack = persisted
         .undo_stack
         .into_iter()
-        .filter_map(|source| {
-            if verify_source(&source).valid {
+        .enumerate()
+        .filter_map(|(idx, source)| {
+            let files = if has_component_snapshots {
+                persisted
+                    .undo_component_files
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                component_files.clone()
+            };
+            if resolve_and_verify(&source, Some(project_path), &files, None).is_ok() {
                 Some(UndoEntry {
-                    source,
+                    snapshot: ProjectSnapshot {
+                        main_source: source,
+                        component_files: files,
+                    },
                     group_id: None,
                 })
             } else {
@@ -1966,9 +2451,22 @@ fn restore_undo_history(
     let redo_stack = persisted
         .redo_stack
         .into_iter()
-        .filter_map(|source| {
-            if verify_source(&source).valid {
-                Some(source)
+        .enumerate()
+        .filter_map(|(idx, source)| {
+            let files = if has_component_snapshots {
+                persisted
+                    .redo_component_files
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                component_files.clone()
+            };
+            if resolve_and_verify(&source, Some(project_path), &files, None).is_ok() {
+                Some(ProjectSnapshot {
+                    main_source: source,
+                    component_files: files,
+                })
             } else {
                 had_invalid = true;
                 None
@@ -1999,7 +2497,7 @@ fn save_undo_history(
     project_path: &Path,
     current_source: &str,
     undo_stack: &[UndoEntry],
-    redo_stack: &[String],
+    redo_stack: &[ProjectSnapshot],
 ) {
     if undo_stack.is_empty() && redo_stack.is_empty() {
         if let Err(err) = store.delete(project_path) {
@@ -2020,9 +2518,40 @@ fn save_undo_history(
         current_source: current_source.to_string(),
         undo_stack: undo_stack
             .iter()
-            .map(|entry| entry.source.clone())
+            .map(|entry| entry.snapshot.main_source.clone())
             .collect(),
-        redo_stack: redo_stack.to_vec(),
+        redo_stack: redo_stack
+            .iter()
+            .map(|snapshot| snapshot.main_source.clone())
+            .collect(),
+        undo_component_files: if undo_stack
+            .iter()
+            .any(|entry| !entry.snapshot.component_files.is_empty())
+            || redo_stack
+                .iter()
+                .any(|snapshot| !snapshot.component_files.is_empty())
+        {
+            undo_stack
+                .iter()
+                .map(|entry| entry.snapshot.component_files.clone())
+                .collect()
+        } else {
+            Vec::new()
+        },
+        redo_component_files: if undo_stack
+            .iter()
+            .any(|entry| !entry.snapshot.component_files.is_empty())
+            || redo_stack
+                .iter()
+                .any(|snapshot| !snapshot.component_files.is_empty())
+        {
+            redo_stack
+                .iter()
+                .map(|snapshot| snapshot.component_files.clone())
+                .collect()
+        } else {
+            Vec::new()
+        },
     };
     if let Err(err) = store.save(project_path, &persisted) {
         warn!(

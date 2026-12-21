@@ -305,6 +305,20 @@ class RefinelProtocolTest {
         assertEquals("hello", bindObj["value"]?.jsonPrimitive?.content)
         assertEquals(bindProp, RefinelJson.decodeFromString<ResolvedPropValue>(bindEncoded))
 
+        val percentProp: ResolvedPropValue = ResolvedPropValue.Percent(50.5)
+        val percentEncoded = RefinelJson.encodeToString(percentProp)
+        val percentObj = RefinelJson.parseToJsonElement(percentEncoded).jsonObject
+        assertEquals("percent", percentObj["type"]?.jsonPrimitive?.content)
+        assertEquals(50.5, percentObj["value"]?.jsonPrimitive?.doubleOrNull)
+        assertEquals(percentProp, RefinelJson.decodeFromString<ResolvedPropValue>(percentEncoded))
+
+        val percentLiteral: LiteralValue = LiteralValue.Percent(33.5)
+        val percentLiteralEncoded = RefinelJson.encodeToString(percentLiteral)
+        val percentLiteralObj = RefinelJson.parseToJsonElement(percentLiteralEncoded).jsonObject
+        assertEquals("percent", percentLiteralObj["type"]?.jsonPrimitive?.content)
+        assertEquals(33.5, percentLiteralObj["value"]?.jsonPrimitive?.doubleOrNull)
+        assertEquals(percentLiteral, RefinelJson.decodeFromString<LiteralValue>(percentLiteralEncoded))
+
         // Verify all 15 abstract icon names are recognized
         assertEquals(15, RefinelIcons.knownNames.size)
         assertEquals("copy", RefinelIcons.normalize(":icon/copy"))

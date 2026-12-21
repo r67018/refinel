@@ -1531,3 +1531,72 @@ fn compiles_declarative_animation_triggers_in_winui3() {
     assert!(cs.contains("private void OnMemoInputKeyDown(object sender, KeyRoutedEventArgs e)"));
     assert!(cs.contains("ReplayRefinelMotion(\"result\");"));
 }
+
+#[test]
+fn compiles_component_states_on_same_button_in_winui3() {
+    let source = r##"
+(app StateToggleWinUi
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#E2E8F0" :dark "#1E293B")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (radius :md 14))
+  (screen Home
+    (state active :bool false)
+    (action toggle []
+      (set! active (not active)))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (button :id "toggle_btn" :label "Off" :bg :color/surface :color :color/text
+                :radius :radius/md :on-tap (call toggle)
+          (when :on active
+            :label "On"
+            :bg :color/primary
+            :color :color/on-accent))))))
+"##;
+    let app = parse_app(source).expect("parse winui component state app");
+    let bundle = compile_winui3(&app).expect("compile winui component state app");
+    let xaml = &bundle.files["HomePage.xaml"];
+    assert!(xaml.contains("toggle_btn__state_0"));
+    assert!(xaml.contains("toggle_btn__state_1"));
+}
+
+#[test]
+fn compile_winui3_applies_percent_size_helper() {
+    let source = r##"
+(app PercentWinUiApp
+  (record Row (label :string))
+  (screen Home
+    (state rows (list Row) [(Row :label "A")])
+    (view
+      (vstack :id "root"
+        (box :id "half" :width 50% :height 25%)
+        (for :id "rows" [row rows] :key (. row label)
+          (box :id "row_half" :width 60%))))))
+"##;
+    let app = parse_app(source).expect("parse percent app");
+    let bundle = compile_winui3(&app).expect("compile_winui3 succeeds");
+    let xaml = &bundle.files["HomePage.xaml"];
+    let cs = &bundle.files["HomePage.xaml.cs"];
+    let half_line = xaml
+        .lines()
+        .find(|l| l.contains("x:Name=\"half\""))
+        .expect("half element");
+    assert!(!half_line.contains("Width=\"50\""), "half line:\n{half_line}");
+    assert!(!half_line.contains("Height=\"25\""), "half line:\n{half_line}");
+    assert!(
+        cs.contains("RefinelPercentSize.Apply(half, 50, 25);"),
+        "static percent helper call missing:\n{cs}"
+    );
+    assert!(
+        cs.contains("RefinelPercentSize.Apply(__grid") || cs.contains("RefinelPercentSize.Apply(__border"),
+        "dynamic percent helper call missing:\n{cs}"
+    );
+    let helper = &bundle.files["RefinelPercentSize.cs"];
+    assert!(helper.contains("public static class RefinelPercentSize"));
+    assert!(helper.contains("public static void Apply(FrameworkElement element, double? widthPercent, double? heightPercent)"));
+    assert!(helper.contains("Parent.ActualWidth * widthPercent / 100.0"));
+    assert!(helper.contains("Parent.ActualHeight * heightPercent / 100.0"));
+}

@@ -3,10 +3,14 @@ use crate::session::{DEFAULT_DRAG_LOCK_TIMEOUT, DevSession};
 use refinel_core::RewriteOp;
 use refinel_core::ast::{LiteralValue, TokenCategory};
 use refinel_core::document::{
-    ActionSpec, EnumSpec, FnSpec, NodeSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec,
-    StyleSpec,
+    ActionSpec, ComponentParamSpec, ComponentSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec,
+    NodeStateSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec, StyleSpec, TickSpec,
 };
+use refinel_core::components::parse_component_param_kind;
 use refinel_core::printer::render_screen_document;
+use refinel_core::schema::{
+    LANGUAGE_REFERENCE_TOPICS, all_view_kind_tags, language_reference_json,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -124,8 +128,8 @@ impl McpServer {
                     .unwrap_or_else(|| json!({}));
                 match self.backend.call_tool(tool_name, arguments).await {
                     Ok(value) => {
-                        let text = serde_json::to_string_pretty(&value)
-                            .unwrap_or_else(|_| value.to_string());
+                        let text =
+                            serde_json::to_string(&value).unwrap_or_else(|_| value.to_string());
                         Ok(json!({
                             "content": [
                                 {
@@ -199,32 +203,17 @@ fn expected_revision_schema() -> Value {
     })
 }
 
-fn expr_schema() -> Value {
-    json!({
-        "type": ["string", "number", "boolean", "object"],
-        "description": "Expression: literal scalar or object with kind such as var, call, binary, if, str, let, match, enum, record, field, list, some, ok, err, none, capability_call, record_update, lambda, unary."
-    })
-}
-
-fn stmt_schema() -> Value {
-    json!({
-        "type": ["object", "array"],
-        "description": "Statement or sequence with kind: set, await, animate, do, if, let, match, expr. Expression objects and arrays are accepted."
-    })
-}
-
 fn node_schema() -> Value {
+    let view_kinds = all_view_kind_tags();
     json!({
         "type": "object",
-        "description": "View node {id,kind,props?,condition?,for?,children?}. Props hold JSON literals, ':keyword/:token/:icon/:style' strings, {action,args}, {bind}, or expression objects. if needs condition and 2 children; for uses {item,items,key?} and 1 child.",
+        "description": format!("View node {{id,kind,props?,states?,condition?,for?,children?}}. kind: built-in ({}), imported component, or slot. states: [{{name,when,props?}}] overrides appearance/label on the same node. Props hold literals, ':keyword/:token/:icon/:style', {{action,args}}, {{bind}}, or expr. if: condition+2 children; for: {{item,items,key?}}+1 child.", view_kinds.join(", ")),
         "properties": {
             "id": { "type": "string" },
-            "kind": {
-                "type": "string",
-                "enum": ["vstack", "hstack", "box", "text", "button", "text-field", "if", "for"]
-            },
+            "kind": { "type": "string" },
             "props": { "type": "object", "additionalProperties": true },
-            "condition": { "type": ["string", "number", "boolean", "object"], "description": "Expression." },
+            "states": { "type": "array", "items": { "type": "object" } },
+            "condition": { "description": "Expression: scalar literal or kind object (var, call, binary, if, let, match, field, list, some, ok, err, none, capability_call, record_update, lambda, unary)." },
             "for": { "type": "object", "description": "Loop info for kind 'for': {item,items,key?}." },
             "children": { "type": "array", "items": { "type": "object" } }
         },
@@ -235,55 +224,84 @@ fn node_schema() -> Value {
 fn screen_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Screen {name,states?,functions?,actions?,view}. State {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}. Types: int, float, bool, string, unit, type name, {list:T}, {option:T}, {result:{ok:T,err:E}}.",
+        "description": "Screen {name,states?,functions?,actions?,ticks?,view}. State {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Types: int, float, bool, string, unit, type name, {list:T}, {option:T}, {result:{ok:T,err:E}}.",
         "properties": {
             "name": { "type": "string" },
             "states": { "type": "array", "items": { "type": "object" } },
             "functions": { "type": "array", "items": { "type": "object" } },
             "actions": { "type": "array", "items": { "type": "object" } },
+            "ticks": { "type": "array", "items": { "type": "object" } },
             "view": node_schema()
         },
         "required": ["name", "view"]
     })
 }
 
+pub fn is_known_tool(name: &str) -> bool {
+    is_edit_tool(name)
+        || matches!(
+            name,
+            "get_source"
+                | "get_document"
+                | "get_selection"
+                | "get_state"
+                | "get_language_reference"
+                | "list_components"
+                | "get_component"
+                | "upsert_component"
+                | "remove_component"
+                | "apply_edits"
+                | "propose_variants"
+                | "verify"
+                | "compile"
+        )
+}
+
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
-            "name": "get_source",
-            "description": "Read raw S-expression source. Prefer get_document.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        }),
-        json!({
             "name": "get_document",
-            "description": "Read the structured app document. Pass screen or node_id to return only that screen or node subtree.",
+            "description": "Read the structured app document with path, revision, active_screen, runtime state, and selected_node_id when a selection exists. Optional screen or node_id scopes the result; summary:true returns a compact structural outline.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "screen": { "type": "string", "description": "Optional screen name filter." },
-                    "node_id": { "type": "string", "description": "Optional node id filter." }
+                    "node_id": { "type": "string", "description": "Optional node id filter." },
+                    "summary": { "type": "boolean", "description": "Return a compact outline without full AST bodies." }
                 }
             }
         }),
         json!({
-            "name": "get_selection",
-            "description": "Read the selected node and resolved properties.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        }),
-        json!({
-            "name": "get_state",
-            "description": "Read live runtime state, active screen, and revision.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            "name": "get_language_reference",
+            "description": "Read compiler-generated Refinel DSL reference (views, props, animation, ticks, expressions, statements, types, functions, capabilities).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "enum": LANGUAGE_REFERENCE_TOPICS
+                    }
+                }
+            }
         }),
         json!({
             "name": "update_node",
-            "description": "Update a node property, token definition, stack axis, or node position, or remove a property.",
+            "description": "Edit a node or component state in one call: props (null removes), prop+value/token_ref/icon_ref/remove, state/when/upsert_state/remove_state, toggle_stack_axis, move_node, or ops. token_ref without node_id updates a token.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "string" },
+                    "state": { "type": "string", "description": "Target component state name on node_id." },
+                    "when": { "type": ["string", "number", "boolean", "object"], "description": "Boolean condition for 'state'." },
+                    "upsert_state": { "type": "object", "description": "Add/replace component state {name,when,props?}." },
+                    "remove_state": { "type": "string", "description": "Remove component state by name." },
+                    "props": {
+                        "type": "object",
+                        "additionalProperties": true,
+                        "description": "Set multiple properties at once on node_id (or state); null removes."
+                    },
                     "prop": { "type": "string", "description": "Property name." },
-                    "value": { "description": "JSON literal, ':keyword/:token/:icon/:style' string, {action,args}, {bind}, or expression object." },
+                    "value": { "description": "JSON literal, ':keyword/:token/:icon/:style' string, {action,args}, {bind}, or expression object with kind." },
                     "token_ref": { "type": "string", "description": "Token ref like ':color/primary'; with node_id+prop binds it, without updates definition." },
                     "icon_ref": { "type": "string", "description": "Icon ref like ':icon/copy'." },
                     "toggle_stack_axis": { "type": "boolean" },
@@ -299,52 +317,14 @@ pub fn tool_definitions() -> Vec<Value> {
                     "remove": { "type": "boolean" },
                     "light": { "type": "string" },
                     "dark": { "type": "string" },
+                    "ops": { "type": "array", "items": { "type": "object" }, "description": "Low-level rewrite ops." },
                     "expected_revision": expected_revision_schema()
                 }
             }
         }),
         json!({
-            "name": "insert_node",
-            "description": "Insert a structured node into a container.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "parent_id": { "type": "string" },
-                    "index": { "type": "integer", "minimum": 0, "description": "Omit to append." },
-                    "node": node_schema(),
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["parent_id", "node"]
-            }
-        }),
-        json!({
-            "name": "replace_node",
-            "description": "Replace a view node in place with a structured node.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "node_id": { "type": "string" },
-                    "node": node_schema(),
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["node_id", "node"]
-            }
-        }),
-        json!({
-            "name": "remove_node",
-            "description": "Remove a view node from its container.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "node_id": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["node_id"]
-            }
-        }),
-        json!({
             "name": "apply_edits",
-            "description": "Apply multiple edit tool calls atomically in order in one call.",
+            "description": "Apply 1-50 document edits atomically in order in one commit. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state, remove_state, upsert_action, remove_action, upsert_tick, remove_tick, rename_app. Node {id,kind,props?,condition?,for?,children?}; screen {name,view,states?,functions?,actions?,ticks?}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Action statements use kind set, await, animate, do, if, let, match, expr.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -354,11 +334,13 @@ pub fn tool_definitions() -> Vec<Value> {
                         "maxItems": 50,
                         "items": {
                             "type": "object",
+                            "description": "Flat {op, ...fields} or legacy {tool, arguments}.",
                             "properties": {
-                                "tool": { "type": "string", "description": "Edit tool name such as upsert_action, insert_node, replace_screen." },
-                                "arguments": { "type": "object" }
+                                "op": { "type": "string", "description": "Edit operation name, e.g. update_node, insert_node, upsert_action." },
+                                "tool": { "type": "string", "description": "Legacy edit tool name." },
+                                "arguments": { "type": "object", "description": "Legacy arguments object." }
                             },
-                            "required": ["tool", "arguments"]
+                            "additionalProperties": true
                         }
                     },
                     "expected_revision": expected_revision_schema()
@@ -367,33 +349,8 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "replace_screen",
-            "description": "Create or replace a screen from a structured screen object.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "screen_name": { "type": "string", "description": "Optional existing screen to replace." },
-                    "screen": screen_schema(),
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["screen"]
-            }
-        }),
-        json!({
-            "name": "remove_screen",
-            "description": "Remove a screen by name.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name"]
-            }
-        }),
-        json!({
             "name": "propose_variants",
-            "description": "Propose verified screen variants for side-by-side comparison.",
+            "description": "Propose verified structured screen variants for side-by-side comparison.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -415,213 +372,50 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "set_capabilities",
-            "description": "Replace declared capabilities.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "capabilities": { "type": "array", "items": { "type": "string" } },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["capabilities"]
-            }
+            "name": "list_components",
+            "description": "List imported components with file, params, and defaults. Components keep their own files and are imported into the app.",
+            "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
-            "name": "upsert_token",
-            "description": "Create or update a design token.",
+            "name": "get_component",
+            "description": "Read one imported component definition with its structured view, params, and defaults.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "category": { "type": "string", "enum": ["color", "space", "radius"] },
-                    "name": { "type": "string" },
-                    "light": { "type": "string" },
-                    "dark": { "type": "string" },
-                    "value": { "type": "number" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["category", "name"]
-            }
-        }),
-        json!({
-            "name": "remove_token",
-            "description": "Remove a design token.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "category": { "type": "string", "enum": ["color", "space", "radius"] },
-                    "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["category", "name"]
-            }
-        }),
-        json!({
-            "name": "upsert_style",
-            "description": "Create or replace a named style.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "props": { "type": "object", "additionalProperties": true },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name", "props"]
-            }
-        }),
-        json!({
-            "name": "remove_style",
-            "description": "Remove a named style.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
+                "properties": { "name": { "type": "string" } },
                 "required": ["name"]
             }
         }),
         json!({
-            "name": "upsert_record",
-            "description": "Create or replace a record type.",
+            "name": "upsert_component",
+            "description": "Create/replace a component in a separate .rfl file and import it. In view, reference params by prop name and use kind 'slot' for children. Params: {name, type?, default?}; types string, int, float, bool, color, space, radius, action, or a record name.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string" },
-                    "fields": { "type": "array", "items": { "type": "object", "description": "{name,type}" } },
+                    "name": { "type": "string", "description": "PascalCase component name." },
+                    "file": { "type": "string", "description": "Relative .rfl path; defaults to existing or components/<snake>.rfl." },
+                    "params": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": { "name": { "type": "string" }, "type": { "type": "string" }, "default": {} },
+                            "required": ["name"]
+                        }
+                    },
+                    "view": { "type": "object", "description": "Structured view node; params are vars, action callbacks are (call param)." },
+                    "import": { "type": "boolean", "description": "Add the file to app imports. Defaults to true." },
                     "expected_revision": expected_revision_schema()
                 },
-                "required": ["name", "fields"]
+                "required": ["name", "view"]
             }
         }),
         json!({
-            "name": "remove_record",
-            "description": "Remove a record type.",
+            "name": "remove_component",
+            "description": "Remove a component; delete its file and app import when the file becomes empty.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name"]
-            }
-        }),
-        json!({
-            "name": "upsert_enum",
-            "description": "Create or replace an enum type.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "variants": { "type": "array", "items": { "type": "object", "description": "{name,payload?}" } },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name", "variants"]
-            }
-        }),
-        json!({
-            "name": "remove_enum",
-            "description": "Remove an enum type.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name"]
-            }
-        }),
-        json!({
-            "name": "upsert_function",
-            "description": "Create or replace a pure function. Omit screen for app-level; include screen for screen-level.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "screen": { "type": "string" },
-                    "name": { "type": "string" },
-                    "params": { "type": "array", "items": { "type": "object", "description": "{name,type}" } },
-                    "return_type": { "description": "Type string or object." },
-                    "body": expr_schema(),
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name", "return_type", "body"]
-            }
-        }),
-        json!({
-            "name": "remove_function",
-            "description": "Remove a pure function.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "screen": { "type": "string" },
-                    "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name"]
-            }
-        }),
-        json!({
-            "name": "upsert_state",
-            "description": "Create or replace a screen state. Defaults to the active screen.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "screen": { "type": "string" },
-                    "name": { "type": "string" },
-                    "type": { "description": "Type string or object." },
-                    "initial": expr_schema(),
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name", "type", "initial"]
-            }
-        }),
-        json!({
-            "name": "remove_state",
-            "description": "Remove a screen state. Defaults to the active screen.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "screen": { "type": "string" },
-                    "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name"]
-            }
-        }),
-        json!({
-            "name": "upsert_action",
-            "description": "Create or replace a screen action. Defaults to the active screen.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "screen": { "type": "string" },
-                    "name": { "type": "string" },
-                    "params": { "type": "array", "items": { "type": "object", "description": "{name,type?}" } },
-                    "body": stmt_schema(),
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name", "body"]
-            }
-        }),
-        json!({
-            "name": "remove_action",
-            "description": "Remove a screen action. Defaults to the active screen.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "screen": { "type": "string" },
-                    "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name"]
-            }
-        }),
-        json!({
-            "name": "rename_app",
-            "description": "Rename the app identifier.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
+                    "file": { "type": "string" },
                     "expected_revision": expected_revision_schema()
                 },
                 "required": ["name"]
@@ -629,7 +423,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "verify",
-            "description": "Verify the current app. Read-only.",
+            "description": "Verify the current app: syntax, node ids, icons, tokens, capabilities, optional target compatibility, and types. Read-only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -681,10 +475,19 @@ pub(crate) async fn execute_local_tool_with_undo_group(
         "get_document" => {
             let res = session.get_document().await;
             let mut value = serde_json::to_value(res).map_err(|e| e.to_string())?;
+            let selection = session.get_selection().await;
+            let state = session.get_state().await;
+            if let Some(selection) = selection {
+                value["selected_node_id"] = json!(selection.node_id);
+            }
+            value["state"] = serde_json::to_value(&state.state).map_err(|e| e.to_string())?;
             let screen = optional_string_arg(&arguments, "screen")?;
             let node_id = optional_string_arg(&arguments, "node_id")?;
             if screen.is_some() || node_id.is_some() {
                 filter_document_response(&mut value, screen.as_deref(), node_id.as_deref())?;
+            }
+            if arguments.get("summary").and_then(Value::as_bool) == Some(true) {
+                summarize_document_response(&mut value)?;
             }
             Ok(value)
         }
@@ -695,6 +498,71 @@ pub(crate) async fn execute_local_tool_with_undo_group(
         "get_state" => {
             let res = session.get_state().await;
             serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "get_language_reference" => {
+            let topic = optional_string_arg(&arguments, "topic")?;
+            language_reference_json(topic.as_deref())
+        }
+        "list_components" => {
+            let res = session.get_document().await;
+            Ok(json!({
+                "imports": res.document.imports,
+                "components": res.document.components.iter().map(|component| {
+                    json!({
+                        "name": component.name,
+                        "file": component.file,
+                        "params": component.params,
+                    })
+                }).collect::<Vec<_>>(),
+            }))
+        }
+        "get_component" => {
+            let name = require_string_arg(&arguments, "name")?;
+            match session.get_component(&name).await {
+                Some(component) => serde_json::to_value(component).map_err(|e| e.to_string()),
+                None => Err(format!("component '{name}' not found")),
+            }
+        }
+        "upsert_component" => {
+            let component = parse_component_arg(&arguments)?;
+            let file = optional_string_arg(&arguments, "file")?;
+            let import = match arguments.get("import") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err("'import' must be a boolean".to_string()),
+            };
+            let expected_revision = parse_expected_revision(&arguments)?;
+            if !session
+                .wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT)
+                .await
+            {
+                return Err(
+                    "timed out waiting for active user drag lock to release".to_string()
+                );
+            }
+            let result = session
+                .upsert_component(component, file, import, expected_revision, undo_group_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
+        "remove_component" => {
+            let name = require_string_arg(&arguments, "name")?;
+            let file = optional_string_arg(&arguments, "file")?;
+            let expected_revision = parse_expected_revision(&arguments)?;
+            if !session
+                .wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT)
+                .await
+            {
+                return Err(
+                    "timed out waiting for active user drag lock to release".to_string()
+                );
+            }
+            let result = session
+                .remove_component(&name, file, expected_revision, undo_group_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(result).map_err(|e| e.to_string())
         }
         "apply_edits" => {
             let edits = arguments
@@ -709,19 +577,49 @@ pub(crate) async fn execute_local_tool_with_undo_group(
             }
             let mut ops = Vec::new();
             for (idx, edit) in edits.iter().enumerate() {
-                let tool = edit
-                    .get("tool")
+                let edit_obj = edit
+                    .as_object()
+                    .ok_or_else(|| format!("edits[{idx}] must be an object"))?;
+                let (tool, edit_args) = if let Some(op) = edit_obj
+                    .get("op")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|tool| !tool.is_empty())
-                    .ok_or_else(|| format!("edits[{idx}] requires a string 'tool'"))?;
-                if !is_edit_tool(tool) {
-                    return Err(format!("edits[{idx}].tool '{tool}' is not an edit tool"));
-                }
-                let edit_args = edit
-                    .get("arguments")
-                    .filter(|value| value.is_object())
-                    .ok_or_else(|| format!("edits[{idx}].arguments must be an object"))?;
+                    .filter(|op| !op.is_empty())
+                {
+                    if is_component_edit_tool(op) {
+                        return Err(format!(
+                            "edits[{idx}].op '{op}' updates separate component files and cannot be batched; call it directly"
+                        ));
+                    }
+                    if !is_edit_tool(op) {
+                        return Err(format!("edits[{idx}].op '{op}' is not an edit tool"));
+                    }
+                    let mut flat = edit_obj.clone();
+                    flat.remove("op");
+                    (op.to_string(), Value::Object(flat))
+                } else {
+                    let tool = edit_obj
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|tool| !tool.is_empty())
+                        .ok_or_else(|| format!("edits[{idx}] requires a string 'tool' or 'op'"))?
+                        .to_string();
+                    if is_component_edit_tool(&tool) {
+                        return Err(format!(
+                            "edits[{idx}].tool '{tool}' updates separate component files and cannot be batched; call it directly"
+                        ));
+                    }
+                    if !is_edit_tool(&tool) {
+                        return Err(format!("edits[{idx}].tool '{tool}' is not an edit tool"));
+                    }
+                    let edit_args = edit_obj
+                        .get("arguments")
+                        .filter(|value| value.is_object())
+                        .cloned()
+                        .ok_or_else(|| format!("edits[{idx}].arguments must be an object"))?;
+                    (tool, edit_args)
+                };
                 if edit_args
                     .get("expected_revision")
                     .is_some_and(|value| !value.is_null())
@@ -730,7 +628,7 @@ pub(crate) async fn execute_local_tool_with_undo_group(
                         "edits[{idx}] must not set expected_revision; use top-level expected_revision"
                     ));
                 }
-                ops.extend(parse_edit_tool_ops(session, tool, edit_args).await?);
+                ops.extend(parse_edit_tool_ops(session, &tool, &edit_args).await?);
             }
             commit_tool_ops(session, ops, &arguments, undo_group_id).await
         }
@@ -836,8 +734,65 @@ pub(crate) fn is_edit_tool(name: &str) -> bool {
             | "remove_state"
             | "upsert_action"
             | "remove_action"
+            | "upsert_tick"
+            | "remove_tick"
             | "rename_app"
     )
+}
+
+pub(crate) fn is_component_edit_tool(name: &str) -> bool {
+    matches!(name, "upsert_component" | "remove_component")
+}
+
+fn parse_component_arg(arguments: &Value) -> Result<ComponentSpec, String> {
+    let name = require_string_arg(arguments, "name")?;
+    let params = match arguments.get("params") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut params = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let param_name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| format!("params[{idx}].name must be a non-empty string"))?
+                    .to_string();
+                let kind = match item.get("type") {
+                    None | Some(Value::Null) => {
+                        parse_component_param_kind(&json!("string"))?
+                    }
+                    Some(Value::String(raw)) => parse_component_param_kind(&json!(raw))?,
+                    Some(other) => parse_component_param_kind(other)?,
+                };
+                let default = match item.get("default") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(PropValueSpec::from_json_value(value).map_err(
+                        |err| format!("params[{idx}].default is invalid: {err}"),
+                    )?),
+                };
+                params.push(ComponentParamSpec {
+                    name: param_name,
+                    kind,
+                    default,
+                });
+            }
+            params
+        }
+        Some(_) => return Err("'params' must be an array".to_string()),
+    };
+    let view_value = arguments
+        .get("view")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| "upsert_component requires a 'view' object".to_string())?;
+    let view: NodeSpec = serde_json::from_value(view_value.clone())
+        .map_err(|err| format!("invalid component view: {err}"))?;
+    Ok(ComponentSpec {
+        name,
+        file: String::new(),
+        params,
+        view,
+    })
 }
 
 async fn parse_edit_tool_ops(
@@ -1027,6 +982,25 @@ async fn parse_edit_tool_ops(
             let name = require_string_arg(arguments, "name")?;
             Ok(vec![RewriteOp::RemoveAction { screen_name, name }])
         }
+        "upsert_tick" => {
+            let screen_name = Some(active_or_arg_screen(session, arguments).await?);
+            let tick: TickSpec = serde_json::from_value(arguments.clone())
+                .map_err(|e| format!("invalid tick: {e}"))?;
+            Ok(vec![RewriteOp::UpsertTick { screen_name, tick }])
+        }
+        "remove_tick" => {
+            let screen_name = Some(active_or_arg_screen(session, arguments).await?);
+            let action = arguments
+                .get("action")
+                .or_else(|| arguments.get("name"))
+                .and_then(Value::as_str)
+                .map(String::from)
+                .ok_or_else(|| "remove_tick requires string 'action'".to_string())?;
+            Ok(vec![RewriteOp::RemoveTick {
+                screen_name,
+                action,
+            }])
+        }
         "rename_app" => {
             let name = require_string_arg(arguments, "name")?;
             Ok(vec![RewriteOp::SetAppName { name }])
@@ -1056,6 +1030,7 @@ async fn commit_tool_ops(
     let mut payload = serde_json::Map::new();
     payload.insert("ok".to_string(), json!(res.ok));
     payload.insert("revision".to_string(), json!(res.revision));
+    payload.insert("changed".to_string(), json!(res.changed));
     if !changed_nodes.is_empty() {
         payload.insert("changed_nodes".to_string(), json!(changed_nodes));
     }
@@ -1077,6 +1052,14 @@ fn changed_nodes_for_ops(ops: &[RewriteOp]) -> Vec<String> {
             | RewriteOp::SetNodePropIcon { node_id, .. }
             | RewriteOp::SetNodePropValue { node_id, .. }
             | RewriteOp::RemoveNodeProp { node_id, .. }
+            | RewriteOp::SetNodeStatePropLiteral { node_id, .. }
+            | RewriteOp::SetNodeStatePropToken { node_id, .. }
+            | RewriteOp::SetNodeStatePropIcon { node_id, .. }
+            | RewriteOp::SetNodeStatePropValue { node_id, .. }
+            | RewriteOp::RemoveNodeStateProp { node_id, .. }
+            | RewriteOp::SetNodeStateCondition { node_id, .. }
+            | RewriteOp::UpsertNodeState { node_id, .. }
+            | RewriteOp::RemoveNodeState { node_id, .. }
             | RewriteOp::ToggleStackAxis { node_id }
             | RewriteOp::RemoveNode { node_id } => push_unique_node(&mut nodes, node_id),
             RewriteOp::MoveNode {
@@ -1132,7 +1115,11 @@ fn changed_nodes_for_ops(ops: &[RewriteOp]) -> Vec<String> {
             | RewriteOp::RemoveState { .. }
             | RewriteOp::UpsertAction { .. }
             | RewriteOp::RemoveAction { .. }
-            | RewriteOp::SetAppName { .. } => {}
+            | RewriteOp::UpsertTick { .. }
+            | RewriteOp::RemoveTick { .. }
+            | RewriteOp::SetAppName { .. }
+            | RewriteOp::AddImport { .. }
+            | RewriteOp::RemoveImport { .. } => {}
         }
     }
     nodes
@@ -1150,6 +1137,213 @@ fn find_view_node_json(node: &Value, node_id: &str) -> Option<Value> {
         }
     }
     None
+}
+
+fn summarize_document_response(value: &mut Value) -> Result<(), String> {
+    let document = value
+        .get_mut("document")
+        .ok_or_else(|| "document response has no document".to_string())?;
+    *document = summarize_document_value(document);
+    Ok(())
+}
+
+fn summarize_document_value(document: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(app) = document.get("app") {
+        out.insert("app".to_string(), app.clone());
+    }
+    if let Some(capabilities) = document
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+    {
+        out.insert(
+            "capabilities".to_string(),
+            Value::Array(capabilities.clone()),
+        );
+    }
+    if let Some(tokens) = document.get("tokens").and_then(Value::as_object) {
+        let mut token_names = serde_json::Map::new();
+        for category in ["colors", "spaces", "radii"] {
+            if let Some(items) = tokens.get(category).and_then(Value::as_array) {
+                let names: Vec<Value> = items
+                    .iter()
+                    .filter_map(|item| item.get("name").cloned())
+                    .collect();
+                if !names.is_empty() {
+                    token_names.insert(category.to_string(), Value::Array(names));
+                }
+            }
+        }
+        if !token_names.is_empty() {
+            out.insert("tokens".to_string(), Value::Object(token_names));
+        }
+    }
+    for key in ["styles", "records", "enums"] {
+        if let Some(items) = document.get(key).and_then(Value::as_array) {
+            let names: Vec<Value> = items
+                .iter()
+                .filter_map(|item| item.get("name").cloned())
+                .collect();
+            if !names.is_empty() {
+                out.insert(key.to_string(), Value::Array(names));
+            }
+        }
+    }
+    if let Some(functions) = document.get("functions").and_then(Value::as_array)
+        && !functions.is_empty()
+    {
+        out.insert(
+            "functions".to_string(),
+            Value::Array(functions.iter().map(summarize_function).collect()),
+        );
+    }
+    if let Some(screens) = document.get("screens").and_then(Value::as_array) {
+        out.insert(
+            "screens".to_string(),
+            Value::Array(screens.iter().map(summarize_screen).collect()),
+        );
+    }
+    Value::Object(out)
+}
+
+fn summarize_function(function: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(name) = function.get("name") {
+        out.insert("name".to_string(), name.clone());
+    }
+    if let Some(params) = function
+        .get("params")
+        .and_then(Value::as_array)
+        .filter(|params| !params.is_empty())
+    {
+        out.insert("params".to_string(), Value::Array(params.clone()));
+    }
+    if let Some(return_type) = function.get("return_type") {
+        out.insert("return_type".to_string(), return_type.clone());
+    }
+    Value::Object(out)
+}
+
+fn summarize_screen(screen: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(name) = screen.get("name") {
+        out.insert("name".to_string(), name.clone());
+    }
+    if let Some(states) = screen.get("states").and_then(Value::as_array)
+        && !states.is_empty()
+    {
+        let states: Vec<Value> = states
+            .iter()
+            .map(|state| {
+                let mut entry = serde_json::Map::new();
+                if let Some(name) = state.get("name") {
+                    entry.insert("name".to_string(), name.clone());
+                }
+                if let Some(ty) = state.get("type") {
+                    entry.insert("type".to_string(), ty.clone());
+                }
+                Value::Object(entry)
+            })
+            .collect();
+        out.insert("states".to_string(), Value::Array(states));
+    }
+    if let Some(functions) = screen.get("functions").and_then(Value::as_array)
+        && !functions.is_empty()
+    {
+        out.insert(
+            "functions".to_string(),
+            Value::Array(functions.iter().map(summarize_function).collect()),
+        );
+    }
+    if let Some(actions) = screen.get("actions").and_then(Value::as_array)
+        && !actions.is_empty()
+    {
+        let actions: Vec<Value> = actions
+            .iter()
+            .map(|action| {
+                let mut entry = serde_json::Map::new();
+                if let Some(name) = action.get("name") {
+                    entry.insert("name".to_string(), name.clone());
+                }
+                if let Some(params) = action
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .filter(|params| !params.is_empty())
+                {
+                    entry.insert("params".to_string(), Value::Array(params.clone()));
+                }
+                Value::Object(entry)
+            })
+            .collect();
+        out.insert("actions".to_string(), Value::Array(actions));
+    }
+    if let Some(view) = screen.get("view") {
+        out.insert("view".to_string(), summarize_node_value(view));
+    }
+    Value::Object(out)
+}
+
+fn summarize_node_value(node: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(id) = node.get("id") {
+        out.insert("id".to_string(), id.clone());
+    }
+    if let Some(kind) = node.get("kind") {
+        out.insert("kind".to_string(), kind.clone());
+    }
+    if let Some(props) = node.get("props").and_then(Value::as_object)
+        && !props.is_empty()
+    {
+        let mut brief = serde_json::Map::new();
+        for (key, value) in props {
+            brief.insert(key.clone(), brief_summary_value(value, 80));
+        }
+        out.insert("props".to_string(), Value::Object(brief));
+    }
+    if let Some(condition) = node.get("condition") {
+        out.insert(
+            "condition".to_string(),
+            brief_summary_value(condition, 80),
+        );
+    }
+    if let Some(for_loop) = node.get("for") {
+        out.insert("for".to_string(), brief_summary_value(for_loop, 80));
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array)
+        && !children.is_empty()
+    {
+        out.insert(
+            "children".to_string(),
+            Value::Array(children.iter().map(summarize_node_value).collect()),
+        );
+    }
+    Value::Object(out)
+}
+
+fn brief_summary_value(value: &Value, max_chars: usize) -> Value {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+        Value::String(text) => {
+            if text.chars().count() <= max_chars {
+                value.clone()
+            } else {
+                let preview: String = text.chars().take(max_chars).collect();
+                Value::String(format!("{preview}…"))
+            }
+        }
+        other => {
+            let encoded = serde_json::to_string(other).unwrap_or_default();
+            if encoded.chars().count() <= max_chars {
+                value.clone()
+            } else if let Some(kind) = other.get("kind").and_then(Value::as_str) {
+                Value::String(format!("{kind}…"))
+            } else {
+                let preview: String = encoded.chars().take(max_chars).collect();
+                Value::String(format!("{preview}…"))
+            }
+        }
+    }
 }
 
 fn filter_document_response(
@@ -1270,6 +1464,16 @@ pub(crate) fn parse_update_node_ops(arguments: &Value) -> Result<Vec<RewriteOp>,
         .get("node_id")
         .and_then(Value::as_str)
         .map(String::from);
+    let state_name = arguments
+        .get("state")
+        .and_then(Value::as_str)
+        .map(|s| {
+            s.trim()
+                .trim_start_matches(':')
+                .trim_start_matches("state/")
+                .to_string()
+        })
+        .filter(|s| !s.is_empty());
     let prop = arguments
         .get("prop")
         .and_then(Value::as_str)
@@ -1282,6 +1486,158 @@ pub(crate) fn parse_update_node_ops(arguments: &Value) -> Result<Vec<RewriteOp>,
         .get("icon_ref")
         .and_then(Value::as_str)
         .map(normalize_icon_ref);
+
+    if let Some(upsert_val) = arguments.get("upsert_state").filter(|v| !v.is_null()) {
+        let node_id = node_id.ok_or_else(|| {
+            "update_node with 'upsert_state' requires 'node_id'".to_string()
+        })?;
+        let state: NodeStateSpec = serde_json::from_value(upsert_val.clone())
+            .map_err(|e| format!("invalid 'upsert_state': {e}"))?;
+        return Ok(vec![RewriteOp::UpsertNodeState { node_id, state }]);
+    }
+
+    if let Some(remove_state_name) = arguments.get("remove_state").and_then(Value::as_str) {
+        let node_id = node_id.ok_or_else(|| {
+            "update_node with 'remove_state' requires 'node_id'".to_string()
+        })?;
+        return Ok(vec![RewriteOp::RemoveNodeState {
+            node_id,
+            state_name: remove_state_name.to_string(),
+        }]);
+    }
+
+    if let (Some(node_id), Some(state_name)) = (node_id.clone(), state_name) {
+        if let Some(props_val) = arguments.get("props").filter(|v| !v.is_null()) {
+            let props = props_val
+                .as_object()
+                .ok_or_else(|| "'props' must be an object".to_string())?;
+            if props.is_empty() {
+                return Err("'props' must not be empty".to_string());
+            }
+            let mut keys: Vec<&String> = props.keys().collect();
+            keys.sort();
+            let mut ops = Vec::with_capacity(keys.len() + 1);
+            if let Some(when_val) = arguments.get("when").filter(|v| !v.is_null()) {
+                let when = ExprSpec::from_json_value(when_val)
+                    .map_err(|e| format!("invalid 'when' expression: {e}"))?;
+                ops.push(RewriteOp::SetNodeStateCondition {
+                    node_id: node_id.clone(),
+                    state_name: state_name.clone(),
+                    when,
+                });
+            }
+            for key in keys {
+                let prop = key.trim().trim_start_matches(':').to_string();
+                if prop.is_empty() {
+                    return Err("property names in 'props' must not be empty".to_string());
+                }
+                let val = &props[key];
+                if val.is_null() {
+                    ops.push(RewriteOp::RemoveNodeStateProp {
+                        node_id: node_id.clone(),
+                        state_name: state_name.clone(),
+                        prop,
+                    });
+                } else {
+                    let spec = PropValueSpec::from_json_value(val)
+                        .map_err(|e| format!("invalid property value: {e}"))?;
+                    ops.push(RewriteOp::SetNodeStatePropValue {
+                        node_id: node_id.clone(),
+                        state_name: state_name.clone(),
+                        prop,
+                        value: spec,
+                    });
+                }
+            }
+            return Ok(ops);
+        }
+        if let Some(when_val) = arguments.get("when").filter(|v| !v.is_null())
+            && prop.is_none()
+            && icon_ref.is_none()
+        {
+            let when = ExprSpec::from_json_value(when_val)
+                .map_err(|e| format!("invalid 'when' expression: {e}"))?;
+            return Ok(vec![RewriteOp::SetNodeStateCondition {
+                node_id,
+                state_name,
+                when,
+            }]);
+        }
+        if let Some(icon_ref) = icon_ref {
+            let prop_name = prop.unwrap_or_else(|| "icon".to_string());
+            return Ok(vec![RewriteOp::SetNodeStatePropIcon {
+                node_id,
+                state_name,
+                prop: prop_name,
+                icon_ref,
+            }]);
+        }
+        let Some(prop) = prop else {
+            return Err(
+                "update_node with 'state' requires 'props', 'prop' (with 'value', 'token_ref', 'icon_ref', or 'remove: true'), or 'when'"
+                    .to_string(),
+            );
+        };
+        if arguments.get("remove").and_then(Value::as_bool) == Some(true) {
+            return Ok(vec![RewriteOp::RemoveNodeStateProp {
+                node_id,
+                state_name,
+                prop,
+            }]);
+        }
+        if let Some(token_ref) = token_ref {
+            return Ok(vec![RewriteOp::SetNodeStatePropToken {
+                node_id,
+                state_name,
+                prop,
+                token_ref,
+            }]);
+        }
+        if let Some(val) = arguments.get("value").filter(|v| !v.is_null()) {
+            let spec = PropValueSpec::from_json_value(val)
+                .map_err(|e| format!("invalid property value: {e}"))?;
+            return Ok(vec![RewriteOp::SetNodeStatePropValue {
+                node_id,
+                state_name,
+                prop,
+                value: spec,
+            }]);
+        }
+        return Err(
+            "update_node with 'node_id', 'state', and 'prop' requires 'value', 'token_ref', 'icon_ref', or 'remove: true'"
+                .to_string(),
+        );
+    }
+
+    if let Some(props_val) = arguments.get("props").filter(|v| !v.is_null()) {
+        let node_id = node_id
+            .ok_or_else(|| "update_node with 'props' requires 'node_id'".to_string())?;
+        let props = props_val
+            .as_object()
+            .ok_or_else(|| "'props' must be an object".to_string())?;
+        if props.is_empty() {
+            return Err("'props' must not be empty".to_string());
+        }
+        let mut keys: Vec<&String> = props.keys().collect();
+        keys.sort();
+        let mut ops = Vec::with_capacity(keys.len());
+        for key in keys {
+            let prop = key.trim().trim_start_matches(':').to_string();
+            if prop.is_empty() {
+                return Err("property names in 'props' must not be empty".to_string());
+            }
+            let val = &props[key];
+            if val.is_null() {
+                ops.push(RewriteOp::RemoveNodeProp {
+                    node_id: node_id.clone(),
+                    prop,
+                });
+            } else {
+                ops.push(parse_node_prop_value(node_id.clone(), prop, val)?);
+            }
+        }
+        return Ok(ops);
+    }
 
     if arguments.get("toggle_stack_axis").and_then(Value::as_bool) == Some(true) {
         let node_id = node_id.ok_or_else(|| {
@@ -1415,7 +1771,12 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
         let is_legacy_literal = obj
             .get("type")
             .and_then(Value::as_str)
-            .is_some_and(|kind| matches!(kind, "str" | "int" | "float" | "bool" | "keyword"));
+            .is_some_and(|kind| {
+                matches!(
+                    kind,
+                    "str" | "int" | "float" | "percent" | "bool" | "keyword"
+                )
+            });
         if is_legacy_literal {
             let lit: LiteralValue = serde_json::from_value(val.clone())
                 .map_err(|e| format!("invalid LiteralValue object: {e}"))?;
@@ -1455,6 +1816,17 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
             })
         }
         Value::String(s) => {
+            if matches!(prop.as_str(), "width" | "height")
+                && let Some(number) = s.trim().strip_suffix('%')
+                && let Ok(value) = number.trim().parse::<f64>()
+                && value.is_finite()
+            {
+                return Ok(RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop,
+                    value: LiteralValue::Percent(value),
+                });
+            }
             if prop == "bind" {
                 return Ok(RewriteOp::SetNodePropValue {
                     node_id,
