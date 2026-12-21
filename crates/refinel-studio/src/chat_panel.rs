@@ -542,11 +542,9 @@ pub fn render_chat_panel(
                 },
             ));
         if can_send {
-            let hover_bg = theme.accent_hover;
             btn = btn
                 .shadow(theme.pill_shadows())
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
                     let trimmed = current_draft.trim().to_string();
@@ -626,13 +624,10 @@ fn render_tool_log_accordion(
                 .whitespace_nowrap()
                 .child(label),
         );
-    let hover_text = theme.text_primary;
-    header = header
-        .hover(move |s| s.text_color(hover_text))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            cx.stop_propagation();
-            on_toggle(window, cx);
-        });
+    header = header.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        cx.stop_propagation();
+        on_toggle(window, cx);
+    });
 
     let mut container = div()
         .w_full()
@@ -796,7 +791,6 @@ fn render_settings_body(
                 ));
             }
             let on_toggle_adv = Rc::clone(&callbacks.on_toggle_advanced_settings);
-            let adv_hover_text = theme.text_primary;
             let mut advanced_section = div()
                 .flex()
                 .flex_col()
@@ -819,7 +813,6 @@ fn render_settings_body(
                         } else {
                             theme.text_secondary
                         })
-                        .hover(move |s| s.text_color(adv_hover_text))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
                             on_toggle_adv(window, cx);

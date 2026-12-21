@@ -1466,11 +1466,9 @@ fn render_node_ai_footer(
                 },
             ));
         if can_send {
-            let hover_bg = theme.accent_hover;
             btn = btn
                 .shadow(theme.pill_shadows())
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
                     if !draft_owned.is_empty() {
@@ -1635,11 +1633,6 @@ fn render_style_option_row(
     } else {
         theme.control_fill
     };
-    let hover_fill = if selected {
-        theme.accent_hover
-    } else {
-        theme.control_hover
-    };
     let fg = if selected {
         theme.on_accent
     } else {
@@ -1667,7 +1660,6 @@ fn render_style_option_row(
         .text_color(fg)
         .overflow_hidden()
         .cursor_pointer()
-        .hover(move |s| s.bg(hover_fill))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             on_pick(window, cx);
@@ -1926,7 +1918,6 @@ fn render_add_state_prop_section(
             .w(px(card_outer_w))
             .h(px(32.0))
             .rounded(px(8.0))
-            .hover(|el| el.bg(theme.control_fill).text_color(theme.text_primary))
             .text_color(label_color)
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -1971,7 +1962,6 @@ fn render_add_state_prop_section(
                             .px(px(10.0))
                             .rounded(px(8.0))
                             .bg(theme.control_fill)
-                            .hover(|el| el.bg(theme.control_hover))
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
@@ -2076,7 +2066,6 @@ fn render_node_state_bar(
         .map(display_node_state_label)
         .unwrap_or_else(|| base_label.to_string());
     let on_toggle_menu = Rc::clone(&callbacks.on_toggle_state_menu);
-    let hover_bg = theme.control_hover;
 
     let mut wrapper = div()
         .flex()
@@ -2100,7 +2089,6 @@ fn render_node_state_bar(
                 .justify_between()
                 .gap(px(6.0))
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
                     on_toggle_menu(window, cx);
@@ -3164,11 +3152,6 @@ fn render_font_editor(
                 } else {
                     theme.control_fill
                 };
-                let hover_fill = if selected {
-                    theme.accent_hover
-                } else {
-                    theme.control_hover
-                };
                 let fg = if selected {
                     theme.on_accent
                 } else {
@@ -3197,7 +3180,6 @@ fn render_font_editor(
                     .text_color(fg)
                     .overflow_hidden()
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover_fill))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
                         on_pick(
@@ -3256,7 +3238,6 @@ fn render_weight_editor(
     } else {
         current.label().to_string()
     };
-    let hover_bg = theme.control_hover;
     col = col.child(
         div()
             .id(SharedString::from(format!("weight_trigger:{key}")))
@@ -3271,7 +3252,6 @@ fn render_weight_editor(
             .rounded(px(9.0))
             .bg(theme.recessed_fill)
             .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 on_toggle(key_toggle.clone(), window, cx);
@@ -3876,11 +3856,6 @@ fn render_icon_editor(
                     } else {
                         theme.control_fill
                     };
-                    let hover_fill = if selected {
-                        theme.accent_hover
-                    } else {
-                        theme.control_hover
-                    };
                     let fg = if selected {
                         theme.on_accent
                     } else {
@@ -3897,7 +3872,6 @@ fn render_icon_editor(
                         .rounded(px(9.0))
                         .bg(base_fill)
                         .cursor_pointer()
-                        .hover(move |s| s.bg(hover_fill))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
                             on_pick(
@@ -5593,7 +5567,6 @@ fn render_inline_color_picker(
     let is_expanded = ui_state.expanded_color_pickers.contains(picker_key);
     let on_toggle = Rc::clone(&callbacks.on_toggle_color_picker);
     let pk_toggle = picker_key.to_string();
-    let hover_bg = theme::lerp_hsla(theme.recessed_fill, theme.control_fill, 0.55);
 
     let swatch_el: AnyElement = if !is_set_or_live && is_transparent_when_unset {
         let slash_color = theme.text_tertiary;
@@ -5661,7 +5634,6 @@ fn render_inline_color_picker(
         .rounded(px(8.0))
         .bg(theme.recessed_fill)
         .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             on_toggle(pk_toggle.clone(), window, cx);
@@ -6019,7 +5991,6 @@ fn render_style_editor(
         );
     } else {
         let trigger_fg = theme.text_primary;
-        let hover_bg = theme.control_hover;
         picker = picker.child(
             div()
                 .id("style_editor_trigger")
@@ -6034,7 +6005,6 @@ fn render_style_editor(
                 .rounded(px(9.0))
                 .bg(theme.recessed_fill)
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
                     on_toggle(trigger_key.clone(), window, cx);
@@ -6979,11 +6949,6 @@ fn render_token_picker_strip(
                 } else {
                     theme.control_fill
                 };
-                let hover_fill = if is_cur {
-                    theme.accent_hover
-                } else {
-                    theme.control_hover
-                };
                 let fg = if is_cur {
                     theme.on_accent
                 } else {
@@ -7010,7 +6975,6 @@ fn render_token_picker_strip(
                         .rounded_full()
                         .bg(fill)
                         .cursor_pointer()
-                        .hover(move |s| s.bg(hover_fill))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
                             on_commit(
