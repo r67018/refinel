@@ -6428,6 +6428,30 @@ fn language_schema_reference_covers_all_view_kinds_and_topics() {
     assert!(summary.contains("zstack"));
     assert!(summary.contains("ticks"));
     assert!(summary.contains("get_language_reference"));
+
+    let std_ids = all["screen"]["component_states"]["standard_ids"]
+        .as_array()
+        .expect("standard component state ids");
+    assert!(std_ids.contains(&json!("selected")));
+    assert!(std_ids.contains(&json!("disabled")));
+    assert!(std_ids.contains(&json!("loading")));
+    assert!(std_ids.contains(&json!("completed")));
+
+    let mut seen_ids = std::collections::HashSet::new();
+    for spec in refinel_core::schema::STANDARD_NODE_STATES {
+        assert!(spec.id.is_ascii() && !spec.id.is_empty());
+        assert!(seen_ids.insert(spec.id), "duplicate standard state id: {}", spec.id);
+        assert!(!spec.label_ja.is_empty());
+        assert!(!spec.label_en.is_empty());
+        assert_eq!(
+            refinel_core::schema::localize_node_state_label(spec.id, refinel_core::schema::UiLocale::Ja),
+            spec.label_ja
+        );
+        assert_eq!(
+            refinel_core::schema::localize_node_state_label(spec.id, refinel_core::schema::UiLocale::En),
+            spec.label_en
+        );
+    }
 }
 
 #[test]

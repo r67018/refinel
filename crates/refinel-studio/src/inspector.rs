@@ -1626,34 +1626,8 @@ pub fn resolve_editing_node(
     )
 }
 
-fn display_node_state_label(name: &str) -> std::borrow::Cow<'_, str> {
-    let clean = name.trim().trim_start_matches(':');
-    let mapped = match clean.to_ascii_lowercase().as_str() {
-        "on" => Some("オン"),
-        "off" => Some("オフ"),
-        "active" | "selected" => Some("選択中"),
-        "inactive" | "unselected" => Some("未選択"),
-        "disabled" => Some("無効"),
-        "enabled" => Some("有効"),
-        "loading" | "busy" => Some("読込中"),
-        "error" | "invalid" => Some("エラー"),
-        "success" => Some("成功"),
-        "warning" => Some("警告"),
-        "completed" | "done" => Some("完了"),
-        "checked" => Some("チェック済"),
-        "unchecked" => Some("未チェック"),
-        "expanded" | "open" => Some("展開中"),
-        "collapsed" | "closed" => Some("閉"),
-        "pressed" => Some("押下中"),
-        "hover" | "hovered" => Some("ホバー"),
-        "focused" | "focus" => Some("フォーカス"),
-        "lit" | "highlighted" => Some("点灯"),
-        _ => None,
-    };
-    match mapped {
-        Some(label) => std::borrow::Cow::Borrowed(label),
-        None => std::borrow::Cow::Borrowed(clean),
-    }
+fn display_node_state_label(name: &str) -> String {
+    refinel_core::schema::localize_node_state_label(name, refinel_core::schema::UiLocale::Ja)
 }
 
 fn should_use_state_segment_bar(labels: &[&str], width: f32) -> bool {
@@ -1684,10 +1658,11 @@ fn render_node_state_bar(
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
     let edit_id = editable_node_id(node).to_string();
-    let display_labels: Vec<std::borrow::Cow<'_, str>> = std::iter::once(std::borrow::Cow::Borrowed("通常"))
+    let base_label = refinel_core::schema::base_node_state_label(refinel_core::schema::UiLocale::Ja);
+    let display_labels: Vec<String> = std::iter::once(base_label.to_string())
         .chain(node.states.iter().map(|st| display_node_state_label(&st.name)))
         .collect();
-    let labels: Vec<&str> = display_labels.iter().map(|s| s.as_ref()).collect();
+    let labels: Vec<&str> = display_labels.iter().map(String::as_str).collect();
     let selected_idx = selected_state
         .and_then(|name| {
             node.states
@@ -1730,8 +1705,8 @@ fn render_node_state_bar(
     }
 
     let current_label = selected_state
-        .map(|s| display_node_state_label(s).into_owned())
-        .unwrap_or_else(|| "通常".to_string());
+        .map(display_node_state_label)
+        .unwrap_or_else(|| base_label.to_string());
     let on_toggle_menu = Rc::clone(&callbacks.on_toggle_state_menu);
     let hover_bg = theme.control_hover;
 
@@ -1794,7 +1769,7 @@ fn render_node_state_bar(
         let base_nid = edit_id.clone();
         list = list.child(render_style_option_row(
             format!("node_state_opt:{edit_id}:base"),
-            "通常".to_string(),
+            base_label.to_string(),
             base_selected,
             theme,
             row_w,
@@ -1810,7 +1785,7 @@ fn render_node_state_bar(
             let sname = st.name.clone();
             list = list.child(render_style_option_row(
                 format!("node_state_opt:{edit_id}:{}", st.name),
-                display_node_state_label(&st.name).into_owned(),
+                display_node_state_label(&st.name),
                 is_sel,
                 theme,
                 row_w,
@@ -9007,16 +8982,27 @@ mod tests {
 
     #[test]
     fn component_state_bar_layout_and_editing_node_resolution() {
+        use refinel_core::schema::{UiLocale, base_node_state_label, localize_node_state_label};
+
+        assert_eq!(base_node_state_label(UiLocale::Ja), "通常");
+        assert_eq!(base_node_state_label(UiLocale::En), "Default");
         assert_eq!(display_node_state_label("on"), "オン");
         assert_eq!(display_node_state_label("off"), "オフ");
         assert_eq!(display_node_state_label("active"), "選択中");
         assert_eq!(display_node_state_label("selected"), "選択中");
+        assert_eq!(display_node_state_label("highlighted"), "強調");
         assert_eq!(display_node_state_label("disabled"), "無効");
         assert_eq!(display_node_state_label("loading"), "読込中");
         assert_eq!(display_node_state_label("error"), "エラー");
         assert_eq!(display_node_state_label("completed"), "完了");
-        assert_eq!(display_node_state_label("点灯"), "点灯");
-        assert_eq!(display_node_state_label("お気に入り"), "お気に入り");
+        assert_eq!(display_node_state_label("pinned"), "ピン留め");
+        assert_eq!(localize_node_state_label("selected", UiLocale::En), "Selected");
+        assert_eq!(localize_node_state_label("pinned", UiLocale::En), "Pinned");
+        assert_eq!(
+            localize_node_state_label("out-of-stock", UiLocale::En),
+            "Out of stock"
+        );
+        assert_eq!(display_node_state_label("out-of-stock"), "out-of-stock");
 
         assert!(should_use_state_segment_bar(&["通常", "点灯"], 312.0));
         assert!(should_use_state_segment_bar(&["通常", "オン", "オフ"], 312.0));

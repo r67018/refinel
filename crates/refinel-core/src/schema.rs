@@ -14,6 +14,102 @@ use crate::verify::{known_capabilities, lookup_capability};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiLocale {
+    Ja,
+    En,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StandardNodeStateSpec {
+    pub id: &'static str,
+    pub aliases: &'static [&'static str],
+    pub label_ja: &'static str,
+    pub label_en: &'static str,
+}
+
+/// Canonical language-neutral component state IDs shared between the DSL, AI tooling,
+/// and Studio UI localization. Custom ASCII identifiers are still allowed; using these
+/// canonical IDs guarantees automatic localization across Studio display languages.
+pub const STANDARD_NODE_STATES: &[StandardNodeStateSpec] = &[
+    StandardNodeStateSpec { id: "selected", aliases: &["active", "current"], label_ja: "選択中", label_en: "Selected" },
+    StandardNodeStateSpec { id: "unselected", aliases: &["inactive"], label_ja: "未選択", label_en: "Unselected" },
+    StandardNodeStateSpec { id: "on", aliases: &[], label_ja: "オン", label_en: "On" },
+    StandardNodeStateSpec { id: "off", aliases: &[], label_ja: "オフ", label_en: "Off" },
+    StandardNodeStateSpec { id: "checked", aliases: &[], label_ja: "チェック済", label_en: "Checked" },
+    StandardNodeStateSpec { id: "unchecked", aliases: &[], label_ja: "未チェック", label_en: "Unchecked" },
+    StandardNodeStateSpec { id: "disabled", aliases: &[], label_ja: "無効", label_en: "Disabled" },
+    StandardNodeStateSpec { id: "enabled", aliases: &[], label_ja: "有効", label_en: "Enabled" },
+    StandardNodeStateSpec { id: "hover", aliases: &["hovered"], label_ja: "ホバー", label_en: "Hover" },
+    StandardNodeStateSpec { id: "pressed", aliases: &[], label_ja: "押下中", label_en: "Pressed" },
+    StandardNodeStateSpec { id: "focused", aliases: &["focus"], label_ja: "フォーカス", label_en: "Focused" },
+    StandardNodeStateSpec { id: "highlighted", aliases: &["lit"], label_ja: "強調", label_en: "Highlighted" },
+    StandardNodeStateSpec { id: "loading", aliases: &["busy", "pending"], label_ja: "読込中", label_en: "Loading" },
+    StandardNodeStateSpec { id: "completed", aliases: &["done"], label_ja: "完了", label_en: "Completed" },
+    StandardNodeStateSpec { id: "error", aliases: &["invalid", "failed"], label_ja: "エラー", label_en: "Error" },
+    StandardNodeStateSpec { id: "success", aliases: &["valid"], label_ja: "成功", label_en: "Success" },
+    StandardNodeStateSpec { id: "warning", aliases: &[], label_ja: "警告", label_en: "Warning" },
+    StandardNodeStateSpec { id: "empty", aliases: &[], label_ja: "空", label_en: "Empty" },
+    StandardNodeStateSpec { id: "expanded", aliases: &["open"], label_ja: "展開中", label_en: "Expanded" },
+    StandardNodeStateSpec { id: "collapsed", aliases: &["closed"], label_ja: "折りたたみ", label_en: "Collapsed" },
+    StandardNodeStateSpec { id: "editing", aliases: &[], label_ja: "編集中", label_en: "Editing" },
+    StandardNodeStateSpec { id: "readonly", aliases: &["read-only"], label_ja: "読み取り専用", label_en: "Read-only" },
+    StandardNodeStateSpec { id: "playing", aliases: &["running"], label_ja: "再生中", label_en: "Playing" },
+    StandardNodeStateSpec { id: "paused", aliases: &[], label_ja: "一時停止", label_en: "Paused" },
+    StandardNodeStateSpec { id: "muted", aliases: &[], label_ja: "ミュート", label_en: "Muted" },
+    StandardNodeStateSpec { id: "recording", aliases: &[], label_ja: "録音中", label_en: "Recording" },
+    StandardNodeStateSpec { id: "liked", aliases: &[], label_ja: "いいね済", label_en: "Liked" },
+    StandardNodeStateSpec { id: "favorited", aliases: &["starred"], label_ja: "お気に入り", label_en: "Favorited" },
+    StandardNodeStateSpec { id: "bookmarked", aliases: &["saved"], label_ja: "保存済", label_en: "Bookmarked" },
+    StandardNodeStateSpec { id: "subscribed", aliases: &["following"], label_ja: "登録済", label_en: "Subscribed" },
+    StandardNodeStateSpec { id: "pinned", aliases: &[], label_ja: "ピン留め", label_en: "Pinned" },
+    StandardNodeStateSpec { id: "unread", aliases: &[], label_ja: "未読", label_en: "Unread" },
+    StandardNodeStateSpec { id: "read", aliases: &[], label_ja: "既読", label_en: "Read" },
+    StandardNodeStateSpec { id: "archived", aliases: &[], label_ja: "アーカイブ", label_en: "Archived" },
+    StandardNodeStateSpec { id: "locked", aliases: &[], label_ja: "ロック中", label_en: "Locked" },
+    StandardNodeStateSpec { id: "online", aliases: &["connected"], label_ja: "オンライン", label_en: "Online" },
+    StandardNodeStateSpec { id: "offline", aliases: &["disconnected"], label_ja: "オフライン", label_en: "Offline" },
+];
+
+pub fn standard_node_state_ids() -> Vec<&'static str> {
+    STANDARD_NODE_STATES.iter().map(|s| s.id).collect()
+}
+
+pub fn base_node_state_label(locale: UiLocale) -> &'static str {
+    match locale {
+        UiLocale::Ja => "通常",
+        UiLocale::En => "Default",
+    }
+}
+
+pub fn localize_node_state_label(name: &str, locale: UiLocale) -> String {
+    let clean = name
+        .trim()
+        .trim_start_matches(':')
+        .trim_start_matches("state/");
+    let lower = clean.to_ascii_lowercase();
+    if let Some(spec) = STANDARD_NODE_STATES
+        .iter()
+        .find(|s| s.id == lower || s.aliases.iter().any(|&alias| alias == lower))
+    {
+        return match locale {
+            UiLocale::Ja => spec.label_ja.to_string(),
+            UiLocale::En => spec.label_en.to_string(),
+        };
+    }
+    match locale {
+        UiLocale::En if clean.is_ascii() && !clean.is_empty() => {
+            let spaced = clean.replace(['-', '_'], " ");
+            let mut chars = spaced.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+        _ => clean.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewKindSpec {
     pub kind: ViewKind,
     pub tag: &'static str,
@@ -464,7 +560,12 @@ fn screen_reference() -> Value {
             "functions": "[{name, params: [{name, type}], return_type, body}]",
             "actions": "[{name, params?: [{name, type?}], body}]",
             "ticks": "[{every_ms?: number (>0), once_ms?: number (>0), when?: bool_expr, key?: expr, action: string, args?: [expr]}]",
-            "view": "{id?, kind, props?, condition?, for?, children?}"
+            "view": "{id?, kind, props?, states?, condition?, for?, children?}"
+        },
+        "component_states": {
+            "shape": "[{name: string, when: bool_expr, props?: object}]",
+            "naming": "Use lowercase English kebab-case IDs (prefer standard IDs so Studio localizes them automatically).",
+            "standard_ids": standard_node_state_ids()
         },
         "notes": [
             "Screens can declare time-based loops in 'ticks' (on-tick) without needing any capability.",
