@@ -4679,6 +4679,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "refinel-bench"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "refinel-core",
+ "refinel-target-compose",
+ "refinel-target-gtk4",
+ "refinel-target-swiftui",
+ "refinel-target-web",
+ "refinel-target-winui3",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "refinel-cli"
 version = "0.1.0"
 dependencies = [

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/refinel-bench",
     "crates/refinel-core",
     "crates/refinel-server",
     "crates/refinel-studio",

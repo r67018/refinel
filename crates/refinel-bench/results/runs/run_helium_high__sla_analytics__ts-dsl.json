@@ -1,0 +1,59 @@
+{
+  "model_label": "Gemini Helium High",
+  "task_id": "sla_analytics",
+  "mode": "ts_dsl",
+  "transcript_path": "",
+  "attempts": [
+    {
+      "task_id": "sla_analytics",
+      "mode": "ts_dsl",
+      "passed": false,
+      "decode_ok": true,
+      "static_verified": false,
+      "aot_compiled_all_targets": false,
+      "runtime_checks_passed": 0,
+      "failure_stage": "static_verification",
+      "error_message": "[invalid_prop_value] line 78: property ':color' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :color ...) on the same node when the color depends on state",
+      "repair_prompt": "Verification failed at stage `StaticVerification` with the following error(s):\n\n[invalid_prop_value] line 78: property ':color' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :color ...) on the same node when the color depends on state\n\nFix all reported issues while preserving all task requirements. Output ONLY the complete corrected TS-DSL `app ... { ... }` definition with no extra commentary.",
+      "payload_metrics": {
+        "raw_lines": 191,
+        "raw_chars": 7421,
+        "canonical_lines": 144,
+        "canonical_chars": 6825
+      },
+      "compiled_rfl_lines": 91
+    },
+    {
+      "task_id": "sla_analytics",
+      "mode": "ts_dsl",
+      "passed": true,
+      "decode_ok": true,
+      "static_verified": true,
+      "aot_compiled_all_targets": true,
+      "runtime_checks_passed": 8,
+      "failure_stage": null,
+      "error_message": null,
+      "repair_prompt": null,
+      "payload_metrics": {
+        "raw_lines": 195,
+        "raw_chars": 7543,
+        "canonical_lines": 144,
+        "canonical_chars": 6880
+      },
+      "compiled_rfl_lines": 93
+    }
+  ],
+  "model_slug": "helium_high",
+  "stats": {
+    "first_turn_latency_sec": 29.0,
+    "first_turn_output_tokens": 9632,
+    "model_id": "gemini-helium-high",
+    "planner_steps": 4,
+    "pure_generation_sec": 41.0,
+    "total_cache_read_tokens": 49831,
+    "total_input_tokens": 27045,
+    "total_output_tokens": 13484,
+    "total_wall_sec": 65.0,
+    "unauthorized_tool_calls": []
+  }
+}
