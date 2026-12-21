@@ -1344,6 +1344,30 @@ impl StudioClientState {
             for prop in base {
                 out.insert(prop.name.clone(), self.effective_value_for_node(node, prop));
             }
+            if let Some(overrides) = self.remote_preview.node_overrides.get(template_id) {
+                for (k, v) in overrides {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            if template_id != node.id
+                && let Some(overrides) = self.remote_preview.node_overrides.get(&node.id)
+            {
+                for (k, v) in overrides {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(overrides) = self.live_node_overrides.get(template_id) {
+                for (k, v) in overrides {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            if template_id != node.id
+                && let Some(overrides) = self.live_node_overrides.get(&node.id)
+            {
+                for (k, v) in overrides {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
             if let Some(state_name) = state_opt {
                 if let Some(st) = node.states.iter().find(|s| s.name == state_name) {
                     for prop in &st.props {
@@ -1358,49 +1382,53 @@ impl StudioClientState {
                         out.insert(k.clone(), v.clone());
                     }
                 }
-                return out;
             }
+            out
         } else {
             for prop in &node.props {
                 out.insert(prop.name.clone(), self.effective_value_for_node(node, prop));
             }
+            if let Some(overrides) = self.remote_preview.node_overrides.get(template_id) {
+                for (k, v) in overrides {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            if template_id != node.id
+                && let Some(overrides) = self.remote_preview.node_overrides.get(&node.id)
+            {
+                for (k, v) in overrides {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(overrides) = self.live_node_overrides.get(template_id) {
+                for (k, v) in overrides {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            if template_id != node.id
+                && let Some(overrides) = self.live_node_overrides.get(&node.id)
+            {
+                for (k, v) in overrides {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
             for st in &node.states {
-                if st.active
-                    && let Some(overrides) = self
+                if st.active {
+                    for prop in &st.props {
+                        out.insert(prop.name.clone(), self.resolve_token_or_prop_value(prop));
+                    }
+                    if let Some(overrides) = self
                         .live_state_overrides
                         .get(&(template_id.to_string(), st.name.clone()))
-                {
-                    for (k, v) in overrides {
-                        out.insert(k.clone(), v.clone());
+                    {
+                        for (k, v) in overrides {
+                            out.insert(k.clone(), v.clone());
+                        }
                     }
                 }
             }
+            out
         }
-        if let Some(overrides) = self.remote_preview.node_overrides.get(template_id) {
-            for (k, v) in overrides {
-                out.insert(k.clone(), v.clone());
-            }
-        }
-        if template_id != node.id
-            && let Some(overrides) = self.remote_preview.node_overrides.get(&node.id)
-        {
-            for (k, v) in overrides {
-                out.insert(k.clone(), v.clone());
-            }
-        }
-        if let Some(overrides) = self.live_node_overrides.get(template_id) {
-            for (k, v) in overrides {
-                out.insert(k.clone(), v.clone());
-            }
-        }
-        if template_id != node.id
-            && let Some(overrides) = self.live_node_overrides.get(&node.id)
-        {
-            for (k, v) in overrides {
-                out.insert(k.clone(), v.clone());
-            }
-        }
-        out
     }
 
     fn rebuild_style_token_refs(&mut self) {
@@ -4150,5 +4178,89 @@ mod tests {
 
         client.clear_live_node_override(&state_target, "bg");
         assert!(client.live_state_overrides.is_empty());
+    }
+
+    #[test]
+    fn base_live_overrides_propagate_under_previewed_state_without_clobbering_state_props() {
+        let source = r##"(app ChipBaseLayering
+  (tokens
+    (color :bg :light "#0F0F0F" :dark "#0F0F0F"))
+  (component Chip [label :string active :bool]
+    (view
+      (box :id "chip_wrap"
+        (button :id "chip_btn" :label label :bg "#272727" :color "#F1F1F1" :radius 12
+          (when :selected active :bg "#F1F1F1" :color "#1A1A1A")))))
+  (screen Home
+    (state selected :int 0)
+    (view
+      (hstack :id "bar" :bg :color/bg
+        (Chip :id "chip_all" :label "すべて" :active (= selected 0))
+        (Chip :id "chip_music" :label "音楽" :active (= selected 1))))))
+"##;
+        let app = refinel_core::parse_app(source).expect("parse");
+        let runtime = Runtime::new(app).expect("runtime");
+        let snap = runtime.snapshot();
+        let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+        client.apply_server_message(ServerMessage::Snapshot {
+            snapshot: snap,
+            source: source.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+
+        client.selected_node_id = Some("chip_all/chip_btn".to_string());
+        client.set_preview_node_state(
+            Some("chip_all/chip_btn".to_string()),
+            Some("selected".to_string()),
+        );
+
+        // Live-editing inherited base `radius` AND newly added base `border` updates BOTH
+        // `chip_all/chip_btn` (previewing `:selected`) and `chip_music/chip_btn` (`通常`).
+        client.set_live_node_override(
+            "chip_all/chip_btn",
+            "radius",
+            ResolvedPropValue::Number { value: 24.0 },
+        );
+        client.set_live_node_override(
+            "chip_all/chip_btn",
+            "border",
+            ResolvedPropValue::Number { value: 2.0 },
+        );
+        // Live-editing base `bg` must NOT clobber `:selected`'s overridden `#F1F1F1` on `chip_all/chip_btn`.
+        client.set_live_node_override(
+            "chip_all/chip_btn",
+            "bg",
+            ResolvedPropValue::Color {
+                light: "#334155".to_string(),
+                dark: "#334155".to_string(),
+            },
+        );
+
+        let tree = client.snapshot.as_ref().unwrap().tree.clone();
+        let chip_all = tree.find_by_id("chip_all/chip_btn").expect("chip_all/chip_btn");
+        let chip_music = tree
+            .find_by_id("chip_music/chip_btn")
+            .expect("chip_music/chip_btn");
+
+        let all_props = client.effective_props(chip_all);
+        let music_props = client.effective_props(chip_music);
+        assert_eq!(all_props.get("radius"), Some(&ResolvedPropValue::Number { value: 24.0 }));
+        assert_eq!(music_props.get("radius"), Some(&ResolvedPropValue::Number { value: 24.0 }));
+        assert_eq!(all_props.get("border"), Some(&ResolvedPropValue::Number { value: 2.0 }));
+        assert_eq!(music_props.get("border"), Some(&ResolvedPropValue::Number { value: 2.0 }));
+        assert_eq!(
+            all_props.get("bg"),
+            Some(&ResolvedPropValue::Color {
+                light: "#F1F1F1".to_string(),
+                dark: "#F1F1F1".to_string(),
+            })
+        );
+        assert_eq!(
+            music_props.get("bg"),
+            Some(&ResolvedPropValue::Color {
+                light: "#334155".to_string(),
+                dark: "#334155".to_string(),
+            })
+        );
     }
 }

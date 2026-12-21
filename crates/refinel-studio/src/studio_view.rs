@@ -3118,6 +3118,7 @@ impl StudioView {
     fn action_undo(&mut self, _: &StudioUndo, _window: &mut Window, cx: &mut Context<Self>) {
         if self.client.can_undo {
             self.client.cancel_pending_debounced_commits();
+            self.inspector_ui.armed_state_overrides.clear();
             self.backend.send(ClientMessage::Undo);
             cx.notify();
         }
@@ -3126,8 +3127,81 @@ impl StudioView {
     fn action_redo(&mut self, _: &StudioRedo, _window: &mut Window, cx: &mut Context<Self>) {
         if self.client.can_redo {
             self.client.cancel_pending_debounced_commits();
+            self.inspector_ui.armed_state_overrides.clear();
             self.backend.send(ClientMessage::Redo);
             cx.notify();
+        }
+    }
+
+    fn transfer_prop_ui_keys(&mut self, from_id: &str, to_id: &str, prop: &str) {
+        for prefix in ["lit_color", "detach_color"] {
+            let old_key = format!("{prefix}:{from_id}:{prop}");
+            if self.inspector_ui.expanded_color_pickers.remove(&old_key) {
+                let new_key = format!("{prefix}:{to_id}:{prop}");
+                self.inspector_ui.color_last_synced_hex.remove(&old_key);
+                self.inspector_ui.color_last_synced_hex.remove(&new_key);
+                self.inspector_ui.expanded_color_pickers.insert(new_key);
+            }
+        }
+        let old_menu = format!("{from_id}:{prop}");
+        let new_menu = format!("{to_id}:{prop}");
+        if self.inspector_ui.font_menu_open_key.as_deref() == Some(old_menu.as_str()) {
+            self.inspector_ui.font_menu_open_key = Some(new_menu.clone());
+        }
+        if self.inspector_ui.weight_menu_open_key.as_deref() == Some(old_menu.as_str()) {
+            self.inspector_ui.weight_menu_open_key = Some(new_menu.clone());
+        }
+        if self.inspector_ui.icon_menu_open_key.as_deref() == Some(old_menu.as_str()) {
+            self.inspector_ui.icon_menu_open_key = Some(new_menu);
+        }
+        if prop == "style" && self.inspector_ui.style_menu_open_key.as_deref() == Some(from_id) {
+            self.inspector_ui.style_menu_open_key = Some(to_id.to_string());
+        }
+    }
+
+    fn toggle_prop_state_override(
+        &mut self,
+        node_id: &str,
+        state_name: &str,
+        prop: &str,
+        enabled: bool,
+    ) {
+        let edit_id = self.client.resolve_editable_node_id(node_id);
+        let base_node_id = self
+            .client
+            .selected_node()
+            .filter(|n| crate::backend::editable_node_id(n) == edit_id)
+            .map(|n| n.id.clone())
+            .unwrap_or_else(|| edit_id.clone());
+        let state_target = crate::backend::state_target_node_id(&edit_id, state_name);
+        let arm_key = (edit_id, state_name.to_string(), prop.to_string());
+
+        if enabled {
+            self.inspector_ui.armed_state_overrides.insert(arm_key);
+            self.transfer_prop_ui_keys(&base_node_id, &state_target, prop);
+        } else {
+            self.inspector_ui.armed_state_overrides.remove(&arm_key);
+            self.client.clear_live_node_override(&state_target, prop);
+            for prefix in ["num", "str", "hex", "slider", "color", "font_custom"] {
+                self.client
+                    .cancel_debounced_commit(&format!("{prefix}:{state_target}:{prop}"));
+            }
+            let is_persisted = self
+                .client
+                .committed_node_prop(&state_target, prop)
+                .is_some_and(|p| {
+                    !matches!(
+                        &p.provenance,
+                        PropProvenance::Token { category, .. } if category == "style"
+                    )
+                });
+            if is_persisted {
+                self.send_commit_ops(vec![RewriteOp::RemoveNodeProp {
+                    node_id: state_target.clone(),
+                    prop: prop.to_string(),
+                }]);
+            }
+            self.transfer_prop_ui_keys(&state_target, &base_node_id, prop);
         }
     }
 
@@ -3856,6 +3930,15 @@ impl StudioView {
                     }
                     driver.advance();
                 }
+                TestStep::TogglePropStateOverride { prop, enabled } => {
+                    if let Some(node) = self.client.selected_node().cloned()
+                        && let Some(state_name) = self.inspector_ui.active_node_state(&node)
+                    {
+                        let edit_id = crate::backend::editable_node_id(&node).to_string();
+                        self.toggle_prop_state_override(&edit_id, &state_name, &prop, enabled);
+                    }
+                    driver.advance();
+                }
                 TestStep::ToggleStateMenu { open } => {
                     self.inspector_ui.state_menu_open = open;
                     self.inspector_ui
@@ -3873,9 +3956,23 @@ impl StudioView {
                 TestStep::ExpandColorPicker { prop } => {
                     if let Some(raw_node) = self.client.selected_node() {
                         let selected_state = self.inspector_ui.active_node_state(raw_node);
-                        let (node, _) = inspector::resolve_editing_node(
-                            raw_node,
+                        let (base_node, _) = inspector::resolve_editing_node(raw_node, None);
+                        let (state_node, state_overridden) = if selected_state.is_some() {
+                            let (snode, ov) = inspector::resolve_editing_node(
+                                raw_node,
+                                selected_state.as_deref(),
+                            );
+                            (Some(snode), ov)
+                        } else {
+                            (None, None)
+                        };
+                        let (node, _, _) = inspector::resolve_prop_editing_target(
+                            &base_node,
+                            state_node.as_ref(),
+                            state_overridden.as_ref(),
+                            &self.inspector_ui.armed_state_overrides,
                             selected_state.as_deref(),
+                            &prop,
                         );
                         let picker_key = match node.props.iter().find(|p| p.name == prop) {
                             Some(resolved_prop) => match &resolved_prop.provenance {
@@ -4875,6 +4972,7 @@ impl Render for StudioView {
                 Rc::new(move |_w, cx| {
                     vh.update(cx, |this, cx| {
                         this.client.cancel_pending_debounced_commits();
+                        this.inspector_ui.armed_state_overrides.clear();
                         this.backend.send(ClientMessage::Undo);
                         cx.notify();
                     });
@@ -4885,6 +4983,7 @@ impl Render for StudioView {
                 Rc::new(move |_w, cx| {
                     vh.update(cx, |this, cx| {
                         this.client.cancel_pending_debounced_commits();
+                        this.inspector_ui.armed_state_overrides.clear();
                         this.backend.send(ClientMessage::Redo);
                         cx.notify();
                     });
@@ -5109,6 +5208,16 @@ impl Render for StudioView {
                         this.inspector_ui.set_node_state(&edit_id, state_name);
                         this.close_trigger_target_menu(cx);
                         this.sync_preview_node_state();
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_prop_state_override: {
+                let vh = view_handle.clone();
+                Rc::new(move |node_id, state_name, prop, enabled, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
+                        this.toggle_prop_state_override(&node_id, &state_name, &prop, enabled);
                         cx.notify();
                     });
                 })

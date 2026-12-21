@@ -112,6 +112,10 @@ pub enum TestStep {
     ToggleStateMenu {
         open: bool,
     },
+    TogglePropStateOverride {
+        prop: String,
+        enabled: bool,
+    },
     SelectCategory {
         category: String,
     },
@@ -650,6 +654,14 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
             },
             "toggle_state_menu" => TestStep::ToggleStateMenu {
                 open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "toggle_prop_state_override" => TestStep::TogglePropStateOverride {
+                prop: item
+                    .get("prop")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             },
             "select_category" => TestStep::SelectCategory {
                 category: item
