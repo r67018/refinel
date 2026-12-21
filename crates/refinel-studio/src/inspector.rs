@@ -1908,6 +1908,11 @@ fn render_add_state_prop_section(
     let mut col = div().flex().flex_col().w(px(card_outer_w)).gap(px(8.0));
 
     let on_toggle_menu = Rc::clone(&callbacks.on_toggle_state_prop_menu);
+    let label_color = if menu_open {
+        theme.text_primary
+    } else {
+        theme.text_secondary
+    };
     col = col.child(
         div()
             .id(SharedString::from(format!(
@@ -1919,25 +1924,20 @@ fn render_add_state_prop_section(
             .justify_center()
             .gap(px(6.0))
             .w(px(card_outer_w))
-            .h(px(36.0))
-            .rounded(px(12.0))
-            .bg(if menu_open {
-                theme.control_hover
-            } else {
-                theme.control_fill
-            })
-            .hover(|el| el.bg(theme.control_hover))
+            .h(px(32.0))
+            .rounded(px(8.0))
+            .hover(|el| el.bg(theme.control_fill).text_color(theme.text_primary))
+            .text_color(label_color)
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 on_toggle_menu(window, cx);
             })
-            .child(lucide_icon(Icon::Plus, 13.0, theme.text_primary))
+            .child(lucide_icon(Icon::Plus, 13.0, label_color))
             .child(
                 div()
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text_primary)
                     .child("項目を追加"),
             ),
     );
