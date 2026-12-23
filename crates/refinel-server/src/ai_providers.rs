@@ -119,6 +119,8 @@ pub struct ProviderToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -1778,6 +1780,7 @@ fn parse_tool_call_json(raw: &str) -> Option<ProviderToolCall> {
         id: format!("cli-tool-{seq}"),
         name: name.to_string(),
         arguments,
+        extra_content: None,
     })
 }
 
@@ -1981,6 +1984,7 @@ struct OpenAiToolAccEntry {
     raw_args: String,
     emitted: bool,
     edits_scanner: Option<ApplyEditsStreamScanner>,
+    extra_content: Option<Value>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2109,7 +2113,15 @@ where
 
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
     let use_prompt_cache = should_use_anthropic_prompt_cache(base, model);
-    let messages = build_openai_messages_with_cache(system_prompt, conversation, use_prompt_cache);
+    let is_google_openai = base
+        .to_ascii_lowercase()
+        .contains("generativelanguage.googleapis.com");
+    let messages = build_openai_messages_with_options(
+        system_prompt,
+        conversation,
+        use_prompt_cache,
+        is_google_openai,
+    );
     let mut tools = tools;
     if use_prompt_cache
         && let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut)
@@ -2172,6 +2184,7 @@ where
                     id: final_id,
                     name: entry.name.clone(),
                     arguments,
+                    extra_content: entry.extra_content.clone(),
                 }));
             }
             entry.emitted = true;
@@ -2212,7 +2225,24 @@ where
                         raw_args: String::new(),
                         emitted: false,
                         edits_scanner: None,
+                        extra_content: None,
                     });
+                    if let Some(extra) = tc.get("extra_content").filter(|v| !v.is_null()) {
+                        entry.extra_content = Some(extra.clone());
+                    } else if let Some(sig) = tc
+                        .get("thought_signature")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        entry.extra_content = Some(json!({
+                            "google": { "thought_signature": sig }
+                        }));
+                    } else if entry.extra_content.is_none()
+                        && let Some(delta_extra) =
+                            delta.get("extra_content").filter(|v| !v.is_null())
+                    {
+                        entry.extra_content = Some(delta_extra.clone());
+                    }
                     if let Some(id) = tc.get("id").and_then(Value::as_str)
                         && !id.is_empty()
                     {
@@ -2302,6 +2332,7 @@ where
                 id: final_id,
                 name: entry.name,
                 arguments,
+                extra_content: entry.extra_content,
             });
         }
     }
@@ -2449,6 +2480,7 @@ fn extract_http_error_message(body: &str, code: u16) -> String {
     if let Ok(val) = serde_json::from_str::<Value>(body.trim())
         && let Some(msg) = val
             .pointer("/error/message")
+            .or_else(|| val.pointer("/0/error/message"))
             .or_else(|| val.get("message"))
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
@@ -2478,13 +2510,23 @@ fn should_use_anthropic_prompt_cache(base_url: &str, model: &str) -> bool {
 
 #[cfg(test)]
 fn build_openai_messages(system_prompt: &str, conversation: &[ConversationItem]) -> Vec<Value> {
-    build_openai_messages_with_cache(system_prompt, conversation, false)
+    build_openai_messages_with_options(system_prompt, conversation, false, false)
 }
 
+#[cfg(test)]
 fn build_openai_messages_with_cache(
     system_prompt: &str,
     conversation: &[ConversationItem],
     use_prompt_cache: bool,
+) -> Vec<Value> {
+    build_openai_messages_with_options(system_prompt, conversation, use_prompt_cache, false)
+}
+
+fn build_openai_messages_with_options(
+    system_prompt: &str,
+    conversation: &[ConversationItem],
+    use_prompt_cache: bool,
+    is_google_openai: bool,
 ) -> Vec<Value> {
     let mut compacted = conversation.to_vec();
     compact_stale_document_results(&mut compacted);
@@ -2510,17 +2552,36 @@ fn build_openai_messages_with_cache(
                 if tool_calls.is_empty() {
                     out.push(json!({ "role": "assistant", "content": text }));
                 } else {
+                    let any_has_extra = tool_calls.iter().any(|tc| tc.extra_content.is_some());
                     let calls: Vec<Value> = tool_calls
                         .iter()
-                        .map(|tc| {
-                            json!({
-                                "id": tc.id,
-                                "type": "function",
-                                "function": {
+                        .enumerate()
+                        .map(|(idx, tc)| {
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("id".to_string(), json!(tc.id));
+                            obj.insert("type".to_string(), json!("function"));
+                            obj.insert(
+                                "function".to_string(),
+                                json!({
                                     "name": tc.name,
                                     "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into())
-                                }
-                            })
+                                }),
+                            );
+                            if let Some(extra) = &tc.extra_content {
+                                obj.insert("extra_content".to_string(), extra.clone());
+                            } else if is_google_openai && !any_has_extra && idx == 0 {
+                                // Migrated/cross-provider tool calls lack a Gemini thought_signature;
+                                // supply Google's documented fallback sentinel so multi-turn replay succeeds.
+                                obj.insert(
+                                    "extra_content".to_string(),
+                                    json!({
+                                        "google": {
+                                            "thought_signature": "skip_thought_signature_validator"
+                                        }
+                                    }),
+                                );
+                            }
+                            Value::Object(obj)
                         })
                         .collect();
                     out.push(json!({
@@ -2684,6 +2745,7 @@ mod tests {
                 id: id.to_string(),
                 name: name.to_string(),
                 arguments: json!({}),
+                extra_content: None,
             }],
         }
     }
@@ -2982,11 +3044,13 @@ mod tests {
                         id: "call-a".to_string(),
                         name: "verify".to_string(),
                         arguments: json!({}),
+                        extra_content: None,
                     },
                     ProviderToolCall {
                         id: "call-b".to_string(),
                         name: "verify".to_string(),
                         arguments: json!({}),
+                        extra_content: None,
                     },
                 ],
             },
@@ -3265,6 +3329,7 @@ mod tests {
                     id: "call-big".to_string(),
                     name: "replace_screen".to_string(),
                     arguments: big_arguments,
+                    extra_content: None,
                 }],
             },
             ConversationItem::ToolResults(vec![ToolResultItem {
@@ -3314,6 +3379,7 @@ mod tests {
                     id: "call-doc".to_string(),
                     name: "get_document".to_string(),
                     arguments: json!({}),
+                    extra_content: None,
                 }],
             },
             ConversationItem::ToolResults(vec![ToolResultItem {
@@ -3444,5 +3510,44 @@ mod tests {
             json!({ "type": "ephemeral" })
         );
         assert_eq!(msgs[3]["content"], json!("次の変更"));
+    }
+
+    #[test]
+    fn openai_messages_preserve_gemini_thought_signature_and_fallback_when_missing() {
+        let sig = json!({ "google": { "thought_signature": "sig-abc-123" } });
+        let history = vec![
+            user_item("画面を作成して"),
+            ConversationItem::Assistant {
+                text: String::new(),
+                tool_calls: vec![ProviderToolCall {
+                    id: "call-1".to_string(),
+                    name: "apply_edits".to_string(),
+                    arguments: json!({ "edits": [] }),
+                    extra_content: Some(sig.clone()),
+                }],
+            },
+            result_item("call-1", "apply_edits"),
+        ];
+        let msgs = build_openai_messages_with_options("sys", &history, false, true);
+        assert_eq!(msgs[2]["tool_calls"][0]["extra_content"], sig);
+
+        let migrated = vec![
+            user_item("画面を作成して"),
+            call_item("call-old", "update_node"),
+            result_item("call-old", "update_node"),
+        ];
+        let google_msgs = build_openai_messages_with_options("sys", &migrated, false, true);
+        assert_eq!(
+            google_msgs[2]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            json!("skip_thought_signature_validator")
+        );
+        let openai_msgs = build_openai_messages_with_options("sys", &migrated, false, false);
+        assert!(openai_msgs[2]["tool_calls"][0].get("extra_content").is_none());
+
+        let array_err = r#"[{"error":{"code":400,"message":"Function call is missing a thought_signature"}}]"#;
+        assert_eq!(
+            extract_http_error_message(array_err, 400),
+            "HTTP 400 Function call is missing a thought_signature"
+        );
     }
 }
