@@ -277,16 +277,27 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "update_node",
-            "description": "Update a node property, token definition, stack axis, or node position, or remove a property.",
+            "description": "Update one or more node properties (use 'prop'+'value' or 'props' map), token definition, stack axis, or node position, or remove a property.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "string" },
-                    "prop": { "type": "string", "description": "Property name." },
-                    "value": { "description": "JSON literal, ':keyword/:token/:icon/:style' string, {action,args}, {bind}, or expression object." },
+                    "prop": { "type": "string", "description": "Single property name." },
+                    "value": {
+                        "type": ["string", "number", "boolean", "object"],
+                        "description": "JSON literal (numbers for size/radius/padding/gap/width/height/shadow), ':keyword/:token/:icon/:style' string, {action,args}, {bind}, or expression object."
+                    },
+                    "props": {
+                        "type": "object",
+                        "additionalProperties": true,
+                        "description": "Map of multiple property updates for node_id in one call (use null value to remove a property)."
+                    },
                     "token_ref": { "type": "string", "description": "Token ref like ':color/primary'; with node_id+prop binds it, without updates definition." },
                     "icon_ref": { "type": "string", "description": "Icon ref like ':icon/copy'." },
-                    "toggle_stack_axis": { "type": "boolean" },
+                    "toggle_stack_axis": {
+                        "type": "boolean",
+                        "description": "Set true on a vstack or hstack node_id to toggle vertical/horizontal layout."
+                    },
                     "move_node": {
                         "type": "object",
                         "properties": {
@@ -1327,6 +1338,34 @@ pub(crate) fn parse_update_node_ops(arguments: &Value) -> Result<Vec<RewriteOp>,
         }]);
     }
 
+    if let (Some(node_id), Some(props_obj)) = (
+        node_id.as_ref(),
+        arguments.get("props").and_then(Value::as_object),
+    ) {
+        if props_obj.is_empty() {
+            return Err("update_node 'props' object must not be empty".to_string());
+        }
+        let mut ops = Vec::with_capacity(props_obj.len());
+        for (raw_prop, val) in props_obj {
+            let prop_name = raw_prop.trim_start_matches(':').to_string();
+            if prop_name.is_empty() {
+                continue;
+            }
+            if val.is_null() {
+                ops.push(RewriteOp::RemoveNodeProp {
+                    node_id: node_id.clone(),
+                    prop: prop_name,
+                });
+            } else {
+                ops.push(parse_node_prop_value(node_id.clone(), prop_name, val)?);
+            }
+        }
+        if ops.is_empty() {
+            return Err("update_node 'props' object contained no valid property names".to_string());
+        }
+        return Ok(ops);
+    }
+
     if let (Some(node_id), Some(prop)) = (node_id, prop) {
         if arguments.get("remove").and_then(Value::as_bool) == Some(true) {
             return Ok(vec![RewriteOp::RemoveNodeProp { node_id, prop }]);
@@ -1506,6 +1545,22 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
                     prop,
                     value: LiteralValue::Keyword(s.clone()),
                 })
+            } else if is_numeric_prop(&prop)
+                && let Some(num_lit) = parse_numeric_literal_string(s)
+            {
+                Ok(RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop,
+                    value: num_lit,
+                })
+            } else if prop == "clip"
+                && let Some(b) = parse_bool_literal_string(s)
+            {
+                Ok(RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop,
+                    value: LiteralValue::Bool(b),
+                })
             } else {
                 Ok(RewriteOp::SetNodePropLiteral {
                     node_id,
@@ -1515,6 +1570,46 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
             }
         }
         _ => Err(format!("unsupported property value: {val}")),
+    }
+}
+
+fn is_numeric_prop(prop: &str) -> bool {
+    matches!(
+        prop,
+        "size"
+            | "radius"
+            | "padding"
+            | "margin"
+            | "gap"
+            | "width"
+            | "height"
+            | "border"
+            | "shadow"
+            | "offset-x"
+            | "offset-y"
+            | "duration"
+            | "delay"
+    )
+}
+
+fn parse_numeric_literal_string(raw: &str) -> Option<LiteralValue> {
+    let trimmed = raw.trim();
+    if let Ok(i) = trimmed.parse::<i64>() {
+        return Some(LiteralValue::Int(i));
+    }
+    if let Ok(f) = trimmed.parse::<f64>()
+        && f.is_finite()
+    {
+        return Some(LiteralValue::Float(f));
+    }
+    None
+}
+
+fn parse_bool_literal_string(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
     }
 }
 

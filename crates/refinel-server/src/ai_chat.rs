@@ -1,8 +1,9 @@
 use crate::ai_config::{AiBackendKind, AiConfig, AvailableModel, SecretUpdate};
 use crate::ai_providers::{
-    AiEditScope, CancelHandle, ConversationItem, PromptContext, ProviderError, ToolResultItem,
-    build_system_prompt, fetch_available_models_with_secrets, is_known_refinel_tool,
-    run_provider_turn, sanitize_conversation_history, trim_conversation_history,
+    AiEditScope, CancelHandle, ConversationItem, PromptContext, ProviderError, ProviderToolCall,
+    ToolResultItem, build_system_prompt, fetch_available_models_with_secrets,
+    is_known_refinel_tool, run_provider_turn, sanitize_conversation_history,
+    trim_conversation_history,
 };
 use crate::protocol::{SelectionState, VariantProposalInput};
 use crate::session::{DEFAULT_DRAG_LOCK_TIMEOUT, DevSession, SourceResponse};
@@ -22,7 +23,6 @@ use tracing::warn;
 
 const MAX_AGENT_TURNS: usize = 8;
 const MAX_EDIT_REPAIR_TURNS: usize = 4;
-const MAX_REFINEMENT_ROUNDS: usize = 1;
 const MAX_CONVERSATION_ITEMS: usize = 28;
 const MAX_VERIFY_ONLY_TURNS: usize = 4;
 const VERIFY_SCREEN_GUIDANCE: &str = "同じ検証をこれ以上繰り返しても画面は変わりません。検証結果を確認して update_node や insert_node、replace_node、replace_screen で変更を適用してください。";
@@ -92,6 +92,7 @@ struct ChatRuntimeState {
     streaming_text: String,
     active_tools: Vec<ToolExecutionRecord>,
     active_cancel: Option<CancelHandle>,
+    active_request_seq: u64,
 }
 
 impl ChatRuntimeState {
@@ -115,6 +116,7 @@ struct NodeAiRuntimeState {
     last_reply: Option<String>,
     last_error: Option<String>,
     active_cancel: Option<CancelHandle>,
+    active_request_seq: u64,
 }
 
 impl NodeAiRuntimeState {
@@ -286,6 +288,7 @@ impl AiChatEngine {
             streaming_text: String::new(),
             active_tools: Vec::new(),
             active_cancel: None,
+            active_request_seq: 0,
         };
         let (tx, _) = watch::channel(initial.snapshot());
         let initial_node = NodeAiRuntimeState::default();
@@ -513,24 +516,31 @@ impl AiChatEngine {
         let _ = self.node_state_tx.send(snap);
     }
 
-    fn finish_node_ai(
+    fn finish_node_ai_for_request(
         &self,
+        req_seq: u64,
         node_id: String,
         reply: Option<String>,
         error: Option<String>,
     ) -> NodeAiSnapshot {
-        let snapshot = {
+        let (should_send, snapshot) = {
             let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.node_id = Some(node_id);
-            st.busy = false;
-            st.streaming_text.clear();
-            st.active_tools.clear();
-            st.last_reply = reply.map(|r| sanitize_reply(&r));
-            st.last_error = error.map(|e| sanitize_reply(&e));
-            st.active_cancel = None;
-            st.snapshot()
+            if st.active_request_seq != req_seq {
+                (false, st.snapshot())
+            } else {
+                st.node_id = Some(node_id);
+                st.busy = false;
+                st.streaming_text.clear();
+                st.active_tools.clear();
+                st.last_reply = reply.map(|r| sanitize_reply(&r));
+                st.last_error = error.map(|e| sanitize_reply(&e));
+                st.active_cancel = None;
+                (true, st.snapshot())
+            }
         };
-        let _ = self.node_state_tx.send(snapshot.clone());
+        if should_send {
+            let _ = self.node_state_tx.send(snapshot.clone());
+        }
         snapshot
     }
 
@@ -551,6 +561,7 @@ impl AiChatEngine {
         let (cancel, snapshot) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let cancel = st.active_cancel.take();
+            st.active_request_seq = st.active_request_seq.wrapping_add(1);
             st.history.clear();
             st.conversation.clear();
             st.cli_session_id = None;
@@ -588,8 +599,9 @@ impl AiChatEngine {
         let _ = self.state_tx.send(snap);
     }
 
-    fn push_message(
+    fn push_message_for_request(
         &self,
+        req_seq: u64,
         role: ChatRole,
         content: String,
         tool_summary: Option<String>,
@@ -604,8 +616,11 @@ impl AiChatEngine {
             tool_summary,
             tool_calls,
         };
-        let snapshot = {
+        let (should_publish, snapshot) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.active_request_seq != req_seq {
+                return msg;
+            }
             st.history.push(msg.clone());
             // A completed assistant turn should not leave its streamed text in the live card.
             st.streaming_text.clear();
@@ -614,10 +629,12 @@ impl AiChatEngine {
                 st.active_tools.clear();
                 st.active_cancel = None;
             }
-            st.snapshot()
+            (true, st.snapshot())
         };
-        let _ = self.state_tx.send(snapshot);
-        self.persist_chat_history();
+        if should_publish {
+            let _ = self.state_tx.send(snapshot);
+            self.persist_chat_history();
+        }
         msg
     }
 
@@ -625,7 +642,7 @@ impl AiChatEngine {
         let trimmed = prompt.trim();
         let cancel = CancelHandle::new();
 
-        {
+        let req_seq = {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let user_msg = ChatMessage {
                 id,
@@ -638,16 +655,20 @@ impl AiChatEngine {
             if let Some(prev) = st.active_cancel.take() {
                 prev.cancel();
             }
+            st.active_request_seq = st.active_request_seq.wrapping_add(1);
+            let seq = st.active_request_seq;
             st.history.push(user_msg);
             st.busy = true;
             st.streaming_text.clear();
             st.active_tools.clear();
             st.active_cancel = Some(cancel.clone());
-        }
+            seq
+        };
         self.publish_snapshot();
 
         if trimmed.is_empty() {
-            return self.push_message(
+            return self.push_message_for_request(
+                req_seq,
                 ChatRole::Assistant,
                 "変更内容を入力してください。".to_string(),
                 None,
@@ -659,7 +680,8 @@ impl AiChatEngine {
         let lock_released = tokio::select! {
             biased;
             _ = cancel.wait_cancelled() => {
-                return self.push_message(
+                return self.push_message_for_request(
+                    req_seq,
                     ChatRole::Assistant,
                     "生成を中断しました。".to_string(),
                     None,
@@ -670,7 +692,8 @@ impl AiChatEngine {
             ok = self.session.wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT) => ok,
         };
         if !lock_released {
-            return self.push_message(
+            return self.push_message_for_request(
+                req_seq,
                 ChatRole::Assistant,
                 "ドラッグ操作の完了待機が時間切れになりました。操作後に再度お試しください。"
                     .to_string(),
@@ -682,7 +705,32 @@ impl AiChatEngine {
 
         let cfg = self.config();
         if !is_ai_offline() && cfg.is_active_backend_configured() {
-            return self.run_live_ai_agent(&cfg, trimmed, &cancel).await;
+            if let Some((visible_reply, history_note, tools)) =
+                self.try_fast_local_screen_edit(trimmed).await
+            {
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.active_request_seq == req_seq {
+                        st.conversation
+                            .push(ConversationItem::User(trimmed.to_string()));
+                        st.conversation.push(ConversationItem::Assistant {
+                            text: history_note,
+                            tool_calls: Vec::new(),
+                        });
+                        trim_conversation_history(&mut st.conversation, MAX_CONVERSATION_ITEMS);
+                    }
+                }
+                let summary = summarize_tool_records(&tools);
+                return self.push_message_for_request(
+                    req_seq,
+                    ChatRole::Assistant,
+                    sanitize_reply(&visible_reply),
+                    summary,
+                    tools,
+                    true,
+                );
+            }
+            return self.run_live_ai_agent(req_seq, &cfg, trimmed, &cancel).await;
         }
 
         let selection = self.session.get_selection().await;
@@ -711,7 +759,8 @@ impl AiChatEngine {
                 }]
             })
             .unwrap_or_default();
-        self.push_message(
+        self.push_message_for_request(
+            req_seq,
             ChatRole::Assistant,
             sanitize_reply(&reply),
             summary,
@@ -722,10 +771,14 @@ impl AiChatEngine {
 
     async fn run_live_ai_agent(
         &self,
+        req_seq: u64,
         cfg: &AiConfig,
         user_prompt: &str,
         cancel: &CancelHandle,
     ) -> ChatMessage {
+        let scope = AiEditScope::Screen;
+        let inline_context = build_inline_context(&self.session, &scope).await;
+        let enriched_user_prompt = format!("{user_prompt}\n\n[現在の画面情報]\n{inline_context}");
         let mut conversation = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.conversation
@@ -733,6 +786,12 @@ impl AiChatEngine {
             st.conversation.clone()
         };
         sanitize_conversation_history(&mut conversation);
+        let user_msg_idx = conversation
+            .iter()
+            .rposition(|item| matches!(item, ConversationItem::User(_)));
+        if let Some(idx) = user_msg_idx {
+            conversation[idx] = ConversationItem::User(enriched_user_prompt);
+        }
         let explicit_verify_request = {
             let normalized = normalize_prompt(user_prompt);
             let lower = normalized.to_ascii_lowercase();
@@ -746,7 +805,6 @@ impl AiChatEngine {
                 .clone()
         };
         let cli_tool_protocol = cfg.backend == AiBackendKind::CustomCli;
-        let scope = AiEditScope::Screen;
         let undo_group_id = Some(self.session.next_undo_group_id());
 
         let mut executed_tools: Vec<ToolExecutionRecord> = Vec::new();
@@ -755,11 +813,10 @@ impl AiChatEngine {
         let mut edited_since_last_verify = false;
         let mut applied_edit = false;
         let mut proposed_variants = false;
+        let mut had_tool_error = false;
         let mut verify_only_turns = 0usize;
         let mut last_verify_signature: Option<String> = None;
-        let mut turn_limit = MAX_AGENT_TURNS + MAX_REFINEMENT_ROUNDS + 1;
-        let mut polish_requested = prompt_requests_design_polish(user_prompt);
-        let mut refinements_done = 0usize;
+        let mut turn_limit = MAX_AGENT_TURNS + 1;
 
         for turn in 0..(MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS) {
             if turn >= turn_limit {
@@ -772,6 +829,8 @@ impl AiChatEngine {
 
             let prompt_ctx = PromptContext { scope: &scope };
             let system_prompt = build_system_prompt(&prompt_ctx, cli_tool_protocol);
+            let turn_cfg =
+                effective_config_for_turn(cfg, user_prompt, &scope, turn, had_tool_error);
 
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -792,8 +851,15 @@ impl AiChatEngine {
                 let _ = self.state_tx.send(snap);
             };
 
-            let turn_res = run_provider_turn(
-                cfg,
+            let (tool_tx, mut tool_rx) =
+                tokio::sync::mpsc::unbounded_channel::<ProviderToolCall>();
+            let mut streamed_results: std::collections::HashMap<String, ToolResultItem> =
+                std::collections::HashMap::new();
+            let mut turn_had_edit_attempt = false;
+            let mut turn_had_verify = false;
+
+            let provider_fut = run_provider_turn(
+                &turn_cfg,
                 self.secret_store.as_ref(),
                 &scope,
                 &system_prompt,
@@ -801,8 +867,45 @@ impl AiChatEngine {
                 cli_session_id.as_deref(),
                 cancel,
                 &mut on_delta,
-            )
-            .await;
+                Some(tool_tx),
+            );
+            let stream_exec_fut = async {
+                while let Some(call) = tool_rx.recv().await {
+                    if cancel.is_cancelled() {
+                        was_cancelled = true;
+                        break;
+                    }
+                    if streamed_results.contains_key(&call.id) {
+                        continue;
+                    }
+                    if let Some(res) = self
+                        .execute_screen_tool_call(
+                            &call,
+                            undo_group_id,
+                            explicit_verify_request,
+                            cancel,
+                            &mut executed_tools,
+                            &mut applied_edit,
+                            &mut edited_since_last_verify,
+                            &mut proposed_variants,
+                            &mut verify_only_turns,
+                            &mut last_verify_signature,
+                            &mut turn_limit,
+                            &mut turn_had_edit_attempt,
+                            &mut turn_had_verify,
+                            &mut had_tool_error,
+                            &mut was_cancelled,
+                        )
+                        .await
+                    {
+                        streamed_results.insert(call.id.clone(), res);
+                    }
+                    if was_cancelled {
+                        break;
+                    }
+                }
+            };
+            let (turn_res, ()) = tokio::join!(provider_fut, stream_exec_fut);
 
             let turn_out = match turn_res {
                 Ok(out) => out,
@@ -822,7 +925,8 @@ impl AiChatEngine {
                         sanitize_reply(&format!("{}\n{}", partial.trim(), err_msg))
                     };
                     let summary = summarize_tool_records(&executed_tools);
-                    return self.push_message(
+                    return self.push_message_for_request(
+                        req_seq,
                         ChatRole::Assistant,
                         content,
                         summary,
@@ -851,6 +955,7 @@ impl AiChatEngine {
                 {
                     edited_since_last_verify = false;
                     if !report.valid {
+                        had_tool_error = true;
                         let diag_json = serde_json::to_string(&report)
                             .unwrap_or_else(|_| "verify failed".into());
                         let rec = ToolExecutionRecord {
@@ -866,7 +971,8 @@ impl AiChatEngine {
                         }
                         self.publish_snapshot();
                         if !turn_text.is_empty() {
-                            self.push_message(
+                            self.push_message_for_request(
+                                req_seq,
                                 ChatRole::Assistant,
                                 sanitize_reply(&turn_text),
                                 None,
@@ -880,25 +986,23 @@ impl AiChatEngine {
                         continue;
                     }
                 }
-                if applied_edit
-                    && polish_requested
-                    && refinements_done < MAX_REFINEMENT_ROUNDS
-                    && turn + 1 < turn_limit
-                {
-                    refinements_done += 1;
-                    final_reply.clear();
-                    conversation.push(ConversationItem::User(build_refinement_prompt(&scope)));
-                    continue;
-                }
                 if !turn_text.is_empty() {
                     final_reply = turn_text;
                 }
                 break;
             }
 
-            // Keep intermediate commentary from multi-turn tool use in the visible chat log.
-            if !turn_text.is_empty() {
-                self.push_message(
+            let turn_is_pure_edit = !turn_out.tool_calls.is_empty()
+                && turn_out
+                    .tool_calls
+                    .iter()
+                    .all(|call| is_mutating_tool(&call.name) || call.name == "propose_variants");
+
+            // Keep intermediate commentary from multi-turn tool use in the visible chat log,
+            // except when this turn only performs edits and may finish immediately.
+            if !turn_text.is_empty() && !turn_is_pure_edit {
+                self.push_message_for_request(
+                    req_seq,
                     ChatRole::Assistant,
                     sanitize_reply(&turn_text),
                     None,
@@ -914,186 +1018,39 @@ impl AiChatEngine {
 
             let mut tool_results: Vec<ToolResultItem> =
                 Vec::with_capacity(turn_out.tool_calls.len());
-            let mut turn_had_edit_attempt = false;
-            let mut turn_had_verify = false;
             for call in &turn_out.tool_calls {
+                if let Some(existing) = streamed_results.remove(&call.id) {
+                    tool_results.push(existing);
+                    continue;
+                }
                 if cancel.is_cancelled() {
                     was_cancelled = true;
                     break;
                 }
-                if is_mutating_tool(&call.name) || call.name == "propose_variants" {
-                    turn_had_edit_attempt = true;
-                }
-                if call.name == "verify" {
-                    turn_had_verify = true;
-                }
-                if !is_known_refinel_tool(&call.name) {
-                    let err_json = json!({ "error": format!("未対応のツールです: {}", call.name) })
-                        .to_string();
-                    tool_results.push(ToolResultItem {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        output_json: err_json,
-                        is_error: true,
-                    });
-                    continue;
-                }
-                if call.name == "verify"
-                    && verify_probe_blocked(
-                        explicit_verify_request,
-                        verify_only_turns,
-                        last_verify_signature.as_deref(),
-                        &call.arguments,
-                    )
-                {
-                    tool_results.push(ToolResultItem {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        output_json: json!({ "error": VERIFY_SCREEN_GUIDANCE }).to_string(),
-                        is_error: true,
-                    });
-                    continue;
-                }
-
-                let record_id = if call.name == "verify"
-                    && let Some(last) = executed_tools.last_mut()
-                    && last.name == "verify"
-                    && last.status == ToolRunStatus::Success
-                {
-                    last.status = ToolRunStatus::Running;
-                    let id = last.id.clone();
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(active) = st.active_tools.iter_mut().find(|item| item.id == id) {
-                        active.status = ToolRunStatus::Running;
-                    }
-                    id
-                } else {
-                    let detail = format_tool_detail(&call.name, &call.arguments);
-                    let rec = ToolExecutionRecord {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        detail,
-                        status: ToolRunStatus::Running,
-                    };
-                    executed_tools.push(rec.clone());
-                    {
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.active_tools.push(rec);
-                    }
-                    call.id.clone()
-                };
-                self.publish_snapshot();
-
-                if is_mutating_tool(&call.name) {
-                    let unlocked = tokio::select! {
-                        biased;
-                        _ = cancel.wait_cancelled() => {
-                            was_cancelled = true;
-                            false
-                        }
-                        ok = self.session.wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT) => ok,
-                    };
-                    if was_cancelled {
-                        break;
-                    }
-                    if !unlocked {
-                        let err_msg = "ドラッグ操作中のため編集を待機できませんでした".to_string();
-                        turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
-                        update_tool_status(
-                            &mut executed_tools,
-                            &self.state,
-                            &record_id,
-                            ToolRunStatus::Error,
-                        );
-                        self.publish_snapshot();
-                        tool_results.push(ToolResultItem {
-                            tool_call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            output_json: json!({
-                                "error": err_msg,
-                                "hint": REPAIR_SCREEN_GUIDANCE
-                            })
-                            .to_string(),
-                            is_error: true,
-                        });
-                        continue;
-                    }
-                }
-
-                match self
-                    .session
-                    .call_tool_direct_in_undo_group(
-                        &call.name,
-                        call.arguments.clone(),
+                if let Some(res) = self
+                    .execute_screen_tool_call(
+                        call,
                         undo_group_id,
+                        explicit_verify_request,
+                        cancel,
+                        &mut executed_tools,
+                        &mut applied_edit,
+                        &mut edited_since_last_verify,
+                        &mut proposed_variants,
+                        &mut verify_only_turns,
+                        &mut last_verify_signature,
+                        &mut turn_limit,
+                        &mut turn_had_edit_attempt,
+                        &mut turn_had_verify,
+                        &mut had_tool_error,
+                        &mut was_cancelled,
                     )
                     .await
                 {
-                    Ok(val) => {
-                        if call.name == "verify" {
-                            last_verify_signature = Some(verify_call_signature(&call.arguments));
-                        }
-                        if is_mutating_tool(&call.name) {
-                            applied_edit = true;
-                            edited_since_last_verify = true;
-                            verify_only_turns = 0;
-                            last_verify_signature = None;
-                            if call.name == "replace_screen"
-                                || (call.name == "apply_edits"
-                                    && batch_contains_edit(&call.arguments, "replace_screen"))
-                            {
-                                polish_requested = true;
-                            }
-                        } else if call.name == "verify" && call.arguments.get("source").is_none() {
-                            edited_since_last_verify = false;
-                        }
-                        if call.name == "propose_variants" {
-                            proposed_variants = true;
-                        }
-                        update_tool_status(
-                            &mut executed_tools,
-                            &self.state,
-                            &record_id,
-                            ToolRunStatus::Success,
-                        );
-                        self.publish_snapshot();
-                        let output_json =
-                            serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
-                        tool_results.push(ToolResultItem {
-                            tool_call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            output_json,
-                            is_error: false,
-                        });
-                    }
-                    Err(err_msg) => {
-                        if call.name == "verify" {
-                            last_verify_signature = Some(verify_call_signature(&call.arguments));
-                        }
-                        if is_mutating_tool(&call.name) || call.name == "propose_variants" {
-                            turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
-                        }
-                        update_tool_status(
-                            &mut executed_tools,
-                            &self.state,
-                            &record_id,
-                            ToolRunStatus::Error,
-                        );
-                        self.publish_snapshot();
-                        let output_json = if is_mutating_tool(&call.name)
-                            || call.name == "propose_variants"
-                        {
-                            json!({ "error": err_msg, "hint": REPAIR_SCREEN_GUIDANCE }).to_string()
-                        } else {
-                            json!({ "error": err_msg }).to_string()
-                        };
-                        tool_results.push(ToolResultItem {
-                            tool_call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            output_json,
-                            is_error: true,
-                        });
-                    }
+                    tool_results.push(res);
+                }
+                if was_cancelled {
+                    break;
                 }
             }
 
@@ -1106,15 +1063,51 @@ impl AiChatEngine {
             } else if turn_had_verify {
                 verify_only_turns += 1;
             }
+            let all_succeeded = !tool_results.is_empty() && tool_results.iter().all(|r| !r.is_error);
             conversation.push(ConversationItem::ToolResults(tool_results));
+
+            if turn_is_pure_edit && all_succeeded {
+                let immediate_reply = if !turn_text.is_empty() {
+                    turn_text
+                } else {
+                    build_instant_edit_reply(&executed_tools, proposed_variants)
+                };
+                final_reply = immediate_reply.clone();
+                conversation.push(ConversationItem::Assistant {
+                    text: immediate_reply,
+                    tool_calls: Vec::new(),
+                });
+                break;
+            }
+            if !turn_text.is_empty() && turn_is_pure_edit {
+                self.push_message_for_request(
+                    req_seq,
+                    ChatRole::Assistant,
+                    sanitize_reply(&turn_text),
+                    None,
+                    Vec::new(),
+                    false,
+                );
+            }
+        }
+
+        // Strip transient inline screen snapshot before persisting conversation history so
+        // subsequent turns never accumulate stale snapshots.
+        if let Some(idx) = user_msg_idx
+            && idx < conversation.len()
+            && matches!(conversation[idx], ConversationItem::User(_))
+        {
+            conversation[idx] = ConversationItem::User(user_prompt.to_string());
         }
 
         // Persist updated conversation history for multi-turn session continuity.
         let partial_stream = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            trim_conversation_history(&mut conversation, MAX_CONVERSATION_ITEMS);
-            st.conversation = conversation;
-            st.cli_session_id = cli_session_id;
+            if st.active_request_seq == req_seq {
+                trim_conversation_history(&mut conversation, MAX_CONVERSATION_ITEMS);
+                st.conversation = conversation;
+                st.cli_session_id = cli_session_id;
+            }
             st.streaming_text.clone()
         };
 
@@ -1133,11 +1126,7 @@ impl AiChatEngine {
         } else if !final_reply.trim().is_empty() {
             sanitize_reply(&final_reply)
         } else if applied_edit {
-            if refinements_done > 0 {
-                "変更を適用し、細部まで調整しました。".to_string()
-            } else {
-                "変更を適用しました。".to_string()
-            }
+            "変更を適用しました。".to_string()
         } else if proposed_variants {
             "比較案を提示しました。".to_string()
         } else if summary.is_some() {
@@ -1146,7 +1135,14 @@ impl AiChatEngine {
             "応答が空でした。設定を確認して再度お試しください。".to_string()
         };
 
-        self.push_message(ChatRole::Assistant, content, summary, executed_tools, true)
+        self.push_message_for_request(
+            req_seq,
+            ChatRole::Assistant,
+            content,
+            summary,
+            executed_tools,
+            true,
+        )
     }
 
     /// Runs a strictly component-scoped AI edit targeting ONLY `node_id` without modifying the
@@ -1156,11 +1152,13 @@ impl AiChatEngine {
         let trimmed = prompt.trim();
         let cancel = CancelHandle::new();
 
-        {
+        let req_seq = {
             let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(prev) = st.active_cancel.take() {
                 prev.cancel();
             }
+            st.active_request_seq = st.active_request_seq.wrapping_add(1);
+            let seq = st.active_request_seq;
             st.node_id = Some(target_id.clone());
             st.busy = true;
             st.streaming_text.clear();
@@ -1168,18 +1166,21 @@ impl AiChatEngine {
             st.last_reply = None;
             st.last_error = None;
             st.active_cancel = Some(cancel.clone());
-        }
+            seq
+        };
         self.publish_node_snapshot();
 
         if target_id.is_empty() {
-            return self.finish_node_ai(
+            return self.finish_node_ai_for_request(
+                req_seq,
                 target_id,
                 None,
                 Some("調整対象の要素を選択してください。".to_string()),
             );
         }
         if trimmed.is_empty() {
-            return self.finish_node_ai(
+            return self.finish_node_ai_for_request(
+                req_seq,
                 target_id,
                 None,
                 Some("調整内容を入力してください。".to_string()),
@@ -1189,7 +1190,8 @@ impl AiChatEngine {
         let lock_released = tokio::select! {
             biased;
             _ = cancel.wait_cancelled() => {
-                return self.finish_node_ai(
+                return self.finish_node_ai_for_request(
+                    req_seq,
                     target_id,
                     Some("調整を中断しました。".to_string()),
                     None,
@@ -1198,7 +1200,8 @@ impl AiChatEngine {
             ok = self.session.wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT) => ok,
         };
         if !lock_released {
-            return self.finish_node_ai(
+            return self.finish_node_ai_for_request(
+                req_seq,
                 target_id,
                 None,
                 Some(
@@ -1210,8 +1213,11 @@ impl AiChatEngine {
 
         let cfg = self.config();
         if !is_ai_offline() && cfg.is_active_backend_configured() {
+            if let Some(reply) = self.try_fast_local_node_edit(&target_id, trimmed).await {
+                return self.finish_node_ai_for_request(req_seq, target_id, Some(reply), None);
+            }
             return self
-                .run_live_node_ai_agent(&cfg, &target_id, trimmed, &cancel)
+                .run_live_node_ai_agent(req_seq, &cfg, &target_id, trimmed, &cancel)
                 .await;
         }
 
@@ -1223,28 +1229,31 @@ impl AiChatEngine {
             root: snapshot.tree,
         };
         match run_deterministic_node_assistant(&self.session, &target_id, trimmed, &ctx).await {
-            Ok(reply) => self.finish_node_ai(target_id, Some(reply), None),
-            Err(err) => self.finish_node_ai(target_id, None, Some(err)),
+            Ok(reply) => self.finish_node_ai_for_request(req_seq, target_id, Some(reply), None),
+            Err(err) => self.finish_node_ai_for_request(req_seq, target_id, None, Some(err)),
         }
     }
 
     async fn run_live_node_ai_agent(
         &self,
+        req_seq: u64,
         cfg: &AiConfig,
         node_id: &str,
         user_prompt: &str,
         cancel: &CancelHandle,
     ) -> NodeAiSnapshot {
-        let mut conversation = vec![ConversationItem::User(user_prompt.to_string())];
+        let scope = AiEditScope::Node {
+            node_id: node_id.to_string(),
+        };
+        let inline_context = build_inline_context(&self.session, &scope).await;
+        let enriched_user_prompt = format!("{user_prompt}\n\n[対象要素の情報]\n{inline_context}");
+        let mut conversation = vec![ConversationItem::User(enriched_user_prompt)];
         let explicit_verify_request = {
             let normalized = normalize_prompt(user_prompt);
             let lower = normalized.to_ascii_lowercase();
             is_verify_intent(&normalized, &lower)
         };
         let cli_tool_protocol = cfg.backend == AiBackendKind::CustomCli;
-        let scope = AiEditScope::Node {
-            node_id: node_id.to_string(),
-        };
         let undo_group_id = Some(self.session.next_undo_group_id());
 
         let mut executed_tools: Vec<ToolExecutionRecord> = Vec::new();
@@ -1252,11 +1261,10 @@ impl AiChatEngine {
         let mut was_cancelled = false;
         let mut edited_since_last_verify = false;
         let mut applied_edit = false;
+        let mut had_tool_error = false;
         let mut verify_only_turns = 0usize;
         let mut last_verify_signature: Option<String> = None;
-        let mut turn_limit = MAX_AGENT_TURNS + MAX_REFINEMENT_ROUNDS + 1;
-        let polish_requested = prompt_requests_design_polish(user_prompt);
-        let mut refinements_done = 0usize;
+        let mut turn_limit = MAX_AGENT_TURNS + 1;
 
         for turn in 0..(MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS) {
             if turn >= turn_limit {
@@ -1270,7 +1278,8 @@ impl AiChatEngine {
             let (snapshot, _) = self.session.snapshot().await;
             let target_node = snapshot.tree.find_by_id(node_id);
             if target_node.is_none() {
-                return self.finish_node_ai(
+                return self.finish_node_ai_for_request(
+                    req_seq,
                     node_id.to_string(),
                     None,
                     Some(format!("対象の要素 {node_id} が見つかりませんでした。")),
@@ -1278,6 +1287,8 @@ impl AiChatEngine {
             }
             let prompt_ctx = PromptContext { scope: &scope };
             let system_prompt = build_system_prompt(&prompt_ctx, cli_tool_protocol);
+            let turn_cfg =
+                effective_config_for_turn(cfg, user_prompt, &scope, turn, had_tool_error);
 
             {
                 let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1298,8 +1309,15 @@ impl AiChatEngine {
                 let _ = self.node_state_tx.send(snap);
             };
 
-            let turn_res = run_provider_turn(
-                cfg,
+            let (tool_tx, mut tool_rx) =
+                tokio::sync::mpsc::unbounded_channel::<ProviderToolCall>();
+            let mut streamed_results: std::collections::HashMap<String, ToolResultItem> =
+                std::collections::HashMap::new();
+            let mut turn_had_edit_attempt = false;
+            let mut turn_had_verify = false;
+
+            let provider_fut = run_provider_turn(
+                &turn_cfg,
                 self.secret_store.as_ref(),
                 &scope,
                 &system_prompt,
@@ -1307,8 +1325,45 @@ impl AiChatEngine {
                 None,
                 cancel,
                 &mut on_delta,
-            )
-            .await;
+                Some(tool_tx),
+            );
+            let stream_exec_fut = async {
+                while let Some(call) = tool_rx.recv().await {
+                    if cancel.is_cancelled() {
+                        was_cancelled = true;
+                        break;
+                    }
+                    if streamed_results.contains_key(&call.id) {
+                        continue;
+                    }
+                    if let Some(res) = self
+                        .execute_node_tool_call(
+                            node_id,
+                            &call,
+                            undo_group_id,
+                            explicit_verify_request,
+                            cancel,
+                            &mut executed_tools,
+                            &mut applied_edit,
+                            &mut edited_since_last_verify,
+                            &mut verify_only_turns,
+                            &mut last_verify_signature,
+                            &mut turn_limit,
+                            &mut turn_had_edit_attempt,
+                            &mut turn_had_verify,
+                            &mut had_tool_error,
+                            &mut was_cancelled,
+                        )
+                        .await
+                    {
+                        streamed_results.insert(call.id.clone(), res);
+                    }
+                    if was_cancelled {
+                        break;
+                    }
+                }
+            };
+            let (turn_res, ()) = tokio::join!(provider_fut, stream_exec_fut);
 
             let turn_out = match turn_res {
                 Ok(out) => out,
@@ -1317,7 +1372,12 @@ impl AiChatEngine {
                     break;
                 }
                 Err(ProviderError::Failed(err_msg)) => {
-                    return self.finish_node_ai(node_id.to_string(), None, Some(err_msg));
+                    return self.finish_node_ai_for_request(
+                        req_seq,
+                        node_id.to_string(),
+                        None,
+                        Some(err_msg),
+                    );
                 }
             };
 
@@ -1336,6 +1396,7 @@ impl AiChatEngine {
                 {
                     edited_since_last_verify = false;
                     if !report.valid {
+                        had_tool_error = true;
                         let diag_json = serde_json::to_string(&report)
                             .unwrap_or_else(|_| "verify failed".into());
                         let rec = ToolExecutionRecord {
@@ -1356,16 +1417,6 @@ impl AiChatEngine {
                         continue;
                     }
                 }
-                if applied_edit
-                    && polish_requested
-                    && refinements_done < MAX_REFINEMENT_ROUNDS
-                    && turn + 1 < turn_limit
-                {
-                    refinements_done += 1;
-                    final_reply.clear();
-                    conversation.push(ConversationItem::User(build_refinement_prompt(&scope)));
-                    continue;
-                }
                 break;
             }
 
@@ -1376,187 +1427,39 @@ impl AiChatEngine {
 
             let mut tool_results: Vec<ToolResultItem> =
                 Vec::with_capacity(turn_out.tool_calls.len());
-            let mut turn_had_edit_attempt = false;
-            let mut turn_had_verify = false;
             for call in &turn_out.tool_calls {
+                if let Some(existing) = streamed_results.remove(&call.id) {
+                    tool_results.push(existing);
+                    continue;
+                }
                 if cancel.is_cancelled() {
                     was_cancelled = true;
                     break;
                 }
-                if call.name == "update_node" {
-                    turn_had_edit_attempt = true;
-                }
-                if call.name == "verify" {
-                    turn_had_verify = true;
-                }
-                if !is_known_refinel_tool(&call.name) {
-                    let err_json = json!({ "error": format!("未対応のツールです: {}", call.name) })
-                        .to_string();
-                    tool_results.push(ToolResultItem {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        output_json: err_json,
-                        is_error: true,
-                    });
-                    continue;
-                }
-
-                if let Err(scope_err) =
-                    validate_node_scoped_tool_call(node_id, &call.name, &call.arguments)
-                {
-                    tool_results.push(ToolResultItem {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        output_json: json!({ "error": scope_err }).to_string(),
-                        is_error: true,
-                    });
-                    continue;
-                }
-                if call.name == "verify"
-                    && verify_probe_blocked(
-                        explicit_verify_request,
-                        verify_only_turns,
-                        last_verify_signature.as_deref(),
-                        &call.arguments,
-                    )
-                {
-                    tool_results.push(ToolResultItem {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        output_json: json!({ "error": VERIFY_NODE_GUIDANCE }).to_string(),
-                        is_error: true,
-                    });
-                    continue;
-                }
-
-                let record_id = if call.name == "verify"
-                    && let Some(last) = executed_tools.last_mut()
-                    && last.name == "verify"
-                    && last.status == ToolRunStatus::Success
-                {
-                    last.status = ToolRunStatus::Running;
-                    let id = last.id.clone();
-                    let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(active) = st.active_tools.iter_mut().find(|item| item.id == id) {
-                        active.status = ToolRunStatus::Running;
-                    }
-                    id
-                } else {
-                    let detail = format_tool_detail(&call.name, &call.arguments);
-                    let rec = ToolExecutionRecord {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        detail,
-                        status: ToolRunStatus::Running,
-                    };
-                    executed_tools.push(rec.clone());
-                    {
-                        let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.active_tools.push(rec);
-                    }
-                    call.id.clone()
-                };
-                self.publish_node_snapshot();
-
-                if call.name == "update_node" {
-                    let unlocked = tokio::select! {
-                        biased;
-                        _ = cancel.wait_cancelled() => {
-                            was_cancelled = true;
-                            false
-                        }
-                        ok = self.session.wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT) => ok,
-                    };
-                    if was_cancelled {
-                        break;
-                    }
-                    if !unlocked {
-                        let err_msg = "ドラッグ操作中のため編集を待機できませんでした".to_string();
-                        turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
-                        update_node_tool_status(
-                            &mut executed_tools,
-                            &self.node_state,
-                            &record_id,
-                            ToolRunStatus::Error,
-                        );
-                        self.publish_node_snapshot();
-                        tool_results.push(ToolResultItem {
-                            tool_call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            output_json: json!({
-                                "error": err_msg,
-                                "hint": REPAIR_NODE_GUIDANCE
-                            })
-                            .to_string(),
-                            is_error: true,
-                        });
-                        continue;
-                    }
-                }
-
-                match self
-                    .session
-                    .call_tool_direct_in_undo_group(
-                        &call.name,
-                        call.arguments.clone(),
+                if let Some(res) = self
+                    .execute_node_tool_call(
+                        node_id,
+                        call,
                         undo_group_id,
+                        explicit_verify_request,
+                        cancel,
+                        &mut executed_tools,
+                        &mut applied_edit,
+                        &mut edited_since_last_verify,
+                        &mut verify_only_turns,
+                        &mut last_verify_signature,
+                        &mut turn_limit,
+                        &mut turn_had_edit_attempt,
+                        &mut turn_had_verify,
+                        &mut had_tool_error,
+                        &mut was_cancelled,
                     )
                     .await
                 {
-                    Ok(val) => {
-                        if call.name == "verify" {
-                            last_verify_signature = Some(verify_call_signature(&call.arguments));
-                        }
-                        if call.name == "update_node" {
-                            applied_edit = true;
-                            edited_since_last_verify = true;
-                            verify_only_turns = 0;
-                            last_verify_signature = None;
-                        } else if call.name == "verify" && call.arguments.get("source").is_none() {
-                            edited_since_last_verify = false;
-                        }
-                        update_node_tool_status(
-                            &mut executed_tools,
-                            &self.node_state,
-                            &record_id,
-                            ToolRunStatus::Success,
-                        );
-                        self.publish_node_snapshot();
-                        let output_json =
-                            serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
-                        tool_results.push(ToolResultItem {
-                            tool_call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            output_json,
-                            is_error: false,
-                        });
-                    }
-                    Err(err_msg) => {
-                        if call.name == "verify" {
-                            last_verify_signature = Some(verify_call_signature(&call.arguments));
-                        }
-                        if call.name == "update_node" {
-                            turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
-                        }
-                        update_node_tool_status(
-                            &mut executed_tools,
-                            &self.node_state,
-                            &record_id,
-                            ToolRunStatus::Error,
-                        );
-                        self.publish_node_snapshot();
-                        let output_json = if call.name == "update_node" {
-                            json!({ "error": err_msg, "hint": REPAIR_NODE_GUIDANCE }).to_string()
-                        } else {
-                            json!({ "error": err_msg }).to_string()
-                        };
-                        tool_results.push(ToolResultItem {
-                            tool_call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            output_json,
-                            is_error: true,
-                        });
-                    }
+                    tool_results.push(res);
+                }
+                if was_cancelled {
+                    break;
                 }
             }
 
@@ -1564,122 +1467,1160 @@ impl AiChatEngine {
                 break;
             }
 
+            let turn_is_pure_node_edit = !turn_out.tool_calls.is_empty()
+                && turn_out
+                    .tool_calls
+                    .iter()
+                    .all(|call| call.name == "update_node");
+
             if turn_had_edit_attempt {
                 verify_only_turns = 0;
             } else if turn_had_verify {
                 verify_only_turns += 1;
             }
+            let all_succeeded = !tool_results.is_empty() && tool_results.iter().all(|r| !r.is_error);
             conversation.push(ConversationItem::ToolResults(tool_results));
+
+            if turn_is_pure_node_edit && all_succeeded {
+                if final_reply.trim().is_empty() {
+                    final_reply = format!("{node_id} を調整しました。");
+                }
+                break;
+            }
         }
 
         let summary = summarize_tool_records(&executed_tools);
         if was_cancelled {
-            self.finish_node_ai(
+            self.finish_node_ai_for_request(
+                req_seq,
                 node_id.to_string(),
                 Some("調整を中断しました。".to_string()),
                 None,
             )
         } else if !final_reply.trim().is_empty() {
-            self.finish_node_ai(node_id.to_string(), Some(final_reply), None)
+            self.finish_node_ai_for_request(req_seq, node_id.to_string(), Some(final_reply), None)
         } else if applied_edit {
-            let reply = if refinements_done > 0 {
-                format!("{node_id} を細部まで調整しました。")
-            } else {
-                format!("{node_id} を調整しました。")
-            };
-            self.finish_node_ai(node_id.to_string(), Some(reply), None)
+            self.finish_node_ai_for_request(
+                req_seq,
+                node_id.to_string(),
+                Some("要素を調整しました。".to_string()),
+                None,
+            )
         } else if summary.is_some() {
-            self.finish_node_ai(
+            self.finish_node_ai_for_request(
+                req_seq,
                 node_id.to_string(),
                 Some("変更は適用されていません。".to_string()),
                 None,
             )
         } else {
-            self.finish_node_ai(
+            self.finish_node_ai_for_request(
+                req_seq,
                 node_id.to_string(),
                 None,
                 Some("応答が空でした。設定を確認して再度お試しください。".to_string()),
             )
         }
     }
+
+    /// Strict zero-latency fast path for unambiguous single-target screen edits.
+    /// Returns `(visible_reply, conversation_history_note, tool_records)` or `None` whenever
+    /// there is any ambiguity, multi-step intent, design subjectivity, structural change,
+    /// or conversational context dependency so the LLM handles it instead.
+    async fn try_fast_local_screen_edit(
+        &self,
+        prompt: &str,
+    ) -> Option<(String, String, Vec<ToolExecutionRecord>)> {
+        if is_fast_local_bypass_disabled() {
+            return None;
+        }
+        let norm = normalize_prompt(prompt);
+        let lower = norm.to_ascii_lowercase();
+        if !is_strict_single_screen_edit_candidate(&norm, &lower) {
+            return None;
+        }
+
+        let selection = self.session.get_selection().await;
+        let (snapshot, _) = self.session.snapshot().await;
+        let root = &snapshot.tree;
+
+        // 1. Explicit stack axis switch (e.g. "ボタンを縦並びにして")
+        if let Some(axis_intent) = detect_axis_intent(&norm, &lower) {
+            let target = pick_strict_stack_target(root, selection.as_ref(), &norm, &lower)?;
+            let needs_toggle = matches!(
+                (axis_intent, target.kind.as_str()),
+                (AxisIntent::Horizontal, "vstack")
+                    | (AxisIntent::Vertical, "hstack")
+                    | (AxisIntent::Toggle, "vstack" | "hstack")
+            );
+            let next_label = match axis_intent {
+                AxisIntent::Horizontal => "横並び",
+                AxisIntent::Vertical => "縦並び",
+                AxisIntent::Toggle => {
+                    if target.kind == "vstack" {
+                        "横並び"
+                    } else {
+                        "縦並び"
+                    }
+                }
+            };
+            if !needs_toggle {
+                let msg = format!("すでに{}です。", next_label);
+                return Some((msg.clone(), msg, Vec::new()));
+            }
+            let undo_group_id = Some(self.session.next_undo_group_id());
+            let op = RewriteOp::ToggleStackAxis {
+                node_id: target.id.clone(),
+            };
+            self.session
+                .commit_ops_checked_with_group(vec![op], None, undo_group_id)
+                .await
+                .ok()?;
+            let rec = ToolExecutionRecord {
+                id: "fast-local-1".to_string(),
+                name: "update_node".to_string(),
+                detail: format!("{} · 軸切替", target.id),
+                status: ToolRunStatus::Success,
+            };
+            let visible = format!("{}に変更しました。", next_label);
+            let history = format!("{} を{}に変更しました。", target.id, next_label);
+            return Some((visible, history, vec![rec]));
+        }
+
+        // 2. Explicit single numeric property edit on an unambiguous target node
+        let mentions_size = norm.contains("サイズ")
+            || norm.contains("文字の大きさ")
+            || norm.contains("フォントサイズ")
+            || lower.contains("size");
+        let mentions_radius = norm.contains("角丸")
+            || norm.contains("丸み")
+            || lower.contains("radius")
+            || lower.contains("corner");
+        let mentions_padding =
+            norm.contains("余白") || norm.contains("パディング") || lower.contains("padding");
+        let mentions_gap =
+            norm.contains("間隔") || norm.contains("ギャップ") || lower.contains("gap");
+
+        let prop_count = usize::from(mentions_size)
+            + usize::from(mentions_radius)
+            + usize::from(mentions_padding)
+            + usize::from(mentions_gap);
+        if prop_count != 1 {
+            return None;
+        }
+        let numbers = extract_all_numbers(&norm);
+        if numbers.len() != 1 {
+            return None;
+        }
+        let raw_num = numbers[0];
+
+        let (prop_name, min_v, max_v, prop_label, allowed_kinds): (
+            &str,
+            f64,
+            f64,
+            &str,
+            &[&str],
+        ) = if mentions_size {
+            ("size", 8.0, 128.0, "サイズ", &["text", "text-field", "button"])
+        } else if mentions_radius {
+            (
+                "radius",
+                0.0,
+                64.0,
+                "角丸",
+                &["button", "box", "text-field", "vstack", "hstack"],
+            )
+        } else if mentions_padding {
+            (
+                "padding",
+                0.0,
+                96.0,
+                "余白",
+                &["vstack", "hstack", "box", "button"],
+            )
+        } else {
+            ("gap", 0.0, 96.0, "間隔", &["vstack", "hstack"])
+        };
+
+        let target = pick_strict_prop_target(
+            root,
+            selection.as_ref(),
+            &norm,
+            &lower,
+            prop_name,
+            allowed_kinds,
+        )?;
+        let clamped = raw_num.clamp(min_v, max_v).round() as i64;
+        let undo_group_id = Some(self.session.next_undo_group_id());
+        let op = RewriteOp::SetNodePropLiteral {
+            node_id: target.id.clone(),
+            prop: prop_name.to_string(),
+            value: LiteralValue::Int(clamped),
+        };
+        self.session
+            .commit_ops_checked_with_group(vec![op], None, undo_group_id)
+            .await
+            .ok()?;
+        let rec = ToolExecutionRecord {
+            id: "fast-local-1".to_string(),
+            name: "update_node".to_string(),
+            detail: format!("{} · {}", target.id, prop_name),
+            status: ToolRunStatus::Success,
+        };
+        let visible = format!("{}を {} に変更しました。", prop_label, clamped);
+        let history = format!("{} の{}を {} に変更しました。", target.id, prop_label, clamped);
+        Some((visible, history, vec![rec]))
+    }
+
+    /// Strict zero-latency fast path for unambiguous component-scoped property edits.
+    async fn try_fast_local_node_edit(&self, node_id: &str, prompt: &str) -> Option<String> {
+        if is_fast_local_bypass_disabled() {
+            return None;
+        }
+        let norm = normalize_prompt(prompt);
+        let lower = norm.to_ascii_lowercase();
+        if !is_strict_node_edit_candidate(&norm, &lower) {
+            return None;
+        }
+        let (snapshot, _) = self.session.snapshot().await;
+        let node = snapshot.tree.find_by_id(node_id)?;
+
+        let mut ops: Vec<RewriteOp> = Vec::new();
+        let mut descriptions: Vec<String> = Vec::new();
+
+        let mentions_size = norm.contains("サイズ")
+            || norm.contains("文字の大きさ")
+            || norm.contains("フォントサイズ")
+            || lower.contains("size");
+        let mentions_radius = norm.contains("角丸")
+            || norm.contains("丸み")
+            || lower.contains("radius")
+            || lower.contains("corner");
+        let mentions_padding =
+            norm.contains("余白") || norm.contains("パディング") || lower.contains("padding");
+        let mentions_gap =
+            norm.contains("間隔") || norm.contains("ギャップ") || lower.contains("gap");
+
+        let numeric_props = usize::from(mentions_size)
+            + usize::from(mentions_radius)
+            + usize::from(mentions_padding)
+            + usize::from(mentions_gap);
+        if numeric_props > 1 {
+            return None;
+        }
+
+        if mentions_size && matches!(node.kind.as_str(), "text" | "text-field" | "button") {
+            let n = extract_number_near(&norm, &["サイズ", "大きさ", "size"])?;
+            let clamped = n.clamp(8.0, 128.0).round() as i64;
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: node.id.clone(),
+                prop: "size".to_string(),
+                value: LiteralValue::Int(clamped),
+            });
+            descriptions.push(format!("サイズを {clamped} に変更"));
+        } else if mentions_radius
+            && matches!(
+                node.kind.as_str(),
+                "button" | "box" | "text-field" | "vstack" | "hstack"
+            )
+        {
+            let n = extract_number_near(&norm, &["角丸", "丸み", "radius", "corner"])?;
+            let clamped = n.clamp(0.0, 64.0).round() as i64;
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: node.id.clone(),
+                prop: "radius".to_string(),
+                value: LiteralValue::Int(clamped),
+            });
+            descriptions.push(format!("角丸を {clamped} に変更"));
+        } else if mentions_padding
+            && matches!(node.kind.as_str(), "vstack" | "hstack" | "box" | "button")
+        {
+            let n = extract_number_near(&norm, &["余白", "パディング", "padding"])?;
+            let clamped = n.clamp(0.0, 96.0).round() as i64;
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: node.id.clone(),
+                prop: "padding".to_string(),
+                value: LiteralValue::Int(clamped),
+            });
+            descriptions.push(format!("余白を {clamped} に変更"));
+        } else if mentions_gap && matches!(node.kind.as_str(), "vstack" | "hstack") {
+            let n = extract_number_near(&norm, &["間隔", "ギャップ", "gap"])?;
+            let clamped = n.clamp(0.0, 96.0).round() as i64;
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: node.id.clone(),
+                prop: "gap".to_string(),
+                value: LiteralValue::Int(clamped),
+            });
+            descriptions.push(format!("間隔を {clamped} に変更"));
+        } else if numeric_props == 1 {
+            return None;
+        }
+
+        if let Some((hex, label)) = detect_color(prompt, &norm, &lower) {
+            let wants_bg = norm.contains("背景") || lower.contains("bg") || lower.contains("background");
+            let wants_text_color =
+                norm.contains("文字色") || norm.contains("テキスト色") || lower.contains("text color");
+            let color_prop = if wants_bg {
+                "bg"
+            } else if wants_text_color || node.kind == "text" {
+                "color"
+            } else if matches!(node.kind.as_str(), "button" | "box" | "vstack" | "hstack") {
+                "bg"
+            } else {
+                "color"
+            };
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: node.id.clone(),
+                prop: color_prop.to_string(),
+                value: LiteralValue::Str(hex),
+            });
+            descriptions.push(format!("色を{label}に変更"));
+        }
+
+        if ops.is_empty() {
+            return None;
+        }
+
+        let undo_group_id = Some(self.session.next_undo_group_id());
+        self.session
+            .commit_ops_checked_with_group(ops, None, undo_group_id)
+            .await
+            .ok()?;
+        Some(format!("{}しました。", descriptions.join("し、")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_screen_tool_call(
+        &self,
+        call: &ProviderToolCall,
+        undo_group_id: Option<u64>,
+        explicit_verify_request: bool,
+        cancel: &CancelHandle,
+        executed_tools: &mut Vec<ToolExecutionRecord>,
+        applied_edit: &mut bool,
+        edited_since_last_verify: &mut bool,
+        proposed_variants: &mut bool,
+        verify_only_turns: &mut usize,
+        last_verify_signature: &mut Option<String>,
+        turn_limit: &mut usize,
+        turn_had_edit_attempt: &mut bool,
+        turn_had_verify: &mut bool,
+        had_tool_error: &mut bool,
+        was_cancelled: &mut bool,
+    ) -> Option<ToolResultItem> {
+        if is_mutating_tool(&call.name) || call.name == "propose_variants" {
+            *turn_had_edit_attempt = true;
+        }
+        if call.name == "verify" {
+            *turn_had_verify = true;
+        }
+        if !is_known_refinel_tool(&call.name) {
+            *had_tool_error = true;
+            let err_json =
+                json!({ "error": format!("未対応のツールです: {}", call.name) }).to_string();
+            return Some(ToolResultItem {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output_json: err_json,
+                is_error: true,
+            });
+        }
+        if call.name == "verify"
+            && verify_probe_blocked(
+                explicit_verify_request,
+                *verify_only_turns,
+                last_verify_signature.as_deref(),
+                &call.arguments,
+            )
+        {
+            return Some(ToolResultItem {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output_json: json!({ "error": VERIFY_SCREEN_GUIDANCE }).to_string(),
+                is_error: true,
+            });
+        }
+
+        let record_id = if call.name == "verify"
+            && let Some(last) = executed_tools.last_mut()
+            && last.name == "verify"
+            && last.status == ToolRunStatus::Success
+        {
+            last.status = ToolRunStatus::Running;
+            let id = last.id.clone();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = st.active_tools.iter_mut().find(|item| item.id == id) {
+                active.status = ToolRunStatus::Running;
+            }
+            id
+        } else {
+            let detail = format_tool_detail(&call.name, &call.arguments);
+            let rec = ToolExecutionRecord {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                detail,
+                status: ToolRunStatus::Running,
+            };
+            executed_tools.push(rec.clone());
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_tools.push(rec);
+            }
+            call.id.clone()
+        };
+        self.publish_snapshot();
+
+        if is_mutating_tool(&call.name) {
+            let unlocked = tokio::select! {
+                biased;
+                _ = cancel.wait_cancelled() => {
+                    *was_cancelled = true;
+                    false
+                }
+                ok = self.session.wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT) => ok,
+            };
+            if *was_cancelled {
+                return None;
+            }
+            if !unlocked {
+                let err_msg = "ドラッグ操作中のため編集を待機できませんでした".to_string();
+                *turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
+                *had_tool_error = true;
+                update_tool_status(executed_tools, &self.state, &record_id, ToolRunStatus::Error);
+                self.publish_snapshot();
+                return Some(ToolResultItem {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    output_json: json!({
+                        "error": err_msg,
+                        "hint": REPAIR_SCREEN_GUIDANCE
+                    })
+                    .to_string(),
+                    is_error: true,
+                });
+            }
+        }
+
+        match self
+            .session
+            .call_tool_direct_in_undo_group(&call.name, call.arguments.clone(), undo_group_id)
+            .await
+        {
+            Ok(val) => {
+                if call.name == "verify" {
+                    *last_verify_signature = Some(verify_call_signature(&call.arguments));
+                }
+                if is_mutating_tool(&call.name) {
+                    *applied_edit = true;
+                    *edited_since_last_verify = true;
+                    *verify_only_turns = 0;
+                    *last_verify_signature = None;
+                } else if call.name == "verify" && call.arguments.get("source").is_none() {
+                    *edited_since_last_verify = false;
+                }
+                if call.name == "propose_variants" {
+                    *proposed_variants = true;
+                }
+                update_tool_status(
+                    executed_tools,
+                    &self.state,
+                    &record_id,
+                    ToolRunStatus::Success,
+                );
+                self.publish_snapshot();
+                let output_json = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
+                Some(ToolResultItem {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    output_json,
+                    is_error: false,
+                })
+            }
+            Err(err_msg) => {
+                *had_tool_error = true;
+                if call.name == "verify" {
+                    *last_verify_signature = Some(verify_call_signature(&call.arguments));
+                }
+                if is_mutating_tool(&call.name) || call.name == "propose_variants" {
+                    *turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
+                }
+                update_tool_status(executed_tools, &self.state, &record_id, ToolRunStatus::Error);
+                self.publish_snapshot();
+                let output_json =
+                    if is_mutating_tool(&call.name) || call.name == "propose_variants" {
+                        json!({ "error": err_msg, "hint": REPAIR_SCREEN_GUIDANCE }).to_string()
+                    } else {
+                        json!({ "error": err_msg }).to_string()
+                    };
+                Some(ToolResultItem {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    output_json,
+                    is_error: true,
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_node_tool_call(
+        &self,
+        node_id: &str,
+        call: &ProviderToolCall,
+        undo_group_id: Option<u64>,
+        explicit_verify_request: bool,
+        cancel: &CancelHandle,
+        executed_tools: &mut Vec<ToolExecutionRecord>,
+        applied_edit: &mut bool,
+        edited_since_last_verify: &mut bool,
+        verify_only_turns: &mut usize,
+        last_verify_signature: &mut Option<String>,
+        turn_limit: &mut usize,
+        turn_had_edit_attempt: &mut bool,
+        turn_had_verify: &mut bool,
+        had_tool_error: &mut bool,
+        was_cancelled: &mut bool,
+    ) -> Option<ToolResultItem> {
+        if call.name == "update_node" {
+            *turn_had_edit_attempt = true;
+        }
+        if call.name == "verify" {
+            *turn_had_verify = true;
+        }
+        if !is_known_refinel_tool(&call.name) {
+            *had_tool_error = true;
+            let err_json =
+                json!({ "error": format!("未対応のツールです: {}", call.name) }).to_string();
+            return Some(ToolResultItem {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output_json: err_json,
+                is_error: true,
+            });
+        }
+        if let Err(scope_err) =
+            validate_node_scoped_tool_call(node_id, &call.name, &call.arguments)
+        {
+            *had_tool_error = true;
+            return Some(ToolResultItem {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output_json: json!({ "error": scope_err }).to_string(),
+                is_error: true,
+            });
+        }
+        if call.name == "verify"
+            && verify_probe_blocked(
+                explicit_verify_request,
+                *verify_only_turns,
+                last_verify_signature.as_deref(),
+                &call.arguments,
+            )
+        {
+            return Some(ToolResultItem {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output_json: json!({ "error": VERIFY_NODE_GUIDANCE }).to_string(),
+                is_error: true,
+            });
+        }
+
+        let record_id = if call.name == "verify"
+            && let Some(last) = executed_tools.last_mut()
+            && last.name == "verify"
+            && last.status == ToolRunStatus::Success
+        {
+            last.status = ToolRunStatus::Running;
+            let id = last.id.clone();
+            let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = st.active_tools.iter_mut().find(|item| item.id == id) {
+                active.status = ToolRunStatus::Running;
+            }
+            id
+        } else {
+            let detail = format_tool_detail(&call.name, &call.arguments);
+            let rec = ToolExecutionRecord {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                detail,
+                status: ToolRunStatus::Running,
+            };
+            executed_tools.push(rec.clone());
+            {
+                let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_tools.push(rec);
+            }
+            call.id.clone()
+        };
+        self.publish_node_snapshot();
+
+        if call.name == "update_node" {
+            let unlocked = tokio::select! {
+                biased;
+                _ = cancel.wait_cancelled() => {
+                    *was_cancelled = true;
+                    false
+                }
+                ok = self.session.wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT) => ok,
+            };
+            if *was_cancelled {
+                return None;
+            }
+            if !unlocked {
+                let err_msg = "ドラッグ操作中のため編集を待機できませんでした".to_string();
+                *turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
+                *had_tool_error = true;
+                update_node_tool_status(
+                    executed_tools,
+                    &self.node_state,
+                    &record_id,
+                    ToolRunStatus::Error,
+                );
+                self.publish_node_snapshot();
+                return Some(ToolResultItem {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    output_json: json!({
+                        "error": err_msg,
+                        "hint": REPAIR_NODE_GUIDANCE
+                    })
+                    .to_string(),
+                    is_error: true,
+                });
+            }
+        }
+
+        match self
+            .session
+            .call_tool_direct_in_undo_group(&call.name, call.arguments.clone(), undo_group_id)
+            .await
+        {
+            Ok(val) => {
+                if call.name == "verify" {
+                    *last_verify_signature = Some(verify_call_signature(&call.arguments));
+                }
+                if call.name == "update_node" {
+                    *applied_edit = true;
+                    *edited_since_last_verify = true;
+                    *verify_only_turns = 0;
+                    *last_verify_signature = None;
+                } else if call.name == "verify" && call.arguments.get("source").is_none() {
+                    *edited_since_last_verify = false;
+                }
+                update_node_tool_status(
+                    executed_tools,
+                    &self.node_state,
+                    &record_id,
+                    ToolRunStatus::Success,
+                );
+                self.publish_node_snapshot();
+                let output_json = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
+                Some(ToolResultItem {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    output_json,
+                    is_error: false,
+                })
+            }
+            Err(err_msg) => {
+                *had_tool_error = true;
+                if call.name == "verify" {
+                    *last_verify_signature = Some(verify_call_signature(&call.arguments));
+                }
+                if call.name == "update_node" {
+                    *turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
+                }
+                update_node_tool_status(
+                    executed_tools,
+                    &self.node_state,
+                    &record_id,
+                    ToolRunStatus::Error,
+                );
+                self.publish_node_snapshot();
+                let output_json = if call.name == "update_node" {
+                    json!({ "error": err_msg, "hint": REPAIR_NODE_GUIDANCE }).to_string()
+                } else {
+                    json!({ "error": err_msg }).to_string()
+                };
+                Some(ToolResultItem {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    output_json,
+                    is_error: true,
+                })
+            }
+        }
+    }
 }
 
-fn prompt_requests_design_polish(prompt: &str) -> bool {
-    let lower = prompt.to_ascii_lowercase();
-    const DESIGN_INTENT_KEYWORDS: &[&str] = &[
-        "デザイン",
-        "作って",
+/// Uses fast low-effort reasoning on first-turn edits while escalating back to the
+/// user's configured effort on repair/follow-up turns after any error.
+fn effective_config_for_turn(
+    cfg: &AiConfig,
+    _user_prompt: &str,
+    _scope: &AiEditScope,
+    turn: usize,
+    had_tool_error: bool,
+) -> AiConfig {
+    let mut next = cfg.clone();
+    if turn > 0 || had_tool_error {
+        return next;
+    }
+
+    let downgrade_to_low = |effort: &mut String| {
+        let trimmed = effort.trim().to_ascii_lowercase();
+        if matches!(trimmed.as_str(), "medium" | "high" | "xhigh" | "max") {
+            *effort = "low".to_string();
+        }
+    };
+    match next.backend {
+        AiBackendKind::OpenAiCompatibleApi => downgrade_to_low(&mut next.api_effort),
+        AiBackendKind::CustomCli => downgrade_to_low(&mut next.cli_effort),
+    }
+    next
+}
+
+fn is_fast_local_bypass_disabled() -> bool {
+    std::env::var("REFINEL_AI_DISABLE_FAST_LOCAL")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn is_strict_single_screen_edit_candidate(norm: &str, lower: &str) -> bool {
+    if norm.chars().count() > 40 {
+        return false;
+    }
+    const DISALLOWED_MULTI_OR_COMPLEX: &[&str] = &[
+        "、",
+        ",",
+        "。",
+        "\n",
+        "かつ",
+        "あと",
+        "それと",
+        "および",
+        "して ",
+        "してから",
+        " and ",
+        " also ",
+        "追加",
         "作成",
-        "生成",
+        "作って",
+        "入れ",
+        "増やし",
+        "減らし",
+        "削除",
+        "消して",
+        "なくし",
+        "取り除",
+        "比較",
+        "案",
+        "候補",
+        "パターン",
         "おしゃれ",
         "オシャレ",
-        "かっこいい",
-        "かっこよく",
-        "カッコいい",
-        "かわいい",
-        "可愛い",
         "モダン",
-        "シンプル",
-        "洗練",
-        "整えて",
         "見やすく",
-        "使いやすく",
-        "改善",
-        "ブラッシュアップ",
-        "刷新",
-        "リニューアル",
-        "レイアウト",
-        "雰囲気",
-        "色合い",
-        "トーン",
-        "センス",
-        "いい感じ",
-        "よくして",
-        "良くして",
+        "整えて",
+        "デザイン",
         "きれい",
         "綺麗",
-        "見た目",
-        "design",
-        "redesign",
-        "modern",
-        "polish",
-        "refine",
-        "layout",
-        "style",
-        "create",
-        "build",
+        "かっこ",
+        "かわい",
+        "洗練",
+        "改善",
+        "刷新",
+        "雰囲気",
+        "トーン",
+        "いい感じ",
+        "バランス",
+        "リセット",
+        "アクション",
+        "状態",
+        "機能",
+        "画面",
+        "プレースホルダー",
+        "placeholder",
+        "ラベル",
+        "文言",
+        "テキストを",
+        "文字を",
+        "やっぱり",
+        "もう少し",
+        "もっと",
+        "さっき",
+        "元に戻",
+        "じゃなく",
+        "ではなく",
+        "教えて",
+        "なぜ",
+        "どう",
+        "確認",
+        "検証",
+        "コンパイル",
+        "verify",
+        "compile",
+        "アイコン",
+        "icon",
+        "色",
+        "color",
+        "背景",
+        "bg",
+        "赤",
+        "青",
+        "緑",
+        "黄",
+        "紫",
+        "白",
+        "黒",
+        "グレー",
+        "太さ",
+        "太字",
+        "bold",
+        "フォント",
+        "font",
+        "影",
+        "shadow",
+        "枠",
+        "border",
+        "#",
+        "?",
+        "？",
     ];
-    if DESIGN_INTENT_KEYWORDS
+    !DISALLOWED_MULTI_OR_COMPLEX
         .iter()
-        .any(|keyword| lower.contains(keyword))
-    {
-        return true;
+        .any(|kw| norm.contains(kw) || lower.contains(kw))
+}
+
+fn is_strict_node_edit_candidate(norm: &str, lower: &str) -> bool {
+    if norm.chars().count() > 48 {
+        return false;
     }
-    false
+    const DISALLOWED_NODE_KEYWORDS: &[&str] = &[
+        "おしゃれ",
+        "オシャレ",
+        "モダン",
+        "見やすく",
+        "整えて",
+        "デザイン",
+        "きれい",
+        "綺麗",
+        "かっこ",
+        "かわい",
+        "洗練",
+        "改善",
+        "雰囲気",
+        "バランス",
+        "いい感じ",
+        "フォント",
+        "font",
+        "太さ",
+        "太字",
+        "bold",
+        "影",
+        "shadow",
+        "枠",
+        "border",
+        "アイコン",
+        "icon",
+        "折り返し",
+        "wrap",
+        "プレースホルダー",
+        "placeholder",
+        "ラベル",
+        "文言",
+        "やっぱり",
+        "もう少し",
+        "もっと",
+        "教えて",
+        "なぜ",
+        "確認",
+        "検証",
+        "verify",
+        "?",
+        "？",
+    ];
+    !DISALLOWED_NODE_KEYWORDS
+        .iter()
+        .any(|kw| norm.contains(kw) || lower.contains(kw))
+}
+
+fn extract_all_numbers(text: &str) -> Vec<f64> {
+    let mut nums = Vec::new();
+    let mut buf = String::new();
+    let mut seen_dot = false;
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            buf.push(ch);
+        } else if !buf.is_empty() && ch == '.' && !seen_dot {
+            seen_dot = true;
+            buf.push(ch);
+        } else if !buf.is_empty() {
+            if let Ok(n) = buf.parse::<f64>() {
+                nums.push(n);
+            }
+            buf.clear();
+            seen_dot = false;
+        }
+    }
+    if !buf.is_empty()
+        && let Ok(n) = buf.parse::<f64>()
+    {
+        nums.push(n);
+    }
+    nums
+}
+
+fn pick_strict_stack_target<'a>(
+    root: &'a RenderNode,
+    selection: Option<&SelectionState>,
+    norm: &str,
+    lower: &str,
+) -> Option<&'a RenderNode> {
+    if let Some(explicit) = find_explicit_node_in_prompt(root, lower)
+        && matches!(explicit.kind.as_str(), "vstack" | "hstack")
+    {
+        return Some(explicit);
+    }
+    if norm.contains("ボタン") || lower.contains("button") {
+        return find_node_by_predicate(root, |n| {
+            matches!(n.kind.as_str(), "vstack" | "hstack")
+                && (n.id.to_ascii_lowercase().contains("button")
+                    || n.children.iter().any(|c| c.kind == "button"))
+        });
+    }
+    if let Some(sel) = selection
+        && let Some(node) = root.find_by_id(&sel.node_id)
+        && matches!(node.kind.as_str(), "vstack" | "hstack")
+    {
+        return Some(node);
+    }
+    None
+}
+
+fn pick_strict_prop_target<'a>(
+    root: &'a RenderNode,
+    selection: Option<&SelectionState>,
+    norm: &str,
+    lower: &str,
+    prop_name: &str,
+    allowed_kinds: &[&str],
+) -> Option<&'a RenderNode> {
+    if let Some(explicit) = find_explicit_node_in_prompt(root, lower)
+        && allowed_kinds.contains(&explicit.kind.as_str())
+    {
+        return Some(explicit);
+    }
+    if (norm.contains("全体") || lower.contains("overall") || lower.contains("root"))
+        && matches!(prop_name, "padding" | "gap")
+        && allowed_kinds.contains(&root.kind.as_str())
+    {
+        return Some(root);
+    }
+    if let Some(role) = find_strict_role_hint_node(root, norm, lower, allowed_kinds) {
+        return Some(role);
+    }
+    if let Some(sel) = selection
+        && let Some(node) = root.find_by_id(&sel.node_id)
+        && allowed_kinds.contains(&node.kind.as_str())
+    {
+        return Some(node);
+    }
+    None
+}
+
+fn collect_matching_nodes<'a, F>(node: &'a RenderNode, pred: F, out: &mut Vec<&'a RenderNode>)
+where
+    F: Fn(&RenderNode) -> bool + Copy,
+{
+    if pred(node) {
+        out.push(node);
+    }
+    for child in &node.children {
+        collect_matching_nodes(child, pred, out);
+    }
+}
+
+fn unique_node_by_predicate<F>(root: &RenderNode, pred: F) -> Option<&RenderNode>
+where
+    F: Fn(&RenderNode) -> bool + Copy,
+{
+    let mut matches = Vec::new();
+    collect_matching_nodes(root, pred, &mut matches);
+    if matches.len() == 1 {
+        Some(matches[0])
+    } else {
+        None
+    }
+}
+
+fn find_strict_role_hint_node<'a>(
+    root: &'a RenderNode,
+    norm: &str,
+    lower: &str,
+    allowed_kinds: &[&str],
+) -> Option<&'a RenderNode> {
+    if (norm.contains("サブタイトル") || lower.contains("subtitle"))
+        && allowed_kinds.contains(&"text")
+    {
+        return unique_node_by_predicate(root, |n| {
+            n.kind == "text" && n.id.to_ascii_lowercase().contains("subtitle")
+        });
+    }
+    if (norm.contains("タイトル") || norm.contains("見出し") || lower.contains("title"))
+        && allowed_kinds.contains(&"text")
+    {
+        return unique_node_by_predicate(root, |n| {
+            n.kind == "text" && n.id.eq_ignore_ascii_case("title")
+        })
+        .or_else(|| {
+            unique_node_by_predicate(root, |n| {
+                let id = n.id.to_ascii_lowercase();
+                n.kind == "text"
+                    && id.contains("title")
+                    && !id.contains("subtitle")
+                    && !id.contains("sub_title")
+            })
+        });
+    }
+    if (norm.contains("入力")
+        || norm.contains("テキストフィールド")
+        || norm.contains("メモ")
+        || lower.contains("input")
+        || lower.contains("field"))
+        && allowed_kinds.contains(&"text-field")
+    {
+        return unique_node_by_predicate(root, |n| n.kind == "text-field");
+    }
+    if (norm.contains("コピーボタン") || lower.contains("copy button"))
+        && allowed_kinds.contains(&"button")
+    {
+        return unique_node_by_predicate(root, |n| {
+            n.kind == "button" && n.id.to_ascii_lowercase().contains("copy")
+        });
+    }
+    if (norm.contains("ボタン") || lower.contains("button")) && allowed_kinds.contains(&"button")
+    {
+        return unique_node_by_predicate(root, |n| n.kind == "button");
+    }
+    None
+}
+
+fn build_instant_edit_reply(
+    executed_tools: &[ToolExecutionRecord],
+    proposed_variants: bool,
+) -> String {
+    if proposed_variants {
+        return "比較案を提示しました。".to_string();
+    }
+    let success_count = executed_tools
+        .iter()
+        .filter(|r| r.status == ToolRunStatus::Success && is_mutating_tool(&r.name))
+        .count();
+    if success_count > 1 {
+        "複数の変更を適用しました。".to_string()
+    } else {
+        "変更を適用しました。".to_string()
+    }
+}
+
+fn find_json_node_by_id(node: &Value, node_id: &str) -> Option<Value> {
+    if node.get("id").and_then(Value::as_str) == Some(node_id) {
+        return Some(node.clone());
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for child in children {
+            if let Some(found) = find_json_node_by_id(child, node_id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+async fn build_inline_context(session: &Arc<DevSession>, scope: &AiEditScope) -> String {
+    let doc_resp = session.get_document().await;
+    let mut doc_val = serde_json::to_value(&doc_resp.document).unwrap_or(Value::Null);
+
+    match scope {
+        AiEditScope::Screen => {
+            let state_resp = session.get_state().await;
+            let selection = session.get_selection().await;
+            let mut other_screens: Vec<String> = Vec::new();
+            if let Some(screens) = doc_val.get_mut("screens").and_then(Value::as_array_mut) {
+                for s in screens.iter() {
+                    if let Some(name) = s.get("name").and_then(Value::as_str)
+                        && name != doc_resp.active_screen
+                    {
+                        other_screens.push(name.to_string());
+                    }
+                }
+                if screens.len() > 1 {
+                    screens.retain(|s| {
+                        s.get("name").and_then(Value::as_str)
+                            == Some(doc_resp.active_screen.as_str())
+                    });
+                }
+            }
+            let mut payload = serde_json::Map::new();
+            payload.insert("active_screen".to_string(), json!(doc_resp.active_screen));
+            payload.insert("revision".to_string(), json!(doc_resp.revision));
+            if !state_resp.state.is_empty() {
+                payload.insert("state".to_string(), json!(state_resp.state));
+            }
+            if let Some(sel) = selection {
+                payload.insert(
+                    "selection".to_string(),
+                    json!({
+                        "node_id": sel.node_id,
+                        "node_kind": sel.node_kind,
+                        "property": sel.property,
+                    }),
+                );
+            }
+            if !other_screens.is_empty() {
+                payload.insert("other_screens".to_string(), json!(other_screens));
+            }
+            payload.insert("document".to_string(), doc_val);
+            serde_json::to_string(&Value::Object(payload)).unwrap_or_default()
+        }
+        AiEditScope::Node { node_id } => {
+            let (snapshot, _) = session.snapshot().await;
+            let resolved_node = snapshot.tree.find_by_id(node_id);
+            let mut node_spec = Value::Null;
+            if let Some(screens) = doc_val.get("screens").and_then(Value::as_array) {
+                for s in screens {
+                    if let Some(view) = s.get("view")
+                        && let Some(found) = find_json_node_by_id(view, node_id)
+                    {
+                        node_spec = found;
+                        break;
+                    }
+                }
+            }
+            let mut payload = serde_json::Map::new();
+            payload.insert("node_id".to_string(), json!(node_id));
+            payload.insert("active_screen".to_string(), json!(doc_resp.active_screen));
+            payload.insert("revision".to_string(), json!(doc_resp.revision));
+            payload.insert("node".to_string(), node_spec);
+            if let Some(tokens) = doc_val.get("tokens") {
+                payload.insert("tokens".to_string(), tokens.clone());
+            }
+            if let Some(styles) = doc_val.get("styles")
+                && styles.as_array().is_some_and(|a| !a.is_empty())
+            {
+                payload.insert("styles".to_string(), styles.clone());
+            }
+            if let Some(rn) = resolved_node {
+                payload.insert("resolved_props".to_string(), json!(rn.props));
+            }
+            serde_json::to_string(&Value::Object(payload)).unwrap_or_default()
+        }
+    }
 }
 
 pub(crate) fn is_mutating_tool(name: &str) -> bool {
     crate::mcp::is_edit_tool(name) || name == "apply_edits"
-}
-
-fn batch_contains_edit(arguments: &Value, tool_name: &str) -> bool {
-    arguments
-        .get("edits")
-        .and_then(Value::as_array)
-        .is_some_and(|edits| {
-            edits
-                .iter()
-                .any(|edit| edit.get("tool").and_then(Value::as_str) == Some(tool_name))
-        })
-}
-
-fn build_refinement_prompt(scope: &AiEditScope) -> String {
-    match scope {
-        AiEditScope::Screen => "仕上げ確認に進んでください。変更を適用しただけで終わらせず、現在のドキュメントと状態を確認し、余白、要素間隔、文字サイズと太さ、行揃え、色のコントラスト、角丸、アイコンの有無、状態や文言の抜けを見直してください。不揃いや仮の値があれば update_node や replace_node または replace_screen で調整し、必要な修正が終わったら日本語で簡潔に完了報告してください。".to_string(),
-        AiEditScope::Node { node_id } => format!(
-            "仕上げ確認に進んでください。対象コンポーネント {node_id} を変更しただけで終わらせず、余白、文字サイズと太さ、色のコントラスト、角丸、配置のバランスを見直し、不揃いがあれば update_node で {node_id} だけを微調整してください。必要な修正が終わったら日本語で簡潔に完了報告してください。"
-        ),
-    }
 }
 
 pub(crate) fn validate_node_scoped_tool_call(
@@ -1842,6 +2783,16 @@ fn format_tool_detail(name: &str, args: &Value) -> String {
             if let Some(nid) = args.get("node_id").and_then(Value::as_str) {
                 if let Some(prop) = args.get("prop").and_then(Value::as_str) {
                     return format!("{nid} · {prop}");
+                }
+                if let Some(props) = args.get("props").and_then(Value::as_object)
+                    && !props.is_empty()
+                {
+                    if props.len() == 1
+                        && let Some(only) = props.keys().next()
+                    {
+                        return format!("{nid} · {}", only.trim_start_matches(':'));
+                    }
+                    return format!("{nid} · {}件", props.len());
                 }
                 if args.get("toggle_stack_axis").and_then(Value::as_bool) == Some(true) {
                     return format!("{nid} · 軸切替");
@@ -4028,11 +4979,27 @@ fn find_role_hint_node<'a>(
     lower: &str,
     allowed_kinds: &[&str],
 ) -> Option<&'a RenderNode> {
+    if (norm.contains("サブタイトル") || lower.contains("subtitle"))
+        && allowed_kinds.contains(&"text")
+    {
+        return find_node_by_predicate(root, |n| {
+            n.kind == "text" && n.id.to_ascii_lowercase().contains("subtitle")
+        });
+    }
     if (norm.contains("タイトル") || norm.contains("見出し") || lower.contains("title"))
         && allowed_kinds.contains(&"text")
     {
         return find_node_by_predicate(root, |n| {
-            n.kind == "text" && n.id.to_ascii_lowercase().contains("title")
+            n.kind == "text" && n.id.eq_ignore_ascii_case("title")
+        })
+        .or_else(|| {
+            find_node_by_predicate(root, |n| {
+                let id = n.id.to_ascii_lowercase();
+                n.kind == "text"
+                    && id.contains("title")
+                    && !id.contains("subtitle")
+                    && !id.contains("sub_title")
+            })
         })
         .or_else(|| find_node_by_predicate(root, |n| n.kind == "text"));
     }
@@ -4137,36 +5104,49 @@ mod tests {
     }
 
     #[test]
-    fn design_polish_request_detection_skips_single_property_edits() {
-        assert!(prompt_requests_design_polish("基本的な画面を作って"));
-        assert!(prompt_requests_design_polish("かっこいいデザインにして"));
-        assert!(prompt_requests_design_polish("もっと見やすく整えて"));
-        assert!(prompt_requests_design_polish("Build a task app"));
-        assert!(!prompt_requests_design_polish("サイズを24にして"));
-        assert!(!prompt_requests_design_polish("タイトルサイズを36にして"));
-        assert!(!prompt_requests_design_polish(
-            "画面のタイトルサイズを36にして"
-        ));
-        assert!(!prompt_requests_design_polish("全体を青くして"));
-        assert!(!prompt_requests_design_polish("画面を更新して"));
-        assert!(!prompt_requests_design_polish("画面を大きく更新して"));
-        assert!(!prompt_requests_design_polish("タイトルを調整して"));
-        assert!(!prompt_requests_design_polish("確認だけして"));
+    fn adaptive_effort_uses_low_on_first_turn_and_escalates_on_repair() {
+        let cfg = AiConfig {
+            backend: AiBackendKind::OpenAiCompatibleApi,
+            api_effort: "high".to_string(),
+            ..Default::default()
+        };
+        let first = effective_config_for_turn(&cfg, "タイトルを大きく", &AiEditScope::Screen, 0, false);
+        assert_eq!(first.api_effort, "low");
+
+        let repair = effective_config_for_turn(&cfg, "タイトルを大きく", &AiEditScope::Screen, 1, true);
+        assert_eq!(repair.api_effort, "high");
     }
 
     #[test]
-    fn refinement_prompt_requests_visual_detail_review() {
-        let screen = build_refinement_prompt(&AiEditScope::Screen);
-        assert!(screen.contains("仕上げ確認"));
-        assert!(screen.contains("余白"));
-        assert!(screen.contains("コントラスト"));
-
-        let node = build_refinement_prompt(&AiEditScope::Node {
-            node_id: "title".to_string(),
-        });
-        assert!(node.contains("仕上げ確認"));
-        assert!(node.contains("title"));
-        assert!(node.contains("微調整"));
+    fn strict_fast_local_filter_accepts_only_unambiguous_single_edits() {
+        assert!(is_strict_single_screen_edit_candidate(
+            "タイトルサイズを36にして",
+            "タイトルサイズを36にして"
+        ));
+        assert!(is_strict_single_screen_edit_candidate(
+            "コピーボタンの角丸を20にして",
+            "コピーボタンの角丸を20にして"
+        ));
+        assert!(is_strict_single_screen_edit_candidate(
+            "ボタンを縦並びにして",
+            "ボタンを縦並びにして"
+        ));
+        assert!(!is_strict_single_screen_edit_candidate(
+            "やっぱり48にして",
+            "やっぱり48にして"
+        ));
+        assert!(!is_strict_single_screen_edit_candidate(
+            "タイトルを赤くして、サイズを36にして",
+            "タイトルを赤くして、サイズを36にして"
+        ));
+        assert!(!is_strict_single_screen_edit_candidate(
+            "もっとモダンで見やすく整えて",
+            "もっとモダンで見やすく整えて"
+        ));
+        assert!(!is_strict_single_screen_edit_candidate(
+            "リセットボタンを追加して",
+            "リセットボタンを追加して"
+        ));
     }
 
     #[test]

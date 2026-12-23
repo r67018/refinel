@@ -2680,14 +2680,8 @@ fi
 
 if [ "$N" -eq 2 ]; then
   echo '{{"type":"system","subtype":"init","session_id":"sess-mock-1"}}'
-  echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"エラーを確認したのでサイズを更新します。"}}}}}}'
+  echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"エラーを確認したのでタイトルサイズを44に更新します。"}}}}}}'
   echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"<refinel_tool>{{\"name\":\"update_node\",\"arguments\":{{\"node_id\":\"title\",\"prop\":\"size\",\"value\":44}}}}</refinel_tool>"}}}}}}'
-  exit 0
-fi
-
-if [ "$N" -eq 3 ]; then
-  echo '{{"type":"system","subtype":"init","session_id":"sess-mock-1"}}'
-  echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"タイトルサイズを44に更新しました。"}}}}}}'
   exit 0
 fi
 
@@ -2744,14 +2738,13 @@ echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"
     assert_eq!(reply.tool_calls[0].status, ToolRunStatus::Error);
     assert_eq!(reply.tool_calls[1].status, ToolRunStatus::Success);
 
-    // Intermediate assistant commentary from each tool-use turn must stay in the log,
-    // not be replaced by only the final reply.
+    // Intermediate commentary from the failed turn stays in the log, and the repaired
+    // edit turn finishes immediately without an extra text-only round-trip.
     let turn_messages = chat.messages();
-    assert_eq!(turn_messages.len(), 4, "got: {turn_messages:?}");
+    assert_eq!(turn_messages.len(), 3, "got: {turn_messages:?}");
     assert_eq!(turn_messages[0].role, ChatRole::User);
     assert!(turn_messages[1].content.contains("変更を試します"));
-    assert!(turn_messages[2].content.contains("サイズを更新します"));
-    assert!(turn_messages[3].content.contains("44"));
+    assert!(turn_messages[2].content.contains("44"));
     assert!(chat.current_snapshot().streaming_text.is_empty());
 
     let (saw_streaming, saw_active_tools_during_run) = observer.await.expect("observer join");
@@ -2823,44 +2816,41 @@ async fn direct_openai_sse_streaming_executes_multi_turn_tool_loop() {
     let server_counter = Arc::clone(&turn_counter);
 
     let mock_server = tokio::spawn(async move {
-        for _ in 0..2 {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let turn = server_counter.fetch_add(1, Ordering::SeqCst) + 1;
-            let req_str = read_http_request(&mut socket).await;
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let _turn = server_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let req_str = read_http_request(&mut socket).await;
 
-            let body = if turn == 1 {
-                assert!(req_str.contains("Authorization: Bearer sk-mock-openai"));
-                assert!(
-                    req_str.contains("\"reasoning_effort\":\"high\""),
-                    "expected reasoning_effort in turn 1 req:\n{req_str}"
-                );
-                concat!(
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"サイズを\"}}]}\n\n",
-                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"update_node\",\"arguments\":\"{\\\"node_id\\\":\\\"title\\\",\"}}]}}]}\n\n",
-                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"prop\\\":\\\"size\\\",\\\"value\\\":36}\"}}]}}]}\n\n",
-                    "data: [DONE]\n\n"
-                )
-            } else {
-                assert!(
-                    req_str.contains("\"role\":\"tool\""),
-                    "turn 2 req:\n{req_str}"
-                );
-                concat!(
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"タイトルを36に変更しました。\"}}]}\n\n",
-                    "data: [DONE]\n\n"
-                )
-            };
+        assert!(
+            req_str
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-mock-openai"),
+            "missing bearer auth header:\n{req_str}"
+        );
+        assert!(
+            req_str.contains("\"reasoning_effort\":\"low\""),
+            "expected adaptive low reasoning_effort on first turn:\n{req_str}"
+        );
+        assert!(
+            req_str.contains("[現在の画面情報]"),
+            "expected inline screen context in first turn:\n{req_str}"
+        );
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"タイトルを36に変更しました。\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"update_node\",\"arguments\":\"{\\\"node_id\\\":\\\"title\\\",\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"prop\\\":\\\"size\\\",\\\"value\\\":\\\"36\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
 
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = socket.write_all(resp.as_bytes()).await;
-            let _ = socket.shutdown().await;
-        }
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+        let _ = socket.shutdown().await;
     });
 
     let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
@@ -2884,10 +2874,17 @@ async fn direct_openai_sse_streaming_executes_multi_turn_tool_loop() {
     .expect("store mock openai key");
 
     let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
-    let reply = chat.send_user_message("タイトルサイズを36にして").await;
+    let reply = chat
+        .send_user_message("タイトルを見やすく36サイズに強調して")
+        .await;
     assert!(reply.content.contains("36"), "reply was: {}", reply.content);
     assert_eq!(reply.tool_calls.len(), 1);
     assert_eq!(reply.tool_calls[0].status, ToolRunStatus::Success);
+    assert_eq!(
+        turn_counter.load(Ordering::SeqCst),
+        1,
+        "pure edit turn must complete in 1 LLM round-trip"
+    );
 
     let (snap, src) = session.snapshot().await;
     assert!(src.contains(":size 36"), "src was:\n{src}");
@@ -2898,16 +2895,16 @@ async fn direct_openai_sse_streaming_executes_multi_turn_tool_loop() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn design_request_automatically_reviews_and_refines_details_before_finishing() {
+async fn design_request_completes_in_single_turn_without_extra_refinement_rounds() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = TempDirGuard::new("ai-polish-loop");
+    let tmp = TempDirGuard::new("ai-single-turn-design");
     let rfl_path = tmp.file("counter.rfl");
     std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
 
     let counter_file = tmp.file("turn_count.txt");
     let prompt_log = tmp.file("prompt_log.txt");
-    let script_path = tmp.file("mock_polish_cli.sh");
+    let script_path = tmp.file("mock_design_cli.sh");
 
     let script = format!(
         r##"#!/bin/sh
@@ -2923,22 +2920,9 @@ N=$((N + 1))
 echo "$N" > "$COUNT_FILE"
 
 if [ "$N" -eq 1 ]; then
-  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"title","prop":"size","value":40}}}}</refinel_tool>'
-  exit 0
-fi
-
-if [ "$N" -eq 2 ]; then
-  echo '変更を適用しました。'
-  exit 0
-fi
-
-if [ "$N" -eq 3 ]; then
-  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"inc_btn","prop":"radius","value":20}}}}</refinel_tool>'
-  exit 0
-fi
-
-if [ "$N" -eq 4 ]; then
   echo '余白と角丸のバランスを整えました。'
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"title","prop":"size","value":40}}}}</refinel_tool>'
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"inc_btn","prop":"radius","value":20}}}}</refinel_tool>'
   exit 0
 fi
 
@@ -2947,9 +2931,9 @@ echo '余計な追加呼び出しです。'
         counter = counter_file.display(),
         prompt_log = prompt_log.display(),
     );
-    std::fs::write(&script_path, script).expect("write mock_polish_cli.sh");
+    std::fs::write(&script_path, script).expect("write mock_design_cli.sh");
     std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod mock_polish_cli.sh");
+        .expect("chmod mock_design_cli.sh");
 
     let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
     let cfg = AiConfig {
@@ -2973,12 +2957,12 @@ echo '余計な追加呼び出しです。'
     );
     assert!(
         reply.content.contains("余白と角丸"),
-        "final reply should keep the polished report, got: {}",
+        "final reply should keep the turn summary, got: {}",
         reply.content
     );
     assert!(
         !reply.content.contains("余計な追加呼び出し"),
-        "unexpected extra refinement round: {}",
+        "unexpected extra round: {}",
         reply.content
     );
 
@@ -2988,13 +2972,13 @@ echo '余計な追加呼び出しです。'
 
     let logged = std::fs::read_to_string(&prompt_log).expect("read prompt log");
     assert!(
-        logged.contains("仕上げ確認に進んでください"),
-        "expected automatic refinement prompt in log:\n{logged}"
+        logged.contains("[現在の画面情報]"),
+        "expected inline screen context in prompt log:\n{logged}"
     );
     assert_eq!(
         std::fs::read_to_string(&counter_file).unwrap().trim(),
-        "4",
-        "expected one refinement round only"
+        "1",
+        "expected single-turn completion without extra refinement round"
     );
 }
 
@@ -3041,13 +3025,15 @@ async fn openai_verify_probes_are_allowed_and_collapsed_in_work_log() {
                 })
                 .to_string();
                 sse_tool_call(&format!("call_verify_{turn}"), "verify", &arguments)
-            } else if turn == 2 {
-                let arguments =
-                    json!({ "node_id": "title", "prop": "size", "value": 42 }).to_string();
-                sse_tool_call("call_update_0", "update_node", &arguments)
             } else {
                 sent_final = true;
-                sse_text("適用しました。")
+                let arguments =
+                    json!({ "node_id": "title", "prop": "size", "value": 42 }).to_string();
+                format!(
+                    "{}{}",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"適用しました。\"}}]}\n\n",
+                    sse_tool_call("call_update_0", "update_node", &arguments)
+                )
             };
             write_sse_response(&mut socket, &response_body).await;
             if sent_final {
@@ -3129,11 +3115,9 @@ async fn openai_repeated_verify_turns_are_stopped_with_guidance() {
                 })
             });
 
-            let response_body = if sent_update {
-                sent_final = true;
-                sse_text("適用しました。")
-            } else if saw_guard {
+            let response_body = if saw_guard {
                 sent_update = true;
+                sent_final = true;
                 let arguments =
                     json!({ "node_id": "title", "prop": "size", "value": 33 }).to_string();
                 sse_tool_call(&format!("call_update_{turn}"), "update_node", &arguments)
@@ -3146,7 +3130,7 @@ async fn openai_repeated_verify_turns_are_stopped_with_guidance() {
                 sse_tool_call(&format!("call_verify_{turn}"), "verify", &arguments)
             };
             write_sse_response(&mut socket, &response_body).await;
-            if sent_final {
+            if sent_final && sent_update {
                 break;
             }
         }
@@ -3222,12 +3206,10 @@ async fn openai_failed_edit_attempts_get_separate_repair_turns() {
                 })
                 .to_string();
                 sse_tool_call(&format!("call_bad_{turn}"), "replace_screen", &arguments)
-            } else if turn == 8 {
-                let arguments = json!({ "sexpr": valid_source }).to_string();
-                sse_tool_call("call_good_0", "replace_screen", &arguments)
             } else {
                 sent_final = true;
-                sse_text("適用しました。")
+                let arguments = json!({ "sexpr": valid_source }).to_string();
+                sse_tool_call("call_good_0", "replace_screen", &arguments)
             };
             write_sse_response(&mut socket, &response_body).await;
             if sent_final {
@@ -3437,7 +3419,9 @@ async fn fetch_models_discovers_openai_compatible_and_cli_models_and_ws_protocol
                 "unexpected request line:\n{req_str}"
             );
             assert!(
-                req_str.contains("Authorization: Bearer sk-test-models"),
+                req_str
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer sk-test-models"),
                 "missing bearer auth header:\n{req_str}"
             );
 
@@ -3641,6 +3625,7 @@ if [ "$N" -eq 3 ]; then
 fi
 
 if [ "$N" -eq 4 ]; then
+  echo 'タイトルの文字色とサイズだけを調整しました。'
   echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"title","prop":"color","value":"#38BDF8"}}}}</refinel_tool>'
   echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"title","prop":"size","value":84}}}}</refinel_tool>'
   exit 0
@@ -3759,22 +3744,20 @@ N=$((N + 1))
 echo "$N" > "$COUNT_FILE"
 
 if [ "$N" -eq 1 ]; then
+  echo '<refinel_tool>{{"name":"get_state","arguments":{{}}}}</refinel_tool>'
   echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"title","prop":"size","value":52}}}}</refinel_tool>'
   echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"title","prop":"color","value":"#10B981"}}}}</refinel_tool>'
   exit 0
 fi
 
 if [ "$N" -eq 2 ]; then
+  echo '1回目の変更を適用しました。'
   echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"inc_btn","prop":"radius","value":18}}}}</refinel_tool>'
   exit 0
 fi
 
 if [ "$N" -eq 3 ]; then
-  echo '1回目の変更を適用しました。'
-  exit 0
-fi
-
-if [ "$N" -eq 4 ]; then
+  echo '2回目の変更を適用しました。'
   echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"title","prop":"size","value":64}}}}</refinel_tool>'
   echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"copy_btn","prop":"radius","value":20}}}}</refinel_tool>'
   exit 0
@@ -5261,6 +5244,7 @@ N=$((N + 1))
 echo "$N" > "$COUNT_FILE"
 
 if [ "$N" -eq 1 ]; then
+  echo 'リセットボタンを追加しました。'
   echo '<refinel_tool>{{"name":"apply_edits","arguments":{{"edits":[{{"tool":"upsert_action","arguments":{{"name":"reset","params":[],"body":{{"kind":"set","target":"count","value":0}}}}}},{{"tool":"insert_node","arguments":{{"parent_id":"buttons","index":0,"node":{{"id":"reset_btn","kind":"button","props":{{"label":"Reset","on-tap":{{"action":"reset"}}}}}}}}}}]}}}}</refinel_tool>'
   exit 0
 fi
@@ -5312,12 +5296,8 @@ echo 'リセットボタンを追加しました。'
         "prompt must list batch editing"
     );
     assert!(
-        !logged.contains("現在のドキュメント"),
-        "minimal prompt must not embed the document"
-    );
-    assert!(
-        !logged.contains("\"tokens\":"),
-        "minimal prompt must not embed document JSON"
+        logged.contains("[現在の画面情報]"),
+        "prompt must inline structured screen context"
     );
     assert!(
         !logged.contains("現在の .rfl ソース"),
@@ -5733,4 +5713,257 @@ async fn dev_session_tick_loop_advances_state_and_respects_pause() {
     assert_eq!(paused_val, later_val, "ticks must not advance while paused");
 
     tick_handle.abort();
+}
+
+#[tokio::test]
+async fn update_node_accepts_numeric_strings_and_props_map() {
+    let session = DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source");
+
+    session
+        .call_tool_direct(
+            "update_node",
+            json!({ "node_id": "title", "prop": "size", "value": "42" }),
+        )
+        .await
+        .expect("numeric string size");
+    let (_, src) = session.snapshot().await;
+    assert!(src.contains(":size 42"), "src:\n{src}");
+
+    session
+        .call_tool_direct(
+            "update_node",
+            json!({
+                "node_id": "title",
+                "props": {
+                    "size": "48",
+                    "color": "#2563EB"
+                }
+            }),
+        )
+        .await
+        .expect("props map multi update");
+    let (_, src2) = session.snapshot().await;
+    assert!(src2.contains(":size 48"), "src2:\n{src2}");
+    assert!(src2.contains(":color \"#2563EB\""), "src2:\n{src2}");
+}
+
+#[tokio::test]
+async fn fast_local_edits_apply_without_llm_and_avoid_subtitle_mismatch() {
+    let rfl_with_subtitle = r##"(app SubApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (view
+      (vstack :id "home" :gap 12 :padding 16 :bg :color/bg
+        (text :id "subtitle" :value "SUB" :size 12 :color :color/text)
+        (text :id "title" :value "MAIN" :size 28 :color :color/text)
+        (hstack :id "buttons" :gap 8
+          (button :id "copy_btn" :label "Copy" :radius 10))))))"##;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let llm_hits = Arc::new(AtomicU64::new(0));
+    let hits_srv = Arc::clone(&llm_hits);
+    let mock_server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request(&mut socket).await;
+            let body = sse_tool_call(
+                "call_llm_1",
+                "update_node",
+                &json!({ "node_id": "title", "props": { "size": 52, "color": "#DC2626" } })
+                    .to_string(),
+            );
+            write_sse_response(&mut socket, &body).await;
+        }
+    });
+
+    let session = DevSession::from_source(rfl_with_subtitle.to_string(), None).expect("session");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("key");
+    let chat = AiChatEngine::with_config_and_secrets(Arc::clone(&session), cfg, secrets);
+
+    // 1. Unambiguous single edit applies locally in 0 LLM calls and targets `title`, NOT `subtitle`.
+    let r1 = chat.send_user_message("タイトルサイズを36にして").await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 0);
+    assert!(
+        !r1.content.contains("title"),
+        "visible reply must hide internal node IDs: {}",
+        r1.content
+    );
+    let (snap1, _) = session.snapshot().await;
+    let sub_size = snap1
+        .tree
+        .find_by_id("subtitle")
+        .and_then(|n| n.props.iter().find(|p| p.name == "size"))
+        .map(|p| &p.value);
+    assert_eq!(sub_size, Some(&ResolvedPropValue::Number { value: 12.0 }));
+    let title_size = snap1
+        .tree
+        .find_by_id("title")
+        .and_then(|n| n.props.iter().find(|p| p.name == "size"))
+        .map(|p| &p.value);
+    assert_eq!(title_size, Some(&ResolvedPropValue::Number { value: 36.0 }));
+
+    // 2. Compound multi-property request bypasses fast local path and hits LLM.
+    let _ = chat
+        .send_user_message("タイトルを赤くして、サイズを52にして")
+        .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+    let (_, src2) = session.snapshot().await;
+    assert!(src2.contains(":size 52"), "src2:\n{src2}");
+    assert!(src2.contains(":color \"#DC2626\""), "src2:\n{src2}");
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn openai_streaming_executes_first_tool_before_stream_finishes() {
+    let session = DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let mock_server = tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let _ = read_http_request(&mut socket).await;
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let _ = socket.write_all(headers.as_bytes()).await;
+
+        let write_chunk = |s: &str| format!("{:x}\r\n{}\r\n", s.len(), s);
+        let first_part = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_s0\",\"type\":\"function\",\"function\":{\"name\":\"update_node\",\"arguments\":\"{\\\"node_id\\\":\\\"title\\\",\\\"prop\\\":\\\"size\\\",\\\"value\\\":46}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_s1\",\"type\":\"function\",\"function\":{\"name\":\"update_node\",\"arguments\":\"{\\\"node_id\\\":\\\"copy_btn\\\",\"}}]}}]}\n\n"
+        );
+        let _ = socket.write_all(write_chunk(first_part).as_bytes()).await;
+        let _ = socket.flush().await;
+
+        // Hold stream open until the test observes the first edit applied live.
+        let _ = release_rx.await;
+
+        let second_part = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"\\\"prop\\\":\\\"radius\\\",\\\"value\\\":22}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let _ = socket.write_all(write_chunk(second_part).as_bytes()).await;
+        let _ = socket.write_all(b"0\r\n\r\n").await;
+        let _ = socket.shutdown().await;
+    });
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("key");
+    let chat = Arc::new(AiChatEngine::with_config_and_secrets(
+        Arc::clone(&session),
+        cfg,
+        secrets,
+    ));
+
+    let mut diff_rx = session.subscribe();
+    let chat_task = {
+        let chat_c = Arc::clone(&chat);
+        tokio::spawn(async move {
+            chat_c
+                .send_user_message("デザインを複合調整して")
+                .await
+        })
+    };
+
+    // First edit must land BEFORE we release the second SSE chunk!
+    let saw_first_live = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(msg) = diff_rx.recv().await {
+            if matches!(msg, ServerMessage::Diff { .. }) {
+                let (_, src) = session.snapshot().await;
+                if src.contains(":size 46") {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        saw_first_live,
+        "first tool call should apply live before SSE stream finishes"
+    );
+
+    let _ = release_tx.send(());
+    let reply = chat_task.await.expect("chat task join");
+    assert_eq!(reply.tool_calls.len(), 2);
+    let (_, final_src) = session.snapshot().await;
+    assert!(final_src.contains(":size 46"));
+    assert!(final_src.contains(":radius 22"));
+    let _ = mock_server.await;
+}
+
+#[tokio::test]
+async fn interrupting_active_ai_request_preserves_new_request_state() {
+    let session = DevSession::from_source(COUNTER_RFL.to_string(), None).expect("from_source");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let mock_server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let _ = read_http_request(&mut socket).await;
+            let _ = accepted_tx.send(());
+            // Keep slow request open until interrupted.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut cfg = AiConfig {
+        backend: AiBackendKind::OpenAiCompatibleApi,
+        api_model: "mock-model".to_string(),
+        api_base_url: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    cfg.apply_secret_update(secrets.as_ref(), SecretUpdate::Set("sk-test".to_string()))
+        .expect("key");
+    let chat = Arc::new(AiChatEngine::with_config_and_secrets(
+        Arc::clone(&session),
+        cfg,
+        secrets,
+    ));
+
+    let slow_task = {
+        let c = Arc::clone(&chat);
+        tokio::spawn(async move { c.send_user_message("デザインを全体的に変えて").await })
+    };
+    accepted_rx.await.expect("slow request accepted");
+
+    // Interrupt with a new instant request while the first is still busy.
+    let fast_reply = chat.send_user_message("タイトルサイズを36にして").await;
+    assert!(fast_reply.content.contains("36"));
+    let _ = slow_task.await;
+
+    let snap = chat.current_snapshot();
+    assert!(!snap.busy);
+    assert!(
+        !snap
+            .messages
+            .iter()
+            .any(|m| m.content.contains("中断しました")),
+        "superseded request must not append stale cancellation reply: {:?}",
+        snap.messages
+    );
+    mock_server.abort();
 }
