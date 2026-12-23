@@ -45,6 +45,8 @@ pub struct StudioSettings {
     pub mock_mode: bool,
     #[serde(default)]
     pub ai_advanced_settings_open: bool,
+    #[serde(default)]
+    pub left_drawer_pinned: bool,
 }
 
 impl Default for StudioSettings {
@@ -57,6 +59,7 @@ impl Default for StudioSettings {
             chat_presentation: InspectorPresentation::SidePanel,
             mock_mode: false,
             ai_advanced_settings_open: false,
+            left_drawer_pinned: false,
         }
     }
 }
@@ -351,6 +354,7 @@ mod tests {
             chat_presentation: InspectorPresentation::SidePanel,
             mock_mode: true,
             ai_advanced_settings_open: true,
+            left_drawer_pinned: true,
         };
         storage.save_settings(&settings).expect("save settings");
         let reloaded_settings = storage.load_settings();

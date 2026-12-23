@@ -263,10 +263,30 @@ struct EditOverlayPrepaint {
     drag_badge: Option<PreparedPill>,
 }
 
+#[derive(Debug, Clone)]
+pub struct CanvasSliderDragStart {
+    pub state_name: String,
+    pub is_int: bool,
+    pub min: f64,
+    pub max: f64,
+    pub step: Option<f64>,
+    pub bounds: Bounds<Pixels>,
+    pub pointer_x: Pixels,
+    pub on_change: Option<(String, Vec<RuntimeValue>)>,
+    pub change_event_source: Option<String>,
+}
+
 /// Callbacks wired from `StudioView` into the canvas tree renderer.
 pub struct CanvasCallbacks {
     pub on_invoke_action: Rc<dyn Fn(String, Vec<RuntimeValue>, &mut Window, &mut gpui::App)>,
     pub on_invoke_event: Rc<dyn Fn(String, String, &mut Window, &mut gpui::App)>,
+    pub on_set_state: Rc<dyn Fn(String, RuntimeValue, &mut Window, &mut gpui::App)>,
+    pub on_start_canvas_slider_drag:
+        Rc<dyn Fn(CanvasSliderDragStart, &mut Window, &mut gpui::App)>,
+    pub on_toggle_select: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_toggle_date_picker: Rc<dyn Fn(String, i32, u32, &mut Window, &mut gpui::App)>,
+    pub on_navigate_date_picker: Rc<dyn Fn(i32, u32, &mut Window, &mut gpui::App)>,
+    pub on_toggle_password_visibility: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_select_node: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_edit_text_node: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_right_click_node: Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut gpui::App)>,
@@ -296,6 +316,10 @@ pub struct CanvasRenderOptions<'a> {
     pub animation_starts: Option<&'a HashMap<String, f64>>,
     /// Active on-canvas text editor rendered in place of the matching text/button content.
     pub inline_text_edit: Option<InlineTextEditRender<'a>>,
+    pub open_select_id: Option<&'a str>,
+    pub open_date_picker: Option<(&'a str, i32, u32)>,
+    pub revealed_passwords: Option<&'a std::collections::HashSet<String>>,
+    pub is_component_preview: bool,
 }
 
 impl<'a> CanvasRenderOptions<'a> {
@@ -314,25 +338,22 @@ pub fn animation_spec_from_props(
     refinel_core::AnimationSpec::from_resolved_props(props)
 }
 
-fn wrap_animated_element(
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NodeMotionTransform {
+    opacity: f32,
+    translate_x: f32,
+    translate_y: f32,
+}
+
+fn resolve_motion_and_offset(
     node: &RenderNode,
-    client: &StudioClientState,
+    props: &HashMap<String, ResolvedPropValue>,
     opts: &CanvasRenderOptions<'_>,
-    theme: &ResolvedTheme,
-    child: AnyElement,
-) -> AnyElement {
-    let props = if opts.apply_live_overrides {
-        client.effective_props(node)
-    } else {
-        node.props
-            .iter()
-            .map(|p| (p.name.clone(), p.value.clone()))
-            .collect::<HashMap<_, _>>()
-    };
+) -> Option<NodeMotionTransform> {
     let offset_x = number_val(props.get("offset-x")).unwrap_or(0.0);
     let offset_y = number_val(props.get("offset-y")).unwrap_or(0.0);
     let has_offset = offset_x.abs() > 0.01 || offset_y.abs() > 0.01;
-    let anim_frame = animation_spec_from_props(&props).and_then(|spec| {
+    let anim_frame = animation_spec_from_props(props).and_then(|spec| {
         let triggered = props.contains_key("animate-on");
         match opts.animation_elapsed_ms(&node.id) {
             Some(elapsed) => Some(spec.evaluate(elapsed)),
@@ -342,35 +363,149 @@ fn wrap_animated_element(
     });
 
     if anim_frame.is_none() && !has_offset {
-        return child;
+        return None;
     }
 
     let frame = anim_frame.unwrap_or_default();
-    let tx = frame.translate_x + offset_x;
-    let ty = frame.translate_y + offset_y;
-    apply_motion_and_offset(child, frame.opacity, tx, ty, theme)
+    Some(NodeMotionTransform {
+        opacity: frame.opacity,
+        translate_x: frame.translate_x + offset_x,
+        translate_y: frame.translate_y + offset_y,
+    })
 }
 
-fn apply_motion_and_offset(
-    child: AnyElement,
-    opacity: f32,
-    translate_x: f32,
-    translate_y: f32,
-    theme: &ResolvedTheme,
-) -> AnyElement {
-    let mut wrapper = div()
-        .flex()
-        .flex_col()
-        .relative()
-        .when(opacity < 0.999, |d| d.opacity(opacity.clamp(0.0, 1.0)));
-    if translate_x.abs() > 0.01 || translate_y.abs() > 0.01 {
-        wrapper = wrapper
-            .relative()
-            .left(px(translate_x))
-            .top(px(translate_y));
+pub(crate) fn apply_motion_and_offset(
+    mut d: gpui::Stateful<gpui::Div>,
+    node: &RenderNode,
+    props: &HashMap<String, ResolvedPropValue>,
+    opts: &CanvasRenderOptions<'_>,
+) -> gpui::Stateful<gpui::Div> {
+    let Some(motion) = resolve_motion_and_offset(node, props, opts) else {
+        return d;
+    };
+    if motion.opacity < 0.999 {
+        d = d.opacity(motion.opacity.clamp(0.0, 1.0));
     }
-    let _ = theme;
-    wrapper.child(child).into_any_element()
+    if motion.translate_x.abs() > 0.01 {
+        d = d.left(px(motion.translate_x));
+    }
+    if motion.translate_y.abs() > 0.01 {
+        d = d.top(px(motion.translate_y));
+    }
+    d
+}
+
+const COMPONENT_GRID_MINOR_STEP: f32 = 24.0;
+const COMPONENT_GRID_MAJOR_INTERVAL: usize = 4;
+const COMPONENT_GRID_LINE_THICKNESS: f32 = 1.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ComponentGridColors {
+    pub background: Hsla,
+    pub minor_line: Hsla,
+    pub major_line: Hsla,
+}
+
+/// Returns a dedicated neutral workbench surface + grid palette for standalone component editing.
+/// Uses a slightly recessed light gray in Light mode and deep neutral charcoal in Dark mode so
+/// white/dark component surfaces stand out clearly while text and shadows remain true to theme.
+pub(crate) fn component_grid_colors(is_dark: bool) -> ComponentGridColors {
+    if is_dark {
+        ComponentGridColors {
+            background: theme::rgb_u8(11, 13, 18), // #0B0D12
+            minor_line: theme::rgba_u8(226, 232, 240, 20),
+            major_line: theme::rgba_u8(226, 232, 240, 42),
+        }
+    } else {
+        ComponentGridColors {
+            background: theme::rgb_u8(235, 238, 243), // #EBEEF3
+            minor_line: theme::rgba_u8(15, 23, 42, 20),
+            major_line: theme::rgba_u8(15, 23, 42, 42),
+        }
+    }
+}
+
+pub(crate) fn component_grid_lines(
+    origin: f32,
+    extent: f32,
+    step: f32,
+    major_interval: usize,
+) -> Vec<(f32, bool)> {
+    if extent <= 0.0 || step <= 0.0 {
+        return Vec::new();
+    }
+    let min_pos = origin + 0.5;
+    let max_pos = origin + extent - 0.5;
+    let mut lines = Vec::new();
+    let mut index = 1usize;
+    loop {
+        let pos = (origin + (index as f32) * step).round();
+        if pos >= max_pos {
+            break;
+        }
+        if pos > min_pos {
+            let is_major = major_interval > 0 && index.is_multiple_of(major_interval);
+            lines.push((pos, is_major));
+        }
+        index += 1;
+    }
+    lines
+}
+
+fn paint_component_grid_background(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    colors: ComponentGridColors,
+) {
+    let x0 = f32::from(bounds.origin.x);
+    let y0 = f32::from(bounds.origin.y);
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+
+    window.paint_quad(fill(bounds, colors.background));
+
+    for (x, is_major) in component_grid_lines(
+        x0,
+        width,
+        COMPONENT_GRID_MINOR_STEP,
+        COMPONENT_GRID_MAJOR_INTERVAL,
+    ) {
+        let color = if is_major {
+            colors.major_line
+        } else {
+            colors.minor_line
+        };
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(x), px(y0)),
+                size(px(COMPONENT_GRID_LINE_THICKNESS), px(height)),
+            ),
+            color,
+        ));
+    }
+
+    for (y, is_major) in component_grid_lines(
+        y0,
+        height,
+        COMPONENT_GRID_MINOR_STEP,
+        COMPONENT_GRID_MAJOR_INTERVAL,
+    ) {
+        let color = if is_major {
+            colors.major_line
+        } else {
+            colors.minor_line
+        };
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(x0), px(y)),
+                size(px(width), px(COMPONENT_GRID_LINE_THICKNESS)),
+            ),
+            color,
+        ));
+    }
 }
 
 /// Renders a Refinel `RenderNode` tree inside GPUI with SwiftUI parity, live bounds tracking,
@@ -393,7 +528,7 @@ pub fn render_canvas_tree(
     let tree_el = render_node(
         root,
         None,
-        true,
+        !opts.is_component_preview,
         false,
         client,
         theme,
@@ -405,6 +540,25 @@ pub fn render_canvas_tree(
         is_edit_mode,
     );
 
+    let component_grid_colors = opts
+        .is_component_preview
+        .then(|| component_grid_colors(theme.is_dark));
+
+    let scroll_content = if opts.is_component_preview {
+        div()
+            .w_full()
+            .min_h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .p(px(48.0))
+            .child(tree_el)
+            .into_any_element()
+    } else {
+        tree_el
+    };
+
     let scroll_wrap = div()
         .id(SharedString::from(format!(
             "canvas_scroll:{}",
@@ -415,7 +569,7 @@ pub fn render_canvas_tree(
         .flex()
         .flex_col()
         .overflow_y_scroll()
-        .child(tree_el);
+        .child(scroll_content);
 
     let mut container = div()
         .relative()
@@ -433,7 +587,11 @@ pub fn render_canvas_tree(
                     reg.paint_order.clear();
                     reg.spacing_handles.clear();
                 },
-                |_, _, _, _| {},
+                move |bounds, _, window, _| {
+                    if let Some(colors) = component_grid_colors {
+                        paint_component_grid_background(window, bounds, colors);
+                    }
+                },
             )
             .absolute()
             .inset_0(),
@@ -1604,38 +1762,6 @@ fn render_node(
     callbacks: &CanvasCallbacks,
     is_edit_mode: bool,
 ) -> AnyElement {
-    let inner = render_node_inner(
-        node,
-        parent_id,
-        is_root,
-        parent_is_hstack,
-        client,
-        theme,
-        fonts,
-        text_inputs,
-        bounds_reg,
-        opts,
-        callbacks,
-        is_edit_mode,
-    );
-    wrap_animated_element(node, client, opts, theme, inner)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_node_inner(
-    node: &RenderNode,
-    parent_id: Option<&str>,
-    is_root: bool,
-    parent_is_hstack: bool,
-    client: &StudioClientState,
-    theme: &ResolvedTheme,
-    fonts: &FontCatalog,
-    text_inputs: &HashMap<String, Entity<StudioTextInput>>,
-    bounds_reg: &Rc<RefCell<NodeBoundsRegistry>>,
-    opts: &CanvasRenderOptions<'_>,
-    callbacks: &CanvasCallbacks,
-    is_edit_mode: bool,
-) -> AnyElement {
     if node.kind == "if" {
         if let Some(active) = node.children.first() {
             return render_node(
@@ -1825,6 +1951,7 @@ fn render_node_inner(
                     is_edit_mode,
                 ));
             }
+            d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
         "hstack" => {
@@ -1875,6 +2002,7 @@ fn render_node_inner(
                     is_edit_mode,
                 ));
             }
+            d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
         "box" => {
@@ -1922,6 +2050,7 @@ fn render_node_inner(
                     is_edit_mode,
                 ));
             }
+            d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
         "zstack" => {
@@ -1973,6 +2102,7 @@ fn render_node_inner(
                 ));
                 d = d.child(layer);
             }
+            d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
         "text" => {
@@ -1991,7 +2121,7 @@ fn render_node_inner(
             let wrap_mode = TextWrap::from_resolved(props.get("wrap"));
             let text_align = keyword_val(props.get("align"))
                 .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
+                .unwrap_or_else(|| "leading".to_string());
             let inline_edit = opts
                 .inline_text_edit
                 .as_ref()
@@ -2006,7 +2136,6 @@ fn render_node_inner(
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_center()
                 .when(icon_name.is_some() && has_text, |el| el.gap(px(6.0)))
                 .p(px(padding))
                 .rounded(px(radius))
@@ -2015,8 +2144,14 @@ fn render_node_inner(
                 .text_size(px(size_pt))
                 .line_height(px((size_pt * 1.24).max(16.0)))
                 .text_color(fg);
+            d = match text_align.as_str() {
+                "center" => d.justify_center(),
+                "trailing" | "right" => d.justify_end(),
+                _ => d.justify_start(),
+            };
             if !is_root
                 && number_val(props.get("width")).is_none()
+                && percent_val(props.get("width")).is_none()
                 && !is_fill_val(props.get("width"))
             {
                 d = d.max_w_full().min_w_0();
@@ -2024,7 +2159,11 @@ fn render_node_inner(
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
             d = apply_border(d, &props, theme);
-            if inline_edit.is_some() && !is_root && number_val(props.get("width")).is_none() {
+            if inline_edit.is_some()
+                && !is_root
+                && number_val(props.get("width")).is_none()
+                && percent_val(props.get("width")).is_none()
+            {
                 d = d.min_w(px((size_pt * 2.5).max(64.0)));
             }
             d = wrap_interactive(d);
@@ -2087,6 +2226,7 @@ fn render_node_inner(
                         .child(edit.input.clone()),
                 );
             }
+            d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
         "button" => {
@@ -2113,9 +2253,13 @@ fn render_node_inner(
             let is_icon_only = icon_name.is_some() && !has_label;
             let has_explicit_size = !is_root
                 && (props.get("width").is_some_and(|v| {
-                    number_val(Some(v)).is_some() || is_fill_val(Some(v))
+                    number_val(Some(v)).is_some()
+                        || percent_val(Some(v)).is_some()
+                        || is_fill_val(Some(v))
                 }) || props.get("height").is_some_and(|v| {
-                    number_val(Some(v)).is_some() || is_fill_val(Some(v))
+                    number_val(Some(v)).is_some()
+                        || percent_val(Some(v)).is_some()
+                        || is_fill_val(Some(v))
                 }));
             let (pad_x, pad_y) = match number_val(props.get("padding")) {
                 Some(p) => (p, p),
@@ -2159,6 +2303,8 @@ fn render_node_inner(
             } else {
                 let explicit_w = number_val(props.get("width"));
                 let explicit_h = number_val(props.get("height"));
+                let width_percent = percent_val(props.get("width"));
+                let height_percent = percent_val(props.get("height"));
                 let width_fill = is_fill_val(props.get("width"));
                 let height_fill = is_fill_val(props.get("height"));
                 if width_fill {
@@ -2167,6 +2313,8 @@ fn render_node_inner(
                     } else {
                         d = d.w_full().min_w_0();
                     }
+                } else if let Some(pct) = width_percent {
+                    d = d.w(relative(pct / 100.0)).min_w_0();
                 } else if let Some(w) = explicit_w {
                     d = d.w(px(w));
                 }
@@ -2176,6 +2324,8 @@ fn render_node_inner(
                     } else {
                         d = d.flex_1().min_h_0();
                     }
+                } else if let Some(pct) = height_percent {
+                    d = d.h(relative(pct / 100.0)).min_h_0();
                 } else if let Some(h) = explicit_h {
                     d = d.h(px(h));
                 }
@@ -2187,15 +2337,19 @@ fn render_node_inner(
                 if !main_axis_fill
                     && should_prevent_flex_shrink(
                         "button",
-                        explicit_w.is_some(),
-                        explicit_h.is_some(),
+                        explicit_w.is_some() || width_percent.is_some(),
+                        explicit_h.is_some() || height_percent.is_some(),
                         parent_is_hstack,
                     )
                 {
                     d = d.flex_shrink_0();
                 }
             }
-            if inline_edit.is_some() && !is_root && number_val(props.get("width")).is_none() {
+            if inline_edit.is_some()
+                && !is_root
+                && number_val(props.get("width")).is_none()
+                && percent_val(props.get("width")).is_none()
+            {
                 d = d.min_w(px((size_pt * 2.5).max(64.0)));
             }
 
@@ -2242,6 +2396,7 @@ fn render_node_inner(
                         .child(edit.input.clone()),
                 );
             }
+            d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
         "text-field" => {
@@ -2267,9 +2422,10 @@ fn render_node_inner(
             let input_key = format!("tf:{}:{}", opts.scope_id, node.id);
 
             let explicit_width = number_val(props.get("width"));
+            let width_percent = percent_val(props.get("width"));
             let width_fill = is_fill_val(props.get("width"));
             let height_fill = is_fill_val(props.get("height"));
-            let has_explicit_width = explicit_width.is_some() || width_fill;
+            let has_explicit_width = explicit_width.is_some() || width_percent.is_some() || width_fill;
             let ideal_content_w = default_text_field_content_width(&placeholder, size_pt, pad_x);
 
             let mut d = div()
@@ -2288,12 +2444,15 @@ fn render_node_inner(
                 d = d.w_full().min_h_full().flex_shrink_0();
             } else {
                 let explicit_h = number_val(props.get("height"));
+                let height_percent = percent_val(props.get("height"));
                 if width_fill {
                     if parent_is_hstack {
                         d = d.flex_1().min_w_0();
                     } else {
                         d = d.w_full().max_w_full();
                     }
+                } else if let Some(pct) = width_percent {
+                    d = d.w(relative(pct / 100.0)).min_w_0();
                 } else if let Some(w) = explicit_width {
                     d = d.w(px(w));
                 } else if parent_is_hstack {
@@ -2307,6 +2466,8 @@ fn render_node_inner(
                     } else {
                         d = d.flex_1().min_h_0();
                     }
+                } else if let Some(pct) = height_percent {
+                    d = d.h(relative(pct / 100.0)).min_h_0();
                 } else if let Some(h) = explicit_h {
                     d = d.h(px(h));
                 }
@@ -2318,8 +2479,10 @@ fn render_node_inner(
                 if !main_axis_fill
                     && should_prevent_flex_shrink(
                         "text-field",
-                        explicit_width.is_some(),
-                        explicit_h.is_some(),
+                        explicit_width.is_some()
+                            || width_percent.is_some()
+                            || width_fill,
+                        explicit_h.is_some() || height_percent.is_some() || height_fill,
                         parent_is_hstack,
                     )
                 {
@@ -2416,14 +2579,36 @@ fn render_node_inner(
                 }
                 d = d.child(inner);
             }
+            d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
-        other => div()
-            .id(elem_id)
-            .text_size(px(12.0))
-            .text_color(theme.text_secondary)
-            .child(other.to_string())
-            .into_any_element(),
+        other => {
+            if let Some(el) = crate::canvas_controls::render_extended_node(
+                node,
+                elem_id.clone(),
+                &props,
+                radius,
+                is_root,
+                parent_is_hstack,
+                client,
+                theme,
+                fonts,
+                text_inputs,
+                opts,
+                callbacks,
+                is_edit_mode,
+                bounds_tracker.into_any_element(),
+                wrap_interactive,
+            ) {
+                return el;
+            }
+            div()
+                .id(elem_id)
+                .text_size(px(12.0))
+                .text_color(theme.text_secondary)
+                .child(other.to_string())
+                .into_any_element()
+        }
     }
 }
 
@@ -2453,15 +2638,25 @@ pub fn collect_text_field_specs(
         return;
     }
 
-    if node.kind == "text-field" {
+    if matches!(
+        node.kind.as_str(),
+        "text-field" | "text-area" | "password-field"
+    ) {
+        let is_area = node.kind == "text-area";
+        let is_password = node.kind == "password-field";
         let props = node_props(node, client, apply_live_overrides);
         let placeholder = string_val(props.get("placeholder")).unwrap_or_default();
         let bound = state_bind_val(props.get("bind"));
-        let on_submit = action_val(props.get("on-submit"))
-            .map(|(name, args)| (name.to_string(), args.to_vec()));
+        let on_submit = if is_area {
+            None
+        } else {
+            action_val(props.get("on-submit"))
+                .map(|(name, args)| (name.to_string(), args.to_vec()))
+        };
         let size_pt = number_val(props.get("size"))
-            .unwrap_or(16.0)
+            .unwrap_or(if is_area { 15.0 } else { 16.0 })
             .clamp(6.0, 240.0);
+        let rows = number_val(props.get("rows")).unwrap_or(4.0).clamp(1.0, 24.0) as usize;
         let weight =
             RefinelWeight::from_keyword(keyword_val(props.get("weight")), RefinelWeight::Regular);
         let family = fonts.resolve(props.get("font"));
@@ -2480,11 +2675,15 @@ pub fn collect_text_field_specs(
         };
         let radius = number_val(props.get("radius")).unwrap_or(0.0);
         let explicit_width = number_val(props.get("width"));
-        let has_explicit_width = explicit_width.is_some() || is_fill_val(props.get("width"));
+        let has_explicit_width = explicit_width.is_some()
+            || percent_val(props.get("width")).is_some()
+            || is_fill_val(props.get("width"));
         let intrinsic_content_width = (!has_explicit_width)
             .then(|| default_text_field_content_width(&placeholder, size_pt, pad_x));
         out.push(TextFieldSyncSpec {
             key: format!("tf:{scope_id}:{}", node.id),
+            node_id: node.id.clone(),
+            is_password,
             source_id: node
                 .source_id
                 .clone()
@@ -2506,9 +2705,10 @@ pub fn collect_text_field_specs(
                 pad_x,
                 pad_y,
                 align,
-                masked: false,
-                multiline: false,
-                max_lines: 1,
+                masked: is_password,
+                multiline: is_area,
+                enter_inserts_newline: is_area,
+                max_lines: if is_area { rows } else { 1 },
                 line_height: None,
                 intrinsic_content_width,
             },
@@ -2530,6 +2730,8 @@ pub fn collect_text_field_specs(
 
 pub struct TextFieldSyncSpec {
     pub key: String,
+    pub node_id: String,
+    pub is_password: bool,
     pub source_id: String,
     pub state_name: Option<String>,
     pub on_submit: Option<(String, Vec<RuntimeValue>)>,
@@ -2560,12 +2762,12 @@ pub(crate) fn default_text_field_content_width(placeholder: &str, size_pt: f32, 
     (ideal_total - pad_x * 2.0).max(96.0)
 }
 
-struct IntrinsicWidthSpacer {
+pub(crate) struct IntrinsicWidthSpacer {
     ideal_width: f32,
 }
 
 impl IntrinsicWidthSpacer {
-    fn new(ideal_width: f32) -> Self {
+    pub(crate) fn new(ideal_width: f32) -> Self {
         Self { ideal_width }
     }
 }
@@ -2678,6 +2880,8 @@ fn apply_size_and_bg(
     } else {
         let explicit_w = number_val(props.get("width"));
         let explicit_h = number_val(props.get("height"));
+        let width_percent = percent_val(props.get("width"));
+        let height_percent = percent_val(props.get("height"));
         let width_fill = is_fill_val(props.get("width"));
         let height_fill = is_fill_val(props.get("height"));
         if width_fill {
@@ -2686,6 +2890,8 @@ fn apply_size_and_bg(
             } else {
                 d = d.w_full().min_w_0();
             }
+        } else if let Some(pct) = width_percent {
+            d = d.w(relative(pct / 100.0)).min_w_0();
         } else if let Some(w) = explicit_w {
             d = d.w(px(w));
         }
@@ -2695,6 +2901,8 @@ fn apply_size_and_bg(
             } else {
                 d = d.flex_1().min_h_0();
             }
+        } else if let Some(pct) = height_percent {
+            d = d.h(relative(pct / 100.0)).min_h_0();
         } else if let Some(h) = explicit_h {
             d = d.h(px(h));
         }
@@ -2706,8 +2914,8 @@ fn apply_size_and_bg(
         if !main_axis_fill
             && should_prevent_flex_shrink(
                 kind,
-                explicit_w.is_some(),
-                explicit_h.is_some(),
+                explicit_w.is_some() || width_percent.is_some(),
+                explicit_h.is_some() || height_percent.is_some(),
                 parent_is_hstack,
             )
         {
@@ -2720,7 +2928,7 @@ fn apply_size_and_bg(
     apply_element_shadow(d, props)
 }
 
-fn apply_element_shadow(
+pub(crate) fn apply_element_shadow(
     mut d: gpui::Stateful<gpui::Div>,
     props: &HashMap<String, ResolvedPropValue>,
 ) -> gpui::Stateful<gpui::Div> {
@@ -2743,7 +2951,7 @@ fn apply_element_shadow(
     d
 }
 
-fn apply_border(
+pub(crate) fn apply_border(
     mut d: gpui::Stateful<gpui::Div>,
     props: &HashMap<String, ResolvedPropValue>,
     theme: &ResolvedTheme,
@@ -2926,12 +3134,15 @@ pub fn string_val(val: Option<&ResolvedPropValue>) -> Option<String> {
     match val? {
         ResolvedPropValue::String { value } => Some(value.clone()),
         ResolvedPropValue::Number { value } => Some(format!("{value}")),
+        ResolvedPropValue::Percent { value } => Some(format!("{value}%")),
         ResolvedPropValue::Bool { value } => {
             Some(if *value { "true" } else { "false" }.to_string())
         }
         ResolvedPropValue::Keyword { value } => Some(value.clone()),
         ResolvedPropValue::StateBind { value, .. } => Some(value.clone()),
         ResolvedPropValue::Icon { name } => Some(format!(":icon/{name}")),
+        ResolvedPropValue::Asset { name, .. } => Some(format!(":asset/{name}")),
+        ResolvedPropValue::StringList { values } => Some(values.join(", ")),
         ResolvedPropValue::Color { .. } | ResolvedPropValue::Action { .. } => None,
     }
 }
@@ -2939,6 +3150,13 @@ pub fn string_val(val: Option<&ResolvedPropValue>) -> Option<String> {
 pub fn number_val(val: Option<&ResolvedPropValue>) -> Option<f32> {
     match val? {
         ResolvedPropValue::Number { value } => Some(*value as f32),
+        _ => None,
+    }
+}
+
+pub fn percent_val(val: Option<&ResolvedPropValue>) -> Option<f32> {
+    match val? {
+        ResolvedPropValue::Percent { value } => Some(*value as f32),
         _ => None,
     }
 }
@@ -3069,6 +3287,18 @@ pub fn inline_text_edit_style(
     } else {
         (size_pt * 1.24).max(16.0)
     };
+    let align = if is_button {
+        TextHorizontalAlign::Center
+    } else {
+        match keyword_val(props.get("align"))
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("center") => TextHorizontalAlign::Center,
+            Some("trailing") | Some("right") => TextHorizontalAlign::Trailing,
+            _ => TextHorizontalAlign::Leading,
+        }
+    };
     Some(TextInputStyle {
         font_family: family,
         font_weight: weight.to_gpui(),
@@ -3081,9 +3311,10 @@ pub fn inline_text_edit_style(
         radius: 0.0,
         pad_x,
         pad_y,
-        align: TextHorizontalAlign::Center,
+        align,
         masked: false,
         multiline: false,
+        enter_inserts_newline: false,
         max_lines: 1,
         line_height: Some(line_height),
         intrinsic_content_width: None,
@@ -3091,783 +3322,5 @@ pub fn inline_text_edit_style(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn computes_vertical_and_horizontal_drop_targets() {
-        let mut reg = NodeBoundsRegistry {
-            paint_order: vec!["home".into(), "title".into(), "memo".into()],
-            ..Default::default()
-        };
-        reg.nodes.insert(
-            "home".into(),
-            NodeGeometry {
-                id: "home".into(),
-                kind: "vstack".into(),
-                parent_id: None,
-                child_ids: vec!["title".into(), "memo".into()],
-                bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0))),
-                radius: 0.0,
-                is_root: true,
-                is_container: true,
-                is_hstack: false,
-            },
-        );
-        reg.nodes.insert(
-            "title".into(),
-            NodeGeometry {
-                id: "title".into(),
-                kind: "text".into(),
-                parent_id: Some("home".into()),
-                child_ids: Vec::new(),
-                bounds: Bounds::new(point(px(300.0), px(100.0)), size(px(200.0), px(50.0))),
-                radius: 0.0,
-                is_root: false,
-                is_container: false,
-                is_hstack: false,
-            },
-        );
-        reg.nodes.insert(
-            "memo".into(),
-            NodeGeometry {
-                id: "memo".into(),
-                kind: "text-field".into(),
-                parent_id: Some("home".into()),
-                child_ids: Vec::new(),
-                bounds: Bounds::new(point(px(40.0), px(180.0)), size(px(720.0), px(44.0))),
-                radius: 8.0,
-                is_root: false,
-                is_container: false,
-                is_hstack: false,
-            },
-        );
-
-        let above = reg
-            .compute_drop_target("memo", point(px(350.0), px(110.0)))
-            .expect("drop target");
-        assert_eq!(above.target_parent_id, "home");
-        assert_eq!(above.index, 0);
-        assert!(above.horizontal);
-
-        let below = reg
-            .compute_drop_target("memo", point(px(350.0), px(160.0)))
-            .expect("drop target");
-        assert_eq!(below.index, 1);
-    }
-
-    #[test]
-    fn text_field_without_explicit_width_receives_nonzero_intrinsic_width() {
-        let src = r##"(app TestApp
-  (tokens
-    (color :bg :light "#FFFFFF" :dark "#0F172A")
-    (color :surface :light "#F1F5F9" :dark "#1E293B")
-    (color :text :light "#0F172A" :dark "#F8FAFC"))
-  (screen Home
-    (state memo :string "")
-    (state note :string "")
-    (action save [tag :string] (set! memo ""))
-    (view
-      (vstack :id "home" :bg :color/bg
-        (box :id "auto_card" :padding 12 :bg :color/surface
-          (text-field :id "auto_input" :placeholder "メモを入力" :bind memo :on-submit (call save "ok") :color :color/text))
-        (text-field :id "fixed_input" :placeholder "固定幅" :bind note :width 140 :color :color/text)))))"##;
-
-        let app = refinel_core::parse_app(src).expect("parse");
-        let rt = refinel_core::Runtime::new(app).expect("runtime");
-        let snap = rt.snapshot();
-        let client = StudioClientState::new("ws://127.0.0.1:0/ws".into(), true);
-        let theme = ResolvedTheme::for_dark(true);
-        let fonts = FontCatalog::from_names(Vec::new());
-
-        let mut specs = Vec::new();
-        collect_text_field_specs(
-            &snap.tree,
-            "variant:v1",
-            &client,
-            &theme,
-            &fonts,
-            false,
-            &mut specs,
-        );
-        assert_eq!(specs.len(), 2);
-
-        let auto_spec = specs
-            .iter()
-            .find(|s| s.key == "tf:variant:v1:auto_input")
-            .expect("auto_input spec");
-        assert_eq!(
-            auto_spec.on_submit,
-            Some((
-                "save".to_string(),
-                vec![RuntimeValue::Str("ok".to_string())]
-            ))
-        );
-        let auto_w = auto_spec
-            .style
-            .intrinsic_content_width
-            .expect("auto-width text-field must have non-zero intrinsic content width");
-        assert!(
-            auto_w >= 140.0,
-            "expected >= 140px content width so Japanese placeholder never collapses, got {auto_w}"
-        );
-
-        let fixed_spec = specs
-            .iter()
-            .find(|s| s.key == "tf:variant:v1:fixed_input")
-            .expect("fixed_input spec");
-        assert_eq!(fixed_spec.on_submit, None);
-        assert_eq!(
-            fixed_spec.style.intrinsic_content_width, None,
-            "explicit :width text-field should defer strictly to its fixed width"
-        );
-    }
-
-    #[test]
-    fn default_text_field_content_width_respects_floor_and_ceiling() {
-        let empty = default_text_field_content_width("", 16.0, 12.0);
-        assert!((170.0..=180.0).contains(&empty), "empty={empty}");
-
-        let jp = default_text_field_content_width("メモを入力", 16.0, 12.0);
-        assert!((170.0..=240.0).contains(&jp), "jp={jp}");
-
-        let very_long = default_text_field_content_width(
-            "これは非常に長いプレースホルダ文字列テストです",
-            16.0,
-            12.0,
-        );
-        assert!(
-            very_long <= MAX_DEFAULT_TEXT_FIELD_WIDTH - 24.0 + 0.5,
-            "very_long={very_long}"
-        );
-    }
-
-    #[test]
-    fn flattens_nested_for_and_if_transparent_children_and_extracts_action_args() {
-        let src = r##"(app NestedListApp
-  (record Row
-    (id :int)
-    (active :bool)
-    (tags (list :string)))
-  (screen Home
-    (state show_list :bool true)
-    (state rows (list Row)
-      [(Row :id 1 :active true :tags ["a" "b"])
-       (Row :id 2 :active false :tags ["c"])])
-    (state empty_rows (list Row) [])
-    (action pick [id :int] (do (set! show_list show_list)))
-    (action reset [] (do (set! show_list true)))
-    (view
-      (vstack :id "home"
-        (button :id "reset_btn" :label "Reset" :on-tap (call reset))
-        (if :id "list_switch" show_list
-          (for :id "row_loop" [row rows] :key (. row id)
-            (if :id "row_cond" (. row active)
-              (for :id "tag_loop" [tag (. row tags)] :key tag
-                (button :id "tag_btn" :label tag :on-tap (call pick (. row id))))
-              (text :id "inactive_lbl" :value "off")))
-          (text :id "hidden_lbl" :value "hidden"))
-        (for :id "empty_loop" [r empty_rows] :key (. r id)
-          (text :id "never_shown" :value "none"))))))"##;
-
-        let app = refinel_core::parse_app(src).expect("parse");
-        let rt = refinel_core::Runtime::new(app).expect("runtime");
-        let snap = rt.snapshot();
-
-        let visible = flatten_transparent_children(&snap.tree.children);
-        let visible_ids: Vec<&str> = visible.iter().map(|n| n.id.as_str()).collect();
-        assert_eq!(
-            visible_ids,
-            vec!["reset_btn", "tag_btn#1#a", "tag_btn#1#b", "inactive_lbl#2"]
-        );
-
-        // No-arg action
-        let reset_prop = visible[0]
-            .props
-            .iter()
-            .find(|p| p.name == "on-tap")
-            .expect("reset on-tap");
-        assert_eq!(
-            action_val(Some(&reset_prop.value)),
-            Some(("reset", &[][..]))
-        );
-
-        // Action with resolved item field argument
-        let tag_a_prop = visible[1]
-            .props
-            .iter()
-            .find(|p| p.name == "on-tap")
-            .expect("tag_a on-tap");
-        let (act_name, act_args) = action_val(Some(&tag_a_prop.value)).expect("action_val");
-        assert_eq!(act_name, "pick");
-        assert_eq!(act_args, &[RuntimeValue::Int(1)]);
-
-        // Non-action values return None
-        assert_eq!(
-            action_val(Some(&ResolvedPropValue::String {
-                value: "hello".to_string()
-            })),
-            None
-        );
-    }
-
-    #[test]
-    fn hit_test_deepest_respects_canvas_bounds_when_scrolled() {
-        let mut reg = NodeBoundsRegistry {
-            canvas_bounds: Some(Bounds::new(
-                point(px(0.0), px(0.0)),
-                size(px(400.0), px(300.0)),
-            )),
-            paint_order: vec!["row#1".into()],
-            ..Default::default()
-        };
-        reg.nodes.insert(
-            "row#1".into(),
-            NodeGeometry {
-                id: "row#1".into(),
-                kind: "hstack".into(),
-                parent_id: Some("home".into()),
-                child_ids: Vec::new(),
-                bounds: Bounds::new(point(px(20.0), px(250.0)), size(px(360.0), px(100.0))),
-                radius: 8.0,
-                is_root: false,
-                is_container: true,
-                is_hstack: true,
-            },
-        );
-
-        assert!(reg.hit_test_deepest(point(px(100.0), px(280.0))).is_some());
-        // Below canvas viewport (clipped portion of scrolled node) must not hit-test.
-        assert!(reg.hit_test_deepest(point(px(100.0), px(330.0))).is_none());
-    }
-
-    #[test]
-    fn selection_outline_rect_outsets_children_concentrically_and_insets_root() {
-        let canvas_b = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
-        let btn = NodeGeometry {
-            id: "add_btn".into(),
-            kind: "button".into(),
-            parent_id: Some("home".into()),
-            child_ids: Vec::new(),
-            bounds: Bounds::new(point(px(100.0), px(120.0)), size(px(84.0), px(38.0))),
-            radius: 10.0,
-            is_root: false,
-            is_container: false,
-            is_hstack: false,
-        };
-        let (btn_rect, btn_r) = selection_outline_rect(&btn, canvas_b);
-        assert!((f32::from(btn_rect.origin.x) - 96.5).abs() < 1e-3);
-        assert!((f32::from(btn_rect.origin.y) - 116.5).abs() < 1e-3);
-        assert!((f32::from(btn_rect.size.width) - 91.0).abs() < 1e-3);
-        assert!((f32::from(btn_rect.size.height) - 45.0).abs() < 1e-3);
-        assert!((btn_r - 13.5).abs() < 1e-3);
-
-        let root = NodeGeometry {
-            id: "home".into(),
-            kind: "vstack".into(),
-            parent_id: None,
-            child_ids: Vec::new(),
-            bounds: canvas_b,
-            radius: 0.0,
-            is_root: true,
-            is_container: true,
-            is_hstack: false,
-        };
-        let (root_rect, root_r) = selection_outline_rect(&root, canvas_b);
-        assert!((f32::from(root_rect.origin.x) - 4.0).abs() < 1e-3);
-        assert!((f32::from(root_rect.origin.y) - 4.0).abs() < 1e-3);
-        assert!((f32::from(root_rect.size.width) - 792.0).abs() < 1e-3);
-        assert!((f32::from(root_rect.size.height) - 592.0).abs() < 1e-3);
-        assert!((root_r - 8.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn dashed_rounded_rect_produces_even_uniform_segments_within_bounds() {
-        let b = Bounds::new(point(px(40.0), px(60.0)), size(px(120.0), px(48.0)));
-        let segs = build_dashed_rounded_rect_segments(b, 12.0, 5.5, 4.0);
-        assert!(segs.len() >= 4 && segs.len().is_multiple_of(2));
-
-        let lengths: Vec<f32> = segs
-            .iter()
-            .map(|poly| {
-                poly.windows(2)
-                    .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
-                    .sum()
-            })
-            .collect();
-        let first_len = lengths[0];
-        for (idx, len) in lengths.iter().enumerate() {
-            assert!(
-                (*len - first_len).abs() < 0.05,
-                "dash {idx} length {len} deviated from {first_len}"
-            );
-        }
-        for poly in &segs {
-            for &(x, y) in poly {
-                assert!((39.9..=160.1).contains(&x), "x={x} out of bounds");
-                assert!((59.9..=108.1).contains(&y), "y={y} out of bounds");
-            }
-        }
-    }
-
-    #[test]
-    fn padding_handle_centers_in_right_padding_and_clears_content() {
-        let canvas_b = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
-        let mut reg = NodeBoundsRegistry {
-            canvas_bounds: Some(canvas_b),
-            ..Default::default()
-        };
-        // Mirrors `logo_row` in `examples/tasks.rfl`: hstack with padding=8, gap=0
-        let logo_row = NodeGeometry {
-            id: "logo_row".into(),
-            kind: "hstack".into(),
-            parent_id: Some("home".into()),
-            child_ids: vec!["logo_t".into(), "logo_a".into(), "logo_s2".into()],
-            bounds: Bounds::new(point(px(100.0), px(80.0)), size(px(128.0), px(66.0))),
-            radius: 0.0,
-            is_root: false,
-            is_container: true,
-            is_hstack: true,
-        };
-        let logo_t = NodeGeometry {
-            id: "logo_t".into(),
-            kind: "text".into(),
-            parent_id: Some("logo_row".into()),
-            child_ids: Vec::new(),
-            bounds: Bounds::new(point(px(108.0), px(88.0)), size(px(25.0), px(50.0))),
-            radius: 0.0,
-            is_root: false,
-            is_container: false,
-            is_hstack: false,
-        };
-        let logo_a = NodeGeometry {
-            id: "logo_a".into(),
-            kind: "text".into(),
-            parent_id: Some("logo_row".into()),
-            child_ids: Vec::new(),
-            bounds: Bounds::new(point(px(133.0), px(88.0)), size(px(22.0), px(50.0))),
-            radius: 0.0,
-            is_root: false,
-            is_container: false,
-            is_hstack: false,
-        };
-        let logo_s2 = NodeGeometry {
-            id: "logo_s2".into(),
-            kind: "text".into(),
-            parent_id: Some("logo_row".into()),
-            child_ids: Vec::new(),
-            bounds: Bounds::new(point(px(198.0), px(88.0)), size(px(22.0), px(50.0))),
-            radius: 0.0,
-            is_root: false,
-            is_container: false,
-            is_hstack: false,
-        };
-        reg.nodes.insert("logo_row".into(), logo_row.clone());
-        reg.nodes.insert("logo_t".into(), logo_t);
-        reg.nodes.insert("logo_a".into(), logo_a);
-        reg.nodes.insert("logo_s2".into(), logo_s2);
-
-        let handles =
-            compute_container_spacing_handles(&logo_row, &reg, canvas_b, 8.0, true, None, None);
-        let pad = handles.padding.expect("padding handle");
-        let pad_left = f32::from(pad.visual_bounds.origin.x);
-        let pad_w = f32::from(pad.visual_bounds.size.width);
-        let pad_cx = pad_left + pad_w * 0.5;
-        // Container right edge is 228.0; right padding [220.0, 228.0] has center 224.0.
-        assert!((pad_cx - 224.0).abs() < 1e-3, "pad_cx={pad_cx}");
-        // Visual bar must stay strictly to the right of `logo_s2` (ends at 220.0).
-        assert!(
-            pad_left > 220.0,
-            "pad_left={pad_left} overlaps trailing child"
-        );
-        assert!((pad_w - SPACING_HANDLE_IDLE_THICKNESS).abs() < 1e-3);
-
-        // Larger padding (24px) shifts center to gx1 - 12 = 216.0.
-        let large_pad = compute_container_spacing_handles(
-            &logo_row,
-            &reg,
-            canvas_b,
-            24.0,
-            true,
-            Some(SpacingHandleKind::Padding),
-            None,
-        )
-        .padding
-        .expect("large padding handle");
-        let large_cx = f32::from(large_pad.visual_bounds.origin.x)
-            + f32::from(large_pad.visual_bounds.size.width) * 0.5;
-        assert!((large_cx - 216.0).abs() < 1e-3, "large_cx={large_cx}");
-        assert!(
-            (f32::from(large_pad.visual_bounds.size.width) - SPACING_HANDLE_ACTIVE_THICKNESS).abs()
-                < 1e-3
-        );
-
-        // Zero padding places non-root handle on the outer right edge (228.0), never 14px inside.
-        let zero_pad =
-            compute_container_spacing_handles(&logo_row, &reg, canvas_b, 0.0, true, None, None)
-                .padding
-                .expect("zero padding handle");
-        let zero_cx = f32::from(zero_pad.visual_bounds.origin.x)
-            + f32::from(zero_pad.visual_bounds.size.width) * 0.5;
-        assert!((zero_cx - 228.0).abs() < 1e-3, "zero_cx={zero_cx}");
-
-        // Gap handle sits centered at the seam between `logo_t` (right 133.0) and `logo_a` (left 133.0).
-        let gap = handles.gap.expect("gap handle");
-        let gap_cx =
-            f32::from(gap.visual_bounds.origin.x) + f32::from(gap.visual_bounds.size.width) * 0.5;
-        let gap_cy =
-            f32::from(gap.visual_bounds.origin.y) + f32::from(gap.visual_bounds.size.height) * 0.5;
-        assert!((gap_cx - 133.0).abs() < 1e-3, "gap_cx={gap_cx}");
-        assert!((gap_cy - 113.0).abs() < 1e-3, "gap_cy={gap_cy}");
-        assert!(gap.vertical);
-    }
-
-    #[test]
-    fn root_padding_handle_stays_inside_outline_and_vstack_skips_zero_spacers() {
-        let canvas_b = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
-        let mut reg = NodeBoundsRegistry {
-            canvas_bounds: Some(canvas_b),
-            ..Default::default()
-        };
-        let root = NodeGeometry {
-            id: "home".into(),
-            kind: "vstack".into(),
-            parent_id: None,
-            child_ids: vec!["spacer".into(), "first".into(), "second".into()],
-            bounds: canvas_b,
-            radius: 0.0,
-            is_root: true,
-            is_container: true,
-            is_hstack: false,
-        };
-        reg.nodes.insert("home".into(), root.clone());
-        reg.nodes.insert(
-            "spacer".into(),
-            NodeGeometry {
-                id: "spacer".into(),
-                kind: "box".into(),
-                parent_id: Some("home".into()),
-                child_ids: Vec::new(),
-                bounds: Bounds::new(point(px(24.0), px(24.0)), size(px(100.0), px(0.0))),
-                radius: 0.0,
-                is_root: false,
-                is_container: true,
-                is_hstack: false,
-            },
-        );
-        // Leading-aligned narrow children near the left side of the 800px root
-        reg.nodes.insert(
-            "first".into(),
-            NodeGeometry {
-                id: "first".into(),
-                kind: "text".into(),
-                parent_id: Some("home".into()),
-                child_ids: Vec::new(),
-                bounds: Bounds::new(point(px(24.0), px(60.0)), size(px(120.0), px(30.0))),
-                radius: 0.0,
-                is_root: false,
-                is_container: false,
-                is_hstack: false,
-            },
-        );
-        reg.nodes.insert(
-            "second".into(),
-            NodeGeometry {
-                id: "second".into(),
-                kind: "text".into(),
-                parent_id: Some("home".into()),
-                child_ids: Vec::new(),
-                bounds: Bounds::new(point(px(24.0), px(110.0)), size(px(160.0), px(30.0))),
-                radius: 0.0,
-                is_root: false,
-                is_container: false,
-                is_hstack: false,
-            },
-        );
-
-        // Root with 24px padding: centered at 800 - 12 = 788, inside root outline (x1 = 796).
-        let h24 = compute_container_spacing_handles(&root, &reg, canvas_b, 24.0, true, None, None);
-        let pad24 = h24.padding.expect("root pad");
-        let pad24_cx = f32::from(pad24.visual_bounds.origin.x)
-            + f32::from(pad24.visual_bounds.size.width) * 0.5;
-        assert!((pad24_cx - 788.0).abs() < 1e-3, "pad24_cx={pad24_cx}");
-
-        // Root with 0px padding: clamped cleanly inside root dashed outline (<= 790.5).
-        let h0 = compute_container_spacing_handles(&root, &reg, canvas_b, 0.0, true, None, None);
-        let pad0 = h0.padding.expect("root zero pad");
-        let pad0_right =
-            f32::from(pad0.visual_bounds.origin.x) + f32::from(pad0.visual_bounds.size.width);
-        assert!(
-            pad0_right < 796.0,
-            "pad0_right={pad0_right} collided with root outline"
-        );
-
-        // Gap handle skips 0px `spacer`, sits between `first` (bottom 90) and `second` (top 110) at y=100,
-        // and centers horizontally over their overlap [24, 144] -> x=84 (not root center 400).
-        let gap = h24.gap.expect("vstack gap handle");
-        let gap_cx =
-            f32::from(gap.visual_bounds.origin.x) + f32::from(gap.visual_bounds.size.width) * 0.5;
-        let gap_cy =
-            f32::from(gap.visual_bounds.origin.y) + f32::from(gap.visual_bounds.size.height) * 0.5;
-        assert!(!gap.vertical);
-        assert!((gap_cx - 84.0).abs() < 1e-3, "gap_cx={gap_cx}");
-        assert!((gap_cy - 100.0).abs() < 1e-3, "gap_cy={gap_cy}");
-    }
-
-    #[test]
-    fn spacing_handles_hide_zero_height_containers_and_pick_visible_scrolled_gap() {
-        let canvas_b = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(300.0)));
-        let mut reg = NodeBoundsRegistry {
-            canvas_bounds: Some(canvas_b),
-            ..Default::default()
-        };
-        let zero_box = NodeGeometry {
-            id: "error_spacer".into(),
-            kind: "box".into(),
-            parent_id: Some("home".into()),
-            child_ids: Vec::new(),
-            bounds: Bounds::new(point(px(20.0), px(100.0)), size(px(360.0), px(0.0))),
-            radius: 0.0,
-            is_root: false,
-            is_container: true,
-            is_hstack: false,
-        };
-        reg.nodes.insert("error_spacer".into(), zero_box.clone());
-        let zero_handles =
-            compute_container_spacing_handles(&zero_box, &reg, canvas_b, 0.0, false, None, None);
-        assert!(zero_handles.padding.is_none());
-        assert!(zero_handles.gap.is_none());
-
-        // Tall scrolled vstack where c0..c1 gap is off-screen above, but c1..c2 gap is visible.
-        let list = NodeGeometry {
-            id: "list".into(),
-            kind: "vstack".into(),
-            parent_id: None,
-            child_ids: vec!["r0".into(), "r1".into(), "r2".into()],
-            bounds: Bounds::new(point(px(0.0), px(-200.0)), size(px(400.0), px(600.0))),
-            radius: 0.0,
-            is_root: true,
-            is_container: true,
-            is_hstack: false,
-        };
-        reg.nodes.insert("list".into(), list.clone());
-        reg.nodes.insert(
-            "r0".into(),
-            NodeGeometry {
-                id: "r0".into(),
-                kind: "box".into(),
-                parent_id: Some("list".into()),
-                child_ids: Vec::new(),
-                bounds: Bounds::new(point(px(20.0), px(-180.0)), size(px(360.0), px(80.0))),
-                radius: 0.0,
-                is_root: false,
-                is_container: true,
-                is_hstack: false,
-            },
-        );
-        reg.nodes.insert(
-            "r1".into(),
-            NodeGeometry {
-                id: "r1".into(),
-                kind: "box".into(),
-                parent_id: Some("list".into()),
-                child_ids: Vec::new(),
-                bounds: Bounds::new(point(px(20.0), px(-80.0)), size(px(360.0), px(180.0))),
-                radius: 0.0,
-                is_root: false,
-                is_container: true,
-                is_hstack: false,
-            },
-        );
-        reg.nodes.insert(
-            "r2".into(),
-            NodeGeometry {
-                id: "r2".into(),
-                kind: "box".into(),
-                parent_id: Some("list".into()),
-                child_ids: Vec::new(),
-                bounds: Bounds::new(point(px(20.0), px(120.0)), size(px(360.0), px(100.0))),
-                radius: 0.0,
-                is_root: false,
-                is_container: true,
-                is_hstack: false,
-            },
-        );
-
-        let scrolled =
-            compute_container_spacing_handles(&list, &reg, canvas_b, 16.0, true, None, None);
-        let pad = scrolled.padding.expect("visible scrolled pad");
-        let pad_cy =
-            f32::from(pad.visual_bounds.origin.y) + f32::from(pad.visual_bounds.size.height) * 0.5;
-        // Centered vertically in visible viewport [8, 292] -> 150.0.
-        assert!((pad_cy - 150.0).abs() < 1e-3, "pad_cy={pad_cy}");
-
-        let gap = scrolled.gap.expect("visible scrolled gap");
-        let gap_cy =
-            f32::from(gap.visual_bounds.origin.y) + f32::from(gap.visual_bounds.size.height) * 0.5;
-        // r1 bottom is 100.0, r2 top is 120.0 -> midpoint 110.0.
-        assert!((gap_cy - 110.0).abs() < 1e-3, "gap_cy={gap_cy}");
-    }
-
-    #[test]
-    fn prevents_flex_shrink_for_buttons_and_explicit_main_axis_sizes() {
-        // Buttons never shrink in either stack axis, whether fixed or intrinsic.
-        assert!(should_prevent_flex_shrink("button", true, true, true));
-        assert!(should_prevent_flex_shrink("button", false, false, true));
-        assert!(should_prevent_flex_shrink("button", false, false, false));
-
-        // Explicit main-axis sizes never shrink when a stack overflows.
-        assert!(should_prevent_flex_shrink("text", true, false, true));
-        assert!(should_prevent_flex_shrink("box", true, true, true));
-        assert!(should_prevent_flex_shrink("text-field", true, false, true));
-        assert!(should_prevent_flex_shrink("vstack", true, true, false));
-        assert!(should_prevent_flex_shrink("text-field", false, true, false));
-
-        // Cross-axis-only or auto-sized flexible nodes remain shrinkable on the main axis.
-        assert!(!should_prevent_flex_shrink(
-            "text-field",
-            false,
-            false,
-            true
-        ));
-        assert!(!should_prevent_flex_shrink("text-field", false, true, true));
-        assert!(!should_prevent_flex_shrink("text", false, false, true));
-        assert!(!should_prevent_flex_shrink("text", false, true, true));
-        assert!(!should_prevent_flex_shrink("hstack", true, false, false));
-    }
-
-    fn inline_test_node(
-        kind: &str,
-        props: Vec<(&str, ResolvedPropValue, PropProvenance)>,
-    ) -> RenderNode {
-        RenderNode {
-            id: "sample".to_string(),
-            source_id: None,
-            kind: kind.to_string(),
-            props: props
-                .into_iter()
-                .map(|(name, value, provenance)| refinel_core::ResolvedProp {
-                    name: name.to_string(),
-                    value,
-                    provenance,
-                })
-                .collect(),
-            active_branch: None,
-            children: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn inline_text_edit_only_allows_literal_text_and_button_copy() {
-        let literal = PropProvenance::Literal {
-            source: "\"Hello\"".to_string(),
-        };
-        let text = inline_test_node(
-            "text",
-            vec![(
-                "value",
-                ResolvedPropValue::String {
-                    value: "Hello".to_string(),
-                },
-                literal.clone(),
-            )],
-        );
-        assert_eq!(inline_editable_text_prop(&text), Some("value"));
-
-        let dynamic_text = inline_test_node(
-            "text",
-            vec![(
-                "value",
-                ResolvedPropValue::String {
-                    value: "Hello".to_string(),
-                },
-                PropProvenance::Expression {
-                    source: "(str count)".to_string(),
-                },
-            )],
-        );
-        assert_eq!(inline_editable_text_prop(&dynamic_text), None);
-
-        let button = inline_test_node(
-            "button",
-            vec![(
-                "label",
-                ResolvedPropValue::String {
-                    value: "Save".to_string(),
-                },
-                literal.clone(),
-            )],
-        );
-        assert_eq!(inline_editable_text_prop(&button), Some("label"));
-
-        let icon_button = inline_test_node(
-            "button",
-            vec![
-                (
-                    "label",
-                    ResolvedPropValue::String {
-                        value: "Add".to_string(),
-                    },
-                    literal.clone(),
-                ),
-                (
-                    "icon",
-                    ResolvedPropValue::Icon {
-                        name: "plus".to_string(),
-                    },
-                    literal.clone(),
-                ),
-            ],
-        );
-        assert_eq!(inline_editable_text_prop(&icon_button), None);
-
-        let container = inline_test_node("box", Vec::new());
-        assert_eq!(inline_editable_text_prop(&container), None);
-    }
-
-    #[test]
-    fn inline_text_edit_style_matches_text_typography() {
-        let literal = PropProvenance::Literal {
-            source: "\"Hello\"".to_string(),
-        };
-        let node = inline_test_node(
-            "text",
-            vec![
-                (
-                    "value",
-                    ResolvedPropValue::String {
-                        value: "Hello".to_string(),
-                    },
-                    literal.clone(),
-                ),
-                (
-                    "size",
-                    ResolvedPropValue::Number { value: 24.0 },
-                    literal.clone(),
-                ),
-                (
-                    "weight",
-                    ResolvedPropValue::Keyword {
-                        value: "bold".to_string(),
-                    },
-                    literal.clone(),
-                ),
-                ("padding", ResolvedPropValue::Number { value: 6.0 }, literal),
-            ],
-        );
-        let client = StudioClientState::new("ws://127.0.0.1:0/ws".into(), true);
-        let theme = ResolvedTheme::for_dark(true);
-        let fonts = FontCatalog::from_names(Vec::new());
-        let style = inline_text_edit_style(&node, &client, &theme, &fonts).expect("editable style");
-        assert_eq!(style.font_size, 24.0);
-        assert_eq!(style.font_weight, FontWeight::BOLD);
-        assert_eq!(style.pad_x, 6.0);
-        assert_eq!(style.pad_y, 6.0);
-        let line_height = style.line_height.expect("line height");
-        assert!(
-            (line_height - 29.76).abs() < 0.01,
-            "line_height={line_height}"
-        );
-        assert_eq!(style.align, TextHorizontalAlign::Center);
-    }
-}
+#[path = "canvas_view_tests.rs"]
+mod tests;

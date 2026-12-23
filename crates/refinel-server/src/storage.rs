@@ -750,6 +750,10 @@ pub struct PersistedUndoHistory {
     pub undo_stack: Vec<String>,
     #[serde(default)]
     pub redo_stack: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undo_component_files: Vec<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redo_component_files: Vec<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1211,6 +1215,7 @@ mod tests {
                         id: "tc-1".to_string(),
                         name: "update_node".to_string(),
                         arguments: json!({"node_id": "title", "prop": "size", "value": 36}),
+                        extra_content: None,
                     }],
                 },
                 ConversationItem::ToolResults(vec![ToolResultItem {
@@ -1265,6 +1270,8 @@ mod tests {
             current_source: "(app A :v 2)".to_string(),
             undo_stack: vec!["(app A)".to_string(), "(app A :v 1)".to_string()],
             redo_stack: vec!["(app A :v 3)".to_string()],
+            undo_component_files: Vec::new(),
+            redo_component_files: Vec::new(),
         };
 
         store.save(&project_a, &payload).expect("save undo history");

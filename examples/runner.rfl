@@ -1,6 +1,6 @@
 (app RunnerApp
   (tokens
-    (color :bg        :light "#F4F6FA" :dark "#0F172A")
+    (color :background        :light "#F4F6FA" :dark "#0F172A")
     (color :surface   :light "#FFFFFF" :dark "#1E293B")
     (color :ground    :light "#CBD5E1" :dark "#334155")
     (color :text      :light "#0F172A" :dark "#F8FAFC")
@@ -8,10 +8,10 @@
     (color :on-accent :light "#FFFFFF" :dark "#0F172A")
     (color :danger    :light "#DC2626" :dark "#F87171")
     (color :muted-bg  :light "#E2E8F0" :dark "#334155")
-    (space :sm 8)
-    (space :md 16)
-    (space :lg 24)
-    (radius :md 12))
+    (space :compact 8)
+    (space :normal 16)
+    (space :relaxed 24)
+    (radius :medium 12))
 
   (record Obstacle (id :int) (x :float) (width :int) (height :int))
 
@@ -116,13 +116,13 @@
     (on-tick :every 16 :when running (call step))
 
     (view
-      (vstack :id "home" :gap :space/md :padding :space/lg :bg :color/bg
-        (hstack :id "header" :width 480 :gap :space/md :align :center
+      (vstack :id "home" :gap :space/normal :padding :space/relaxed :bg :color/background
+        (hstack :id "header" :width 480 :gap :space/normal :align :center
           (text :id "score_value" :value (str "SCORE " score)
                 :size 24 :weight :bold :color :color/text))
 
         (zstack :id "stage" :width 480 :height 200 :bg :color/surface
-                :radius :radius/md :align :bottom-leading :clip true
+                :radius :radius/medium :align :bottom-leading :clip true
           (box :id "ground" :width 480 :height 20 :bg :color/ground)
           (box :id "player" :width 32 :height 36 :radius 6 :bg :color/primary
                :offset-x 56 :offset-y (- -20.0 player-y))
@@ -135,25 +135,25 @@
                  :offset-x (. obs x)
                  :offset-y -20))
           (if :id "gameover_switch" game-over
-            (box :id "gameover_badge" :padding :space/md :bg :color/text :radius :radius/md
+            (box :id "gameover_badge" :padding :space/normal :bg :color/text :radius :radius/medium
                  :offset-x 160 :offset-y -84
               (text :id "gameover_text" :value "GAME OVER"
-                    :size 18 :weight :bold :color :color/bg))
+                    :size 18 :weight :bold :color :color/background))
             (box :id "gameover_empty" :height 0)))
 
-        (hstack :id "controls" :gap :space/sm
+        (hstack :id "controls" :gap :space/compact
           (button :id "jump_btn"
                   :label (if game-over "リトライ" "ジャンプ")
-                  :bg :color/primary :color :color/on-accent :radius :radius/md
-                  :padding :space/md
+                  :bg :color/primary :color :color/on-accent :radius :radius/medium
+                  :padding :space/normal
                   :on-tap (call jump))
           (button :id "pause_btn"
                   :label (if running "一時停止" "再開")
-                  :bg :color/muted-bg :color :color/text :radius :radius/md
-                  :padding :space/md
+                  :bg :color/muted-bg :color :color/text :radius :radius/medium
+                  :padding :space/normal
                   :on-tap (call toggle-run))
           (button :id "reset_btn"
                   :label "リセット"
-                  :bg :color/muted-bg :color :color/text :radius :radius/md
-                  :padding :space/md
+                  :bg :color/muted-bg :color :color/text :radius :radius/medium
+                  :padding :space/normal
                   :on-tap (call reset)))))))

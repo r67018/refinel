@@ -61,6 +61,28 @@ pub struct ChatPanelCallbacks {
     pub on_toggle_tool_log: Rc<dyn Fn(u64, &mut Window, &mut gpui::App)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatHeaderAction {
+    Clear,
+    Settings,
+    TogglePresentation,
+}
+
+fn chat_header_actions(has_clear: bool) -> &'static [ChatHeaderAction] {
+    if has_clear {
+        &[
+            ChatHeaderAction::Clear,
+            ChatHeaderAction::Settings,
+            ChatHeaderAction::TogglePresentation,
+        ]
+    } else {
+        &[
+            ChatHeaderAction::Settings,
+            ChatHeaderAction::TogglePresentation,
+        ]
+    }
+}
+
 /// Returns a concise, designer-friendly placeholder for the API key field without exposing
 /// raw secrets or internal storage/environment variable names.
 pub fn api_key_placeholder(draft: &AiConfig) -> &'static str {
@@ -148,7 +170,7 @@ pub fn render_chat_panel(
         .gap(px(7.0))
         .flex_1()
         .min_w_0()
-        .h(px(26.0))
+        .h(px(30.0))
         .overflow_hidden()
         .child(lucide_icon(Icon::Sparkles, 14.0, theme.accent))
         .child(
@@ -182,42 +204,52 @@ pub fn render_chat_panel(
         .gap(px(5.0))
         .flex_shrink_0();
 
-    header_actions = header_actions.child(widgets::icon_circle_button(
-        "chat_settings_toggle",
-        Icon::Settings,
-        26.0,
-        client.ai_settings_open,
-        true,
-        theme,
-        move |window, cx| on_toggle_settings_btn(window, cx),
-    ));
-
-    if has_clear {
-        header_actions = header_actions.child(widgets::icon_circle_button(
-            "chat_clear",
-            Icon::Trash,
-            26.0,
-            false,
-            true,
-            theme,
-            move |window, cx| on_clear(window, cx),
-        ));
-    }
-
     let toggle_icon = if is_popover {
         Icon::SidebarRight
     } else {
         Icon::FloatPanel
     };
-    header_actions = header_actions.child(widgets::icon_circle_button(
-        "chat_toggle_presentation",
-        toggle_icon,
-        26.0,
-        false,
-        true,
-        theme,
-        move |window, cx| on_toggle_presentation(window, cx),
-    ));
+
+    for action in chat_header_actions(has_clear) {
+        header_actions = match action {
+            ChatHeaderAction::Clear => {
+                let on_clear = Rc::clone(&on_clear);
+                header_actions.child(widgets::icon_circle_button(
+                    "chat_clear",
+                    Icon::Trash,
+                    26.0,
+                    false,
+                    true,
+                    theme,
+                    move |window, cx| on_clear(window, cx),
+                ))
+            }
+            ChatHeaderAction::Settings => {
+                let on_toggle_settings_btn = Rc::clone(&on_toggle_settings_btn);
+                header_actions.child(widgets::icon_circle_button(
+                    "chat_settings_toggle",
+                    Icon::Settings,
+                    26.0,
+                    client.ai_settings_open,
+                    true,
+                    theme,
+                    move |window, cx| on_toggle_settings_btn(window, cx),
+                ))
+            }
+            ChatHeaderAction::TogglePresentation => {
+                let on_toggle_presentation = Rc::clone(&on_toggle_presentation);
+                header_actions.child(widgets::icon_circle_button(
+                    "chat_toggle_presentation",
+                    toggle_icon,
+                    26.0,
+                    false,
+                    true,
+                    theme,
+                    move |window, cx| on_toggle_presentation(window, cx),
+                ))
+            }
+        };
+    }
 
     let header = header_col.child(
         div()
@@ -227,9 +259,9 @@ pub fn render_chat_panel(
             .justify_between()
             .gap(px(8.0))
             .w_full()
-            .px(px(14.0))
-            .pt(px(if is_popover { 2.0 } else { 12.0 }))
-            .pb(px(6.0))
+            .px(px(12.0))
+            .pt(px(if is_popover { 2.0 } else { 10.0 }))
+            .pb(px(8.0))
             .child(title_area)
             .child(header_actions),
     );
@@ -498,7 +530,7 @@ pub fn render_chat_panel(
     let on_send_btn = Rc::clone(&callbacks.on_send_prompt);
     let on_cancel_btn = Rc::clone(&callbacks.on_cancel);
 
-    let action_btn = if client.chat_busy {
+    let action_btn = if client.chat_busy && !can_send {
         div()
             .id("chat_cancel_btn")
             .flex()
@@ -542,11 +574,9 @@ pub fn render_chat_panel(
                 },
             ));
         if can_send {
-            let hover_bg = theme.accent_hover;
             btn = btn
                 .shadow(theme.pill_shadows())
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
                     let trimmed = current_draft.trim().to_string();
@@ -626,13 +656,10 @@ fn render_tool_log_accordion(
                 .whitespace_nowrap()
                 .child(label),
         );
-    let hover_text = theme.text_primary;
-    header = header
-        .hover(move |s| s.text_color(hover_text))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            cx.stop_propagation();
-            on_toggle(window, cx);
-        });
+    header = header.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        cx.stop_propagation();
+        on_toggle(window, cx);
+    });
 
     let mut container = div()
         .w_full()
@@ -796,7 +823,6 @@ fn render_settings_body(
                 ));
             }
             let on_toggle_adv = Rc::clone(&callbacks.on_toggle_advanced_settings);
-            let adv_hover_text = theme.text_primary;
             let mut advanced_section = div()
                 .flex()
                 .flex_col()
@@ -819,7 +845,6 @@ fn render_settings_body(
                         } else {
                             theme.text_secondary
                         })
-                        .hover(move |s| s.text_color(adv_hover_text))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
                             on_toggle_adv(window, cx);
@@ -1321,10 +1346,35 @@ pub(crate) fn format_designer_tool_label(tool: &ToolExecutionRecord) -> String {
                 "デザインを変更".to_string()
             } else if let Some((left, right)) = trimmed.split_once(" · ") {
                 let l = strip_internal_syntax(left);
-                let r = humanize_prop_token(&strip_internal_syntax(right));
-                format!("{l} · {r}")
+                let r = clean_update_summary(right);
+                if r.is_empty() {
+                    l
+                } else {
+                    format!("{l} · {r}")
+                }
             } else {
                 clean_update_summary(trimmed)
+            }
+        }
+        "upsert" => {
+            if !trimmed.is_empty() && trimmed != "upsert" {
+                trimmed.to_string()
+            } else {
+                "構成を変更".to_string()
+            }
+        }
+        "rename" => {
+            if !trimmed.is_empty() && trimmed != "rename" {
+                trimmed.to_string()
+            } else {
+                "名前を変更".to_string()
+            }
+        }
+        "remove" => {
+            if !trimmed.is_empty() && trimmed != "remove" {
+                trimmed.to_string()
+            } else {
+                "削除".to_string()
             }
         }
         other => designer_label_for_tool_name(other)
@@ -1374,14 +1424,15 @@ fn format_designer_tool_summary(summary: &str) -> String {
 fn designer_label_for_tool_name(name: &str) -> Option<&'static str> {
     match name {
         "get_source" | "get_document" | "get_selection" | "get_state" => Some("画面を確認"),
+        "get_language_reference" => Some("仕様を確認"),
         "replace_screen" => Some("画面を更新"),
-        "remove_screen" => Some("画面を削除"),
         "propose_variants" => Some("比較案を作成"),
         "verify" => Some("整合性を確認"),
         "compile" => Some("出力を確認"),
         "update_node" | "insert_node" | "replace_node" | "remove_node" | "apply_edits" => {
             Some("デザインを変更")
         }
+        "upsert" => Some("構成を変更"),
         "upsert_token" | "remove_token" => Some("配色を変更"),
         "upsert_style" | "remove_style" => Some("スタイルを変更"),
         "upsert_record" | "remove_record" | "upsert_enum" | "remove_enum" => {
@@ -1389,21 +1440,27 @@ fn designer_label_for_tool_name(name: &str) -> Option<&'static str> {
         }
         "upsert_function" | "remove_function" => Some("処理を変更"),
         "upsert_state" | "remove_state" => Some("状態を変更"),
-        "upsert_action" | "remove_action" => Some("動きを変更"),
+        "upsert_action" | "remove_action" | "upsert_tick" | "remove_tick" => Some("動きを変更"),
         "set_capabilities" => Some("機能を更新"),
-        "rename_app" => Some("アプリ名を変更"),
+        "rename" | "rename_app" => Some("名前を変更"),
+        "remove" => Some("削除"),
         _ => None,
     }
 }
 
 const STRUCTURED_TOOL_NAMES: &[&str] = &[
+    "get_source",
     "get_document",
+    "get_selection",
+    "get_state",
+    "get_language_reference",
     "insert_node",
     "replace_node",
-    "remove_node",
     "apply_edits",
-    "remove_screen",
     "set_capabilities",
+    "upsert",
+    "rename",
+    "remove",
     "upsert_token",
     "remove_token",
     "upsert_style",
@@ -1418,6 +1475,8 @@ const STRUCTURED_TOOL_NAMES: &[&str] = &[
     "remove_state",
     "upsert_action",
     "remove_action",
+    "upsert_tick",
+    "remove_tick",
     "rename_app",
 ];
 
@@ -1455,6 +1514,27 @@ fn format_structured_tool_summary(summary: &str) -> Option<String> {
                     "デザインを変更".to_string()
                 } else {
                     cleaned
+                }
+            }
+            "upsert" => {
+                if detail.is_empty() || detail == "upsert" {
+                    "構成を変更".to_string()
+                } else {
+                    detail.to_string()
+                }
+            }
+            "rename" => {
+                if detail.is_empty() || detail == "rename" {
+                    "名前を変更".to_string()
+                } else {
+                    detail.to_string()
+                }
+            }
+            "remove" => {
+                if detail.is_empty() || detail == "remove" {
+                    "削除".to_string()
+                } else {
+                    detail.to_string()
                 }
             }
             other => designer_label_for_tool_name(other)
@@ -1520,6 +1600,7 @@ fn humanize_prop_token(token: &str) -> String {
         "height" => "高さ".to_string(),
         "align" => "揃え".to_string(),
         "icon" => "アイコン".to_string(),
+        "id" => "名前".to_string(),
         "label" => "ラベル".to_string(),
         "value" => "テキスト".to_string(),
         "placeholder" => "プレースホルダ".to_string(),
@@ -1883,6 +1964,25 @@ mod tests {
         };
         assert_eq!(format_designer_tool_label(&icon_rec), "copy_btn · copy");
 
+        let multi_prop_rec = ToolExecutionRecord {
+            id: "2b".to_string(),
+            name: "update_node".to_string(),
+            detail: "title · size, color".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(
+            format_designer_tool_label(&multi_prop_rec),
+            "title · 文字サイズ・文字色"
+        );
+
+        let batch_rec = ToolExecutionRecord {
+            id: "2c".to_string(),
+            name: "apply_edits".to_string(),
+            detail: "update_node / insert_node · 一括編集".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(format_designer_tool_label(&batch_rec), "デザインを変更");
+
         let src_rec = ToolExecutionRecord {
             id: "3".to_string(),
             name: "get_source".to_string(),
@@ -1915,11 +2015,11 @@ mod tests {
             "整合性を確認"
         );
         assert_eq!(
-            format_designer_tool_summary("upsert_action: reset"),
+            format_designer_tool_summary("upsert: 動きを変更"),
             "動きを変更"
         );
         assert_eq!(
-            format_designer_tool_summary("upsert_state: bonus, insert_node: extra_btn · 追加"),
+            format_designer_tool_summary("upsert: 状態を変更, insert_node: extra_btn · 追加"),
             "状態を変更・デザインを変更"
         );
         assert_eq!(
@@ -1927,16 +2027,78 @@ mod tests {
             "デザインを変更"
         );
         assert_eq!(
+            format_designer_tool_summary("apply_edits: update_node / insert_node · 一括編集"),
+            "デザインを変更"
+        );
+        assert_eq!(
             format_designer_tool_summary("get_document: get_document"),
             "画面を確認"
         );
+        assert_eq!(
+            format_designer_tool_summary("get_source: get_source"),
+            "画面を確認"
+        );
+        assert_eq!(
+            format_designer_tool_summary("get_language_reference: 仕様確認 · ticks"),
+            "仕様を確認"
+        );
+        assert_eq!(
+            format_designer_tool_summary("upsert_tick: step"),
+            "動きを変更"
+        );
+        assert_eq!(
+            format_designer_tool_summary("remove_tick: step"),
+            "動きを変更"
+        );
         let logic_rec = ToolExecutionRecord {
             id: "5".to_string(),
-            name: "upsert_function".to_string(),
-            detail: "triple".to_string(),
+            name: "upsert".to_string(),
+            detail: "処理を変更".to_string(),
             status: ToolRunStatus::Success,
         };
         assert_eq!(format_designer_tool_label(&logic_rec), "処理を変更");
+
+        let screen_rename_rec = ToolExecutionRecord {
+            id: "6".to_string(),
+            name: "rename".to_string(),
+            detail: "画面名 · Settings".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(
+            format_designer_tool_label(&screen_rename_rec),
+            "画面名 · Settings"
+        );
+        assert_eq!(
+            format_designer_tool_summary("rename: 画面名 · Settings"),
+            "画面名 · Settings"
+        );
+
+        let node_rename_rec = ToolExecutionRecord {
+            id: "7".to_string(),
+            name: "rename".to_string(),
+            detail: "title → hero_title".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(
+            format_designer_tool_label(&node_rename_rec),
+            "title → hero_title"
+        );
+        assert_eq!(
+            format_designer_tool_summary("rename: title → hero_title"),
+            "title → hero_title"
+        );
+
+        let remove_rec = ToolExecutionRecord {
+            id: "8".to_string(),
+            name: "remove".to_string(),
+            detail: "inc_btn · 削除".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(format_designer_tool_label(&remove_rec), "inc_btn · 削除");
+        assert_eq!(
+            format_designer_tool_summary("remove: inc_btn · 削除"),
+            "inc_btn · 削除"
+        );
     }
 
     #[test]
@@ -2015,6 +2177,25 @@ mod tests {
         assert_eq!(
             resolve_wrapped_message_width(px(80.0), px(282.0), true),
             px(282.0)
+        );
+    }
+
+    #[test]
+    fn chat_header_places_trash_button_leftmost_when_visible() {
+        assert_eq!(
+            chat_header_actions(true),
+            &[
+                ChatHeaderAction::Clear,
+                ChatHeaderAction::Settings,
+                ChatHeaderAction::TogglePresentation,
+            ]
+        );
+        assert_eq!(
+            chat_header_actions(false),
+            &[
+                ChatHeaderAction::Settings,
+                ChatHeaderAction::TogglePresentation,
+            ]
         );
     }
 

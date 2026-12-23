@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use refinel_core::{Severity, TargetId, parse_app, verify_source_for_target};
+use refinel_core::{Severity, TargetId, resolve_app_from_path};
 use refinel_server::{
     AiChatEngine, DevSession, McpBackend, McpServer, check_server_health,
     default_compiler_registry, run_stdio_mcp, serve, serve_listener, serve_listener_with_ai,
@@ -68,18 +68,18 @@ enum Command {
     Verify {
         /// Path to the .rfl application file
         file: PathBuf,
-        /// Optional compilation target (swiftui, web, compose, winui3, gtk4)
+        /// Optional compilation target (swiftui, compose)
         #[arg(short, long)]
         target: Option<String>,
         /// Output machine-readable JSON diagnostics
         #[arg(long)]
         json: bool,
     },
-    /// Compile a .rfl file to zero-dependency native or Web source files
+    /// Compile a .rfl file to zero-dependency native source files
     Compile {
         /// Path to the .rfl application file
         file: PathBuf,
-        /// Target platform (swiftui, web, compose, winui3, gtk4)
+        /// Target platform (swiftui, compose)
         #[arg(short, long, default_value = "swiftui")]
         target: String,
         /// Output directory for generated source files
@@ -271,14 +271,17 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
             let target_id = match target {
                 Some(ref raw) => Some(TargetId::parse(raw).ok_or_else(|| {
                     format!(
-                        "unsupported target '{raw}' (supported: swiftui, web, compose, winui3, gtk4)"
+                        "unsupported target '{raw}' (supported: swiftui, compose)"
                     )
                 })?),
                 None => None,
             };
             let source = std::fs::read_to_string(&file)
                 .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
-            let report = verify_source_for_target(&source, target_id);
+            let report = match resolve_app_from_path(&source, &file) {
+                Ok(resolved) => resolved.verify(target_id),
+                Err(report) => report,
+            };
             if json {
                 let text = serde_json::to_string_pretty(&report)
                     .map_err(|e| format!("failed to serialize verification report: {e}"))?;
@@ -289,10 +292,15 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
                         Severity::Error => "error",
                         Severity::Warning => "warning",
                     };
+                    let diagnostic_file = diag
+                        .file
+                        .as_deref()
+                        .map(|path| file.parent().unwrap_or(Path::new("")).join(path))
+                        .unwrap_or_else(|| file.clone());
                     eprintln!(
                         "{level}[{}] {}:{}:{}: {}",
                         diag.code,
-                        file.display(),
+                        diagnostic_file.display(),
                         diag.line,
                         diag.column,
                         diag.message
@@ -314,22 +322,50 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
         Command::Compile { file, target, out } => {
             let target_id = TargetId::parse(&target).ok_or_else(|| {
                 format!(
-                    "unsupported compile target '{target}' (supported: swiftui, web, compose, winui3, gtk4)"
+                    "unsupported compile target '{target}' (supported: swiftui, compose)"
                 )
             })?;
             let source = std::fs::read_to_string(&file)
                 .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
-            let report = verify_source_for_target(&source, Some(target_id));
+            let resolved =
+                resolve_app_from_path(&source, &file).map_err(|report| {
+                    report
+                        .diagnostics
+                        .iter()
+                        .map(|diag| {
+                            let diagnostic_file = diag
+                                .file
+                                .as_deref()
+                                .map(|path| file.parent().unwrap_or(Path::new("")).join(path))
+                                .unwrap_or_else(|| file.clone());
+                            format!(
+                                "[{}] {}:{}:{}: {}",
+                                diag.code,
+                                diagnostic_file.display(),
+                                diag.line,
+                                diag.column,
+                                diag.message
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })?;
+            let report = resolved.verify(Some(target_id));
             if !report.valid {
                 for diag in &report.diagnostics {
                     let level = match diag.severity {
                         Severity::Error => "error",
                         Severity::Warning => "warning",
                     };
+                    let diagnostic_file = diag
+                        .file
+                        .as_deref()
+                        .map(|path| file.parent().unwrap_or(Path::new("")).join(path))
+                        .unwrap_or_else(|| file.clone());
                     eprintln!(
                         "{level}[{}] {}:{}:{}: {}",
                         diag.code,
-                        file.display(),
+                        diagnostic_file.display(),
                         diag.line,
                         diag.column,
                         diag.message
@@ -338,10 +374,9 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
                 return Ok(ExitCode::FAILURE);
             }
 
-            let app = parse_app(&source).map_err(|e| format!("parse error: {e}"))?;
             let registry = default_compiler_registry();
             let bundle = registry
-                .compile_by_name(&target, &app)
+                .compile_by_name(&target, &resolved.app)
                 .map_err(|e| format!("compile error: {e}"))?;
 
             std::fs::create_dir_all(&out)
@@ -364,6 +399,35 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
                 std::fs::write(&full_path, contents)
                     .map_err(|e| format!("failed to write '{}': {e}", full_path.display()))?;
                 println!("wrote {}", full_path.display());
+            }
+
+            if let Some(root) = file.parent() {
+                for asset in &resolved.app.assets {
+                    if asset.path.starts_with("http://") || asset.path.starts_with("https://") {
+                        continue;
+                    }
+                    let rel_path = Path::new(&asset.path);
+                    if rel_path.is_absolute()
+                        || rel_path
+                            .components()
+                            .any(|c| matches!(c, Component::ParentDir))
+                    {
+                        continue;
+                    }
+                    let src = root.join(rel_path);
+                    if src.is_file() {
+                        let dst = out.join(rel_path);
+                        if let Some(parent) = dst.parent() {
+                            std::fs::create_dir_all(parent).map_err(|e| {
+                                format!("failed to create '{}': {e}", parent.display())
+                            })?;
+                        }
+                        std::fs::copy(&src, &dst).map_err(|e| {
+                            format!("failed to copy asset '{}': {e}", src.display())
+                        })?;
+                        println!("copied {}", dst.display());
+                    }
+                }
             }
 
             if !bundle.permissions.is_empty() {

@@ -1,0 +1,32 @@
+(component StatCard
+  (params
+    (label :string)
+    (value :string)
+    (action_label :string "Add")
+    (accent :color :color/primary)
+    (on-press :action))
+  (view
+    (vstack :id "card"
+      :gap :space/compact
+      :padding :space/relaxed
+      :bg :color/surface
+      :radius :radius/large
+      :width 280
+      (box :id "accent_line" :width 36 :height 4 :bg accent :radius :radius/small)
+      (text :id "label"
+        :value label
+        :size 13
+        :weight :bold
+        :color accent)
+      (text :id "value"
+        :value value
+        :size 52
+        :weight :bold
+        :color :color/text)
+      (button :id "action"
+        :label action_label
+        :bg accent
+        :color :color/on-accent
+        :radius :radius/medium
+        :on-tap (call on-press))
+      (slot))))

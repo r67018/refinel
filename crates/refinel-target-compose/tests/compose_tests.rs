@@ -131,12 +131,13 @@ fn compiles_counter_example_to_unstyled_jetpack_compose() {
     // Layouts, testTags, and conditional keys
     assert!(screen.contains("Column("));
     assert!(screen.contains(
-        "verticalArrangement = Arrangement.spacedBy(RefinelTokens.spaceMd, alignment = Alignment.CenterVertically)"
+        "verticalArrangement = Arrangement.spacedBy(RefinelTokens.spaceMd, alignment = Alignment.Top)"
     ));
     assert!(screen.contains("Row("));
     assert!(screen.contains(
-        "horizontalArrangement = Arrangement.spacedBy(RefinelTokens.spaceSm, alignment = Alignment.CenterHorizontally)"
+        "horizontalArrangement = Arrangement.spacedBy(RefinelTokens.spaceSm, alignment = Alignment.Start)"
     ));
+    assert!(screen.contains("horizontalAlignment = Alignment.Start"));
     assert!(screen.contains(".testTag(\"home\")"));
     assert!(screen.contains(".testTag(\"title\")"));
     assert!(screen.contains(".testTag(\"memo_input\")"));
@@ -1020,4 +1021,87 @@ fn compiles_declarative_animation_triggers_in_compose() {
     assert!(screen.contains("__refinelAnimTicks[\"card\"] = (__refinelAnimTicks[\"card\"] ?: 0) + 1"));
     assert!(screen.contains("__refinelAnimTicks[\"result\"] = (__refinelAnimTicks[\"result\"] ?: 0) + 1"));
     assert!(screen.contains("KeyboardActions(onDone ="));
+}
+
+#[test]
+fn compiles_component_states_on_same_button_in_compose() {
+    let source = r##"
+(app StateToggleCompose
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#E2E8F0" :dark "#1E293B")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (radius :md 14))
+  (screen Home
+    (state active :bool false)
+    (action toggle []
+      (set! active (not active)))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (button :id "toggle_btn" :label "Off" :bg :color/surface :color :color/text
+                :radius :radius/md :on-tap (call toggle)
+          (when :on active
+            :label "On"
+            :bg :color/primary
+            :color :color/on-accent))))))
+"##;
+    let app = parse_app(source).expect("parse compose component state app");
+    let bundle = compile_compose(&app).expect("compile compose component state app");
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(screen.contains("if (active) {"));
+    assert!(screen.contains("\"On\""));
+    assert!(screen.contains("\"Off\""));
+}
+
+#[test]
+fn compile_compose_emits_fractional_fill_for_percent_sizes() {
+    let source = r##"
+(app PercentComposeApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "half" :width 50% :height 25%)))))
+"##;
+    let app = parse_app(source).expect("parse percent app");
+    let bundle = compile_compose(&app).expect("compile_compose succeeds");
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(
+        screen.contains(".fillMaxWidth(0.5f).fillMaxHeight(0.25f)"),
+        "compose percent modifiers missing:\n{screen}"
+    );
+    assert!(!screen.contains(":width 50%"));
+}
+
+#[test]
+fn compile_compose_navigation_shared_state_and_typed_params() {
+    let source = include_str!("../../../examples/notes.rfl");
+    let app = parse_app(source).expect("parse notes.rfl");
+    let bundle = compile_compose(&app).expect("compile notes.rfl for compose");
+
+    assert!(bundle.files.contains_key("RefinelAppStore.kt"));
+    assert!(bundle.files.contains_key("HomeScreen.kt"));
+    assert!(bundle.files.contains_key("DetailScreen.kt"));
+    assert!(bundle.files.contains_key("SettingsScreen.kt"));
+    assert!(bundle.files.contains_key("NotesApp.kt"));
+
+    let store = &bundle.files["RefinelAppStore.kt"];
+    assert!(store.contains("data class Detail(val noteId: Int) : RefinelRoute"));
+    assert!(store.contains("val notesState = mutableStateOf<List<Note>>"));
+    assert!(store.contains("fun navigate(route: RefinelRoute)"));
+    assert!(store.contains("fun replace(route: RefinelRoute)"));
+    assert!(store.contains("fun back()"));
+    assert!(store.contains("fun goHome()"));
+    assert!(store.contains("fun openSettings()"));
+
+    let detail = &bundle.files["DetailScreen.kt"];
+    assert!(detail.contains("fun DetailScreen(__refinelStore: RefinelAppStore, noteId: Int)"));
+    assert!(detail.contains("var notes by __refinelStore.notesState"));
+    assert!(detail.contains("__refinelStore.back()"));
+    assert!(detail.contains("__refinelStore.goHome()"));
+
+    let entry = &bundle.files["NotesApp.kt"];
+    assert!(entry.contains("is RefinelRoute.Detail -> DetailScreen(store, route.noteId)"));
+    assert!(entry.contains("Modifier.layout { _, _ -> layout(0, 0) {} }"));
 }

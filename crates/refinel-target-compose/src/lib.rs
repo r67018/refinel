@@ -34,7 +34,7 @@ pub fn compile_compose(app: &App) -> Result<CompiledBundle, CompileError> {
     if !report.valid {
         return Err(CompileError::VerificationFailed(report));
     }
-    let resolved = app.with_resolved_styles();
+    let resolved = app.prepare_for_compile();
     let app = &resolved;
 
     for cap in &app.capabilities {
@@ -74,14 +74,20 @@ pub fn compile_compose(app: &App) -> Result<CompiledBundle, CompileError> {
     files.insert("RefinelIcon.kt".to_string(), emit_icons_file());
     files.insert("RefinelAnimation.kt".to_string(), emit_animation_file());
 
+    // 3c. RefinelAppStore.kt (when app uses shared states, multiple screens, or navigation)
+    let use_app_store = app_uses_store(app);
+    if use_app_store {
+        files.insert("RefinelAppStore.kt".to_string(), emit_app_store_file(app)?);
+    }
+
     // 4. <Screen>Screen.kt for every screen
     for screen in &app.screens {
         let screen_fn_name = screen_composable_name(&screen.name)?;
-        let source = emit_screen_file(app, screen, &screen_fn_name)?;
+        let source = emit_screen_file(app, screen, &screen_fn_name, use_app_store)?;
         files.insert(format!("{screen_fn_name}.kt"), source);
     }
 
-    // 4. <AppName>.kt entry composable
+    // 5. <AppName>.kt entry composable
     let app_name = pascal_case(&app.name);
     if app_name.is_empty() {
         return Err(CompileError::Internal(format!(
@@ -92,7 +98,7 @@ pub fn compile_compose(app: &App) -> Result<CompiledBundle, CompileError> {
     let first_screen = screen_composable_name(&app.screens[0].name)?;
     files.insert(
         format!("{app_name}.kt"),
-        emit_app_entry_file(&app_name, &first_screen),
+        emit_app_entry_file(app, &app_name, &first_screen, use_app_store)?,
     );
 
     Ok(CompiledBundle {
@@ -565,10 +571,201 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
     Ok((out, permissions))
 }
 
-fn emit_app_entry_file(app_name: &str, first_screen: &str) -> String {
-    format!(
-        "import androidx.compose.runtime.Composable\n\n@Composable\nfun {app_name}() {{\n    {first_screen}()\n}}\n"
-    )
+fn app_uses_store(app: &App) -> bool {
+    !app.states.is_empty()
+        || !app.actions.is_empty()
+        || app.screens.len() > 1
+        || app
+            .screens
+            .iter()
+            .any(|s| s.actions.iter().any(|a| a.body.contains_navigation()))
+}
+
+fn app_actions_use_capabilities(app: &App) -> bool {
+    app.actions
+        .iter()
+        .any(|a| refinel_core::stmt_contains_any_capability(&a.body))
+}
+
+fn kotlin_action_call_target(app: &App, screen: Option<&Screen>, name: &str) -> String {
+    let fn_name = kotlin_ident(name);
+    match app.resolve_action(screen, name) {
+        Some((refinel_core::ast::ActionScope::App, _)) => format!("__refinelStore.{fn_name}"),
+        _ => fn_name,
+    }
+}
+
+fn route_variant_name(screen_name: &str) -> String {
+    pascal_case(screen_name)
+}
+
+fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
+    let emit_ctx = EmitCtx::new(app, None);
+    let needs_context = app_actions_use_capabilities(app);
+    let mut out = String::new();
+    if needs_context {
+        out.push_str("import android.content.Context\n");
+    }
+    out.push_str("import androidx.compose.runtime.mutableStateListOf\n");
+    if !app.states.is_empty() {
+        out.push_str("import androidx.compose.runtime.mutableStateOf\n");
+    }
+    out.push('\n');
+
+    out.push_str("sealed interface RefinelRoute {\n");
+    for screen in &app.screens {
+        let variant = route_variant_name(&screen.name);
+        if screen.params.is_empty() {
+            let _ = writeln!(out, "    data object {variant} : RefinelRoute");
+        } else {
+            let fields: Vec<String> = screen
+                .params
+                .iter()
+                .map(|p| format!("val {}: {}", kotlin_ident(&p.name), kotlin_type(&p.ty)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "    data class {variant}({}) : RefinelRoute",
+                fields.join(", ")
+            );
+        }
+    }
+    out.push_str("}\n\n");
+
+    out.push_str("data class RefinelStackEntry(\n");
+    out.push_str("    val id: Long,\n");
+    out.push_str("    val route: RefinelRoute,\n");
+    out.push_str(")\n\n");
+
+    let initial_variant = route_variant_name(&app.screens[0].name);
+    if needs_context {
+        out.push_str("class RefinelAppStore(private val context: Context) {\n");
+    } else {
+        out.push_str("class RefinelAppStore {\n");
+    }
+    out.push_str("    private var nextEntryId: Long = 1L\n");
+    let _ = writeln!(
+        out,
+        "    val routeStack = mutableStateListOf(RefinelStackEntry(0L, RefinelRoute.{initial_variant}))"
+    );
+    for st in &app.states {
+        let ident = kotlin_ident(&st.name);
+        let ty = kotlin_type(&st.ty);
+        let init_code = emit_expr_coerced(&st.init, &HashMap::new(), Some(&st.ty), &emit_ctx)?;
+        let _ = writeln!(
+            out,
+            "    val {ident}State = mutableStateOf<{ty}>({init_code})"
+        );
+        if !app.actions.is_empty() {
+            let _ = writeln!(out, "    private var {ident}: {ty}");
+            let _ = writeln!(out, "        get() = {ident}State.value");
+            let _ = writeln!(out, "        set(value) {{ {ident}State.value = value }}");
+        }
+    }
+    out.push('\n');
+    out.push_str("    val canGoBack: Boolean\n");
+    out.push_str("        get() = routeStack.size > 1\n\n");
+    out.push_str("    fun navigate(route: RefinelRoute) {\n");
+    out.push_str("        routeStack.add(RefinelStackEntry(nextEntryId++, route))\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fun replace(route: RefinelRoute) {\n");
+    out.push_str("        val entry = RefinelStackEntry(nextEntryId++, route)\n");
+    out.push_str("        if (routeStack.isEmpty()) {\n");
+    out.push_str("            routeStack.add(entry)\n");
+    out.push_str("        } else {\n");
+    out.push_str("            routeStack[routeStack.lastIndex] = entry\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fun back() {\n");
+    out.push_str("        if (routeStack.size > 1) {\n");
+    out.push_str("            routeStack.removeAt(routeStack.lastIndex)\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    if !app.actions.is_empty() {
+        let state_types: HashMap<&str, ValueType> = app
+            .states
+            .iter()
+            .map(|st| (st.name.as_str(), st.ty.clone()))
+            .collect();
+        for action in &app.actions {
+            out.push('\n');
+            emit_action_fn(&mut out, action, &state_types, &emit_ctx)?;
+        }
+    }
+    out.push_str("}\n");
+
+    Ok(out)
+}
+
+fn emit_app_entry_file(
+    app: &App,
+    app_name: &str,
+    first_screen: &str,
+    use_app_store: bool,
+) -> Result<String, CompileError> {
+    if !use_app_store {
+        return Ok(format!(
+            "import androidx.compose.runtime.Composable\n\n@Composable\nfun {app_name}() {{\n    {first_screen}()\n}}\n"
+        ));
+    }
+
+    let needs_context = app_actions_use_capabilities(app);
+    let mut out = String::new();
+    out.push_str("import androidx.compose.foundation.layout.Box\n");
+    out.push_str("import androidx.compose.foundation.layout.fillMaxSize\n");
+    out.push_str("import androidx.compose.runtime.Composable\n");
+    out.push_str("import androidx.compose.runtime.key\n");
+    out.push_str("import androidx.compose.runtime.remember\n");
+    out.push_str("import androidx.compose.ui.Modifier\n");
+    out.push_str("import androidx.compose.ui.layout.layout\n");
+    if needs_context {
+        out.push_str("import androidx.compose.ui.platform.LocalContext\n");
+    }
+    out.push('\n');
+    out.push_str("@Composable\n");
+    let _ = writeln!(out, "fun {app_name}() {{");
+    if needs_context {
+        out.push_str("    val context = LocalContext.current\n");
+        out.push_str("    val store = remember(context) { RefinelAppStore(context) }\n");
+    } else {
+        out.push_str("    val store = remember { RefinelAppStore() }\n");
+    }
+    out.push_str("    Box(modifier = Modifier.fillMaxSize()) {\n");
+    out.push_str("        for ((index, entry) in store.routeStack.withIndex()) {\n");
+    out.push_str("            key(entry.id) {\n");
+    out.push_str("                val isTop = index == store.routeStack.lastIndex\n");
+    out.push_str("                Box(\n");
+    out.push_str("                    modifier = if (isTop) Modifier.fillMaxSize() else Modifier.layout { _, _ -> layout(0, 0) {} }\n");
+    out.push_str("                ) {\n");
+    out.push_str("                    when (val route = entry.route) {\n");
+    for screen in &app.screens {
+        let variant = route_variant_name(&screen.name);
+        let screen_fn = screen_composable_name(&screen.name)?;
+        if screen.params.is_empty() {
+            let _ = writeln!(
+                out,
+                "                        is RefinelRoute.{variant} -> {screen_fn}(store)"
+            );
+        } else {
+            let args: Vec<String> = screen
+                .params
+                .iter()
+                .map(|p| format!("route.{}", kotlin_ident(&p.name)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "                        is RefinelRoute.{variant} -> {screen_fn}(store, {})",
+                args.join(", ")
+            );
+        }
+    }
+    out.push_str("                    }\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
+    Ok(out)
 }
 
 fn emit_logic_file(app: &App) -> Result<String, CompileError> {
@@ -791,6 +988,8 @@ struct ScreenUsage {
     has_basic_text: bool,
     has_text_field: bool,
     has_text_field_submit: bool,
+    has_password_field: bool,
+    has_material_controls: bool,
     has_clickable: bool,
     has_if: bool,
     has_for: bool,
@@ -851,6 +1050,38 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
                 usage.has_text_field_submit = true;
             }
         }
+        ViewKind::TextArea => {
+            usage.has_text_field = true;
+            usage.has_box = true;
+            usage.has_basic_text = true;
+            if node.prop("align").is_some() {
+                usage.has_text_align = true;
+            }
+        }
+        ViewKind::PasswordField => {
+            usage.has_text_field = true;
+            usage.has_password_field = true;
+            usage.has_box = true;
+            usage.has_basic_text = true;
+            if node.prop("on-submit").is_some() {
+                usage.has_text_field_submit = true;
+            }
+        }
+        ViewKind::Image => {
+            usage.has_box = true;
+            usage.has_basic_text = true;
+        }
+        ViewKind::Toggle | ViewKind::Checkbox | ViewKind::Slider | ViewKind::Select
+        | ViewKind::DatePicker | ViewKind::Spinner => {
+            usage.has_material_controls = true;
+            usage.has_box = true;
+            usage.has_row = true;
+            usage.has_basic_text = true;
+            usage.has_clickable = true;
+        }
+        ViewKind::Divider => {
+            usage.has_box = true;
+        }
         ViewKind::If => usage.has_if = true,
         ViewKind::For => usage.has_for = true,
     }
@@ -878,19 +1109,30 @@ fn emit_screen_file(
     app: &App,
     screen: &Screen,
     screen_fn_name: &str,
+    use_app_store: bool,
 ) -> Result<String, CompileError> {
     let mut state_types: HashMap<&str, ValueType> = HashMap::new();
+    for st in &app.states {
+        state_types.insert(st.name.as_str(), st.ty.clone());
+    }
+    for param in &screen.params {
+        state_types.insert(param.name.as_str(), param.ty.clone());
+    }
     for st in &screen.states {
         state_types.insert(st.name.as_str(), st.ty.clone());
     }
-    let actions: HashMap<&str, &ActionDecl> = screen
+    let mut actions: HashMap<&str, &ActionDecl> = app
         .actions
         .iter()
         .map(|a| (a.name.as_str(), a))
         .collect();
+    for a in &screen.actions {
+        actions.insert(a.name.as_str(), a);
+    }
 
     let mut usage = ScreenUsage {
-        has_async_action: screen.actions.iter().any(action_is_async),
+        has_async_action: screen.actions.iter().any(action_is_async)
+            || app.actions.iter().any(action_is_async),
         has_capabilities: !app.capabilities.is_empty(),
         has_animation_trigger: screen.actions.iter().any(|a| a.body.contains_animate())
             || refinel_core::view_has_animation_trigger(&screen.view),
@@ -909,7 +1151,7 @@ fn emit_screen_file(
     };
 
     let mut out = String::new();
-    emit_screen_imports(&mut out, screen, &usage);
+    emit_screen_imports(&mut out, app, screen, &usage, use_app_store);
 
     if !screen.functions.is_empty() {
         out.push('\n');
@@ -919,7 +1161,19 @@ fn emit_screen_file(
     }
 
     out.push_str("\n@Composable\n");
-    let _ = writeln!(out, "fun {screen_fn_name}() {{");
+    if use_app_store {
+        let mut fn_params = vec!["__refinelStore: RefinelAppStore".to_string()];
+        for param in &screen.params {
+            fn_params.push(format!(
+                "{}: {}",
+                kotlin_ident(&param.name),
+                kotlin_type(&param.ty)
+            ));
+        }
+        let _ = writeln!(out, "fun {screen_fn_name}({}) {{", fn_params.join(", "));
+    } else {
+        let _ = writeln!(out, "fun {screen_fn_name}() {{");
+    }
 
     if usage.has_capabilities {
         out.push_str("    val context = LocalContext.current\n");
@@ -933,10 +1187,24 @@ fn emit_screen_file(
         );
     }
 
+    if use_app_store {
+        for st in &app.states {
+            let ident = kotlin_ident(&st.name);
+            let _ = writeln!(out, "    var {ident} by __refinelStore.{ident}State");
+        }
+    }
+
+    let mut init_env: HashMap<&str, ValueType> = HashMap::new();
+    for st in &app.states {
+        init_env.insert(st.name.as_str(), st.ty.clone());
+    }
+    for param in &screen.params {
+        init_env.insert(param.name.as_str(), param.ty.clone());
+    }
     for st in &screen.states {
         let ident = kotlin_ident(&st.name);
         let ty = kotlin_type(&st.ty);
-        let init_code = emit_expr_coerced(&st.init, &HashMap::new(), Some(&st.ty), &ctx.emit)?;
+        let init_code = emit_expr_coerced(&st.init, &init_env, Some(&st.ty), &ctx.emit)?;
         let _ = writeln!(
             out,
             "    var {ident} by remember {{ mutableStateOf<{ty}>({init_code}) }}"
@@ -946,6 +1214,7 @@ fn emit_screen_file(
     if usage.has_capabilities
         || usage.has_async_action
         || !screen.states.is_empty()
+        || (use_app_store && !app.states.is_empty())
         || usage.has_animation_trigger
     {
         out.push('\n');
@@ -971,7 +1240,13 @@ fn emit_screen_file(
     Ok(out)
 }
 
-fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
+fn emit_screen_imports(
+    out: &mut String,
+    app: &App,
+    screen: &Screen,
+    usage: &ScreenUsage,
+    use_app_store: bool,
+) {
     if usage.has_custom_font {
         out.push_str("import android.graphics.Typeface\n");
     }
@@ -1012,6 +1287,17 @@ fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
         out.push_str("import androidx.compose.foundation.text.KeyboardActions\n");
         out.push_str("import androidx.compose.foundation.text.KeyboardOptions\n");
     }
+    if usage.has_password_field {
+        out.push_str("import androidx.compose.ui.text.input.PasswordVisualTransformation\n");
+    }
+    if usage.has_material_controls {
+        out.push_str("import androidx.compose.material3.Checkbox\n");
+        out.push_str("import androidx.compose.material3.CircularProgressIndicator\n");
+        out.push_str("import androidx.compose.material3.DropdownMenu\n");
+        out.push_str("import androidx.compose.material3.DropdownMenuItem\n");
+        out.push_str("import androidx.compose.material3.Slider\n");
+        out.push_str("import androidx.compose.material3.Switch\n");
+    }
     if !usage.used_icons.is_empty() {
         out.push_str("import androidx.compose.material.icons.Icons\n");
         for icon in &usage.used_icons {
@@ -1020,7 +1306,8 @@ fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
         out.push_str("import androidx.compose.material3.Icon\n");
     }
     out.push_str("import androidx.compose.runtime.Composable\n");
-    if !screen.states.is_empty() {
+    let uses_state_delegates = !screen.states.is_empty() || (use_app_store && !app.states.is_empty());
+    if uses_state_delegates {
         out.push_str("import androidx.compose.runtime.getValue\n");
     }
     if usage.has_if || usage.has_for {
@@ -1039,7 +1326,7 @@ fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
     if usage.has_async_action {
         out.push_str("import androidx.compose.runtime.rememberCoroutineScope\n");
     }
-    if !screen.states.is_empty() {
+    if uses_state_delegates {
         out.push_str("import androidx.compose.runtime.setValue\n");
     }
     out.push_str("import androidx.compose.ui.Alignment\n");
@@ -1093,7 +1380,7 @@ fn emit_action_fn(
 
     let prefix = if is_async { "suspend fun" } else { "fun" };
     let _ = writeln!(out, "    {prefix} {fn_name}({}) {{", params_kt.join(", "));
-    emit_stmt(out, &action.body, state_types, &env, ctx, 2)?;
+    emit_stmt(out, &action.body, state_types, &env, ctx, &fn_name, 2)?;
     out.push_str("    }\n");
     Ok(())
 }
@@ -1104,13 +1391,14 @@ fn emit_stmt(
     state_types: &HashMap<&str, ValueType>,
     env: &HashMap<&str, ValueType>,
     ctx: &EmitCtx<'_>,
+    action_fn_name: &str,
     indent: usize,
 ) -> Result<(), CompileError> {
     let pad = "    ".repeat(indent);
     match stmt {
         Stmt::Do { stmts, .. } => {
             for s in stmts {
-                emit_stmt(out, s, state_types, env, ctx, indent)?;
+                emit_stmt(out, s, state_types, env, ctx, action_fn_name, indent)?;
             }
             Ok(())
         }
@@ -1134,6 +1422,46 @@ fn emit_stmt(
             );
             Ok(())
         }
+        Stmt::Navigate { screen, args, .. } | Stmt::Replace { screen, args, .. } => {
+            let method = if matches!(stmt, Stmt::Navigate { .. }) {
+                "navigate"
+            } else {
+                "replace"
+            };
+            let target_screen = ctx
+                .app
+                .find_screen(screen)
+                .ok_or_else(|| CompileError::Internal(format!("unknown screen '{screen}'")))?;
+            let variant = route_variant_name(screen);
+            let route_expr = if args.is_empty() {
+                format!("RefinelRoute.{variant}")
+            } else {
+                let mut rendered_args = Vec::with_capacity(args.len());
+                for (param, arg) in target_screen.params.iter().zip(args.iter()) {
+                    let arg_code = emit_expr_coerced(arg, env, Some(&param.ty), ctx)?;
+                    rendered_args.push(format!("{} = {arg_code}", kotlin_ident(&param.name)));
+                }
+                format!("RefinelRoute.{variant}({})", rendered_args.join(", "))
+            };
+            let store_receiver = if ctx.screen.is_some() {
+                "__refinelStore."
+            } else {
+                "this."
+            };
+            let _ = writeln!(out, "{pad}{store_receiver}{method}({route_expr})");
+            let _ = writeln!(out, "{pad}return@{action_fn_name}");
+            Ok(())
+        }
+        Stmt::Back { .. } => {
+            let store_receiver = if ctx.screen.is_some() {
+                "__refinelStore."
+            } else {
+                "this."
+            };
+            let _ = writeln!(out, "{pad}{store_receiver}back()");
+            let _ = writeln!(out, "{pad}return@{action_fn_name}");
+            Ok(())
+        }
         Stmt::If {
             cond,
             then_branch,
@@ -1142,10 +1470,18 @@ fn emit_stmt(
         } => {
             let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), true, ctx)?;
             let _ = writeln!(out, "{pad}if ({cond_code}) {{");
-            emit_stmt(out, then_branch, state_types, env, ctx, indent + 1)?;
+            emit_stmt(
+                out,
+                then_branch,
+                state_types,
+                env,
+                ctx,
+                action_fn_name,
+                indent + 1,
+            )?;
             if let Some(eb) = else_branch {
                 let _ = writeln!(out, "{pad}}} else {{");
-                emit_stmt(out, eb, state_types, env, ctx, indent + 1)?;
+                emit_stmt(out, eb, state_types, env, ctx, action_fn_name, indent + 1)?;
             }
             let _ = writeln!(out, "{pad}}}");
             Ok(())
@@ -1161,7 +1497,15 @@ fn emit_stmt(
                     local_env.insert(b.name.as_str(), ty);
                 }
             }
-            emit_stmt(out, body, state_types, &local_env, ctx, indent + 1)?;
+            emit_stmt(
+                out,
+                body,
+                state_types,
+                &local_env,
+                ctx,
+                action_fn_name,
+                indent + 1,
+            )?;
             let _ = writeln!(out, "{pad}}}");
             Ok(())
         }
@@ -1185,7 +1529,15 @@ fn emit_stmt(
                 if let Some(bind) = binding_line {
                     let _ = writeln!(out, "{pad}        {bind}");
                 }
-                emit_stmt(out, &arm.body, state_types, &arm_env, ctx, indent + 2)?;
+                emit_stmt(
+                    out,
+                    &arm.body,
+                    state_types,
+                    &arm_env,
+                    ctx,
+                    action_fn_name,
+                    indent + 2,
+                )?;
                 let _ = writeln!(out, "{pad}    }}");
             }
             let _ = writeln!(out, "{pad}}}");
@@ -1460,7 +1812,7 @@ fn emit_view_node(
             {
                 let action_decl = ctx.actions.get(name.as_str()).copied();
                 let is_async = action_decl.is_some_and(action_is_async);
-                let fn_name = kotlin_ident(name);
+                let fn_name = kotlin_action_call_target(ctx.app, ctx.emit.screen, name);
                 let mut call_args = Vec::with_capacity(args.len());
                 for (idx, arg) in args.iter().enumerate() {
                     let expected = action_decl
@@ -1656,7 +2008,7 @@ fn emit_view_node(
             {
                 let action_decl = ctx.actions.get(name.as_str()).copied();
                 let is_async = action_decl.is_some_and(action_is_async);
-                let fn_name = kotlin_ident(name);
+                let fn_name = kotlin_action_call_target(ctx.app, ctx.emit.screen, name);
                 let mut call_args = Vec::with_capacity(args.len());
                 for (idx, arg) in args.iter().enumerate() {
                     let expected = action_decl
@@ -1739,6 +2091,270 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}        }}");
             let _ = writeln!(out, "{pad}    }},");
             let _ = writeln!(out, "{pad})");
+        }
+        ViewKind::TextArea => {
+            let placeholder_expr = match node.prop("placeholder") {
+                Some(p) => emit_string_prop(&ctx.emit, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("text-area node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => kotlin_ident(name),
+                _ => return Err(CompileError::Internal("text-area :bind must be a state binding".to_string())),
+            };
+            let rows = match node.prop("rows").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => *i,
+                _ => 4,
+            };
+            let size = match node.prop("size") {
+                Some(p) => emit_sp_prop(&ctx.emit, &p.value, env)?,
+                None => "15.sp".to_string(),
+            };
+            let fg = match node.prop("color") {
+                Some(p) => emit_color_prop(ctx.app, &p.value)?,
+                None => "RefinelTokens.defaultForeground".to_string(),
+            };
+            let modifier = build_leaf_modifier(
+                &ctx.emit,
+                node,
+                env,
+                is_root,
+                &test_tag,
+                Some("horizontal = 12.dp, vertical = 10.dp"),
+                true,
+                parent_stack,
+            )?;
+            let _ = writeln!(out, "{pad}BasicTextField(");
+            let _ = writeln!(out, "{pad}    value = {state_ident},");
+            let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            let _ = writeln!(out, "{pad}    singleLine = false,");
+            let _ = writeln!(out, "{pad}    minLines = {rows},");
+            let _ = writeln!(out, "{pad}    textStyle = TextStyle(fontSize = {size}, color = {fg}),");
+            let _ = writeln!(out, "{pad}    modifier = {modifier},");
+            let _ = writeln!(out, "{pad}    decorationBox = {{ inner ->");
+            let _ = writeln!(out, "{pad}        Box {{");
+            let _ = writeln!(out, "{pad}            if ({state_ident}.isEmpty()) {{ BasicText(text = {placeholder_expr}, style = TextStyle(fontSize = {size}, color = {fg}.copy(alpha = 0.5f))) }}");
+            let _ = writeln!(out, "{pad}            inner()");
+            let _ = writeln!(out, "{pad}        }}");
+            let _ = writeln!(out, "{pad}    }},");
+            let _ = writeln!(out, "{pad})");
+        }
+        ViewKind::PasswordField => {
+            let placeholder_expr = match node.prop("placeholder") {
+                Some(p) => emit_string_prop(&ctx.emit, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("password-field node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => kotlin_ident(name),
+                _ => return Err(CompileError::Internal("password-field :bind must be a state binding".to_string())),
+            };
+            let size = match node.prop("size") {
+                Some(p) => emit_sp_prop(&ctx.emit, &p.value, env)?,
+                None => "16.sp".to_string(),
+            };
+            let fg = match node.prop("color") {
+                Some(p) => emit_color_prop(ctx.app, &p.value)?,
+                None => "RefinelTokens.defaultForeground".to_string(),
+            };
+            let modifier = build_leaf_modifier(
+                &ctx.emit,
+                node,
+                env,
+                is_root,
+                &test_tag,
+                Some("horizontal = 12.dp, vertical = 10.dp"),
+                true,
+                parent_stack,
+            )?;
+            let _ = writeln!(out, "{pad}BasicTextField(");
+            let _ = writeln!(out, "{pad}    value = {state_ident},");
+            let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            let _ = writeln!(out, "{pad}    singleLine = true,");
+            let _ = writeln!(out, "{pad}    visualTransformation = PasswordVisualTransformation(),");
+            let _ = writeln!(out, "{pad}    textStyle = TextStyle(fontSize = {size}, color = {fg}),");
+            let _ = writeln!(out, "{pad}    modifier = {modifier},");
+            let _ = writeln!(out, "{pad}    decorationBox = {{ inner ->");
+            let _ = writeln!(out, "{pad}        Box(contentAlignment = Alignment.CenterStart) {{");
+            let _ = writeln!(out, "{pad}            if ({state_ident}.isEmpty()) {{ BasicText(text = {placeholder_expr}, style = TextStyle(fontSize = {size}, color = {fg}.copy(alpha = 0.5f))) }}");
+            let _ = writeln!(out, "{pad}            inner()");
+            let _ = writeln!(out, "{pad}        }}");
+            let _ = writeln!(out, "{pad}    }},");
+            let _ = writeln!(out, "{pad})");
+        }
+        ViewKind::Image => {
+            let src_val = match node.prop("src").map(|p| &p.value) {
+                Some(PropValue::AssetRef { name, .. }) => ctx
+                    .app
+                    .find_asset(name)
+                    .map(|a| a.path.clone())
+                    .unwrap_or_else(|| name.clone()),
+                Some(PropValue::Literal(LiteralValue::Str(s))) => s.clone(),
+                _ => String::new(),
+            };
+            let alt_val = match node.prop("alt").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Str(s))) => s.clone(),
+                _ => src_val.clone(),
+            };
+            let modifier = build_leaf_modifier(
+                &ctx.emit,
+                node,
+                env,
+                is_root,
+                &test_tag,
+                None,
+                false,
+                parent_stack,
+            )?;
+            let _ = writeln!(
+                out,
+                "{pad}Box(modifier = {modifier}, contentAlignment = Alignment.Center) {{ BasicText(text = {}) }} // Image: {}",
+                kotlin_string_literal(&alt_val),
+                src_val
+            );
+        }
+        ViewKind::Toggle => {
+            let label_expr = match node.prop("label") {
+                Some(p) => emit_string_prop(&ctx.emit, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("toggle node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => kotlin_ident(name),
+                _ => return Err(CompileError::Internal("toggle :bind must be a state binding".to_string())),
+            };
+            let _ = writeln!(out, "{pad}Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {{");
+            let _ = writeln!(out, "{pad}    BasicText(text = {label_expr})");
+            let _ = writeln!(out, "{pad}    Switch(checked = {state_ident}, onCheckedChange = {{ {state_ident} = it }})");
+            let _ = writeln!(out, "{pad}}}");
+        }
+        ViewKind::Checkbox => {
+            let label_expr = match node.prop("label") {
+                Some(p) => emit_string_prop(&ctx.emit, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("checkbox node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => kotlin_ident(name),
+                _ => return Err(CompileError::Internal("checkbox :bind must be a state binding".to_string())),
+            };
+            let _ = writeln!(out, "{pad}Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {{");
+            let _ = writeln!(out, "{pad}    Checkbox(checked = {state_ident}, onCheckedChange = {{ {state_ident} = it }})");
+            let _ = writeln!(out, "{pad}    BasicText(text = {label_expr})");
+            let _ = writeln!(out, "{pad}}}");
+        }
+        ViewKind::Slider => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("slider node missing :bind".to_string())
+            })?;
+            let (raw_name, state_ident) = match &bind_prop.value {
+                PropValue::StateBind { name } => (name.as_str(), kotlin_ident(name)),
+                _ => return Err(CompileError::Internal("slider :bind must be a state binding".to_string())),
+            };
+            let is_int = matches!(env.get(raw_name), Some(ValueType::Int));
+            let min = match node.prop("min").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => format!("{i}f"),
+                Some(PropValue::Literal(LiteralValue::Float(f))) => format!("{f}f"),
+                _ => "0f".to_string(),
+            };
+            let max = match node.prop("max").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => format!("{i}f"),
+                Some(PropValue::Literal(LiteralValue::Float(f))) => format!("{f}f"),
+                _ => "100f".to_string(),
+            };
+            let assign = if is_int {
+                format!("{state_ident} = it.toInt()")
+            } else {
+                format!("{state_ident} = it.toDouble()")
+            };
+            let _ = writeln!(
+                out,
+                "{pad}Slider(value = {state_ident}.toFloat(), onValueChange = {{ {assign} }}, valueRange = {min}..{max})"
+            );
+        }
+        ViewKind::Select => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("select node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => kotlin_ident(name),
+                _ => return Err(CompileError::Internal("select :bind must be a state binding".to_string())),
+            };
+            let options_expr = match node.prop("options").map(|p| &p.value) {
+                Some(PropValue::Expr { expr, .. }) => emit_expr(
+                    expr,
+                    env,
+                    Some(&ValueType::List(Box::new(ValueType::String))),
+                    true,
+                    &ctx.emit,
+                )?,
+                _ => "emptyList()".to_string(),
+            };
+            let expanded_var = format!("{}_expanded", kotlin_ident(node_id));
+            let _ = writeln!(out, "{pad}Box {{");
+            let _ = writeln!(out, "{pad}    var {expanded_var} by remember {{ mutableStateOf(false) }}");
+            let _ = writeln!(out, "{pad}    BasicText(text = {state_ident}, modifier = Modifier.clickable {{ {expanded_var} = true }}.padding(10.dp))");
+            let _ = writeln!(out, "{pad}    DropdownMenu(expanded = {expanded_var}, onDismissRequest = {{ {expanded_var} = false }}) {{");
+            let _ = writeln!(out, "{pad}        {options_expr}.forEach {{ opt ->");
+            let _ = writeln!(out, "{pad}            DropdownMenuItem(text = {{ BasicText(text = opt) }}, onClick = {{ {state_ident} = opt; {expanded_var} = false }})");
+            let _ = writeln!(out, "{pad}        }}");
+            let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{pad}}}");
+        }
+        ViewKind::DatePicker => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("date-picker node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => kotlin_ident(name),
+                _ => return Err(CompileError::Internal("date-picker :bind must be a state binding".to_string())),
+            };
+            let placeholder_expr = match node.prop("placeholder") {
+                Some(p) => emit_string_prop(&ctx.emit, &p.value, env)?,
+                None => "\"YYYY-MM-DD\"".to_string(),
+            };
+            let _ = writeln!(
+                out,
+                "{pad}BasicText(text = if ({state_ident}.isEmpty()) {placeholder_expr} else {state_ident}, modifier = Modifier.padding(10.dp))"
+            );
+        }
+        ViewKind::Spinner => {
+            let color = match node.prop("color") {
+                Some(p) => emit_color_prop(ctx.app, &p.value)?,
+                None => "RefinelTokens.defaultForeground".to_string(),
+            };
+            let _ = writeln!(out, "{pad}CircularProgressIndicator(color = {color})");
+        }
+        ViewKind::Divider => {
+            let vertical = prop_keyword(node, "orientation") == Some("vertical");
+            let thickness = match node.prop("thickness").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => format!("{i}.dp"),
+                Some(PropValue::Literal(LiteralValue::Float(f))) => format!("{f}.dp"),
+                _ => "1.dp".to_string(),
+            };
+            let color = match node.prop("color") {
+                Some(p) => emit_color_prop(ctx.app, &p.value)?,
+                None => "RefinelTokens.defaultForeground.copy(alpha = 0.2f)".to_string(),
+            };
+            if vertical {
+                let _ = writeln!(
+                    out,
+                    "{pad}Box(modifier = Modifier.fillMaxHeight().width({thickness}).background({color}))"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{pad}Box(modifier = Modifier.fillMaxWidth().height({thickness}).background({color}))"
+                );
+            }
         }
         ViewKind::If => {
             let cond = node.condition.as_ref().ok_or_else(|| {
@@ -2072,6 +2688,9 @@ fn append_size_modifiers(
         } else {
             modifier.push_str(".fillMaxWidth()");
         }
+    } else if let Some(pct) = node.prop("width").and_then(|p| p.percent()) {
+        let fraction = format_number((pct / 100.0).clamp(0.0, 1.0));
+        let _ = write!(modifier, ".fillMaxWidth({fraction}f)");
     } else if let Some(w) = node
         .prop("width")
         .map(|p| emit_dp_prop(ctx, &p.value, env))
@@ -2086,6 +2705,9 @@ fn append_size_modifiers(
         } else {
             modifier.push_str(".fillMaxHeight()");
         }
+    } else if let Some(pct) = node.prop("height").and_then(|p| p.percent()) {
+        let fraction = format_number((pct / 100.0).clamp(0.0, 1.0));
+        let _ = write!(modifier, ".fillMaxHeight({fraction}f)");
     } else if let Some(h) = node
         .prop("height")
         .map(|p| emit_dp_prop(ctx, &p.value, env))
@@ -3289,8 +3911,8 @@ fn emit_font_family(node: &ViewNode) -> String {
 
 fn kotlin_text_align(kw: &str) -> &'static str {
     match kw {
-        "leading" => "TextAlign.Start",
-        "trailing" => "TextAlign.End",
+        "leading" | "left" => "TextAlign.Start",
+        "trailing" | "right" => "TextAlign.End",
         _ => "TextAlign.Center",
     }
 }

@@ -4,13 +4,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["all-targets"]
+all-targets = [
+    "target-swiftui",
+    "target-compose",
+]
+target-swiftui = ["dep:refinel-target-swiftui"]
+target-compose = ["dep:refinel-target-compose"]
+
 [dependencies]
 refinel-core = { path = "../refinel-core" }
-refinel-target-swiftui = { path = "../refinel-target-swiftui" }
-refinel-target-web = { path = "../refinel-target-web" }
-refinel-target-compose = { path = "../refinel-target-compose" }
-refinel-target-winui3 = { path = "../refinel-target-winui3" }
-refinel-target-gtk4 = { path = "../refinel-target-gtk4" }
+refinel-target-swiftui = { path = "../refinel-target-swiftui", optional = true }
+refinel-target-compose = { path = "../refinel-target-compose", optional = true }
 tokio.workspace = true
 axum.workspace = true
 futures-util.workspace = true
