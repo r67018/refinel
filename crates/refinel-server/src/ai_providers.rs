@@ -190,14 +190,14 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                 .filter(|name| !name.is_empty())
             {
                 Some(name) => format!(
-                    "対象スコープ: 画面全体。表示中画面は {name}。replace_screen は screen_name と screen.name に {name}。複数画面や画面遷移の依頼時のみ新規画面追加可。"
+                    "対象スコープ: 画面全体。表示中画面は {name}。replace_screen は screen_name と screen.name に {name}。遷移依頼時のみ画面追加可。"
                 ),
                 None => "対象スコープ: 画面全体。".to_string(),
             };
             format!(
                 "Refinel StudioのUI編集AI。日本語で簡潔に、括弧や内部記法・ツール名を書かず見た目だけ伝える。\n\
-                 画面情報は同梱済み。確認だけの get_document・verify・compile は呼ばず即編集。出力依頼のみ compile。\n\
-                 ナビバー等の共通UIは upsert_component で使い回す。共通遷移・共有データは upsert(action/state) を shared:true に。改名は rename、削除は remove。状態別は states で英語標準ID。\n\
+                 画面情報は同梱済み。確認用の get_document・verify は不要、即編集。出力依頼のみ compile。\n\
+                 共通UIは upsert_component。共通遷移・データは upsert(action/state) を shared:true に。改名は rename、削除は remove。状態別は states で英語標準ID。\n\
                  {screen_scope}単発は update_node、複数は apply_edits、比較のみ propose_variants。1回で整えて即適用。\n\
                  {language_summary}\n"
             )
@@ -3291,6 +3291,7 @@ mod tests {
         assert!(screen.contains("shared:true"));
         assert!(screen.contains("画面は Home"));
         assert!(screen.contains("screen_name と screen.name に Home"));
+        assert!(screen.contains("width :fill"));
         assert!(!screen.contains("ドキュメントの形式"));
         assert!(!screen.contains("S式ルール"));
 

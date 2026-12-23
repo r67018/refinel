@@ -207,7 +207,7 @@ fn node_schema() -> Value {
     let view_kinds = all_view_kind_tags();
     json!({
         "type": "object",
-        "description": format!("View node {{id,kind,props?,states?,condition?,for?,children?}}. kind: built-in ({}), imported component, or slot. states: [{{name,when,props?}}] overrides appearance/label on the same node. Props hold literals, ':keyword/:token/:icon/:style', {{action,args}}, {{bind}}, or expr. Containers default to :top-leading alignment and text defaults to :leading; use align ':center' only when centering is intended and width/height ':fill' to fill available space. if: condition+2 children; for: {{item,items,key?}}+1 child.", view_kinds.join(", ")),
+        "description": format!("View node {{id,kind,props?,states?,condition?,for?,children?}}. kind: built-in ({}), imported component, or slot. states: [{{name,when,props?}}] overrides appearance/label on the same node. Props hold literals, ':keyword/:token/:icon/:style', {{action,args}}, {{bind}}, or expr. Non-root nodes hug content when width/height are omitted; use width ':fill' on cards, headers, and rows that should span parent width. Containers default to :top-leading alignment and text defaults to :leading; use align ':center' only when centering is intended. if: condition+2 children; for: {{item,items,key?}}+1 child.", view_kinds.join(", ")),
         "properties": {
             "id": { "type": "string" },
             "kind": { "type": "string" },

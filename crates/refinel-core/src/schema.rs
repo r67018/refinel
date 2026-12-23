@@ -841,8 +841,8 @@ pub fn prop_description(prop: &str) -> &'static str {
         "radius" => "Corner radius: non-negative number or ':radius/<name>'.",
         "shadow" => "Drop shadow elevation strength: number between 0 and 100.",
         "align" => "Alignment keyword (defaults to :top-leading for containers and :leading for text/text-field). Containers: :top-leading (:left-top), :leading (:left), :center, :trailing (:right), :top, :bottom, :top-trailing (:right-top), :bottom-leading (:left-bottom), :bottom-trailing (:right-bottom). Text/TextField: :leading (:left), :center, :trailing (:right).",
-        "width" => "Explicit width: non-negative number, percentage string from '0%' to '100%' relative to parent, ':fill', or int/float expression.",
-        "height" => "Explicit height: non-negative number, percentage string from '0%' to '100%' relative to parent, ':fill', or int/float expression.",
+        "width" => "Explicit width (omitted hugs content except the root, which fills viewport width; use ':fill' on headers, cards, rows, and inputs that should span parent width): non-negative number, percentage string from '0%' to '100%' relative to parent, ':fill', or int/float expression.",
+        "height" => "Explicit height (omitted hugs content except the root, which fills viewport height; use ':fill' to expand to parent height): non-negative number, percentage string from '0%' to '100%' relative to parent, ':fill', or int/float expression.",
         "offset-x" => "Horizontal position offset in pixels: finite number or dynamic int/float expression (ideal for game sprites and animated elements inside zstack).",
         "offset-y" => "Vertical position offset in pixels: finite number or dynamic int/float expression (negative moves up from bottom-leading).",
         "clip" => "Clip children to container bounds: bool literal or bool expression.",
@@ -886,7 +886,7 @@ pub fn prop_description(prop: &str) -> &'static str {
 pub fn prompt_language_summary() -> String {
     let view_kinds = all_view_kind_tags().join(", ");
     format!(
-        "要素: {view_kinds}。共有: states/actions/components。画面: states/functions/actions/ticks/view。時間経過や動きは ticks と offset-x/offset-y、UI遷移は animate。get_language_reference は必要な topic のみ。"
+        "要素: {view_kinds}。既定は左上揃え・中身サイズ、親幅に揃える要素は width :fill。共有: states/actions/components。画面: states/functions/actions/ticks/view。動きは ticks と offset、遷移は animate。必要時のみ get_language_reference。"
     )
 }
 
