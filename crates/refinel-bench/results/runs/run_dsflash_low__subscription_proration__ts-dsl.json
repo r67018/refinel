@@ -1,0 +1,54 @@
+{
+  "model_label": "DeepSeek V4.1 Flash 1214 Low",
+  "task_id": "subscription_proration",
+  "mode": "ts_dsl",
+  "transcript_path": "",
+  "stats": {
+    "model_id": "deepseek-flash-low",
+    "planner_steps": 2,
+    "total_input_tokens": 0,
+    "total_cache_read_tokens": 0,
+    "total_output_tokens": 0,
+    "first_turn_output_tokens": 0,
+    "first_turn_latency_sec": 38.975,
+    "pure_generation_sec": 48.304,
+    "total_wall_sec": 48.304,
+    "unauthorized_tool_calls": []
+  },
+  "attempts": [
+    {
+      "task_id": "subscription_proration",
+      "mode": "ts_dsl",
+      "passed": false,
+      "decode_ok": false,
+      "static_verified": false,
+      "aot_compiled_all_targets": false,
+      "runtime_checks_passed": 0,
+      "failure_stage": "schema_or_dsl_syntax",
+      "error_message": "TS-DSL parse error: line 198: expected id string, got TemplateHead(\"addon_row_\")",
+      "repair_prompt": "Verification failed at stage `SchemaOrDslSyntax` with the following error(s):\n\nTS-DSL parse error: line 198: expected id string, got TemplateHead(\"addon_row_\")\n\nFix all reported issues while preserving all task requirements. Output ONLY the complete corrected TS-DSL `app ... { ... }` definition with no extra commentary.",
+      "payload_metrics": null,
+      "compiled_rfl_lines": null
+    },
+    {
+      "task_id": "subscription_proration",
+      "mode": "ts_dsl",
+      "passed": true,
+      "decode_ok": true,
+      "static_verified": true,
+      "aot_compiled_all_targets": true,
+      "runtime_checks_passed": 14,
+      "failure_stage": null,
+      "error_message": null,
+      "repair_prompt": null,
+      "payload_metrics": {
+        "raw_lines": 216,
+        "raw_chars": 11323,
+        "canonical_lines": 208,
+        "canonical_chars": 11371
+      },
+      "compiled_rfl_lines": 130
+    }
+  ],
+  "model_slug": "dsflash_low"
+}

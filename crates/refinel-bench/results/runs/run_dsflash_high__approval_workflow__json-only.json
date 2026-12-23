@@ -1,0 +1,59 @@
+{
+  "model_label": "DeepSeek V4.1 Flash 1214 High",
+  "task_id": "approval_workflow",
+  "mode": "json_only",
+  "transcript_path": "",
+  "stats": {
+    "model_id": "deepseek-flash-high",
+    "planner_steps": 2,
+    "total_input_tokens": 0,
+    "total_cache_read_tokens": 0,
+    "total_output_tokens": 0,
+    "first_turn_output_tokens": 0,
+    "first_turn_latency_sec": 90.603,
+    "pure_generation_sec": 110.15,
+    "total_wall_sec": 110.15,
+    "unauthorized_tool_calls": []
+  },
+  "attempts": [
+    {
+      "task_id": "approval_workflow",
+      "mode": "json_only",
+      "passed": false,
+      "decode_ok": true,
+      "static_verified": false,
+      "aot_compiled_all_targets": false,
+      "runtime_checks_passed": 0,
+      "failure_stage": "static_verification",
+      "error_message": "[invalid_prop_value] line 72: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 74: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 75: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 77: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 80: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 81: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 83: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 84: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 86: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 90: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 91: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 92: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 94: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 96: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 98: property ':size' must be a number or :space/* token",
+      "repair_prompt": "Verification failed at stage `StaticVerification` with the following error(s):\n\n[invalid_prop_value] line 72: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 74: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 75: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 77: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 80: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 81: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 83: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 84: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 86: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 90: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 91: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 92: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 94: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 96: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 98: property ':size' must be a number or :space/* token\n\nFix all reported issues while preserving all task requirements. Output ONLY the complete corrected JSON-Only DocumentSpec object with no extra commentary.",
+      "payload_metrics": {
+        "raw_lines": 1290,
+        "raw_chars": 50023,
+        "canonical_lines": 1774,
+        "canonical_chars": 61818
+      },
+      "compiled_rfl_lines": 99
+    },
+    {
+      "task_id": "approval_workflow",
+      "mode": "json_only",
+      "passed": true,
+      "decode_ok": true,
+      "static_verified": true,
+      "aot_compiled_all_targets": true,
+      "runtime_checks_passed": 10,
+      "failure_stage": null,
+      "error_message": null,
+      "repair_prompt": null,
+      "payload_metrics": {
+        "raw_lines": 1290,
+        "raw_chars": 49978,
+        "canonical_lines": 1774,
+        "canonical_chars": 61773
+      },
+      "compiled_rfl_lines": 99
+    }
+  ],
+  "model_slug": "dsflash_high"
+}

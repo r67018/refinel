@@ -27,7 +27,6 @@ public struct RefinelInspectorPanel: View {
 
     @Environment(\.colorScheme) private var environmentColorScheme
     @State private var nodeAINote: String = ""
-    @State private var isGrabberHovered: Bool = false
 
     public init(
         client: RefinelDevClient,
@@ -145,15 +144,11 @@ public struct RefinelInspectorPanel: View {
         VStack(spacing: 6) {
             if chromeStyle == .popover {
                 Capsule()
-                    .fill(Color.primary.opacity(isGrabberHovered ? 0.30 : 0.18))
+                    .fill(Color.primary.opacity(0.18))
                     .frame(width: 34, height: 4)
                     .padding(.top, 7)
                     .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
-                    .animation(RefinelMotion.hoverTransition, value: isGrabberHovered)
-                    .onHover { hovering in
-                        isGrabberHovered = hovering
-                    }
                     .gesture(popoverDragGesture)
             }
 
@@ -635,7 +630,7 @@ private struct AddablePropertySpec: Identifiable {
                 AddablePropertySpec(name: "size", label: "サイズ", symbol: "textformat.size", defaultValue: .int(16)),
                 AddablePropertySpec(name: "color", label: "文字色", symbol: "paintpalette", defaultValue: .str("#2563EB")),
                 AddablePropertySpec(name: "icon", label: "アイコン", symbol: "sparkles", defaultIconRef: ":icon/sparkles"),
-                AddablePropertySpec(name: "align", label: "テキスト揃え", symbol: "text.alignleft", defaultValue: .keyword("center")),
+                AddablePropertySpec(name: "align", label: "テキスト揃え", symbol: "text.alignleft", defaultValue: .keyword("leading")),
                 AddablePropertySpec(name: "wrap", label: "折り返し", symbol: "text.justify", defaultValue: .keyword("wrap")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#E2E8F0")),
                 AddablePropertySpec(name: "border-color", label: "外枠の色", symbol: "square", defaultValue: .str("#2563EB")),
@@ -666,7 +661,7 @@ private struct AddablePropertySpec: Identifiable {
             return [
                 AddablePropertySpec(name: "gap", label: "要素間隔", symbol: "distribute.vertical.center", defaultValue: .int(12)),
                 AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(16)),
-                AddablePropertySpec(name: "align", label: "整列", symbol: "align.horizontal.center", defaultValue: .keyword("center")),
+                AddablePropertySpec(name: "align", label: "整列", symbol: "align.horizontal.center", defaultValue: .keyword("leading")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#F1F5F9")),
                 AddablePropertySpec(name: "border-color", label: "外枠の色", symbol: "square", defaultValue: .str("#2563EB")),
                 AddablePropertySpec(name: "border", label: "外枠", symbol: "square", defaultValue: .int(1)),
@@ -678,7 +673,7 @@ private struct AddablePropertySpec: Identifiable {
         case "box":
             return [
                 AddablePropertySpec(name: "padding", label: "パディング", symbol: "arrow.up.left.and.arrow.down.right", defaultValue: .int(12)),
-                AddablePropertySpec(name: "align", label: "整列", symbol: "align.horizontal.center", defaultValue: .keyword("center")),
+                AddablePropertySpec(name: "align", label: "整列", symbol: "align.horizontal.center", defaultValue: .keyword("leading")),
                 AddablePropertySpec(name: "bg", label: "背景色", symbol: "paintbrush", defaultValue: .str("#F1F5F9")),
                 AddablePropertySpec(name: "border-color", label: "外枠の色", symbol: "square", defaultValue: .str("#2563EB")),
                 AddablePropertySpec(name: "border", label: "外枠", symbol: "square", defaultValue: .int(1)),
@@ -903,13 +898,13 @@ private struct PropertyEditorCard: View {
                 nodeID: targetNodeID,
                 prop: prop,
                 effectiveValue: effectiveValue,
-                range: sliderRange(for: prop.name),
+                range: numericRange(for: effectiveValue, propName: prop.name),
                 tokens: tokens,
                 suggestedTokenCategory: suggestedTokenCategory(for: prop.name),
                 client: client
             )
         } else if prop.name == "align" {
-            if ["vstack", "hstack", "box"].contains(node.kind) {
+            if ["vstack", "hstack", "zstack", "box"].contains(node.kind) {
                 alignAxisEditor
             } else {
                 keywordPillEditor(options: alignOptions(for: node.kind))
@@ -922,12 +917,12 @@ private struct PropertyEditorCard: View {
             switch effectiveValue {
             case .string(let s):
                 literalStringEditor(current: s)
-            case .number:
+            case .number, .percent:
                 NumericPropertyEditor(
                     nodeID: targetNodeID,
                     prop: prop,
                     effectiveValue: effectiveValue,
-                    range: sliderRange(for: prop.name),
+                    range: numericRange(for: effectiveValue, propName: prop.name),
                     tokens: tokens,
                     suggestedTokenCategory: suggestedTokenCategory(for: prop.name),
                     client: client
@@ -1101,7 +1096,7 @@ private struct PropertyEditorCard: View {
         if case .keyword(let raw) = effectiveValue {
             keyword = RefinelTypography.normalizeKeyword(raw) ?? raw
         } else {
-            keyword = "center"
+            keyword = "leading"
         }
         return alignParts(from: keyword)
     }
@@ -1116,7 +1111,8 @@ private struct PropertyEditorCard: View {
         case "top-trailing", "right-top": return ("trailing", "top")
         case "bottom-leading", "left-bottom": return ("leading", "bottom")
         case "bottom-trailing", "right-bottom": return ("trailing", "bottom")
-        default: return ("center", "center")
+        case "center": return ("center", "center")
+        default: return ("leading", "center")
         }
     }
 
@@ -1740,6 +1736,11 @@ private struct PropertyEditorCard: View {
         }
     }
 
+    private func numericRange(for value: ResolvedPropValue, propName: String) -> ClosedRange<Double> {
+        if case .percent = value { return 0...100 }
+        return sliderRange(for: propName)
+    }
+
     private func alignOptions(for kind: String) -> [String] {
         switch kind {
         case "text", "text-field": return ["leading", "center", "trailing"]
@@ -2095,11 +2096,46 @@ private struct NumericPropertyEditor: View {
     @State private var didDragSlider: Bool = false
     @FocusState private var isNumericFieldFocused: Bool
 
+    private var isPercentValue: Bool {
+        if case .percent = effectiveValue { return true }
+        return false
+    }
+
     private var currentNumber: Double {
-        if case .number(let n) = effectiveValue {
+        switch effectiveValue {
+        case .number(let n), .percent(let n):
             return n
+        default:
+            return 0
         }
-        return 0
+    }
+
+    private var unitLabel: String {
+        prop.name == "shadow" || isPercentValue ? "%" : "pt"
+    }
+
+    private var minAllowed: Double {
+        prop.name == "size" ? 1 : 0
+    }
+
+    private var maxAllowed: Double {
+        if isPercentValue { return 100 }
+        if prop.name == "size" { return 240 }
+        if prop.name == "shadow" { return 100 }
+        return 1200
+    }
+
+    private func liveValue(_ value: Double) -> ResolvedPropValue {
+        isPercentValue ? .percent(value: value) : .number(value: value)
+    }
+
+    private func literalValue(_ value: Double) -> LiteralValue {
+        if isPercentValue {
+            return .percent(value)
+        }
+        return value.truncatingRemainder(dividingBy: 1) == 0
+            ? .int(Int64(value.rounded()))
+            : .float(value)
     }
 
     var body: some View {
@@ -2112,7 +2148,7 @@ private struct NumericPropertyEditor: View {
                 client.setLiveNodePropOverride(
                     nodeID: nodeID,
                     prop: prop.name,
-                    value: .number(value: rounded),
+                    value: liveValue(rounded),
                     broadcast: true
                 )
                 if !isNumericFieldFocused {
@@ -2130,13 +2166,16 @@ private struct NumericPropertyEditor: View {
                         if didDragSlider {
                             didDragSlider = false
                             let latest: Double = {
-                                if case .number(let n) = client.effectiveValue(for: nodeID, prop: prop) {
+                                let effective = client.effectiveValue(for: nodeID, prop: prop)
+                                switch effective {
+                                case .number(let n), .percent(let n):
                                     return n.rounded()
+                                default:
+                                    return currentNumber.rounded()
                                 }
-                                return currentNumber.rounded()
                             }()
                             client.commitEdit(ops: [
-                                .setNodePropLiteral(nodeId: nodeID, prop: prop.name, value: .int(Int64(latest)))
+                                .setNodePropLiteral(nodeId: nodeID, prop: prop.name, value: literalValue(latest))
                             ])
                         }
                         client.setDragLock(false)
@@ -2160,27 +2199,23 @@ private struct NumericPropertyEditor: View {
                                 client.cancelDebouncedCommit(key: key)
                                 return
                             }
-                            let minAllowed: Double = prop.name == "size" ? 1 : 0
-                            let maxAllowed: Double = prop.name == "size" ? 240 : (prop.name == "shadow" ? 100 : 1200)
                             let clamped = min(max(parsed, minAllowed), maxAllowed)
                             client.setLiveNodePropOverride(
                                 nodeID: nodeID,
                                 prop: prop.name,
-                                value: .number(value: clamped),
+                                value: liveValue(clamped),
                                 broadcast: true
                             )
                             guard abs(clamped - currentNumber) > 0.001 else {
                                 client.cancelDebouncedCommit(key: key)
                                 return
                             }
-                            let literalValue: LiteralValue = clamped.truncatingRemainder(dividingBy: 1) == 0
-                                ? .int(Int64(clamped.rounded()))
-                                : .float(clamped)
+                            let literal = literalValue(clamped)
                             client.scheduleDebouncedCommit(
                                 key: key,
                                 delayMilliseconds: 350,
                                 ops: [
-                                    .setNodePropLiteral(nodeId: nodeID, prop: prop.name, value: literalValue)
+                                    .setNodePropLiteral(nodeId: nodeID, prop: prop.name, value: literal)
                                 ]
                             )
                         }
@@ -2193,7 +2228,7 @@ private struct NumericPropertyEditor: View {
                             }
                         }
 
-                    Text(prop.name == "shadow" ? "%" : "pt")
+                    Text(unitLabel)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -2267,20 +2302,16 @@ private struct NumericPropertyEditor: View {
             numericDraft = formatNumber(currentNumber)
             return
         }
-        let minAllowed: Double = prop.name == "size" ? 1 : 0
-        let maxAllowed: Double = prop.name == "size" ? 240 : (prop.name == "shadow" ? 100 : 1200)
         let clamped = min(max(parsed, minAllowed), maxAllowed)
         guard abs(clamped - currentNumber) > 0.001 else {
             numericDraft = formatNumber(currentNumber)
             return
         }
         numericDraft = formatNumber(clamped)
-        client.setLiveNodePropOverride(nodeID: nodeID, prop: prop.name, value: .number(value: clamped))
-        let literalValue: LiteralValue = clamped.truncatingRemainder(dividingBy: 1) == 0
-            ? .int(Int64(clamped.rounded()))
-            : .float(clamped)
+        client.setLiveNodePropOverride(nodeID: nodeID, prop: prop.name, value: liveValue(clamped))
+        let literal = literalValue(clamped)
         client.commitEdit(ops: [
-            .setNodePropLiteral(nodeId: nodeID, prop: prop.name, value: literalValue)
+            .setNodePropLiteral(nodeId: nodeID, prop: prop.name, value: literal)
         ])
     }
 

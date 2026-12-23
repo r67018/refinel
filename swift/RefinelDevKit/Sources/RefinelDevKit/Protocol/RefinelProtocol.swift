@@ -297,6 +297,7 @@ public struct TokensSnapshot: Codable, Sendable, Equatable {
 public enum ResolvedPropValue: Codable, Sendable, Equatable {
     case string(value: String)
     case number(value: Double)
+    case percent(value: Double)
     case bool(value: Bool)
     case color(light: String, dark: String)
     case keyword(value: String)
@@ -322,6 +323,8 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
             self = .string(value: try container.decode(String.self, forKey: .value))
         case "number":
             self = .number(value: try container.decode(Double.self, forKey: .value))
+        case "percent":
+            self = .percent(value: try container.decode(Double.self, forKey: .value))
         case "bool":
             self = .bool(value: try container.decode(Bool.self, forKey: .value))
         case "color":
@@ -360,6 +363,9 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
             try container.encode(value, forKey: .value)
         case .number(let value):
             try container.encode("number", forKey: .type)
+            try container.encode(value, forKey: .value)
+        case .percent(let value):
+            try container.encode("percent", forKey: .type)
             try container.encode(value, forKey: .value)
         case .bool(let value):
             try container.encode("bool", forKey: .type)
@@ -676,6 +682,7 @@ public enum LiteralValue: Codable, Sendable, Equatable {
     case str(String)
     case int(Int64)
     case float(Double)
+    case percent(Double)
     case bool(Bool)
     case keyword(String)
 
@@ -694,6 +701,8 @@ public enum LiteralValue: Codable, Sendable, Equatable {
             self = .int(try container.decode(Int64.self, forKey: .value))
         case "float":
             self = .float(try container.decode(Double.self, forKey: .value))
+        case "percent":
+            self = .percent(try container.decode(Double.self, forKey: .value))
         case "bool":
             self = .bool(try container.decode(Bool.self, forKey: .value))
         case "keyword":
@@ -718,6 +727,9 @@ public enum LiteralValue: Codable, Sendable, Equatable {
             try container.encode(v, forKey: .value)
         case .float(let v):
             try container.encode("float", forKey: .type)
+            try container.encode(v, forKey: .value)
+        case .percent(let v):
+            try container.encode("percent", forKey: .type)
             try container.encode(v, forKey: .value)
         case .bool(let v):
             try container.encode("bool", forKey: .type)

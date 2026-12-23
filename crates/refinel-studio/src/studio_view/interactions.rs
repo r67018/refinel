@@ -1,0 +1,1721 @@
+use super::*;
+
+impl StudioView {
+    pub(super) fn sync_text_inputs(
+        &mut self,
+        theme: &ResolvedTheme,
+        preview_theme: &ResolvedTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 1) Sync chat input styling
+        let chat_style = TextInputStyle {
+            font_family: ui_font_family(),
+            font_weight: FontWeight::NORMAL,
+            font_size: 12.0,
+            text_color: theme.text_primary,
+            placeholder_color: theme.text_tertiary,
+            selection_bg: theme.accent.opacity(0.28),
+            caret_color: theme.accent,
+            bg_color: None,
+            radius: 8.0,
+            pad_x: 9.0,
+            pad_y: 5.5,
+            align: TextHorizontalAlign::Leading,
+            masked: false,
+            multiline: true,
+            max_lines: 5,
+            line_height: None,
+            intrinsic_content_width: None,
+        };
+        self.chat_input.update(cx, |inp, _| {
+            inp.update_style_and_placeholder("画面全体のデザイン変更を依頼", chat_style.clone());
+        });
+
+        let mut node_ai_style = chat_style.clone();
+        node_ai_style.max_lines = 3;
+        self.node_ai_input.update(cx, |inp, _| {
+            inp.update_style_and_placeholder("この要素をAIで調整", node_ai_style);
+        });
+        let mut search_style = chat_style;
+        search_style.font_size = 12.0;
+        search_style.pad_x = 2.0;
+        search_style.pad_y = 3.5;
+        search_style.radius = 7.0;
+        search_style.multiline = false;
+        search_style.max_lines = 1;
+        self.icon_search_input.update(cx, |inp, _| {
+            inp.update_style_and_placeholder("アイコンを検索", search_style.clone());
+        });
+        self.style_search_input.update(cx, |inp, _| {
+            inp.update_style_and_placeholder("スタイルを検索", search_style.clone());
+        });
+        self.trigger_target_search_input.update(cx, |inp, _| {
+            inp.update_style_and_placeholder("ターゲットを検索", search_style);
+        });
+
+        let ai_mono_style = TextInputStyle {
+            font_family: self.fonts.mono(),
+            font_weight: FontWeight::NORMAL,
+            font_size: 11.5,
+            text_color: theme.text_primary,
+            placeholder_color: theme.text_tertiary,
+            selection_bg: theme.accent.opacity(0.28),
+            caret_color: theme.accent,
+            bg_color: None,
+            radius: 8.0,
+            pad_x: 9.0,
+            pad_y: 5.0,
+            align: TextHorizontalAlign::Leading,
+            masked: false,
+            multiline: false,
+            max_lines: 1,
+            line_height: None,
+            intrinsic_content_width: None,
+        };
+        let mut ai_key_style = ai_mono_style.clone();
+        ai_key_style.masked = !self.ai_key_visible;
+
+        let cmd_focused = self.ai_cli_cmd_input.read(cx).focus_handle(cx).is_focused(window);
+        let cmd_val = self.ai_config_draft.cli_command.clone();
+        self.ai_cli_cmd_input.update(cx, |inp, _| {
+            inp.sync_external(&cmd_val, "claude -p ...", ai_mono_style.clone(), cmd_focused);
+        });
+
+        let res_focused = self.ai_cli_resume_input.read(cx).focus_handle(cx).is_focused(window);
+        let res_val = self.ai_config_draft.cli_resume_command.clone();
+        self.ai_cli_resume_input.update(cx, |inp, _| {
+            inp.sync_external(&res_val, "任意", ai_mono_style.clone(), res_focused);
+        });
+
+        let model_focused = self.ai_model_input.read(cx).focus_handle(cx).is_focused(window);
+        let model_val = self.ai_config_draft.active_model().to_string();
+        let model_ph = if self.ai_config_draft.backend == AiBackendKind::CustomCli {
+            "既定"
+        } else {
+            "モデル名を入力または検索"
+        };
+        self.ai_model_input.update(cx, |inp, _| {
+            inp.sync_external(&model_val, model_ph, ai_mono_style.clone(), model_focused);
+        });
+
+        let key_focused = self.ai_api_key_input.read(cx).focus_handle(cx).is_focused(window);
+        let key_val = self.ai_api_key_draft.clone();
+        let key_ph = chat_panel::api_key_placeholder(&self.ai_config_draft);
+        self.ai_api_key_input.update(cx, |inp, _| {
+            inp.sync_external(&key_val, key_ph, ai_key_style, key_focused);
+        });
+
+        let url_focused = self.ai_base_url_input.read(cx).focus_handle(cx).is_focused(window);
+        let url_val = self.ai_config_draft.api_base_url.clone();
+        self.ai_base_url_input.update(cx, |inp, _| {
+            inp.sync_external(
+                &url_val,
+                "https://.../v1",
+                ai_mono_style,
+                url_focused,
+            );
+        });
+
+        // 2) Sync canvas `text-field` inputs (main screen + active comparison variants)
+        let mut specs = Vec::new();
+        if let Some(ref snap) = self.client.snapshot {
+            canvas_view::collect_text_field_specs(
+                &snap.tree,
+                "main",
+                &self.client,
+                preview_theme,
+                &self.fonts,
+                true,
+                &mut specs,
+            );
+        }
+        if self.client.is_comparing_variants() {
+            for variant in &self.client.variants {
+                let scope = format!("variant:{}", variant.id);
+                canvas_view::collect_text_field_specs(
+                    &variant.snapshot.tree,
+                    &scope,
+                    &self.client,
+                    preview_theme,
+                    &self.fonts,
+                    false,
+                    &mut specs,
+                );
+            }
+        }
+
+        for spec in specs {
+            let key = spec.key;
+            let variant_id = key
+                .strip_prefix("tf:variant:")
+                .and_then(|rest| rest.split(':').next())
+                .map(ToOwned::to_owned);
+            self.canvas_input_meta.insert(
+                key.clone(),
+                CanvasTextInputMeta {
+                    state_name: spec.state_name,
+                    source_id: spec.source_id,
+                    on_submit: spec.on_submit,
+                    variant_id,
+                },
+            );
+
+            if let Some(entity) = self.canvas_text_inputs.get(&key) {
+                let is_focused = entity.read(cx).focus_handle(cx).is_focused(window);
+                entity.update(cx, |inp, _| {
+                    inp.sync_external(&spec.external_value, &spec.placeholder, spec.style, is_focused);
+                });
+            } else {
+                let init_val = spec.external_value.clone();
+                let placeholder = spec.placeholder.clone();
+                let style = spec.style;
+                let entity = cx.new(|cx| StudioTextInput::new(cx, init_val, placeholder, style));
+                let key_for_sub = key.clone();
+                let sub = cx.subscribe(&entity, move |this, _e, ev: &TextInputEvent, _cx| {
+                    let Some(meta) = this.canvas_input_meta.get(&key_for_sub).cloned() else {
+                        return;
+                    };
+                    match ev {
+                        TextInputEvent::Changed(next_text) => {
+                            if let Some(name) = meta.state_name {
+                                if let Some(vid) = meta.variant_id {
+                                    this.backend.send(ClientMessage::SetVariantState {
+                                        variant_id: vid,
+                                        name,
+                                        value: RuntimeValue::Str(next_text.clone()),
+                                    });
+                                } else {
+                                    this.backend.send(ClientMessage::SetState {
+                                        name,
+                                        value: RuntimeValue::Str(next_text.clone()),
+                                    });
+                                }
+                            }
+                        }
+                        TextInputEvent::Submitted(_) => {
+                            let allow_submit =
+                                meta.variant_id.is_some() || !this.client.is_edit_mode();
+                            if allow_submit {
+                                let has_submit_trigger = meta.variant_id.is_none()
+                                    && this.client.has_animation_trigger("submit", &meta.source_id);
+                                if let Some((action, args)) = meta.on_submit.clone() {
+                                    if let Some(vid) = meta.variant_id.clone() {
+                                        this.backend.send(ClientMessage::InvokeVariantAction {
+                                            variant_id: vid,
+                                            action,
+                                            args,
+                                        });
+                                    } else {
+                                        this.backend.send(ClientMessage::InvokeAction { action, args });
+                                    }
+                                }
+                                if has_submit_trigger {
+                                    this.backend.send(ClientMessage::InvokeEvent {
+                                        event: "submit".to_string(),
+                                        source_id: meta.source_id.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        TextInputEvent::Blurred(_) => {}
+                    }
+                });
+                self.canvas_text_inputs.insert(key.clone(), entity);
+                self.canvas_input_subs.insert(key, sub);
+            }
+        }
+
+        // Keep the active on-canvas text editor's appearance aligned with theme/prop updates.
+        if let Some((node_id, input)) = self
+            .inline_text_edit
+            .as_ref()
+            .map(|edit| (edit.node_id.clone(), edit.input.clone()))
+            && let Some(node) = self
+                .client
+                .snapshot
+                .as_ref()
+                .and_then(|snap| snap.tree.find_by_id(&node_id))
+                .cloned()
+            && let Some(style) =
+                canvas_view::inline_text_edit_style(
+                    &node,
+                    &self.client,
+                    preview_theme,
+                    &self.fonts,
+                )
+        {
+            input.update(cx, |inp, _| {
+                inp.update_style_and_placeholder("", style);
+            });
+        }
+
+        // 3) Sync Inspector inputs for the currently selected node
+        let insp_specs = inspector::collect_inspector_input_specs(
+            &self.client,
+            &self.inspector_ui,
+            preview_theme.is_dark,
+        );
+        for spec in insp_specs {
+            let style = TextInputStyle {
+                font_family: if spec.monospace {
+                    self.fonts.mono()
+                } else {
+                    ui_font_family()
+                },
+                font_weight: FontWeight::NORMAL,
+                font_size: if spec.monospace { 11.5 } else { 12.0 },
+                text_color: theme.text_primary,
+                placeholder_color: theme.text_tertiary,
+                selection_bg: theme.accent.opacity(0.28),
+                caret_color: theme.accent,
+                bg_color: None,
+                radius: 7.0,
+                pad_x: if spec.align_right {
+                    2.0
+                } else if spec.key.starts_with("font_custom:") {
+                    6.0
+                } else if spec.key.starts_with("icon_search:") {
+                    0.0
+                } else {
+                    9.0
+                },
+                pad_y: if spec.multiline { 5.5 } else { 4.0 },
+                align: if spec.align_right {
+                    TextHorizontalAlign::Trailing
+                } else {
+                    TextHorizontalAlign::Leading
+                },
+                masked: false,
+                multiline: spec.multiline,
+                max_lines: spec.max_lines,
+                line_height: None,
+                intrinsic_content_width: None,
+            };
+
+            let key = spec.key;
+            if let Some(entity) = self.inspector_inputs.get(&key) {
+                let is_focused = entity.read(cx).focus_handle(cx).is_focused(window);
+                if spec.sync_from_external {
+                    entity.update(cx, |inp, _| {
+                        inp.sync_external(&spec.initial_value, &spec.placeholder, style, is_focused);
+                    });
+                    if !is_focused {
+                        self.inspector_drafts
+                            .insert(key.clone(), spec.initial_value);
+                    }
+                } else {
+                    entity.update(cx, |inp, _| {
+                        inp.update_style_and_placeholder(&spec.placeholder, style);
+                    });
+                }
+            } else {
+                self.inspector_drafts
+                    .insert(key.clone(), spec.initial_value.clone());
+                let entity = cx.new(|cx| {
+                    StudioTextInput::new(cx, spec.initial_value, spec.placeholder, style)
+                });
+                let key_for_sub = key.clone();
+                let sub = cx.subscribe(&entity, move |this, _e, ev: &TextInputEvent, cx| {
+                    this.handle_inspector_input_event(&key_for_sub, ev, cx);
+                });
+                self.inspector_inputs.insert(key.clone(), entity);
+                self.inspector_input_subs.insert(key, sub);
+            }
+        }
+    }
+
+    pub(super) fn is_redundant_literal_string(&self, node_id: &str, prop: &str, val: &str) -> bool {
+        match self.client.committed_node_prop(node_id, prop) {
+            Some(existing) => {
+                matches!(existing.provenance, PropProvenance::Literal { .. })
+                    && matches!(&existing.value, ResolvedPropValue::String { value } if value == val)
+            }
+            None => val.is_empty(),
+        }
+    }
+
+    pub(super) fn is_redundant_literal_number(&self, node_id: &str, prop: &str, clamped: f64) -> bool {
+        match self.client.committed_node_prop(node_id, prop) {
+            Some(existing) => {
+                matches!(existing.provenance, PropProvenance::Literal { .. })
+                    && matches!(existing.value, ResolvedPropValue::Number { value } if (value - clamped).abs() < 1e-6)
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn is_redundant_literal_percent(&self, node_id: &str, prop: &str, clamped: f64) -> bool {
+        match self.client.committed_node_prop(node_id, prop) {
+            Some(existing) => {
+                matches!(existing.provenance, PropProvenance::Literal { .. })
+                    && matches!(existing.value, ResolvedPropValue::Percent { value } if (value - clamped).abs() < 1e-6)
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn prop_input_is_percent(&self, node_id: &str, prop: &str) -> bool {
+        if let Some(style_name) = node_id.strip_prefix("@style/") {
+            if let Some(existing) = self
+                .client
+                .live_style_overrides
+                .get(style_name)
+                .and_then(|props| props.get(prop))
+            {
+                return matches!(existing, ResolvedPropValue::Percent { .. });
+            }
+            if self.client.source_code.trim().is_empty() {
+                return false;
+            }
+            return refinel_core::parse_styles_from_source(&self.client.source_code)
+                .ok()
+                .and_then(|styles| {
+                    styles
+                        .into_iter()
+                        .find(|style| style.name == style_name)
+                        .and_then(|style| style.props.into_iter().find(|p| p.name == prop))
+                })
+                .is_some_and(|p| {
+                    matches!(
+                        p.value,
+                        refinel_core::ast::PropValue::Literal(
+                            refinel_core::ast::LiteralValue::Percent(_)
+                        )
+                    )
+                });
+        }
+        let edit_id = self.client.resolve_editable_node_id(node_id);
+        if self
+            .client
+            .live_node_prop_override(&edit_id, None, prop)
+            .is_some_and(|value| matches!(value, ResolvedPropValue::Percent { .. }))
+        {
+            return true;
+        }
+        self.client
+            .committed_node_prop(&edit_id, prop)
+            .is_some_and(|p| matches!(p.value, ResolvedPropValue::Percent { .. }))
+    }
+
+    pub(super) fn is_redundant_keyframes(&self, edit_id: &str, encoded: &str) -> bool {
+        self.client
+            .committed_node_prop(edit_id, "keyframes")
+            .is_some_and(|existing| {
+                matches!(&existing.value, ResolvedPropValue::String { value } if value == encoded)
+            })
+    }
+
+    /// Applies a keyframe text field edit to the node's current timeline and returns
+    /// `(editable_node_id, encoded_keyframes)` when the input is a valid number.
+    pub(super) fn edited_keyframes_for_input(
+        &self,
+        nid: &str,
+        index: usize,
+        channel: KeyframeChannel,
+        raw: &str,
+    ) -> Option<(String, String)> {
+        let value = raw.trim().parse::<f64>().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+        let edit_id = self.client.resolve_editable_node_id(nid);
+        let mut keyframes = self
+            .current_motion_keyframes_for_node(&edit_id)
+            .unwrap_or_else(default_custom_keyframes);
+        if index >= keyframes.len() {
+            return None;
+        }
+        update_keyframe_channel(&mut keyframes, index, channel, value);
+        Some((edit_id, format_keyframes(&keyframes)))
+    }
+
+    pub(super) fn parse_clamped_inspector_number(
+        prop: &str,
+        raw: &str,
+        percent_mode: bool,
+    ) -> Option<(f64, LiteralValue)> {
+        let trimmed = raw.trim();
+        let (body, explicit_percent) = match trimmed.strip_suffix('%') {
+            Some(rest) => (rest.trim(), true),
+            None => (trimmed, false),
+        };
+        if body.is_empty()
+            || body == "-"
+            || body == "."
+            || body == "-."
+            || body.ends_with('.')
+        {
+            return None;
+        }
+        let parsed = body.parse::<f64>().ok()?;
+        if !parsed.is_finite() {
+            return None;
+        }
+        let is_percent = explicit_percent || (percent_mode && matches!(prop, "width" | "height"));
+        if is_percent {
+            if !matches!(prop, "width" | "height") {
+                return None;
+            }
+            let clamped = parsed.clamp(0.0, 100.0);
+            return Some((clamped, LiteralValue::Percent(clamped)));
+        }
+        let (lo, hi) = match prop {
+            "size" => (1.0, 240.0),
+            "duration" => (50.0, 5000.0),
+            "delay" => (0.0, 3000.0),
+            "shadow" => (0.0, 100.0),
+            _ => (0.0, 1200.0),
+        };
+        let clamped = parsed.clamp(lo, hi);
+        let lit = if (clamped - clamped.round()).abs() < 1e-6 {
+            LiteralValue::Int(clamped.round() as i64)
+        } else {
+            LiteralValue::Float(clamped)
+        };
+        Some((clamped, lit))
+    }
+
+    pub(super) fn apply_live_hex_for_picker_key(&mut self, picker_key: &str, hex: &str) {
+        if let Some(rest) = picker_key
+            .strip_prefix("lit_color:")
+            .or_else(|| picker_key.strip_prefix("detach_color:"))
+            && let Some((nid, prop)) = rest.rsplit_once(':')
+        {
+            self.client.set_live_node_override(
+                nid,
+                prop,
+                ResolvedPropValue::Color {
+                    light: hex.to_string(),
+                    dark: hex.to_string(),
+                },
+            );
+            self.inspector_ui.sync_color_picker_external(picker_key, hex);
+            if let Some(patch) = self.client.take_throttled_preview_patch() {
+                self.backend.send(patch);
+            }
+        } else if let Some((token_name, mode_is_dark)) =
+            Self::parse_token_color_picker_key(picker_key)
+        {
+            let is_dark = mode_is_dark.unwrap_or(self.last_resolved_is_dark);
+            let existing = self.client.effective_color_token(&token_name);
+            let (light, dark) = if is_dark {
+                (
+                    existing
+                        .as_ref()
+                        .map(|p| p.light.clone())
+                        .unwrap_or_else(|| hex.to_string()),
+                    hex.to_string(),
+                )
+            } else {
+                (
+                    hex.to_string(),
+                    existing
+                        .as_ref()
+                        .map(|p| p.dark.clone())
+                        .unwrap_or_else(|| hex.to_string()),
+                )
+            };
+            self.client
+                .set_live_color_token_override(&token_name, light, dark);
+            self.inspector_ui.sync_color_picker_external(picker_key, hex);
+            if let Some(patch) = self.client.take_throttled_preview_patch() {
+                self.backend.send(patch);
+            }
+        }
+    }
+
+    pub(super) fn hex_commit_ops_for_picker_key(
+        &self,
+        picker_key: &str,
+        hex: &str,
+    ) -> Option<(Vec<RewriteOp>, bool)> {
+        if let Some(rest) = picker_key
+            .strip_prefix("lit_color:")
+            .or_else(|| picker_key.strip_prefix("detach_color:"))
+            && let Some((nid, prop)) = rest.rsplit_once(':')
+        {
+            let redundant = self
+                .client
+                .committed_node_prop(nid, prop)
+                .is_some_and(|existing| {
+                    matches!(existing.provenance, PropProvenance::Literal { .. })
+                        && match &existing.value {
+                            ResolvedPropValue::Color { light, dark } => {
+                                light.eq_ignore_ascii_case(hex) && dark.eq_ignore_ascii_case(hex)
+                            }
+                            ResolvedPropValue::String { value } => value.eq_ignore_ascii_case(hex),
+                            _ => false,
+                        }
+                });
+            return Some((
+                vec![RewriteOp::SetNodePropLiteral {
+                    node_id: self.client.resolve_editable_node_id(nid),
+                    prop: prop.to_string(),
+                    value: LiteralValue::Str(hex.to_string()),
+                }],
+                redundant,
+            ));
+        }
+        if let Some((token_name, mode_is_dark)) =
+            Self::parse_token_color_picker_key(picker_key)
+        {
+            let is_dark = mode_is_dark.unwrap_or(self.last_resolved_is_dark);
+            let redundant = self
+                .client
+                .committed_color_token(&token_name)
+                .is_some_and(|pair| {
+                    let current = if is_dark { &pair.dark } else { &pair.light };
+                    current.eq_ignore_ascii_case(hex)
+                });
+            return Some((
+                vec![RewriteOp::UpdateColorToken {
+                    name: token_name,
+                    light: (!is_dark).then(|| hex.to_string()),
+                    dark: is_dark.then(|| hex.to_string()),
+                }],
+                redundant,
+            ));
+        }
+        None
+    }
+
+    pub(super) fn parse_token_color_picker_key(picker_key: &str) -> Option<(String, Option<bool>)> {
+        let rest = picker_key.strip_prefix("tok_color:")?;
+        if let Some(themed) = rest.strip_prefix("theme:") {
+            let (mode, token_name) = themed.split_once(':')?;
+            if token_name.is_empty() {
+                return None;
+            }
+            return Some((token_name.to_string(), Some(mode == "dark")));
+        }
+        let parts: Vec<&str> = rest.rsplitn(3, ':').collect();
+        if parts.len() == 3 {
+            Some((parts[0].to_string(), None))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn handle_inspector_input_event(
+        &mut self,
+        key: &str,
+        ev: &TextInputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            TextInputEvent::Changed(val) => {
+                self.inspector_drafts.insert(key.to_string(), val.clone());
+                if let Some(rest) = key.strip_prefix("str:")
+                    && let Some((nid, prop)) = rest.rsplit_once(':')
+                {
+                    self.client.set_live_node_override(
+                        nid,
+                        prop,
+                        ResolvedPropValue::String { value: val.clone() },
+                    );
+                    if let Some(patch) = self.client.take_throttled_preview_patch() {
+                        self.backend.send(patch);
+                    }
+                    if self.is_redundant_literal_string(nid, prop, val) {
+                        self.client.cancel_debounced_commit(key);
+                    } else {
+                        self.client.schedule_debounced_commit(
+                            key,
+                            350,
+                            vec![RewriteOp::SetNodePropLiteral {
+                                node_id: nid.to_string(),
+                                prop: prop.to_string(),
+                                value: LiteralValue::Str(val.clone()),
+                            }],
+                        );
+                    }
+                } else if let Some(rest) = key.strip_prefix("num:")
+                    && let Some((nid, prop)) = rest.rsplit_once(':')
+                {
+                    let percent_mode = self.prop_input_is_percent(nid, prop);
+                    if let Some((clamped, lit)) =
+                        Self::parse_clamped_inspector_number(prop, val, percent_mode)
+                    {
+                        let live_value = if matches!(lit, LiteralValue::Percent(_)) {
+                            ResolvedPropValue::Percent { value: clamped }
+                        } else {
+                            ResolvedPropValue::Number { value: clamped }
+                        };
+                        self.client.set_live_node_override(nid, prop, live_value);
+                        if let Some(patch) = self.client.take_throttled_preview_patch() {
+                            self.backend.send(patch);
+                        }
+                        let redundant = if matches!(lit, LiteralValue::Percent(_)) {
+                            self.is_redundant_literal_percent(nid, prop, clamped)
+                        } else {
+                            self.is_redundant_literal_number(nid, prop, clamped)
+                        };
+                        if redundant {
+                            self.client.cancel_debounced_commit(key);
+                        } else {
+                            self.client.schedule_debounced_commit(
+                                key,
+                                350,
+                                vec![RewriteOp::SetNodePropLiteral {
+                                    node_id: nid.to_string(),
+                                    prop: prop.to_string(),
+                                    value: lit,
+                                }],
+                            );
+                        }
+                    } else {
+                        self.client.cancel_debounced_commit(key);
+                    }
+                } else if let Some((nid, kf_index, channel)) = parse_keyframe_input_key(key) {
+                    let edit_id = self.client.resolve_editable_node_id(&nid);
+                    let draft_key = format!("motion_kf:{edit_id}");
+                    if let Some((edit_id, encoded)) =
+                        self.edited_keyframes_for_input(&nid, kf_index, channel, val)
+                    {
+                        self.client.set_live_node_override(
+                            &edit_id,
+                            "keyframes",
+                            ResolvedPropValue::String {
+                                value: encoded.clone(),
+                            },
+                        );
+                        if let Some(patch) = self.client.take_throttled_preview_patch() {
+                            self.backend.send(patch);
+                        }
+                        if self.is_redundant_keyframes(&edit_id, &encoded) {
+                            self.client.cancel_debounced_commit(&draft_key);
+                        } else {
+                            self.client.schedule_debounced_commit(
+                                draft_key,
+                                350,
+                                vec![RewriteOp::SetNodePropLiteral {
+                                    node_id: edit_id,
+                                    prop: "keyframes".to_string(),
+                                    value: LiteralValue::Str(encoded),
+                                }],
+                            );
+                        }
+                    } else {
+                        self.client.cancel_debounced_commit(&draft_key);
+                    }
+                } else if let Some(rest) = key.strip_prefix("font_custom:")
+                    && let Some((nid, prop)) = rest.rsplit_once(':')
+                {
+                    let menu_key = format!("{nid}:{prop}");
+                    self.inspector_ui.font_menu_open_key = Some(menu_key);
+                    self.inspector_ui
+                        .font_drawer_scroll
+                        .set_offset(point(px(0.0), px(0.0)));
+                    let trimmed = val.trim();
+                    if let Some(exact) = self.fonts.find_exact(trimmed).map(str::to_string) {
+                        self.client.set_live_node_override(
+                            nid,
+                            prop,
+                            ResolvedPropValue::String {
+                                value: exact.clone(),
+                            },
+                        );
+                        if let Some(patch) = self.client.take_throttled_preview_patch() {
+                            self.backend.send(patch);
+                        }
+                        if self.is_redundant_literal_string(nid, prop, &exact) {
+                            self.client.cancel_debounced_commit(key);
+                        } else {
+                            self.client.schedule_debounced_commit(
+                                key,
+                                450,
+                                vec![RewriteOp::SetNodePropLiteral {
+                                    node_id: nid.to_string(),
+                                    prop: prop.to_string(),
+                                    value: LiteralValue::Str(exact),
+                                }],
+                            );
+                        }
+                    } else {
+                        self.client.cancel_debounced_commit(key);
+                    }
+                } else if let Some(pk) = key.strip_prefix("hex:") {
+                    let trimmed = val.trim();
+                    if let Some(parsed) = theme::parse_hex_rgba(trimmed) {
+                        let norm = theme::rgba_to_hex(parsed);
+                        self.apply_live_hex_for_picker_key(pk, &norm);
+                        if let Some((ops, redundant)) = self.hex_commit_ops_for_picker_key(pk, &norm)
+                        {
+                            if redundant {
+                                self.client.cancel_debounced_commit(key);
+                            } else {
+                                self.client.schedule_debounced_commit(key, 350, ops);
+                            }
+                        }
+                    } else {
+                        self.client.cancel_debounced_commit(key);
+                    }
+                }
+                cx.notify();
+            }
+            TextInputEvent::Submitted(val) | TextInputEvent::Blurred(val) => {
+                let is_submit = matches!(ev, TextInputEvent::Submitted(_));
+                self.client.cancel_debounced_commit(key);
+                let trimmed = val.trim().to_string();
+                if let Some(rest) = key.strip_prefix("font_custom:")
+                    && let Some((nid, prop)) = rest.rsplit_once(':')
+                {
+                    if is_submit {
+                        if !trimmed.is_empty() {
+                            let resolved = self
+                                .fonts
+                                .find_exact(&trimmed)
+                                .map(str::to_string)
+                                .or_else(|| {
+                                    self.fonts
+                                        .filter_choices(&trimmed, None)
+                                        .into_iter()
+                                        .next()
+                                })
+                                .unwrap_or(trimmed);
+                            self.inspector_drafts
+                                .insert(key.to_string(), resolved.clone());
+                            if let Some(entity) = self.inspector_inputs.get(key).cloned() {
+                                entity.update(cx, |inp, cx| inp.set_text(resolved.clone(), cx));
+                            }
+                            if !self.is_redundant_literal_string(nid, prop, &resolved) {
+                                self.client.set_live_node_override(
+                                    nid,
+                                    prop,
+                                    ResolvedPropValue::String {
+                                        value: resolved.clone(),
+                                    },
+                                );
+                                self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
+                                    node_id: nid.to_string(),
+                                    prop: prop.to_string(),
+                                    value: LiteralValue::Str(resolved),
+                                }]);
+                            }
+                        }
+                        self.inspector_ui.font_menu_open_key = None;
+                        self.inspector_ui
+                            .font_drawer_scroll
+                            .set_offset(point(px(0.0), px(0.0)));
+                    } else if let Some(exact) = self.fonts.find_exact(&trimmed).map(str::to_string)
+                        && !self.is_redundant_literal_string(nid, prop, &exact)
+                    {
+                        self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
+                            node_id: nid.to_string(),
+                            prop: prop.to_string(),
+                            value: LiteralValue::Str(exact),
+                        }]);
+                    }
+                } else if let Some(rest) = key.strip_prefix("num:")
+                    && let Some((nid, prop)) = rest.rsplit_once(':')
+                {
+                    let percent_mode = self.prop_input_is_percent(nid, prop);
+                    if let Some((clamped, lit)) =
+                        Self::parse_clamped_inspector_number(prop, val, percent_mode)
+                    {
+                        let redundant = if matches!(lit, LiteralValue::Percent(_)) {
+                            self.is_redundant_literal_percent(nid, prop, clamped)
+                        } else {
+                            self.is_redundant_literal_number(nid, prop, clamped)
+                        };
+                        if !redundant {
+                            self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
+                                node_id: nid.to_string(),
+                                prop: prop.to_string(),
+                                value: lit,
+                            }]);
+                        }
+                    }
+                } else if let Some((nid, kf_index, channel)) = parse_keyframe_input_key(key) {
+                    let edit_id = self.client.resolve_editable_node_id(&nid);
+                    let draft_key = format!("motion_kf:{edit_id}");
+                    self.client.cancel_debounced_commit(&draft_key);
+                    if let Some((edit_id, encoded)) =
+                        self.edited_keyframes_for_input(&nid, kf_index, channel, val)
+                        && !self.is_redundant_keyframes(&edit_id, &encoded)
+                    {
+                        self.client.set_live_node_override(
+                            &edit_id,
+                            "keyframes",
+                            ResolvedPropValue::String {
+                                value: encoded.clone(),
+                            },
+                        );
+                        if let Some(patch) = self.client.take_throttled_preview_patch() {
+                            self.backend.send(patch);
+                        }
+                        self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
+                            node_id: edit_id,
+                            prop: "keyframes".to_string(),
+                            value: LiteralValue::Str(encoded),
+                        }]);
+                    }
+                } else if let Some(rest) = key.strip_prefix("str:")
+                    && let Some((nid, prop)) = rest.rsplit_once(':')
+                    && !self.is_redundant_literal_string(nid, prop, val)
+                {
+                    self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
+                        node_id: nid.to_string(),
+                        prop: prop.to_string(),
+                        value: LiteralValue::Str(val.clone()),
+                    }]);
+                } else if let Some(pk) = key.strip_prefix("hex:")
+                    && let Some(parsed) = theme::parse_hex_rgba(&trimmed)
+                {
+                    let norm = theme::rgba_to_hex(parsed);
+                    if let Some((ops, redundant)) = self.hex_commit_ops_for_picker_key(pk, &norm)
+                        && !redundant
+                    {
+                        self.send_commit_ops(ops);
+                    }
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn apply_slider_drag(&mut self, target: &SliderTarget, bounds: Bounds<Pixels>, pointer_x: Pixels) -> f64 {
+        let frac = widgets::slider_fraction_from_x(bounds, pointer_x);
+        match target {
+            SliderTarget::Weight {
+                node_id,
+                prop,
+                steps,
+            } => {
+                let max_idx = steps.len().saturating_sub(1) as f64;
+                let idx = ((frac * max_idx).round() as usize).min(steps.len().saturating_sub(1));
+                let chosen = steps[idx];
+                self.client.set_live_node_override(
+                    node_id,
+                    prop,
+                    ResolvedPropValue::Keyword {
+                        value: chosen.keyword().to_string(),
+                    },
+                );
+                if let Some(patch) = self.client.take_throttled_preview_patch() {
+                    self.backend.send(patch);
+                }
+                idx as f64
+            }
+            SliderTarget::NodeNumber {
+                node_id,
+                prop,
+                min,
+                max,
+                percent,
+            } => {
+                let val = (min + frac * (max - min)).round().clamp(*min, *max);
+                let live_value = if *percent {
+                    ResolvedPropValue::Percent { value: val }
+                } else {
+                    ResolvedPropValue::Number { value: val }
+                };
+                self.client.set_live_node_override(node_id, prop, live_value);
+                if let Some(patch) = self.client.take_throttled_preview_patch() {
+                    self.backend.send(patch);
+                }
+                val
+            }
+            SliderTarget::TokenNumber {
+                category,
+                token_name,
+                min,
+                max,
+            } => {
+                let val = (min + frac * (max - min)).round().clamp(*min, *max);
+                self.client
+                    .set_live_number_token_override(*category, token_name, val);
+                if let Some(patch) = self.client.take_throttled_preview_patch() {
+                    self.backend.send(patch);
+                }
+                val
+            }
+            SliderTarget::MotionKeyframe {
+                node_id,
+                keyframe_index,
+                channel,
+                min,
+                max,
+            } => {
+                let val = (min + frac * (max - min)).round().clamp(*min, *max);
+                let mut keyframes = self
+                    .current_motion_keyframes_for_node(node_id)
+                    .unwrap_or_else(default_custom_keyframes);
+                let applied = if *keyframe_index < keyframes.len() {
+                    update_keyframe_channel(&mut keyframes, *keyframe_index, *channel, val)
+                } else {
+                    val
+                };
+                let encoded = format_keyframes(&keyframes);
+                self.client.set_live_node_override(
+                    node_id,
+                    "keyframes",
+                    ResolvedPropValue::String { value: encoded },
+                );
+                if let Some(patch) = self.client.take_throttled_preview_patch() {
+                    self.backend.send(patch);
+                }
+                applied
+            }
+        }
+    }
+
+    pub(super) fn commit_slider_target(&mut self, target: SliderTarget, final_value: f64) {
+        let ops = match target {
+            SliderTarget::Weight {
+                node_id,
+                prop,
+                steps,
+            } => {
+                let idx = (final_value.round() as usize).min(steps.len().saturating_sub(1));
+                vec![RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop,
+                    value: LiteralValue::Keyword(steps[idx].keyword().to_string()),
+                }]
+            }
+            SliderTarget::NodeNumber {
+                node_id,
+                prop,
+                percent,
+                ..
+            } => {
+                let value = if percent {
+                    LiteralValue::Percent(final_value.clamp(0.0, 100.0))
+                } else {
+                    LiteralValue::Int(final_value.round() as i64)
+                };
+                vec![RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop,
+                    value,
+                }]
+            }
+            SliderTarget::TokenNumber {
+                category,
+                token_name,
+                ..
+            } => vec![RewriteOp::UpdateNumberToken {
+                category,
+                name: token_name,
+                value: final_value.round(),
+            }],
+            SliderTarget::MotionKeyframe { node_id, .. } => {
+                let keyframes = self
+                    .current_motion_keyframes_for_node(&node_id)
+                    .unwrap_or_else(default_custom_keyframes);
+                vec![RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop: "keyframes".to_string(),
+                    value: LiteralValue::Str(format_keyframes(&keyframes)),
+                }]
+            }
+        };
+        self.send_commit_ops(ops);
+    }
+
+    pub(super) fn apply_hsv_update(
+        &mut self,
+        target: &ColorTarget,
+        next_hsv: (f32, f32, f32),
+    ) -> String {
+        let (h, s, v) = next_hsv;
+        let rgba = theme::hsv_to_rgba(h, s, v, 1.0);
+        let hex = theme::rgba_to_hex(rgba);
+        match target {
+            ColorTarget::LiteralNodeProp {
+                picker_key,
+                node_id,
+                prop,
+            } => {
+                self.inspector_ui
+                    .hsv_cache
+                    .insert(picker_key.clone(), (h, s, v));
+                self.inspector_ui
+                    .color_last_synced_hex
+                    .insert(picker_key.clone(), hex.clone());
+                self.client.set_live_node_override(
+                    node_id,
+                    prop,
+                    ResolvedPropValue::Color {
+                        light: hex.clone(),
+                        dark: hex.clone(),
+                    },
+                );
+            }
+            ColorTarget::TokenColor {
+                picker_key,
+                token_name,
+                is_dark,
+                other_hex,
+            } => {
+                self.inspector_ui
+                    .hsv_cache
+                    .insert(picker_key.clone(), (h, s, v));
+                self.inspector_ui
+                    .color_last_synced_hex
+                    .insert(picker_key.clone(), hex.clone());
+                let (light, dark) = if *is_dark {
+                    (other_hex.clone(), hex.clone())
+                } else {
+                    (hex.clone(), other_hex.clone())
+                };
+                self.client
+                    .set_live_color_token_override(token_name, light, dark);
+            }
+        }
+        if let Some(patch) = self.client.take_throttled_preview_patch() {
+            self.backend.send(patch);
+        }
+        hex
+    }
+
+    pub(super) fn commit_color_target(&mut self, target: ColorTarget, final_hex: String) {
+        let ops = match target {
+            ColorTarget::LiteralNodeProp { node_id, prop, .. } => {
+                vec![RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop,
+                    value: LiteralValue::Str(final_hex),
+                }]
+            }
+            ColorTarget::TokenColor {
+                token_name,
+                is_dark,
+                ..
+            } => vec![RewriteOp::UpdateColorToken {
+                name: token_name,
+                light: (!is_dark).then(|| final_hex.clone()),
+                dark: is_dark.then_some(final_hex),
+            }],
+        };
+        self.send_commit_ops(ops);
+    }
+
+    pub(super) fn on_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_option_modifier(window, cx);
+
+        if let Some(drag) = self.active_drag.clone() {
+            match drag {
+                ActivePointerDrag::Popover {
+                    start_pos,
+                    start_offset,
+                } => {
+                    let dx = f32::from(event.position.x) - f32::from(start_pos.x);
+                    let dy = f32::from(event.position.y) - f32::from(start_pos.y);
+                    self.popover_offset = (start_offset.0 + dx, start_offset.1 + dy);
+                    cx.notify();
+                    return;
+                }
+                ActivePointerDrag::ChatPopover {
+                    start_pos,
+                    start_offset,
+                } => {
+                    let dx = f32::from(event.position.x) - f32::from(start_pos.x);
+                    let dy = f32::from(event.position.y) - f32::from(start_pos.y);
+                    self.chat_popover_offset = (start_offset.0 + dx, start_offset.1 + dy);
+                    cx.notify();
+                    return;
+                }
+                ActivePointerDrag::Slider { target, bounds, .. } => {
+                    let next_val = self.apply_slider_drag(&target, bounds, event.position.x);
+                    self.active_drag = Some(ActivePointerDrag::Slider {
+                        target,
+                        bounds,
+                        last_value: next_val,
+                    });
+                    cx.notify();
+                    return;
+                }
+                ActivePointerDrag::HsvSv { target, bounds, .. } => {
+                    let pk = match &target {
+                        ColorTarget::LiteralNodeProp { picker_key, .. }
+                        | ColorTarget::TokenColor { picker_key, .. } => picker_key.as_str(),
+                    };
+                    let (h, _, _) = *self.inspector_ui.hsv_cache.get(pk).unwrap_or(&(0.6, 0.7, 0.9));
+                    let s = ((f32::from(event.position.x) - f32::from(bounds.origin.x))
+                        / f32::from(bounds.size.width).max(1.0))
+                    .clamp(0.0, 1.0);
+                    let v = (1.0
+                        - (f32::from(event.position.y) - f32::from(bounds.origin.y))
+                            / f32::from(bounds.size.height).max(1.0))
+                    .clamp(0.0, 1.0);
+                    let hex = self.apply_hsv_update(&target, (h, s, v));
+                    self.active_drag = Some(ActivePointerDrag::HsvSv {
+                        target,
+                        bounds,
+                        last_hex: hex,
+                    });
+                    cx.notify();
+                    return;
+                }
+                ActivePointerDrag::HsvHue { target, bounds, .. } => {
+                    let pk = match &target {
+                        ColorTarget::LiteralNodeProp { picker_key, .. }
+                        | ColorTarget::TokenColor { picker_key, .. } => picker_key.as_str(),
+                    };
+                    let (_, s, v) = *self.inspector_ui.hsv_cache.get(pk).unwrap_or(&(0.6, 0.7, 0.9));
+                    let h = ((f32::from(event.position.x) - f32::from(bounds.origin.x))
+                        / f32::from(bounds.size.width).max(1.0))
+                    .clamp(0.0, 0.9999);
+                    let hex = self.apply_hsv_update(&target, (h, s, v));
+                    self.active_drag = Some(ActivePointerDrag::HsvHue {
+                        target,
+                        bounds,
+                        last_hex: hex,
+                    });
+                    cx.notify();
+                    return;
+                }
+                ActivePointerDrag::CanvasSpacing {
+                    node_id,
+                    kind,
+                    start_value,
+                    start_pos,
+                    changed,
+                    ..
+                } => {
+                    let delta = match kind {
+                        SpacingHandleKind::Padding => {
+                            (f32::from(start_pos.x) - f32::from(event.position.x)) as f64
+                        }
+                        SpacingHandleKind::Gap => {
+                            let reg = self.bounds_reg.borrow();
+                            let is_h = reg.nodes.get(&node_id).is_some_and(|g| g.is_hstack);
+                            if is_h {
+                                (f32::from(event.position.x) - f32::from(start_pos.x)) as f64
+                            } else {
+                                (f32::from(event.position.y) - f32::from(start_pos.y)) as f64
+                            }
+                        }
+                    };
+                    let max_val = start_value.max(64.0);
+                    let next_val = (start_value + delta * 0.5).round().clamp(0.0, max_val);
+                    let now_changed = changed || (next_val - start_value).abs() > 1e-6;
+                    if now_changed {
+                        let prop_name = match kind {
+                            SpacingHandleKind::Padding => "padding",
+                            SpacingHandleKind::Gap => "gap",
+                        };
+                        self.client.set_live_node_override(
+                            &node_id,
+                            prop_name,
+                            ResolvedPropValue::Number { value: next_val },
+                        );
+                        if let Some(patch) = self.client.take_throttled_preview_patch() {
+                            self.backend.send(patch);
+                        }
+                    }
+                    self.active_drag = Some(ActivePointerDrag::CanvasSpacing {
+                        node_id,
+                        kind,
+                        start_value,
+                        start_pos,
+                        current_value: next_val,
+                        changed: now_changed,
+                    });
+                    cx.notify();
+                    return;
+                }
+                ActivePointerDrag::CanvasReorder {
+                    node_id,
+                    start_pos,
+                    engaged,
+                    ..
+                } => {
+                    if !engaged && !self.client.is_edit_mode() {
+                        self.active_drag = None;
+                        cx.notify();
+                        return;
+                    }
+                    let dx = f32::from(event.position.x) - f32::from(start_pos.x);
+                    let dy = f32::from(event.position.y) - f32::from(start_pos.y);
+                    let now_engaged = engaged || (dx * dx + dy * dy).sqrt() > 6.0;
+                    let drop_preview = if now_engaged {
+                        self.bounds_reg
+                            .borrow()
+                            .compute_drop_target(&node_id, event.position)
+                    } else {
+                        None
+                    };
+                    self.active_drag = Some(ActivePointerDrag::CanvasReorder {
+                        node_id,
+                        start_pos,
+                        engaged: now_engaged,
+                        drop_preview,
+                    });
+                    cx.notify();
+                    return;
+                }
+                ActivePointerDrag::MotionCurve {
+                    node_id,
+                    bounds,
+                    handle,
+                    ..
+                } => {
+                    let curve = self.apply_curve_drag(&node_id, handle, bounds, event.position);
+                    self.active_drag = Some(ActivePointerDrag::MotionCurve {
+                        node_id,
+                        bounds,
+                        handle,
+                        last_curve: curve,
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        // Hover tracking in Edit Mode
+        if self.client.is_edit_mode() && !self.client.is_comparing_variants() {
+            let (hit_handle, hit_node) = {
+                let reg = self.bounds_reg.borrow();
+                let handle = reg.hit_test_spacing_handle(event.position);
+                let node = if handle.is_some() {
+                    None
+                } else {
+                    reg.hit_test_deepest(event.position).map(|g| g.id.clone())
+                };
+                (handle, node)
+            };
+            if hit_handle != self.hovered_spacing_handle || hit_node != self.hovered_canvas_node {
+                self.hovered_spacing_handle = hit_handle;
+                self.hovered_canvas_node = hit_node;
+                cx.notify();
+            }
+        } else if self.hovered_canvas_node.is_some() || self.hovered_spacing_handle.is_some() {
+            self.hovered_canvas_node = None;
+            self.hovered_spacing_handle = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_root_mouse_up(
+        &mut self,
+        _: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_option_modifier(window, cx);
+
+        let Some(drag) = self.active_drag.take() else {
+            return;
+        };
+        match drag {
+            ActivePointerDrag::Popover { .. } => {
+                self.studio_state.popover_offset = self.popover_offset;
+                self.schedule_studio_state_save(200);
+            }
+            ActivePointerDrag::ChatPopover { .. } => {
+                self.studio_state.chat_popover_offset = self.chat_popover_offset;
+                self.schedule_studio_state_save(200);
+            }
+            ActivePointerDrag::Slider {
+                target,
+                last_value,
+                ..
+            } => {
+                self.commit_slider_target(target, last_value);
+                self.backend.send(ClientMessage::SetDragLock { active: false });
+            }
+            ActivePointerDrag::HsvSv {
+                target, last_hex, ..
+            }
+            | ActivePointerDrag::HsvHue {
+                target, last_hex, ..
+            } => {
+                self.commit_color_target(target, last_hex);
+                self.backend.send(ClientMessage::SetDragLock { active: false });
+            }
+            ActivePointerDrag::CanvasSpacing {
+                node_id,
+                kind,
+                current_value,
+                changed,
+                ..
+            } => {
+                if changed {
+                    let prop = match kind {
+                        SpacingHandleKind::Padding => "padding",
+                        SpacingHandleKind::Gap => "gap",
+                    };
+                    self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
+                        node_id,
+                        prop: prop.to_string(),
+                        value: LiteralValue::Int(current_value.round() as i64),
+                    }]);
+                }
+                self.backend.send(ClientMessage::SetDragLock { active: false });
+            }
+            ActivePointerDrag::CanvasReorder {
+                node_id,
+                engaged,
+                drop_preview,
+                ..
+            } => {
+                if engaged && let Some(drop) = drop_preview {
+                    self.send_commit_ops(vec![RewriteOp::MoveNode {
+                        node_id,
+                        target_parent_id: drop.target_parent_id,
+                        index: drop.index,
+                    }]);
+                }
+            }
+            ActivePointerDrag::MotionCurve {
+                node_id,
+                last_curve,
+                ..
+            } => {
+                self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop: "easing".to_string(),
+                    value: LiteralValue::Str(last_curve.encode()),
+                }]);
+                self.backend.send(ClientMessage::SetDragLock { active: false });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn is_ui_test_active(&self) -> bool {
+        self.ui_test.as_ref().is_some_and(UiTestDriver::is_active)
+    }
+
+    pub(super) fn resolve_option_held(&self, window: &Window) -> bool {
+        if self.is_ui_test_active() {
+            return self.ui_test_option_held;
+        }
+        if !window.is_window_active() {
+            return false;
+        }
+        if let Some(os_alt) = theme::live_os_option_key_pressed() {
+            return os_alt;
+        }
+        window.modifiers().alt
+    }
+
+    pub(super) fn apply_option_held(&mut self, held: bool) -> bool {
+        if self.client.is_option_held != held {
+            self.client.set_option_held(held);
+            if !self.client.is_edit_mode() {
+                self.hovered_canvas_node = None;
+                self.hovered_spacing_handle = None;
+                if matches!(
+                    self.active_drag,
+                    Some(ActivePointerDrag::CanvasReorder { engaged: false, .. })
+                ) {
+                    self.active_drag = None;
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn set_option_held_state(&mut self, held: bool, cx: &mut Context<Self>) -> bool {
+        if self.apply_option_held(held) {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn sync_option_modifier(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let held = self.resolve_option_held(window);
+        self.set_option_held_state(held, cx)
+    }
+
+    pub(super) fn on_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let held = if self.is_ui_test_active() {
+            self.ui_test_option_held
+        } else if !window.is_window_active() {
+            false
+        } else if let Some(os_alt) = theme::live_os_option_key_pressed() {
+            event.modifiers.alt && os_alt
+        } else {
+            event.modifiers.alt
+        };
+        self.set_option_held_state(held, cx);
+    }
+
+    pub(super) fn action_toggle_edit_mode(
+        &mut self,
+        _: &ToggleEditMode,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.client.toggle_pinned_edit_mode();
+        cx.notify();
+    }
+
+    pub(super) fn action_undo(&mut self, _: &StudioUndo, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.client.can_undo {
+            self.client.cancel_pending_debounced_commits();
+            self.inspector_ui.armed_state_overrides.clear();
+            self.inspector_ui.state_prop_menu_open = false;
+            self.backend.send(ClientMessage::Undo);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn action_redo(&mut self, _: &StudioRedo, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.client.can_redo {
+            self.client.cancel_pending_debounced_commits();
+            self.inspector_ui.armed_state_overrides.clear();
+            self.inspector_ui.state_prop_menu_open = false;
+            self.backend.send(ClientMessage::Redo);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_prop_state_override(
+        &mut self,
+        node_id: &str,
+        state_name: &str,
+        prop: &str,
+        enabled: bool,
+    ) {
+        let edit_id = self.client.resolve_editable_node_id(node_id);
+        let state_target = crate::backend::state_target_node_id(&edit_id, state_name);
+        let arm_key = (edit_id, state_name.to_string(), prop.to_string());
+
+        if enabled {
+            self.inspector_ui.state_prop_menu_open = false;
+            self.inspector_ui.armed_state_overrides.insert(arm_key);
+        } else {
+            self.inspector_ui.armed_state_overrides.remove(&arm_key);
+            self.client.clear_live_node_override(&state_target, prop);
+            for prefix in ["num", "str", "hex", "slider", "color", "font_custom"] {
+                self.client
+                    .cancel_debounced_commit(&format!("{prefix}:{state_target}:{prop}"));
+            }
+            for prefix in ["lit_color", "detach_color"] {
+                let key = format!("{prefix}:{state_target}:{prop}");
+                self.inspector_ui.expanded_color_pickers.remove(&key);
+                self.inspector_ui.color_last_synced_hex.remove(&key);
+            }
+            let menu_key = format!("{state_target}:{prop}");
+            if self.inspector_ui.font_menu_open_key.as_deref() == Some(menu_key.as_str()) {
+                self.inspector_ui.font_menu_open_key = None;
+            }
+            if self.inspector_ui.weight_menu_open_key.as_deref() == Some(menu_key.as_str()) {
+                self.inspector_ui.weight_menu_open_key = None;
+            }
+            if self.inspector_ui.icon_menu_open_key.as_deref() == Some(menu_key.as_str()) {
+                self.inspector_ui.icon_menu_open_key = None;
+            }
+            if prop == "style"
+                && self.inspector_ui.style_menu_open_key.as_deref() == Some(state_target.as_str())
+            {
+                self.inspector_ui.style_menu_open_key = None;
+            }
+            let is_persisted = self
+                .client
+                .committed_node_prop(&state_target, prop)
+                .is_some_and(|p| {
+                    !matches!(
+                        &p.provenance,
+                        PropProvenance::Token { category, .. } if category == "style"
+                    )
+                });
+            if is_persisted {
+                self.send_commit_ops(vec![RewriteOp::RemoveNodeProp {
+                    node_id: state_target,
+                    prop: prop.to_string(),
+                }]);
+            }
+        }
+    }
+
+    pub(super) fn action_escape(&mut self, _: &StudioEscape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inline_text_edit.is_some() {
+            self.finish_inline_text_edit(cx);
+            window.focus(&self.focus_handle);
+        } else if self.context_menu.is_some() {
+            self.context_menu = None;
+        } else if self.inspector_ui.font_menu_open_key.is_some() {
+            self.inspector_ui.font_menu_open_key = None;
+            self.inspector_ui
+                .font_drawer_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+            window.focus(&self.focus_handle);
+        } else if self.inspector_ui.icon_menu_open_key.is_some() {
+            self.inspector_ui.icon_menu_open_key = None;
+            self.inspector_ui
+                .icon_drawer_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+            self.icon_search_draft.clear();
+            self.icon_search_query.clear();
+            self.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+            window.focus(&self.focus_handle);
+        } else if self.inspector_ui.style_menu_open_key.is_some() {
+            self.inspector_ui.style_menu_open_key = None;
+            self.inspector_ui
+                .style_drawer_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+            self.style_search_draft.clear();
+            self.style_search_query.clear();
+            self.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+            window.focus(&self.focus_handle);
+        } else if self.inspector_ui.trigger_target_menu_open_key.is_some() {
+            self.close_trigger_target_menu(cx);
+            window.focus(&self.focus_handle);
+        } else if self.client.ai_settings_open {
+            self.flush_pending_ai_settings_save(cx);
+            self.clear_api_key_draft_input(cx);
+            self.client.ai_settings_open = false;
+        } else if self.client.selected_node_id.is_some() {
+            self.select_node(None, None, None);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn action_quit(&mut self, _: &StudioQuit, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_all_pending_saves(Some(window), Some(cx));
+        cx.quit();
+    }
+
+    pub(super) fn prepare_for_restart(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let pending = self.client.drain_all_debounced_commits();
+        for ops in pending {
+            self.send_commit_ops(ops);
+        }
+        self.flush_all_pending_saves(Some(window), Some(cx));
+        self.backend.flush_edits_blocking(Duration::from_secs(5));
+    }
+
+    pub(super) fn dev_studio_build_status_is_failed(&self) -> bool {
+        let Some(path) = dev_studio_status_file() else {
+            return false;
+        };
+        std::fs::read_to_string(path).is_ok_and(|status| status.trim() == "failed")
+    }
+
+    pub(super) fn request_dev_studio_restart(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(supervisor_pid) = dev_studio_supervisor_pid() else {
+            self.client
+                .show_toast("再起動は開発用ランチャーから起動したときに使えます");
+            cx.notify();
+            return false;
+        };
+        self.dev_studio_build_watch = None;
+        self.prepare_for_restart(window, cx);
+        let status_file = dev_studio_status_file();
+        if let Some(path) = &status_file {
+            // Remove any result left over from a previous build so the watcher only reacts
+            // to the outcome of this request. Clear it before signaling the supervisor.
+            let _ = std::fs::remove_file(path);
+        }
+        let sent = std::process::Command::new("kill")
+            .arg("-USR1")
+            .arg(supervisor_pid.to_string())
+            .status()
+            .is_ok_and(|status| status.success());
+        if sent {
+            if status_file.is_some() {
+                self.dev_studio_build_watch = Some(Instant::now() + Duration::from_millis(150));
+            }
+            self.client.show_toast("再ビルドしています…");
+        } else {
+            self.client
+                .show_toast("再ビルドをランチャーに通知できませんでした");
+        }
+        cx.notify();
+        sent
+    }
+
+    pub(super) fn action_restart(&mut self, _: &StudioRestart, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.request_dev_studio_restart(window, cx);
+    }
+
+
+    pub(super) fn render_context_menu(
+        &self,
+        menu: &ContextMenuState,
+        theme: &ResolvedTheme,
+        canvas_origin_x: f32,
+        canvas_w: f32,
+        canvas_h: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let menu_w = 188.0_f32;
+        let menu_h = 74.0_f32;
+        let local_x = f32::from(menu.position.x) - canvas_origin_x;
+        let x = local_x.clamp(12.0, (canvas_w - menu_w - 12.0).max(12.0));
+        let y = f32::from(menu.position.y).clamp(52.0, (canvas_h - menu_h - 12.0).max(52.0));
+        let nid = menu.node_id.clone();
+
+        div()
+            .id("refinel_context_menu")
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(menu_w))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .p(px(6.0))
+            .rounded(px(12.0))
+            .bg(theme.popover_surface)
+            .shadow(theme.popover_shadows())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .child(self.client.display_label_for_node_id(&menu.node_id)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("ctx_edit_element")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme.accent)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.on_accent)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _window, cx| {
+                            cx.stop_propagation();
+                            this.context_menu = None;
+                            this.client.is_pinned_edit_mode = true;
+                            this.select_node(Some(nid.clone()), None, None);
+                            cx.notify();
+                        }),
+                    )
+                    .child(lucide_icon(Icon::Edit, 12.5, theme.on_accent))
+                    .child("この要素を編集"),
+            )
+    }
+}
