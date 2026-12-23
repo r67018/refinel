@@ -906,7 +906,7 @@ pub(super) fn render_theme_editor(
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text_primary)
-                    .child(token_display_name(TokenCategory::Color, &tok.name))
+                    .child(tok.name.clone())
                     .into_any_element()
             };
             div()
@@ -1047,7 +1047,7 @@ pub(super) fn render_theme_editor(
                 let del_name = tok.name.clone();
                 list = list.child(render_theme_token_option_row(
                     format!("theme_color_opt:{}", tok.name),
-                    token_display_name(TokenCategory::Color, &tok.name),
+                    tok.name.clone(),
                     hex,
                     Some(swatch),
                     is_cur,
@@ -1180,7 +1180,7 @@ pub(super) fn render_theme_editor(
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text_primary)
-                    .child(token_display_name(category, &tok.name))
+                    .child(tok.name.clone())
                     .into_any_element()
             };
             div()
@@ -1269,7 +1269,7 @@ pub(super) fn render_theme_editor(
                 let del_name = tok.name.clone();
                 list = list.child(render_theme_token_option_row(
                     format!("theme_{id_category}_opt:{}", tok.name),
-                    token_display_name(category, &tok.name),
+                    tok.name.clone(),
                     format!("{} pt", val.round() as i64),
                     None,
                     is_cur,

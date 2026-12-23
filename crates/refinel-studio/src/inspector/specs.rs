@@ -461,7 +461,7 @@ pub(super) fn collect_theme_input_specs(
     {
         specs.push(InspectorInputSpec {
             key: "tok_name:color".to_string(),
-            initial_value: token_display_name(TokenCategory::Color, &tok.name),
+            initial_value: tok.name.clone(),
             placeholder: "名前".to_string(),
             monospace: false,
             align_right: false,
@@ -499,7 +499,7 @@ pub(super) fn collect_theme_input_specs(
     {
         specs.push(InspectorInputSpec {
             key: "tok_name:space".to_string(),
-            initial_value: token_display_name(TokenCategory::Space, &tok.name),
+            initial_value: tok.name.clone(),
             placeholder: "名前".to_string(),
             monospace: false,
             align_right: false,
@@ -516,7 +516,7 @@ pub(super) fn collect_theme_input_specs(
     {
         specs.push(InspectorInputSpec {
             key: "tok_name:radius".to_string(),
-            initial_value: token_display_name(TokenCategory::Radius, &tok.name),
+            initial_value: tok.name.clone(),
             placeholder: "名前".to_string(),
             monospace: false,
             align_right: false,
@@ -998,34 +998,6 @@ pub(super) fn parse_token_category(raw: &str) -> Option<TokenCategory> {
     }
 }
 
-/// Converts internal token shorthand names (`xs`, `sm`, `md`, `lg`, `xl`, etc.)
-/// into natural human-readable labels for the designer UI.
-pub fn token_display_name(category: TokenCategory, raw: &str) -> String {
-    let trimmed = raw.trim();
-    let mapped = match category {
-        TokenCategory::Space => match trimmed.to_ascii_lowercase().as_str() {
-            "xs" => Some("tight"),
-            "sm" => Some("compact"),
-            "md" => Some("normal"),
-            "lg" => Some("relaxed"),
-            "xl" => Some("loose"),
-            _ => None,
-        },
-        TokenCategory::Radius => match trimmed.to_ascii_lowercase().as_str() {
-            "none" => Some("sharp"),
-            "xs" => Some("subtle"),
-            "sm" => Some("small"),
-            "md" => Some("medium"),
-            "lg" => Some("large"),
-            "xl" => Some("round"),
-            "full" => Some("pill"),
-            _ => None,
-        },
-        TokenCategory::Color => None,
-    };
-    mapped.unwrap_or(trimmed).to_string()
-}
-
 /// Normalizes user-entered token names into valid Refinel keyword identifiers.
 pub fn sanitize_token_name_input(raw: &str) -> Option<String> {
     let mut s = raw.trim().trim_start_matches(':');
@@ -1065,15 +1037,11 @@ pub fn next_new_color_token(tokens: &TokensSnapshot) -> (String, String, String)
             .iter()
             .any(|c| c.name.eq_ignore_ascii_case(candidate))
     };
-    const PRESETS: [(&str, &str, &str); 8] = [
-        ("accent", "#2563EB", "#60A5FA"),
-        ("secondary", "#64748B", "#94A3B8"),
+    const PRESETS: [(&str, &str, &str); 4] = [
+        ("background", "#F8FAFC", "#0F172A"),
         ("surface", "#FFFFFF", "#1E293B"),
-        ("muted", "#6B7280", "#9CA3AF"),
-        ("border", "#E2E8F0", "#334155"),
-        ("success", "#16A34A", "#4ADE80"),
-        ("warning", "#D97706", "#FBBF24"),
-        ("danger", "#DC2626", "#F87171"),
+        ("text", "#0F172A", "#F8FAFC"),
+        ("primary", "#2563EB", "#60A5FA"),
     ];
     for (name, light, dark) in PRESETS {
         if !exists(name) {
@@ -1100,10 +1068,9 @@ pub fn next_new_number_token(category: TokenCategory, tokens: &TokensSnapshot) -
         TokenCategory::Color => &[],
     };
     let exists = |candidate: &str| {
-        items.iter().any(|t| {
-            t.name.eq_ignore_ascii_case(candidate)
-                || token_display_name(category, &t.name).eq_ignore_ascii_case(candidate)
-        })
+        items
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(candidate))
     };
     let (presets, prefix, fallback_val): (&[(&str, f64)], &str, f64) = match category {
         TokenCategory::Space => (

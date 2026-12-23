@@ -3,15 +3,15 @@
     (use clipboard/copy))
 
   (tokens
-    (color :bg        :light "#F8FAFC" :dark "#0F172A")
+    (color :background        :light "#F8FAFC" :dark "#0F172A")
     (color :surface   :light "#FFFFFF" :dark "#1E293B")
     (color :text      :light "#0F172A" :dark "#F8FAFC")
     (color :primary   :light "#2563EB" :dark "#60A5FA")
     (color :on-accent :light "#FFFFFF" :dark "#0F172A")
-    (space :sm 8)
-    (space :md 16)
-    (space :lg 24)
-    (radius :md 10))
+    (space :compact 8)
+    (space :normal 16)
+    (space :relaxed 24)
+    (radius :medium 10))
 
   (screen Home
   (state count :int 0)
@@ -31,12 +31,12 @@
         (set! copied true)))
 
   (view
-    (vstack :id "home" :gap :space/lg :padding :space/lg :bg :color/bg
-      (vstack :id "header_group" :gap :space/sm
+    (vstack :id "home" :gap :space/relaxed :padding :space/relaxed :bg :color/background
+      (vstack :id "header_group" :gap :space/compact
         (text :id "subtitle" :value "CURRENT COUNT" :size 12 :font "Futura" :weight :bold :color :color/primary)
         (text :id "title" :value (str count) :size 72 :font "Helvetica Neue" :weight :bold :color :color/text))
 
-      (box :id "input_card" :padding :space/md :bg :color/surface :radius :radius/md :width 215
+      (box :id "input_card" :padding :space/normal :bg :color/surface :radius :radius/medium :width 215
         (text-field :id "memo_input"
                     :placeholder "Type a note..."
                     :bind memo
@@ -46,14 +46,14 @@
                     :color :color/text))
 
       (if :id "copied_notice" copied
-        (box :id "badge" :padding :space/sm :bg :color/surface :radius :radius/md
+        (box :id "badge" :padding :space/compact :bg :color/surface :radius :radius/medium
           (text :id "badge_text" :value "Copied" :size 14 :weight :bold :color :color/primary))
         (box :id "spacer" :height 0))
 
-      (hstack :id "buttons" :gap :space/sm
-        (button :id "inc_btn" :label "+1" :bg :color/text :color :color/bg :radius :radius/md
+      (hstack :id "buttons" :gap :space/compact
+        (button :id "inc_btn" :label "+1" :bg :color/text :color :color/background :radius :radius/medium
                 :on-tap (call increment))
-        (button :id "inc5_btn" :label "+5" :bg :color/text :color :color/bg :radius :radius/md
+        (button :id "inc5_btn" :label "+5" :bg :color/text :color :color/background :radius :radius/medium
                 :on-tap (call increment-five))
-        (button :id "copy_btn" :label "Copy" :bg :color/primary :color :color/on-accent :radius :radius/md
+        (button :id "copy_btn" :label "Copy" :bg :color/primary :color :color/on-accent :radius :radius/medium
                 :on-tap (call copy-count)))))))
