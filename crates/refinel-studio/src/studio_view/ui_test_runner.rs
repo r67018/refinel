@@ -623,31 +623,25 @@ impl StudioView {
                     driver.advance();
                 }
                 TestStep::SelectEditPane { pane } => {
-                    if let Some(pane) = EditPane::parse(&pane) {
-                        self.inspector_ui.edit_pane = pane;
-                        if pane != EditPane::Element {
-                            self.client.edit_panel_open = true;
-                            if self.client.presentation != InspectorPresentation::SidePanel {
-                                self.client.presentation = InspectorPresentation::SidePanel;
-                                self.popover_offset = (0.0, 0.0);
+                    match pane.trim().to_ascii_lowercase().as_str() {
+                        "element" | "node" | "要素" | "個別編集" => {
+                            if self.client.left_drawer.is_editor() {
+                                self.set_left_drawer(LeftDrawerKind::None, Some(window), cx);
                             }
                             self.client.right_dock_tab = RightDockTab::Edit;
+                            self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
                         }
-                        self.close_trigger_target_menu(cx);
-                        self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
+                        other => {
+                            if let Some(drawer) = LeftDrawerKind::parse(other) {
+                                self.set_left_drawer(drawer, Some(window), cx);
+                            }
+                        }
                     }
                     driver.advance();
                 }
                 TestStep::SelectStyle { style } => {
-                    self.inspector_ui.edit_pane = EditPane::Style;
                     self.inspector_ui.selected_style = Some(style);
-                    self.client.edit_panel_open = true;
-                    if self.client.presentation != InspectorPresentation::SidePanel {
-                        self.client.presentation = InspectorPresentation::SidePanel;
-                        self.popover_offset = (0.0, 0.0);
-                    }
-                    self.client.right_dock_tab = RightDockTab::Edit;
-                    self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
+                    self.set_left_drawer(LeftDrawerKind::Styles, Some(window), cx);
                     driver.advance();
                 }
                 TestStep::SelectNodeState { state } => {

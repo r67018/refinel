@@ -878,11 +878,8 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .get("drawer")
                     .and_then(Value::as_str)
                     .unwrap_or("none");
-                let drawer = match raw {
-                    "screens" => crate::backend::LeftDrawerKind::Screens,
-                    "components" => crate::backend::LeftDrawerKind::Components,
-                    _ => crate::backend::LeftDrawerKind::None,
-                };
+                let drawer = crate::backend::LeftDrawerKind::parse(raw)
+                    .unwrap_or(crate::backend::LeftDrawerKind::None);
                 TestStep::SetLeftDrawer { drawer }
             }
             "set_left_drawer_pinned" => TestStep::SetLeftDrawerPinned {

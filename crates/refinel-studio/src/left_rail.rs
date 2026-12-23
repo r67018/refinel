@@ -10,8 +10,7 @@ use std::rc::Rc;
 pub const LEFT_RAIL_WIDTH: f32 = 44.0;
 
 pub struct LeftRailCallbacks {
-    pub on_toggle_screens: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
-    pub on_toggle_components: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_toggle_drawer: Rc<dyn Fn(LeftDrawerKind, &mut Window, &mut gpui::App)>,
 }
 
 struct RailTooltip {
@@ -58,7 +57,7 @@ pub fn build_studio_tooltip(
     }
 }
 
-/// Renders the slim vertical tool rail anchored at the left edge of Studio (Screens & Components).
+/// Renders the slim vertical tool rail anchored at the left edge of Studio.
 /// Shows icons only; labels appear in hover tooltips.
 /// Zero borders: relies strictly on surface contrast and subtle active fills.
 pub fn render_left_tool_rail(
@@ -67,11 +66,26 @@ pub fn render_left_tool_rail(
     callbacks: &LeftRailCallbacks,
 ) -> AnyElement {
     let is_comparing = client.is_comparing_variants();
-    let screens_open = !is_comparing && client.left_drawer == LeftDrawerKind::Screens;
-    let components_open = !is_comparing && client.left_drawer == LeftDrawerKind::Components;
+    let enabled = !is_comparing;
+    let active_drawer = if is_comparing {
+        LeftDrawerKind::None
+    } else {
+        client.left_drawer
+    };
 
-    let on_screens = Rc::clone(&callbacks.on_toggle_screens);
-    let on_components = Rc::clone(&callbacks.on_toggle_components);
+    let make_btn = |id: &'static str, kind: LeftDrawerKind, icon_name: &'static str| {
+        let active = active_drawer == kind;
+        let on_toggle = Rc::clone(&callbacks.on_toggle_drawer);
+        rail_button(
+            id,
+            kind.title(),
+            catalog_icon(icon_name, 16.5, rail_fg(active, enabled, theme)).into_any_element(),
+            active,
+            enabled,
+            theme,
+            move |w, cx| on_toggle(kind, w, cx),
+        )
+    };
 
     div()
         .id("refinel_left_tool_rail")
@@ -86,30 +100,16 @@ pub fn render_left_tool_rail(
         .items_center()
         .gap(px(6.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(rail_button(
-            "left_rail_screens",
-            "画面",
-            catalog_icon("smartphone", 16.5, rail_fg(screens_open, !is_comparing, theme))
-                .into_any_element(),
-            screens_open,
-            !is_comparing,
-            theme,
-            move |w, cx| on_screens(w, cx),
-        ))
-        .child(rail_button(
+        .child(make_btn("left_rail_screens", LeftDrawerKind::Screens, "smartphone"))
+        .child(make_btn(
             "left_rail_components",
-            "部品",
-            catalog_icon(
-                "component",
-                16.5,
-                rail_fg(components_open, !is_comparing, theme),
-            )
-            .into_any_element(),
-            components_open,
-            !is_comparing,
-            theme,
-            move |w, cx| on_components(w, cx),
+            LeftDrawerKind::Components,
+            "component",
         ))
+        .child(div().h(px(6.0)).flex_shrink_0())
+        .child(make_btn("left_rail_styles", LeftDrawerKind::Styles, "paintbrush"))
+        .child(make_btn("left_rail_theme", LeftDrawerKind::Theme, "palette"))
+        .child(make_btn("left_rail_assets", LeftDrawerKind::Assets, "images"))
         .into_any_element()
 }
 

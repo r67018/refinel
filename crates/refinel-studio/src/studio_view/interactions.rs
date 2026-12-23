@@ -1974,8 +1974,6 @@ impl StudioView {
             window.focus(&self.focus_handle);
         } else if self.client.hover_preview_target.is_some() || self.hovered_drawer_row.is_some() {
             self.clear_left_drawer_hover();
-        } else if self.client.left_drawer != LeftDrawerKind::None {
-            self.set_left_drawer(LeftDrawerKind::None, Some(window), cx);
         } else if self.context_menu.is_some() {
             self.context_menu = None;
         } else if self.inspector_ui.font_menu_open_key.is_some() {
@@ -2002,9 +2000,17 @@ impl StudioView {
             self.style_search_query.clear();
             self.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
             window.focus(&self.focus_handle);
+        } else if self.inspector_ui.theme_token_menu_open.is_some() {
+            self.inspector_ui.theme_token_menu_open = None;
+            self.inspector_ui
+                .theme_token_drawer_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+            window.focus(&self.focus_handle);
         } else if self.inspector_ui.trigger_target_menu_open_key.is_some() {
             self.close_trigger_target_menu(cx);
             window.focus(&self.focus_handle);
+        } else if self.client.left_drawer != LeftDrawerKind::None {
+            self.set_left_drawer(LeftDrawerKind::None, Some(window), cx);
         } else if self.client.ai_settings_open {
             self.flush_pending_ai_settings_save(cx);
             self.clear_api_key_draft_input(cx);

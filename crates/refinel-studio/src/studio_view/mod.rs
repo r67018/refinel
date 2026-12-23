@@ -20,7 +20,7 @@ use crate::fonts::{FontCatalog, ui_font_family};
 use crate::hud::{self, HudCallbacks};
 use crate::icons::{Icon, lucide_icon};
 use crate::inspector::{
-    self, ColorTarget, EditPane, InspectorCallbacks, InspectorCategory, InspectorInputs,
+    self, ColorTarget, InspectorCallbacks, InspectorCategory, InspectorInputs,
     InspectorUiState, KeyframeChannel, SliderTarget, default_custom_keyframes,
     insert_keyframe_at_midpoint, parse_keyframe_input_key, remove_keyframe_at,
     update_keyframe_channel,
@@ -914,7 +914,6 @@ impl StudioView {
 
     fn sync_preview_node_state(&mut self) {
         if self.client.is_edit_mode()
-            && self.inspector_ui.edit_pane == EditPane::Element
             && let Some(node) = self.client.selected_node().cloned()
             && !node.states.is_empty()
         {
@@ -1290,12 +1289,12 @@ impl StudioView {
     }
 
     fn select_node(&mut self, node_id: Option<String>, prop: Option<String>, note: Option<String>) {
-        if node_id.is_some() && !self.client.is_comparing_variants() {
-            if self.client.presentation == InspectorPresentation::SidePanel {
-                self.client.right_dock_tab = RightDockTab::Edit;
-                self.client.edit_panel_open = true;
-            }
-            self.inspector_ui.edit_pane = EditPane::Element;
+        if node_id.is_some()
+            && !self.client.is_comparing_variants()
+            && self.client.presentation == InspectorPresentation::SidePanel
+        {
+            self.client.right_dock_tab = RightDockTab::Edit;
+            self.client.edit_panel_open = true;
         }
         let msg = self.client.select_node(node_id, prop, note);
         if !self.client.is_component_tab_active() {
@@ -1614,6 +1613,7 @@ impl StudioView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.flush_debounced_commits_now();
         self.context_menu = None;
         self.clear_left_drawer_hover();
         self.left_drawer_new_component_open = false;
@@ -1621,14 +1621,20 @@ impl StudioView {
         self.left_drawer_search_query.clear();
         self.left_drawer_search_input
             .update(cx, |inp, cx| inp.set_text("", cx));
+        self.inspector_ui.font_menu_open_key = None;
+        self.inspector_ui.weight_menu_open_key = None;
+        self.inspector_ui.icon_menu_open_key = None;
+        self.inspector_ui.style_menu_open_key = None;
+        self.inspector_ui.theme_token_menu_open = None;
+        self.close_trigger_target_menu(cx);
         self.left_drawer_scroll.set_offset(point(px(0.0), px(0.0)));
         self.client.left_drawer = kind;
         if let Some(window) = window {
-            if kind == LeftDrawerKind::None {
-                window.focus(&self.focus_handle);
-            } else {
+            if kind.is_navigation() {
                 let handle = self.left_drawer_search_input.read(cx).focus_handle(cx);
                 window.focus(&handle);
+            } else {
+                window.focus(&self.focus_handle);
             }
         }
         cx.notify();
@@ -1831,7 +1837,7 @@ impl StudioView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.client.left_drawer == LeftDrawerKind::None
+        if !self.client.left_drawer.is_navigation()
             || ev.keystroke.modifiers.control
             || ev.keystroke.modifiers.platform
             || ev.keystroke.modifiers.alt
@@ -1882,7 +1888,6 @@ impl StudioView {
         self.open_date_picker = None;
         self.inspector_ui.armed_state_overrides.clear();
         self.inspector_ui.state_prop_menu_open = false;
-        self.inspector_ui.edit_pane = EditPane::Element;
         let msg = self.client.open_or_focus_tab(target);
         self.backend.send(msg);
         cx.notify();

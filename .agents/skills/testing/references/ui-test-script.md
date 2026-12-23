@@ -59,8 +59,9 @@ AIチャットは常に右側ドックに表示され、編集とチャットが
 | --- | --- | --- |
 | `set_edit_mode` | `enabled` bool | ピン留め編集モードを切り替える |
 | `select_node` | `node_id` string または `null` | 対象ノードを選択または解除する |
-| `select_edit_pane` | `pane`: `"element"` / `"style"` / `"theme"` | 編集パネルの要素・スタイル・テーマを切り替える |
-| `select_style` | `style` 例 `"subtitle"` | スタイル編集で選択する共通スタイルを切り替える |
+| `set_left_drawer` | `drawer`: `"none"` / `"screens"` / `"components"` / `"styles"` / `"theme"` / `"assets"` | 左ツールバーのドロワーを開閉する |
+| `select_edit_pane` | `pane`: `"element"` / `"style"` / `"theme"` / `"assets"` | 互換エイリアス。`"style"` / `"theme"` / `"assets"` は左ドロワーを開く |
+| `select_style` | `style` 例 `"subtitle"` | 左のスタイルドロワーを開いて共通スタイルを選択する |
 | `select_category` | `category`: `"text"` / `"appearance"` / `"layout"` / `"motion"` | インスペクタのタブを切り替える |
 | `expand_color_picker` | `prop` 例 `"color"`, `"bg"` | 指定プロパティのカラーピッカーを開く |
 | `expand_theme_color` | `token` 例 `"primary"`, `mode`: `"light"` / `"dark"` | テーマ画面で指定トークンのカラーピッカーを開く |

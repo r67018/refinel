@@ -19,7 +19,7 @@ use specs::*;
 use style_theme::*;
 
 use crate::backend::{
-    InspectorPresentation, StudioClientState, display_node_label, editable_node_id,
+    InspectorPresentation, LeftDrawerKind, StudioClientState, display_node_label, editable_node_id,
     state_target_node_id, style_target_node_id,
 };
 use crate::canvas_view::inline_editable_text_prop;
@@ -44,57 +44,6 @@ use refinel_core::{
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-
-/// Top-level editing panes inside the right-hand 編集 panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum EditPane {
-    #[default]
-    Element,
-    Style,
-    Theme,
-    Assets,
-}
-
-impl EditPane {
-    pub const ALL: [Self; 4] = [Self::Element, Self::Style, Self::Theme, Self::Assets];
-
-    pub fn index(self) -> usize {
-        match self {
-            Self::Element => 0,
-            Self::Style => 1,
-            Self::Theme => 2,
-            Self::Assets => 3,
-        }
-    }
-
-    pub fn from_index(idx: usize) -> Self {
-        match idx {
-            0 => Self::Element,
-            1 => Self::Style,
-            2 => Self::Theme,
-            _ => Self::Assets,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Element => "要素",
-            Self::Style => "スタイル",
-            Self::Theme => "テーマ",
-            Self::Assets => "アセット",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "element" | "node" | "要素" | "個別編集" => Some(Self::Element),
-            "style" | "styles" | "スタイル" => Some(Self::Style),
-            "theme" | "tokens" | "テーマ" => Some(Self::Theme),
-            "assets" | "asset" | "アセット" => Some(Self::Assets),
-            _ => None,
-        }
-    }
-}
 
 /// Editable channels of a custom animation keyframe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,7 +340,6 @@ impl InspectorCategory {
 #[derive(Debug, Default)]
 pub struct InspectorUiState {
     pub active_category: InspectorCategory,
-    pub edit_pane: EditPane,
     pub selected_style: Option<String>,
     pub selected_theme_color: Option<String>,
     pub selected_theme_space: Option<String>,
@@ -706,7 +654,6 @@ pub enum ColorTarget {
 pub struct InspectorCallbacks {
     pub on_toggle_presentation: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_start_popover_drag: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut gpui::App)>,
-    pub on_select_edit_pane: Rc<dyn Fn(EditPane, &mut Window, &mut gpui::App)>,
     pub on_select_category: Rc<dyn Fn(InspectorCategory, &mut Window, &mut gpui::App)>,
     pub on_select_node_state: Rc<dyn Fn(String, Option<String>, &mut Window, &mut gpui::App)>,
     pub on_toggle_prop_state_override:
@@ -768,6 +715,79 @@ pub struct InspectorInputs<'a> {
     pub trigger_target_search_query: &'a str,
 }
 
+/// Renders the scrollable content for a project-level resource editor (`Styles` / `Theme` /
+/// `Assets`) hosted inside the left drawer.
+#[allow(clippy::too_many_arguments)]
+pub fn render_resource_editor(
+    kind: LeftDrawerKind,
+    client: &StudioClientState,
+    ui_state: &mut InspectorUiState,
+    theme: &ResolvedTheme,
+    preview_is_dark: bool,
+    fonts: &FontCatalog,
+    motion: &mut MotionStore,
+    panel_width: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let Some(snapshot) = client.snapshot.as_ref() else {
+        return div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .child(lucide_icon(Icon::Wifi, 22.0, theme.text_secondary))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(theme.text_secondary)
+                    .child("未接続"),
+            )
+            .into_any_element();
+    };
+    let card_outer_w = (panel_width - 24.0).max(120.0);
+    let card_inner_w = (card_outer_w - 24.0).max(96.0);
+    match kind {
+        LeftDrawerKind::Styles => render_style_editor(
+            client,
+            &snapshot.tokens,
+            ui_state,
+            theme,
+            preview_is_dark,
+            fonts,
+            motion,
+            card_outer_w,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        LeftDrawerKind::Theme => render_theme_editor(
+            client,
+            &snapshot.tokens,
+            ui_state,
+            theme,
+            preview_is_dark,
+            fonts,
+            motion,
+            card_outer_w,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        LeftDrawerKind::Assets => render_assets_editor(
+            &snapshot.tokens,
+            theme,
+            fonts,
+            card_outer_w,
+            inputs,
+            callbacks,
+        ),
+        _ => div().into_any_element(),
+    }
+}
+
 /// Renders the full Inspector body inside either the draggable floating Popover (`336px`)
 /// or the inset Side Panel docked in the right-hand sidebar.
 #[allow(clippy::too_many_arguments)]
@@ -810,7 +830,6 @@ pub fn render_inspector(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
 
-    // Top bar (drag grabber in Popover mode + `要素`/`スタイル`/`テーマ` switcher + presentation toggle)
     let Some(snapshot) = client.snapshot.as_ref() else {
         root = root.child(render_disconnected_header(theme, is_popover, callbacks));
         return root
@@ -833,75 +852,6 @@ pub fn render_inspector(
             .into_any_element();
     };
 
-    // Shared editing pane switcher (`要素` / `スタイル` / `テーマ`) sits on the top row
-    // alongside the presentation toggle so styles and theme need no duplicate heading.
-    root = root.child(render_top_pane_header(
-        ui_state.edit_pane,
-        card_outer_w,
-        theme,
-        is_popover,
-        motion,
-        callbacks,
-    ));
-
-    if ui_state.edit_pane != EditPane::Element {
-        let content = match ui_state.edit_pane {
-            EditPane::Style => render_style_editor(
-                client,
-                &snapshot.tokens,
-                ui_state,
-                theme,
-                preview_is_dark,
-                fonts,
-                motion,
-                card_outer_w,
-                card_inner_w,
-                inputs,
-                callbacks,
-            ),
-            EditPane::Theme => render_theme_editor(
-                client,
-                &snapshot.tokens,
-                ui_state,
-                theme,
-                preview_is_dark,
-                fonts,
-                motion,
-                card_outer_w,
-                card_inner_w,
-                inputs,
-                callbacks,
-            ),
-            EditPane::Assets => render_assets_editor(
-                &snapshot.tokens,
-                theme,
-                fonts,
-                card_outer_w,
-                inputs,
-                callbacks,
-            ),
-            EditPane::Element => unreachable!(),
-        };
-        let cards_inner = div()
-            .flex()
-            .flex_col()
-            .w(px(panel_width))
-            .px(px(12.0))
-            .pt(px(4.0))
-            .pb(px(16.0))
-            .gap(px(10.0))
-            .child(content);
-        let cards_col = div()
-            .id("refinel_inspector_scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(scroll_handle)
-            .child(cards_inner);
-        return root.child(cards_col).into_any_element();
-    }
-
     let Some(node) = client.selected_node() else {
         if let Some(comp_name) = client.active_component_name()
             && let Some(comp) = snapshot
@@ -916,6 +866,12 @@ pub fn render_inspector(
                 .filter(|p| p.kind != "action")
                 .collect();
             if !editable_params.is_empty() {
+                root = root.child(render_component_preview_header(
+                    comp_name,
+                    theme,
+                    is_popover,
+                    callbacks,
+                ));
                 let active_params = client.active_component_params();
                 let mut rows = div().flex().flex_col().gap(px(8.0)).w_full();
                 for param in editable_params {
@@ -1013,6 +969,7 @@ pub fn render_inspector(
                 return root.child(cards_col).into_any_element();
             }
         }
+        root = root.child(render_disconnected_header(theme, is_popover, callbacks));
         return root
             .child(
                 div()
@@ -1043,7 +1000,13 @@ pub fn render_inspector(
         (None, None)
     };
 
-    root = root.child(render_selected_node_header(node, client, theme, callbacks));
+    root = root.child(render_selected_node_header(
+        node,
+        client,
+        theme,
+        is_popover,
+        callbacks,
+    ));
 
     if !matches!(node.kind.as_str(), "if" | "for") && !node.states.is_empty() {
         root = root.child(render_node_state_bar(
@@ -1381,77 +1344,59 @@ fn render_disconnected_header(
     .into_any_element()
 }
 
-fn render_top_pane_header(
-    active: EditPane,
-    card_outer_w: f32,
+fn render_component_preview_header(
+    comp_name: &str,
     theme: &ResolvedTheme,
     is_popover: bool,
-    motion: &mut MotionStore,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
-    let labels = [
-        EditPane::Element.label(),
-        EditPane::Style.label(),
-        EditPane::Theme.label(),
-        EditPane::Assets.label(),
-    ];
-    let on_pane = Rc::clone(&callbacks.on_select_edit_pane);
-    let seg_width = (card_outer_w - 34.0).max(120.0);
-
     let mut col = div().flex().flex_col().w_full().flex_shrink_0();
     if is_popover {
         col = col.child(render_popover_grabber(theme, callbacks));
     }
     let on_drag = Rc::clone(&callbacks.on_start_popover_drag);
-    let mut bar = div()
+    let mut row = div()
         .id("inspector_top_bar")
         .flex()
         .flex_row()
         .items_center()
-        .justify_between()
-        .gap(px(8.0))
+        .gap(px(7.0))
         .w_full()
         .px(px(12.0))
         .pt(px(if is_popover { 2.0 } else { 10.0 }))
         .pb(px(8.0))
-        .flex_shrink_0();
+        .flex_shrink_0()
+        .overflow_hidden()
+        .child(catalog_icon("component", 14.0, theme.text_secondary))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child(comp_name.to_string()),
+        )
+        .child(render_presentation_toggle_button(
+            is_popover, theme, callbacks,
+        ));
     if is_popover {
-        bar = bar
+        row = row
             .cursor_grab()
             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                 cx.stop_propagation();
                 on_drag(ev.position, window, cx);
             });
     }
-
-    col.child(
-        bar.child(widgets::segmented_control(
-            "edit_pane",
-            "edit_pane_seg",
-            &labels,
-            active.index(),
-            seg_width,
-            30.0,
-            11.2,
-            false,
-            SegmentStyle::Elevated,
-            theme,
-            motion,
-            move |idx, window, cx| {
-                on_pane(EditPane::from_index(idx), window, cx);
-            },
-        ))
-        .child(render_presentation_toggle_button(
-            is_popover, theme, callbacks,
-        )),
-    )
-    .into_any_element()
+    col.child(row).into_any_element()
 }
 
 fn render_selected_node_header(
     node: &RenderNode,
     client: &StudioClientState,
     theme: &ResolvedTheme,
+    is_popover: bool,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
     let raw_label = display_node_label(&node.id, node.source_id.as_deref());
@@ -1466,6 +1411,12 @@ fn render_selected_node_header(
         .filter(|name| *name != "__slot" && client.active_component_name() != Some(*name))
         .map(ToOwned::to_owned);
 
+    let mut col = div().flex().flex_col().w_full().flex_shrink_0();
+    if is_popover {
+        col = col.child(render_popover_grabber(theme, callbacks));
+    }
+
+    let on_drag = Rc::clone(&callbacks.on_start_popover_drag);
     let mut row = div()
         .id("inspector_selected_node_title")
         .flex()
@@ -1473,9 +1424,9 @@ fn render_selected_node_header(
         .items_center()
         .gap(px(7.0))
         .w_full()
-        .px(px(14.0))
-        .pt(px(2.0))
-        .pb(px(6.0))
+        .px(px(12.0))
+        .pt(px(if is_popover { 2.0 } else { 10.0 }))
+        .pb(px(8.0))
         .flex_shrink_0()
         .overflow_hidden()
         .child(lucide_icon(
@@ -1493,6 +1444,15 @@ fn render_selected_node_header(
                 .text_color(theme.text_primary)
                 .child(label),
         );
+
+    if is_popover {
+        row = row
+            .cursor_grab()
+            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                cx.stop_propagation();
+                on_drag(ev.position, window, cx);
+            });
+    }
 
     if let Some(comp_name) = edit_component_name {
         let on_open = Rc::clone(&callbacks.on_open_component_tab);
@@ -1525,7 +1485,11 @@ fn render_selected_node_header(
         );
     }
 
-    row.into_any_element()
+    row = row.child(render_presentation_toggle_button(
+        is_popover, theme, callbacks,
+    ));
+
+    col.child(row).into_any_element()
 }
 
 fn render_node_ai_footer(
