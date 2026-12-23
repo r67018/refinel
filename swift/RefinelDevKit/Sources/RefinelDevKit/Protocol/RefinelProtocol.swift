@@ -296,6 +296,7 @@ public struct TokensSnapshot: Codable, Sendable, Equatable {
 
 public enum ResolvedPropValue: Codable, Sendable, Equatable {
     case string(value: String)
+    case stringList(values: [String])
     case number(value: Double)
     case percent(value: Double)
     case bool(value: Bool)
@@ -304,13 +305,16 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
     case action(name: String, args: [RuntimeValue] = [])
     case stateBind(stateName: String, value: String)
     case icon(name: String)
+    case asset(name: String, path: String)
 
     private enum CodingKeys: String, CodingKey {
         case type
         case value
+        case values
         case light
         case dark
         case name
+        case path
         case args
         case stateName = "state_name"
     }
@@ -321,6 +325,8 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
         switch type {
         case "string":
             self = .string(value: try container.decode(String.self, forKey: .value))
+        case "string_list":
+            self = .stringList(values: try container.decode([String].self, forKey: .values))
         case "number":
             self = .number(value: try container.decode(Double.self, forKey: .value))
         case "percent":
@@ -346,6 +352,11 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
             )
         case "icon":
             self = .icon(name: try container.decode(String.self, forKey: .name))
+        case "asset":
+            self = .asset(
+                name: try container.decode(String.self, forKey: .name),
+                path: try container.decode(String.self, forKey: .path)
+            )
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -361,6 +372,9 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
         case .string(let value):
             try container.encode("string", forKey: .type)
             try container.encode(value, forKey: .value)
+        case .stringList(let values):
+            try container.encode("string_list", forKey: .type)
+            try container.encode(values, forKey: .values)
         case .number(let value):
             try container.encode("number", forKey: .type)
             try container.encode(value, forKey: .value)
@@ -390,6 +404,10 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
         case .icon(let name):
             try container.encode("icon", forKey: .type)
             try container.encode(name, forKey: .name)
+        case .asset(let name, let path):
+            try container.encode("asset", forKey: .type)
+            try container.encode(name, forKey: .name)
+            try container.encode(path, forKey: .path)
         }
     }
 }

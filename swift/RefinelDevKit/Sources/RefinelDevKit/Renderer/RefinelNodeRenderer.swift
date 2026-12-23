@@ -600,6 +600,258 @@ public struct RefinelNodeRenderer: View {
             )
             .id(node.id)
 
+        case "image":
+            let srcStr: String = {
+                switch props["src"] {
+                case .asset(_, let path): return path
+                case .string(let s): return s
+                default: return ""
+                }
+            }()
+            let widthVal = numberValue(props["width"]) ?? 200
+            let heightVal = numberValue(props["height"]) ?? 140
+            let radiusVal = numberValue(props["radius"]) ?? 0
+            let fitKw = keywordValue(props["fit"]) ?? "cover"
+            let imageURL: URL? = {
+                if srcStr.hasPrefix("http://") || srcStr.hasPrefix("https://") {
+                    return URL(string: srcStr)
+                }
+                let base = client.wsURL.absoluteString
+                    .replacingOccurrences(of: "ws://", with: "http://")
+                    .replacingOccurrences(of: "wss://", with: "https://")
+                    .replacingOccurrences(of: "/ws", with: "")
+                return URL(string: "\(base)/assets/\(srcStr)")
+            }()
+            AsyncImage(url: imageURL) { phase in
+                if let img = phase.image {
+                    switch fitKw {
+                    case "contain":
+                        img.resizable().scaledToFit()
+                    case "fill":
+                        img.resizable()
+                    default:
+                        img.resizable().scaledToFill()
+                    }
+                } else {
+                    ZStack {
+                        Color.secondary.opacity(0.12)
+                        Image(systemName: "photo")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(width: widthVal, height: heightVal)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: radiusVal, style: .continuous))
+            .id(node.id)
+
+        case "toggle":
+            let label = stringValue(props["label"]) ?? ""
+            let bound = stateBindValue(props["bind"])
+            let checked = bound?.value == "true"
+            let accent = colorValue(props["accent"]) ?? .accentColor
+            let changeAction = actionValue(props["on-change"])
+            Toggle(label, isOn: Binding(
+                get: { checked },
+                set: { next in
+                    if let name = bound?.stateName {
+                        triggerSetState(name: name, value: .bool(next))
+                    }
+                    if let action = changeAction {
+                        triggerAction(action.name, args: action.args)
+                    }
+                }
+            ))
+            .tint(accent)
+            .id(node.id)
+
+        case "checkbox":
+            let label = stringValue(props["label"]) ?? ""
+            let bound = stateBindValue(props["bind"])
+            let checked = bound?.value == "true"
+            let accent = colorValue(props["accent"]) ?? .accentColor
+            let fg = colorValue(props["color"]) ?? .primary
+            let changeAction = actionValue(props["on-change"])
+            Button {
+                if let name = bound?.stateName {
+                    triggerSetState(name: name, value: .bool(!checked))
+                }
+                if let action = changeAction {
+                    triggerAction(action.name, args: action.args)
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: checked ? "checkmark.square.fill" : "square")
+                        .foregroundStyle(checked ? accent : .secondary)
+                    if !label.isEmpty {
+                        Text(label).foregroundStyle(fg)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .id(node.id)
+
+        case "slider":
+            let bound = stateBindValue(props["bind"])
+            let minVal = Double(numberValue(props["min"]) ?? 0)
+            let maxVal = Double(numberValue(props["max"]) ?? 100)
+            let curVal = Double(bound?.value ?? "") ?? minVal
+            let accent = colorValue(props["accent"]) ?? .accentColor
+            let changeAction = actionValue(props["on-change"])
+            let isInt: Bool = {
+                guard let name = bound?.stateName,
+                      case .int = client.snapshot?.state[name] else { return false }
+                return true
+            }()
+            Slider(
+                value: Binding(
+                    get: { curVal },
+                    set: { next in
+                        if let name = bound?.stateName {
+                            triggerSetState(
+                                name: name,
+                                value: isInt ? .int(Int64(next.rounded())) : .float(next)
+                            )
+                        }
+                        if let action = changeAction {
+                            triggerAction(action.name, args: action.args)
+                        }
+                    }
+                ),
+                in: minVal...max(minVal + 0.001, maxVal)
+            )
+            .tint(accent)
+            .id(node.id)
+
+        case "select":
+            let bound = stateBindValue(props["bind"])
+            let options: [String] = {
+                if case .stringList(let list) = props["options"] { return list }
+                return []
+            }()
+            let changeAction = actionValue(props["on-change"])
+            Picker("", selection: Binding(
+                get: { bound?.value ?? "" },
+                set: { next in
+                    if let name = bound?.stateName {
+                        triggerSetState(name: name, value: .string(next))
+                    }
+                    if let action = changeAction {
+                        triggerAction(action.name, args: action.args)
+                    }
+                }
+            )) {
+                ForEach(options, id: \.self) { opt in
+                    Text(opt).tag(opt)
+                }
+            }
+            .pickerStyle(.menu)
+            .id(node.id)
+
+        case "date-picker":
+            let bound = stateBindValue(props["bind"])
+            let changeAction = actionValue(props["on-change"])
+            DatePicker(
+                "",
+                selection: Binding(
+                    get: {
+                        let fmt = DateFormatter()
+                        fmt.dateFormat = "yyyy-MM-dd"
+                        return fmt.date(from: bound?.value ?? "") ?? Date()
+                    },
+                    set: { next in
+                        let fmt = DateFormatter()
+                        fmt.dateFormat = "yyyy-MM-dd"
+                        if let name = bound?.stateName {
+                            triggerSetState(name: name, value: .string(fmt.string(from: next)))
+                        }
+                        if let action = changeAction {
+                            triggerAction(action.name, args: action.args)
+                        }
+                    }
+                ),
+                displayedComponents: .date
+            )
+            .labelsHidden()
+            .id(node.id)
+
+        case "text-area":
+            let bound = stateBindValue(props["bind"])
+            let placeholder = stringValue(props["placeholder"]) ?? ""
+            let rows = Double(numberValue(props["rows"]) ?? 4)
+            let bg = colorValue(props["bg"]) ?? Color.secondary.opacity(0.08)
+            let radiusVal = numberValue(props["radius"]) ?? 8
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: Binding(
+                    get: { bound?.value ?? "" },
+                    set: { next in
+                        if let name = bound?.stateName {
+                            triggerSetState(name: name, value: .string(next))
+                        }
+                    }
+                ))
+                .scrollContentBackground(.hidden)
+                .frame(minHeight: max(60, rows * 22))
+                if (bound?.value ?? "").isEmpty && !placeholder.isEmpty {
+                    Text(placeholder)
+                        .foregroundStyle(.secondary.opacity(0.6))
+                        .padding(.top, 8)
+                        .padding(.leading, 5)
+                        .allowsHitTesting(false)
+                }
+            }
+            .padding(8)
+            .background(bg)
+            .clipShape(RoundedRectangle(cornerRadius: radiusVal, style: .continuous))
+            .id(node.id)
+
+        case "password-field":
+            let bound = stateBindValue(props["bind"])
+            let placeholder = stringValue(props["placeholder"]) ?? ""
+            let bg = colorValue(props["bg"]) ?? Color.secondary.opacity(0.08)
+            let radiusVal = numberValue(props["radius"]) ?? 8
+            let submitAction = actionValue(props["on-submit"])
+            SecureField(placeholder, text: Binding(
+                get: { bound?.value ?? "" },
+                set: { next in
+                    if let name = bound?.stateName {
+                        triggerSetState(name: name, value: .string(next))
+                    }
+                }
+            ))
+            .textFieldStyle(.plain)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(bg)
+            .clipShape(RoundedRectangle(cornerRadius: radiusVal, style: .continuous))
+            .onSubmit {
+                if let action = submitAction {
+                    triggerAction(action.name, args: action.args)
+                }
+            }
+            .id(node.id)
+
+        case "spinner":
+            let size = numberValue(props["size"]) ?? 24
+            let tint = colorValue(props["color"]) ?? .accentColor
+            ProgressView()
+                .progressViewStyle(.circular)
+                .tint(tint)
+                .frame(width: size, height: size)
+                .id(node.id)
+
+        case "divider":
+            let vertical = keywordValue(props["orientation"]) == "vertical"
+            let thickness = numberValue(props["thickness"]) ?? 1
+            let color = colorValue(props["color"]) ?? Color.secondary.opacity(0.25)
+            Rectangle()
+                .fill(color)
+                .frame(
+                    width: vertical ? thickness : nil,
+                    height: vertical ? nil : thickness
+                )
+                .id(node.id)
+
         case "if":
             Group {
                 if let activeChild = node.children.first {
@@ -920,6 +1172,8 @@ public struct RefinelNodeRenderer: View {
         case .keyword(let k): return k
         case .stateBind(_, let v): return v
         case .icon(let name): return name
+        case .asset(_, let path): return path
+        case .stringList(let values): return values.joined(separator: ", ")
         case .percent, .color, .action: return nil
         }
     }

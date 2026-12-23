@@ -407,6 +407,100 @@ impl Render for StudioView {
                         });
                     })
                 },
+                on_set_state: {
+                    let vh_state = view_handle.clone();
+                    Rc::new(move |name, value, _w, cx| {
+                        vh_state.update(cx, |this, cx| {
+                            this.backend.send(ClientMessage::SetState { name, value });
+                            cx.notify();
+                        });
+                    })
+                },
+                on_start_canvas_slider_drag: {
+                    let vh_csl = view_handle.clone();
+                    Rc::new(move |start, _w, cx| {
+                        vh_csl.update(cx, |this, cx| {
+                            this.open_select_id = None;
+                            this.open_date_picker = None;
+                            this.apply_canvas_slider_value(
+                                &start.state_name,
+                                start.is_int,
+                                start.min,
+                                start.max,
+                                start.step,
+                                start.bounds,
+                                start.pointer_x,
+                                &start.on_change,
+                                start.change_event_source.as_deref(),
+                            );
+                            this.active_drag = Some(ActivePointerDrag::CanvasSlider {
+                                state_name: start.state_name,
+                                is_int: start.is_int,
+                                min: start.min,
+                                max: start.max,
+                                step: start.step,
+                                bounds: start.bounds,
+                                on_change: start.on_change,
+                                change_event_source: start.change_event_source,
+                            });
+                            cx.notify();
+                        });
+                    })
+                },
+                on_toggle_select: {
+                    let vh_sel_dd = view_handle.clone();
+                    Rc::new(move |nid, _w, cx| {
+                        vh_sel_dd.update(cx, |this, cx| {
+                            this.open_date_picker = None;
+                            if this.open_select_id.as_deref() == Some(nid.as_str()) {
+                                this.open_select_id = None;
+                            } else {
+                                this.open_select_id = Some(nid);
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_toggle_date_picker: {
+                    let vh_dp = view_handle.clone();
+                    Rc::new(move |nid, year, month, _w, cx| {
+                        vh_dp.update(cx, |this, cx| {
+                            this.open_select_id = None;
+                            if this
+                                .open_date_picker
+                                .as_ref()
+                                .is_some_and(|(id, _, _)| id == &nid)
+                            {
+                                this.open_date_picker = None;
+                            } else {
+                                this.open_date_picker = Some((nid, year, month));
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_navigate_date_picker: {
+                    let vh_dp_nav = view_handle.clone();
+                    Rc::new(move |year, month, _w, cx| {
+                        vh_dp_nav.update(cx, |this, cx| {
+                            if let Some((id, _, _)) = &this.open_date_picker {
+                                this.open_date_picker = Some((id.clone(), year, month));
+                                cx.notify();
+                            }
+                        });
+                    })
+                },
+                on_toggle_password_visibility: {
+                    let vh_pw = view_handle.clone();
+                    Rc::new(move |nid, _w, cx| {
+                        vh_pw.update(cx, |this, cx| {
+                            if !this.revealed_passwords.remove(&nid) {
+                                this.revealed_passwords.insert(nid);
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
                 on_select_node: Rc::new(move |nid, window, cx| {
                     vh_sel.update(cx, |this, cx| {
                         this.context_menu = None;
@@ -475,6 +569,12 @@ impl Render for StudioView {
                         input: &edit.input,
                     }
                 }),
+                open_select_id: self.open_select_id.as_deref(),
+                open_date_picker: self
+                    .open_date_picker
+                    .as_ref()
+                    .map(|(id, y, m)| (id.as_str(), *y, *m)),
+                revealed_passwords: Some(&self.revealed_passwords),
             };
 
             canvas_view::render_canvas_tree(
@@ -1757,6 +1857,10 @@ impl Render for StudioView {
                     let mut stack = vec![&snap.tree];
                     let mut active = false;
                     while let Some(node) = stack.pop() {
+                        if node.kind == "spinner" {
+                            active = true;
+                            break;
+                        }
                         let props = self.client.effective_props(node);
                         if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
                             let triggered = props.contains_key("animate-on");

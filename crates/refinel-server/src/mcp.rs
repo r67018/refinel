@@ -251,6 +251,7 @@ pub fn is_known_tool(name: &str) -> bool {
                 | "get_component"
                 | "upsert_component"
                 | "remove_component"
+                | "list_assets"
                 | "apply_edits"
                 | "propose_variants"
                 | "verify"
@@ -333,7 +334,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "apply_edits",
-            "description": "Apply 1-50 document edits atomically in order in one commit. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state (pass shared:true for app-wide shared state), remove_state, upsert_action, remove_action, upsert_tick, remove_tick, rename_app. Node {id,kind,props?,condition?,for?,children?}; screen {name,params?,view,states?,functions?,actions?,ticks?}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Action statements use kind set, await, animate, navigate, replace, back, do, if, let, match, expr.",
+            "description": "Apply 1-50 document edits atomically in order in one commit. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_asset, remove_asset, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state (pass shared:true for app-wide shared state), remove_state, upsert_action, remove_action, upsert_tick, remove_tick, rename_app. Node {id,kind,props?,condition?,for?,children?}; screen {name,params?,view,states?,functions?,actions?,ticks?}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Action statements use kind set, await, animate, navigate, replace, back, do, if, let, match, expr.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -379,6 +380,11 @@ pub fn tool_definitions() -> Vec<Value> {
                 },
                 "required": ["variants"]
             }
+        }),
+        json!({
+            "name": "list_assets",
+            "description": "List declared image assets (with file existence, size, and usage counts) and image files found in the project's assets/ directory.",
+            "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
             "name": "list_components",
@@ -512,6 +518,7 @@ pub(crate) async fn execute_local_tool_with_undo_group(
             let topic = optional_string_arg(&arguments, "topic")?;
             language_reference_json(topic.as_deref())
         }
+        "list_assets" => Ok(session.list_assets().await),
         "list_components" => {
             let res = session.get_document().await;
             Ok(json!({
@@ -733,6 +740,8 @@ pub(crate) fn is_edit_tool(name: &str) -> bool {
             | "remove_token"
             | "upsert_style"
             | "remove_style"
+            | "upsert_asset"
+            | "remove_asset"
             | "upsert_record"
             | "remove_record"
             | "upsert_enum"
@@ -944,6 +953,21 @@ async fn parse_edit_tool_ops(
             let name = require_string_arg(arguments, "name")?;
             Ok(vec![RewriteOp::RemoveStyle { name }])
         }
+        "upsert_asset" => {
+            let name = require_string_arg(arguments, "name")?;
+            let path = require_string_arg(arguments, "path")?;
+            if let Some(source_path) = optional_string_arg(arguments, "source_path")? {
+                session
+                    .copy_file_into_assets(std::path::Path::new(&source_path), &path)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(vec![RewriteOp::UpsertAsset { name, path }])
+        }
+        "remove_asset" => {
+            let name = require_string_arg(arguments, "name")?;
+            Ok(vec![RewriteOp::RemoveAsset { name }])
+        }
         "upsert_record" => {
             let record: RecordSpec = serde_json::from_value(arguments.clone())
                 .map_err(|e| format!("invalid record: {e}"))?;
@@ -1101,11 +1125,13 @@ fn changed_nodes_for_ops(ops: &[RewriteOp]) -> Vec<String> {
             RewriteOp::SetNodePropLiteral { node_id, .. }
             | RewriteOp::SetNodePropToken { node_id, .. }
             | RewriteOp::SetNodePropIcon { node_id, .. }
+            | RewriteOp::SetNodePropAsset { node_id, .. }
             | RewriteOp::SetNodePropValue { node_id, .. }
             | RewriteOp::RemoveNodeProp { node_id, .. }
             | RewriteOp::SetNodeStatePropLiteral { node_id, .. }
             | RewriteOp::SetNodeStatePropToken { node_id, .. }
             | RewriteOp::SetNodeStatePropIcon { node_id, .. }
+            | RewriteOp::SetNodeStatePropAsset { node_id, .. }
             | RewriteOp::SetNodeStatePropValue { node_id, .. }
             | RewriteOp::RemoveNodeStateProp { node_id, .. }
             | RewriteOp::SetNodeStateCondition { node_id, .. }
@@ -1156,6 +1182,8 @@ fn changed_nodes_for_ops(ops: &[RewriteOp]) -> Vec<String> {
             | RewriteOp::RemoveToken { .. }
             | RewriteOp::UpsertStyle { .. }
             | RewriteOp::RemoveStyle { .. }
+            | RewriteOp::UpsertAsset { .. }
+            | RewriteOp::RemoveAsset { .. }
             | RewriteOp::UpsertRecord { .. }
             | RewriteOp::RemoveRecord { .. }
             | RewriteOp::UpsertEnum { .. }
@@ -1885,7 +1913,7 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
                     value: PropValueSpec::StateBind(s.trim().to_string()),
                 });
             }
-            if matches!(prop.as_str(), "on-tap" | "on-submit") {
+            if matches!(prop.as_str(), "on-tap" | "on-submit" | "on-change") {
                 return Ok(RewriteOp::SetNodePropValue {
                     node_id,
                     prop,
@@ -1895,7 +1923,13 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
                     },
                 });
             }
-            if s.starts_with(":icon/") || prop == "icon" {
+            if s.starts_with(":asset/") {
+                Ok(RewriteOp::SetNodePropAsset {
+                    node_id,
+                    prop,
+                    asset_ref: s.clone(),
+                })
+            } else if s.starts_with(":icon/") || prop == "icon" {
                 Ok(RewriteOp::SetNodePropIcon {
                     node_id,
                     prop,
@@ -1916,7 +1950,7 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
                     prop,
                     value: LiteralValue::Keyword(kw.to_string()),
                 })
-            } else if matches!(prop.as_str(), "weight" | "align" | "wrap")
+            } else if matches!(prop.as_str(), "weight" | "align" | "wrap" | "fit" | "orientation")
                 || (matches!(prop.as_str(), "width" | "height") && s.eq_ignore_ascii_case("fill"))
                 || (prop == "font"
                     && matches!(

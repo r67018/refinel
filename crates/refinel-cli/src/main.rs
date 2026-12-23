@@ -401,6 +401,35 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
                 println!("wrote {}", full_path.display());
             }
 
+            if let Some(root) = file.parent() {
+                for asset in &resolved.app.assets {
+                    if asset.path.starts_with("http://") || asset.path.starts_with("https://") {
+                        continue;
+                    }
+                    let rel_path = Path::new(&asset.path);
+                    if rel_path.is_absolute()
+                        || rel_path
+                            .components()
+                            .any(|c| matches!(c, Component::ParentDir))
+                    {
+                        continue;
+                    }
+                    let src = root.join(rel_path);
+                    if src.is_file() {
+                        let dst = out.join(rel_path);
+                        if let Some(parent) = dst.parent() {
+                            std::fs::create_dir_all(parent).map_err(|e| {
+                                format!("failed to create '{}': {e}", parent.display())
+                            })?;
+                        }
+                        std::fs::copy(&src, &dst).map_err(|e| {
+                            format!("failed to copy asset '{}': {e}", src.display())
+                        })?;
+                        println!("copied {}", dst.display());
+                    }
+                }
+            }
+
             if !bundle.permissions.is_empty() {
                 println!("permissions: {}", bundle.permissions.join(", "));
             }

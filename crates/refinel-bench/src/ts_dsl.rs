@@ -878,6 +878,10 @@ fn fmt_prop_expr_value(prop_kebab: &str, prop: &PropValueSpec) -> String {
             let clean = name.trim_start_matches(':').trim_start_matches("icon/");
             format!("icon.{}", to_camel_case(clean))
         }
+        PropValueSpec::AssetRef(name) => {
+            let clean = name.trim_start_matches(':').trim_start_matches("asset/");
+            format!("asset.{}", to_camel_case(clean))
+        }
         PropValueSpec::StateBind(name) => to_camel_case(name),
         PropValueSpec::ActionCall { name, args } => {
             let fn_name = to_camel_case(name);
@@ -1694,6 +1698,7 @@ impl Parser {
             imports: Vec::new(),
             components: Vec::new(),
             capabilities,
+            assets: Vec::new(),
             tokens,
             styles,
             records,

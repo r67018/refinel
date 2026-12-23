@@ -220,6 +220,16 @@ enum ActivePointerDrag {
         handle: usize,
         last_curve: CubicBezier,
     },
+    CanvasSlider {
+        state_name: String,
+        is_int: bool,
+        min: f64,
+        max: f64,
+        step: Option<f64>,
+        bounds: Bounds<Pixels>,
+        on_change: Option<(String, Vec<RuntimeValue>)>,
+        change_event_source: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -300,6 +310,9 @@ pub struct StudioView {
     hovered_canvas_node: Option<String>,
     hovered_spacing_handle: Option<SpacingHandleKind>,
     active_drag: Option<ActivePointerDrag>,
+    open_select_id: Option<String>,
+    open_date_picker: Option<(String, i32, u32)>,
+    revealed_passwords: std::collections::HashSet<String>,
     context_menu: Option<ContextMenuState>,
     last_frame_instant: Instant,
     animation_clock_start: Instant,
@@ -772,6 +785,9 @@ impl StudioView {
             hovered_canvas_node: None,
             hovered_spacing_handle: None,
             active_drag: None,
+            open_select_id: None,
+            open_date_picker: None,
+            revealed_passwords: std::collections::HashSet::new(),
             context_menu: None,
             last_frame_instant: Instant::now(),
             animation_clock_start: Instant::now(),

@@ -40,7 +40,7 @@ pub(super) fn render_literal_editor(
             card_inner_w,
             callbacks,
         ),
-        "bg" | "color" | "border-color" => render_literal_color_editor(
+        "bg" | "color" | "border-color" | "accent" => render_literal_color_editor(
             node,
             prop_name,
             effective,
@@ -53,6 +53,25 @@ pub(super) fn render_literal_editor(
             fonts,
             card_inner_w,
             inputs,
+            callbacks,
+        ),
+        "src" => render_src_editor(node, effective, tokens, theme, inputs, callbacks),
+        "fit" => render_keyword_pills(
+            node,
+            prop_name,
+            effective,
+            is_set_or_live,
+            &["cover", "contain", "fill"],
+            theme,
+            callbacks,
+        ),
+        "orientation" => render_keyword_pills(
+            node,
+            prop_name,
+            effective,
+            is_set_or_live,
+            &["horizontal", "vertical"],
+            theme,
             callbacks,
         ),
         "icon" => render_icon_editor(
@@ -122,22 +141,35 @@ pub(super) fn render_literal_editor(
             inputs,
             callbacks,
         ),
-        "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" => {
-            render_numeric_editor(
-                node,
-                prop_name,
-                effective,
-                is_set_or_live,
-                tokens,
-                None,
-                theme,
-                preview_is_dark,
-                fonts,
-                card_inner_w,
-                inputs,
-                callbacks,
-            )
-        }
+        "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" | "thickness"
+        | "rows" | "step" => render_numeric_editor(
+            node,
+            prop_name,
+            effective,
+            is_set_or_live,
+            tokens,
+            None,
+            theme,
+            preview_is_dark,
+            fonts,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        "min" | "max" if node.kind == "slider" => render_numeric_editor(
+            node,
+            prop_name,
+            effective,
+            is_set_or_live,
+            tokens,
+            None,
+            theme,
+            preview_is_dark,
+            fonts,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
         "align" if matches!(node.kind.as_str(), "vstack" | "hstack" | "zstack" | "box") => {
             render_align_editor(
                 node,
@@ -256,7 +288,12 @@ pub(super) fn render_literal_editor(
                     callbacks,
                 )
             }
-            ResolvedPropValue::Action { .. } | ResolvedPropValue::StateBind { .. } => {
+            ResolvedPropValue::Asset { .. } => {
+                render_src_editor(node, effective, tokens, theme, inputs, callbacks)
+            }
+            ResolvedPropValue::StringList { .. }
+            | ResolvedPropValue::Action { .. }
+            | ResolvedPropValue::StateBind { .. } => {
                 render_expression_editor(effective, theme, preview_is_dark, fonts)
             }
         },
@@ -1418,6 +1455,17 @@ pub(super) fn render_dynamic_value_preview(
         ResolvedPropValue::Icon { name } => {
             catalog_icon(name, 14.0, theme.text_primary).into_any_element()
         }
+        ResolvedPropValue::Asset { name, .. } => div()
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.text_primary)
+            .child(name.clone())
+            .into_any_element(),
+        ResolvedPropValue::StringList { values } => div()
+            .text_size(px(11.5))
+            .text_color(theme.text_primary)
+            .child(values.join(", "))
+            .into_any_element(),
     };
 
     Some(
@@ -1444,6 +1492,70 @@ pub(super) fn render_dynamic_value_preview(
             .child(value_el)
             .into_any_element(),
     )
+}
+
+pub(super) fn render_src_editor(
+    node: &RenderNode,
+    effective: &ResolvedPropValue,
+    tokens: &TokensSnapshot,
+    theme: &ResolvedTheme,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let active_asset = match effective {
+        ResolvedPropValue::Asset { name, .. } => Some(name.as_str()),
+        _ => None,
+    };
+    let mut col = div().flex().flex_col().gap(px(8.0)).w_full();
+    if !tokens.assets.is_empty() {
+        let mut strip = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
+        let edit_id = editable_node_id(node).to_string();
+        for asset in &tokens.assets {
+            let selected = active_asset == Some(asset.name.as_str());
+            let on_commit = Rc::clone(&callbacks.on_commit_ops);
+            let nid = edit_id.clone();
+            let aname = asset.name.clone();
+            let pill = div()
+                .id(SharedString::from(format!("asset_pick:{}:{}", node.id, asset.name)))
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(7.0))
+                .bg(if selected {
+                    theme.accent
+                } else {
+                    theme.recessed_fill
+                })
+                .text_size(px(11.5))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if selected {
+                    gpui::white()
+                } else {
+                    theme.text_primary
+                })
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_commit(
+                        vec![RewriteOp::SetNodePropAsset {
+                            node_id: nid.clone(),
+                            prop: "src".to_string(),
+                            asset_ref: format!(":asset/{aname}"),
+                        }],
+                        window,
+                        cx,
+                    );
+                })
+                .child(asset.name.clone());
+            strip = strip.child(pill);
+        }
+        col = col.child(strip);
+    }
+    col = col.child(render_literal_string_editor(&node.id, "src", theme, inputs));
+    col.into_any_element()
 }
 
 pub(super) fn render_literal_string_editor(

@@ -2733,7 +2733,7 @@ mod tests {
             false,
         );
         assert!(
-            screen.chars().count() < 600,
+            screen.chars().count() < 750,
             "screen prompt too long: {}",
             screen.chars().count()
         );

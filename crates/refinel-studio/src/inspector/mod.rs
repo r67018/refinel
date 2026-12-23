@@ -51,16 +51,18 @@ pub enum EditPane {
     Element,
     Style,
     Theme,
+    Assets,
 }
 
 impl EditPane {
-    pub const ALL: [Self; 3] = [Self::Element, Self::Style, Self::Theme];
+    pub const ALL: [Self; 4] = [Self::Element, Self::Style, Self::Theme, Self::Assets];
 
     pub fn index(self) -> usize {
         match self {
             Self::Element => 0,
             Self::Style => 1,
             Self::Theme => 2,
+            Self::Assets => 3,
         }
     }
 
@@ -68,7 +70,8 @@ impl EditPane {
         match idx {
             0 => Self::Element,
             1 => Self::Style,
-            _ => Self::Theme,
+            2 => Self::Theme,
+            _ => Self::Assets,
         }
     }
 
@@ -77,6 +80,7 @@ impl EditPane {
             Self::Element => "要素",
             Self::Style => "スタイル",
             Self::Theme => "テーマ",
+            Self::Assets => "アセット",
         }
     }
 
@@ -85,6 +89,7 @@ impl EditPane {
             "element" | "node" | "要素" | "個別編集" => Some(Self::Element),
             "style" | "styles" | "スタイル" => Some(Self::Style),
             "theme" | "tokens" | "テーマ" => Some(Self::Theme),
+            "assets" | "asset" | "アセット" => Some(Self::Assets),
             _ => None,
         }
     }
@@ -338,8 +343,10 @@ impl InspectorCategory {
 
     pub fn for_kind(kind: &str) -> &'static [Self] {
         match kind {
-            "text" | "button" | "text-field" => &Self::ALL,
-            "vstack" | "hstack" | "zstack" | "box" => &[Self::Appearance, Self::Layout, Self::Motion],
+            "text" | "button" | "text-field" | "text-area" | "password-field" | "toggle"
+            | "checkbox" | "select" | "date-picker" => &Self::ALL,
+            "vstack" | "hstack" | "zstack" | "box" | "image" | "slider" | "spinner"
+            | "divider" => &[Self::Appearance, Self::Layout, Self::Motion],
             _ => &[],
         }
     }
@@ -355,13 +362,18 @@ impl InspectorCategory {
 
     pub fn for_prop(kind: &str, prop_name: &str) -> Self {
         match prop_name {
-            "color" | "bg" | "border-color" | "radius" | "shadow" | "border" => Self::Appearance,
+            "color" | "bg" | "border-color" | "accent" | "radius" | "shadow" | "border"
+            | "src" | "alt" | "fit" | "orientation" | "thickness" | "min" | "max" | "step"
+            | "disabled" => Self::Appearance,
             "width" | "height" | "padding" | "margin" | "gap" | "offset-x" | "offset-y"
-            | "clip" => Self::Layout,
+            | "clip" | "rows" => Self::Layout,
             "animate" | "animate-on" | "duration" | "delay" | "loop" | "easing"
             | "keyframes" => Self::Motion,
             "align" => {
-                if matches!(kind, "text" | "text-field") {
+                if matches!(
+                    kind,
+                    "text" | "text-field" | "text-area" | "password-field" | "select"
+                ) {
                     Self::Text
                 } else {
                     Self::Layout
@@ -816,6 +828,14 @@ pub fn render_inspector(
                 inputs,
                 callbacks,
             ),
+            EditPane::Assets => render_assets_editor(
+                &snapshot.tokens,
+                theme,
+                fonts,
+                card_outer_w,
+                inputs,
+                callbacks,
+            ),
             EditPane::Element => unreachable!(),
         };
         let cards_inner = div()
@@ -1219,6 +1239,7 @@ fn render_top_pane_header(
         EditPane::Element.label(),
         EditPane::Style.label(),
         EditPane::Theme.label(),
+        EditPane::Assets.label(),
     ];
     let on_pane = Rc::clone(&callbacks.on_select_edit_pane);
     let seg_width = (card_outer_w - 34.0).max(120.0);
@@ -2614,7 +2635,7 @@ fn render_property_card(
                         ..
                     },
                 ..
-            }) if category == "style" => render_literal_editor(
+            }) if matches!(category.as_str(), "style" | "asset") => render_literal_editor(
                 node,
                 &slot.name,
                 &effective,

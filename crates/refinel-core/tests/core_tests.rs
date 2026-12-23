@@ -7235,3 +7235,156 @@ fn verify_rejects_invalid_navigation_and_shared_state_conflicts() {
     assert!(!rep.valid);
     assert!(rep.diagnostics.iter().any(|d| d.code == "duplicate_state"));
 }
+
+#[tokio::test]
+async fn new_ui_components_and_assets_parse_verify_run_rewrite_and_roundtrip() {
+    let source = r##"
+(app FormShowcase
+  (assets
+    (image :hero "assets/hero.png")
+    (image :avatar "assets/avatar.webp"))
+
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#F8FAFC" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :muted :light "#94A3B8" :dark "#64748B")
+    (space :md 16)
+    (radius :md 10))
+
+  (screen Home
+    (state enabled :bool true)
+    (state agreed :bool false)
+    (state volume :float 45.0)
+    (state role :string "Designer")
+    (state due :string "2026-12-23")
+    (state bio :string "Hello\nRefinel")
+    (state secret :string "s3cr3t")
+    (state changed_count :int 0)
+
+    (action mark-changed []
+      (set! changed_count (+ changed_count 1)))
+
+    (view
+      (vstack :id "root" :gap :space/md :padding :space/md :bg :color/bg
+        (image :id "hero_img" :src :asset/hero :alt "Hero banner" :fit :cover :width 320 :height 160 :radius :radius/md)
+        (toggle :id "enable_toggle" :label "Notifications" :bind enabled :accent :color/accent :on-change (call mark-changed))
+        (checkbox :id "agree_cb" :label "Accept terms" :bind agreed :accent :color/accent :on-change (call mark-changed))
+        (slider :id "vol_slider" :bind volume :min 0 :max 100 :step 5 :accent :color/accent :on-change (call mark-changed))
+        (select :id "role_select" :bind role :options ["Designer" "Engineer" "PM"] :placeholder "Select role" :on-change (call mark-changed))
+        (date-picker :id "due_picker" :bind due :min "2026-01-01" :max "2026-12-31" :placeholder "Pick a date" :on-change (call mark-changed))
+        (text-area :id "bio_area" :bind bio :placeholder "Write a bio" :rows 4 :bg :color/surface :radius :radius/md)
+        (password-field :id "pass_input" :bind secret :placeholder "Password" :on-submit (call mark-changed) :bg :color/surface :radius :radius/md)
+        (spinner :id "busy_spinner" :size 24 :color :color/accent)
+        (divider :id "sep_line" :orientation :horizontal :thickness 1 :color :color/muted)))))
+"##;
+
+    let report = verify_source(source);
+    assert!(
+        report.valid,
+        "expected valid app, diagnostics: {:?}",
+        report.diagnostics
+    );
+
+    let app = parse_app(source).expect("parse app");
+    assert_eq!(app.assets.len(), 2);
+    assert_eq!(app.assets[0].name, "hero");
+    assert_eq!(app.assets[0].path, "assets/hero.png");
+
+    // Roundtrip through structured DocumentSpec and printer
+    let doc = refinel_core::document::DocumentSpec::from_app(&app);
+    assert_eq!(doc.assets.len(), 2);
+    let printed = refinel_core::printer::render_document(&doc).expect("render document");
+    let rep_printed = verify_source(&printed);
+    assert!(
+        rep_printed.valid,
+        "printed document should verify cleanly: {:?}\n{}",
+        rep_printed.diagnostics, printed
+    );
+
+    // Runtime evaluation and typed state bindings
+    let mut rt = Runtime::new(app).expect("runtime init");
+    let snap = rt.snapshot();
+    assert_eq!(snap.tokens.assets.len(), 2);
+    assert_eq!(snap.tokens.usage_counts.get(":asset/hero"), Some(&1));
+
+    let hero = snap.tree.find_by_id("hero_img").expect("hero_img");
+    assert!(hero.props.iter().any(|p| p.name == "src"
+        && matches!(
+            &p.value,
+            ResolvedPropValue::Asset { name, path } if name == "hero" && path == "assets/hero.png"
+        )));
+
+    let sel = snap.tree.find_by_id("role_select").expect("role_select");
+    assert!(sel.props.iter().any(|p| p.name == "options"
+        && matches!(
+            &p.value,
+            ResolvedPropValue::StringList { values } if values == &vec!["Designer", "Engineer", "PM"]
+        )));
+
+    let toggle = snap.tree.find_by_id("enable_toggle").expect("enable_toggle");
+    assert!(toggle.props.iter().any(|p| p.name == "bind"
+        && matches!(
+            &p.value,
+            ResolvedPropValue::StateBind { state_name, value } if state_name == "enabled" && value == "true"
+        )));
+
+    let diff = rt
+        .set_state("enabled", RuntimeValue::Bool(false))
+        .expect("set bool state");
+    assert_eq!(diff.state_changes.get("enabled"), Some(&RuntimeValue::Bool(false)));
+
+    let diff = rt
+        .set_state("volume", RuntimeValue::Float(75.0))
+        .expect("set float state");
+    assert_eq!(diff.state_changes.get("volume"), Some(&RuntimeValue::Float(75.0)));
+
+    // Asset rewrite ops: upsert, switch node src, remove unused asset
+    let (after_upsert, app2) = apply_and_verify(
+        source,
+        &[
+            RewriteOp::UpsertAsset {
+                name: "banner".to_string(),
+                path: "assets/banner.jpg".to_string(),
+            },
+            RewriteOp::SetNodePropAsset {
+                node_id: "hero_img".to_string(),
+                prop: "src".to_string(),
+                asset_ref: ":asset/banner".to_string(),
+            },
+            RewriteOp::RemoveAsset {
+                name: "avatar".to_string(),
+            },
+        ],
+    )
+    .expect("asset rewrites");
+    assert!(after_upsert.contains("(image :banner \"assets/banner.jpg\")"));
+    assert!(after_upsert.contains(":src :asset/banner"));
+    assert!(!after_upsert.contains(":avatar"));
+    assert_eq!(app2.assets.len(), 2);
+
+    // Negative checks: wrong bind types, unknown asset, bad date, slider min >= max
+    let invalid_source = r#"
+(app BadApp
+  (assets
+    (image :bad "../escape.png"))
+  (screen Home
+    (state flag :bool false)
+    (state count :int 0)
+    (state name :string "")
+    (view
+      (vstack :id "root"
+        (image :id "img1" :src :asset/missing)
+        (toggle :id "t1" :bind name)
+        (slider :id "s1" :bind flag :min 100 :max 10)
+        (date-picker :id "d1" :bind name :min "2026-02-30")))))
+"#;
+    let bad = verify_source(invalid_source);
+    assert!(!bad.valid);
+    let codes: Vec<&str> = bad.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"invalid_asset_path"), "codes: {codes:?}");
+    assert!(codes.contains(&"unknown_asset_ref"), "codes: {codes:?}");
+    assert!(codes.contains(&"type_mismatch"), "codes: {codes:?}");
+    assert!(codes.contains(&"invalid_prop_value"), "codes: {codes:?}");
+}

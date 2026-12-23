@@ -5,9 +5,9 @@
 //! rendered to canonical S-expressions by the printer module.
 
 use crate::ast::{
-    ActionDecl, App, ComponentDecl, ComponentParamKind, EnumDecl, Expr, FnDecl, Pattern,
-    PayloadPattern, PropValue, RecordDecl, Screen, StateDecl, Stmt, StyleDef, TickDecl, Tokens,
-    ValueType, ViewNode, ViewStateOverride,
+    ActionDecl, App, AssetDecl, ComponentDecl, ComponentParamKind, EnumDecl, Expr, FnDecl,
+    Pattern, PayloadPattern, PropValue, RecordDecl, Screen, StateDecl, Stmt, StyleDef, TickDecl,
+    Tokens, ValueType, ViewNode, ViewStateOverride,
 };
 use crate::sexpr::format_number;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1469,6 +1469,7 @@ pub enum PropValueSpec {
     },
     StyleRef(String),
     IconRef(String),
+    AssetRef(String),
     ActionCall {
         name: String,
         args: Vec<ExprSpec>,
@@ -1495,6 +1496,7 @@ impl PropValueSpec {
             },
             PropValue::StyleRef { name, .. } => PropValueSpec::StyleRef(name.clone()),
             PropValue::IconRef { name, .. } => PropValueSpec::IconRef(name.clone()),
+            PropValue::AssetRef { name, .. } => PropValueSpec::AssetRef(name.clone()),
             PropValue::ActionCall { name, args } => PropValueSpec::ActionCall {
                 name: name.clone(),
                 args: args.iter().map(ExprSpec::from_ast).collect(),
@@ -1543,6 +1545,10 @@ impl PropValueSpec {
             PropValueSpec::IconRef(name) => {
                 let name = name.trim_start_matches(':').trim_start_matches("icon/");
                 Value::String(format!(":icon/{name}"))
+            }
+            PropValueSpec::AssetRef(name) => {
+                let name = name.trim_start_matches(':').trim_start_matches("asset/");
+                Value::String(format!(":asset/{name}"))
             }
             PropValueSpec::ActionCall { name, args } => {
                 let mut map = Map::new();
@@ -1593,6 +1599,9 @@ impl PropValueSpec {
                             }
                             "icon" if !name.is_empty() => {
                                 return Ok(PropValueSpec::IconRef(name.to_string()));
+                            }
+                            "asset" if !name.is_empty() => {
+                                return Ok(PropValueSpec::AssetRef(name.to_string()));
                             }
                             "style" if !name.is_empty() => {
                                 return Ok(PropValueSpec::StyleRef(
@@ -2127,6 +2136,21 @@ impl ComponentSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetSpec {
+    pub name: String,
+    pub path: String,
+}
+
+impl AssetSpec {
+    pub fn from_ast(decl: &AssetDecl) -> Self {
+        AssetSpec {
+            name: decl.name.clone(),
+            path: decl.path.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DocumentSpec {
     #[serde(rename = "app")]
@@ -2137,6 +2161,8 @@ pub struct DocumentSpec {
     pub components: Vec<ComponentSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<AssetSpec>,
     #[serde(default, skip_serializing_if = "TokensSpec::is_empty")]
     pub tokens: TokensSpec,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2159,6 +2185,7 @@ impl DocumentSpec {
             imports: Vec::new(),
             components: Vec::new(),
             capabilities: app.capabilities.iter().map(|c| c.name.clone()).collect(),
+            assets: app.assets.iter().map(AssetSpec::from_ast).collect(),
             tokens: TokensSpec::from_ast(&app.tokens),
             styles: app.styles.iter().map(StyleSpec::from_ast).collect(),
             records: app

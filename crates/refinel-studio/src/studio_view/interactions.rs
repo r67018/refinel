@@ -24,6 +24,7 @@ impl StudioView {
             align: TextHorizontalAlign::Leading,
             masked: false,
             multiline: true,
+            enter_inserts_newline: false,
             max_lines: 5,
             line_height: None,
             intrinsic_content_width: None,
@@ -69,6 +70,7 @@ impl StudioView {
             align: TextHorizontalAlign::Leading,
             masked: false,
             multiline: false,
+            enter_inserts_newline: false,
             max_lines: 1,
             line_height: None,
             intrinsic_content_width: None,
@@ -145,7 +147,10 @@ impl StudioView {
             }
         }
 
-        for spec in specs {
+        for mut spec in specs {
+            if spec.is_password {
+                spec.style.masked = !self.revealed_passwords.contains(&spec.node_id);
+            }
             let key = spec.key;
             let variant_id = key
                 .strip_prefix("tf:variant:")
@@ -288,6 +293,7 @@ impl StudioView {
                 },
                 masked: false,
                 multiline: spec.multiline,
+                enter_inserts_newline: false,
                 max_lines: spec.max_lines,
                 line_height: None,
                 intrinsic_content_width: None,
@@ -462,6 +468,10 @@ impl StudioView {
         }
         let (lo, hi) = match prop {
             "size" => (1.0, 240.0),
+            "thickness" => (0.5, 32.0),
+            "rows" => (1.0, 24.0),
+            "step" => (0.01, 1000.0),
+            "min" | "max" => (-100000.0, 100000.0),
             "duration" => (50.0, 5000.0),
             "delay" => (0.0, 3000.0),
             "shadow" => (0.0, 100.0),
@@ -606,6 +616,20 @@ impl StudioView {
         match ev {
             TextInputEvent::Changed(val) => {
                 self.inspector_drafts.insert(key.to_string(), val.clone());
+                if let Some(asset_name) = key.strip_prefix("asset_path:") {
+                    if refinel_core::validate_asset_path(val.trim()).is_ok() {
+                        self.client.schedule_debounced_commit(
+                            key,
+                            350,
+                            vec![RewriteOp::UpsertAsset {
+                                name: asset_name.to_string(),
+                                path: val.trim().to_string(),
+                            }],
+                        );
+                    }
+                    cx.notify();
+                    return;
+                }
                 if let Some(rest) = key.strip_prefix("str:")
                     && let Some((nid, prop)) = rest.rsplit_once(':')
                 {
@@ -1269,6 +1293,40 @@ impl StudioView {
                     cx.notify();
                     return;
                 }
+                ActivePointerDrag::CanvasSlider {
+                    state_name,
+                    is_int,
+                    min,
+                    max,
+                    step,
+                    bounds,
+                    on_change,
+                    change_event_source,
+                } => {
+                    self.apply_canvas_slider_value(
+                        &state_name,
+                        is_int,
+                        min,
+                        max,
+                        step,
+                        bounds,
+                        event.position.x,
+                        &on_change,
+                        change_event_source.as_deref(),
+                    );
+                    self.active_drag = Some(ActivePointerDrag::CanvasSlider {
+                        state_name,
+                        is_int,
+                        min,
+                        max,
+                        step,
+                        bounds,
+                        on_change,
+                        change_event_source,
+                    });
+                    cx.notify();
+                    return;
+                }
             }
         }
 
@@ -1379,8 +1437,64 @@ impl StudioView {
                 }]);
                 self.backend.send(ClientMessage::SetDragLock { active: false });
             }
+            ActivePointerDrag::CanvasSlider { .. } => {}
         }
         cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_canvas_slider_value(
+        &mut self,
+        state_name: &str,
+        is_int: bool,
+        min: f64,
+        max: f64,
+        step: Option<f64>,
+        bounds: Bounds<Pixels>,
+        pointer_x: Pixels,
+        on_change: &Option<(String, Vec<RuntimeValue>)>,
+        change_event_source: Option<&str>,
+    ) {
+        let knob_r = 8.0_f64;
+        let track_x0 = f32::from(bounds.origin.x) as f64 + knob_r;
+        let track_w = (f32::from(bounds.size.width) as f64 - knob_r * 2.0).max(1.0);
+        let frac = ((f32::from(pointer_x) as f64 - track_x0) / track_w).clamp(0.0, 1.0);
+        let mut val = min + (max - min) * frac;
+        if let Some(st) = step
+            && st > 0.0
+        {
+            val = min + ((val - min) / st).round() * st;
+        }
+        val = val.clamp(min, max);
+        let next_rv = if is_int {
+            RuntimeValue::Int(val.round() as i64)
+        } else {
+            RuntimeValue::Float((val * 100.0).round() / 100.0)
+        };
+        let unchanged = self
+            .client
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.state.get(state_name))
+            .is_some_and(|cur| *cur == next_rv);
+        if !unchanged {
+            self.backend.send(ClientMessage::SetState {
+                name: state_name.to_string(),
+                value: next_rv,
+            });
+            if let Some((action, args)) = on_change {
+                self.backend.send(ClientMessage::InvokeAction {
+                    action: action.clone(),
+                    args: args.clone(),
+                });
+            }
+            if let Some(source_id) = change_event_source {
+                self.backend.send(ClientMessage::InvokeEvent {
+                    event: "change".to_string(),
+                    source_id: source_id.to_string(),
+                });
+            }
+        }
     }
 
     pub(super) fn is_ui_test_active(&self) -> bool {

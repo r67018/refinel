@@ -263,10 +263,30 @@ struct EditOverlayPrepaint {
     drag_badge: Option<PreparedPill>,
 }
 
+#[derive(Debug, Clone)]
+pub struct CanvasSliderDragStart {
+    pub state_name: String,
+    pub is_int: bool,
+    pub min: f64,
+    pub max: f64,
+    pub step: Option<f64>,
+    pub bounds: Bounds<Pixels>,
+    pub pointer_x: Pixels,
+    pub on_change: Option<(String, Vec<RuntimeValue>)>,
+    pub change_event_source: Option<String>,
+}
+
 /// Callbacks wired from `StudioView` into the canvas tree renderer.
 pub struct CanvasCallbacks {
     pub on_invoke_action: Rc<dyn Fn(String, Vec<RuntimeValue>, &mut Window, &mut gpui::App)>,
     pub on_invoke_event: Rc<dyn Fn(String, String, &mut Window, &mut gpui::App)>,
+    pub on_set_state: Rc<dyn Fn(String, RuntimeValue, &mut Window, &mut gpui::App)>,
+    pub on_start_canvas_slider_drag:
+        Rc<dyn Fn(CanvasSliderDragStart, &mut Window, &mut gpui::App)>,
+    pub on_toggle_select: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_toggle_date_picker: Rc<dyn Fn(String, i32, u32, &mut Window, &mut gpui::App)>,
+    pub on_navigate_date_picker: Rc<dyn Fn(i32, u32, &mut Window, &mut gpui::App)>,
+    pub on_toggle_password_visibility: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_select_node: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_edit_text_node: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_right_click_node: Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut gpui::App)>,
@@ -296,6 +316,9 @@ pub struct CanvasRenderOptions<'a> {
     pub animation_starts: Option<&'a HashMap<String, f64>>,
     /// Active on-canvas text editor rendered in place of the matching text/button content.
     pub inline_text_edit: Option<InlineTextEditRender<'a>>,
+    pub open_select_id: Option<&'a str>,
+    pub open_date_picker: Option<(&'a str, i32, u32)>,
+    pub revealed_passwords: Option<&'a std::collections::HashSet<String>>,
 }
 
 impl<'a> CanvasRenderOptions<'a> {
@@ -350,7 +373,7 @@ fn resolve_motion_and_offset(
     })
 }
 
-fn apply_motion_and_offset(
+pub(crate) fn apply_motion_and_offset(
     mut d: gpui::Stateful<gpui::Div>,
     node: &RenderNode,
     props: &HashMap<String, ResolvedPropValue>,
@@ -2422,12 +2445,33 @@ fn render_node(
             d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
-        other => div()
-            .id(elem_id)
-            .text_size(px(12.0))
-            .text_color(theme.text_secondary)
-            .child(other.to_string())
-            .into_any_element(),
+        other => {
+            if let Some(el) = crate::canvas_controls::render_extended_node(
+                node,
+                elem_id.clone(),
+                &props,
+                radius,
+                is_root,
+                parent_is_hstack,
+                client,
+                theme,
+                fonts,
+                text_inputs,
+                opts,
+                callbacks,
+                is_edit_mode,
+                bounds_tracker.into_any_element(),
+                wrap_interactive,
+            ) {
+                return el;
+            }
+            div()
+                .id(elem_id)
+                .text_size(px(12.0))
+                .text_color(theme.text_secondary)
+                .child(other.to_string())
+                .into_any_element()
+        }
     }
 }
 
@@ -2457,15 +2501,25 @@ pub fn collect_text_field_specs(
         return;
     }
 
-    if node.kind == "text-field" {
+    if matches!(
+        node.kind.as_str(),
+        "text-field" | "text-area" | "password-field"
+    ) {
+        let is_area = node.kind == "text-area";
+        let is_password = node.kind == "password-field";
         let props = node_props(node, client, apply_live_overrides);
         let placeholder = string_val(props.get("placeholder")).unwrap_or_default();
         let bound = state_bind_val(props.get("bind"));
-        let on_submit = action_val(props.get("on-submit"))
-            .map(|(name, args)| (name.to_string(), args.to_vec()));
+        let on_submit = if is_area {
+            None
+        } else {
+            action_val(props.get("on-submit"))
+                .map(|(name, args)| (name.to_string(), args.to_vec()))
+        };
         let size_pt = number_val(props.get("size"))
-            .unwrap_or(16.0)
+            .unwrap_or(if is_area { 15.0 } else { 16.0 })
             .clamp(6.0, 240.0);
+        let rows = number_val(props.get("rows")).unwrap_or(4.0).clamp(1.0, 24.0) as usize;
         let weight =
             RefinelWeight::from_keyword(keyword_val(props.get("weight")), RefinelWeight::Regular);
         let family = fonts.resolve(props.get("font"));
@@ -2491,6 +2545,8 @@ pub fn collect_text_field_specs(
             .then(|| default_text_field_content_width(&placeholder, size_pt, pad_x));
         out.push(TextFieldSyncSpec {
             key: format!("tf:{scope_id}:{}", node.id),
+            node_id: node.id.clone(),
+            is_password,
             source_id: node
                 .source_id
                 .clone()
@@ -2512,9 +2568,10 @@ pub fn collect_text_field_specs(
                 pad_x,
                 pad_y,
                 align,
-                masked: false,
-                multiline: false,
-                max_lines: 1,
+                masked: is_password,
+                multiline: is_area,
+                enter_inserts_newline: is_area,
+                max_lines: if is_area { rows } else { 1 },
                 line_height: None,
                 intrinsic_content_width,
             },
@@ -2536,6 +2593,8 @@ pub fn collect_text_field_specs(
 
 pub struct TextFieldSyncSpec {
     pub key: String,
+    pub node_id: String,
+    pub is_password: bool,
     pub source_id: String,
     pub state_name: Option<String>,
     pub on_submit: Option<(String, Vec<RuntimeValue>)>,
@@ -2566,12 +2625,12 @@ pub(crate) fn default_text_field_content_width(placeholder: &str, size_pt: f32, 
     (ideal_total - pad_x * 2.0).max(96.0)
 }
 
-struct IntrinsicWidthSpacer {
+pub(crate) struct IntrinsicWidthSpacer {
     ideal_width: f32,
 }
 
 impl IntrinsicWidthSpacer {
-    fn new(ideal_width: f32) -> Self {
+    pub(crate) fn new(ideal_width: f32) -> Self {
         Self { ideal_width }
     }
 }
@@ -2732,7 +2791,7 @@ fn apply_size_and_bg(
     apply_element_shadow(d, props)
 }
 
-fn apply_element_shadow(
+pub(crate) fn apply_element_shadow(
     mut d: gpui::Stateful<gpui::Div>,
     props: &HashMap<String, ResolvedPropValue>,
 ) -> gpui::Stateful<gpui::Div> {
@@ -2755,7 +2814,7 @@ fn apply_element_shadow(
     d
 }
 
-fn apply_border(
+pub(crate) fn apply_border(
     mut d: gpui::Stateful<gpui::Div>,
     props: &HashMap<String, ResolvedPropValue>,
     theme: &ResolvedTheme,
@@ -2945,6 +3004,8 @@ pub fn string_val(val: Option<&ResolvedPropValue>) -> Option<String> {
         ResolvedPropValue::Keyword { value } => Some(value.clone()),
         ResolvedPropValue::StateBind { value, .. } => Some(value.clone()),
         ResolvedPropValue::Icon { name } => Some(format!(":icon/{name}")),
+        ResolvedPropValue::Asset { name, .. } => Some(format!(":asset/{name}")),
+        ResolvedPropValue::StringList { values } => Some(values.join(", ")),
         ResolvedPropValue::Color { .. } | ResolvedPropValue::Action { .. } => None,
     }
 }
@@ -3112,6 +3173,7 @@ pub fn inline_text_edit_style(
         align,
         masked: false,
         multiline: false,
+        enter_inserts_newline: false,
         max_lines: 1,
         line_height: Some(line_height),
         intrinsic_content_width: None,

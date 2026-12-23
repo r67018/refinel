@@ -110,12 +110,38 @@ pub struct ImportDecl {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetKind {
+    Image,
+}
+
+impl AssetKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AssetKind::Image => "image",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssetDecl {
+    pub kind: AssetKind,
+    pub name: String,
+    pub name_span: Span,
+    pub path: String,
+    pub path_span: Span,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct App {
     pub name: String,
     pub name_span: Span,
     pub imports: Vec<ImportDecl>,
     pub capabilities: Vec<CapabilityDecl>,
+    pub assets: Vec<AssetDecl>,
+    pub assets_span: Option<Span>,
     pub tokens: Tokens,
     pub styles: Vec<StyleDef>,
     pub records: Vec<RecordDecl>,
@@ -140,6 +166,10 @@ impl App {
 
     pub fn find_screen(&self, name: &str) -> Option<&Screen> {
         self.screens.iter().find(|s| s.name == name)
+    }
+
+    pub fn find_asset(&self, name: &str) -> Option<&AssetDecl> {
+        self.assets.iter().find(|a| a.name == name)
     }
 
     /// Returns a clone of the app where every node (and each of its component state
@@ -1122,6 +1152,16 @@ pub enum ViewKind {
     Text,
     Button,
     TextField,
+    TextArea,
+    PasswordField,
+    Image,
+    Toggle,
+    Checkbox,
+    Slider,
+    Select,
+    DatePicker,
+    Spinner,
+    Divider,
     If,
     For,
 }
@@ -1261,7 +1301,7 @@ impl TextWrap {
 }
 
 impl ViewKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 19] = [
         Self::VStack,
         Self::HStack,
         Self::ZStack,
@@ -1269,6 +1309,16 @@ impl ViewKind {
         Self::Text,
         Self::Button,
         Self::TextField,
+        Self::TextArea,
+        Self::PasswordField,
+        Self::Image,
+        Self::Toggle,
+        Self::Checkbox,
+        Self::Slider,
+        Self::Select,
+        Self::DatePicker,
+        Self::Spinner,
+        Self::Divider,
         Self::If,
         Self::For,
     ];
@@ -1282,6 +1332,16 @@ impl ViewKind {
             ViewKind::Text => "text",
             ViewKind::Button => "button",
             ViewKind::TextField => "text-field",
+            ViewKind::TextArea => "text-area",
+            ViewKind::PasswordField => "password-field",
+            ViewKind::Image => "image",
+            ViewKind::Toggle => "toggle",
+            ViewKind::Checkbox => "checkbox",
+            ViewKind::Slider => "slider",
+            ViewKind::Select => "select",
+            ViewKind::DatePicker => "date-picker",
+            ViewKind::Spinner => "spinner",
+            ViewKind::Divider => "divider",
             ViewKind::If => "if",
             ViewKind::For => "for",
         }
@@ -1296,6 +1356,16 @@ impl ViewKind {
             "text" => Some(ViewKind::Text),
             "button" => Some(ViewKind::Button),
             "text-field" => Some(ViewKind::TextField),
+            "text-area" => Some(ViewKind::TextArea),
+            "password-field" => Some(ViewKind::PasswordField),
+            "image" => Some(ViewKind::Image),
+            "toggle" => Some(ViewKind::Toggle),
+            "checkbox" => Some(ViewKind::Checkbox),
+            "slider" => Some(ViewKind::Slider),
+            "select" => Some(ViewKind::Select),
+            "date-picker" => Some(ViewKind::DatePicker),
+            "spinner" => Some(ViewKind::Spinner),
+            "divider" => Some(ViewKind::Divider),
             "if" => Some(ViewKind::If),
             "for" => Some(ViewKind::For),
             _ => None,
@@ -1364,6 +1434,10 @@ pub enum PropValue {
         raw: String,
     },
     IconRef {
+        name: String,
+        raw: String,
+    },
+    AssetRef {
         name: String,
         raw: String,
     },
@@ -1667,6 +1741,8 @@ pub(crate) fn parse_app_from_sexpr_with_components(
     let name_span = items[1].span;
 
     let mut capabilities = Vec::new();
+    let mut assets = Vec::new();
+    let mut assets_span = None;
     let mut tokens = Tokens::default();
     let mut styles = Vec::new();
     let mut records = Vec::new();
@@ -1693,6 +1769,10 @@ pub(crate) fn parse_app_from_sexpr_with_components(
                 for cap_expr in &sec_items[1..] {
                     capabilities.push(parse_capability(source, cap_expr)?);
                 }
+            }
+            "assets" => {
+                assets_span = Some(section.span);
+                assets.extend(parse_assets(source, section)?);
             }
             "tokens" => {
                 tokens = parse_tokens(source, section)?;
@@ -1761,6 +1841,8 @@ pub(crate) fn parse_app_from_sexpr_with_components(
         name_span,
         imports,
         capabilities,
+        assets,
+        assets_span,
         tokens,
         styles,
         records,
@@ -2014,6 +2096,71 @@ fn parse_tokens(source: &str, expr: &SExpr) -> Result<Tokens, ParseError> {
     }
 
     Ok(tokens)
+}
+
+fn parse_assets(source: &str, expr: &SExpr) -> Result<Vec<AssetDecl>, ParseError> {
+    let items = expr.as_list().unwrap();
+    let mut assets = Vec::new();
+    for entry in &items[1..] {
+        let e_items = entry.as_list().ok_or_else(|| {
+            ParseError::ast(
+                source,
+                "asset definition must be (image :<name> \"<path>\")",
+                entry.span,
+            )
+        })?;
+        let head = e_items
+            .first()
+            .and_then(SExpr::as_symbol)
+            .ok_or_else(|| ParseError::ast(source, "expected asset kind (image)", entry.span))?;
+        let kind = match head {
+            "image" => AssetKind::Image,
+            other => {
+                return Err(ParseError::ast(
+                    source,
+                    format!("unknown asset kind '{other}' (expected 'image')"),
+                    e_items[0].span,
+                ));
+            }
+        };
+        if e_items.len() != 3 {
+            return Err(ParseError::ast(
+                source,
+                "image asset definition must be (image :<name> \"<path>\")",
+                entry.span,
+            ));
+        }
+        let name = e_items[1]
+            .as_keyword()
+            .ok_or_else(|| {
+                ParseError::ast(
+                    source,
+                    "asset name must be a keyword like :hero",
+                    e_items[1].span,
+                )
+            })?
+            .trim_start_matches("asset/")
+            .to_string();
+        let path = e_items[2]
+            .as_str()
+            .ok_or_else(|| {
+                ParseError::ast(
+                    source,
+                    "asset path must be a string literal",
+                    e_items[2].span,
+                )
+            })?
+            .to_string();
+        assets.push(AssetDecl {
+            kind,
+            name,
+            name_span: e_items[1].span,
+            path,
+            path_span: e_items[2].span,
+            span: entry.span,
+        });
+    }
+    Ok(assets)
 }
 
 fn parse_styles(source: &str, expr: &SExpr) -> Result<Vec<StyleDef>, ParseError> {
@@ -4109,7 +4256,10 @@ pub(crate) fn parse_view_node(
         }
         return Err(ParseError::ast(
             source,
-            format!("unknown UI component '{tag}' (allowed: vstack, hstack, zstack, box, text, button, text-field, if, for, or a component defined with (component ...))"),
+            format!(
+                "unknown UI component '{tag}' (allowed: {}, or a component defined with (component ...))",
+                crate::schema::all_view_kind_tags().join(", ")
+            ),
             items[0].span,
         ));
     };
@@ -4498,7 +4648,7 @@ pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Re
         });
     }
 
-    if prop_name == "on-tap" || prop_name == "on-submit" {
+    if prop_name == "on-tap" || prop_name == "on-submit" || prop_name == "on-change" {
         let items = val.as_list().ok_or_else(|| {
             ParseError::ast(
                 source,
@@ -4560,6 +4710,12 @@ pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Re
                         raw: format!(":{kw}"),
                     });
                 }
+                if cat_str == "asset" {
+                    return Ok(PropValue::AssetRef {
+                        name: name.to_string(),
+                        raw: format!(":{kw}"),
+                    });
+                }
                 let category = match cat_str {
                     "color" => Some(TokenCategory::Color),
                     "space" => Some(TokenCategory::Space),
@@ -4576,17 +4732,12 @@ pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Re
             }
             Ok(PropValue::Literal(LiteralValue::Keyword(kw.clone())))
         }
-        SExprKind::Symbol(_) | SExprKind::List(_) => {
+        SExprKind::Symbol(_) | SExprKind::List(_) | SExprKind::Vector(_) => {
             let expr = parse_expr(source, val)?;
             Ok(PropValue::Expr {
                 expr,
                 raw_source: val.span.slice(source).to_string(),
             })
         }
-        SExprKind::Vector(_) => Err(ParseError::ast(
-            source,
-            "unexpected vector as property value",
-            val.span,
-        )),
     }
 }

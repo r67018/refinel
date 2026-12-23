@@ -97,6 +97,7 @@ pub struct TextInputStyle {
     pub align: TextHorizontalAlign,
     pub masked: bool,
     pub multiline: bool,
+    pub enter_inserts_newline: bool,
     pub max_lines: usize,
     pub line_height: Option<f32>,
     pub intrinsic_content_width: Option<f32>,
@@ -119,6 +120,7 @@ impl Default for TextInputStyle {
             align: TextHorizontalAlign::Leading,
             masked: false,
             multiline: false,
+            enter_inserts_newline: false,
             max_lines: 1,
             line_height: None,
             intrinsic_content_width: None,
@@ -422,8 +424,12 @@ impl StudioTextInput {
         self.move_to(self.content.len(), cx);
     }
 
-    fn enter(&mut self, _: &Enter, _window: &mut Window, cx: &mut Context<Self>) {
+    fn enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
         if self.marked_range.is_some() {
+            return;
+        }
+        if self.style.multiline && self.style.enter_inserts_newline {
+            self.replace_text_in_range(None, "\n", window, cx);
             return;
         }
         cx.emit(TextInputEvent::Submitted(self.content.to_string()));

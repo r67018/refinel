@@ -2,9 +2,9 @@
 
 use crate::ast::{LiteralValue, TokenCategory, ViewKind};
 use crate::document::{
-    ActionSpec, BindingSpec, ComponentParamSpec, ComponentSpec, DocumentSpec, EnumSpec, ExprSpec,
-    FnSpec, NodeSpec, NodeStateSpec, ParamSpec, PatternSpec, PayloadPatternSpec, PropValueSpec,
-    RecordSpec, ScreenSpec, StateSpec, StmtSpec, StyleSpec, TickSpec, TypeSpec,
+    ActionSpec, AssetSpec, BindingSpec, ComponentParamSpec, ComponentSpec, DocumentSpec, EnumSpec,
+    ExprSpec, FnSpec, NodeSpec, NodeStateSpec, ParamSpec, PatternSpec, PayloadPatternSpec,
+    PropValueSpec, RecordSpec, ScreenSpec, StateSpec, StmtSpec, StyleSpec, TickSpec, TypeSpec,
 };
 use crate::schema::all_view_kind_tags;
 use crate::sexpr::{escape_string, format_number};
@@ -552,7 +552,7 @@ pub fn render_prop_value(prop_name: &str, value: &PropValueSpec) -> Result<Strin
         return validate_variable(name, "bound state name");
     }
 
-    if prop_name == "on-tap" || prop_name == "on-submit" {
+    if prop_name == "on-tap" || prop_name == "on-submit" || prop_name == "on-change" {
         return match value {
             PropValueSpec::ActionCall { name, args } => render_action_call(name, args),
             PropValueSpec::Literal(LiteralValue::Str(name)) => render_action_call(name, &[]),
@@ -610,6 +610,11 @@ pub fn render_prop_value(prop_name: &str, value: &PropValueSpec) -> Result<Strin
             let name = name.trim_start_matches(':').trim_start_matches("icon/");
             let name = validate_keyword(name, "icon name")?;
             Ok(format!(":icon/{name}"))
+        }
+        PropValueSpec::AssetRef(name) => {
+            let name = name.trim_start_matches(':').trim_start_matches("asset/");
+            let name = validate_keyword(name, "asset name")?;
+            Ok(format!(":asset/{name}"))
         }
         PropValueSpec::ActionCall { name, args } => render_action_call(name, args),
         PropValueSpec::StateBind(name) => validate_variable(name, "bound state name"),
@@ -994,6 +999,24 @@ pub fn render_tokens_section(entries: &[String]) -> String {
     out
 }
 
+pub fn render_asset(asset: &AssetSpec) -> Result<String, String> {
+    let name = normalize_decl_name(&asset.name, "asset");
+    let name = validate_keyword(&name, "asset name")?;
+    Ok(format!("(image :{name} {})", escape_string(&asset.path)))
+}
+
+pub fn render_assets_section(assets: &[AssetSpec]) -> Result<String, String> {
+    if assets.is_empty() {
+        return Ok("(assets)".to_string());
+    }
+    let mut out = "(assets".to_string();
+    for asset in assets {
+        out.push_str(&format!("\n  {}", render_asset(asset)?));
+    }
+    out.push(')');
+    Ok(out)
+}
+
 pub fn render_styles_section(styles: &[StyleSpec]) -> Result<String, String> {
     if styles.is_empty() {
         return Ok("(styles)".to_string());
@@ -1111,6 +1134,10 @@ pub fn render_document(doc: &DocumentSpec) -> Result<String, String> {
 
     if !doc.capabilities.is_empty() {
         sections.push(indent_multiline(&render_capabilities(&doc.capabilities)?, 2));
+    }
+
+    if !doc.assets.is_empty() {
+        sections.push(indent_multiline(&render_assets_section(&doc.assets)?, 2));
     }
 
     if !doc.tokens.is_empty() {
