@@ -889,23 +889,39 @@ pub(super) fn render_theme_editor(
                 &pair.light
             };
             let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.accent);
+            let name_el: AnyElement = if let Some(entity) = inputs.entities.get("tok_name:color") {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(entity.clone())
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .child(token_display_name(TokenCategory::Color, &tok.name))
+                    .into_any_element()
+            };
             div()
                 .id("theme_color_trigger")
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .w_full()
                 .h(px(34.0))
-                .px(px(10.0))
+                .pl(px(10.0))
+                .pr(px(4.0))
                 .rounded(px(9.0))
                 .bg(theme.recessed_fill)
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_toggle(TokenCategory::Color, window, cx);
-                })
                 .child(
                     div()
                         .flex()
@@ -914,6 +930,7 @@ pub(super) fn render_theme_editor(
                         .gap(px(8.0))
                         .flex_1()
                         .min_w_0()
+                        .h_full()
                         .child(
                             div()
                                 .w(px(14.0))
@@ -923,31 +940,23 @@ pub(super) fn render_theme_editor(
                                 .bg(swatch)
                                 .shadow(theme.knob_shadows()),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(token_display_name(TokenCategory::Color, &tok.name)),
-                        ),
+                        .child(name_el),
                 )
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
+                        .id("theme_color_menu_btn")
+                        .w(px(28.0))
+                        .h(px(26.0))
                         .flex_shrink_0()
-                        .child(
-                            div()
-                                .font_family(fonts.mono())
-                                .text_size(px(11.0))
-                                .text_color(theme.text_secondary)
-                                .child(hex.clone()),
-                        )
+                        .rounded(px(7.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_toggle(TokenCategory::Color, window, cx);
+                        })
                         .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
                 )
         } else {
@@ -1041,12 +1050,6 @@ pub(super) fn render_theme_editor(
         }
 
         if let Some(tok) = selected_color {
-            body = body.child(render_theme_token_name_row(
-                "tok_name:color",
-                theme,
-                inputs,
-            ));
-
             let mode_labels = ["ライト", "ダーク"];
             let on_mode = Rc::clone(&callbacks.on_select_theme_color_mode);
             let mode_control = widgets::segmented_control(
@@ -1154,51 +1157,56 @@ pub(super) fn render_theme_editor(
         let on_toggle = Rc::clone(&callbacks.on_toggle_theme_token_menu);
 
         let trigger = if let Some(tok) = selected_tok {
-            let value = client
-                .effective_number_token(category, &tok.name)
-                .unwrap_or(tok.value)
-                .clamp(min_v, max_v);
+            let input_key = format!("tok_name:{id_category}");
+            let name_el: AnyElement = if let Some(entity) = inputs.entities.get(&input_key) {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(entity.clone())
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .child(token_display_name(category, &tok.name))
+                    .into_any_element()
+            };
             div()
                 .id(SharedString::from(format!("theme_{id_category}_trigger")))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .w_full()
                 .h(px(34.0))
-                .px(px(10.0))
+                .pl(px(10.0))
+                .pr(px(4.0))
                 .rounded(px(9.0))
                 .bg(theme.recessed_fill)
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_toggle(category, window, cx);
-                })
+                .child(name_el)
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child(token_display_name(category, &tok.name)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
+                        .id(SharedString::from(format!("theme_{id_category}_menu_btn")))
+                        .w(px(28.0))
+                        .h(px(26.0))
                         .flex_shrink_0()
-                        .child(
-                            div()
-                                .font_family(fonts.mono())
-                                .text_size(px(11.0))
-                                .text_color(theme.text_secondary)
-                                .child(format!("{} pt", value.round() as i64)),
-                        )
+                        .rounded(px(7.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_toggle(category, window, cx);
+                        })
                         .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
                 )
         } else {
@@ -1295,43 +1303,37 @@ pub(super) fn render_theme_editor(
                 min: min_v,
                 max: max_v,
             };
-            body = body
-                .child(render_theme_token_name_row(
-                    &format!("tok_name:{id_category}"),
-                    theme,
-                    inputs,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .w_full()
-                        .child(widgets::swiftui_slider(
-                            format!("theme_num:{id_category}:{}", tok.name),
-                            (card_inner_w - 50.0).max(70.0),
-                            value,
-                            min_v,
-                            max_v,
-                            None,
-                            true,
-                            theme,
-                            move |ev, bounds, window, cx| {
-                                on_drag(target.clone(), bounds, ev, window, cx);
-                            },
-                        ))
-                        .child(
-                            div()
-                                .w(px(42.0))
-                                .flex()
-                                .justify_end()
-                                .font_family(fonts.mono())
-                                .text_size(px(11.5))
-                                .text_color(theme.text_secondary)
-                                .child(format!("{} pt", value.round() as i64)),
-                        ),
-                );
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .child(widgets::swiftui_slider(
+                        format!("theme_num:{id_category}:{}", tok.name),
+                        (card_inner_w - 50.0).max(70.0),
+                        value,
+                        min_v,
+                        max_v,
+                        None,
+                        true,
+                        theme,
+                        move |ev, bounds, window, cx| {
+                            on_drag(target.clone(), bounds, ev, window, cx);
+                        },
+                    ))
+                    .child(
+                        div()
+                            .w(px(42.0))
+                            .flex()
+                            .justify_end()
+                            .font_family(fonts.mono())
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .child(format!("{} pt", value.round() as i64)),
+                    ),
+            );
         }
 
         column = column.child(inspector_card(theme, card_outer_w, false, |card| {
@@ -1341,41 +1343,6 @@ pub(super) fn render_theme_editor(
     }
 
     column.into_any_element()
-}
-
-fn render_theme_token_name_row(
-    input_key: &str,
-    theme: &ResolvedTheme,
-    inputs: &InspectorInputs<'_>,
-) -> AnyElement {
-    let mut row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .w_full()
-        .child(
-            div()
-                .w(px(36.0))
-                .flex_shrink_0()
-                .text_size(px(11.5))
-                .text_color(theme.text_secondary)
-                .child("名前"),
-        );
-    if let Some(entity) = inputs.entities.get(input_key) {
-        row = row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .h(px(28.0))
-                .rounded(px(8.0))
-                .bg(theme.recessed_fill)
-                .flex()
-                .items_center()
-                .child(entity.clone()),
-        );
-    }
-    row.into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
