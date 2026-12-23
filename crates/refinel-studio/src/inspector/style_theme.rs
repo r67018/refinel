@@ -986,7 +986,32 @@ pub(super) fn render_theme_editor(
                 .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary))
         };
 
-        let mut body = div().flex().flex_col().gap(px(8.0)).w_full().child(trigger);
+        let mode_labels = ["ライト", "ダーク"];
+        let on_mode = Rc::clone(&callbacks.on_select_theme_color_mode);
+        let mode_control = widgets::segmented_control(
+            "theme_color_mode",
+            "theme_color_mode_seg",
+            &mode_labels,
+            usize::from(selected_is_dark),
+            card_inner_w,
+            29.0,
+            11.5,
+            false,
+            SegmentStyle::Accent,
+            theme,
+            motion,
+            move |idx, window, cx| {
+                on_mode(idx == 1, window, cx);
+            },
+        );
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .child(mode_control)
+            .child(trigger);
 
         if menu_open {
             let row_w = (card_inner_w - 8.0).max(120.0);
@@ -1050,26 +1075,6 @@ pub(super) fn render_theme_editor(
         }
 
         if let Some(tok) = selected_color {
-            let mode_labels = ["ライト", "ダーク"];
-            let on_mode = Rc::clone(&callbacks.on_select_theme_color_mode);
-            let mode_control = widgets::segmented_control(
-                "theme_color_mode",
-                "theme_color_mode_seg",
-                &mode_labels,
-                usize::from(selected_is_dark),
-                card_inner_w,
-                29.0,
-                11.5,
-                false,
-                SegmentStyle::Accent,
-                theme,
-                motion,
-                move |idx, window, cx| {
-                    on_mode(idx == 1, window, cx);
-                },
-            );
-            body = body.child(mode_control);
-
             let pair = client
                 .effective_color_token(&tok.name)
                 .unwrap_or(ColorPair {
