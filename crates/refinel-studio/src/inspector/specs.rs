@@ -453,30 +453,77 @@ pub(super) fn collect_theme_input_specs(
     } else {
         ("light", false)
     };
-    for tok in &tokens.colors {
+    if let Some(tok) = ui_state
+        .selected_theme_color
+        .as_deref()
+        .and_then(|name| tokens.colors.iter().find(|c| c.name == name))
+        .or_else(|| tokens.colors.first())
+    {
+        specs.push(InspectorInputSpec {
+            key: "tok_name:color".to_string(),
+            initial_value: token_display_name(TokenCategory::Color, &tok.name),
+            placeholder: "名前".to_string(),
+            monospace: false,
+            align_right: false,
+            sync_from_external: true,
+            multiline: false,
+            max_lines: 1,
+        });
         let pk = format!("tok_color:theme:{mode}:{}", tok.name);
-        if ui_state.expanded_color_pickers.contains(&pk) {
-            let hex = client
-                .effective_color_token(&tok.name)
-                .map(|pair| if is_dark { pair.dark } else { pair.light })
-                .unwrap_or_else(|| {
-                    if is_dark {
-                        tok.dark.clone()
-                    } else {
-                        tok.light.clone()
-                    }
-                });
-            specs.push(InspectorInputSpec {
-                key: format!("hex:{pk}"),
-                initial_value: hex,
-                placeholder: "#2563EB".to_string(),
-                monospace: true,
-                align_right: false,
-                sync_from_external: true,
-                multiline: false,
-                max_lines: 1,
+        let hex = client
+            .effective_color_token(&tok.name)
+            .map(|pair| if is_dark { pair.dark } else { pair.light })
+            .unwrap_or_else(|| {
+                if is_dark {
+                    tok.dark.clone()
+                } else {
+                    tok.light.clone()
+                }
             });
-        }
+        specs.push(InspectorInputSpec {
+            key: format!("hex:{pk}"),
+            initial_value: hex,
+            placeholder: "#2563EB".to_string(),
+            monospace: true,
+            align_right: false,
+            sync_from_external: true,
+            multiline: false,
+            max_lines: 1,
+        });
+    }
+    if let Some(tok) = ui_state
+        .selected_theme_space
+        .as_deref()
+        .and_then(|name| tokens.spaces.iter().find(|s| s.name == name))
+        .or_else(|| tokens.spaces.first())
+    {
+        specs.push(InspectorInputSpec {
+            key: "tok_name:space".to_string(),
+            initial_value: token_display_name(TokenCategory::Space, &tok.name),
+            placeholder: "名前".to_string(),
+            monospace: false,
+            align_right: false,
+            sync_from_external: true,
+            multiline: false,
+            max_lines: 1,
+        });
+    }
+    if let Some(tok) = ui_state
+        .selected_theme_radius
+        .as_deref()
+        .and_then(|name| tokens.radii.iter().find(|r| r.name == name))
+        .or_else(|| tokens.radii.first())
+    {
+        specs.push(InspectorInputSpec {
+            key: "tok_name:radius".to_string(),
+            initial_value: token_display_name(TokenCategory::Radius, &tok.name),
+            placeholder: "名前".to_string(),
+            monospace: false,
+            align_right: false,
+            sync_from_external: true,
+            multiline: false,
+            max_lines: 1,
+        });
     }
 }
 
@@ -949,6 +996,154 @@ pub(super) fn parse_token_category(raw: &str) -> Option<TokenCategory> {
         "radius" => Some(TokenCategory::Radius),
         _ => None,
     }
+}
+
+/// Converts internal token shorthand names (`xs`, `sm`, `md`, `lg`, `xl`, etc.)
+/// into natural human-readable labels for the designer UI.
+pub fn token_display_name(category: TokenCategory, raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mapped = match category {
+        TokenCategory::Space => match trimmed.to_ascii_lowercase().as_str() {
+            "xs" => Some("tight"),
+            "sm" => Some("compact"),
+            "md" => Some("normal"),
+            "lg" => Some("relaxed"),
+            "xl" => Some("loose"),
+            _ => None,
+        },
+        TokenCategory::Radius => match trimmed.to_ascii_lowercase().as_str() {
+            "none" => Some("sharp"),
+            "xs" => Some("subtle"),
+            "sm" => Some("small"),
+            "md" => Some("medium"),
+            "lg" => Some("large"),
+            "xl" => Some("round"),
+            "full" => Some("pill"),
+            _ => None,
+        },
+        TokenCategory::Color => None,
+    };
+    mapped.unwrap_or(trimmed).to_string()
+}
+
+/// Normalizes user-entered token names into valid Refinel keyword identifiers.
+pub fn sanitize_token_name_input(raw: &str) -> Option<String> {
+    let mut s = raw.trim().trim_start_matches(':');
+    for prefix in ["color/", "space/", "radius/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev_dash = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() && !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else if matches!(ch, '(' | ')' | '[' | ']' | '"' | ';' | ',' | '/' | ':') {
+            continue;
+        } else {
+            out.push(ch);
+            prev_dash = ch == '-';
+        }
+    }
+    let cleaned = out.trim_matches('-').to_string();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+pub fn next_new_color_token(tokens: &TokensSnapshot) -> (String, String, String) {
+    let exists = |candidate: &str| {
+        tokens
+            .colors
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(candidate))
+    };
+    const PRESETS: [(&str, &str, &str); 8] = [
+        ("accent", "#2563EB", "#60A5FA"),
+        ("secondary", "#64748B", "#94A3B8"),
+        ("surface", "#FFFFFF", "#1E293B"),
+        ("muted", "#6B7280", "#9CA3AF"),
+        ("border", "#E2E8F0", "#334155"),
+        ("success", "#16A34A", "#4ADE80"),
+        ("warning", "#D97706", "#FBBF24"),
+        ("danger", "#DC2626", "#F87171"),
+    ];
+    for (name, light, dark) in PRESETS {
+        if !exists(name) {
+            return (name.to_string(), light.to_string(), dark.to_string());
+        }
+    }
+    for n in 1..1000 {
+        let name = format!("color-{n}");
+        if !exists(&name) {
+            return (name, "#2563EB".to_string(), "#60A5FA".to_string());
+        }
+    }
+    (
+        "color-custom".to_string(),
+        "#2563EB".to_string(),
+        "#60A5FA".to_string(),
+    )
+}
+
+pub fn next_new_number_token(category: TokenCategory, tokens: &TokensSnapshot) -> (String, f64) {
+    let items = match category {
+        TokenCategory::Space => tokens.spaces.as_slice(),
+        TokenCategory::Radius => tokens.radii.as_slice(),
+        TokenCategory::Color => &[],
+    };
+    let exists = |candidate: &str| {
+        items.iter().any(|t| {
+            t.name.eq_ignore_ascii_case(candidate)
+                || token_display_name(category, &t.name).eq_ignore_ascii_case(candidate)
+        })
+    };
+    let (presets, prefix, fallback_val): (&[(&str, f64)], &str, f64) = match category {
+        TokenCategory::Space => (
+            &[
+                ("compact", 8.0),
+                ("normal", 16.0),
+                ("relaxed", 24.0),
+                ("tight", 4.0),
+                ("loose", 32.0),
+            ],
+            "space",
+            12.0,
+        ),
+        TokenCategory::Radius => (
+            &[
+                ("small", 8.0),
+                ("medium", 12.0),
+                ("large", 20.0),
+                ("subtle", 4.0),
+                ("round", 28.0),
+                ("pill", 40.0),
+                ("sharp", 0.0),
+            ],
+            "radius",
+            12.0,
+        ),
+        TokenCategory::Color => (&[], "token", 12.0),
+    };
+    for (name, val) in presets {
+        if !exists(name) {
+            return ((*name).to_string(), *val);
+        }
+    }
+    for n in 1..1000 {
+        let name = format!("{prefix}-{n}");
+        if !exists(&name) {
+            return (name, fallback_val);
+        }
+    }
+    (format!("{prefix}-custom"), fallback_val)
 }
 
 pub(super) fn extract_hex(val: &ResolvedPropValue, is_dark: bool) -> Option<&str> {

@@ -1396,6 +1396,7 @@ fn changed_nodes_for_ops(ops: &[RewriteOp]) -> Vec<String> {
             | RewriteOp::UpsertColorToken { .. }
             | RewriteOp::UpsertNumberToken { .. }
             | RewriteOp::RemoveToken { .. }
+            | RewriteOp::RenameToken { .. }
             | RewriteOp::UpsertStyle { .. }
             | RewriteOp::RemoveStyle { .. }
             | RewriteOp::UpsertAsset { .. }

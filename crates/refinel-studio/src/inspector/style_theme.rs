@@ -864,41 +864,209 @@ pub(super) fn render_theme_editor(
         .gap(px(10.0))
         .w(px(card_outer_w))
         .flex_shrink_0();
-    if tokens.colors.is_empty() && tokens.spaces.is_empty() && tokens.radii.is_empty() {
-        return column
-            .child(inspector_card(theme, card_outer_w, false, |card| {
-                card.child(
+
+    // Color tokens card
+    {
+        let selected_is_dark = ui_state.theme_color_is_dark.unwrap_or(preview_is_dark);
+        let selected_color = ui_state
+            .selected_theme_color
+            .as_deref()
+            .and_then(|name| tokens.colors.iter().find(|c| c.name == name))
+            .or_else(|| tokens.colors.first());
+        let menu_open = ui_state.theme_token_menu_open == Some(TokenCategory::Color);
+        let on_toggle = Rc::clone(&callbacks.on_toggle_theme_token_menu);
+
+        let trigger = if let Some(tok) = selected_color {
+            let pair = client
+                .effective_color_token(&tok.name)
+                .unwrap_or(ColorPair {
+                    light: tok.light.clone(),
+                    dark: tok.dark.clone(),
+                });
+            let hex = if selected_is_dark {
+                &pair.dark
+            } else {
+                &pair.light
+            };
+            let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.accent);
+            div()
+                .id("theme_color_trigger")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .w_full()
+                .h(px(34.0))
+                .px(px(10.0))
+                .rounded(px(9.0))
+                .bg(theme.recessed_fill)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle(TokenCategory::Color, window, cx);
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(swatch)
+                                .shadow(theme.knob_shadows()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child(token_display_name(TokenCategory::Color, &tok.name)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .font_family(fonts.mono())
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .child(hex.clone()),
+                        )
+                        .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
+                )
+        } else {
+            div()
+                .id("theme_color_trigger")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .w_full()
+                .h(px(34.0))
+                .px(px(10.0))
+                .rounded(px(9.0))
+                .bg(theme.recessed_fill)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle(TokenCategory::Color, window, cx);
+                })
+                .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(theme.text_secondary)
-                        .child("テーマ項目なし"),
+                        .text_color(theme.text_tertiary)
+                        .child("未追加"),
                 )
-            }))
-            .into_any_element();
-    }
+                .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary))
+        };
 
-    if !tokens.colors.is_empty() {
-        let selected_is_dark = ui_state.theme_color_is_dark.unwrap_or(preview_is_dark);
-        let mode_labels = ["ライト", "ダーク"];
-        let on_mode = Rc::clone(&callbacks.on_select_theme_color_mode);
-        let mode_control = widgets::segmented_control(
-            "theme_color_mode",
-            "theme_color_mode_seg",
-            &mode_labels,
-            usize::from(selected_is_dark),
-            card_inner_w,
-            29.0,
-            11.5,
-            false,
-            SegmentStyle::Accent,
-            theme,
-            motion,
-            move |idx, window, cx| {
-                on_mode(idx == 1, window, cx);
-            },
-        );
-        let mut body = div().flex().flex_col().gap(px(8.0)).w_full();
-        for tok in &tokens.colors {
+        let mut body = div().flex().flex_col().gap(px(8.0)).w_full().child(trigger);
+
+        if menu_open {
+            let row_w = (card_inner_w - 8.0).max(120.0);
+            let mut list = div()
+                .id("theme_color_drawer")
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(3.0))
+                .w_full()
+                .max_h(px(180.0))
+                .overflow_y_scroll()
+                .track_scroll(&ui_state.theme_token_drawer_scroll)
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+            let active_name = selected_color.map(|c| c.name.as_str());
+            for tok in &tokens.colors {
+                let is_cur = active_name == Some(tok.name.as_str());
+                let pair = client
+                    .effective_color_token(&tok.name)
+                    .unwrap_or(ColorPair {
+                        light: tok.light.clone(),
+                        dark: tok.dark.clone(),
+                    });
+                let hex = if selected_is_dark {
+                    pair.dark
+                } else {
+                    pair.light
+                };
+                let swatch = theme::parse_hex_hsla(&hex).unwrap_or(theme.accent);
+                let on_pick = Rc::clone(&callbacks.on_select_theme_token);
+                let on_del = Rc::clone(&callbacks.on_delete_theme_token);
+                let pick_name = tok.name.clone();
+                let del_name = tok.name.clone();
+                list = list.child(render_theme_token_option_row(
+                    format!("theme_color_opt:{}", tok.name),
+                    token_display_name(TokenCategory::Color, &tok.name),
+                    hex,
+                    Some(swatch),
+                    is_cur,
+                    theme,
+                    fonts,
+                    row_w,
+                    move |window, cx| {
+                        on_pick(TokenCategory::Color, pick_name.clone(), window, cx);
+                    },
+                    move |window, cx| {
+                        on_del(TokenCategory::Color, del_name.clone(), window, cx);
+                    },
+                ));
+            }
+            let on_add = Rc::clone(&callbacks.on_add_theme_token);
+            body = body.child(render_theme_token_dropdown_shell(
+                list,
+                "theme_color_add",
+                "カラーを追加",
+                theme,
+                move |window, cx| {
+                    on_add(TokenCategory::Color, window, cx);
+                },
+            ));
+        }
+
+        if let Some(tok) = selected_color {
+            body = body.child(render_theme_token_name_row(
+                "tok_name:color",
+                theme,
+                inputs,
+            ));
+
+            let mode_labels = ["ライト", "ダーク"];
+            let on_mode = Rc::clone(&callbacks.on_select_theme_color_mode);
+            let mode_control = widgets::segmented_control(
+                "theme_color_mode",
+                "theme_color_mode_seg",
+                &mode_labels,
+                usize::from(selected_is_dark),
+                card_inner_w,
+                29.0,
+                11.5,
+                false,
+                SegmentStyle::Accent,
+                theme,
+                motion,
+                move |idx, window, cx| {
+                    on_mode(idx == 1, window, cx);
+                },
+            );
+            body = body.child(mode_control);
+
             let pair = client
                 .effective_color_token(&tok.name)
                 .unwrap_or(ColorPair {
@@ -917,42 +1085,205 @@ pub(super) fn render_theme_editor(
                 is_dark: selected_is_dark,
                 other_hex,
             };
-            body = body.child(render_inline_color_picker(
-                &picker_key,
-                &tok.name,
-                &hex,
-                true,
-                false,
-                target,
-                ui_state,
-                theme,
-                fonts,
-                card_inner_w,
-                inputs,
-                callbacks,
-            ));
+            let (h, s, v) = ui_state.sync_color_picker_external(&picker_key, &hex);
+            let on_sv = Rc::clone(&callbacks.on_start_hsv_sv_drag);
+            let target_sv = target.clone();
+            let on_hue = Rc::clone(&callbacks.on_start_hsv_hue_drag);
+            let target_hue = target;
+
+            body = body
+                .child(widgets::hsv_sv_plane(
+                    format!("hsv_sv:{picker_key}"),
+                    card_inner_w,
+                    112.0,
+                    h,
+                    s,
+                    v,
+                    theme.is_dark,
+                    move |ev, bounds, window, cx| {
+                        on_sv(target_sv.clone(), bounds, ev, window, cx);
+                    },
+                ))
+                .child(widgets::hsv_hue_bar(
+                    format!("hsv_hue:{picker_key}"),
+                    card_inner_w,
+                    h,
+                    theme.is_dark,
+                    move |ev, bounds, window, cx| {
+                        on_hue(target_hue.clone(), bounds, ev, window, cx);
+                    },
+                ));
+
+            let hex_key = format!("hex:{picker_key}");
+            if let Some(entity) = inputs.entities.get(&hex_key) {
+                body = body.child(
+                    div()
+                        .w_full()
+                        .h(px(28.0))
+                        .rounded(px(8.0))
+                        .bg(theme.recessed_fill)
+                        .flex()
+                        .items_center()
+                        .child(entity.clone()),
+                );
+            }
         }
+
         column = column.child(inspector_card(theme, card_outer_w, false, |card| {
             card.child(editor_section_title("カラー", theme))
-                .child(mode_control)
                 .child(body)
         }));
     }
 
-    for (title, category, items) in [
-        ("余白", TokenCategory::Space, tokens.spaces.as_slice()),
-        ("角丸", TokenCategory::Radius, tokens.radii.as_slice()),
+    // Space & Radius token cards
+    for (title, add_label, category, items) in [
+        ("余白", "余白を追加", TokenCategory::Space, tokens.spaces.as_slice()),
+        ("角丸", "角丸を追加", TokenCategory::Radius, tokens.radii.as_slice()),
     ] {
-        if items.is_empty() {
-            continue;
-        }
         let (min_v, max_v) = match category {
             TokenCategory::Space => (0.0, 64.0),
             TokenCategory::Radius => (0.0, 40.0),
             TokenCategory::Color => (0.0, 64.0),
         };
-        let mut body = div().flex().flex_col().gap(px(10.0)).w_full();
-        for tok in items {
+        let id_category = category.as_str();
+        let selected_tok = ui_state
+            .selected_theme_token(category)
+            .and_then(|name| items.iter().find(|t| t.name == name))
+            .or_else(|| items.first());
+        let menu_open = ui_state.theme_token_menu_open == Some(category);
+        let on_toggle = Rc::clone(&callbacks.on_toggle_theme_token_menu);
+
+        let trigger = if let Some(tok) = selected_tok {
+            let value = client
+                .effective_number_token(category, &tok.name)
+                .unwrap_or(tok.value)
+                .clamp(min_v, max_v);
+            div()
+                .id(SharedString::from(format!("theme_{id_category}_trigger")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .w_full()
+                .h(px(34.0))
+                .px(px(10.0))
+                .rounded(px(9.0))
+                .bg(theme.recessed_fill)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle(category, window, cx);
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(token_display_name(category, &tok.name)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .font_family(fonts.mono())
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .child(format!("{} pt", value.round() as i64)),
+                        )
+                        .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary)),
+                )
+        } else {
+            div()
+                .id(SharedString::from(format!("theme_{id_category}_trigger")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .w_full()
+                .h(px(34.0))
+                .px(px(10.0))
+                .rounded(px(9.0))
+                .bg(theme.recessed_fill)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle(category, window, cx);
+                })
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_tertiary)
+                        .child("未追加"),
+                )
+                .child(lucide_icon(Icon::ChevronUpDown, 14.0, theme.text_tertiary))
+        };
+
+        let mut body = div().flex().flex_col().gap(px(8.0)).w_full().child(trigger);
+
+        if menu_open {
+            let row_w = (card_inner_w - 8.0).max(120.0);
+            let mut list = div()
+                .id(SharedString::from(format!("theme_{id_category}_drawer")))
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(3.0))
+                .w_full()
+                .max_h(px(180.0))
+                .overflow_y_scroll()
+                .track_scroll(&ui_state.theme_token_drawer_scroll)
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+            let active_name = selected_tok.map(|t| t.name.as_str());
+            for tok in items {
+                let is_cur = active_name == Some(tok.name.as_str());
+                let val = client
+                    .effective_number_token(category, &tok.name)
+                    .unwrap_or(tok.value)
+                    .clamp(min_v, max_v);
+                let on_pick = Rc::clone(&callbacks.on_select_theme_token);
+                let on_del = Rc::clone(&callbacks.on_delete_theme_token);
+                let pick_name = tok.name.clone();
+                let del_name = tok.name.clone();
+                list = list.child(render_theme_token_option_row(
+                    format!("theme_{id_category}_opt:{}", tok.name),
+                    token_display_name(category, &tok.name),
+                    format!("{} pt", val.round() as i64),
+                    None,
+                    is_cur,
+                    theme,
+                    fonts,
+                    row_w,
+                    move |window, cx| {
+                        on_pick(category, pick_name.clone(), window, cx);
+                    },
+                    move |window, cx| {
+                        on_del(category, del_name.clone(), window, cx);
+                    },
+                ));
+            }
+            let on_add = Rc::clone(&callbacks.on_add_theme_token);
+            body = body.child(render_theme_token_dropdown_shell(
+                list,
+                format!("theme_{id_category}_add"),
+                add_label,
+                theme,
+                move |window, cx| {
+                    on_add(category, window, cx);
+                },
+            ));
+        }
+
+        if let Some(tok) = selected_tok {
             let value = client
                 .effective_number_token(category, &tok.name)
                 .unwrap_or(tok.value)
@@ -964,50 +1295,45 @@ pub(super) fn render_theme_editor(
                 min: min_v,
                 max: max_v,
             };
-            let id_category = category.as_str();
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .w_full()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .w_full()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text_primary)
-                                    .child(tok.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .font_family(fonts.mono())
-                                    .text_size(px(11.5))
-                                    .text_color(theme.text_secondary)
-                                    .child(format!("{} pt", value.round() as i64)),
-                            ),
-                    )
-                    .child(widgets::swiftui_slider(
-                        format!("theme_num:{id_category}:{}", tok.name),
-                        card_inner_w,
-                        value,
-                        min_v,
-                        max_v,
-                        None,
-                        true,
-                        theme,
-                        move |ev, bounds, window, cx| {
-                            on_drag(target.clone(), bounds, ev, window, cx);
-                        },
-                    )),
-            );
+            body = body
+                .child(render_theme_token_name_row(
+                    &format!("tok_name:{id_category}"),
+                    theme,
+                    inputs,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .w_full()
+                        .child(widgets::swiftui_slider(
+                            format!("theme_num:{id_category}:{}", tok.name),
+                            (card_inner_w - 50.0).max(70.0),
+                            value,
+                            min_v,
+                            max_v,
+                            None,
+                            true,
+                            theme,
+                            move |ev, bounds, window, cx| {
+                                on_drag(target.clone(), bounds, ev, window, cx);
+                            },
+                        ))
+                        .child(
+                            div()
+                                .w(px(42.0))
+                                .flex()
+                                .justify_end()
+                                .font_family(fonts.mono())
+                                .text_size(px(11.5))
+                                .text_color(theme.text_secondary)
+                                .child(format!("{} pt", value.round() as i64)),
+                        ),
+                );
         }
+
         column = column.child(inspector_card(theme, card_outer_w, false, |card| {
             card.child(editor_section_title(title, theme))
                 .child(body)
@@ -1015,6 +1341,215 @@ pub(super) fn render_theme_editor(
     }
 
     column.into_any_element()
+}
+
+fn render_theme_token_name_row(
+    input_key: &str,
+    theme: &ResolvedTheme,
+    inputs: &InspectorInputs<'_>,
+) -> AnyElement {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .w_full()
+        .child(
+            div()
+                .w(px(36.0))
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .text_color(theme.text_secondary)
+                .child("名前"),
+        );
+    if let Some(entity) = inputs.entities.get(input_key) {
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(28.0))
+                .rounded(px(8.0))
+                .bg(theme.recessed_fill)
+                .flex()
+                .items_center()
+                .child(entity.clone()),
+        );
+    }
+    row.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_theme_token_option_row(
+    id: String,
+    label: String,
+    value_text: String,
+    swatch: Option<gpui::Hsla>,
+    selected: bool,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    row_w: f32,
+    on_pick: impl Fn(&mut Window, &mut gpui::App) + 'static,
+    on_delete: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let base_fill = if selected {
+        theme.accent
+    } else {
+        theme.control_fill
+    };
+    let fg = if selected {
+        theme.on_accent
+    } else {
+        theme.text_primary
+    };
+    let val_fg = if selected {
+        gpui::Hsla {
+            a: 0.85,
+            ..theme.on_accent
+        }
+    } else {
+        theme.text_secondary
+    };
+    let del_fg = if selected {
+        gpui::Hsla {
+            a: 0.82,
+            ..theme.on_accent
+        }
+    } else {
+        theme.text_tertiary
+    };
+    let del_id = format!("{id}:del");
+
+    let mut left = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(7.0))
+        .flex_1()
+        .min_w_0();
+    if let Some(color) = swatch {
+        left = left.child(
+            div()
+                .w(px(11.0))
+                .h(px(11.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(color)
+                .shadow(theme.pill_shadows()),
+        );
+    }
+    left = left.child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(px(11.5))
+            .font_weight(if selected {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(fg)
+            .child(label),
+    );
+
+    let mut row = div()
+        .id(SharedString::from(id))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_shrink_0()
+        .gap(px(6.0))
+        .w(px(row_w))
+        .h(px(29.0))
+        .pl(px(9.0))
+        .pr(px(4.0))
+        .rounded(px(8.0))
+        .bg(base_fill)
+        .overflow_hidden()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_pick(window, cx);
+        })
+        .child(left)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .font_family(fonts.mono())
+                        .text_size(px(10.5))
+                        .text_color(val_fg)
+                        .child(value_text),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(del_id))
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_delete(window, cx);
+                        })
+                        .child(lucide_icon(Icon::Trash, 11.5, del_fg)),
+                ),
+        );
+    if selected {
+        row = row.shadow(theme.pill_shadows());
+    }
+    row.into_any_element()
+}
+
+fn render_theme_token_dropdown_shell(
+    list: gpui::Stateful<gpui::Div>,
+    add_id: impl Into<SharedString>,
+    add_label: &'static str,
+    theme: &ResolvedTheme,
+    on_add: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .w_full()
+        .p(px(4.0))
+        .rounded(px(9.0))
+        .bg(theme.recessed_fill)
+        .child(list)
+        .child(
+            div()
+                .id(add_id.into())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .w_full()
+                .h(px(28.0))
+                .rounded(px(7.0))
+                .bg(theme.control_fill)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_primary)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_add(window, cx);
+                })
+                .child(lucide_icon(Icon::Plus, 12.0, theme.text_secondary))
+                .child(add_label),
+        )
+        .into_any_element()
 }
 
 pub(super) fn render_assets_editor(

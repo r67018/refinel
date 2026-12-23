@@ -833,6 +833,7 @@ impl StudioClientState {
             | RewriteOp::UpsertColorToken { .. }
             | RewriteOp::UpsertNumberToken { .. }
             | RewriteOp::RemoveToken { .. }
+            | RewriteOp::RenameToken { .. }
             | RewriteOp::UpsertStyle { .. }
             | RewriteOp::RemoveStyle { .. }
             | RewriteOp::UpsertAsset { .. }

@@ -1899,3 +1899,84 @@ fn state_tab_lists_only_overridden_or_armed_props_and_offers_remaining_in_add_me
         .iter()
         .any(|s| s.key == "num:@state/toggle_btn/selected:radius"));
 }
+
+#[test]
+fn token_display_names_hide_shorthand_and_preserve_custom_names() {
+    assert_eq!(token_display_name(TokenCategory::Space, "xs"), "tight");
+    assert_eq!(token_display_name(TokenCategory::Space, "sm"), "compact");
+    assert_eq!(token_display_name(TokenCategory::Space, "md"), "normal");
+    assert_eq!(token_display_name(TokenCategory::Space, "lg"), "relaxed");
+    assert_eq!(token_display_name(TokenCategory::Space, "xl"), "loose");
+    assert_eq!(
+        token_display_name(TokenCategory::Space, "card-gap"),
+        "card-gap"
+    );
+
+    assert_eq!(token_display_name(TokenCategory::Radius, "none"), "sharp");
+    assert_eq!(token_display_name(TokenCategory::Radius, "xs"), "subtle");
+    assert_eq!(token_display_name(TokenCategory::Radius, "sm"), "small");
+    assert_eq!(token_display_name(TokenCategory::Radius, "md"), "medium");
+    assert_eq!(token_display_name(TokenCategory::Radius, "lg"), "large");
+    assert_eq!(token_display_name(TokenCategory::Radius, "xl"), "round");
+    assert_eq!(token_display_name(TokenCategory::Radius, "full"), "pill");
+    assert_eq!(token_display_name(TokenCategory::Radius, "sheet"), "sheet");
+
+    assert_eq!(token_display_name(TokenCategory::Color, "primary"), "primary");
+
+    assert_eq!(
+        sanitize_token_name_input("  card padding  "),
+        Some("card-padding".to_string())
+    );
+    assert_eq!(
+        sanitize_token_name_input(":space/tight"),
+        Some("tight".to_string())
+    );
+    assert_eq!(sanitize_token_name_input("   "), None);
+}
+
+#[test]
+fn next_new_tokens_avoid_both_raw_and_display_collisions() {
+    let tokens = TokensSnapshot {
+        colors: vec![refinel_core::ColorTokenSnapshot {
+            name: "accent".to_string(),
+            light: "#2563EB".to_string(),
+            dark: "#60A5FA".to_string(),
+        }],
+        spaces: vec![
+            refinel_core::NumberTokenSnapshot {
+                name: "sm".to_string(),
+                value: 8.0,
+            },
+            refinel_core::NumberTokenSnapshot {
+                name: "md".to_string(),
+                value: 16.0,
+            },
+            refinel_core::NumberTokenSnapshot {
+                name: "lg".to_string(),
+                value: 24.0,
+            },
+        ],
+        radii: vec![refinel_core::NumberTokenSnapshot {
+            name: "md".to_string(),
+            value: 12.0,
+        }],
+        styles: Vec::new(),
+        assets: Vec::new(),
+        project_root: None,
+        screens: Vec::new(),
+        screen_summaries: Vec::new(),
+        components: Vec::new(),
+        usage_counts: std::collections::BTreeMap::new(),
+    };
+
+    let (color_name, _, _) = next_new_color_token(&tokens);
+    assert_eq!(color_name, "secondary");
+
+    let (space_name, space_val) = next_new_number_token(TokenCategory::Space, &tokens);
+    assert_eq!(space_name, "tight");
+    assert_eq!(space_val, 4.0);
+
+    let (radius_name, radius_val) = next_new_number_token(TokenCategory::Radius, &tokens);
+    assert_eq!(radius_name, "small");
+    assert_eq!(radius_val, 8.0);
+}

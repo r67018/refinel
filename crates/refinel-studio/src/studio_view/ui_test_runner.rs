@@ -706,9 +706,34 @@ impl StudioView {
                     driver.advance();
                 }
                 TestStep::ExpandThemeColor { token, mode } => {
-                    let mode_key = if mode == "dark" { "dark" } else { "light" };
+                    let is_dark = mode == "dark";
+                    let mode_key = if is_dark { "dark" } else { "light" };
+                    self.inspector_ui.selected_theme_color = Some(token.clone());
+                    self.inspector_ui.theme_color_is_dark = Some(is_dark);
                     self.inspector_ui
                         .expand_color_picker(format!("tok_color:theme:{mode_key}:{token}"));
+                    driver.advance();
+                }
+                TestStep::ExpandThemeMenu { category, open } => {
+                    self.inspector_ui.theme_token_menu_open = if open { Some(category) } else { None };
+                    self.inspector_ui
+                        .theme_token_drawer_scroll
+                        .set_offset(point(px(0.0), px(0.0)));
+                    driver.advance();
+                }
+                TestStep::SelectThemeToken { category, token } => {
+                    self.inspector_ui
+                        .set_selected_theme_token(category, Some(token.clone()));
+                    self.inspector_ui.theme_token_menu_open = None;
+                    self.sync_theme_token_name_input(category, Some(&token), cx);
+                    driver.advance();
+                }
+                TestStep::AddThemeToken { category } => {
+                    self.add_theme_token(category, window, cx);
+                    driver.advance();
+                }
+                TestStep::DeleteThemeToken { category, token } => {
+                    self.delete_theme_token(category, token, window, cx);
                     driver.advance();
                 }
                 TestStep::ExpandIconMenu { open } => {

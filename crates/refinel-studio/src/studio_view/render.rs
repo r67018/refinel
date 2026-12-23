@@ -1045,6 +1045,48 @@ impl Render for StudioView {
                     });
                 })
             },
+            on_toggle_theme_token_menu: {
+                let vh = view_handle.clone();
+                Rc::new(move |category, _window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.inspector_ui.toggle_theme_token_menu(category);
+                        cx.notify();
+                    });
+                })
+            },
+            on_select_theme_token: {
+                let vh = view_handle.clone();
+                Rc::new(move |category, name, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        let input_key = format!("tok_name:{}", category.as_str());
+                        if let Some(pending) = this.client.flush_debounced_commit(&input_key) {
+                            this.send_commit_ops(pending);
+                        }
+                        this.inspector_ui
+                            .set_selected_theme_token(category, Some(name.clone()));
+                        this.inspector_ui.theme_token_menu_open = None;
+                        this.sync_theme_token_name_input(category, Some(&name), cx);
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    });
+                })
+            },
+            on_add_theme_token: {
+                let vh = view_handle.clone();
+                Rc::new(move |category, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.add_theme_token(category, window, cx);
+                    });
+                })
+            },
+            on_delete_theme_token: {
+                let vh = view_handle.clone();
+                Rc::new(move |category, name, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.delete_theme_token(category, name, window, cx);
+                    });
+                })
+            },
             on_toggle_weight_menu: {
                 let vh = view_handle.clone();
                 Rc::new(move |key, _window, cx| {

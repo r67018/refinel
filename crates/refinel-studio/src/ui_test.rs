@@ -1,5 +1,6 @@
 use crate::backend::{InspectorPresentation, RightDockTab};
 use crate::theme::ColorSchemePreference;
+use refinel_core::ast::TokenCategory;
 use refinel_core::{RewriteOp, RuntimeValue};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -134,6 +135,21 @@ pub enum TestStep {
     ExpandThemeColor {
         token: String,
         mode: String,
+    },
+    ExpandThemeMenu {
+        category: TokenCategory,
+        open: bool,
+    },
+    SelectThemeToken {
+        category: TokenCategory,
+        token: String,
+    },
+    AddThemeToken {
+        category: TokenCategory,
+    },
+    DeleteThemeToken {
+        category: TokenCategory,
+        token: String,
     },
     ExpandFontMenu {
         open: bool,
@@ -747,6 +763,45 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .unwrap_or("light")
                     .to_string(),
             },
+            "expand_theme_menu" => TestStep::ExpandThemeMenu {
+                category: parse_test_token_category(
+                    item.get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or("space"),
+                )?,
+                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "select_theme_token" => TestStep::SelectThemeToken {
+                category: parse_test_token_category(
+                    item.get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or("space"),
+                )?,
+                token: item
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "select_theme_token missing 'token'".to_string())?
+                    .to_string(),
+            },
+            "add_theme_token" => TestStep::AddThemeToken {
+                category: parse_test_token_category(
+                    item.get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or("space"),
+                )?,
+            },
+            "delete_theme_token" => TestStep::DeleteThemeToken {
+                category: parse_test_token_category(
+                    item.get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or("space"),
+                )?,
+                token: item
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "delete_theme_token missing 'token'".to_string())?
+                    .to_string(),
+            },
             "expand_icon_menu" => TestStep::ExpandIconMenu {
                 open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
             },
@@ -983,6 +1038,15 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
         steps.push(step);
     }
     Ok(steps)
+}
+
+fn parse_test_token_category(raw: &str) -> Result<TokenCategory, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "color" => Ok(TokenCategory::Color),
+        "space" => Ok(TokenCategory::Space),
+        "radius" => Ok(TokenCategory::Radius),
+        other => Err(format!("unknown token category '{other}'")),
+    }
 }
 
 #[cfg(test)]

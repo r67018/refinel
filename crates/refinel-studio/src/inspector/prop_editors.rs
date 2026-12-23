@@ -1905,7 +1905,7 @@ pub(super) fn render_token_picker_strip(
                                 .text_size(px(11.0))
                                 .text_color(fg)
                                 .whitespace_nowrap()
-                                .child(tok.name.clone()),
+                                .child(token_display_name(TokenCategory::Color, &tok.name)),
                         ),
                 );
             }
@@ -1917,9 +1917,10 @@ pub(super) fn render_token_picker_strip(
                 let nid = edit_id.to_string();
                 let pname = prop_name.to_string();
                 let tref = format!(":space/{}", tok.name);
+                let display = token_display_name(TokenCategory::Space, &tok.name);
                 row = row.child(widgets::pill_button(
                     format!("stok:{ui_id}:{prop_name}:{}", tok.name),
-                    format!("{} {}", tok.name, tok.value.round() as i64),
+                    format!("{} {}", display, tok.value.round() as i64),
                     None,
                     is_cur,
                     true,
@@ -1949,9 +1950,10 @@ pub(super) fn render_token_picker_strip(
                 let nid = edit_id.to_string();
                 let pname = prop_name.to_string();
                 let tref = format!(":radius/{}", tok.name);
+                let display = token_display_name(TokenCategory::Radius, &tok.name);
                 row = row.child(widgets::pill_button(
                     format!("rtok:{ui_id}:{prop_name}:{}", tok.name),
-                    format!("{} {}", tok.name, tok.value.round() as i64),
+                    format!("{} {}", display, tok.value.round() as i64),
                     None,
                     is_cur,
                     true,

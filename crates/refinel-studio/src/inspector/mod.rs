@@ -12,7 +12,8 @@ use motion_editor::*;
 use prop_editors::*;
 pub use specs::{
     InspectorInputSpec, PropertySlot, category_prop_slots, category_prop_slots_for_node,
-    collect_inspector_input_specs, flatten_nodes, format_number, node_kind_display_name,
+    collect_inspector_input_specs, flatten_nodes, format_number, next_new_color_token,
+    next_new_number_token, node_kind_display_name, sanitize_token_name_input, token_display_name,
 };
 use specs::*;
 use style_theme::*;
@@ -392,6 +393,11 @@ pub struct InspectorUiState {
     pub active_category: InspectorCategory,
     pub edit_pane: EditPane,
     pub selected_style: Option<String>,
+    pub selected_theme_color: Option<String>,
+    pub selected_theme_space: Option<String>,
+    pub selected_theme_radius: Option<String>,
+    pub theme_token_menu_open: Option<TokenCategory>,
+    pub theme_token_drawer_scroll: ScrollHandle,
     pub theme_color_is_dark: Option<bool>,
     pub weight_menu_open_key: Option<String>,
     pub weight_custom_keys: HashSet<String>,
@@ -438,6 +444,9 @@ impl InspectorUiState {
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.style_menu_open_key = None;
         self.style_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.theme_token_menu_open = None;
+        self.theme_token_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.trigger_target_menu_open_key = None;
         self.trigger_target_drawer_scroll
@@ -525,6 +534,9 @@ impl InspectorUiState {
         self.style_menu_open_key = None;
         self.style_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.theme_token_menu_open = None;
+        self.theme_token_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         self.trigger_target_menu_open_key = None;
         self.trigger_target_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
@@ -538,6 +550,32 @@ impl InspectorUiState {
             self.style_menu_open_key = Some(key.to_string());
         }
         self.style_drawer_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+    }
+
+    pub fn selected_theme_token(&self, category: TokenCategory) -> Option<&str> {
+        match category {
+            TokenCategory::Color => self.selected_theme_color.as_deref(),
+            TokenCategory::Space => self.selected_theme_space.as_deref(),
+            TokenCategory::Radius => self.selected_theme_radius.as_deref(),
+        }
+    }
+
+    pub fn set_selected_theme_token(&mut self, category: TokenCategory, name: Option<String>) {
+        match category {
+            TokenCategory::Color => self.selected_theme_color = name,
+            TokenCategory::Space => self.selected_theme_space = name,
+            TokenCategory::Radius => self.selected_theme_radius = name,
+        }
+    }
+
+    pub fn toggle_theme_token_menu(&mut self, category: TokenCategory) {
+        if self.theme_token_menu_open == Some(category) {
+            self.theme_token_menu_open = None;
+        } else {
+            self.theme_token_menu_open = Some(category);
+        }
+        self.theme_token_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
     }
 
@@ -678,6 +716,10 @@ pub struct InspectorCallbacks {
     pub on_edit_style: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_select_style: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_select_theme_color_mode: Rc<dyn Fn(bool, &mut Window, &mut gpui::App)>,
+    pub on_toggle_theme_token_menu: Rc<dyn Fn(TokenCategory, &mut Window, &mut gpui::App)>,
+    pub on_select_theme_token: Rc<dyn Fn(TokenCategory, String, &mut Window, &mut gpui::App)>,
+    pub on_add_theme_token: Rc<dyn Fn(TokenCategory, &mut Window, &mut gpui::App)>,
+    pub on_delete_theme_token: Rc<dyn Fn(TokenCategory, String, &mut Window, &mut gpui::App)>,
     pub on_toggle_weight_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_set_weight_custom: Rc<dyn Fn(String, bool, &mut Window, &mut gpui::App)>,
     pub on_toggle_font_menu: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,

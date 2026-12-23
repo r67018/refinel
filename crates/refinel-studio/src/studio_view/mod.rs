@@ -36,7 +36,7 @@ use crate::text_input::{
 use crate::theme::{self, ResolvedTheme};
 use crate::ui_test::{TestStep, UiTestDriver};
 use crate::widgets;
-use refinel_core::ast::LiteralValue;
+use refinel_core::ast::{LiteralValue, TokenCategory};
 use refinel_core::{
     AnimationEasing, AnimationKeyframe, AnimationSpec, CubicBezier, PropProvenance,
     ResolvedPropValue, RewriteOp, RuntimeValue, format_keyframes, parse_keyframes,
@@ -1568,6 +1568,22 @@ impl StudioView {
                 && !trigger_nodes.contains(node_id)
             {
                 trigger_nodes.push(node_id.clone());
+            }
+            if let RewriteOp::RenameToken {
+                category,
+                old_name,
+                new_name,
+            } = op
+            {
+                let cur = self.inspector_ui.selected_theme_token(*category);
+                let matches_selected = cur == Some(old_name.as_str())
+                    || (cur.is_none()
+                        && self.active_theme_token_name(*category).as_deref()
+                            == Some(old_name.as_str()));
+                if matches_selected {
+                    self.inspector_ui
+                        .set_selected_theme_token(*category, Some(new_name.clone()));
+                }
             }
         }
         for nid in motion_nodes {
