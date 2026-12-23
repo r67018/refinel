@@ -376,7 +376,7 @@ impl StudioView {
                 }
                 TextInputEvent::Submitted(val) => {
                     let trimmed = val.trim().to_string();
-                    if !trimmed.is_empty() && !this.client.chat_busy {
+                    if !trimmed.is_empty() {
                         this.submit_chat_prompt(trimmed, cx);
                     }
                 }
@@ -397,7 +397,6 @@ impl StudioView {
                     TextInputEvent::Submitted(val) => {
                         let trimmed = val.trim().to_string();
                         if !trimmed.is_empty()
-                            && !this.client.node_ai.busy
                             && let Some(node_id) = this.client.selected_node_id.clone()
                         {
                             this.submit_node_ai_prompt(node_id, trimmed, cx);

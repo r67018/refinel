@@ -530,7 +530,7 @@ pub fn render_chat_panel(
     let on_send_btn = Rc::clone(&callbacks.on_send_prompt);
     let on_cancel_btn = Rc::clone(&callbacks.on_cancel);
 
-    let action_btn = if client.chat_busy {
+    let action_btn = if client.chat_busy && !can_send {
         div()
             .id("chat_cancel_btn")
             .flex()
