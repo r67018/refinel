@@ -2859,21 +2859,37 @@ impl AiChatEngine {
 
 /// Uses fast low-effort reasoning on first-turn edits while escalating back to the
 /// user's configured effort on repair turns after any error.
+/// Disables hidden reasoning tokens on the first OpenRouter turn (and downgrades to `low`
+/// elsewhere) for instant-apply UX, escalating back to the user's configured effort on repair
+/// turns after any error.
 fn effective_config_for_turn(cfg: &AiConfig, turn: usize, had_tool_error: bool) -> AiConfig {
     let mut next = cfg.clone();
     if turn > 0 || had_tool_error {
         return next;
     }
 
-    let downgrade_to_low = |effort: &mut String| {
-        let trimmed = effort.trim().to_ascii_lowercase();
-        if matches!(trimmed.as_str(), "medium" | "high" | "xhigh" | "max") {
-            *effort = "low".to_string();
-        }
-    };
     match next.backend {
-        AiBackendKind::OpenAiCompatibleApi => downgrade_to_low(&mut next.api_effort),
-        AiBackendKind::CustomCli => downgrade_to_low(&mut next.cli_effort),
+        AiBackendKind::OpenAiCompatibleApi => {
+            if next
+                .api_base_url
+                .trim()
+                .to_ascii_lowercase()
+                .contains("openrouter.ai")
+            {
+                next.api_effort = "none".to_string();
+            } else {
+                let trimmed = next.api_effort.trim().to_ascii_lowercase();
+                if matches!(trimmed.as_str(), "medium" | "high" | "xhigh" | "max") {
+                    next.api_effort = "low".to_string();
+                }
+            }
+        }
+        AiBackendKind::CustomCli => {
+            let trimmed = next.cli_effort.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "medium" | "high" | "xhigh" | "max") {
+                next.cli_effort = "low".to_string();
+            }
+        }
     }
     next
 }
@@ -4070,6 +4086,21 @@ mod tests {
 
         let repair = effective_config_for_turn(&cfg, 1, true);
         assert_eq!(repair.api_effort, "high");
+
+        let openrouter_cfg = AiConfig {
+            backend: AiBackendKind::OpenAiCompatibleApi,
+            api_base_url: "https://openrouter.ai/api/v1/".to_string(),
+            api_effort: "high".to_string(),
+            ..AiConfig::default()
+        };
+        assert_eq!(
+            effective_config_for_turn(&openrouter_cfg, 0, false).api_effort,
+            "none"
+        );
+        assert_eq!(
+            effective_config_for_turn(&openrouter_cfg, 1, true).api_effort,
+            "high"
+        );
     }
 
     #[test]

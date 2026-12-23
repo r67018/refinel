@@ -2124,10 +2124,14 @@ where
         "tool_choice": "auto"
     });
     let effort = config.api_effort.trim();
-    if !effort.is_empty()
-        && let Some(obj) = body.as_object_mut()
-    {
-        obj.insert("reasoning_effort".to_string(), json!(effort));
+    if let Some(obj) = body.as_object_mut() {
+        if effort.eq_ignore_ascii_case("none") {
+            if base.to_ascii_lowercase().contains("openrouter.ai") {
+                obj.insert("reasoning".to_string(), json!({ "enabled": false }));
+            }
+        } else if !effort.is_empty() {
+            obj.insert("reasoning_effort".to_string(), json!(effort));
+        }
     }
 
     let mut headers: Vec<(&'static str, String)> = Vec::new();
