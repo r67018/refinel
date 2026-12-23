@@ -31,6 +31,7 @@ use tracing::warn;
 
 const MAX_AGENT_TURNS: usize = 12;
 const MAX_EDIT_REPAIR_TURNS: usize = 4;
+const MAX_EMPTY_RESPONSE_RETRIES: usize = 2;
 const MAX_CONVERSATION_ITEMS: usize = 28;
 const MAX_VERIFY_ONLY_TURNS: usize = 4;
 const VERIFY_SCREEN_GUIDANCE: &str = "同じ検証をこれ以上繰り返しても画面は変わりません。検証結果を確認して update_node や apply_edits で変更を適用してください。";
@@ -117,6 +118,7 @@ struct LiveAgentOutcome {
     provider_error: Option<String>,
     missing_node_error: Option<String>,
     final_node_id: Option<String>,
+    empty_finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1052,6 +1054,8 @@ impl AiChatEngine {
         let mut applied_edit = false;
         let mut proposed_variants = false;
         let mut had_tool_error = false;
+        let mut empty_retries = 0usize;
+        let mut empty_finish_reason: Option<String> = None;
         let mut turn_limit = MAX_AGENT_TURNS + 1;
         let mut provider_error = None;
         let mut missing_node_error = None;
@@ -1250,13 +1254,47 @@ impl AiChatEngine {
             }
 
             if turn_out.tool_calls.is_empty() {
+                if turn_text.is_empty() {
+                    if executed_tools.is_empty()
+                        && !applied_edit
+                        && !proposed_variants
+                        && !is_non_retryable_empty_finish_reason(turn_out.finish_reason.as_deref())
+                        && empty_retries < MAX_EMPTY_RESPONSE_RETRIES
+                        && turn + 1 < turn_limit
+                    {
+                        empty_retries += 1;
+                        had_tool_error = true;
+                        warn!(
+                            turn,
+                            empty_retries,
+                            finish_reason = ?turn_out.finish_reason,
+                            "empty provider response; retrying with smaller-step guidance"
+                        );
+                        if let Some(idx) = user_msg_idx
+                            && let Some(ConversationItem::User(prompt_text)) =
+                                conversation.get_mut(idx)
+                            && !prompt_text.contains("[再試行指示]")
+                        {
+                            let guidance = match target {
+                                AgentTarget::Screen => {
+                                    "\n\n[再試行指示] 直前の応答が空でした。1回で巨大な変更を送らず、まず必要な最小単位（1画面または主要な変更ずつ）で編集ツールを呼び出してください。"
+                                }
+                                AgentTarget::Node { .. } => {
+                                    "\n\n[再試行指示] 直前の応答が空でした。対象要素へ update_node で簡潔に変更を適用してください。"
+                                }
+                            };
+                            prompt_text.push_str(guidance);
+                        }
+                        continue;
+                    }
+                    empty_finish_reason = turn_out.finish_reason;
+                    break;
+                }
                 conversation.push(ConversationItem::Assistant {
                     text: turn_out.text,
                     tool_calls: Vec::new(),
                 });
-                if !turn_text.is_empty() {
-                    final_reply = turn_text;
-                }
+                final_reply = turn_text;
                 break;
             }
 
@@ -1443,6 +1481,7 @@ impl AiChatEngine {
             provider_error,
             missing_node_error,
             final_node_id,
+            empty_finish_reason,
         }
     }
 
@@ -2282,7 +2321,7 @@ impl AiChatEngine {
         } else if summary.is_some() || !outcome.executed_tools.is_empty() {
             "画面は変更されていません。".to_string()
         } else {
-            "応答が空でした。設定を確認して再度お試しください。".to_string()
+            empty_response_message(outcome.empty_finish_reason.as_deref())
         };
 
         self.push_message_for_request(
@@ -2443,7 +2482,7 @@ impl AiChatEngine {
                 req_seq,
                 final_node_id,
                 None,
-                Some("応答が空でした。設定を確認して再度お試しください。".to_string()),
+                Some(empty_response_message(outcome.empty_finish_reason.as_deref())),
             )
         }
     }
@@ -3799,6 +3838,14 @@ fn allows_multi_screen_creation(user_prompt: &str) -> bool {
         "複数の画面",
         "複数ページ",
         "複数のページ",
+        "各画面",
+        "全画面",
+        "すべての画面",
+        "全ての画面",
+        "各ページ",
+        "全ページ",
+        "すべてのページ",
+        "全てのページ",
         "別画面",
         "別の画面",
         "別ページ",
@@ -3819,6 +3866,10 @@ fn allows_multi_screen_creation(user_prompt: &str) -> bool {
         "multi-page",
         "multi page",
         "multiple page",
+        "all screens",
+        "each screen",
+        "all pages",
+        "each page",
         "navigate",
         "navigation",
         "add screen",
@@ -3829,6 +3880,38 @@ fn allows_multi_screen_creation(user_prompt: &str) -> bool {
     MULTI_SCREEN_HINTS
         .iter()
         .any(|kw| norm.contains(kw) || lower.contains(kw))
+}
+
+fn is_non_retryable_empty_finish_reason(reason: Option<&str>) -> bool {
+    let Some(r) = reason.map(str::trim) else {
+        return false;
+    };
+    r.eq_ignore_ascii_case("content_filter")
+        || r.eq_ignore_ascii_case("safety")
+        || r.eq_ignore_ascii_case("recitation")
+        || r.eq_ignore_ascii_case("prohibited_content")
+        || r.eq_ignore_ascii_case("blocklist")
+}
+
+fn empty_response_message(finish_reason: Option<&str>) -> String {
+    match finish_reason
+        .map(|r| r.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("length" | "max_tokens") => {
+            "応答が長すぎて途中で終了しました。1画面ずつなど小さい単位に分けて再度お試しください。"
+                .to_string()
+        }
+        Some("content_filter" | "safety" | "recitation" | "prohibited_content" | "blocklist") => {
+            "モデルの安全フィルタにより応答が制限されました。表現を変えて再度お試しください。"
+                .to_string()
+        }
+        Some("malformed_function_call" | "unexpected_tool_call") => {
+            "変更内容の生成に失敗しました。指示を小さく分けて再度お試しください。".to_string()
+        }
+        _ => "モデルから空の応答が返りました。指示を小さく分けるか、再度お試しください。"
+            .to_string(),
+    }
 }
 
 /// Prevents screen-scope AI edits from landing on a hidden screen while the
@@ -4877,6 +4960,10 @@ mod tests {
             "TikTokの画面を作成して、画面繊維を使って複数のページを作成して。"
         ));
         assert!(allows_multi_screen_creation("画面遷移で2画面作って"));
+        assert!(allows_multi_screen_creation(
+            "Youtubeのアプリを作成して。各画面まで作成して"
+        ));
+        assert!(allows_multi_screen_creation("全画面を作成してください"));
         assert!(!allows_multi_screen_creation("タイトルの色を赤にして"));
 
         let new_screen = json!({
@@ -4921,5 +5008,180 @@ mod tests {
 
         let normal = json!({ "edits": [] });
         assert!(format_tool_argument_parse_error(&normal, 0).is_none());
+    }
+
+    #[test]
+    fn empty_response_message_reflects_finish_reason_without_parentheses() {
+        for (reason, expected) in [
+            (Some("length"), "途中で終了"),
+            (Some("max_tokens"), "途中で終了"),
+            (Some("content_filter"), "安全フィルタ"),
+            (Some("malformed_function_call"), "生成に失敗"),
+            (Some("stop"), "空の応答"),
+            (None, "空の応答"),
+        ] {
+            let msg = empty_response_message(reason);
+            assert!(msg.contains(expected), "reason={reason:?} msg={msg}");
+            assert!(!msg.contains('(') && !msg.contains('（'));
+        }
+    }
+
+    async fn spawn_mock_openai_server(
+        responses: Vec<String>,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("local addr");
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded_clone = Arc::clone(&recorded);
+        let handle = tokio::spawn(async move {
+            for sse_body in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = socket.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let req_body = header_end
+                    .map(|end| String::from_utf8_lossy(&buf[end..]).into_owned())
+                    .unwrap_or_default();
+                recorded_clone.lock().unwrap().push(req_body);
+
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                );
+                let _ = socket.write_all(http.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/v1"), recorded, handle)
+    }
+
+    #[tokio::test]
+    async fn live_agent_retries_empty_provider_response_and_recovers() {
+        let source = r#"(app Demo (screen Home (view (vstack :id "root" (text :id "title" :value "Hello")))))"#;
+        let session = Arc::new(DevSession::from_source(source.to_string(), None).expect("session"));
+
+        let empty_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+        let tool_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"update_node\",\"arguments\":\"{\\\"node_id\\\":\\\"title\\\",\\\"props\\\":{\\\"value\\\":\\\"Updated\\\"}}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+
+        let (base_url, recorded, server) =
+            spawn_mock_openai_server(vec![empty_sse, tool_sse]).await;
+
+        let mut cfg = AiConfig {
+            backend: AiBackendKind::OpenAiCompatibleApi,
+            api_base_url: base_url,
+            api_model: "mock-model".to_string(),
+            api_effort: "low".to_string(),
+            ..AiConfig::default()
+        };
+        cfg.sync_active_profiles();
+        let engine = AiChatEngine::with_config(Arc::clone(&session), cfg);
+
+        let reply = engine
+            .send_user_message("Youtubeのアプリを作成して。各画面まで作成して")
+            .await;
+        server.await.expect("mock server done");
+
+        assert_eq!(reply.content, "変更を適用しました。");
+        assert!(session.get_source().await.source.contains("Updated"));
+
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 2, "must retry once after empty turn");
+        assert!(
+            requests[1].contains("[再試行指示]"),
+            "retry request must include smaller-step guidance"
+        );
+
+        let conv = &engine.state.lock().unwrap().conversation;
+        assert!(
+            !conv.iter().any(|item| matches!(
+                item,
+                ConversationItem::Assistant { text, tool_calls }
+                    if text.trim().is_empty() && tool_calls.is_empty()
+            )),
+            "conversation must not retain empty assistant turns"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_agent_reports_finish_reason_and_skips_retry_on_content_filter() {
+        let source = r#"(app Demo (screen Home (view (vstack :id "root" (text :id "title" :value "Hello")))))"#;
+        let session = Arc::new(DevSession::from_source(source.to_string(), None).expect("session"));
+
+        let filtered_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+        let (base_url, recorded, server) = spawn_mock_openai_server(vec![filtered_sse]).await;
+
+        let mut cfg = AiConfig {
+            backend: AiBackendKind::OpenAiCompatibleApi,
+            api_base_url: base_url,
+            api_model: "mock-model".to_string(),
+            ..AiConfig::default()
+        };
+        cfg.sync_active_profiles();
+        let engine = AiChatEngine::with_config(Arc::clone(&session), cfg);
+
+        let reply = engine
+            .send_user_message("Youtubeのアプリを作成して。各画面まで作成して")
+            .await;
+        server.await.expect("mock server done");
+
+        assert!(reply.content.contains("安全フィルタ"));
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+        let conv = &engine.state.lock().unwrap().conversation;
+        assert!(
+            !conv.iter().any(|item| matches!(
+                item,
+                ConversationItem::Assistant { text, tool_calls }
+                    if text.trim().is_empty() && tool_calls.is_empty()
+            )),
+            "conversation must not persist empty assistant turns"
+        );
     }
 }

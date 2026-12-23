@@ -13,6 +13,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Notify;
+use tracing::warn;
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(180);
 const MODEL_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -157,6 +158,7 @@ pub struct ProviderTurnOutput {
     pub text: String,
     pub tool_calls: Vec<ProviderToolCall>,
     pub cli_session_id: Option<String>,
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Debug)]
@@ -248,7 +250,9 @@ pub(crate) fn sanitize_conversation_history(history: &mut Vec<ConversationItem>)
             ConversationItem::Assistant { text, tool_calls } => {
                 pending = None;
                 if tool_calls.is_empty() {
-                    cleaned.push(ConversationItem::Assistant { text, tool_calls });
+                    if !text.trim().is_empty() {
+                        cleaned.push(ConversationItem::Assistant { text, tool_calls });
+                    }
                 } else {
                     let ids = tool_calls.iter().map(|call| call.id.clone()).collect();
                     pending = Some((ConversationItem::Assistant { text, tool_calls }, ids));
@@ -1364,6 +1368,7 @@ where
         text: clean_text,
         tool_calls,
         cli_session_id: parser.session_id,
+        finish_reason: None,
     })
 }
 
@@ -2156,14 +2161,64 @@ where
         headers.push(("Authorization", format!("Bearer {key}")));
     }
 
-    let mut text = String::new();
-    let mut tool_acc: BTreeMap<usize, OpenAiToolAccEntry> = BTreeMap::new();
-    let mut api_error: Option<String> = None;
-    let mut last_finish_reason: Option<String> = None;
+    let mut acc = OpenAiStreamAccumulator::default();
+    let status = stream_openai_sse(&url, &headers, &body, cancel, |data| {
+        acc.feed_sse_data(data, on_text_delta, &on_stream_event);
+    })
+    .await?;
 
-    let emit_tool_entry = |idx: usize,
-                           entry: &mut OpenAiToolAccEntry,
-                           tx: &Option<tokio::sync::mpsc::UnboundedSender<ProviderStreamEvent>>| {
+    if status.http_code >= 400 {
+        let msg = extract_http_error_message(&status.non_sse_body, status.http_code);
+        return Err(ProviderError::Failed(format!("APIエラー: {msg}")));
+    }
+
+    if acc.is_empty() && acc.api_error.is_none() && !status.non_sse_body.trim().is_empty() {
+        acc.feed_non_sse_body(&status.non_sse_body, on_text_delta, &on_stream_event);
+    }
+
+    if let Some(err) = acc.api_error {
+        return Err(ProviderError::Failed(format!("APIエラー: {err}")));
+    }
+
+    let sse_events = acc.sse_event_count;
+    let saw_reasoning = acc.saw_reasoning;
+    let output = acc.finish();
+    if output.text.is_empty() && output.tool_calls.is_empty() {
+        warn!(
+            model = %model,
+            base_url = %base,
+            http_code = status.http_code,
+            finish_reason = ?output.finish_reason,
+            sse_events,
+            saw_reasoning,
+            non_sse_bytes = status.non_sse_body.len(),
+            "OpenAI-compatible provider returned empty turn"
+        );
+    }
+
+    Ok(output)
+}
+
+#[derive(Default)]
+struct OpenAiStreamAccumulator {
+    text: String,
+    tool_acc: BTreeMap<usize, OpenAiToolAccEntry>,
+    api_error: Option<String>,
+    last_finish_reason: Option<String>,
+    sse_event_count: usize,
+    saw_reasoning: bool,
+}
+
+impl OpenAiStreamAccumulator {
+    fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.tool_acc.is_empty()
+    }
+
+    fn emit_tool_entry(
+        idx: usize,
+        entry: &mut OpenAiToolAccEntry,
+        tx: &Option<tokio::sync::mpsc::UnboundedSender<ProviderStreamEvent>>,
+    ) {
         if entry.emitted || entry.name.is_empty() {
             return;
         }
@@ -2189,44 +2244,115 @@ where
             }
             entry.emitted = true;
         }
-    };
+    }
 
-    let status = stream_openai_sse(&url, &headers, &body, cancel, |data| {
+    fn feed_sse_data<F: FnMut(&str)>(
+        &mut self,
+        data: &str,
+        on_text_delta: &mut F,
+        on_stream_event: &Option<tokio::sync::mpsc::UnboundedSender<ProviderStreamEvent>>,
+    ) {
+        self.sse_event_count += 1;
         if data == "[DONE]" {
-            for (&idx, entry) in &mut tool_acc {
-                emit_tool_entry(idx, entry, &on_stream_event);
+            for (&idx, entry) in &mut self.tool_acc {
+                Self::emit_tool_entry(idx, entry, on_stream_event);
             }
             return;
         }
         let Ok(val) = serde_json::from_str::<Value>(data) else {
             return;
         };
-        if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
-            api_error = Some(msg.to_string());
+        self.feed_json_payload(&val, on_text_delta, on_stream_event);
+    }
+
+    fn feed_non_sse_body<F: FnMut(&str)>(
+        &mut self,
+        body: &str,
+        on_text_delta: &mut F,
+        on_stream_event: &Option<tokio::sync::mpsc::UnboundedSender<ProviderStreamEvent>>,
+    ) {
+        let Ok(val) = serde_json::from_str::<Value>(body.trim()) else {
+            return;
+        };
+        self.feed_json_payload(&val, on_text_delta, on_stream_event);
+        for (&idx, entry) in &mut self.tool_acc {
+            Self::emit_tool_entry(idx, entry, on_stream_event);
+        }
+    }
+
+    fn feed_json_payload<F: FnMut(&str)>(
+        &mut self,
+        val: &Value,
+        on_text_delta: &mut F,
+        on_stream_event: &Option<tokio::sync::mpsc::UnboundedSender<ProviderStreamEvent>>,
+    ) {
+        if let Some(msg) = extract_json_error_message(val) {
+            self.api_error = Some(msg);
             return;
         }
-        if let Some(delta) = val.pointer("/choices/0/delta") {
-            if let Some(t) = delta.get("content").and_then(Value::as_str)
-                && !t.is_empty()
+
+        if let Some(container) = val
+            .pointer("/choices/0/delta")
+            .or_else(|| val.pointer("/choices/0/message"))
+        {
+            if container
+                .get("reasoning_content")
+                .or_else(|| container.get("reasoning"))
+                .or_else(|| container.get("thought"))
+                .is_some_and(|v| {
+                    v.as_str().is_some_and(|s| !s.is_empty())
+                        || v.as_array().is_some_and(|a| !a.is_empty())
+                })
             {
-                text.push_str(t);
-                on_text_delta(t);
+                self.saw_reasoning = true;
             }
-            if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-                for tc in tcs {
-                    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    // When a subsequent tool index begins streaming, earlier tool calls are complete.
-                    for (&prev_idx, prev_entry) in tool_acc.range_mut(..idx) {
-                        emit_tool_entry(prev_idx, prev_entry, &on_stream_event);
+
+            if let Some(content) = container.get("content") {
+                match content {
+                    Value::String(t) if !t.is_empty() => {
+                        self.text.push_str(t);
+                        on_text_delta(t);
                     }
-                    let entry = tool_acc.entry(idx).or_insert_with(|| OpenAiToolAccEntry {
-                        id: String::new(),
-                        name: String::new(),
-                        raw_args: String::new(),
-                        emitted: false,
-                        edits_scanner: None,
-                        extra_content: None,
-                    });
+                    Value::Array(parts) => {
+                        for part in parts {
+                            if part.get("thought").and_then(Value::as_bool) == Some(true)
+                                || part.get("type").and_then(Value::as_str) == Some("thinking")
+                            {
+                                self.saw_reasoning = true;
+                                continue;
+                            }
+                            if let Some(t) = part
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                self.text.push_str(t);
+                                on_text_delta(t);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(tcs) = container.get("tool_calls").and_then(Value::as_array) {
+                for (pos, tc) in tcs.iter().enumerate() {
+                    let idx = self.resolve_tool_index(tc, pos, tcs.len());
+                    // When a subsequent tool index begins streaming, earlier tool calls are complete.
+                    for (&prev_idx, prev_entry) in self.tool_acc.range_mut(..idx) {
+                        Self::emit_tool_entry(prev_idx, prev_entry, on_stream_event);
+                    }
+                    let entry = self
+                        .tool_acc
+                        .entry(idx)
+                        .or_insert_with(|| OpenAiToolAccEntry {
+                            id: String::new(),
+                            name: String::new(),
+                            raw_args: String::new(),
+                            emitted: false,
+                            edits_scanner: None,
+                            extra_content: None,
+                        });
                     if let Some(extra) = tc.get("extra_content").filter(|v| !v.is_null()) {
                         entry.extra_content = Some(extra.clone());
                     } else if let Some(sig) = tc
@@ -2239,7 +2365,7 @@ where
                         }));
                     } else if entry.extra_content.is_none()
                         && let Some(delta_extra) =
-                            delta.get("extra_content").filter(|v| !v.is_null())
+                            container.get("extra_content").filter(|v| !v.is_null())
                     {
                         entry.extra_content = Some(delta_extra.clone());
                     }
@@ -2253,17 +2379,22 @@ where
                     {
                         entry.name.push_str(name);
                     }
-                    if let Some(arg_part) =
-                        tc.pointer("/function/arguments").and_then(Value::as_str)
-                    {
-                        entry.raw_args.push_str(arg_part);
+                    let arg_chunk: Option<String> = match tc.pointer("/function/arguments") {
+                        Some(Value::String(s)) => Some(s.clone()),
+                        Some(v @ (Value::Object(_) | Value::Array(_))) => {
+                            serde_json::to_string(v).ok()
+                        }
+                        _ => None,
+                    };
+                    if let Some(arg_part) = arg_chunk {
+                        entry.raw_args.push_str(&arg_part);
                         if entry.name == "apply_edits" && on_stream_event.is_some() {
                             let scanner = entry
                                 .edits_scanner
                                 .get_or_insert_with(ApplyEditsStreamScanner::default);
-                            let completed = scanner.feed(arg_part);
+                            let completed = scanner.feed(&arg_part);
                             if !completed.is_empty()
-                                && let Some(sender) = &on_stream_event
+                                && let Some(sender) = on_stream_event
                             {
                                 let call_id = if entry.id.is_empty() {
                                     format!("call-{idx}")
@@ -2283,65 +2414,107 @@ where
                 }
             }
         }
+
         if let Some(reason) = val
             .pointer("/choices/0/finish_reason")
             .and_then(Value::as_str)
             .filter(|r| !r.is_empty())
         {
-            last_finish_reason = Some(reason.to_string());
-            for (&idx, entry) in &mut tool_acc {
-                emit_tool_entry(idx, entry, &on_stream_event);
+            self.last_finish_reason = Some(reason.to_string());
+            for (&idx, entry) in &mut self.tool_acc {
+                Self::emit_tool_entry(idx, entry, on_stream_event);
             }
         }
-    })
-    .await?;
-
-    if let Some(err) = api_error {
-        return Err(ProviderError::Failed(format!("APIエラー: {err}")));
-    }
-    if status.http_code >= 400 {
-        let msg = extract_http_error_message(&status.non_sse_body, status.http_code);
-        return Err(ProviderError::Failed(format!("APIエラー: {msg}")));
     }
 
-    let truncated_by_length = last_finish_reason
-        .as_deref()
-        .is_some_and(|r| r.eq_ignore_ascii_case("length") || r.eq_ignore_ascii_case("max_tokens"));
-    let mut tool_calls = Vec::new();
-    for (idx, entry) in tool_acc {
-        if !entry.name.is_empty() {
-            let final_id = if entry.id.is_empty() {
-                format!("call-{idx}")
+    fn resolve_tool_index(&self, tc: &Value, pos: usize, batch_len: usize) -> usize {
+        if let Some(explicit) = tc.get("index").and_then(Value::as_u64) {
+            return explicit as usize;
+        }
+        if let Some(id) = tc
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(&existing) = self
+                .tool_acc
+                .iter()
+                .find_map(|(k, entry)| (entry.id == id).then_some(k))
+            {
+                return existing;
+            }
+            return self.tool_acc.keys().next_back().map_or(0, |&k| k + 1);
+        }
+        if batch_len > 1 {
+            return pos;
+        }
+        let has_name = tc
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if let Some((&last_idx, last_entry)) = self.tool_acc.iter().next_back() {
+            if has_name && !last_entry.name.is_empty() {
+                last_idx + 1
             } else {
-                entry.id
-            };
-            let trimmed = entry.raw_args.trim();
-            let arguments = if trimmed.is_empty() {
-                json!({})
-            } else {
-                match serde_json::from_str::<Value>(trimmed) {
-                    Ok(v) => v,
-                    Err(err) => json!({
-                        "__refinel_parse_error": err.to_string(),
-                        "__refinel_truncated": truncated_by_length,
-                        "__refinel_raw_bytes": trimmed.len(),
-                    }),
-                }
-            };
-            tool_calls.push(ProviderToolCall {
-                id: final_id,
-                name: entry.name,
-                arguments,
-                extra_content: entry.extra_content,
-            });
+                last_idx
+            }
+        } else {
+            0
         }
     }
 
-    Ok(ProviderTurnOutput {
-        text: text.trim().to_string(),
-        tool_calls,
-        cli_session_id: None,
-    })
+    fn finish(self) -> ProviderTurnOutput {
+        let truncated_by_length = self.last_finish_reason.as_deref().is_some_and(|r| {
+            r.eq_ignore_ascii_case("length") || r.eq_ignore_ascii_case("max_tokens")
+        });
+        let mut tool_calls = Vec::new();
+        for (idx, entry) in self.tool_acc {
+            if !entry.name.is_empty() {
+                let final_id = if entry.id.is_empty() {
+                    format!("call-{idx}")
+                } else {
+                    entry.id
+                };
+                let trimmed = entry.raw_args.trim();
+                let arguments = if trimmed.is_empty() {
+                    json!({})
+                } else {
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(v) => v,
+                        Err(err) => json!({
+                            "__refinel_parse_error": err.to_string(),
+                            "__refinel_truncated": truncated_by_length,
+                            "__refinel_raw_bytes": trimmed.len(),
+                        }),
+                    }
+                };
+                tool_calls.push(ProviderToolCall {
+                    id: final_id,
+                    name: entry.name,
+                    arguments,
+                    extra_content: entry.extra_content,
+                });
+            }
+        }
+
+        ProviderTurnOutput {
+            text: self.text.trim().to_string(),
+            tool_calls,
+            cli_session_id: None,
+            finish_reason: self.last_finish_reason,
+        }
+    }
+}
+
+fn extract_json_error_message(val: &Value) -> Option<String> {
+    val.pointer("/error/message")
+        .or_else(|| val.pointer("/0/error/message"))
+        .or_else(|| val.get("error").filter(|v| v.is_string()))
+        .or_else(|| val.pointer("/0/error").filter(|v| v.is_string()))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 struct HttpStreamResult {
@@ -2422,7 +2595,7 @@ where
             }
         } else if line.starts_with("event:") || line.starts_with(':') {
             // SSE event name / comment
-        } else if non_sse_body.len() < 8192 {
+        } else if non_sse_body.len() < 512 * 1024 {
             non_sse_body.push_str(line);
             non_sse_body.push('\n');
         }
@@ -3558,5 +3731,109 @@ mod tests {
             extract_http_error_message(array_err, 400),
             "HTTP 400 Function call is missing a thought_signature"
         );
+    }
+
+    #[test]
+    fn sanitize_conversation_history_drops_empty_assistant_turns() {
+        let mut history = vec![
+            user_item("Youtubeのアプリを作成して"),
+            ConversationItem::Assistant {
+                text: String::new(),
+                tool_calls: Vec::new(),
+            },
+            ConversationItem::Assistant {
+                text: "   \n ".to_string(),
+                tool_calls: Vec::new(),
+            },
+            user_item("作成して"),
+            ConversationItem::Assistant {
+                text: "変更を適用しました。".to_string(),
+                tool_calls: Vec::new(),
+            },
+        ];
+
+        sanitize_conversation_history(&mut history);
+
+        assert_eq!(
+            history,
+            vec![
+                user_item("Youtubeのアプリを作成して"),
+                user_item("作成して"),
+                ConversationItem::Assistant {
+                    text: "変更を適用しました。".to_string(),
+                    tool_calls: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn openai_stream_accumulator_handles_gemini_array_errors_non_sse_and_indexless_tools() {
+        // 1. Array-wrapped SSE error
+        let mut err_acc = OpenAiStreamAccumulator::default();
+        let mut noop = |_: &str| {};
+        err_acc.feed_sse_data(
+            r#"[{"error":{"code":500,"message":"Internal error encountered"}}]"#,
+            &mut noop,
+            &None,
+        );
+        assert_eq!(
+            err_acc.api_error.as_deref(),
+            Some("Internal error encountered")
+        );
+
+        // 2. HTTP 200 non-SSE JSON fallback with choices[0].message and object arguments
+        let mut non_sse_acc = OpenAiStreamAccumulator::default();
+        let mut streamed = String::new();
+        non_sse_acc.feed_non_sse_body(
+            r#"{
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "text": "hidden thought"},
+                            {"type": "text", "text": "変更します"}
+                        ],
+                        "tool_calls": [
+                            {"id": "call-a", "type": "function", "function": {"name": "update_node", "arguments": {"node_id": "title", "props": {"size": 32}}}},
+                            {"id": "call-b", "type": "function", "function": {"name": "verify", "arguments": {}}}
+                        ]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }"#,
+            &mut |d| streamed.push_str(d),
+            &None,
+        );
+        assert!(non_sse_acc.saw_reasoning);
+        let out = non_sse_acc.finish();
+        assert_eq!(streamed, "変更します");
+        assert_eq!(out.text, "変更します");
+        assert_eq!(out.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(out.tool_calls.len(), 2);
+        assert_eq!(out.tool_calls[0].id, "call-a");
+        assert_eq!(out.tool_calls[0].name, "update_node");
+        assert_eq!(out.tool_calls[0].arguments["node_id"], json!("title"));
+        assert_eq!(out.tool_calls[1].id, "call-b");
+        assert_eq!(out.tool_calls[1].name, "verify");
+
+        // 3. Empty SSE turn preserves finish_reason and reasoning detection
+        let mut empty_acc = OpenAiStreamAccumulator::default();
+        empty_acc.feed_sse_data(
+            r#"{"choices":[{"delta":{"reasoning_content":"planning..."},"finish_reason":null}]}"#,
+            &mut noop,
+            &None,
+        );
+        empty_acc.feed_sse_data(
+            r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            &mut noop,
+            &None,
+        );
+        empty_acc.feed_sse_data("[DONE]", &mut noop, &None);
+        assert!(empty_acc.saw_reasoning);
+        let empty_out = empty_acc.finish();
+        assert!(empty_out.text.is_empty());
+        assert!(empty_out.tool_calls.is_empty());
+        assert_eq!(empty_out.finish_reason.as_deref(), Some("length"));
     }
 }
