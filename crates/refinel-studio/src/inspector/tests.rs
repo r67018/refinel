@@ -1901,29 +1901,7 @@ fn state_tab_lists_only_overridden_or_armed_props_and_offers_remaining_in_add_me
 }
 
 #[test]
-fn token_display_names_hide_shorthand_and_preserve_custom_names() {
-    assert_eq!(token_display_name(TokenCategory::Space, "xs"), "tight");
-    assert_eq!(token_display_name(TokenCategory::Space, "sm"), "compact");
-    assert_eq!(token_display_name(TokenCategory::Space, "md"), "normal");
-    assert_eq!(token_display_name(TokenCategory::Space, "lg"), "relaxed");
-    assert_eq!(token_display_name(TokenCategory::Space, "xl"), "loose");
-    assert_eq!(
-        token_display_name(TokenCategory::Space, "card-gap"),
-        "card-gap"
-    );
-
-    assert_eq!(token_display_name(TokenCategory::Radius, "none"), "sharp");
-    assert_eq!(token_display_name(TokenCategory::Radius, "xs"), "subtle");
-    assert_eq!(token_display_name(TokenCategory::Radius, "sm"), "small");
-    assert_eq!(token_display_name(TokenCategory::Radius, "md"), "medium");
-    assert_eq!(token_display_name(TokenCategory::Radius, "lg"), "large");
-    assert_eq!(token_display_name(TokenCategory::Radius, "xl"), "round");
-    assert_eq!(token_display_name(TokenCategory::Radius, "full"), "pill");
-    assert_eq!(token_display_name(TokenCategory::Radius, "sheet"), "sheet");
-
-    assert_eq!(token_display_name(TokenCategory::Color, "bg"), "background");
-    assert_eq!(token_display_name(TokenCategory::Color, "primary"), "primary");
-
+fn sanitize_token_name_normalizes_user_input() {
     assert_eq!(
         sanitize_token_name_input("  card padding  "),
         Some("card-padding".to_string())
@@ -1936,11 +1914,11 @@ fn token_display_names_hide_shorthand_and_preserve_custom_names() {
 }
 
 #[test]
-fn next_new_tokens_avoid_both_raw_and_display_collisions() {
+fn next_new_tokens_pick_minimal_human_readable_presets_and_avoid_collisions() {
     let tokens = TokensSnapshot {
         colors: vec![
             refinel_core::ColorTokenSnapshot {
-                name: "bg".to_string(),
+                name: "background".to_string(),
                 light: "#F8FAFC".to_string(),
                 dark: "#0F172A".to_string(),
             },
@@ -1952,20 +1930,20 @@ fn next_new_tokens_avoid_both_raw_and_display_collisions() {
         ],
         spaces: vec![
             refinel_core::NumberTokenSnapshot {
-                name: "sm".to_string(),
+                name: "compact".to_string(),
                 value: 8.0,
             },
             refinel_core::NumberTokenSnapshot {
-                name: "md".to_string(),
+                name: "normal".to_string(),
                 value: 16.0,
             },
             refinel_core::NumberTokenSnapshot {
-                name: "lg".to_string(),
+                name: "relaxed".to_string(),
                 value: 24.0,
             },
         ],
         radii: vec![refinel_core::NumberTokenSnapshot {
-            name: "md".to_string(),
+            name: "medium".to_string(),
             value: 12.0,
         }],
         styles: Vec::new(),
@@ -1977,11 +1955,9 @@ fn next_new_tokens_avoid_both_raw_and_display_collisions() {
         usage_counts: std::collections::BTreeMap::new(),
     };
 
-    // bg occupies background, surface is present -> next preset is text.
     let (color_name, _, _) = next_new_color_token(&tokens);
     assert_eq!(color_name, "text");
 
-    // When all 4 defaults exist, fall back to color-1.
     let mut full_colors = tokens.clone();
     full_colors.colors.push(refinel_core::ColorTokenSnapshot {
         name: "text".to_string(),

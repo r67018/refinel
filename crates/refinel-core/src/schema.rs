@@ -957,19 +957,19 @@ fn components_reference() -> Value {
                 "view": {
                     "id": "root",
                     "kind": "hstack",
-                    "props": { "gap": ":space/sm", "padding": ":space/sm", "bg": ":color/surface", "radius": ":radius/md", "width": ":fill", "align": ":center" },
+                    "props": { "gap": ":space/compact", "padding": ":space/compact", "bg": ":color/surface", "radius": ":radius/medium", "width": ":fill", "align": ":center" },
                     "children": [
                         {
                             "id": "home_tab",
                             "kind": "button",
-                            "props": { "label": "Home", "bg": ":color/field", "color": ":color/text", "radius": ":radius/md", "on-tap": { "action": "go-home", "args": [] } },
-                            "states": [{ "name": "active", "when": { "kind": "binary", "op": "=", "left": { "kind": "var", "name": "active" }, "right": "Home" }, "props": { "bg": ":color/primary", "color": ":color/on-accent" } }]
+                            "props": { "label": "Home", "bg": ":color/surface", "color": ":color/text", "radius": ":radius/medium", "on-tap": { "action": "go-home", "args": [] } },
+                            "states": [{ "name": "active", "when": { "kind": "binary", "op": "=", "left": { "kind": "var", "name": "active" }, "right": "Home" }, "props": { "bg": ":color/primary", "color": ":color/background" } }]
                         },
                         {
                             "id": "settings_tab",
                             "kind": "button",
-                            "props": { "label": "Settings", "bg": ":color/field", "color": ":color/text", "radius": ":radius/md", "on-tap": { "action": "go-settings", "args": [] } },
-                            "states": [{ "name": "active", "when": { "kind": "binary", "op": "=", "left": { "kind": "var", "name": "active" }, "right": "Settings" }, "props": { "bg": ":color/primary", "color": ":color/on-accent" } }]
+                            "props": { "label": "Settings", "bg": ":color/surface", "color": ":color/text", "radius": ":radius/medium", "on-tap": { "action": "go-settings", "args": [] } },
+                            "states": [{ "name": "active", "when": { "kind": "binary", "op": "=", "left": { "kind": "var", "name": "active" }, "right": "Settings" }, "props": { "bg": ":color/primary", "color": ":color/background" } }]
                         }
                     ]
                 }

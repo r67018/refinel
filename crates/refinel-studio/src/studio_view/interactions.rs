@@ -691,30 +691,22 @@ impl StudioView {
         let Some(candidate) = inspector::sanitize_token_name_input(raw_input) else {
             return Ok(None);
         };
-        if candidate == old_name
-            || candidate == inspector::token_display_name(category, &old_name)
-        {
+        if candidate == old_name {
             return Ok(None);
         }
         let collides = match category {
-            TokenCategory::Color => tokens.colors.iter().any(|t| {
-                t.name != old_name
-                    && (t.name.eq_ignore_ascii_case(&candidate)
-                        || inspector::token_display_name(category, &t.name)
-                            .eq_ignore_ascii_case(&candidate))
-            }),
-            TokenCategory::Space => tokens.spaces.iter().any(|t| {
-                t.name != old_name
-                    && (t.name.eq_ignore_ascii_case(&candidate)
-                        || inspector::token_display_name(category, &t.name)
-                            .eq_ignore_ascii_case(&candidate))
-            }),
-            TokenCategory::Radius => tokens.radii.iter().any(|t| {
-                t.name != old_name
-                    && (t.name.eq_ignore_ascii_case(&candidate)
-                        || inspector::token_display_name(category, &t.name)
-                            .eq_ignore_ascii_case(&candidate))
-            }),
+            TokenCategory::Color => tokens
+                .colors
+                .iter()
+                .any(|t| t.name != old_name && t.name.eq_ignore_ascii_case(&candidate)),
+            TokenCategory::Space => tokens
+                .spaces
+                .iter()
+                .any(|t| t.name != old_name && t.name.eq_ignore_ascii_case(&candidate)),
+            TokenCategory::Radius => tokens
+                .radii
+                .iter()
+                .any(|t| t.name != old_name && t.name.eq_ignore_ascii_case(&candidate)),
         };
         if collides {
             return Err("同じ名前の項目がすでにあります");
@@ -729,9 +721,7 @@ impl StudioView {
         cx: &mut Context<Self>,
     ) {
         let key = format!("tok_name:{}", category.as_str());
-        let display = raw_name
-            .map(|n| inspector::token_display_name(category, n))
-            .unwrap_or_default();
+        let display = raw_name.unwrap_or_default().to_string();
         self.inspector_drafts.insert(key.clone(), display.clone());
         if let Some(entity) = self.inspector_inputs.get(&key).cloned() {
             entity.update(cx, |inp, cx| inp.set_text(display, cx));

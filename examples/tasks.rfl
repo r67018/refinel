@@ -3,7 +3,7 @@
     (use clipboard/copy))
 
   (tokens
-    (color :bg :light "#FFFFFF" :dark "#202124")
+    (color :background :light "#FFFFFF" :dark "#202124")
     (color :surface :light "#FFFFFF" :dark "#1E293B")
     (color :field :light "#FFFFFF" :dark "#303134")
     (color :text :light "#202124" :dark "#E8EAED")
@@ -15,10 +15,10 @@
     (color :primary :light "#1A73E8" :dark "#8AB4F8")
     (color :on-accent :light "#FFFFFF" :dark "#0B1B33")
     (color :danger :light "#D93025" :dark "#F28B82")
-    (space :sm 8)
-    (space :md 16)
-    (space :lg 24)
-    (radius :md 28))
+    (space :compact 8)
+    (space :normal 16)
+    (space :relaxed 24)
+    (radius :medium 28))
 
   (record Task (id :int) (title :string) (priority :int) (done :bool))
   (enum Filter All Active Completed)
@@ -95,8 +95,8 @@
           (set! copied true))))
 
   (view
-    (vstack :id "home" :gap :space/md :padding :space/lg :bg :color/bg :width 420
-      (hstack :id "logo_row" :gap 0 :padding :space/sm
+    (vstack :id "home" :gap :space/normal :padding :space/relaxed :bg :color/background :width 420
+      (hstack :id "logo_row" :gap 0 :padding :space/compact
         (text :id "logo_t" :value "T" :size 40 :weight :bold :color :color/g-blue :font "Roboto")
         (text :id "logo_a" :value "a" :size 40 :weight :bold :color :color/g-red :font "Roboto")
         (text :id "logo_s" :value "s" :size 40 :weight :bold :color :color/g-yellow :font "Roboto")
@@ -104,20 +104,20 @@
         (text :id "logo_s2" :value "s" :size 40 :weight :bold :color :color/g-blue :font "Roboto"))
       (text :id "summary_title" :value (format-summary tasks active-filter)
             :size 13 :weight :regular :color :color/muted :font "Roboto")
-      (hstack :id "input_surface" :padding :space/md :bg :color/field
-              :radius :radius/md :width 388 :height 56 :gap :space/sm
+      (hstack :id "input_surface" :padding :space/normal :bg :color/field
+              :radius :radius/medium :width 388 :height 56 :gap :space/compact
         (text-field :id "task_input" :placeholder "Search or add a task" :bind draft-title
                     :on-submit (call submit-task)
                     :size 16 :weight :regular :color :color/text :font "Roboto")
         (button :id "add_btn" :label "" :icon :icon/plus
-                :bg :color/primary :color :color/on-accent :radius :radius/md
+                :bg :color/primary :color :color/on-accent :radius :radius/medium
                 :width 40 :height 40
                 :on-tap (call submit-task)))
       (if :id "error_notice" (not (empty? error-message))
-        (box :id "error_banner" :padding :space/sm :bg :color/field :radius 12 :width 388
+        (box :id "error_banner" :padding :space/compact :bg :color/field :radius 12 :width 388
           (text :id "error_text" :value error-message :size 14 :weight :medium :color :color/danger :font "Roboto"))
         (box :id "error_spacer" :height 0))
-      (hstack :id "filter_bar" :gap :space/sm :padding :space/sm
+      (hstack :id "filter_bar" :gap :space/compact :padding :space/compact
         (button :id "filter_all_btn" :label "All"
                 :bg :color/primary :color :color/on-accent :radius 18
                 :on-tap (call set-filter Filter/All))
@@ -127,7 +127,7 @@
         (button :id "filter_completed_btn" :label "Completed"
                 :bg :color/surface :color :color/muted :radius 18
                 :on-tap (call set-filter Filter/Completed)))
-      (hstack :id "actions_bar" :gap :space/sm :padding :space/sm
+      (hstack :id "actions_bar" :gap :space/compact :padding :space/compact
         (button :id "toggle_top_btn" :label "Top"
                 :bg :color/surface :color :color/muted :radius 18
                 :on-tap (call toggle-top))
@@ -136,13 +136,13 @@
                 :on-tap (call copy-visible)))
       (vstack :id "tasks_area" :width 388 :height 300
         (if :id "tasks_empty_switch" (empty? (filter-tasks tasks active-filter))
-          (box :id "empty_state" :padding :space/lg :bg :color/surface :radius 16 :width 388
+          (box :id "empty_state" :padding :space/relaxed :bg :color/surface :radius 16 :width 388
             (text :id "empty_state_text" :value "No matching tasks" :size 15 :color :color/muted :font "Roboto"))
-          (vstack :id "tasks_list_box" :gap :space/sm :width 388
+          (vstack :id "tasks_list_box" :gap :space/compact :width 388
             (for :id "task_list" [task (sort-tasks (filter-tasks tasks active-filter))] :key (. task id)
-              (hstack :id "task_row" :gap :space/lg :padding :space/md :bg :color/field :radius 16 :width 388
+              (hstack :id "task_row" :gap :space/relaxed :padding :space/normal :bg :color/field :radius 16 :width 388
                 (button :id "task_toggle_btn" :label (if (. task done) "Done" "Open") :icon :icon/check
-                        :bg :color/surface :color :color/g-blue :radius :radius/md
+                        :bg :color/surface :color :color/g-blue :radius :radius/medium
                         :width 32 :height 32
                         :on-tap (call toggle-item (. task id)))
                 (text :id "task_title" :value (. task title)
