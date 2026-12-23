@@ -1,5 +1,6 @@
 pub mod ai_chat;
 pub mod ai_config;
+pub(crate) mod ai_offline;
 pub mod ai_providers;
 pub mod mcp;
 pub mod protocol;
@@ -24,7 +25,7 @@ pub use mcp::{
     McpBackend, McpServer, ToolRpcRequest, ToolRpcResponse, check_server_health, run_stdio_mcp,
 };
 pub use protocol::{
-    ClientMessage, PreviewOverlay, SelectionState, ServerMessage, VariantProposalInput,
+    ClientMessage, EditTarget, PreviewOverlay, SelectionState, ServerMessage, VariantProposalInput,
     VariantSnapshot,
 };
 pub use session::{

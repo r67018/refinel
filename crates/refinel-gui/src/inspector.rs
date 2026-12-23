@@ -929,7 +929,7 @@ fn render_literal_editor(
                     out,
                 );
             }
-            ResolvedPropValue::Number { .. } => render_numeric_editor(
+            ResolvedPropValue::Number { .. } | ResolvedPropValue::Percent { .. } => render_numeric_editor(
                 ui,
                 &node.id,
                 prop,
@@ -1931,7 +1931,7 @@ fn render_keyword_pills(
 ) {
     let current = match effective {
         ResolvedPropValue::Keyword { value } => fonts::normalize_keyword(value).to_string(),
-        _ => options.first().copied().unwrap_or("center").to_string(),
+        _ => options.first().copied().unwrap_or("leading").to_string(),
     };
 
     ui.horizontal_wrapped(|ui| {
@@ -2726,11 +2726,9 @@ fn slider_range(prop_name: &str) -> (f64, f64) {
 
 fn align_options(kind: &str) -> &'static [&'static str] {
     match kind {
-        "vstack" | "text" | "text-field" => &["leading", "center", "trailing"],
-        "hstack" => &["top", "center", "bottom"],
-        "box" => &[
-            "center",
+        "vstack" | "hstack" | "zstack" | "box" => &[
             "leading",
+            "center",
             "trailing",
             "top",
             "bottom",
@@ -2739,7 +2737,8 @@ fn align_options(kind: &str) -> &'static [&'static str] {
             "bottom-leading",
             "bottom-trailing",
         ],
-        _ => &["center"],
+        "text" | "text-field" => &["leading", "center", "trailing"],
+        _ => &["leading"],
     }
 }
 

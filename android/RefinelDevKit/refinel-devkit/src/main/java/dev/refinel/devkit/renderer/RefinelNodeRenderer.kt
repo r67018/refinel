@@ -237,7 +237,8 @@ object RefinelTypography {
     fun textAlign(keyword: String?): TextAlign = when (normalizeKeyword(keyword)?.lowercase()) {
         "leading", "left" -> TextAlign.Start
         "trailing", "right" -> TextAlign.End
-        else -> TextAlign.Center
+        "center" -> TextAlign.Center
+        else -> TextAlign.Start
     }
 }
 
@@ -350,17 +351,17 @@ fun RefinelNodeRenderer(
         }
 
         "box" -> {
-            val alignment = when (keywordValue(props["align"])?.lowercase()) {
-                "center" -> Alignment.Center
-                "leading", "left" -> Alignment.CenterStart
-                "trailing", "right" -> Alignment.CenterEnd
-                "top" -> Alignment.TopCenter
-                "bottom" -> Alignment.BottomCenter
-                "top-leading", "left-top" -> Alignment.TopStart
-                "top-trailing", "right-top" -> Alignment.TopEnd
-                "bottom-leading", "left-bottom" -> Alignment.BottomStart
-                "bottom-trailing", "right-bottom" -> Alignment.BottomEnd
-                else -> Alignment.TopStart
+            val anchor = alignAnchor(keywordValue(props["align"]))
+            val alignment = when (anchor.horizontal to anchor.vertical) {
+                0 to 1 -> Alignment.CenterStart
+                2 to 1 -> Alignment.CenterEnd
+                1 to 0 -> Alignment.TopCenter
+                1 to 2 -> Alignment.BottomCenter
+                0 to 0 -> Alignment.TopStart
+                2 to 0 -> Alignment.TopEnd
+                0 to 2 -> Alignment.BottomStart
+                2 to 2 -> Alignment.BottomEnd
+                else -> Alignment.Center
             }
             val modifier = buildContainerModifier(
                 props = props,
@@ -501,7 +502,7 @@ fun RefinelNodeRenderer(
                 modifier = modifier.safeDrawingPadding()
             }
             val isIconOnly = iconName != null && labelText.isEmpty()
-            val hasExplicitSize = numberValue(props["width"]) != null || numberValue(props["height"]) != null
+            val hasExplicitSize = numberValue(props["width"]) != null || percentValue(props["width"]) != null || numberValue(props["height"]) != null || percentValue(props["height"]) != null
             modifier = if (paddingVal != null) {
                 modifier.padding(paddingVal.dp)
             } else if (isIconOnly && hasExplicitSize) {
@@ -602,6 +603,132 @@ fun RefinelNodeRenderer(
                 } else {
                     null
                 },
+            )
+        }
+
+        "image" -> {
+            val alt = stringValue(props["alt"]) ?: stringValue(props["src"]) ?: "Image"
+            val widthVal = numberValue(props["width"]) ?: 200.0
+            val heightVal = numberValue(props["height"]) ?: 140.0
+            Box(
+                modifier = Modifier
+                    .width(widthVal.dp)
+                    .height(heightVal.dp)
+                    .background(defaultForeground.copy(alpha = 0.08f))
+                    .testTag(node.id),
+                contentAlignment = Alignment.Center,
+            ) {
+                BasicText(text = alt, style = TextStyle(color = defaultForeground.copy(alpha = 0.6f)))
+            }
+        }
+
+        "toggle" -> {
+            val label = stringValue(props["label"]) ?: ""
+            val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val checked = bound?.value == "true"
+            val accent = colorValue(props["accent"], isDark) ?: Color(0xFF2563EB)
+            val changeAction = actionValue(props["on-change"])
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .clickable {
+                        if (bound != null) {
+                            onSetState(bound.stateName, RuntimeValue.Bool(!checked))
+                        }
+                        if (changeAction != null) {
+                            onInvokeAction(changeAction.name, changeAction.args)
+                        }
+                    }
+                    .testTag(node.id),
+            ) {
+                if (label.isNotEmpty()) {
+                    BasicText(text = label, style = TextStyle(color = defaultForeground))
+                }
+                Box(
+                    modifier = Modifier
+                        .width(44.dp)
+                        .height(24.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (checked) accent else defaultForeground.copy(alpha = 0.2f))
+                        .padding(2.dp),
+                    contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(20.dp)
+                            .height(20.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.White),
+                    )
+                }
+            }
+        }
+
+        "checkbox" -> {
+            val label = stringValue(props["label"]) ?: ""
+            val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val checked = bound?.value == "true"
+            val accent = colorValue(props["accent"], isDark) ?: Color(0xFF2563EB)
+            val changeAction = actionValue(props["on-change"])
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .clickable {
+                        if (bound != null) {
+                            onSetState(bound.stateName, RuntimeValue.Bool(!checked))
+                        }
+                        if (changeAction != null) {
+                            onInvokeAction(changeAction.name, changeAction.args)
+                        }
+                    }
+                    .testTag(node.id),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(20.dp)
+                        .height(20.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(if (checked) accent else defaultForeground.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (checked) {
+                        BasicText(text = "✓", style = TextStyle(color = Color.White, fontSize = 13.sp))
+                    }
+                }
+                if (label.isNotEmpty()) {
+                    BasicText(text = label, style = TextStyle(color = defaultForeground))
+                }
+            }
+        }
+
+        "slider", "select", "date-picker", "text-area", "password-field", "spinner" -> {
+            val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val placeholder = stringValue(props["placeholder"]) ?: node.kind
+            val display = bound?.value?.ifEmpty { placeholder } ?: placeholder
+            Box(
+                modifier = Modifier
+                    .background(defaultForeground.copy(alpha = 0.08f))
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag(node.id),
+            ) {
+                BasicText(text = display, style = TextStyle(color = defaultForeground))
+            }
+        }
+
+        "divider" -> {
+            val vertical = keywordValue(props["orientation"]) == "vertical"
+            val thickness = numberValue(props["thickness"]) ?: 1.0
+            val color = colorValue(props["color"], isDark) ?: defaultForeground.copy(alpha = 0.2f)
+            Box(
+                modifier = (if (vertical) {
+                    Modifier.fillMaxHeight().width(thickness.dp)
+                } else {
+                    Modifier.fillMaxWidth().height(thickness.dp)
+                })
+                    .background(color)
+                    .testTag(node.id),
             )
         }
 
@@ -743,14 +870,22 @@ private fun Modifier.applySizeModifiers(
     isRoot: Boolean,
 ): Modifier {
     if (isRoot) return this.fillMaxSize()
+    var modifier = this
     val width = numberValue(props["width"])
     val height = numberValue(props["height"])
-    return when {
-        width != null && height != null -> this.width(width.dp).height(height.dp)
-        width != null -> this.width(width.dp)
-        height != null -> this.height(height.dp)
-        else -> this
+    val widthPercent = percentValue(props["width"])
+    val heightPercent = percentValue(props["height"])
+    if (widthPercent != null) {
+        modifier = modifier.fillMaxWidth((widthPercent / 100.0).coerceIn(0.0, 1.0).toFloat())
+    } else if (width != null) {
+        modifier = modifier.width(width.dp)
     }
+    if (heightPercent != null) {
+        modifier = modifier.fillMaxHeight((heightPercent / 100.0).coerceIn(0.0, 1.0).toFloat())
+    } else if (height != null) {
+        modifier = modifier.height(height.dp)
+    }
+    return modifier
 }
 
 @Composable
@@ -833,15 +968,21 @@ private fun buildLeafModifier(
 private fun stringValue(value: ResolvedPropValue?): String? = when (value) {
     is ResolvedPropValue.Str -> value.value
     is ResolvedPropValue.Number -> value.value.toString()
+    is ResolvedPropValue.Percent -> "${value.value}%"
     is ResolvedPropValue.Bool -> value.value.toString()
     is ResolvedPropValue.Keyword -> value.value
     is ResolvedPropValue.StateBind -> value.value
     is ResolvedPropValue.Icon -> value.name
+    is ResolvedPropValue.Asset -> value.path
+    is ResolvedPropValue.StringList -> value.values.joinToString(", ")
     is ResolvedPropValue.Color, is ResolvedPropValue.Action, null -> null
 }
 
 private fun numberValue(value: ResolvedPropValue?): Double? =
     (value as? ResolvedPropValue.Number)?.value
+
+private fun percentValue(value: ResolvedPropValue?): Double? =
+    (value as? ResolvedPropValue.Percent)?.value
 
 private fun keywordValue(value: ResolvedPropValue?): String? = when (value) {
     is ResolvedPropValue.Keyword -> RefinelTypography.normalizeKeyword(value.value)

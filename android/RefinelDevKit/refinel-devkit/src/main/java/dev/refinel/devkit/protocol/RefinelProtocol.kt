@@ -386,8 +386,16 @@ sealed interface ResolvedPropValue {
     data class Str(val value: String) : ResolvedPropValue
 
     @Serializable
+    @SerialName("string_list")
+    data class StringList(val values: List<String>) : ResolvedPropValue
+
+    @Serializable
     @SerialName("number")
     data class Number(val value: Double) : ResolvedPropValue
+
+    @Serializable
+    @SerialName("percent")
+    data class Percent(val value: Double) : ResolvedPropValue
 
     @Serializable
     @SerialName("bool")
@@ -404,6 +412,10 @@ sealed interface ResolvedPropValue {
     @Serializable
     @SerialName("icon")
     data class Icon(val name: String) : ResolvedPropValue
+
+    @Serializable
+    @SerialName("asset")
+    data class Asset(val name: String, val path: String) : ResolvedPropValue
 
     @Serializable
     @SerialName("action")
@@ -512,8 +524,18 @@ data class NodePatch(
 @Serializable
 data class RenderDiff(
     val revision: Long,
+    @SerialName("app_name")
+    val appName: String? = null,
+    val screen: String? = null,
+    val screens: List<String>? = null,
+    @SerialName("can_go_back")
+    val canGoBack: Boolean? = null,
+    @SerialName("replace_state")
+    val replaceState: Boolean = false,
     @SerialName("state_changes")
     val stateChanges: Map<String, RuntimeValue> = emptyMap(),
+    @SerialName("shared_state")
+    val sharedState: Map<String, RuntimeValue>? = null,
     @SerialName("tokens_changed")
     val tokensChanged: Boolean = false,
     val tokens: TokensSnapshot? = null,
@@ -529,14 +551,27 @@ data class RuntimeSnapshot(
     @SerialName("app_name")
     val appName: String,
     val screen: String,
+    val screens: List<String> = emptyList(),
+    @SerialName("can_go_back")
+    val canGoBack: Boolean = false,
     val tokens: TokensSnapshot,
     val capabilities: List<String> = emptyList(),
     val state: Map<String, RuntimeValue> = emptyMap(),
+    @SerialName("shared_state")
+    val sharedState: Map<String, RuntimeValue> = emptyMap(),
     val tree: RenderNode,
     val revision: Long,
 ) {
     fun applyingDiff(diff: RenderDiff): RuntimeSnapshot {
-        val nextState = state.toMutableMap().apply { putAll(diff.stateChanges) }
+        val nextScreen = diff.screen ?: screen
+        val nextScreens = diff.screens ?: screens
+        val nextCanGoBack = diff.canGoBack ?: canGoBack
+        val nextState = if (diff.replaceState) {
+            diff.stateChanges.toMap()
+        } else {
+            state.toMutableMap().apply { putAll(diff.stateChanges) }
+        }
+        val nextSharedState = diff.sharedState ?: sharedState
         val nextTokens = if (diff.tokensChanged && diff.tokens != null) diff.tokens else tokens
         val nextTree = when {
             diff.fullTree != null -> diff.fullTree
@@ -547,8 +582,13 @@ data class RuntimeSnapshot(
             else -> tree
         }
         return copy(
+            appName = diff.appName ?: appName,
+            screen = nextScreen,
+            screens = nextScreens,
+            canGoBack = nextCanGoBack,
             tokens = nextTokens,
             state = nextState,
+            sharedState = nextSharedState,
             tree = nextTree,
             revision = diff.revision,
         )
@@ -571,6 +611,10 @@ sealed interface LiteralValue {
     @Serializable
     @SerialName("float")
     data class FloatVal(val value: Double) : LiteralValue
+
+    @Serializable
+    @SerialName("percent")
+    data class Percent(val value: Double) : LiteralValue
 
     @Serializable
     @SerialName("bool")

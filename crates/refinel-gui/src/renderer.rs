@@ -505,8 +505,16 @@ fn apply_explicit_size(
     avail: Vec2,
     is_root: bool,
 ) -> Vec2 {
-    let w = number_val(props.get("width")).unwrap_or(intrinsic.x);
-    let h = number_val(props.get("height")).unwrap_or(intrinsic.y);
+    let percent = |prop: &str| match props.get(prop) {
+        Some(ResolvedPropValue::Percent { value }) => Some(*value as f32 / 100.0),
+        _ => None,
+    };
+    let w = number_val(props.get("width"))
+        .or_else(|| percent("width").map(|p| avail.x * p))
+        .unwrap_or(intrinsic.x);
+    let h = number_val(props.get("height"))
+        .or_else(|| percent("height").map(|p| avail.y * p))
+        .unwrap_or(intrinsic.y);
     let base = if is_root {
         vec2(avail.x.max(w), avail.y.max(h))
     } else {
@@ -562,13 +570,15 @@ fn paint_node(
 
             let total_children_h: f32 = measured.children.iter().map(|c| c.size.y).sum::<f32>()
                 + gap * measured.children.len().saturating_sub(1) as f32;
-            let mut cursor_y = if total_children_h > inner.height() {
-                inner.min.y
-            } else {
-                match anchor.vertical {
-                    AxisAlign::Start => inner.min.y,
-                    AxisAlign::Center => inner.center().y - total_children_h * 0.5,
-                    AxisAlign::End => inner.max.y - total_children_h,
+            let mut cursor_y = match anchor.vertical {
+                AxisAlign::Start => inner.min.y,
+                AxisAlign::End => (inner.max.y - total_children_h).max(inner.min.y),
+                AxisAlign::Center => {
+                    if total_children_h > inner.height() {
+                        inner.min.y
+                    } else {
+                        inner.center().y - total_children_h * 0.5
+                    }
                 }
             };
 
@@ -592,13 +602,15 @@ fn paint_node(
 
             let total_children_w: f32 = measured.children.iter().map(|c| c.size.x).sum::<f32>()
                 + gap * measured.children.len().saturating_sub(1) as f32;
-            let mut cursor_x = if total_children_w > inner.width() {
-                inner.min.x
-            } else {
-                match anchor.horizontal {
-                    AxisAlign::Start => inner.min.x,
-                    AxisAlign::Center => inner.center().x - total_children_w * 0.5,
-                    AxisAlign::End => inner.max.x - total_children_w,
+            let mut cursor_x = match anchor.horizontal {
+                AxisAlign::Start => inner.min.x,
+                AxisAlign::End => (inner.max.x - total_children_w).max(inner.min.x),
+                AxisAlign::Center => {
+                    if total_children_w > inner.width() {
+                        inner.min.x
+                    } else {
+                        inner.center().x - total_children_w * 0.5
+                    }
                 }
             };
 
@@ -904,6 +916,7 @@ fn string_val(val: Option<&ResolvedPropValue>) -> Option<String> {
     match val? {
         ResolvedPropValue::String { value } => Some(value.clone()),
         ResolvedPropValue::Number { value } => Some(format!("{value}")),
+        ResolvedPropValue::Percent { value } => Some(format!("{value}%")),
         ResolvedPropValue::Bool { value } => Some(if *value { "true" } else { "false" }.to_string()),
         ResolvedPropValue::Keyword { value } => Some(value.clone()),
         ResolvedPropValue::StateBind { value, .. } => Some(value.clone()),
@@ -951,5 +964,32 @@ fn state_bind_val(val: Option<&ResolvedPropValue>) -> Option<(String, String)> {
             Some((state_name.clone(), value.clone()))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_box_child_supports_leading_center_and_trailing() {
+        let inner = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 100.0));
+        let child = Vec2::new(40.0, 20.0);
+        assert_eq!(
+            align_box_child(inner, child, AlignAnchor::LEADING),
+            (0.0, 40.0)
+        );
+        assert_eq!(
+            align_box_child(inner, child, AlignAnchor::CENTER),
+            (80.0, 40.0)
+        );
+        assert_eq!(
+            align_box_child(
+                inner,
+                child,
+                AlignAnchor::new(AxisAlign::End, AxisAlign::End)
+            ),
+            (160.0, 80.0)
+        );
     }
 }

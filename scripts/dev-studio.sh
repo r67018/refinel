@@ -28,17 +28,22 @@ fi
 
 if [[ -n "${DEV_STUDIO_CARGO:-}" ]]; then
   read -r -a CARGO <<< "$DEV_STUDIO_CARGO"
-elif command -v nix >/dev/null 2>&1; then
-  CARGO=(nix develop --command cargo)
 elif command -v cargo >/dev/null 2>&1; then
   CARGO=(cargo)
+elif command -v nix >/dev/null 2>&1; then
+  CARGO=(nix develop --command cargo)
 else
-  echo "Neither nix nor cargo found in PATH." >&2
+  echo "Neither cargo nor nix found in PATH." >&2
   exit 1
 fi
 
+CARGO_BUILD_ARGS=(--no-default-features --features studio-fast)
+if [[ -n "${DEV_STUDIO_CARGO_ARGS:-}" ]]; then
+  read -r -a CARGO_BUILD_ARGS <<< "$DEV_STUDIO_CARGO_ARGS"
+fi
+
 build_cli() {
-  (cd "$ROOT" && "${CARGO[@]}" build -p refinel-cli)
+  (cd "$ROOT" && "${CARGO[@]}" build -p refinel-cli "${CARGO_BUILD_ARGS[@]}")
 }
 
 stage_app() {

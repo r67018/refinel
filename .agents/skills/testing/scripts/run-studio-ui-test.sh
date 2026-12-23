@@ -68,12 +68,12 @@ SCRIPT_SRC="$2"
 [[ -f "$SCRIPT_SRC" ]] || { echo "error: script file not found: $SCRIPT_SRC" >&2; exit 1; }
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
-  if command -v nix >/dev/null 2>&1; then
-    (cd "$REPO_ROOT" && CARGO_TARGET_DIR="$REPO_ROOT/target" CARGO_HOME="$HOME/.cargo" nix develop --command cargo build -p refinel-cli)
-  elif command -v cargo >/dev/null 2>&1; then
-    (cd "$REPO_ROOT" && CARGO_TARGET_DIR="$REPO_ROOT/target" CARGO_HOME="$HOME/.cargo" cargo build -p refinel-cli)
+  if command -v cargo >/dev/null 2>&1; then
+    (cd "$REPO_ROOT" && env -u CARGO_TARGET_DIR CARGO_HOME="$HOME/.cargo" cargo build -p refinel-cli --no-default-features --features studio-fast --target-dir "$REPO_ROOT/target")
+  elif command -v nix >/dev/null 2>&1; then
+    (cd "$REPO_ROOT" && env -u CARGO_TARGET_DIR CARGO_HOME="$HOME/.cargo" nix develop --command cargo build -p refinel-cli --no-default-features --features studio-fast --target-dir "$REPO_ROOT/target")
   else
-    echo "error: neither nix nor cargo found in PATH" >&2
+    echo "error: neither cargo nor nix found in PATH" >&2
     exit 1
   fi
 fi
@@ -92,6 +92,14 @@ OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
 WORK_RFL="$OUT_DIR/$(basename "$RFL_SRC")"
 cp "$RFL_SRC" "$WORK_RFL"
+if [[ -d "$(dirname "$RFL_SRC")/components" ]]; then
+  rm -rf "$OUT_DIR/components"
+  cp -R "$(dirname "$RFL_SRC")/components" "$OUT_DIR/components"
+fi
+if [[ -d "$(dirname "$RFL_SRC")/assets" ]]; then
+  rm -rf "$OUT_DIR/assets"
+  cp -R "$(dirname "$RFL_SRC")/assets" "$OUT_DIR/assets"
+fi
 
 CAPTURE_SWIFT="$REPO_ROOT/scripts/ui_test_capture.swift"
 CAPTURE_BIN="$BASE_TMP/refinel-ui-test-capture-bin"

@@ -1,0 +1,49 @@
+(app ImportedComponentsDemo
+  (import "components/stat_card.rfl")
+
+  (tokens
+    (color :background        :light "#F1F5F9" :dark "#0F172A")
+    (color :surface   :light "#FFFFFF" :dark "#1E293B")
+    (color :text      :light "#0F172A" :dark "#F8FAFC")
+    (color :primary   :light "#2563EB" :dark "#60A5FA")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (space :compact 8)
+    (space :normal 16)
+    (space :relaxed 24)
+    (radius :small 4)
+    (radius :medium 10)
+    (radius :large 20))
+
+  (screen Home
+    (state count :int 3)
+
+    (action add-one []
+      (set! count (+ count 1)))
+
+    (action add-five []
+      (set! count (+ count 5)))
+
+    (view
+      (vstack :id "home"
+        :gap :space/relaxed
+        :padding :space/relaxed
+        :bg :color/background
+        :width :fill
+        :height :fill
+        :align :center
+        (hstack :id "cards"
+          :gap :space/normal
+          :align :center
+          (StatCard :id "live_stat"
+            :label "CURRENT COUNT"
+            :value (str count)
+            :action_label "Add One"
+            :accent :color/primary
+            :on-press (call add-one)
+            (text :id "live_note" :value "Saved in another file" :size 12 :color :color/primary))
+          (StatCard :id "quick_stat"
+            :label "QUICK JUMP"
+            :value "+5"
+            :action_label "Add Five"
+            :accent :color/primary
+            :on-press (call add-five)))))))

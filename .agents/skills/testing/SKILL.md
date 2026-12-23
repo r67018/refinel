@@ -47,7 +47,7 @@ nix develop --command cargo run -p refinel-cli -- verify examples/counter.rfl
 nix develop --command cargo run -p refinel-cli -- verify examples/tasks.rfl
 ```
 
-ターゲット固有の変更時は `--target <swiftui|web|compose|winui3|gtk4>` と `compile` の出力確認も行う。
+ターゲット固有の変更時は `--target <swiftui|compose>` と `compile` の出力確認も行う。
 
 ### Swift `swift/RefinelDevKit` / `swift/CounterRelease`
 
@@ -109,13 +109,10 @@ DEV_PID=$!
 
 2. 必要に応じて UI テスト環境変数を指定して `CounterDevApp` を起動する。
    - `REFINEL_UI_TEST_SCHEME`: `light` または `dark`
-   - `REFINEL_UI_TEST_PRESENTATION`: `popover` または `side-panel`
-   - `REFINEL_UI_TEST_SELECT`: 初期選択するノード ID
-   - `REFINEL_UI_TEST_SCROLL_TO`: スクロール先 ID
 
 ```sh
 cd swift/RefinelDevKit
-REFINEL_UI_TEST_SCHEME=dark REFINEL_UI_TEST_SELECT=title \
+REFINEL_UI_TEST_SCHEME=dark \
   swift run CounterDevApp --ws-url ws://127.0.0.1:4199/ws &
 APP_PID=$!
 ```
@@ -127,16 +124,6 @@ swift scripts/ui_test_capture.swift --pid "$APP_PID" --out /tmp/refinel-ui-test/
 ```
 
 4. 撮影後に `APP_PID` と `DEV_PID` を確実に停止する。
-
-### Web AOT 出力 `crates/refinel-target-web`
-
-1. `/tmp` 配下にコンパイルする。
-
-```sh
-nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target web --out /tmp/refinel-web-test
-```
-
-2. ローカル HTTP サーバまたは直接ファイル経由でブラウザに開き、スクリーンショットを撮影して確認する。
 
 ## 3. 画像確認チェックリスト
 

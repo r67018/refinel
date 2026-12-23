@@ -1,0 +1,168 @@
+(app NotesApp
+  (tokens
+    (color :background        :light "#F8FAFC" :dark "#0F172A")
+    (color :surface   :light "#FFFFFF" :dark "#1E293B")
+    (color :field     :light "#F1F5F9" :dark "#334155")
+    (color :text      :light "#0F172A" :dark "#F8FAFC")
+    (color :muted     :light "#64748B" :dark "#94A3B8")
+    (color :primary   :light "#2563EB" :dark "#60A5FA")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (color :success   :light "#16A34A" :dark "#4ADE80")
+    (space :compact 8)
+    (space :normal 16)
+    (space :relaxed 24)
+    (radius :medium 14)
+    (radius :pill 999))
+
+  (record Note (id :int) (title :string) (body :string) (pinned :bool))
+
+  (fn find-note-title [notes (list Note) target-id :int] :string
+    (match (find notes (fn [n] (= (. n id) target-id)))
+      (case (some note) (. note title))
+      (case none "Note not found")))
+
+  (fn find-note-body [notes (list Note) target-id :int] :string
+    (match (find notes (fn [n] (= (. n id) target-id)))
+      (case (some note) (. note body))
+      (case none "")))
+
+  (fn is-note-pinned [notes (list Note) target-id :int] :bool
+    (match (find notes (fn [n] (= (. n id) target-id)))
+      (case (some note) (. note pinned))
+      (case none false)))
+
+  (fn update-note [notes (list Note) target-id :int next-title :string next-body :string] (list Note)
+    (map notes (fn [n]
+      (if (= (. n id) target-id)
+        (with n :title next-title :body next-body)
+        n))))
+
+  (fn toggle-note-pin [notes (list Note) target-id :int] (list Note)
+    (map notes (fn [n]
+      (if (= (. n id) target-id)
+        (with n :pinned (not (. n pinned)))
+        n))))
+
+  (state notes (list Note)
+    [(Note :id 1 :title "Design navigation flow" :body "Share state across Home, Detail, and Settings." :pinned true)
+     (Note :id 2 :title "Check mobile targets" :body "Verify SwiftUI and Jetpack Compose builds." :pinned false)])
+  (state next-id :int 3)
+  (state author-name :string "Alex")
+
+  (action go-home []
+    (replace Home))
+
+  (action open-settings []
+    (replace Settings))
+
+  (component NotesNavBar [active :string]
+    (view
+      (hstack :id "root" :gap :space/compact :padding :space/compact :bg :color/surface :radius :radius/medium :width :fill :align :center
+        (button :id "home_tab" :label "Notes" :icon :icon/home
+                :bg :color/field :color :color/text :radius :radius/medium
+                :on-tap (call go-home)
+                (when :active (= active "Home")
+                  :bg :color/primary :color :color/on-accent))
+        (button :id "settings_tab" :label "Settings" :icon :icon/settings
+                :bg :color/field :color :color/text :radius :radius/medium
+                :on-tap (call open-settings)
+                (when :active (= active "Settings")
+                  :bg :color/primary :color :color/on-accent)))))
+
+  (screen Home
+    (state draft-title :string "")
+
+    (action add-note []
+      (let [cleaned (trim draft-title)]
+        (if (not (empty? cleaned))
+          (do
+            (set! notes (append notes (Note :id next-id :title cleaned :body "New note" :pinned false)))
+            (set! next-id (+ next-id 1))
+            (set! draft-title "")))))
+
+    (action open-detail [note-id :int]
+      (navigate Detail note-id))
+
+    (view
+      (vstack :id "root" :gap :space/normal :padding :space/relaxed :bg :color/background :width 420
+        (NotesNavBar :id "nav" :active "Home")
+
+        (text :id "title" :value (str author-name "'s Notes")
+              :size 24 :weight :bold :color :color/text)
+
+        (hstack :id "composer" :gap :space/compact :padding :space/compact :bg :color/surface :radius :radius/medium :width :fill
+          (text-field :id "draft_input" :placeholder "New note title" :bind draft-title
+                      :on-submit (call add-note)
+                      :size 15 :color :color/text)
+          (button :id "add_btn" :label "Add" :icon :icon/plus
+                  :bg :color/primary :color :color/on-accent :radius :radius/medium
+                  :on-tap (call add-note)))
+
+        (vstack :id "note_list_wrap" :gap :space/compact :width :fill
+          (for :id "note_list" [note notes] :key (. note id)
+            (hstack :id "note_card" :gap :space/normal :padding :space/normal :bg :color/surface :radius :radius/medium :width :fill :align :center
+              (text :id "note_title" :value (if (. note pinned) (str "★ " (. note title)) (. note title))
+                    :size 16 :weight :semibold :color :color/text)
+              (button :id "open_btn" :label "Open" :icon :icon/arrow-right
+                      :bg :color/field :color :color/text :radius :radius/medium
+                      :on-tap (call open-detail (. note id)))))))))
+
+  (screen Detail [note-id :int]
+    (state edit-title :string (find-note-title notes note-id))
+    (state edit-body :string (find-note-body notes note-id))
+
+    (action save-note []
+      (let [cleaned (trim edit-title)]
+        (if (not (empty? cleaned))
+          (do
+            (set! notes (update-note notes note-id cleaned edit-body))
+            (back)))))
+
+    (action toggle-pin []
+      (set! notes (toggle-note-pin notes note-id)))
+
+    (action go-back []
+      (back))
+
+    (view
+      (vstack :id "root" :gap :space/normal :padding :space/relaxed :bg :color/background :width 420
+        (NotesNavBar :id "nav" :active "Detail")
+
+        (hstack :id "header" :gap :space/compact :width :fill :align :center
+          (button :id "back_btn" :label "Back"
+                  :bg :color/surface :color :color/text :radius :radius/medium
+                  :on-tap (call go-back))
+          (text :id "title" :value (str "Note #" note-id)
+                :size 20 :weight :bold :color :color/text)
+          (button :id "pin_btn" :label (if (is-note-pinned notes note-id) "Pinned" "Pin")
+                  :bg :color/surface :color :color/primary :radius :radius/medium
+                  :on-tap (call toggle-pin)))
+
+        (box :id "title_box" :padding :space/compact :bg :color/surface :radius :radius/medium :width :fill
+          (text-field :id "title_input" :placeholder "Title" :bind edit-title
+                      :size 16 :weight :semibold :color :color/text))
+
+        (box :id "body_box" :padding :space/compact :bg :color/surface :radius :radius/medium :width :fill
+          (text-field :id "body_input" :placeholder "Body" :bind edit-body
+                      :size 15 :color :color/text))
+
+        (hstack :id "actions" :gap :space/compact :width :fill
+          (button :id "save_btn" :label "Save" :icon :icon/check
+                  :bg :color/primary :color :color/on-accent :radius :radius/medium
+                  :on-tap (call save-note))
+          (text :id "author_tag" :value (str "Author: " author-name)
+                :size 13 :color :color/muted)))))
+
+  (screen Settings
+    (view
+      (vstack :id "root" :gap :space/normal :padding :space/relaxed :bg :color/background :width 420
+        (NotesNavBar :id "nav" :active "Settings")
+
+        (text :id "title" :value "Settings"
+              :size 20 :weight :bold :color :color/text)
+
+        (box :id "author_card" :padding :space/normal :bg :color/surface :radius :radius/medium :width :fill
+          (vstack :id "author_form" :gap :space/compact :width :fill
+            (text :id "author_label" :value "Author Name" :size 13 :weight :semibold :color :color/muted)
+            (text-field :id "author_input" :placeholder "Your name" :bind author-name
+                        :size 16 :color :color/text)))))))

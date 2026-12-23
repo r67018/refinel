@@ -1,0 +1,40 @@
+{
+  "model_label": "DeepSeek V4.1 Flash 1214 Low",
+  "task_id": "inventory_validation",
+  "mode": "json_only",
+  "transcript_path": "",
+  "stats": {
+    "model_id": "deepseek-flash-low",
+    "planner_steps": 1,
+    "total_input_tokens": 0,
+    "total_cache_read_tokens": 0,
+    "total_output_tokens": 0,
+    "first_turn_output_tokens": 0,
+    "first_turn_latency_sec": 14.663,
+    "pure_generation_sec": 14.663,
+    "total_wall_sec": 14.663,
+    "unauthorized_tool_calls": []
+  },
+  "attempts": [
+    {
+      "task_id": "inventory_validation",
+      "mode": "json_only",
+      "passed": true,
+      "decode_ok": true,
+      "static_verified": true,
+      "aot_compiled_all_targets": true,
+      "runtime_checks_passed": 8,
+      "failure_stage": null,
+      "error_message": null,
+      "repair_prompt": null,
+      "payload_metrics": {
+        "raw_lines": 795,
+        "raw_chars": 26148,
+        "canonical_lines": 1314,
+        "canonical_chars": 35969
+      },
+      "compiled_rfl_lines": 88
+    }
+  ],
+  "model_slug": "dsflash_low"
+}
