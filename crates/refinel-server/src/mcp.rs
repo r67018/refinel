@@ -224,9 +224,10 @@ fn node_schema() -> Value {
 fn screen_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Screen {name,states?,functions?,actions?,ticks?,view}. State {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Types: int, float, bool, string, unit, type name, {list:T}, {option:T}, {result:{ok:T,err:E}}.",
+        "description": "Screen {name,params?,states?,functions?,actions?,ticks?,view}. Params [{name,type}] (entry screen has none); state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Types: int, float, bool, string, unit, type name, {list:T}, {option:T}, {result:{ok:T,err:E}}.",
         "properties": {
             "name": { "type": "string" },
+            "params": { "type": "array", "items": { "type": "object" } },
             "states": { "type": "array", "items": { "type": "object" } },
             "functions": { "type": "array", "items": { "type": "object" } },
             "actions": { "type": "array", "items": { "type": "object" } },
@@ -291,6 +292,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "string" },
+                    "screen": { "type": "string", "description": "Optional screen namespace for node_id (defaults to active screen)." },
                     "state": { "type": "string", "description": "Target component state name on node_id." },
                     "when": { "type": ["string", "number", "boolean", "object"], "description": "Boolean condition for 'state'." },
                     "upsert_state": { "type": "object", "description": "Add/replace component state {name,when,props?}." },
@@ -315,6 +317,7 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "object",
                         "properties": {
                             "node_id": { "type": "string" },
+                    "screen": { "type": "string", "description": "Optional screen namespace for node_id (defaults to active screen)." },
                             "target_parent_id": { "type": "string" },
                             "index": { "type": "integer", "minimum": 0 }
                         },
@@ -330,7 +333,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "apply_edits",
-            "description": "Apply 1-50 document edits atomically in order in one commit. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state, remove_state, upsert_action, remove_action, upsert_tick, remove_tick, rename_app. Node {id,kind,props?,condition?,for?,children?}; screen {name,view,states?,functions?,actions?,ticks?}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Action statements use kind set, await, animate, do, if, let, match, expr.",
+            "description": "Apply 1-50 document edits atomically in order in one commit. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state (pass shared:true for app-wide shared state), remove_state, upsert_action, remove_action, upsert_tick, remove_tick, rename_app. Node {id,kind,props?,condition?,for?,children?}; screen {name,params?,view,states?,functions?,actions?,ticks?}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Action statements use kind set, await, animate, navigate, replace, back, do, if, let, match, expr.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -806,8 +809,15 @@ async fn parse_edit_tool_ops(
     name: &str,
     arguments: &Value,
 ) -> Result<Vec<RewriteOp>, String> {
+    let apply_node_screen = |ops: Vec<RewriteOp>| -> Result<Vec<RewriteOp>, String> {
+        let explicit_screen = optional_screen_name(arguments)?;
+        Ok(match explicit_screen.as_deref() {
+            Some(screen) => ops.into_iter().map(|op| op.with_default_screen(screen)).collect(),
+            None => ops,
+        })
+    };
     match name {
-        "update_node" => parse_update_node_ops(arguments),
+        "update_node" => apply_node_screen(parse_update_node_ops(arguments)?),
         "insert_node" => {
             let parent_id = arguments
                 .get("parent_id")
@@ -823,7 +833,7 @@ async fn parse_edit_tool_ops(
                     .ok_or_else(|| "'index' must be a non-negative integer".to_string())?,
             };
             let node = parse_node_arg(arguments, "node")?;
-            Ok(vec![RewriteOp::InsertNodeTree {
+            apply_node_screen(vec![RewriteOp::InsertNodeTree {
                 target_parent_id: parent_id,
                 index,
                 node,
@@ -832,11 +842,14 @@ async fn parse_edit_tool_ops(
         "replace_node" => {
             let node_id = require_string_arg(arguments, "node_id")?;
             let node = parse_node_arg(arguments, "node")?;
-            Ok(vec![RewriteOp::ReplaceNodeTree { node_id, node }])
+            apply_node_screen(vec![RewriteOp::ReplaceNodeTree {
+                node_id,
+                node,
+            }])
         }
         "remove_node" => {
             let node_id = require_string_arg(arguments, "node_id")?;
-            Ok(vec![RewriteOp::RemoveNode { node_id }])
+            apply_node_screen(vec![RewriteOp::RemoveNode { node_id }])
         }
         "replace_screen" => {
             let screen_name = arguments
@@ -964,15 +977,47 @@ async fn parse_edit_tool_ops(
             Ok(vec![RewriteOp::RemoveFunction { screen_name, name }])
         }
         "upsert_state" => {
-            let screen_name = Some(active_or_arg_screen(session, arguments).await?);
+            let shared = arguments
+                .get("shared")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || arguments
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("app") || s.eq_ignore_ascii_case("shared"));
+            let screen_name = if shared {
+                None
+            } else {
+                Some(active_or_arg_screen(session, arguments).await?)
+            };
             let state: StateSpec = serde_json::from_value(arguments.clone())
                 .map_err(|e| format!("invalid state: {e}"))?;
-            Ok(vec![RewriteOp::UpsertState { screen_name, state }])
+            Ok(vec![RewriteOp::UpsertState {
+                screen_name,
+                shared,
+                state,
+            }])
         }
         "remove_state" => {
-            let screen_name = Some(active_or_arg_screen(session, arguments).await?);
+            let shared = arguments
+                .get("shared")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || arguments
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("app") || s.eq_ignore_ascii_case("shared"));
+            let screen_name = if shared {
+                None
+            } else {
+                Some(active_or_arg_screen(session, arguments).await?)
+            };
             let name = require_string_arg(arguments, "name")?;
-            Ok(vec![RewriteOp::RemoveState { screen_name, name }])
+            Ok(vec![RewriteOp::RemoveState {
+                screen_name,
+                shared,
+                name,
+            }])
         }
         "upsert_action" => {
             let screen_name = Some(active_or_arg_screen(session, arguments).await?);

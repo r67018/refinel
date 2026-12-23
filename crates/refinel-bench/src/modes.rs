@@ -670,6 +670,7 @@ impl HybridDocumentSpec {
                 .collect::<Result<Vec<_>, String>>()?;
             screens.push(ScreenSpec {
                 name: s.name.clone(),
+                params: Vec::new(),
                 states,
                 functions: s_fns,
                 actions,
@@ -688,6 +689,7 @@ impl HybridDocumentSpec {
             records: self.records.clone(),
             enums: self.enums.clone(),
             functions,
+            states: Vec::new(),
             screens,
         })
     }

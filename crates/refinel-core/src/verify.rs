@@ -214,9 +214,11 @@ const RESERVED_FORMS: &[&str] = &[
     "or",
     "mod",
     "call",
+    "navigate",
+    "back",
 ];
 
-const IMPURE_FORMS: &[&str] = &["set!", "await", "do"];
+const IMPURE_FORMS: &[&str] = &["set!", "await", "do", "navigate", "back"];
 
 pub fn lookup_capability(name: &str) -> Option<&'static CapabilitySignature> {
     CAPABILITY_REGISTRY.iter().find(|sig| sig.name == name)
@@ -280,6 +282,8 @@ pub fn verify_app_for_target(source: &str, app: &App, target: Option<TargetId>) 
         records_by_name: HashMap::new(),
         enums_by_name: HashMap::new(),
         app_fns: HashMap::new(),
+        app_states: HashMap::new(),
+        screens_by_name: HashMap::new(),
     };
     verifier.verify();
     let mut seen = HashSet::new();
@@ -306,6 +310,7 @@ pub fn verify_app_for_target(source: &str, app: &App, target: Option<TargetId>) 
 fn component_check_app(app: &App, comp: &ComponentDecl) -> App {
     let mut synthetic = app.clone();
     synthetic.components = Vec::new();
+    synthetic.states = Vec::new();
     let states = comp
         .params
         .iter()
@@ -338,6 +343,7 @@ fn component_check_app(app: &App, comp: &ComponentDecl) -> App {
     synthetic.screens = vec![Screen {
         name: comp.name.clone(),
         name_span: comp.name_span,
+        params: Vec::new(),
         states,
         functions: Vec::new(),
         actions,
@@ -419,6 +425,12 @@ pub fn infer_expr_type(
         records_by_name: app.records.iter().map(|r| (r.name.as_str(), r)).collect(),
         enums_by_name: app.enums.iter().map(|e| (e.name.as_str(), e)).collect(),
         app_fns: app.functions.iter().map(|f| (f.name.as_str(), f)).collect(),
+        app_states: app
+            .states
+            .iter()
+            .map(|s| (s.name.as_str(), s.ty.clone()))
+            .collect(),
+        screens_by_name: app.screens.iter().map(|s| (s.name.as_str(), s)).collect(),
     };
     let screen_fns: HashMap<&str, &FnDecl> = screen
         .map(|s| s.functions.iter().map(|f| (f.name.as_str(), f)).collect())
@@ -508,7 +520,10 @@ pub fn stmt_contains_async_capability(stmt: &Stmt) -> bool {
         Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
             expr_contains_async_capability(value)
         }
-        Stmt::Animate { .. } => false,
+        Stmt::Animate { .. } | Stmt::Back { .. } => false,
+        Stmt::Navigate { args, .. } | Stmt::Replace { args, .. } => {
+            args.iter().any(expr_contains_async_capability)
+        }
         Stmt::If {
             cond,
             then_branch,
@@ -601,7 +616,10 @@ pub fn stmt_contains_any_capability(stmt: &Stmt) -> bool {
         Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
             expr_contains_any_capability(value)
         }
-        Stmt::Animate { .. } => false,
+        Stmt::Animate { .. } | Stmt::Back { .. } => false,
+        Stmt::Navigate { args, .. } | Stmt::Replace { args, .. } => {
+            args.iter().any(expr_contains_any_capability)
+        }
         Stmt::If {
             cond,
             then_branch,
@@ -701,6 +719,8 @@ struct Verifier<'a> {
     records_by_name: HashMap<&'a str, &'a RecordDecl>,
     enums_by_name: HashMap<&'a str, &'a EnumDecl>,
     app_fns: HashMap<&'a str, &'a FnDecl>,
+    app_states: HashMap<&'a str, ValueType>,
+    screens_by_name: HashMap<&'a str, &'a Screen>,
 }
 
 impl<'a> Verifier<'a> {
@@ -746,6 +766,7 @@ impl<'a> Verifier<'a> {
         self.verify_styles();
         self.verify_types();
         self.verify_app_functions();
+        self.verify_app_states();
         self.verify_components();
         self.verify_screens();
     }
@@ -1577,8 +1598,56 @@ impl<'a> Verifier<'a> {
         let empty_screen_fns: HashMap<&'a str, &'a FnDecl> = HashMap::new();
         self.check_fn_call_graph(&self.app.functions, &empty_screen_fns);
 
+        let app_state_names: HashSet<&'a str> =
+            self.app.states.iter().map(|st| st.name.as_str()).collect();
+        let forbidden = (!app_state_names.is_empty()).then_some(&app_state_names);
         for f in &self.app.functions {
-            self.verify_fn_body(f, &empty_screen_fns, None);
+            self.verify_fn_body(f, &empty_screen_fns, forbidden);
+        }
+    }
+
+    fn verify_app_states(&mut self) {
+        let empty_screen_fns: HashMap<&'a str, &'a FnDecl> = HashMap::new();
+        let empty_env: HashMap<&'a str, InferredType> = HashMap::new();
+        let pure_ctx = CheckCtx {
+            screen_fns: &empty_screen_fns,
+            allow_capabilities: false,
+            enclosing_fn: None,
+            forbidden_states: None,
+        };
+        for st in &self.app.states {
+            if st.ty == ValueType::Unit {
+                self.error(
+                    "invalid_state_type",
+                    format!("shared state '{}' cannot have type :unit", st.name),
+                    st.span,
+                );
+            } else {
+                self.verify_value_type(
+                    &st.ty,
+                    st.span,
+                    false,
+                    &format!("shared state '{}'", st.name),
+                );
+            }
+            if self
+                .app_states
+                .insert(st.name.as_str(), st.ty.clone())
+                .is_some()
+            {
+                self.error(
+                    "duplicate_state",
+                    format!("duplicate shared state '{}'", st.name),
+                    st.name_span,
+                );
+            }
+            let init_ty = self.check_expr(&st.init, &empty_env, &pure_ctx, Some(&st.ty));
+            self.expect_assignable(
+                &init_ty,
+                &st.ty,
+                st.init.span(),
+                &format!("shared state '{}' initializer", st.name),
+            );
         }
     }
 
@@ -1728,15 +1797,59 @@ impl<'a> Verifier<'a> {
             );
             return;
         }
-        let mut seen_screens = HashSet::new();
-        for screen in &self.app.screens {
-            if !seen_screens.insert(screen.name.as_str()) {
+        for (idx, screen) in self.app.screens.iter().enumerate() {
+            if self
+                .screens_by_name
+                .insert(screen.name.as_str(), screen)
+                .is_some()
+            {
                 self.error(
                     "duplicate_screen",
                     format!("duplicate screen '{}'", screen.name),
                     screen.name_span,
                 );
             }
+            if idx == 0 && !screen.params.is_empty() {
+                self.error(
+                    "entry_screen_params",
+                    format!(
+                        "entry screen '{}' cannot declare parameters; pass parameters only to screens reached via navigate/replace",
+                        screen.name
+                    ),
+                    screen.params[0].span,
+                );
+            }
+            let mut seen_params = HashSet::new();
+            for param in &screen.params {
+                if !seen_params.insert(param.name.as_str()) {
+                    self.error(
+                        "duplicate_param",
+                        format!(
+                            "duplicate parameter '{}' in screen '{}'",
+                            param.name, screen.name
+                        ),
+                        param.name_span,
+                    );
+                }
+                if self.app_states.contains_key(param.name.as_str()) {
+                    self.error(
+                        "duplicate_state",
+                        format!(
+                            "parameter '{}' in screen '{}' duplicates an app shared state",
+                            param.name, screen.name
+                        ),
+                        param.name_span,
+                    );
+                }
+                self.verify_value_type(
+                    &param.ty,
+                    param.ty_span,
+                    false,
+                    &format!("parameter '{}' of screen '{}'", param.name, screen.name),
+                );
+            }
+        }
+        for screen in &self.app.screens {
             self.verify_screen(screen);
         }
     }
@@ -1768,8 +1881,14 @@ impl<'a> Verifier<'a> {
         }
         self.check_fn_call_graph(&screen.functions, &screen_fns);
 
-        // 2. Collect screen state names (so pure functions give helpful error if referencing state)
+        // 2. Collect state & screen param names (so pure functions give helpful error if referencing state)
         let mut state_names_set: HashSet<&'a str> = HashSet::new();
+        for st in &self.app.states {
+            state_names_set.insert(st.name.as_str());
+        }
+        for param in &screen.params {
+            state_names_set.insert(param.name.as_str());
+        }
         for st in &screen.states {
             state_names_set.insert(st.name.as_str());
         }
@@ -1779,9 +1898,19 @@ impl<'a> Verifier<'a> {
             self.verify_fn_body(f, &screen_fns, Some(&state_names_set));
         }
 
-        // 3. Validate states
-        let mut state_types: HashMap<&'a str, ValueType> = HashMap::new();
-        let empty_env: HashMap<&'a str, InferredType> = HashMap::new();
+        // 3. Validate states (mutable = app shared states + screen local states;
+        //    readable = mutable + screen params)
+        let mut state_types: HashMap<&'a str, ValueType> = self.app_states.clone();
+        let mut screen_param_names: HashSet<&'a str> = HashSet::new();
+        let mut init_env: HashMap<&'a str, InferredType> = self
+            .app_states
+            .iter()
+            .map(|(k, v)| (*k, InferredType::Known(v.clone())))
+            .collect();
+        for param in &screen.params {
+            screen_param_names.insert(param.name.as_str());
+            init_env.insert(param.name.as_str(), InferredType::Known(param.ty.clone()));
+        }
         let pure_ctx = CheckCtx {
             screen_fns: &screen_fns,
             allow_capabilities: false,
@@ -1803,7 +1932,25 @@ impl<'a> Verifier<'a> {
                     &format!("state '{}' in screen '{}'", st.name, screen.name),
                 );
             }
-            if state_types
+            if self.app_states.contains_key(st.name.as_str()) {
+                self.error(
+                    "duplicate_state",
+                    format!(
+                        "state '{}' in screen '{}' duplicates an app shared state",
+                        st.name, screen.name
+                    ),
+                    st.name_span,
+                );
+            } else if screen_param_names.contains(st.name.as_str()) {
+                self.error(
+                    "duplicate_state",
+                    format!(
+                        "state '{}' in screen '{}' duplicates a screen parameter",
+                        st.name, screen.name
+                    ),
+                    st.name_span,
+                );
+            } else if state_types
                 .insert(st.name.as_str(), st.ty.clone())
                 .is_some()
             {
@@ -1813,7 +1960,7 @@ impl<'a> Verifier<'a> {
                     st.name_span,
                 );
             }
-            let init_ty = self.check_expr(&st.init, &empty_env, &pure_ctx, Some(&st.ty));
+            let init_ty = self.check_expr(&st.init, &init_env, &pure_ctx, Some(&st.ty));
             self.expect_assignable(
                 &init_ty,
                 &st.ty,
@@ -1841,10 +1988,13 @@ impl<'a> Verifier<'a> {
         }
 
         // 5. Validate action bodies
-        let base_env: HashMap<&'a str, InferredType> = state_types
+        let mut base_env: HashMap<&'a str, InferredType> = state_types
             .iter()
             .map(|(k, v)| (*k, InferredType::Known(v.clone())))
             .collect();
+        for param in &screen.params {
+            base_env.insert(param.name.as_str(), InferredType::Known(param.ty.clone()));
+        }
         let mut animation_targets: HashMap<&'a str, bool> = HashMap::new();
         collect_view_animation_targets(&screen.view, &mut animation_targets);
         let action_ctx = CheckCtx {
@@ -1885,6 +2035,7 @@ impl<'a> Verifier<'a> {
             self.check_stmt(
                 &action.body,
                 &state_types,
+                &screen_param_names,
                 &action_env,
                 &action_ctx,
                 &animation_targets,
@@ -2077,6 +2228,7 @@ impl<'a> Verifier<'a> {
         &mut self,
         stmt: &'a Stmt,
         state_types: &HashMap<&'a str, ValueType>,
+        screen_params: &HashSet<&'a str>,
         env: &HashMap<&'a str, InferredType>,
         ctx: &CheckCtx<'_, 'a>,
         animation_targets: &HashMap<&'a str, bool>,
@@ -2084,7 +2236,7 @@ impl<'a> Verifier<'a> {
         match stmt {
             Stmt::Do { stmts, .. } => {
                 for s in stmts {
-                    self.check_stmt(s, state_types, env, ctx, animation_targets);
+                    self.check_stmt(s, state_types, screen_params, env, ctx, animation_targets);
                 }
             }
             Stmt::Set {
@@ -2104,11 +2256,19 @@ impl<'a> Verifier<'a> {
                 }
                 None => {
                     let _ = self.check_expr(value, env, ctx, None);
-                    self.error(
-                        "unknown_state",
-                        format!("set! references undeclared state '{target}'"),
-                        *target_span,
-                    );
+                    if screen_params.contains(target.as_str()) {
+                        self.error(
+                            "immutable_screen_param",
+                            format!("cannot mutate read-only screen parameter '{target}' with set!"),
+                            *target_span,
+                        );
+                    } else {
+                        self.error(
+                            "unknown_state",
+                            format!("set! references undeclared state '{target}'"),
+                            *target_span,
+                        );
+                    }
                 }
             },
             Stmt::Await { expr, span } => {
@@ -2144,6 +2304,62 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
+            Stmt::Navigate {
+                screen,
+                screen_span,
+                args,
+                span,
+            }
+            | Stmt::Replace {
+                screen,
+                screen_span,
+                args,
+                span,
+            } => {
+                let op = if matches!(stmt, Stmt::Navigate { .. }) {
+                    "navigate"
+                } else {
+                    "replace"
+                };
+                match self.screens_by_name.get(screen.as_str()).copied() {
+                    Some(target_screen) => {
+                        if args.len() != target_screen.params.len() {
+                            self.error(
+                                "screen_arity_mismatch",
+                                format!(
+                                    "{op} to screen '{screen}' expects {} argument(s), got {}",
+                                    target_screen.params.len(),
+                                    args.len()
+                                ),
+                                *span,
+                            );
+                        }
+                        for (idx, arg) in args.iter().enumerate() {
+                            let expected = target_screen.params.get(idx).map(|p| &p.ty);
+                            let actual = self.check_expr(arg, env, ctx, expected);
+                            if let Some(exp) = expected {
+                                self.expect_assignable(
+                                    &actual,
+                                    exp,
+                                    arg.span(),
+                                    &format!("argument {} of {op} to screen '{screen}'", idx + 1),
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        for arg in args {
+                            self.check_expr(arg, env, ctx, None);
+                        }
+                        self.error(
+                            "unknown_screen",
+                            format!("{op} references undeclared screen '{screen}'"),
+                            *screen_span,
+                        );
+                    }
+                }
+            }
+            Stmt::Back { .. } => {}
             Stmt::If {
                 cond,
                 then_branch,
@@ -2152,9 +2368,16 @@ impl<'a> Verifier<'a> {
             } => {
                 let cond_ty = self.check_expr(cond, env, ctx, Some(&ValueType::Bool));
                 self.expect_assignable(&cond_ty, &ValueType::Bool, cond.span(), "if condition");
-                self.check_stmt(then_branch, state_types, env, ctx, animation_targets);
+                self.check_stmt(
+                    then_branch,
+                    state_types,
+                    screen_params,
+                    env,
+                    ctx,
+                    animation_targets,
+                );
                 if let Some(eb) = else_branch {
-                    self.check_stmt(eb, state_types, env, ctx, animation_targets);
+                    self.check_stmt(eb, state_types, screen_params, env, ctx, animation_targets);
                 }
             }
             Stmt::Let { bindings, body, .. } => {
@@ -2163,7 +2386,14 @@ impl<'a> Verifier<'a> {
                     let val_ty = self.check_expr(&binding.value, &local_env, ctx, None);
                     local_env.insert(binding.name.as_str(), val_ty);
                 }
-                self.check_stmt(body, state_types, &local_env, ctx, animation_targets);
+                self.check_stmt(
+                    body,
+                    state_types,
+                    screen_params,
+                    &local_env,
+                    ctx,
+                    animation_targets,
+                );
             }
             Stmt::Match {
                 scrutinee,
@@ -2175,7 +2405,14 @@ impl<'a> Verifier<'a> {
                 for arm in arms {
                     let mut arm_env = env.clone();
                     self.check_pattern(&arm.pattern, &scrut_ty, &mut arm_env, &mut tracker);
-                    self.check_stmt(&arm.body, state_types, &arm_env, ctx, animation_targets);
+                    self.check_stmt(
+                        &arm.body,
+                        state_types,
+                        screen_params,
+                        &arm_env,
+                        ctx,
+                        animation_targets,
+                    );
                 }
                 self.finish_exhaustiveness(&scrut_ty, &tracker, *span);
             }

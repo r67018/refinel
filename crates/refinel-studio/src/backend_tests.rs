@@ -92,7 +92,12 @@ fn diff_source_updates_client_source_for_style_editors() {
     client.apply_server_message(ServerMessage::Diff {
         diff: refinel_core::RenderDiff {
             revision: 2,
+            screen: None,
+            screens: None,
+            can_go_back: None,
+            replace_state: false,
             state_changes: BTreeMap::new(),
+            shared_state: None,
             tokens_changed: false,
             tokens: None,
             node_patches: Vec::new(),

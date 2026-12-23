@@ -1073,3 +1073,32 @@ fn compile_compose_emits_fractional_fill_for_percent_sizes() {
     );
     assert!(!screen.contains(":width 50%"));
 }
+
+#[test]
+fn compile_compose_navigation_shared_state_and_typed_params() {
+    let source = include_str!("../../../examples/notes.rfl");
+    let app = parse_app(source).expect("parse notes.rfl");
+    let bundle = compile_compose(&app).expect("compile notes.rfl for compose");
+
+    assert!(bundle.files.contains_key("RefinelAppStore.kt"));
+    assert!(bundle.files.contains_key("HomeScreen.kt"));
+    assert!(bundle.files.contains_key("DetailScreen.kt"));
+    assert!(bundle.files.contains_key("SettingsScreen.kt"));
+    assert!(bundle.files.contains_key("NotesApp.kt"));
+
+    let store = &bundle.files["RefinelAppStore.kt"];
+    assert!(store.contains("data class Detail(val noteId: Int) : RefinelRoute"));
+    assert!(store.contains("val notesState = mutableStateOf<List<Note>>"));
+    assert!(store.contains("fun navigate(route: RefinelRoute)"));
+    assert!(store.contains("fun replace(route: RefinelRoute)"));
+    assert!(store.contains("fun back()"));
+
+    let detail = &bundle.files["DetailScreen.kt"];
+    assert!(detail.contains("fun DetailScreen(__refinelStore: RefinelAppStore, noteId: Int)"));
+    assert!(detail.contains("var notes by __refinelStore.notesState"));
+    assert!(detail.contains("__refinelStore.back()"));
+
+    let entry = &bundle.files["NotesApp.kt"];
+    assert!(entry.contains("is RefinelRoute.Detail -> DetailScreen(store, route.noteId)"));
+    assert!(entry.contains("Modifier.layout { _, _ -> layout(0, 0) {} }"));
+}

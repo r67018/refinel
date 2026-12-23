@@ -624,6 +624,41 @@ impl Render for StudioView {
             &hud_cbs,
         );
 
+        let screen_switcher_cbs = hud::ScreenSwitcherCallbacks {
+            on_select_screen: {
+                let vh = view_handle.clone();
+                Rc::new(move |screen, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.finish_inline_text_edit(cx);
+                        window.focus(&this.focus_handle);
+                        this.hovered_canvas_node = None;
+                        this.hovered_spacing_handle = None;
+                        this.backend.send(ClientMessage::SelectScreen { screen });
+                        cx.notify();
+                    });
+                })
+            },
+            on_navigate_back: {
+                let vh = view_handle.clone();
+                Rc::new(move |window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.finish_inline_text_edit(cx);
+                        window.focus(&this.focus_handle);
+                        this.hovered_canvas_node = None;
+                        this.hovered_spacing_handle = None;
+                        this.backend.send(ClientMessage::NavigateBack);
+                        cx.notify();
+                    });
+                })
+            },
+        };
+        let screen_switcher_el = hud::render_screen_switcher(
+            &self.client,
+            &chrome_theme,
+            canvas_w,
+            &screen_switcher_cbs,
+        );
+
         // Inspector callbacks (shared between Floating Popover and Outward Side Panel)
         let insp_cbs = InspectorCallbacks {
             on_toggle_presentation: {
@@ -1236,6 +1271,23 @@ impl Render for StudioView {
                     .right(px(12.0))
                     .child(hud_el),
             );
+
+        if let Some(switcher_el) = screen_switcher_el {
+            let switcher_top = if canvas_w < 560.0 { 52.0 } else { 12.0 };
+            let switcher_max_w = if canvas_w < 560.0 {
+                (canvas_w - 24.0).max(120.0)
+            } else {
+                (canvas_w - 300.0).max(140.0)
+            };
+            canvas_col = canvas_col.child(
+                div()
+                    .absolute()
+                    .top(px(switcher_top))
+                    .left(px(12.0))
+                    .max_w(px(switcher_max_w))
+                    .child(switcher_el),
+            );
+        }
 
         // Floating Inspector Popover (default non-shrinking presentation)
         if popover_visible {

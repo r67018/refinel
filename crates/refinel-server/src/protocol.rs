@@ -125,6 +125,10 @@ pub enum ClientMessage {
         name: String,
         value: RuntimeValue,
     },
+    SelectScreen {
+        screen: String,
+    },
+    NavigateBack,
     SelectNode {
         #[serde(default)]
         node_id: Option<String>,

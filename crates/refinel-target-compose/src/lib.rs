@@ -74,14 +74,20 @@ pub fn compile_compose(app: &App) -> Result<CompiledBundle, CompileError> {
     files.insert("RefinelIcon.kt".to_string(), emit_icons_file());
     files.insert("RefinelAnimation.kt".to_string(), emit_animation_file());
 
+    // 3c. RefinelAppStore.kt (when app uses shared states, multiple screens, or navigation)
+    let use_app_store = app_uses_store(app);
+    if use_app_store {
+        files.insert("RefinelAppStore.kt".to_string(), emit_app_store_file(app)?);
+    }
+
     // 4. <Screen>Screen.kt for every screen
     for screen in &app.screens {
         let screen_fn_name = screen_composable_name(&screen.name)?;
-        let source = emit_screen_file(app, screen, &screen_fn_name)?;
+        let source = emit_screen_file(app, screen, &screen_fn_name, use_app_store)?;
         files.insert(format!("{screen_fn_name}.kt"), source);
     }
 
-    // 4. <AppName>.kt entry composable
+    // 5. <AppName>.kt entry composable
     let app_name = pascal_case(&app.name);
     if app_name.is_empty() {
         return Err(CompileError::Internal(format!(
@@ -92,7 +98,7 @@ pub fn compile_compose(app: &App) -> Result<CompiledBundle, CompileError> {
     let first_screen = screen_composable_name(&app.screens[0].name)?;
     files.insert(
         format!("{app_name}.kt"),
-        emit_app_entry_file(&app_name, &first_screen),
+        emit_app_entry_file(app, &app_name, &first_screen, use_app_store)?,
     );
 
     Ok(CompiledBundle {
@@ -565,10 +571,152 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
     Ok((out, permissions))
 }
 
-fn emit_app_entry_file(app_name: &str, first_screen: &str) -> String {
-    format!(
-        "import androidx.compose.runtime.Composable\n\n@Composable\nfun {app_name}() {{\n    {first_screen}()\n}}\n"
-    )
+fn app_uses_store(app: &App) -> bool {
+    !app.states.is_empty()
+        || app.screens.len() > 1
+        || app
+            .screens
+            .iter()
+            .any(|s| s.actions.iter().any(|a| a.body.contains_navigation()))
+}
+
+fn route_variant_name(screen_name: &str) -> String {
+    pascal_case(screen_name)
+}
+
+fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
+    let emit_ctx = EmitCtx::new(app, None);
+    let mut out = String::new();
+    out.push_str("import androidx.compose.runtime.mutableStateListOf\n");
+    if !app.states.is_empty() {
+        out.push_str("import androidx.compose.runtime.mutableStateOf\n");
+    }
+    out.push('\n');
+
+    out.push_str("sealed interface RefinelRoute {\n");
+    for screen in &app.screens {
+        let variant = route_variant_name(&screen.name);
+        if screen.params.is_empty() {
+            let _ = writeln!(out, "    data object {variant} : RefinelRoute");
+        } else {
+            let fields: Vec<String> = screen
+                .params
+                .iter()
+                .map(|p| format!("val {}: {}", kotlin_ident(&p.name), kotlin_type(&p.ty)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "    data class {variant}({}) : RefinelRoute",
+                fields.join(", ")
+            );
+        }
+    }
+    out.push_str("}\n\n");
+
+    out.push_str("data class RefinelStackEntry(\n");
+    out.push_str("    val id: Long,\n");
+    out.push_str("    val route: RefinelRoute,\n");
+    out.push_str(")\n\n");
+
+    let initial_variant = route_variant_name(&app.screens[0].name);
+    out.push_str("class RefinelAppStore {\n");
+    out.push_str("    private var nextEntryId: Long = 1L\n");
+    let _ = writeln!(
+        out,
+        "    val routeStack = mutableStateListOf(RefinelStackEntry(0L, RefinelRoute.{initial_variant}))"
+    );
+    for st in &app.states {
+        let ident = kotlin_ident(&st.name);
+        let ty = kotlin_type(&st.ty);
+        let init_code = emit_expr_coerced(&st.init, &HashMap::new(), Some(&st.ty), &emit_ctx)?;
+        let _ = writeln!(
+            out,
+            "    val {ident}State = mutableStateOf<{ty}>({init_code})"
+        );
+    }
+    out.push('\n');
+    out.push_str("    val canGoBack: Boolean\n");
+    out.push_str("        get() = routeStack.size > 1\n\n");
+    out.push_str("    fun navigate(route: RefinelRoute) {\n");
+    out.push_str("        routeStack.add(RefinelStackEntry(nextEntryId++, route))\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fun replace(route: RefinelRoute) {\n");
+    out.push_str("        val entry = RefinelStackEntry(nextEntryId++, route)\n");
+    out.push_str("        if (routeStack.isEmpty()) {\n");
+    out.push_str("            routeStack.add(entry)\n");
+    out.push_str("        } else {\n");
+    out.push_str("            routeStack[routeStack.lastIndex] = entry\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fun back() {\n");
+    out.push_str("        if (routeStack.size > 1) {\n");
+    out.push_str("            routeStack.removeAt(routeStack.lastIndex)\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
+
+    Ok(out)
+}
+
+fn emit_app_entry_file(
+    app: &App,
+    app_name: &str,
+    first_screen: &str,
+    use_app_store: bool,
+) -> Result<String, CompileError> {
+    if !use_app_store {
+        return Ok(format!(
+            "import androidx.compose.runtime.Composable\n\n@Composable\nfun {app_name}() {{\n    {first_screen}()\n}}\n"
+        ));
+    }
+
+    let mut out = String::new();
+    out.push_str("import androidx.compose.foundation.layout.Box\n");
+    out.push_str("import androidx.compose.foundation.layout.fillMaxSize\n");
+    out.push_str("import androidx.compose.runtime.Composable\n");
+    out.push_str("import androidx.compose.runtime.key\n");
+    out.push_str("import androidx.compose.runtime.remember\n");
+    out.push_str("import androidx.compose.ui.Modifier\n");
+    out.push_str("import androidx.compose.ui.layout.layout\n\n");
+    out.push_str("@Composable\n");
+    let _ = writeln!(out, "fun {app_name}() {{");
+    out.push_str("    val store = remember { RefinelAppStore() }\n");
+    out.push_str("    Box(modifier = Modifier.fillMaxSize()) {\n");
+    out.push_str("        for ((index, entry) in store.routeStack.withIndex()) {\n");
+    out.push_str("            key(entry.id) {\n");
+    out.push_str("                val isTop = index == store.routeStack.lastIndex\n");
+    out.push_str("                Box(\n");
+    out.push_str("                    modifier = if (isTop) Modifier.fillMaxSize() else Modifier.layout { _, _ -> layout(0, 0) {} }\n");
+    out.push_str("                ) {\n");
+    out.push_str("                    when (val route = entry.route) {\n");
+    for screen in &app.screens {
+        let variant = route_variant_name(&screen.name);
+        let screen_fn = screen_composable_name(&screen.name)?;
+        if screen.params.is_empty() {
+            let _ = writeln!(
+                out,
+                "                        is RefinelRoute.{variant} -> {screen_fn}(store)"
+            );
+        } else {
+            let args: Vec<String> = screen
+                .params
+                .iter()
+                .map(|p| format!("route.{}", kotlin_ident(&p.name)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "                        is RefinelRoute.{variant} -> {screen_fn}(store, {})",
+                args.join(", ")
+            );
+        }
+    }
+    out.push_str("                    }\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
+    Ok(out)
 }
 
 fn emit_logic_file(app: &App) -> Result<String, CompileError> {
@@ -878,8 +1026,15 @@ fn emit_screen_file(
     app: &App,
     screen: &Screen,
     screen_fn_name: &str,
+    use_app_store: bool,
 ) -> Result<String, CompileError> {
     let mut state_types: HashMap<&str, ValueType> = HashMap::new();
+    for st in &app.states {
+        state_types.insert(st.name.as_str(), st.ty.clone());
+    }
+    for param in &screen.params {
+        state_types.insert(param.name.as_str(), param.ty.clone());
+    }
     for st in &screen.states {
         state_types.insert(st.name.as_str(), st.ty.clone());
     }
@@ -909,7 +1064,7 @@ fn emit_screen_file(
     };
 
     let mut out = String::new();
-    emit_screen_imports(&mut out, screen, &usage);
+    emit_screen_imports(&mut out, app, screen, &usage, use_app_store);
 
     if !screen.functions.is_empty() {
         out.push('\n');
@@ -919,7 +1074,19 @@ fn emit_screen_file(
     }
 
     out.push_str("\n@Composable\n");
-    let _ = writeln!(out, "fun {screen_fn_name}() {{");
+    if use_app_store {
+        let mut fn_params = vec!["__refinelStore: RefinelAppStore".to_string()];
+        for param in &screen.params {
+            fn_params.push(format!(
+                "{}: {}",
+                kotlin_ident(&param.name),
+                kotlin_type(&param.ty)
+            ));
+        }
+        let _ = writeln!(out, "fun {screen_fn_name}({}) {{", fn_params.join(", "));
+    } else {
+        let _ = writeln!(out, "fun {screen_fn_name}() {{");
+    }
 
     if usage.has_capabilities {
         out.push_str("    val context = LocalContext.current\n");
@@ -933,10 +1100,24 @@ fn emit_screen_file(
         );
     }
 
+    if use_app_store {
+        for st in &app.states {
+            let ident = kotlin_ident(&st.name);
+            let _ = writeln!(out, "    var {ident} by __refinelStore.{ident}State");
+        }
+    }
+
+    let mut init_env: HashMap<&str, ValueType> = HashMap::new();
+    for st in &app.states {
+        init_env.insert(st.name.as_str(), st.ty.clone());
+    }
+    for param in &screen.params {
+        init_env.insert(param.name.as_str(), param.ty.clone());
+    }
     for st in &screen.states {
         let ident = kotlin_ident(&st.name);
         let ty = kotlin_type(&st.ty);
-        let init_code = emit_expr_coerced(&st.init, &HashMap::new(), Some(&st.ty), &ctx.emit)?;
+        let init_code = emit_expr_coerced(&st.init, &init_env, Some(&st.ty), &ctx.emit)?;
         let _ = writeln!(
             out,
             "    var {ident} by remember {{ mutableStateOf<{ty}>({init_code}) }}"
@@ -946,6 +1127,7 @@ fn emit_screen_file(
     if usage.has_capabilities
         || usage.has_async_action
         || !screen.states.is_empty()
+        || (use_app_store && !app.states.is_empty())
         || usage.has_animation_trigger
     {
         out.push('\n');
@@ -971,7 +1153,13 @@ fn emit_screen_file(
     Ok(out)
 }
 
-fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
+fn emit_screen_imports(
+    out: &mut String,
+    app: &App,
+    screen: &Screen,
+    usage: &ScreenUsage,
+    use_app_store: bool,
+) {
     if usage.has_custom_font {
         out.push_str("import android.graphics.Typeface\n");
     }
@@ -1020,7 +1208,8 @@ fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
         out.push_str("import androidx.compose.material3.Icon\n");
     }
     out.push_str("import androidx.compose.runtime.Composable\n");
-    if !screen.states.is_empty() {
+    let uses_state_delegates = !screen.states.is_empty() || (use_app_store && !app.states.is_empty());
+    if uses_state_delegates {
         out.push_str("import androidx.compose.runtime.getValue\n");
     }
     if usage.has_if || usage.has_for {
@@ -1039,7 +1228,7 @@ fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
     if usage.has_async_action {
         out.push_str("import androidx.compose.runtime.rememberCoroutineScope\n");
     }
-    if !screen.states.is_empty() {
+    if uses_state_delegates {
         out.push_str("import androidx.compose.runtime.setValue\n");
     }
     out.push_str("import androidx.compose.ui.Alignment\n");
@@ -1093,7 +1282,7 @@ fn emit_action_fn(
 
     let prefix = if is_async { "suspend fun" } else { "fun" };
     let _ = writeln!(out, "    {prefix} {fn_name}({}) {{", params_kt.join(", "));
-    emit_stmt(out, &action.body, state_types, &env, ctx, 2)?;
+    emit_stmt(out, &action.body, state_types, &env, ctx, &fn_name, 2)?;
     out.push_str("    }\n");
     Ok(())
 }
@@ -1104,13 +1293,14 @@ fn emit_stmt(
     state_types: &HashMap<&str, ValueType>,
     env: &HashMap<&str, ValueType>,
     ctx: &EmitCtx<'_>,
+    action_fn_name: &str,
     indent: usize,
 ) -> Result<(), CompileError> {
     let pad = "    ".repeat(indent);
     match stmt {
         Stmt::Do { stmts, .. } => {
             for s in stmts {
-                emit_stmt(out, s, state_types, env, ctx, indent)?;
+                emit_stmt(out, s, state_types, env, ctx, action_fn_name, indent)?;
             }
             Ok(())
         }
@@ -1134,6 +1324,36 @@ fn emit_stmt(
             );
             Ok(())
         }
+        Stmt::Navigate { screen, args, .. } | Stmt::Replace { screen, args, .. } => {
+            let method = if matches!(stmt, Stmt::Navigate { .. }) {
+                "navigate"
+            } else {
+                "replace"
+            };
+            let target_screen = ctx
+                .app
+                .find_screen(screen)
+                .ok_or_else(|| CompileError::Internal(format!("unknown screen '{screen}'")))?;
+            let variant = route_variant_name(screen);
+            let route_expr = if args.is_empty() {
+                format!("RefinelRoute.{variant}")
+            } else {
+                let mut rendered_args = Vec::with_capacity(args.len());
+                for (param, arg) in target_screen.params.iter().zip(args.iter()) {
+                    let arg_code = emit_expr_coerced(arg, env, Some(&param.ty), ctx)?;
+                    rendered_args.push(format!("{} = {arg_code}", kotlin_ident(&param.name)));
+                }
+                format!("RefinelRoute.{variant}({})", rendered_args.join(", "))
+            };
+            let _ = writeln!(out, "{pad}__refinelStore.{method}({route_expr})");
+            let _ = writeln!(out, "{pad}return@{action_fn_name}");
+            Ok(())
+        }
+        Stmt::Back { .. } => {
+            let _ = writeln!(out, "{pad}__refinelStore.back()");
+            let _ = writeln!(out, "{pad}return@{action_fn_name}");
+            Ok(())
+        }
         Stmt::If {
             cond,
             then_branch,
@@ -1142,10 +1362,18 @@ fn emit_stmt(
         } => {
             let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), true, ctx)?;
             let _ = writeln!(out, "{pad}if ({cond_code}) {{");
-            emit_stmt(out, then_branch, state_types, env, ctx, indent + 1)?;
+            emit_stmt(
+                out,
+                then_branch,
+                state_types,
+                env,
+                ctx,
+                action_fn_name,
+                indent + 1,
+            )?;
             if let Some(eb) = else_branch {
                 let _ = writeln!(out, "{pad}}} else {{");
-                emit_stmt(out, eb, state_types, env, ctx, indent + 1)?;
+                emit_stmt(out, eb, state_types, env, ctx, action_fn_name, indent + 1)?;
             }
             let _ = writeln!(out, "{pad}}}");
             Ok(())
@@ -1161,7 +1389,15 @@ fn emit_stmt(
                     local_env.insert(b.name.as_str(), ty);
                 }
             }
-            emit_stmt(out, body, state_types, &local_env, ctx, indent + 1)?;
+            emit_stmt(
+                out,
+                body,
+                state_types,
+                &local_env,
+                ctx,
+                action_fn_name,
+                indent + 1,
+            )?;
             let _ = writeln!(out, "{pad}}}");
             Ok(())
         }
@@ -1185,7 +1421,15 @@ fn emit_stmt(
                 if let Some(bind) = binding_line {
                     let _ = writeln!(out, "{pad}        {bind}");
                 }
-                emit_stmt(out, &arm.body, state_types, &arm_env, ctx, indent + 2)?;
+                emit_stmt(
+                    out,
+                    &arm.body,
+                    state_types,
+                    &arm_env,
+                    ctx,
+                    action_fn_name,
+                    indent + 2,
+                )?;
                 let _ = writeln!(out, "{pad}    }}");
             }
             let _ = writeln!(out, "{pad}}}");

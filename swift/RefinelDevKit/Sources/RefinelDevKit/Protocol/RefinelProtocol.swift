@@ -548,45 +548,75 @@ public struct RenderNode: Codable, Sendable, Equatable, Identifiable {
 public struct RuntimeSnapshot: Codable, Sendable, Equatable {
     public let appName: String
     public let screen: String
+    public let screens: [String]
+    public let canGoBack: Bool
     public let tokens: TokensSnapshot
     public let capabilities: [String]
     public let state: [String: RuntimeValue]
+    public let sharedState: [String: RuntimeValue]
     public let tree: RenderNode
     public let revision: UInt64
 
     private enum CodingKeys: String, CodingKey {
         case appName = "app_name"
         case screen
+        case screens
+        case canGoBack = "can_go_back"
         case tokens
         case capabilities
         case state
+        case sharedState = "shared_state"
         case tree
         case revision
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        appName = try container.decode(String.self, forKey: .appName)
+        screen = try container.decode(String.self, forKey: .screen)
+        screens = try container.decodeIfPresent([String].self, forKey: .screens) ?? [screen]
+        canGoBack = try container.decodeIfPresent(Bool.self, forKey: .canGoBack) ?? false
+        tokens = try container.decode(TokensSnapshot.self, forKey: .tokens)
+        capabilities = try container.decodeIfPresent([String].self, forKey: .capabilities) ?? []
+        state = try container.decodeIfPresent([String: RuntimeValue].self, forKey: .state) ?? [:]
+        sharedState = try container.decodeIfPresent([String: RuntimeValue].self, forKey: .sharedState) ?? [:]
+        tree = try container.decode(RenderNode.self, forKey: .tree)
+        revision = try container.decode(UInt64.self, forKey: .revision)
     }
 
     public init(
         appName: String,
         screen: String,
+        screens: [String]? = nil,
+        canGoBack: Bool = false,
         tokens: TokensSnapshot,
         capabilities: [String],
         state: [String: RuntimeValue],
+        sharedState: [String: RuntimeValue] = [:],
         tree: RenderNode,
         revision: UInt64
     ) {
         self.appName = appName
         self.screen = screen
+        self.screens = screens ?? [screen]
+        self.canGoBack = canGoBack
         self.tokens = tokens
         self.capabilities = capabilities
         self.state = state
+        self.sharedState = sharedState
         self.tree = tree
         self.revision = revision
     }
 
     public func applyingDiff(_ diff: RenderDiff) -> RuntimeSnapshot {
-        var newState = state
+        let newScreen = diff.screen ?? screen
+        let newScreens = diff.screens ?? screens
+        let newCanGoBack = diff.canGoBack ?? canGoBack
+        var newState = diff.replaceState ? [:] : state
         for (key, value) in diff.stateChanges {
             newState[key] = value
         }
+        let newSharedState = diff.sharedState ?? sharedState
         let newTokens = (diff.tokensChanged ? diff.tokens : nil) ?? tokens
         let newTree: RenderNode
         if let fullTree = diff.fullTree {
@@ -599,10 +629,13 @@ public struct RuntimeSnapshot: Codable, Sendable, Equatable {
         }
         return RuntimeSnapshot(
             appName: appName,
-            screen: screen,
+            screen: newScreen,
+            screens: newScreens,
+            canGoBack: newCanGoBack,
             tokens: newTokens,
             capabilities: capabilities,
             state: newState,
+            sharedState: newSharedState,
             tree: newTree,
             revision: diff.revision
         )
@@ -629,7 +662,12 @@ public struct NodePatch: Codable, Sendable, Equatable {
 
 public struct RenderDiff: Codable, Sendable, Equatable {
     public let revision: UInt64
+    public let screen: String?
+    public let screens: [String]?
+    public let canGoBack: Bool?
+    public let replaceState: Bool
     public let stateChanges: [String: RuntimeValue]
+    public let sharedState: [String: RuntimeValue]?
     public let tokensChanged: Bool
     public let tokens: TokensSnapshot?
     public let nodePatches: [NodePatch]
@@ -638,7 +676,12 @@ public struct RenderDiff: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case revision
+        case screen
+        case screens
+        case canGoBack = "can_go_back"
+        case replaceState = "replace_state"
         case stateChanges = "state_changes"
+        case sharedState = "shared_state"
         case tokensChanged = "tokens_changed"
         case tokens
         case nodePatches = "node_patches"
@@ -649,7 +692,12 @@ public struct RenderDiff: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         revision = try container.decode(UInt64.self, forKey: .revision)
+        screen = try container.decodeIfPresent(String.self, forKey: .screen)
+        screens = try container.decodeIfPresent([String].self, forKey: .screens)
+        canGoBack = try container.decodeIfPresent(Bool.self, forKey: .canGoBack)
+        replaceState = try container.decodeIfPresent(Bool.self, forKey: .replaceState) ?? false
         stateChanges = try container.decode([String: RuntimeValue].self, forKey: .stateChanges)
+        sharedState = try container.decodeIfPresent([String: RuntimeValue].self, forKey: .sharedState)
         tokensChanged = try container.decode(Bool.self, forKey: .tokensChanged)
         tokens = try container.decodeIfPresent(TokensSnapshot.self, forKey: .tokens)
         nodePatches = try container.decode([NodePatch].self, forKey: .nodePatches)
@@ -659,7 +707,12 @@ public struct RenderDiff: Codable, Sendable, Equatable {
 
     public init(
         revision: UInt64,
+        screen: String? = nil,
+        screens: [String]? = nil,
+        canGoBack: Bool? = nil,
+        replaceState: Bool = false,
         stateChanges: [String: RuntimeValue] = [:],
+        sharedState: [String: RuntimeValue]? = nil,
         tokensChanged: Bool = false,
         tokens: TokensSnapshot? = nil,
         nodePatches: [NodePatch] = [],
@@ -667,7 +720,12 @@ public struct RenderDiff: Codable, Sendable, Equatable {
         animations: [String] = []
     ) {
         self.revision = revision
+        self.screen = screen
+        self.screens = screens
+        self.canGoBack = canGoBack
+        self.replaceState = replaceState
         self.stateChanges = stateChanges
+        self.sharedState = sharedState
         self.tokensChanged = tokensChanged
         self.tokens = tokens
         self.nodePatches = nodePatches

@@ -779,6 +779,23 @@ fn fmt_stmt(stmt: &StmtSpec, indent: usize) -> String {
         StmtSpec::Animate { node_id } => {
             format!("{ind}animate({});\n", escape_double_quoted(node_id))
         }
+        StmtSpec::Navigate { screen, args } => {
+            let rendered: Vec<String> = args.iter().map(|a| fmt_expr(a, indent)).collect();
+            if rendered.is_empty() {
+                format!("{ind}navigate({screen});\n")
+            } else {
+                format!("{ind}navigate({screen}, {});\n", rendered.join(", "))
+            }
+        }
+        StmtSpec::Replace { screen, args } => {
+            let rendered: Vec<String> = args.iter().map(|a| fmt_expr(a, indent)).collect();
+            if rendered.is_empty() {
+                format!("{ind}replace({screen});\n")
+            } else {
+                format!("{ind}replace({screen}, {});\n", rendered.join(", "))
+            }
+        }
+        StmtSpec::Back => format!("{ind}back();\n"),
         StmtSpec::If {
             cond,
             then_branch,
@@ -1682,6 +1699,7 @@ impl Parser {
             records,
             enums,
             functions,
+            states: Vec::new(),
             screens,
         })
     }
@@ -1997,6 +2015,7 @@ impl Parser {
             view.ok_or_else(|| format!("screen '{name}' is missing a view {{ ... }} block"))?;
         Ok(ScreenSpec {
             name,
+            params: Vec::new(),
             states,
             functions,
             actions,
