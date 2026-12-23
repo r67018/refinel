@@ -34,7 +34,7 @@ pub fn compile_compose(app: &App) -> Result<CompiledBundle, CompileError> {
     if !report.valid {
         return Err(CompileError::VerificationFailed(report));
     }
-    let resolved = app.with_resolved_styles();
+    let resolved = app.prepare_for_compile();
     let app = &resolved;
 
     for cap in &app.capabilities {
@@ -2072,6 +2072,9 @@ fn append_size_modifiers(
         } else {
             modifier.push_str(".fillMaxWidth()");
         }
+    } else if let Some(pct) = node.prop("width").and_then(|p| p.percent()) {
+        let fraction = format_number((pct / 100.0).clamp(0.0, 1.0));
+        let _ = write!(modifier, ".fillMaxWidth({fraction}f)");
     } else if let Some(w) = node
         .prop("width")
         .map(|p| emit_dp_prop(ctx, &p.value, env))
@@ -2086,6 +2089,9 @@ fn append_size_modifiers(
         } else {
             modifier.push_str(".fillMaxHeight()");
         }
+    } else if let Some(pct) = node.prop("height").and_then(|p| p.percent()) {
+        let fraction = format_number((pct / 100.0).clamp(0.0, 1.0));
+        let _ = write!(modifier, ".fillMaxHeight({fraction}f)");
     } else if let Some(h) = node
         .prop("height")
         .map(|p| emit_dp_prop(ctx, &p.value, env))
@@ -3289,8 +3295,8 @@ fn emit_font_family(node: &ViewNode) -> String {
 
 fn kotlin_text_align(kw: &str) -> &'static str {
     match kw {
-        "leading" => "TextAlign.Start",
-        "trailing" => "TextAlign.End",
+        "leading" | "left" => "TextAlign.Start",
+        "trailing" | "right" => "TextAlign.End",
         _ => "TextAlign.Center",
     }
 }

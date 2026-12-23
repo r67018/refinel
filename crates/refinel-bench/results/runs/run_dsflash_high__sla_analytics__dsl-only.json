@@ -1,0 +1,54 @@
+{
+  "model_label": "DeepSeek V4.1 Flash 1214 High",
+  "task_id": "sla_analytics",
+  "mode": "dsl_only",
+  "transcript_path": "",
+  "stats": {
+    "model_id": "deepseek-flash-high",
+    "planner_steps": 2,
+    "total_input_tokens": 0,
+    "total_cache_read_tokens": 0,
+    "total_output_tokens": 0,
+    "first_turn_output_tokens": 0,
+    "first_turn_latency_sec": 69.062,
+    "pure_generation_sec": 80.1,
+    "total_wall_sec": 80.1,
+    "unauthorized_tool_calls": []
+  },
+  "attempts": [
+    {
+      "task_id": "sla_analytics",
+      "mode": "dsl_only",
+      "passed": false,
+      "decode_ok": false,
+      "static_verified": false,
+      "aot_compiled_all_targets": false,
+      "runtime_checks_passed": 0,
+      "failure_stage": "schema_or_dsl_syntax",
+      "error_message": "DSL AST error: pure function declaration must be (fn <name> [<param> <Type> ...] <ReturnType> <expr>) at LineCol { line: 48, column: 3 }",
+      "repair_prompt": "Verification failed at stage `SchemaOrDslSyntax` with the following error(s):\n\nDSL AST error: pure function declaration must be (fn <name> [<param> <Type> ...] <ReturnType> <expr>) at LineCol { line: 48, column: 3 }\n\nFix all reported issues while preserving all task requirements. Output ONLY the complete corrected `.rfl` S-expression `(app ...)` with no extra commentary.",
+      "payload_metrics": null,
+      "compiled_rfl_lines": null
+    },
+    {
+      "task_id": "sla_analytics",
+      "mode": "dsl_only",
+      "passed": true,
+      "decode_ok": true,
+      "static_verified": true,
+      "aot_compiled_all_targets": true,
+      "runtime_checks_passed": 8,
+      "failure_stage": null,
+      "error_message": null,
+      "repair_prompt": null,
+      "payload_metrics": {
+        "raw_lines": 139,
+        "raw_chars": 7148,
+        "canonical_lines": 94,
+        "canonical_chars": 6787
+      },
+      "compiled_rfl_lines": 139
+    }
+  ],
+  "model_slug": "dsflash_high"
+}

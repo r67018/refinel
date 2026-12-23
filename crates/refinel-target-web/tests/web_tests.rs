@@ -1645,7 +1645,7 @@ fn named_styles_apply_to_matching_nodes_and_keep_local_overrides() {
 }
 
 #[test]
-fn non_root_stacks_center_children_along_main_axis() {
+fn stacks_default_to_leading_alignment() {
     let src = r##"(app CenteredStacks
   (tokens
     (color :bg :light "#FFFFFF" :dark "#111827")
@@ -1662,6 +1662,7 @@ fn non_root_stacks_center_children_along_main_axis() {
     let css = &bundle.files["styles.css"];
 
     let root = web_css_rule(css, "[data-refinel-id=\"root\"]");
+    assert_eq!(web_css_value(root, "align-items"), "flex-start");
     assert_eq!(web_css_value(root, "justify-content"), "center");
 
     let header = web_css_rule(css, "[data-refinel-id=\"header\"]");
@@ -1669,7 +1670,7 @@ fn non_root_stacks_center_children_along_main_axis() {
     assert_eq!(web_css_value(header, "justify-content"), "center");
 
     let panel = web_css_rule(css, "[data-refinel-id=\"panel\"]");
-    assert_eq!(web_css_value(panel, "align-items"), "center");
+    assert_eq!(web_css_value(panel, "align-items"), "flex-start");
     assert_eq!(web_css_value(panel, "justify-content"), "center");
 }
 
@@ -1700,6 +1701,35 @@ fn stacks_map_two_dimensional_align_keywords_to_axes() {
     let panel = web_css_rule(css, "[data-refinel-id=\"panel\"]");
     assert_eq!(web_css_value(panel, "align-items"), "flex-end");
     assert_eq!(web_css_value(panel, "justify-content"), "flex-end");
+}
+
+#[test]
+fn stacks_support_left_and_right_align_aliases() {
+    let src = r##"(app AliasAlignStacks
+  (screen Home
+    (view
+      (vstack :id "root" :align :top-leading
+        (vstack :id "left_stack" :width 200 :align :left
+          (text :id "a" :value "A"))
+        (vstack :id "right_stack" :width 200 :align :right
+          (text :id "b" :value "B"))
+        (hstack :id "right_row" :width 200 :align :right
+          (text :id "c" :value "C"))))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let bundle = compile_web(&app).expect("compile");
+    let css = &bundle.files["styles.css"];
+
+    let left_stack = web_css_rule(css, "[data-refinel-id=\"left_stack\"]");
+    assert_eq!(web_css_value(left_stack, "align-items"), "flex-start");
+    assert_eq!(web_css_value(left_stack, "justify-content"), "center");
+
+    let right_stack = web_css_rule(css, "[data-refinel-id=\"right_stack\"]");
+    assert_eq!(web_css_value(right_stack, "align-items"), "flex-end");
+
+    let right_row = web_css_rule(css, "[data-refinel-id=\"right_row\"]");
+    assert_eq!(web_css_value(right_row, "align-items"), "center");
+    assert_eq!(web_css_value(right_row, "justify-content"), "flex-end");
 }
 
 #[test]
@@ -1909,4 +1939,58 @@ fn compile_web_dynamic_loop_declarative_animation_triggers() {
         "dynamic button trigger handler should be wired:\n{js}"
     );
     assert_valid_js_if_node_available(js);
+}
+
+#[test]
+fn compiles_component_states_on_same_button_in_web() {
+    let source = r##"
+(app StateToggleWeb
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#E2E8F0" :dark "#1E293B")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (radius :md 14))
+  (screen Home
+    (state active :bool false)
+    (action toggle []
+      (set! active (not active)))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (button :id "toggle_btn" :label "Off" :bg :color/surface :color :color/text
+                :radius :radius/md :on-tap (call toggle)
+          (when :on active
+            :label "On"
+            :bg :color/primary
+            :color :color/on-accent))))))
+"##;
+    let app = parse_app(source).expect("parse web component state app");
+    let bundle = compile_web(&app).expect("compile web component state app");
+    let css = &bundle.files["styles.css"];
+    let js = &bundle.files["app.js"];
+    assert!(css.contains("var(--refinel-color-primary)"));
+    assert!(css.contains("var(--refinel-color-surface)"));
+    assert!(css.contains("border-radius: var(--refinel-radius-md);"));
+    assert_valid_js_if_node_available(js);
+}
+
+#[test]
+fn compile_web_emits_css_percent_width_and_height() {
+    let source = r##"
+(app PercentWebApp
+  (screen Home
+    (view
+      (vstack :id "root" :width 100% :height 100%
+        (box :id "half" :width 50% :height 25%)))))
+"##;
+    let app = parse_app(source).expect("parse percent app");
+    let bundle = compile_web(&app).expect("compile_web succeeds");
+    let css = &bundle.files["styles.css"];
+    let half = web_css_rule(css, "[data-refinel-id=\"half\"]");
+    assert_eq!(web_css_value(half, "width"), "50%");
+    assert_eq!(web_css_value(half, "height"), "25%");
+    let root = web_css_rule(css, "[data-refinel-id=\"root\"]");
+    assert_eq!(web_css_value(root, "width"), "100%");
+    assert!(!root.contains("width: 100%;") || root.contains("min-height: 100vh"));
 }

@@ -1,0 +1,1878 @@
+{
+  "total_runs": 96,
+  "unauthorized_tool_calls_count": 0,
+  "unauthorized_tool_calls": [],
+  "mode_summary_24": [
+    {
+      "mode": "json-only",
+      "mode_label_ja": "JSONのみ",
+      "total_runs": 24,
+      "first_pass_static_ok": 22,
+      "first_pass_full_ok": 22,
+      "final_pass_ok": 24,
+      "first_pass_rate": 0.9167,
+      "final_pass_rate": 1.0,
+      "attempts": {
+        "mean": 1.083,
+        "median": 1.0,
+        "min": 1,
+        "max": 2,
+        "n": 24
+      },
+      "first_turn_latency_sec": {
+        "mean": 42.592,
+        "median": 34.0,
+        "min": 14.663,
+        "max": 104.177,
+        "n": 24
+      },
+      "total_wall_sec": {
+        "mean": 44.136,
+        "median": 34.0,
+        "min": 14.663,
+        "max": 110.15,
+        "n": 24
+      },
+      "canonical_lines": {
+        "mean": 1660.542,
+        "median": 1613.5,
+        "min": 1164,
+        "max": 2917,
+        "n": 24
+      },
+      "canonical_chars": {
+        "mean": 47191.458,
+        "median": 49487.0,
+        "min": 31614,
+        "max": 82124,
+        "n": 24
+      },
+      "raw_lines": {
+        "mean": 1142.833,
+        "median": 1102.5,
+        "min": 659,
+        "max": 1924,
+        "n": 24
+      },
+      "raw_chars": {
+        "mean": 37592.375,
+        "median": 38365.0,
+        "min": 22490,
+        "max": 61817,
+        "n": 24
+      },
+      "helium_only_output_tokens": {
+        "mean": 13638.583,
+        "median": 14004.5,
+        "min": 6606,
+        "max": 25216,
+        "n": 12
+      },
+      "helium_only_first_turn_output_tokens": {
+        "mean": 13624.75,
+        "median": 13988.0,
+        "min": 6596,
+        "max": 25197,
+        "n": 12
+      },
+      "helium_only_input_tokens": {
+        "mean": 34133.583,
+        "median": 34354.0,
+        "min": 24214,
+        "max": 49640,
+        "n": 12
+      },
+      "failure_stages_attempt1": {
+        "static_verification": 2
+      },
+      "failure_categories_attempt1": {
+        "static_verification_other": 2
+      },
+      "failures_by_model_attempt1": {
+        "DeepSeek V4.1 Flash 1214 High": 1,
+        "DeepSeek V4.1 Flash 1214 Low": 1
+      }
+    },
+    {
+      "mode": "hybrid",
+      "mode_label_ja": "UIはJSON・ロジックはDSL",
+      "total_runs": 24,
+      "first_pass_static_ok": 23,
+      "first_pass_full_ok": 23,
+      "final_pass_ok": 24,
+      "first_pass_rate": 0.9583,
+      "final_pass_rate": 1.0,
+      "attempts": {
+        "mean": 1.042,
+        "median": 1.0,
+        "min": 1,
+        "max": 2,
+        "n": 24
+      },
+      "first_turn_latency_sec": {
+        "mean": 32.268,
+        "median": 28.313,
+        "min": 12.0,
+        "max": 83.239,
+        "n": 24
+      },
+      "total_wall_sec": {
+        "mean": 32.588,
+        "median": 28.313,
+        "min": 12.0,
+        "max": 83.239,
+        "n": 24
+      },
+      "canonical_lines": {
+        "mean": 658.25,
+        "median": 625.0,
+        "min": 427,
+        "max": 1240,
+        "n": 24
+      },
+      "canonical_chars": {
+        "mean": 19020.792,
+        "median": 17377.0,
+        "min": 11610,
+        "max": 38340,
+        "n": 24
+      },
+      "raw_lines": {
+        "mean": 458.625,
+        "median": 460.5,
+        "min": 1,
+        "max": 807,
+        "n": 24
+      },
+      "raw_chars": {
+        "mean": 16439.083,
+        "median": 16021.0,
+        "min": 7434,
+        "max": 31439,
+        "n": 24
+      },
+      "helium_only_output_tokens": {
+        "mean": 8842.25,
+        "median": 8415.0,
+        "min": 4170,
+        "max": 19623,
+        "n": 12
+      },
+      "helium_only_first_turn_output_tokens": {
+        "mean": 8830.167,
+        "median": 8401.5,
+        "min": 4160,
+        "max": 19613,
+        "n": 12
+      },
+      "helium_only_input_tokens": {
+        "mean": 27759.333,
+        "median": 28026.0,
+        "min": 21410,
+        "max": 38772,
+        "n": 12
+      },
+      "failure_stages_attempt1": {
+        "static_verification": 1
+      },
+      "failure_categories_attempt1": {
+        "static_type_error": 1
+      },
+      "failures_by_model_attempt1": {
+        "DeepSeek V4.1 Flash 1214 Low": 1
+      }
+    },
+    {
+      "mode": "dsl-only",
+      "mode_label_ja": "すべてDSL",
+      "total_runs": 24,
+      "first_pass_static_ok": 18,
+      "first_pass_full_ok": 18,
+      "final_pass_ok": 24,
+      "first_pass_rate": 0.75,
+      "final_pass_rate": 1.0,
+      "attempts": {
+        "mean": 1.292,
+        "median": 1.0,
+        "min": 1,
+        "max": 3,
+        "n": 24
+      },
+      "first_turn_latency_sec": {
+        "mean": 27.334,
+        "median": 16.47,
+        "min": 7.0,
+        "max": 69.062,
+        "n": 24
+      },
+      "total_wall_sec": {
+        "mean": 31.635,
+        "median": 26.376,
+        "min": 7.0,
+        "max": 80.734,
+        "n": 24
+      },
+      "canonical_lines": {
+        "mean": 96.208,
+        "median": 90.5,
+        "min": 63,
+        "max": 190,
+        "n": 24
+      },
+      "canonical_chars": {
+        "mean": 6954.708,
+        "median": 6184.5,
+        "min": 4257,
+        "max": 17124,
+        "n": 24
+      },
+      "raw_lines": {
+        "mean": 166.458,
+        "median": 139.0,
+        "min": 109,
+        "max": 499,
+        "n": 24
+      },
+      "raw_chars": {
+        "mean": 7798.625,
+        "median": 6943.5,
+        "min": 4717,
+        "max": 22038,
+        "n": 24
+      },
+      "helium_only_output_tokens": {
+        "mean": 8215.667,
+        "median": 6952.5,
+        "min": 2102,
+        "max": 19516,
+        "n": 12
+      },
+      "helium_only_first_turn_output_tokens": {
+        "mean": 8159.083,
+        "median": 6937.0,
+        "min": 2090,
+        "max": 19501,
+        "n": 12
+      },
+      "helium_only_input_tokens": {
+        "mean": 25437.083,
+        "median": 24233.5,
+        "min": 18516,
+        "max": 37660,
+        "n": 12
+      },
+      "failure_stages_attempt1": {
+        "payload_syntax": 5,
+        "schema_or_dsl_syntax": 1
+      },
+      "failure_categories_attempt1": {
+        "sexpr_syntax_error": 5,
+        "dsl_ast_syntax_error": 1
+      },
+      "failures_by_model_attempt1": {
+        "DeepSeek V4.1 Flash 1214 High": 3,
+        "DeepSeek V4.1 Flash 1214 Low": 3
+      }
+    },
+    {
+      "mode": "ts-dsl",
+      "mode_label_ja": "すべてTS風DSL",
+      "total_runs": 24,
+      "first_pass_static_ok": 18,
+      "first_pass_full_ok": 18,
+      "final_pass_ok": 24,
+      "first_pass_rate": 0.75,
+      "final_pass_rate": 1.0,
+      "attempts": {
+        "mean": 1.25,
+        "median": 1.0,
+        "min": 1,
+        "max": 2,
+        "n": 24
+      },
+      "first_turn_latency_sec": {
+        "mean": 22.133,
+        "median": 19.797,
+        "min": 7.316,
+        "max": 51.0,
+        "n": 24
+      },
+      "total_wall_sec": {
+        "mean": 24.369,
+        "median": 19.797,
+        "min": 8.0,
+        "max": 51.0,
+        "n": 24
+      },
+      "canonical_lines": {
+        "mean": 150.583,
+        "median": 140.0,
+        "min": 112,
+        "max": 280,
+        "n": 24
+      },
+      "canonical_chars": {
+        "mean": 6885.167,
+        "median": 6052.0,
+        "min": 4433,
+        "max": 15668,
+        "n": 24
+      },
+      "raw_lines": {
+        "mean": 183.458,
+        "median": 163.0,
+        "min": 125,
+        "max": 422,
+        "n": 24
+      },
+      "raw_chars": {
+        "mean": 7226.917,
+        "median": 6512.5,
+        "min": 4486,
+        "max": 17281,
+        "n": 24
+      },
+      "helium_only_output_tokens": {
+        "mean": 7126.333,
+        "median": 5665.0,
+        "min": 2206,
+        "max": 15915,
+        "n": 12
+      },
+      "helium_only_first_turn_output_tokens": {
+        "mean": 6625.667,
+        "median": 5586.5,
+        "min": 2194,
+        "max": 15903,
+        "n": 12
+      },
+      "helium_only_input_tokens": {
+        "mean": 35153.667,
+        "median": 30502.0,
+        "min": 23657,
+        "max": 76876,
+        "n": 12
+      },
+      "failure_stages_attempt1": {
+        "schema_or_dsl_syntax": 3,
+        "static_verification": 3
+      },
+      "failure_categories_attempt1": {
+        "schema_or_dsl_syntax_other": 1,
+        "ts_dsl_syntax_error": 2,
+        "static_verification_other": 3
+      },
+      "failures_by_model_attempt1": {
+        "DeepSeek V4.1 Flash 1214 Low": 4,
+        "Gemini Helium High": 1,
+        "Gemini Helium Low": 1
+      }
+    }
+  ],
+  "ratios_vs_dsl_only": {
+    "json-only": {
+      "canonical_lines_mean_ratio": 17.26,
+      "canonical_lines_median_ratio": 17.83,
+      "canonical_chars_mean_ratio": 6.79,
+      "canonical_chars_median_ratio": 8.0
+    },
+    "hybrid": {
+      "canonical_lines_mean_ratio": 6.84,
+      "canonical_lines_median_ratio": 6.91,
+      "canonical_chars_mean_ratio": 2.73,
+      "canonical_chars_median_ratio": 2.81
+    },
+    "dsl-only": {
+      "canonical_lines_mean_ratio": 1.0,
+      "canonical_lines_median_ratio": 1.0,
+      "canonical_chars_mean_ratio": 1.0,
+      "canonical_chars_median_ratio": 1.0
+    },
+    "ts-dsl": {
+      "canonical_lines_mean_ratio": 1.57,
+      "canonical_lines_median_ratio": 1.55,
+      "canonical_chars_mean_ratio": 0.99,
+      "canonical_chars_median_ratio": 0.98
+    }
+  },
+  "per_model_summary": {
+    "Gemini Helium Low": [
+      {
+        "mode": "json-only",
+        "mode_label_ja": "JSONのみ",
+        "total_runs": 6,
+        "first_pass_static_ok": 6,
+        "first_pass_full_ok": 6,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1,
+          "median": 1.0,
+          "min": 1,
+          "max": 1,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 25.0,
+          "median": 21.5,
+          "min": 18.0,
+          "max": 34.0,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 25.0,
+          "median": 21.5,
+          "min": 18.0,
+          "max": 34.0,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 1498.333,
+          "median": 1314.0,
+          "min": 1164,
+          "max": 2030,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 41138.5,
+          "median": 36320.5,
+          "min": 31614,
+          "max": 57339,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 987.833,
+          "median": 784.5,
+          "min": 659,
+          "max": 1918,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 31833.667,
+          "median": 26571.0,
+          "min": 22490,
+          "max": 51195,
+          "n": 6
+        },
+        "tokens_available": true,
+        "first_turn_output_tokens": {
+          "mean": 8910.167,
+          "median": 7597.5,
+          "min": 6596,
+          "max": 12229,
+          "n": 6
+        },
+        "total_output_tokens": {
+          "mean": 8922.167,
+          "median": 7610.5,
+          "min": 6606,
+          "max": 12243,
+          "n": 6
+        },
+        "total_input_tokens": {
+          "mean": 29418.167,
+          "median": 25448.0,
+          "min": 24214,
+          "max": 44981,
+          "n": 6
+        }
+      },
+      {
+        "mode": "hybrid",
+        "mode_label_ja": "UIはJSON・ロジックはDSL",
+        "total_runs": 6,
+        "first_pass_static_ok": 6,
+        "first_pass_full_ok": 6,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1,
+          "median": 1.0,
+          "min": 1,
+          "max": 1,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 15.0,
+          "median": 13.0,
+          "min": 12.0,
+          "max": 21.0,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 15.0,
+          "median": 13.0,
+          "min": 12.0,
+          "max": 21.0,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 563.833,
+          "median": 515.0,
+          "min": 437,
+          "max": 840,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 15631.333,
+          "median": 14297.5,
+          "min": 11718,
+          "max": 24055,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 388.167,
+          "median": 325.0,
+          "min": 265,
+          "max": 625,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 13428.5,
+          "median": 11895.0,
+          "min": 9709,
+          "max": 19820,
+          "n": 6
+        },
+        "tokens_available": true,
+        "first_turn_output_tokens": {
+          "mean": 5063,
+          "median": 4386.0,
+          "min": 4160,
+          "max": 7402,
+          "n": 6
+        },
+        "total_output_tokens": {
+          "mean": 5074.667,
+          "median": 4399.0,
+          "min": 4170,
+          "max": 7416,
+          "n": 6
+        },
+        "total_input_tokens": {
+          "mean": 23989.333,
+          "median": 22101.5,
+          "min": 21410,
+          "max": 30155,
+          "n": 6
+        }
+      },
+      {
+        "mode": "dsl-only",
+        "mode_label_ja": "すべてDSL",
+        "total_runs": 6,
+        "first_pass_static_ok": 6,
+        "first_pass_full_ok": 6,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1,
+          "median": 1.0,
+          "min": 1,
+          "max": 1,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 10.0,
+          "median": 9.5,
+          "min": 7.0,
+          "max": 16.0,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 10.0,
+          "median": 9.5,
+          "min": 7.0,
+          "max": 16.0,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 94.333,
+          "median": 83.5,
+          "min": 74,
+          "max": 147,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 6533.333,
+          "median": 5389.5,
+          "min": 5082,
+          "max": 10964,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 157.5,
+          "median": 137.0,
+          "min": 121,
+          "max": 272,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 7287.167,
+          "median": 6052.5,
+          "min": 5338,
+          "max": 12664,
+          "n": 6
+        },
+        "tokens_available": true,
+        "first_turn_output_tokens": {
+          "mean": 3178.5,
+          "median": 2777.5,
+          "min": 2090,
+          "max": 5692,
+          "n": 6
+        },
+        "total_output_tokens": {
+          "mean": 3187.667,
+          "median": 2787.0,
+          "min": 2102,
+          "max": 5700,
+          "n": 6
+        },
+        "total_input_tokens": {
+          "mean": 20456.167,
+          "median": 19512.0,
+          "min": 18516,
+          "max": 23861,
+          "n": 6
+        }
+      },
+      {
+        "mode": "ts-dsl",
+        "mode_label_ja": "すべてTS風DSL",
+        "total_runs": 6,
+        "first_pass_static_ok": 5,
+        "first_pass_full_ok": 5,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1.167,
+          "median": 1.0,
+          "min": 1,
+          "max": 2,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 10.0,
+          "median": 9.5,
+          "min": 8.0,
+          "max": 14.0,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 11.167,
+          "median": 10.0,
+          "min": 8.0,
+          "max": 16.0,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 143.167,
+          "median": 135.0,
+          "min": 115,
+          "max": 189,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 6322.833,
+          "median": 5745.5,
+          "min": 4579,
+          "max": 9474,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 173.833,
+          "median": 163.0,
+          "min": 128,
+          "max": 248,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 6637,
+          "median": 6282.5,
+          "min": 4702,
+          "max": 10030,
+          "n": 6
+        },
+        "tokens_available": true,
+        "first_turn_output_tokens": {
+          "mean": 2976.5,
+          "median": 2777.0,
+          "min": 2194,
+          "max": 4599,
+          "n": 6
+        },
+        "total_output_tokens": {
+          "mean": 3321.833,
+          "median": 2995.0,
+          "min": 2206,
+          "max": 4731,
+          "n": 6
+        },
+        "total_input_tokens": {
+          "mean": 30216.833,
+          "median": 25799.0,
+          "min": 23657,
+          "max": 54455,
+          "n": 6
+        }
+      }
+    ],
+    "Gemini Helium High": [
+      {
+        "mode": "json-only",
+        "mode_label_ja": "JSONのみ",
+        "total_runs": 6,
+        "first_pass_static_ok": 6,
+        "first_pass_full_ok": 6,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1,
+          "median": 1.0,
+          "min": 1,
+          "max": 1,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 53.167,
+          "median": 51.0,
+          "min": 44.0,
+          "max": 72.0,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 53.167,
+          "median": 51.0,
+          "min": 44.0,
+          "max": 72.0,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 1861.667,
+          "median": 1680.0,
+          "min": 1334,
+          "max": 2917,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 54197.5,
+          "median": 50901.5,
+          "min": 36162,
+          "max": 82124,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 1385.5,
+          "median": 1240.5,
+          "min": 961,
+          "max": 1924,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 45067,
+          "median": 43294.5,
+          "min": 29967,
+          "max": 61817,
+          "n": 6
+        },
+        "tokens_available": true,
+        "first_turn_output_tokens": {
+          "mean": 18339.333,
+          "median": 17238.0,
+          "min": 15747,
+          "max": 25197,
+          "n": 6
+        },
+        "total_output_tokens": {
+          "mean": 18355,
+          "median": 17253.5,
+          "min": 15766,
+          "max": 25216,
+          "n": 6
+        },
+        "total_input_tokens": {
+          "mean": 38849,
+          "median": 35094.0,
+          "min": 33696,
+          "max": 49640,
+          "n": 6
+        }
+      },
+      {
+        "mode": "hybrid",
+        "mode_label_ja": "UIはJSON・ロジックはDSL",
+        "total_runs": 6,
+        "first_pass_static_ok": 6,
+        "first_pass_full_ok": 6,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1,
+          "median": 1.0,
+          "min": 1,
+          "max": 1,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 38.167,
+          "median": 36.0,
+          "min": 29.0,
+          "max": 59.0,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 38.167,
+          "median": 36.0,
+          "min": 29.0,
+          "max": 59.0,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 728,
+          "median": 638.5,
+          "min": 520,
+          "max": 1240,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 21628.667,
+          "median": 18725.0,
+          "min": 14641,
+          "max": 38340,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 528.5,
+          "median": 516.0,
+          "min": 336,
+          "max": 775,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 18891.167,
+          "median": 16776.5,
+          "min": 12332,
+          "max": 31439,
+          "n": 6
+        },
+        "tokens_available": true,
+        "first_turn_output_tokens": {
+          "mean": 12597.333,
+          "median": 11761.5,
+          "min": 9401,
+          "max": 19613,
+          "n": 6
+        },
+        "total_output_tokens": {
+          "mean": 12609.833,
+          "median": 11775.0,
+          "min": 9414,
+          "max": 19623,
+          "n": 6
+        },
+        "total_input_tokens": {
+          "mean": 31529.333,
+          "median": 30058.0,
+          "min": 27144,
+          "max": 38772,
+          "n": 6
+        }
+      },
+      {
+        "mode": "dsl-only",
+        "mode_label_ja": "すべてDSL",
+        "total_runs": 6,
+        "first_pass_static_ok": 6,
+        "first_pass_full_ok": 6,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1,
+          "median": 1.0,
+          "min": 1,
+          "max": 1,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 40.167,
+          "median": 38.5,
+          "min": 26.0,
+          "max": 60.0,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 40.167,
+          "median": 38.5,
+          "min": 26.0,
+          "max": 60.0,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 108.5,
+          "median": 96.5,
+          "min": 83,
+          "max": 190,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 8374,
+          "median": 7096.0,
+          "min": 5232,
+          "max": 17124,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 202.333,
+          "median": 151.0,
+          "min": 120,
+          "max": 499,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 9690.833,
+          "median": 7629.5,
+          "min": 5475,
+          "max": 22038,
+          "n": 6
+        },
+        "tokens_available": true,
+        "first_turn_output_tokens": {
+          "mean": 13139.667,
+          "median": 12816.0,
+          "min": 8182,
+          "max": 19501,
+          "n": 6
+        },
+        "total_output_tokens": {
+          "mean": 13243.667,
+          "median": 13094.5,
+          "min": 8205,
+          "max": 19516,
+          "n": 6
+        },
+        "total_input_tokens": {
+          "mean": 30418,
+          "median": 29863.0,
+          "min": 24606,
+          "max": 37660,
+          "n": 6
+        }
+      },
+      {
+        "mode": "ts-dsl",
+        "mode_label_ja": "すべてTS風DSL",
+        "total_runs": 6,
+        "first_pass_static_ok": 5,
+        "first_pass_full_ok": 5,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1.167,
+          "median": 1.0,
+          "min": 1,
+          "max": 2,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 32.167,
+          "median": 29.5,
+          "min": 20.0,
+          "max": 51.0,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 34.167,
+          "median": 32.0,
+          "min": 20.0,
+          "max": 51.0,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 164.833,
+          "median": 145.0,
+          "min": 121,
+          "max": 280,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 8006.5,
+          "median": 6782.0,
+          "min": 5427,
+          "max": 15668,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 214.667,
+          "median": 178.5,
+          "min": 135,
+          "max": 422,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 8567.333,
+          "median": 7568.0,
+          "min": 5460,
+          "max": 17281,
+          "n": 6
+        },
+        "tokens_available": true,
+        "first_turn_output_tokens": {
+          "mean": 10274.833,
+          "median": 9471.5,
+          "min": 6574,
+          "max": 15903,
+          "n": 6
+        },
+        "total_output_tokens": {
+          "mean": 10930.833,
+          "median": 10165.0,
+          "min": 6599,
+          "max": 15915,
+          "n": 6
+        },
+        "total_input_tokens": {
+          "mean": 40090.5,
+          "median": 31810.0,
+          "min": 30488,
+          "max": 76876,
+          "n": 6
+        }
+      }
+    ],
+    "DeepSeek V4.1 Flash 1214 Low": [
+      {
+        "mode": "json-only",
+        "mode_label_ja": "JSONのみ",
+        "total_runs": 6,
+        "first_pass_static_ok": 5,
+        "first_pass_full_ok": 5,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1.167,
+          "median": 1.0,
+          "min": 1,
+          "max": 2,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 34.119,
+          "median": 32.474,
+          "min": 14.663,
+          "max": 49.926,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 37.035,
+          "median": 32.474,
+          "min": 14.663,
+          "max": 67.42,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 1591,
+          "median": 1461.0,
+          "min": 1262,
+          "max": 2122,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 44968.333,
+          "median": 44764.5,
+          "min": 33149,
+          "max": 59257,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 1081.333,
+          "median": 1066.5,
+          "min": 795,
+          "max": 1411,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 35484.833,
+          "median": 36203.5,
+          "min": 26148,
+          "max": 46552,
+          "n": 6
+        },
+        "tokens_available": false,
+        "first_turn_output_tokens": null,
+        "total_output_tokens": null,
+        "total_input_tokens": null
+      },
+      {
+        "mode": "hybrid",
+        "mode_label_ja": "UIはJSON・ロジックはDSL",
+        "total_runs": 6,
+        "first_pass_static_ok": 5,
+        "first_pass_full_ok": 5,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1.167,
+          "median": 1.0,
+          "min": 1,
+          "max": 2,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 25.11,
+          "median": 16.502,
+          "min": 12.189,
+          "max": 52.371,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 26.389,
+          "median": 19.371,
+          "min": 13.299,
+          "max": 52.371,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 659,
+          "median": 600.0,
+          "min": 427,
+          "max": 1058,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 19068,
+          "median": 16885.5,
+          "min": 11610,
+          "max": 30924,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 410.5,
+          "median": 408.0,
+          "min": 1,
+          "max": 807,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 15780.167,
+          "median": 14013.5,
+          "min": 7434,
+          "max": 28213,
+          "n": 6
+        },
+        "tokens_available": false,
+        "first_turn_output_tokens": null,
+        "total_output_tokens": null,
+        "total_input_tokens": null
+      },
+      {
+        "mode": "dsl-only",
+        "mode_label_ja": "すべてDSL",
+        "total_runs": 6,
+        "first_pass_static_ok": 3,
+        "first_pass_full_ok": 3,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1.667,
+          "median": 1.5,
+          "min": 1,
+          "max": 3,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 14.177,
+          "median": 14.965,
+          "min": 10.637,
+          "max": 16.939,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 22.424,
+          "median": 20.47,
+          "min": 10.637,
+          "max": 39.781,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 87.333,
+          "median": 83.5,
+          "min": 70,
+          "max": 119,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 6076,
+          "median": 5286.5,
+          "min": 4257,
+          "max": 9737,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 141.5,
+          "median": 121.5,
+          "min": 109,
+          "max": 232,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 6593.333,
+          "median": 5760.0,
+          "min": 4717,
+          "max": 10855,
+          "n": 6
+        },
+        "tokens_available": false,
+        "first_turn_output_tokens": null,
+        "total_output_tokens": null,
+        "total_input_tokens": null
+      },
+      {
+        "mode": "ts-dsl",
+        "mode_label_ja": "すべてTS風DSL",
+        "total_runs": 6,
+        "first_pass_static_ok": 2,
+        "first_pass_full_ok": 2,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1.667,
+          "median": 2.0,
+          "min": 1,
+          "max": 2,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 20.489,
+          "median": 16.767,
+          "min": 7.316,
+          "max": 38.975,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 26.267,
+          "median": 26.085,
+          "min": 9.33,
+          "max": 48.304,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 148.333,
+          "median": 140.5,
+          "min": 117,
+          "max": 208,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 6760,
+          "median": 6084.5,
+          "min": 4445,
+          "max": 11371,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 173.167,
+          "median": 162.0,
+          "min": 126,
+          "max": 231,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 6996.333,
+          "median": 6568.5,
+          "min": 4781,
+          "max": 11323,
+          "n": 6
+        },
+        "tokens_available": false,
+        "first_turn_output_tokens": null,
+        "total_output_tokens": null,
+        "total_input_tokens": null
+      }
+    ],
+    "DeepSeek V4.1 Flash 1214 High": [
+      {
+        "mode": "json-only",
+        "mode_label_ja": "JSONのみ",
+        "total_runs": 6,
+        "first_pass_static_ok": 5,
+        "first_pass_full_ok": 5,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1.167,
+          "median": 1.0,
+          "min": 1,
+          "max": 2,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 58.084,
+          "median": 50.037,
+          "min": 25.934,
+          "max": 104.177,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 61.342,
+          "median": 50.037,
+          "min": 25.934,
+          "max": 110.15,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 1691.167,
+          "median": 1647.0,
+          "min": 1191,
+          "max": 2513,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 48461.5,
+          "median": 47664.5,
+          "min": 31999,
+          "max": 69450,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 1116.667,
+          "median": 1120.5,
+          "min": 789,
+          "max": 1512,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 37984,
+          "median": 37038.5,
+          "min": 24670,
+          "max": 52549,
+          "n": 6
+        },
+        "tokens_available": false,
+        "first_turn_output_tokens": null,
+        "total_output_tokens": null,
+        "total_input_tokens": null
+      },
+      {
+        "mode": "hybrid",
+        "mode_label_ja": "UIはJSON・ロジックはDSL",
+        "total_runs": 6,
+        "first_pass_static_ok": 6,
+        "first_pass_full_ok": 6,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1,
+          "median": 1.0,
+          "min": 1,
+          "max": 1,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 50.797,
+          "median": 55.843,
+          "min": 17.079,
+          "max": 83.239,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 50.797,
+          "median": 55.843,
+          "min": 17.079,
+          "max": 83.239,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 682.167,
+          "median": 640.0,
+          "min": 477,
+          "max": 1099,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 19755.167,
+          "median": 18593.0,
+          "min": 13019,
+          "max": 32772,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 507.333,
+          "median": 485.5,
+          "min": 337,
+          "max": 733,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 17656.5,
+          "median": 17451.5,
+          "min": 11488,
+          "max": 27998,
+          "n": 6
+        },
+        "tokens_available": false,
+        "first_turn_output_tokens": null,
+        "total_output_tokens": null,
+        "total_input_tokens": null
+      },
+      {
+        "mode": "dsl-only",
+        "mode_label_ja": "すべてDSL",
+        "total_runs": 6,
+        "first_pass_static_ok": 3,
+        "first_pass_full_ok": 3,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1.5,
+          "median": 1.5,
+          "min": 1,
+          "max": 2,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 44.992,
+          "median": 53.502,
+          "min": 14.356,
+          "max": 69.062,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 53.95,
+          "median": 56.983,
+          "min": 22.148,
+          "max": 80.734,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 94.667,
+          "median": 93.5,
+          "min": 63,
+          "max": 143,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 6835.5,
+          "median": 6371.5,
+          "min": 4544,
+          "max": 11343,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 164.5,
+          "median": 148.5,
+          "min": 130,
+          "max": 266,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 7623.167,
+          "median": 6943.5,
+          "min": 5666,
+          "max": 12364,
+          "n": 6
+        },
+        "tokens_available": false,
+        "first_turn_output_tokens": null,
+        "total_output_tokens": null,
+        "total_input_tokens": null
+      },
+      {
+        "mode": "ts-dsl",
+        "mode_label_ja": "すべてTS風DSL",
+        "total_runs": 6,
+        "first_pass_static_ok": 6,
+        "first_pass_full_ok": 6,
+        "final_pass_ok": 6,
+        "attempts": {
+          "mean": 1,
+          "median": 1.0,
+          "min": 1,
+          "max": 1,
+          "n": 6
+        },
+        "first_turn_latency_sec": {
+          "mean": 25.875,
+          "median": 25.87,
+          "min": 11.138,
+          "max": 46.513,
+          "n": 6
+        },
+        "total_wall_sec": {
+          "mean": 25.875,
+          "median": 25.87,
+          "min": 11.138,
+          "max": 46.513,
+          "n": 6
+        },
+        "canonical_lines": {
+          "mean": 146,
+          "median": 135.0,
+          "min": 112,
+          "max": 198,
+          "n": 6
+        },
+        "canonical_chars": {
+          "mean": 6451.333,
+          "median": 5690.0,
+          "min": 4433,
+          "max": 10262,
+          "n": 6
+        },
+        "raw_lines": {
+          "mean": 172.167,
+          "median": 164.0,
+          "min": 125,
+          "max": 219,
+          "n": 6
+        },
+        "raw_chars": {
+          "mean": 6707,
+          "median": 6130.0,
+          "min": 4486,
+          "max": 10477,
+          "n": 6
+        },
+        "tokens_available": false,
+        "first_turn_output_tokens": null,
+        "total_output_tokens": null,
+        "total_input_tokens": null
+      }
+    ]
+  },
+  "attempt1_failure_count": 15,
+  "final_failure_count": 0,
+  "attempt1_failure_categories_overall": {
+    "static_verification_other": 5,
+    "sexpr_syntax_error": 5,
+    "dsl_ast_syntax_error": 1,
+    "static_type_error": 1,
+    "schema_or_dsl_syntax_other": 1,
+    "ts_dsl_syntax_error": 2
+  },
+  "attempt1_failures_by_mode": {
+    "json-only": {
+      "static_verification": 2
+    },
+    "hybrid": {
+      "static_verification": 1
+    },
+    "dsl-only": {
+      "payload_syntax": 5,
+      "schema_or_dsl_syntax": 1
+    },
+    "ts-dsl": {
+      "schema_or_dsl_syntax": 3,
+      "static_verification": 3
+    }
+  },
+  "failures_attempt1": [
+    {
+      "model_label": "DeepSeek V4.1 Flash 1214 Low",
+      "model_slug": "dsflash_low",
+      "task_id": "approval_workflow",
+      "mode": "json-only",
+      "mode_label_ja": "JSONのみ",
+      "attempts": 2,
+      "final_passed": true,
+      "attempt1_failure_stage": "static_verification",
+      "category": "static_verification_other",
+      "attempt1_error_summary": "[invalid_prop_value] line 65: property ':size' must be a number or :space/* token",
+      "attempt1_error_full": "[invalid_prop_value] line 65: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 67: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 69: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 72: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 73: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 75: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 76: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 80: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 81: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 82: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 84: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 86: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 88: property ':size' must be a number or :space/* token",
+      "subsequent_attempts": [
+        {
+          "attempt": 2,
+          "passed": true,
+          "failure_stage": null,
+          "error_summary": ""
+        }
+      ]
+    },
+    {
+      "model_label": "DeepSeek V4.1 Flash 1214 High",
+      "model_slug": "dsflash_high",
+      "task_id": "approval_workflow",
+      "mode": "json-only",
+      "mode_label_ja": "JSONのみ",
+      "attempts": 2,
+      "final_passed": true,
+      "attempt1_failure_stage": "static_verification",
+      "category": "static_verification_other",
+      "attempt1_error_summary": "[invalid_prop_value] line 72: property ':size' must be a number or :space/* token",
+      "attempt1_error_full": "[invalid_prop_value] line 72: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 74: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 75: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 77: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 80: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 81: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 83: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 84: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 86: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 90: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 91: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 92: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 94: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 96: property ':size' must be a number or :space/* token\n[invalid_prop_value] line 98: property ':size' must ",
+      "subsequent_attempts": [
+        {
+          "attempt": 2,
+          "passed": true,
+          "failure_stage": null,
+          "error_summary": ""
+        }
+      ]
+    },
+    {
+      "model_label": "DeepSeek V4.1 Flash 1214 Low",
+      "model_slug": "dsflash_low",
+      "task_id": "inventory_validation",
+      "mode": "hybrid",
+      "mode_label_ja": "UIはJSON・ロジックはDSL",
+      "attempts": 2,
+      "final_passed": true,
+      "attempt1_failure_stage": "static_verification",
+      "category": "static_type_error",
+      "attempt1_error_summary": "[type_mismatch] line 82: property ':value' expects :string, got :int",
+      "attempt1_error_full": "[type_mismatch] line 82: property ':value' expects :string, got :int",
+      "subsequent_attempts": [
+        {
+          "attempt": 2,
+          "passed": true,
+          "failure_stage": null,
+          "error_summary": ""
+        }
+      ]
+    },
+    {
+      "model_label": "DeepSeek V4.1 Flash 1214 Low",
+      "model_slug": "dsflash_low",
+      "task_id": "approval_workflow",
+      "mode": "dsl-only",
+      "mode_label_ja": "すべてDSL",
+      "attempts": 2,
+      "final_passed": true,
+      "attempt1_failure_stage": "payload_syntax",
+      "category": "sexpr_syntax_error",
+      "attempt1_error_summary": "S-expression syntax error: unclosed '('; add a matching ')' before the end of the source at LineCol { line: 1, column: 1 }",
+      "attempt1_error_full": "S-expression syntax error: unclosed '('; add a matching ')' before the end of the source at LineCol { line: 1, column: 1 }",
+      "subsequent_attempts": [
+        {
+          "attempt": 2,
+          "passed": true,
+          "failure_stage": null,
+          "error_summary": ""
+        }
+      ]
+    },
+    {
+      "model_label": "DeepSeek V4.1 Flash 1214 Low",
+      "model_slug": "dsflash_low",
+      "task_id": "sla_analytics",
+      "mode": "dsl-only",
+      "mode_label_ja": "すべてDSL",
+      "attempts": 2,
+      "final_passed": true,
+      "attempt1_failure_stage": "payload_syntax",
+      "category": "sexpr_syntax_error",
+      "attempt1_error_summary": "S-expression syntax error: unclosed '('; add a matching ')' before the end of the source at LineCol { line: 1, column: 1 }",
+      "attempt1_error_full": "S-expression syntax error: unclosed '('; add a matching ')' before the end of the source at LineCol { line: 1, column: 1 }",
+      "subsequent_attempts": [
+        {
+          "attempt": 2,
+          "passed": true,
+          "failure_stage": null,
+          "error_summary": ""
+        }
+      ]
+    },
+    {
+      "model_label": "DeepSeek V4.1 Flash 1214 Low",
+      "model_slug": "dsflash_low",
+      "task_id": "subscription_proration",
+      "mode": "dsl-only",
+      "mode_label_ja": "すべてDSL",
+      "attempts": 3,
+      "final_passed": true,
+      "attempt1_failure_stage": "payload_syntax",
+      "category": "sexpr_syntax_error",
+      "attempt1_error_summary": "S-expression syntax error: unclosed '('; add a matching ')' before the end of the source at LineCol { line: 104, column: 3 }",
+      "attempt1_error_full": "S-expression syntax error: unclosed '('; add a matching ')' before the end of the source at LineCol { line: 104, column: 3 }",
+      "subsequent_attempts": [
+        {
+          "attempt": 2,
+          "passed": false,
+          "failure_stage": "payload_syntax",
+          "error_summary": "S-expression syntax error: unclosed '('; add a matching ')' before the end of the source at LineCol { line: 1, column: 1 }"
+        },
+        {
+          "attempt": 3,
+          "passed": true,
+          "failure_stage": null,
+          "error_summary": ""
+        }
+      ]
+    },
+    {
+      "model_label": "DeepSeek V4.1 Flash 1214 High",
+      "model_slug": "dsflash_high",
+      "task_id": "invoice_billing",
+      "mode": "dsl-only",
+      "mode_label_ja": "すべてDSL",
+      "attempts": 2,
+      "final_passed": true,
+      "attempt1_failure_stage": "payload_syntax",
+      "category": "sexpr_syntax_error",
+      "attempt1_error_summary": "S-expression syntax error: unclosed '('; add a matching ')' before the end of the source at LineCol { line: 1, column: 1 }",
+      "attempt1_error_full": "S-expression syntax error: unclosed '('; add a matching ')' before the end of the source at LineCol { line: 1, column: 1 }",
+      "subsequent_attempts": [
+        {
+          "attempt": 2,
+          "passed": true,
+          "failure_stage": null,
+          "error_summary": ""
+        }
+      ]
+    },
+    {
+      "model_label": "DeepSeek V4.1 Flash 1214 High",
+      "model_slug": "dsflash_high",
+      "task_id": "sla_analytics",
+      "mode": "dsl-only",
+      "mode_label_ja": "すべてDSL",
+      "attempts": 2,
+      "final_passed": true,
+      "attempt1_failure_stage": "schema_or_dsl_syntax",
+      "category": "dsl_ast_syntax_error",
+      "attempt1_error_summary": "DSL AST error: pure function declaration must be (fn <name> [<param> <Type> ...] <ReturnType> <expr>) at LineCol { line: 48, column: 3 }",
+      "attempt1_error_full": "DSL AST error: pure function declaration must be (fn <name> [<param> <Type> ...] <ReturnType> <expr>) at LineCol { line: 48, column: 3 }",
+      "subsequent_attempts": [
+        {
+          "attempt": 2,
+          "passed": true,
+          "failure_stage": null,
+          "error_summary": ""
+        }
+      ]
+    },
+    {
+      "model_label": "DeepSeek V4.1 Flash 1214 High",
+      "model_slug": "dsflash_high",
+      "task_id": "subscription_proration",
+      "mode": "dsl-only",
+      "mode_label_ja": "すべてDSL",
+      "attempts": 2,
+      "final_passed": true,
+      "attempt1_failure_stage": "payload_syntax",
+      "category": "sexpr_syntax_error",
+      "attempt1_error_summary": "S-expression syntax error: unclosed '('; add a matching ')' before the end of the source at LineCol { line: 1, column: 1 }",
+      "attempt1_error_full": "S-expression syntax error: unclosed '('; add a matching ')' before the end of the source at LineCol { line: 1, column: 1 }",
+      "subsequent_attempts": [
+        {
+          "attempt": 2,
+          "passed": true,
+          "failure_stage": null,
+          "error_summary": ""
+        }
+      ]
+    },
+    {
+      "model_label": "Gemini Helium Low",
+      "model_slug": "helium_low",
+      "task_id": "sla_analytics",
+      "mode": "ts-dsl",
+      "mode_label_ja": "すべてTS風DSL",
+      "attempts": 2,
+      "final_passed": true,
+      "attempt1_failure_stage": "static_verification",
+      "category": "static_verification_other",
+      "attempt1_error_summary": "[invalid_prop_value] line 74: property ':color' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :color ...) on the same node when the color depends on state",
+      "attempt1_error_full": "[invalid_prop_value] line 74: property ':color' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :color ...) on the same node when the color depends on state\n[invalid_prop_value] line 75: property ':bg' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :bg ...) on the same node when the color depends on state\n[invalid_prop_value] line 75: property ':color' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :color ...) on the same node when the color depends on state",
+      "subsequent_attempts": [
+        {
+          "attempt": 2,
+          "passed": true,
+          "failure_stage": null,
+          "error_summary": ""
+        }
+      ]
+    },
+    {
+      "model_label": "Gemini Helium High",
+      "model_slug": "helium_high",
+      "task_id": "sla_analytics",
+      "mode": "ts-dsl",
+      "mode_label_ja": "すべてTS風DSL",
+      "attempts": 2,
+      "final_passed": true,
+      "attempt1_failure_stage": "static_verification",
+      "category": "static_verification_other",
+      "attempt1_error_summary": "[invalid_prop_value] line 78: property ':color' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :color ...) on the same node when the color depends on state",
+      "attempt1_error_full": "[invalid_prop_value] line 78: property ':color' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :color ...) on the same node when the color depends on state",
+      "subsequent_attempts": [
+        {
+          "attempt": 2,
+          "passed": true,
+          "failure_stage": null,
+          "error_summary": ""
+        }
+      ]
+    },
+    {
+      "model_label": "DeepSeek V4.1 Flash 1214 Low",
+      "model_slug": "dsflash_low",
+      "task_id": "inventory_validation",
+      "mode": "ts-dsl",
+      "mode_label_ja": "すべてTS風DSL",
+      "attempts": 2,
+      "final_passed": true,
+      "attempt1_failure_stage": "schema_or_dsl_syntax",
+      "category": "schema_or_dsl_syntax_other",
+      "attempt1_error_summary": "Document render error: 'not' is not a valid function call name",
+      "attempt1_error_full": "Document render error: 'not' is not a valid function call name",
+      "subsequent_attempts": [
+        {
+          "attempt": 2,
+          "passed": true,
+          "failure_stage": null,
+          "error_summary": ""
+        }
+      ]
+    },
+    {
+      "model_label": "DeepSeek V4.1 Flash 1214 Low",
+      "model_slug": "dsflash_low",
+      "task_id": "invoice_billing",
+      "mode": "ts-dsl",
+      "mode_label_ja": "すべてTS風DSL",
+      "attempts": 2,
+      "final_passed": true,
+      "attempt1_failure_stage": "schema_or_dsl_syntax",
+      "category": "ts_dsl_syntax_error",
+      "attempt1_error_summary": "TS-DSL parse error: line 50: empty expression block",
+      "attempt1_error_full": "TS-DSL parse error: line 50: empty expression block",
+      "subsequent_attempts": [
+        {
+          "attempt": 2,
+          "passed": true,
+          "failure_stage": null,
+          "error_summary": ""
+        }
+      ]
+    },
+    {
+      "model_label": "DeepSeek V4.1 Flash 1214 Low",
+      "model_slug": "dsflash_low",
+      "task_id": "sla_analytics",
+      "mode": "ts-dsl",
+      "mode_label_ja": "すべてTS風DSL",
+      "attempts": 2,
+      "final_passed": true,
+      "attempt1_failure_stage": "static_verification",
+      "category": "static_verification_other",
+      "attempt1_error_summary": "[invalid_prop_value] line 73: property ':color' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :color ...) on the same node when the color depends on state",
+      "attempt1_error_full": "[invalid_prop_value] line 73: property ':color' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :color ...) on the same node when the color depends on state\n[invalid_prop_value] line 74: property ':bg' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :bg ...) on the same node when the color depends on state",
+      "subsequent_attempts": [
+        {
+          "attempt": 2,
+          "passed": true,
+          "failure_stage": null,
+          "error_summary": ""
+        }
+      ]
+    },
+    {
+      "model_label": "DeepSeek V4.1 Flash 1214 Low",
+      "model_slug": "dsflash_low",
+      "task_id": "subscription_proration",
+      "mode": "ts-dsl",
+      "mode_label_ja": "すべてTS風DSL",
+      "attempts": 2,
+      "final_passed": true,
+      "attempt1_failure_stage": "schema_or_dsl_syntax",
+      "category": "ts_dsl_syntax_error",
+      "attempt1_error_summary": "TS-DSL parse error: line 198: expected id string, got TemplateHead(\"addon_row_\")",
+      "attempt1_error_full": "TS-DSL parse error: line 198: expected id string, got TemplateHead(\"addon_row_\")",
+      "subsequent_attempts": [
+        {
+          "attempt": 2,
+          "passed": true,
+          "failure_stage": null,
+          "error_summary": ""
+        }
+      ]
+    }
+  ],
+  "failures_final": []
+}

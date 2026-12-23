@@ -23,7 +23,7 @@ pub enum SegmentStyle {
 pub fn segmented_control(
     id_prefix: &'static str,
     anim_key: &str,
-    labels: &[&'static str],
+    labels: &[&str],
     selected_index: usize,
     width: f32,
     height: f32,
@@ -92,7 +92,6 @@ pub fn segmented_control(
             theme.text_secondary
         };
         let cb_clone = Rc::clone(&cb);
-        let hover_color = theme.text_primary;
         row = row.child(
             div()
                 .id((SharedString::from(format!("{id_prefix}:{anim_key}")), idx))
@@ -102,6 +101,8 @@ pub fn segmented_control(
                 .justify_center()
                 .w(px(seg_w))
                 .h(px(inner_h))
+                .px(px(4.0))
+                .overflow_hidden()
                 .cursor_pointer()
                 .text_size(px(font_size))
                 .font_weight(if is_selected {
@@ -110,14 +111,11 @@ pub fn segmented_control(
                     FontWeight::MEDIUM
                 })
                 .text_color(text_color)
-                .when(!is_selected, |el| {
-                    el.hover(move |s| s.text_color(hover_color))
-                })
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
                     cb_clone(idx, window, cx);
                 })
-                .child(label),
+                .child(div().min_w_0().truncate().child(label.to_string())),
         );
     }
 
@@ -215,7 +213,6 @@ pub fn icon_segmented_control(
             theme.text_secondary
         };
         let cb_clone = Rc::clone(&cb);
-        let hover_color = theme.text_primary;
         let mut seg = div()
             .id((SharedString::from(format!("{id_prefix}:{anim_key}")), idx))
             .relative()
@@ -235,9 +232,6 @@ pub fn icon_segmented_control(
                 FontWeight::MEDIUM
             })
             .text_color(fg)
-            .when(!is_selected, |el| {
-                el.hover(move |s| s.text_color(hover_color))
-            })
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 cb_clone(idx, window, cx);
@@ -272,11 +266,6 @@ pub fn icon_circle_button(
     } else {
         theme.control_fill
     };
-    let hover_fill = if active_accent {
-        theme.accent_hover
-    } else {
-        theme.control_hover
-    };
     let fg = if !enabled {
         theme.text_tertiary
     } else if active_accent {
@@ -301,7 +290,6 @@ pub fn icon_circle_button(
     if enabled {
         el = el
             .cursor_pointer()
-            .hover(move |s| s.bg(hover_fill))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 on_click(window, cx);
@@ -331,11 +319,6 @@ pub fn pill_button(
         theme.accent
     } else {
         theme.control_fill
-    };
-    let hover_fill = if primary {
-        theme.accent_hover
-    } else {
-        theme.control_hover
     };
     let fg = if !enabled {
         theme.text_tertiary
@@ -381,7 +364,6 @@ pub fn pill_button(
     if enabled {
         el = el
             .cursor_pointer()
-            .hover(move |s| s.bg(hover_fill))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 on_click(window, cx);
@@ -760,7 +742,7 @@ pub fn hsv_hue_bar(
         )
 }
 
-pub(crate) fn paint_concentric_knob(
+pub fn paint_concentric_knob(
     window: &mut Window,
     cx: f32,
     cy: f32,

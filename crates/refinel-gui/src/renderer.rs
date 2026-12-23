@@ -6,7 +6,7 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Rect, Sense, Shape, Shadow, Ui, Vec2,
     pos2, vec2,
 };
-use refinel_core::{RenderNode, ResolvedPropValue, RuntimeValue};
+use refinel_core::{AlignAnchor, AxisAlign, RenderNode, ResolvedPropValue, RuntimeValue};
 use std::collections::{HashMap, VecDeque};
 
 /// Events produced by interacting with the rendered S-expr tree in Run or Edit mode.
@@ -505,8 +505,16 @@ fn apply_explicit_size(
     avail: Vec2,
     is_root: bool,
 ) -> Vec2 {
-    let w = number_val(props.get("width")).unwrap_or(intrinsic.x);
-    let h = number_val(props.get("height")).unwrap_or(intrinsic.y);
+    let percent = |prop: &str| match props.get(prop) {
+        Some(ResolvedPropValue::Percent { value }) => Some(*value as f32 / 100.0),
+        _ => None,
+    };
+    let w = number_val(props.get("width"))
+        .or_else(|| percent("width").map(|p| avail.x * p))
+        .unwrap_or(intrinsic.x);
+    let h = number_val(props.get("height"))
+        .or_else(|| percent("height").map(|p| avail.y * p))
+        .unwrap_or(intrinsic.y);
     let base = if is_root {
         vec2(avail.x.max(w), avail.y.max(h))
     } else {
@@ -557,21 +565,28 @@ fn paint_node(
             paint_container_bg(ui, rect, &props, radius, ctx.theme);
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
             let gap = number_val(props.get("gap")).unwrap_or(0.0);
-            let align = keyword_val(props.get("align")).unwrap_or("center");
+            let anchor = AlignAnchor::from_keyword(keyword_val(props.get("align")));
             let inner = rect.shrink(padding);
 
             let total_children_h: f32 = measured.children.iter().map(|c| c.size.y).sum::<f32>()
                 + gap * measured.children.len().saturating_sub(1) as f32;
-            let mut cursor_y = inner.center().y - total_children_h * 0.5;
-            if total_children_h > inner.height() {
-                cursor_y = inner.min.y;
-            }
+            let mut cursor_y = match anchor.vertical {
+                AxisAlign::Start => inner.min.y,
+                AxisAlign::End => (inner.max.y - total_children_h).max(inner.min.y),
+                AxisAlign::Center => {
+                    if total_children_h > inner.height() {
+                        inner.min.y
+                    } else {
+                        inner.center().y - total_children_h * 0.5
+                    }
+                }
+            };
 
             for (child, child_m) in node.children.iter().zip(measured.children.iter()) {
-                let child_x = match align.to_ascii_lowercase().as_str() {
-                    "leading" | "left" => inner.min.x,
-                    "trailing" | "right" => inner.max.x - child_m.size.x,
-                    _ => inner.center().x - child_m.size.x * 0.5,
+                let child_x = match anchor.horizontal {
+                    AxisAlign::Start => inner.min.x,
+                    AxisAlign::End => inner.max.x - child_m.size.x,
+                    AxisAlign::Center => inner.center().x - child_m.size.x * 0.5,
                 };
                 let child_rect = Rect::from_min_size(pos2(child_x, cursor_y), child_m.size);
                 paint_node(ui, child, child_m, child_rect, false, ctx);
@@ -582,21 +597,28 @@ fn paint_node(
             paint_container_bg(ui, rect, &props, radius, ctx.theme);
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
             let gap = number_val(props.get("gap")).unwrap_or(0.0);
-            let align = keyword_val(props.get("align")).unwrap_or("center");
+            let anchor = AlignAnchor::from_keyword(keyword_val(props.get("align")));
             let inner = rect.shrink(padding);
 
             let total_children_w: f32 = measured.children.iter().map(|c| c.size.x).sum::<f32>()
                 + gap * measured.children.len().saturating_sub(1) as f32;
-            let mut cursor_x = inner.center().x - total_children_w * 0.5;
-            if total_children_w > inner.width() {
-                cursor_x = inner.min.x;
-            }
+            let mut cursor_x = match anchor.horizontal {
+                AxisAlign::Start => inner.min.x,
+                AxisAlign::End => (inner.max.x - total_children_w).max(inner.min.x),
+                AxisAlign::Center => {
+                    if total_children_w > inner.width() {
+                        inner.min.x
+                    } else {
+                        inner.center().x - total_children_w * 0.5
+                    }
+                }
+            };
 
             for (child, child_m) in node.children.iter().zip(measured.children.iter()) {
-                let child_y = match align.to_ascii_lowercase().as_str() {
-                    "top" => inner.min.y,
-                    "bottom" => inner.max.y - child_m.size.y,
-                    _ => inner.center().y - child_m.size.y * 0.5,
+                let child_y = match anchor.vertical {
+                    AxisAlign::Start => inner.min.y,
+                    AxisAlign::End => inner.max.y - child_m.size.y,
+                    AxisAlign::Center => inner.center().y - child_m.size.y * 0.5,
                 };
                 let child_rect = Rect::from_min_size(pos2(cursor_x, child_y), child_m.size);
                 paint_node(ui, child, child_m, child_rect, false, ctx);
@@ -606,11 +628,11 @@ fn paint_node(
         "box" => {
             paint_container_bg(ui, rect, &props, radius, ctx.theme);
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
-            let align = keyword_val(props.get("align")).unwrap_or("center");
+            let anchor = AlignAnchor::from_keyword(keyword_val(props.get("align")));
             let inner = rect.shrink(padding);
 
             for (child, child_m) in node.children.iter().zip(measured.children.iter()) {
-                let (cx, cy) = align_box_child(inner, child_m.size, align);
+                let (cx, cy) = align_box_child(inner, child_m.size, anchor);
                 let child_rect = Rect::from_min_size(pos2(cx, cy), child_m.size);
                 paint_node(ui, child, child_m, child_rect, false, ctx);
             }
@@ -624,15 +646,15 @@ fn paint_node(
                 ctx.fonts_reg.resolve_family(ui.ctx(), props.get("font"), weight);
             let fg = color_val(props.get("color"), ctx.theme).unwrap_or(ctx.theme.text_primary);
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
-            let align = keyword_val(props.get("align")).unwrap_or("center");
+            let align = keyword_val(props.get("align")).unwrap_or("leading");
             let inner = rect.shrink(padding);
 
             let font_id = FontId::new(size, family);
             let galley = ui.fonts(|f| f.layout(text, font_id, fg, inner.width().max(20.0)));
             let tx = match align.to_ascii_lowercase().as_str() {
-                "leading" | "left" => inner.min.x,
+                "center" => inner.center().x - galley.size().x * 0.5,
                 "trailing" | "right" => inner.max.x - galley.size().x,
-                _ => inner.center().x - galley.size().x * 0.5,
+                _ => inner.min.x,
             };
             let ty = inner.center().y - galley.size().y * 0.5;
             fonts::paint_weighted_galley(
@@ -876,7 +898,7 @@ fn paint_container_bg(
     }
 }
 
-fn align_box_child(inner: Rect, child_size: Vec2, align: &str) -> (f32, f32) {
+fn align_box_child(inner: Rect, child_size: Vec2, anchor: AlignAnchor) -> (f32, f32) {
     let cx = inner.center().x - child_size.x * 0.5;
     let cy = inner.center().y - child_size.y * 0.5;
     let left = inner.min.x;
@@ -884,23 +906,24 @@ fn align_box_child(inner: Rect, child_size: Vec2, align: &str) -> (f32, f32) {
     let top = inner.min.y;
     let bottom = inner.max.y - child_size.y;
 
-    match align.to_ascii_lowercase().as_str() {
-        "leading" | "left" => (left, cy),
-        "trailing" | "right" => (right, cy),
-        "top" => (cx, top),
-        "bottom" => (cx, bottom),
-        "top-leading" => (left, top),
-        "top-trailing" => (right, top),
-        "bottom-leading" => (left, bottom),
-        "bottom-trailing" => (right, bottom),
-        _ => (cx, cy),
-    }
+    let x = match anchor.horizontal {
+        AxisAlign::Start => left,
+        AxisAlign::Center => cx,
+        AxisAlign::End => right,
+    };
+    let y = match anchor.vertical {
+        AxisAlign::Start => top,
+        AxisAlign::Center => cy,
+        AxisAlign::End => bottom,
+    };
+    (x, y)
 }
 
 fn string_val(val: Option<&ResolvedPropValue>) -> Option<String> {
     match val? {
         ResolvedPropValue::String { value } => Some(value.clone()),
         ResolvedPropValue::Number { value } => Some(format!("{value}")),
+        ResolvedPropValue::Percent { value } => Some(format!("{value}%")),
         ResolvedPropValue::Bool { value } => Some(if *value { "true" } else { "false" }.to_string()),
         ResolvedPropValue::Keyword { value } => Some(value.clone()),
         ResolvedPropValue::StateBind { value, .. } => Some(value.clone()),
@@ -948,5 +971,32 @@ fn state_bind_val(val: Option<&ResolvedPropValue>) -> Option<(String, String)> {
             Some((state_name.clone(), value.clone()))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_box_child_supports_leading_center_and_trailing() {
+        let inner = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 100.0));
+        let child = Vec2::new(40.0, 20.0);
+        assert_eq!(
+            align_box_child(inner, child, AlignAnchor::LEADING),
+            (0.0, 40.0)
+        );
+        assert_eq!(
+            align_box_child(inner, child, AlignAnchor::CENTER),
+            (80.0, 40.0)
+        );
+        assert_eq!(
+            align_box_child(
+                inner,
+                child,
+                AlignAnchor::new(AxisAlign::End, AxisAlign::End)
+            ),
+            (160.0, 80.0)
+        );
     }
 }
