@@ -52,6 +52,12 @@ pub fn render_comparison_workspace(
                 on_act(vid_act.clone(), action, args, window, cx);
             }),
             on_invoke_event: Rc::new(|_, _, _, _| {}),
+            on_set_state: Rc::new(|_, _, _, _| {}),
+            on_start_canvas_slider_drag: Rc::new(|_, _, _| {}),
+            on_toggle_select: Rc::new(|_, _, _| {}),
+            on_toggle_date_picker: Rc::new(|_, _, _, _, _| {}),
+            on_navigate_date_picker: Rc::new(|_, _, _, _| {}),
+            on_toggle_password_visibility: Rc::new(|_, _, _| {}),
             on_select_node: Rc::new(|_, _, _| {}),
             on_edit_text_node: Rc::new(|_, _, _| {}),
             on_right_click_node: Rc::new(|_, _, _, _| {}),
@@ -72,6 +78,10 @@ pub fn render_comparison_workspace(
             animation_now_ms: None,
             animation_starts: None,
             inline_text_edit: None,
+            open_select_id: None,
+            open_date_picker: None,
+            revealed_passwords: None,
+            is_component_preview: false,
         };
         let bounds_reg = Rc::new(RefCell::new(NodeBoundsRegistry::default()));
 

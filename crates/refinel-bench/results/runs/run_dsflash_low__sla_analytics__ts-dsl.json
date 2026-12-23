@@ -1,0 +1,59 @@
+{
+  "model_label": "DeepSeek V4.1 Flash 1214 Low",
+  "task_id": "sla_analytics",
+  "mode": "ts_dsl",
+  "transcript_path": "",
+  "stats": {
+    "model_id": "deepseek-flash-low",
+    "planner_steps": 2,
+    "total_input_tokens": 0,
+    "total_cache_read_tokens": 0,
+    "total_output_tokens": 0,
+    "first_turn_output_tokens": 0,
+    "first_turn_latency_sec": 11.964,
+    "pure_generation_sec": 18.393,
+    "total_wall_sec": 18.393,
+    "unauthorized_tool_calls": []
+  },
+  "attempts": [
+    {
+      "task_id": "sla_analytics",
+      "mode": "ts_dsl",
+      "passed": false,
+      "decode_ok": true,
+      "static_verified": false,
+      "aot_compiled_all_targets": false,
+      "runtime_checks_passed": 0,
+      "failure_stage": "static_verification",
+      "error_message": "[invalid_prop_value] line 73: property ':color' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :color ...) on the same node when the color depends on state\n[invalid_prop_value] line 74: property ':bg' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :bg ...) on the same node when the color depends on state",
+      "repair_prompt": "Verification failed at stage `StaticVerification` with the following error(s):\n\n[invalid_prop_value] line 73: property ':color' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :color ...) on the same node when the color depends on state\n[invalid_prop_value] line 74: property ':bg' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :bg ...) on the same node when the color depends on state\n\nFix all reported issues while preserving all task requirements. Output ONLY the complete corrected TS-DSL `app ... { ... }` definition with no extra commentary.",
+      "payload_metrics": {
+        "raw_lines": 142,
+        "raw_chars": 5618,
+        "canonical_lines": 133,
+        "canonical_chars": 5577
+      },
+      "compiled_rfl_lines": 78
+    },
+    {
+      "task_id": "sla_analytics",
+      "mode": "ts_dsl",
+      "passed": true,
+      "decode_ok": true,
+      "static_verified": true,
+      "aot_compiled_all_targets": true,
+      "runtime_checks_passed": 8,
+      "failure_stage": null,
+      "error_message": null,
+      "repair_prompt": null,
+      "payload_metrics": {
+        "raw_lines": 142,
+        "raw_chars": 5548,
+        "canonical_lines": 133,
+        "canonical_chars": 5507
+      },
+      "compiled_rfl_lines": 78
+    }
+  ],
+  "model_slug": "dsflash_low"
+}

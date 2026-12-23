@@ -1,0 +1,54 @@
+{
+  "model_label": "DeepSeek V4.1 Flash 1214 Low",
+  "task_id": "approval_workflow",
+  "mode": "dsl_only",
+  "transcript_path": "",
+  "stats": {
+    "model_id": "deepseek-flash-low",
+    "planner_steps": 2,
+    "total_input_tokens": 0,
+    "total_cache_read_tokens": 0,
+    "total_output_tokens": 0,
+    "first_turn_output_tokens": 0,
+    "first_turn_latency_sec": 15.846,
+    "pure_generation_sec": 25.639,
+    "total_wall_sec": 25.639,
+    "unauthorized_tool_calls": []
+  },
+  "attempts": [
+    {
+      "task_id": "approval_workflow",
+      "mode": "dsl_only",
+      "passed": false,
+      "decode_ok": false,
+      "static_verified": false,
+      "aot_compiled_all_targets": false,
+      "runtime_checks_passed": 0,
+      "failure_stage": "payload_syntax",
+      "error_message": "S-expression syntax error: unclosed '('; add a matching ')' before the end of the source at LineCol { line: 1, column: 1 }",
+      "repair_prompt": "Verification failed at stage `PayloadSyntax` with the following error(s):\n\nS-expression syntax error: unclosed '('; add a matching ')' before the end of the source at LineCol { line: 1, column: 1 }\n\nFix all reported issues while preserving all task requirements. Output ONLY the complete corrected `.rfl` S-expression `(app ...)` with no extra commentary.",
+      "payload_metrics": null,
+      "compiled_rfl_lines": null
+    },
+    {
+      "task_id": "approval_workflow",
+      "mode": "dsl_only",
+      "passed": true,
+      "decode_ok": true,
+      "static_verified": true,
+      "aot_compiled_all_targets": true,
+      "runtime_checks_passed": 10,
+      "failure_stage": null,
+      "error_message": null,
+      "repair_prompt": null,
+      "payload_metrics": {
+        "raw_lines": 154,
+        "raw_chars": 6300,
+        "canonical_lines": 88,
+        "canonical_chars": 5692
+      },
+      "compiled_rfl_lines": 154
+    }
+  ],
+  "model_slug": "dsflash_low"
+}

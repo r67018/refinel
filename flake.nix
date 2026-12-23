@@ -18,6 +18,7 @@
             cargo
             rustfmt
             clippy
+            sccache
           ];
         };
       });

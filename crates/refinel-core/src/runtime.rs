@@ -1,7 +1,7 @@
 use crate::ast::{
-    App, BinaryOp, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue, Screen, Stmt,
-    StyleDef, TextWrap, TokenCategory, Tokens, UnaryOp, ValueType, ViewKind, ViewNode,
-    is_builtin_pure_fn,
+    App, AssetDecl, BinaryOp, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue, Screen,
+    Stmt, StyleDef, TextWrap, TickMode, TokenCategory, Tokens, UnaryOp, ValueType, ViewKind,
+    ViewNode, is_builtin_pure_fn,
 };
 use crate::sexpr::{escape_string, format_number};
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ use thiserror::Error;
 const MAX_PURE_CALL_DEPTH: usize = 64;
 const MAX_CATCHUP_STEPS_PER_TICK: usize = 4;
 const MIN_TICK_INTERVAL_MS: f64 = 1.0;
+const MAX_NAVIGATION_STACK_DEPTH: usize = 64;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
@@ -354,6 +355,35 @@ pub struct NumberTokenSnapshot {
     pub value: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetSnapshot {
+    pub name: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    #[serde(default)]
+    pub exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComponentParamSummary {
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComponentSummary {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ComponentParamSummary>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokensSnapshot {
     pub colors: Vec<ColorTokenSnapshot>,
@@ -361,6 +391,14 @@ pub struct TokensSnapshot {
     pub radii: Vec<NumberTokenSnapshot>,
     #[serde(default)]
     pub styles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<AssetSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screens: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentSummary>,
     #[serde(default)]
     pub usage_counts: BTreeMap<String, usize>,
 }
@@ -394,14 +432,60 @@ impl TokensSnapshot {
                 })
                 .collect(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
+            screens: Vec::new(),
+            components: Vec::new(),
             usage_counts: BTreeMap::new(),
         }
     }
 
     pub fn from_tokens_for_view(tokens: &Tokens, styles: &[StyleDef], root: &ViewNode) -> Self {
+        Self::from_app_for_view(tokens, styles, &[], root)
+    }
+
+    pub fn from_app_for_view(
+        tokens: &Tokens,
+        styles: &[StyleDef],
+        assets: &[AssetDecl],
+        root: &ViewNode,
+    ) -> Self {
         let mut snap = Self::from_tokens(tokens);
         snap.styles = styles.iter().map(|style| style.name.clone()).collect();
+        snap.assets = assets
+            .iter()
+            .map(|asset| AssetSnapshot {
+                name: asset.name.clone(),
+                path: asset.path.clone(),
+                resolved_path: None,
+                exists: false,
+                size_bytes: None,
+            })
+            .collect();
         snap.usage_counts = compute_token_usage_counts(root);
+        snap
+    }
+
+    pub fn from_app(app: &App, root: &ViewNode) -> Self {
+        let mut snap = Self::from_app_for_view(&app.tokens, &app.styles, &app.assets, root);
+        snap.screens = app.screens.iter().map(|s| s.name.clone()).collect();
+        snap.components = app
+            .components
+            .iter()
+            .map(|c| ComponentSummary {
+                name: c.name.clone(),
+                file: String::new(),
+                params: c
+                    .params
+                    .iter()
+                    .map(|p| ComponentParamSummary {
+                        name: p.name.clone(),
+                        kind: crate::component::component_param_kind_label(&p.kind),
+                        default_preview: crate::component::component_param_default_preview(p),
+                    })
+                    .collect(),
+            })
+            .collect();
         snap
     }
 }
@@ -414,12 +498,35 @@ pub fn compute_token_usage_counts(root: &ViewNode) -> BTreeMap<String, usize> {
 
 fn collect_token_usage_counts(node: &ViewNode, counts: &mut BTreeMap<String, usize>) {
     for prop in &node.props {
-        if let PropValue::TokenRef {
-            category, name, ..
-        } = &prop.value
-        {
-            let key = format!(":{}/{}", category.as_str(), name);
-            *counts.entry(key).or_insert(0) += 1;
+        match &prop.value {
+            PropValue::TokenRef {
+                category, name, ..
+            } => {
+                let key = format!(":{}/{}", category.as_str(), name);
+                *counts.entry(key).or_insert(0) += 1;
+            }
+            PropValue::AssetRef { name, .. } => {
+                let key = format!(":asset/{name}");
+                *counts.entry(key).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+    for state in &node.states {
+        for prop in &state.props {
+            match &prop.value {
+                PropValue::TokenRef {
+                    category, name, ..
+                } => {
+                    let key = format!(":{}/{}", category.as_str(), name);
+                    *counts.entry(key).or_insert(0) += 1;
+                }
+                PropValue::AssetRef { name, .. } => {
+                    let key = format!(":asset/{name}");
+                    *counts.entry(key).or_insert(0) += 1;
+                }
+                _ => {}
+            }
         }
     }
     for child in &node.children {
@@ -431,11 +538,14 @@ fn collect_token_usage_counts(node: &ViewNode, counts: &mut BTreeMap<String, usi
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResolvedPropValue {
     String { value: String },
+    StringList { values: Vec<String> },
     Number { value: f64 },
+    Percent { value: f64 },
     Bool { value: bool },
     Color { light: String, dark: String },
     Keyword { value: String },
     Icon { name: String },
+    Asset { name: String, path: String },
     Action {
         name: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -482,12 +592,27 @@ pub struct ResolvedProp {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderNodeState {
+    pub name: String,
+    pub active: bool,
+    pub condition_source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub props: Vec<ResolvedProp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderNode {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component_name: Option<String>,
     pub kind: String,
     pub props: Vec<ResolvedProp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_props: Vec<ResolvedProp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<RenderNodeState>,
     pub active_branch: Option<bool>,
     pub children: Vec<RenderNode>,
 }
@@ -510,30 +635,158 @@ impl RenderNode {
 pub struct RuntimeSnapshot {
     pub app_name: String,
     pub screen: String,
+    #[serde(default)]
+    pub screens: Vec<String>,
+    #[serde(default)]
+    pub can_go_back: bool,
     pub tokens: TokensSnapshot,
     pub capabilities: Vec<String>,
     pub state: BTreeMap<String, RuntimeValue>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared_state: BTreeMap<String, RuntimeValue>,
     pub tree: RenderNode,
     pub revision: u64,
+    /// Maps node id -> property -> shared definition key for component properties.
+    /// Nodes in the same group edit the same component definition property and
+    /// should update together during live preview.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub component_prop_links: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+fn component_prop_links_for(
+    app: &App,
+    screen_name: &str,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let Some(screen) = app.screens.iter().find(|screen| screen.name == screen_name) else {
+        return BTreeMap::new();
+    };
+    if app.components.is_empty() {
+        return BTreeMap::new();
+    }
+    fn visit(
+        node: &ViewNode,
+        components: &[crate::ast::ComponentDecl],
+        links: &mut BTreeMap<String, BTreeMap<String, String>>,
+    ) {
+        if let Some(node_id) = node.id.as_deref().filter(|id| !id.is_empty()) {
+            let insert_target = node.props_insert_offset;
+            let wildcard_shared = components.iter().any(|component| {
+                insert_target >= component.span.start && insert_target <= component.span.end
+            });
+            let mut node_links: BTreeMap<String, String> = BTreeMap::new();
+            if wildcard_shared {
+                node_links.insert(
+                    "*".to_string(),
+                    format!("{insert_target}:{insert_target}"),
+                );
+            }
+            for prop in &node.props {
+                if prop.style_origin.is_some() {
+                    continue;
+                }
+                let target = match node.instance.as_deref() {
+                    Some(instance)
+                        if !(prop.value_span.start >= instance.call_span.start
+                            && prop.value_span.end <= instance.call_span.end) =>
+                    {
+                        crate::span::Span::new(node.props_insert_offset, node.props_insert_offset)
+                    }
+                    _ => prop.value_span,
+                };
+                let shared = components.iter().any(|component| {
+                    target.start >= component.span.start
+                        && target.start <= component.span.end
+                        && target.end <= component.span.end
+                });
+                if shared {
+                    let key = format!("{}:{}:{}", target.start, target.end, prop.name);
+                    node_links.insert(prop.name.clone(), key);
+                } else if wildcard_shared {
+                    // Explicitly mark existing instance-specific props (for example
+                    // call-site argument-derived props) so live preview does not
+                    // fall back to the shared insertion key.
+                    node_links.insert(prop.name.clone(), String::new());
+                }
+            }
+            if !node_links.is_empty() {
+                links.insert(node_id.to_string(), node_links);
+            }
+            for state in &node.states {
+                let state_insert = state.props_insert_offset;
+                let state_wildcard = components.iter().any(|component| {
+                    state_insert >= component.span.start && state_insert <= component.span.end
+                });
+                let mut state_links: BTreeMap<String, String> = BTreeMap::new();
+                if state_wildcard {
+                    state_links.insert(
+                        "*".to_string(),
+                        format!("{state_insert}:{state_insert}"),
+                    );
+                }
+                for prop in &state.props {
+                    if prop.style_origin.is_some() {
+                        continue;
+                    }
+                    let target = prop.value_span;
+                    let shared = components.iter().any(|component| {
+                        target.start >= component.span.start
+                            && target.start <= component.span.end
+                            && target.end <= component.span.end
+                    });
+                    if shared {
+                        let key = format!("{}:{}:{}", target.start, target.end, prop.name);
+                        state_links.insert(prop.name.clone(), key);
+                    } else if state_wildcard {
+                        state_links.insert(prop.name.clone(), String::new());
+                    }
+                }
+                if !state_links.is_empty() {
+                    links.insert(format!("@state/{node_id}/{}", state.name), state_links);
+                }
+            }
+        }
+        for child in &node.children {
+            visit(child, components, links);
+        }
+    }
+    let mut links = BTreeMap::new();
+    visit(&screen.view, &app.components, &mut links);
+    links
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodePatch {
     pub id: String,
     pub props: Vec<ResolvedProp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_props: Vec<ResolvedProp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<RenderNodeState>,
     pub active_branch: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderDiff {
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screens: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_go_back: Option<bool>,
+    #[serde(default)]
+    pub replace_state: bool,
     pub state_changes: BTreeMap<String, RuntimeValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_state: Option<BTreeMap<String, RuntimeValue>>,
     pub tokens_changed: bool,
     pub tokens: Option<TokensSnapshot>,
     pub node_patches: Vec<NodePatch>,
     pub full_tree: Option<RenderNode>,
     #[serde(default)]
     pub animations: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub component_prop_links: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -692,15 +945,43 @@ pub fn eval_pure_function(
     invoke_fn_decl(fn_decl, args, app, screen, 0)
 }
 
+#[derive(Debug, Clone, Default)]
+struct TickRuntimeState {
+    accum_ms: f64,
+    fired: bool,
+    last_key: Option<RuntimeValue>,
+}
+
+#[derive(Debug, Clone)]
+struct ScreenInstance {
+    screen_name: String,
+    params: BTreeMap<String, RuntimeValue>,
+    local_state: BTreeMap<String, RuntimeValue>,
+}
+
+#[derive(Debug, Clone)]
+enum NavigationCommand {
+    Navigate {
+        screen: String,
+        args: Vec<RuntimeValue>,
+    },
+    Replace {
+        screen: String,
+        args: Vec<RuntimeValue>,
+    },
+    Back,
+}
+
 #[derive(Debug, Clone)]
 pub struct Runtime {
     app: App,
-    active_screen: String,
+    shared_state: BTreeMap<String, RuntimeValue>,
+    screen_stack: Vec<ScreenInstance>,
     state: BTreeMap<String, RuntimeValue>,
     tokens: TokensSnapshot,
     tree: RenderNode,
     revision: u64,
-    tick_accumulators: Vec<f64>,
+    tick_states: Vec<TickRuntimeState>,
 }
 
 impl Runtime {
@@ -710,29 +991,67 @@ impl Runtime {
             .screens
             .first()
             .ok_or_else(|| RuntimeError::ScreenNotFound("<default>".to_string()))?;
-        let active_screen = screen.name.clone();
-        let state = init_screen_state(&app, screen)?;
-        let tokens = TokensSnapshot::from_tokens_for_view(&app.tokens, &app.styles, &screen.view);
+        let shared_state = init_app_state(&app)?;
+        let params = default_screen_params(&app, screen);
+        let local_state = init_screen_state(&app, screen, &shared_state, &params)?;
+        let state = combine_state(&shared_state, &params, &local_state);
+        let tokens = TokensSnapshot::from_app(&app, &screen.view);
         let tree = render_view(&app, screen, &state)?;
-        let tick_accumulators = vec![0.0; screen.ticks.len()];
+        let tick_states = vec![TickRuntimeState::default(); screen.ticks.len()];
+        let screen_stack = vec![ScreenInstance {
+            screen_name: screen.name.clone(),
+            params,
+            local_state,
+        }];
 
-        Ok(Self {
+        let mut runtime = Self {
             app,
-            active_screen,
+            shared_state,
+            screen_stack,
             state,
             tokens,
             tree,
             revision: 0,
-            tick_accumulators,
-        })
+            tick_states,
+        };
+        runtime.sync_tick_states();
+        Ok(runtime)
     }
 
     pub fn app(&self) -> &App {
         &self.app
     }
 
+    pub fn switch_screen(&mut self, screen_name: &str) -> Result<RenderDiff, RuntimeError> {
+        self.select_screen(screen_name)
+    }
+
     pub fn active_screen(&self) -> &str {
-        &self.active_screen
+        self.screen_stack
+            .last()
+            .map(|inst| inst.screen_name.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn screens(&self) -> Vec<String> {
+        self.app.screens.iter().map(|s| s.name.clone()).collect()
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.screen_stack.len() > 1
+    }
+
+    pub fn active_screen_params(&self) -> &BTreeMap<String, RuntimeValue> {
+        static EMPTY: std::sync::LazyLock<BTreeMap<String, RuntimeValue>> =
+            std::sync::LazyLock::new(BTreeMap::new);
+        self.screen_stack
+            .last()
+            .map(|inst| &inst.params)
+            .unwrap_or(&EMPTY)
+    }
+
+    pub fn shared_state(&self) -> &BTreeMap<String, RuntimeValue> {
+        &self.shared_state
     }
 
     pub fn revision(&self) -> u64 {
@@ -752,9 +1071,12 @@ impl Runtime {
     }
 
     pub fn snapshot(&self) -> RuntimeSnapshot {
+        let active_screen = self.active_screen().to_string();
         RuntimeSnapshot {
             app_name: self.app.name.clone(),
-            screen: self.active_screen.clone(),
+            screen: active_screen.clone(),
+            screens: self.screens(),
+            can_go_back: self.can_go_back(),
             tokens: self.tokens.clone(),
             capabilities: self
                 .app
@@ -763,8 +1085,10 @@ impl Runtime {
                 .map(|c| c.name.clone())
                 .collect(),
             state: self.state.clone(),
+            shared_state: self.shared_state.clone(),
             tree: self.tree.clone(),
             revision: self.revision,
+            component_prop_links: component_prop_links_for(&self.app, &active_screen),
         }
     }
 
@@ -778,51 +1102,237 @@ impl Runtime {
         fn_name: &str,
         args: &[RuntimeValue],
     ) -> Result<RuntimeValue, RuntimeError> {
-        let screen = self
+        let active = self.active_screen();
+        let screen = self.app.screens.iter().find(|s| s.name == active);
+        eval_pure_function(&self.app, screen, fn_name, args)
+    }
+
+    /// Switches directly to any declared screen (used by Dev Studio screen switcher).
+    /// Shared state is preserved; parameterized screens receive typed defaults if not already on the stack.
+    pub fn select_screen(&mut self, screen_name: &str) -> Result<RenderDiff, RuntimeError> {
+        let target_screen = self
             .app
             .screens
             .iter()
-            .find(|s| s.name == self.active_screen);
-        eval_pure_function(&self.app, screen, fn_name, args)
+            .find(|s| s.name == screen_name)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(screen_name.to_string()))?
+            .clone();
+
+        let prev_screen = self.active_screen().to_string();
+        let prev_can_go_back = self.can_go_back();
+        if prev_screen == target_screen.name {
+            return Ok(RenderDiff {
+                revision: self.revision,
+                screen: None,
+                screens: None,
+                can_go_back: None,
+                replace_state: false,
+                state_changes: BTreeMap::new(),
+                shared_state: None,
+                tokens_changed: false,
+                tokens: None,
+                node_patches: Vec::new(),
+                full_tree: None,
+                animations: Vec::new(),
+                component_prop_links: component_prop_links_for(&self.app, &prev_screen),
+            });
+        }
+
+        if let Some(pos) = self
+            .screen_stack
+            .iter()
+            .rposition(|inst| inst.screen_name == target_screen.name)
+        {
+            self.screen_stack.truncate(pos + 1);
+        } else {
+            let params = default_screen_params(&self.app, &target_screen);
+            let local_state =
+                init_screen_state(&self.app, &target_screen, &self.shared_state, &params)?;
+            self.screen_stack = vec![ScreenInstance {
+                screen_name: target_screen.name.clone(),
+                params,
+                local_state,
+            }];
+        }
+
+        let top = self.screen_stack.last().unwrap();
+        let new_state = combine_state(&self.shared_state, &top.params, &top.local_state);
+        let new_tokens = TokensSnapshot::from_app(&self.app, &target_screen.view);
+        let tokens_changed = new_tokens != self.tokens;
+        let new_tree = render_view(&self.app, &target_screen, &new_state)?;
+
+        self.revision += 1;
+        self.state = new_state.clone();
+        self.tokens = new_tokens;
+        self.tree = new_tree.clone();
+        self.tick_states = vec![TickRuntimeState::default(); target_screen.ticks.len()];
+        self.sync_tick_states();
+
+        let next_can_go_back = self.can_go_back();
+        Ok(RenderDiff {
+            revision: self.revision,
+            screen: Some(target_screen.name.clone()),
+            screens: None,
+            can_go_back: (next_can_go_back != prev_can_go_back).then_some(next_can_go_back),
+            replace_state: true,
+            state_changes: new_state,
+            shared_state: Some(self.shared_state.clone()),
+            tokens_changed,
+            tokens: tokens_changed.then(|| self.tokens.clone()),
+            node_patches: Vec::new(),
+            full_tree: Some(new_tree),
+            animations: Vec::new(),
+            component_prop_links: component_prop_links_for(&self.app, &target_screen.name),
+        })
+    }
+
+    /// Pops the current screen from the navigation stack if possible.
+    pub fn navigate_back(&mut self) -> Result<Option<RenderDiff>, RuntimeError> {
+        if self.screen_stack.len() <= 1 {
+            return Ok(None);
+        }
+        self.screen_stack.pop();
+        let top = self.screen_stack.last().unwrap().clone();
+        let target_screen = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == top.screen_name)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(top.screen_name.clone()))?
+            .clone();
+
+        let new_state = combine_state(&self.shared_state, &top.params, &top.local_state);
+        let new_tokens = TokensSnapshot::from_app(&self.app, &target_screen.view);
+        let tokens_changed = new_tokens != self.tokens;
+        let new_tree = render_view(&self.app, &target_screen, &new_state)?;
+
+        self.revision += 1;
+        self.state = new_state.clone();
+        self.tokens = new_tokens;
+        self.tree = new_tree.clone();
+        self.tick_states = vec![TickRuntimeState::default(); target_screen.ticks.len()];
+        self.sync_tick_states();
+
+        Ok(Some(RenderDiff {
+            revision: self.revision,
+            screen: Some(target_screen.name.clone()),
+            screens: None,
+            can_go_back: Some(self.can_go_back()),
+            replace_state: true,
+            state_changes: new_state,
+            shared_state: Some(self.shared_state.clone()),
+            tokens_changed,
+            tokens: tokens_changed.then(|| self.tokens.clone()),
+            node_patches: Vec::new(),
+            full_tree: Some(new_tree),
+            animations: Vec::new(),
+            component_prop_links: component_prop_links_for(&self.app, &target_screen.name),
+        }))
     }
 
     /// Hot-reloads a new verified `App` AST while preserving all type-compatible live state values.
     pub fn reload(&mut self, new_app: App) -> Result<RenderDiff, RuntimeError> {
         let new_app = new_app.with_resolved_styles();
-        let screen = new_app
-            .screens
-            .iter()
-            .find(|s| s.name == self.active_screen)
-            .or_else(|| new_app.screens.first())
-            .ok_or_else(|| RuntimeError::ScreenNotFound(self.active_screen.clone()))?;
-        let next_screen_name = screen.name.clone();
+        let prev_screen = self.active_screen().to_string();
+        let prev_screens = self.screens();
+        let prev_can_go_back = self.can_go_back();
+        let prev_shared = self.shared_state.clone();
 
+        // Preserve type-compatible app shared states
         let empty = BTreeMap::new();
-        let mut new_state = BTreeMap::new();
-        for decl in &screen.states {
+        let mut new_shared = BTreeMap::new();
+        for decl in &new_app.states {
             let preserved = self
-                .state
+                .shared_state
                 .get(&decl.name)
                 .cloned()
                 .and_then(|val| val.coerce_to(&decl.ty, &new_app).ok());
             let val = match preserved {
                 Some(v) => v,
-                None => eval_expr_pure(&decl.init, &new_app, Some(screen), &empty, 0)?
+                None => eval_expr_pure(&decl.init, &new_app, None, &empty, 0)?
                     .coerce_to(&decl.ty, &new_app)?,
             };
-            new_state.insert(decl.name.clone(), val);
+            new_shared.insert(decl.name.clone(), val);
         }
 
-        let new_tokens =
-            TokensSnapshot::from_tokens_for_view(&new_app.tokens, &new_app.styles, &screen.view);
+        // Preserve compatible stack entries
+        let mut new_stack = Vec::new();
+        for entry in &self.screen_stack {
+            let Some(screen) = new_app.screens.iter().find(|s| s.name == entry.screen_name) else {
+                continue;
+            };
+            let mut new_params = BTreeMap::new();
+            for param in &screen.params {
+                let val = entry
+                    .params
+                    .get(&param.name)
+                    .cloned()
+                    .and_then(|v| v.coerce_to(&param.ty, &new_app).ok())
+                    .unwrap_or_else(|| default_value_for_type(&new_app, &param.ty, 0));
+                new_params.insert(param.name.clone(), val);
+            }
+            let init_env = combine_state(&new_shared, &new_params, &empty);
+            let mut new_local = BTreeMap::new();
+            for decl in &screen.states {
+                let preserved = entry
+                    .local_state
+                    .get(&decl.name)
+                    .cloned()
+                    .and_then(|val| val.coerce_to(&decl.ty, &new_app).ok());
+                let val = match preserved {
+                    Some(v) => v,
+                    None => eval_expr_pure(&decl.init, &new_app, Some(screen), &init_env, 0)?
+                        .coerce_to(&decl.ty, &new_app)?,
+                };
+                new_local.insert(decl.name.clone(), val);
+            }
+            new_stack.push(ScreenInstance {
+                screen_name: screen.name.clone(),
+                params: new_params,
+                local_state: new_local,
+            });
+        }
+
+        if new_stack.is_empty() {
+            let first = new_app
+                .screens
+                .first()
+                .ok_or_else(|| RuntimeError::ScreenNotFound(prev_screen.clone()))?;
+            let params = default_screen_params(&new_app, first);
+            let local_state = init_screen_state(&new_app, first, &new_shared, &params)?;
+            new_stack.push(ScreenInstance {
+                screen_name: first.name.clone(),
+                params,
+                local_state,
+            });
+        }
+
+        let top = new_stack.last().unwrap();
+        let next_screen_name = top.screen_name.clone();
+        let screen = new_app
+            .screens
+            .iter()
+            .find(|s| s.name == next_screen_name)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(next_screen_name.clone()))?;
+
+        let new_state = combine_state(&new_shared, &top.params, &top.local_state);
+        let new_tokens = TokensSnapshot::from_app(&new_app, &screen.view);
         let new_tree = render_view(&new_app, screen, &new_state)?;
 
-        let state_changes = diff_state(&self.state, &new_state);
+        let screen_changed = next_screen_name != prev_screen;
+        let state_keys_removed = self.state.keys().any(|k| !new_state.contains_key(k));
+        let replace_state = screen_changed || state_keys_removed;
+        let state_changes = if replace_state {
+            new_state.clone()
+        } else {
+            diff_state(&self.state, &new_state)
+        };
+        let shared_changed = new_shared != prev_shared;
         let tokens_changed = new_tokens != self.tokens;
 
         let mut node_patches = Vec::new();
-        let structure_changed = next_screen_name != self.active_screen
-            || diff_trees(&self.tree, &new_tree, &mut node_patches);
+        let structure_changed =
+            screen_changed || diff_trees(&self.tree, &new_tree, &mut node_patches);
         let full_tree = if structure_changed {
             node_patches.clear();
             Some(new_tree.clone())
@@ -831,65 +1341,287 @@ impl Runtime {
         };
 
         self.revision += 1;
-        let next_tick_count = new_app
-            .screens
-            .iter()
-            .find(|s| s.name == next_screen_name)
-            .map_or(0, |s| s.ticks.len());
+        let next_tick_count = screen.ticks.len();
         self.app = new_app;
-        self.active_screen = next_screen_name;
+        self.shared_state = new_shared;
+        self.screen_stack = new_stack;
         self.state = new_state;
         self.tokens = new_tokens;
         self.tree = new_tree;
-        self.tick_accumulators.resize(next_tick_count, 0.0);
-        self.tick_accumulators.fill(0.0);
+        self.tick_states = vec![TickRuntimeState::default(); next_tick_count];
+        self.sync_tick_states();
 
+        let next_screens = self.screens();
+        let next_can_go_back = self.can_go_back();
         Ok(RenderDiff {
             revision: self.revision,
+            screen: screen_changed.then(|| next_screen_name.clone()),
+            screens: (next_screens != prev_screens).then_some(next_screens),
+            can_go_back: (next_can_go_back != prev_can_go_back).then_some(next_can_go_back),
+            replace_state,
             state_changes,
+            shared_state: shared_changed.then(|| self.shared_state.clone()),
             tokens_changed,
             tokens: tokens_changed.then(|| self.tokens.clone()),
             node_patches,
             full_tree,
             animations: Vec::new(),
+            component_prop_links: component_prop_links_for(&self.app, &next_screen_name),
         })
+    }
+
+    /// Reconciles tick timers against the current screen state so `:when` transitions and `:key`
+    /// changes reset immediately even between frames.
+    fn sync_tick_states(&mut self) {
+        let active = self.active_screen();
+        let Some(screen) = self.app.screens.iter().find(|s| s.name == active) else {
+            self.tick_states.clear();
+            return;
+        };
+        if self.tick_states.len() != screen.ticks.len() {
+            self.tick_states
+                .resize(screen.ticks.len(), TickRuntimeState::default());
+        }
+        for (idx, tick) in screen.ticks.iter().enumerate() {
+            let is_enabled = match &tick.when {
+                None => true,
+                Some(expr) => eval_expr_pure(expr, &self.app, Some(screen), &self.state, 0)
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            if !is_enabled {
+                self.tick_states[idx] = TickRuntimeState::default();
+                continue;
+            }
+            if let Some(key_expr) = &tick.key {
+                let current_key =
+                    eval_expr_pure(key_expr, &self.app, Some(screen), &self.state, 0).ok();
+                if self.tick_states[idx].last_key != current_key {
+                    self.tick_states[idx].last_key = current_key;
+                    self.tick_states[idx].accum_ms = 0.0;
+                    self.tick_states[idx].fired = false;
+                }
+            }
+        }
     }
 
     /// Returns true if the active screen declares at least one `(on-tick ...)`.
     pub fn has_ticks(&self) -> bool {
+        let active = self.active_screen();
         self.app
             .screens
             .iter()
-            .find(|s| s.name == self.active_screen)
+            .find(|s| s.name == active)
             .is_some_and(|s| !s.ticks.is_empty())
     }
 
-    /// Returns true if any `(on-tick ...)` on the active screen currently satisfies its `:when` condition.
+    /// Returns true if any `(on-tick ...)` on the active screen currently has pending work
+    /// (repeating `:every` while `:when` is true, or unfired / key-reset `:once` while `:when` is true).
     pub fn has_active_ticks(&self) -> bool {
-        let Some(screen) = self
-            .app
-            .screens
-            .iter()
-            .find(|s| s.name == self.active_screen)
-        else {
+        let active = self.active_screen();
+        let Some(screen) = self.app.screens.iter().find(|s| s.name == active) else {
             return false;
         };
-        screen.ticks.iter().any(|tick| match &tick.when {
-            None => true,
-            Some(expr) => eval_expr_pure(expr, &self.app, Some(screen), &self.state, 0)
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+        screen.ticks.iter().enumerate().any(|(idx, tick)| {
+            let is_enabled = match &tick.when {
+                None => true,
+                Some(expr) => eval_expr_pure(expr, &self.app, Some(screen), &self.state, 0)
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            if !is_enabled {
+                return false;
+            }
+            match tick.mode {
+                TickMode::Every => true,
+                TickMode::Once => {
+                    let Some(st) = self.tick_states.get(idx) else {
+                        return true;
+                    };
+                    if !st.fired {
+                        return true;
+                    }
+                    if let Some(key_expr) = &tick.key {
+                        let current_key =
+                            eval_expr_pure(key_expr, &self.app, Some(screen), &self.state, 0).ok();
+                        return st.last_key != current_key;
+                    }
+                    false
+                }
+            }
         })
     }
 
-    /// Clears pending fixed-timestep accumulators (for example when pausing or exiting Edit Mode).
+    /// Clears pending fixed-timestep accumulators for repeating `:every` ticks
+    /// (while preserving countdown progress on `:once` timers across pause/resume).
     pub fn reset_tick_accumulators(&mut self) {
-        self.tick_accumulators.fill(0.0);
+        let active = self.active_screen();
+        let Some(screen) = self.app.screens.iter().find(|s| s.name == active) else {
+            return;
+        };
+        for (idx, tick) in screen.ticks.iter().enumerate() {
+            if tick.mode == TickMode::Every
+                && let Some(st) = self.tick_states.get_mut(idx)
+            {
+                st.accum_ms = 0.0;
+            }
+        }
     }
 
-    /// Advances all `(on-tick ...)` handlers on the active screen using fixed-timestep
-    /// catch-up execution, capped at `MAX_CATCHUP_STEPS_PER_TICK` steps per tick handler.
+    fn commit_action_result(
+        &mut self,
+        working_shared: BTreeMap<String, RuntimeValue>,
+        working_local: BTreeMap<String, RuntimeValue>,
+        pending_nav: Option<NavigationCommand>,
+        animations: Vec<String>,
+    ) -> Result<RenderDiff, RuntimeError> {
+        let prev_screen = self.active_screen().to_string();
+        let prev_can_go_back = self.can_go_back();
+        let shared_changed = working_shared != self.shared_state;
+
+        // Commit mutations to shared state and the originating screen's local state.
+        if let Some(top) = self.screen_stack.last_mut() {
+            top.local_state = working_local;
+        }
+        self.shared_state = working_shared;
+
+        let mut navigated = false;
+        if let Some(cmd) = pending_nav {
+            match cmd {
+                NavigationCommand::Navigate { screen, args } => {
+                    let target = self
+                        .app
+                        .screens
+                        .iter()
+                        .find(|s| s.name == screen)
+                        .ok_or_else(|| RuntimeError::ScreenNotFound(screen.clone()))?
+                        .clone();
+                    let params = bind_screen_params(&self.app, &target, &args)?;
+                    let local_state =
+                        init_screen_state(&self.app, &target, &self.shared_state, &params)?;
+                    if self.screen_stack.len() >= MAX_NAVIGATION_STACK_DEPTH {
+                        self.screen_stack.remove(0);
+                    }
+                    self.screen_stack.push(ScreenInstance {
+                        screen_name: target.name.clone(),
+                        params,
+                        local_state,
+                    });
+                    navigated = true;
+                }
+                NavigationCommand::Replace { screen, args } => {
+                    let target = self
+                        .app
+                        .screens
+                        .iter()
+                        .find(|s| s.name == screen)
+                        .ok_or_else(|| RuntimeError::ScreenNotFound(screen.clone()))?
+                        .clone();
+                    let params = bind_screen_params(&self.app, &target, &args)?;
+                    let local_state =
+                        init_screen_state(&self.app, &target, &self.shared_state, &params)?;
+                    let inst = ScreenInstance {
+                        screen_name: target.name.clone(),
+                        params,
+                        local_state,
+                    };
+                    if let Some(top) = self.screen_stack.last_mut() {
+                        *top = inst;
+                    } else {
+                        self.screen_stack.push(inst);
+                    }
+                    navigated = true;
+                }
+                NavigationCommand::Back => {
+                    if self.screen_stack.len() > 1 {
+                        self.screen_stack.pop();
+                        navigated = true;
+                    }
+                }
+            }
+        }
+
+        let top = self.screen_stack.last().unwrap().clone();
+        let active_screen = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == top.screen_name)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(top.screen_name.clone()))?
+            .clone();
+
+        let next_state = combine_state(&self.shared_state, &top.params, &top.local_state);
+        let new_tree = render_view(&self.app, &active_screen, &next_state)?;
+        let next_can_go_back = self.can_go_back();
+
+        let (tokens_changed, new_tokens) = if navigated {
+            let computed = TokensSnapshot::from_app_for_view(
+                &self.app.tokens,
+                &self.app.styles,
+                &self.app.assets,
+                &active_screen.view,
+            );
+            let changed = computed != self.tokens;
+            (changed, Some(computed))
+        } else {
+            (false, None)
+        };
+
+        let replace_state = navigated;
+        let state_changes = if replace_state {
+            next_state.clone()
+        } else {
+            diff_state(&self.state, &next_state)
+        };
+
+        let mut node_patches = Vec::new();
+        let structure_changed = navigated || diff_trees(&self.tree, &new_tree, &mut node_patches);
+        let full_tree = if structure_changed {
+            node_patches.clear();
+            Some(new_tree.clone())
+        } else {
+            None
+        };
+
+        self.revision += 1;
+        self.state = next_state;
+        if let Some(toks) = new_tokens {
+            self.tokens = toks;
+        }
+        self.tree = new_tree;
+        if navigated {
+            self.tick_states = vec![TickRuntimeState::default(); active_screen.ticks.len()];
+        }
+        self.sync_tick_states();
+
+        let screen_field = if navigated || active_screen.name != prev_screen {
+            Some(active_screen.name.clone())
+        } else {
+            None
+        };
+
+        Ok(RenderDiff {
+            revision: self.revision,
+            screen: screen_field,
+            screens: None,
+            can_go_back: (next_can_go_back != prev_can_go_back).then_some(next_can_go_back),
+            replace_state,
+            state_changes,
+            shared_state: (shared_changed || navigated).then(|| self.shared_state.clone()),
+            tokens_changed,
+            tokens: tokens_changed.then(|| self.tokens.clone()),
+            node_patches,
+            full_tree,
+            animations: if navigated { Vec::new() } else { animations },
+            component_prop_links: component_prop_links_for(&self.app, &active_screen.name),
+        })
+    }
+
+    /// Advances all `(on-tick ...)` handlers on the active screen.
+    /// `:every` uses fixed-timestep catch-up execution (capped at `MAX_CATCHUP_STEPS_PER_TICK`),
+    /// while `:once` fires once after `interval_ms` and resets when `:when` turns false or `:key` changes.
     pub async fn advance_ticks<H: CapabilityHost>(
         &mut self,
         elapsed_ms: f64,
@@ -899,48 +1631,65 @@ impl Runtime {
             return Ok(None);
         }
 
+        let active_name = self.active_screen().to_string();
         let screen = self
             .app
             .screens
             .iter()
-            .find(|s| s.name == self.active_screen)
-            .ok_or_else(|| RuntimeError::ScreenNotFound(self.active_screen.clone()))?;
+            .find(|s| s.name == active_name)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(active_name.clone()))?
+            .clone();
 
         if screen.ticks.is_empty() {
             return Ok(None);
         }
 
-        if self.tick_accumulators.len() != screen.ticks.len() {
-            self.tick_accumulators.resize(screen.ticks.len(), 0.0);
+        if self.tick_states.len() != screen.ticks.len() {
+            self.tick_states
+                .resize(screen.ticks.len(), TickRuntimeState::default());
         }
 
-        let mut working_state = self.state.clone();
+        let top = self.screen_stack.last().unwrap().clone();
+        let mut working_shared = self.shared_state.clone();
+        let mut working_local = top.local_state.clone();
+        let mut working_state = combine_state(&working_shared, &top.params, &working_local);
         let mut animations = Vec::new();
+        let mut pending_nav: Option<NavigationCommand> = None;
         let mut executed_any = false;
 
-        for (idx, tick) in screen.ticks.iter().enumerate() {
+        'ticks: for (idx, tick) in screen.ticks.iter().enumerate() {
             let is_enabled = match &tick.when {
                 None => true,
-                Some(expr) => eval_expr_pure(expr, &self.app, Some(screen), &working_state, 0)?
+                Some(expr) => eval_expr_pure(expr, &self.app, Some(&screen), &working_state, 0)?
                     .as_bool()
                     .ok_or_else(|| {
                         RuntimeError::TypeError("on-tick ':when' must evaluate to :bool".to_string())
                     })?,
             };
             if !is_enabled {
-                self.tick_accumulators[idx] = 0.0;
+                self.tick_states[idx] = TickRuntimeState::default();
                 continue;
             }
 
-            let interval = tick.every_ms.max(MIN_TICK_INTERVAL_MS);
-            let max_accum = interval * (MAX_CATCHUP_STEPS_PER_TICK as f64);
-            let next_accum = (self.tick_accumulators[idx] + elapsed_ms).min(max_accum);
-            self.tick_accumulators[idx] = next_accum;
+            if let Some(key_expr) = &tick.key {
+                let current_key = Some(eval_expr_pure(
+                    key_expr,
+                    &self.app,
+                    Some(&screen),
+                    &working_state,
+                    0,
+                )?);
+                if self.tick_states[idx].last_key != current_key {
+                    self.tick_states[idx].last_key = current_key;
+                    self.tick_states[idx].accum_ms = 0.0;
+                    self.tick_states[idx].fired = false;
+                }
+            }
 
-            let action = screen
-                .actions
-                .iter()
-                .find(|a| a.name == tick.action)
+            let interval = tick.interval_ms.max(MIN_TICK_INTERVAL_MS);
+            let (_, action) = self
+                .app
+                .resolve_action(Some(&screen), &tick.action)
                 .ok_or_else(|| RuntimeError::ActionNotFound(tick.action.clone()))?;
 
             if tick.args.len() != action.params.len() {
@@ -951,50 +1700,116 @@ impl Runtime {
                 });
             }
 
-            let mut steps = 0usize;
-            while self.tick_accumulators[idx] >= interval && steps < MAX_CATCHUP_STEPS_PER_TICK {
-                if steps > 0
-                    && let Some(expr) = &tick.when
-                {
-                    let still_enabled =
-                        eval_expr_pure(expr, &self.app, Some(screen), &working_state, 0)?
+            match tick.mode {
+                TickMode::Once => {
+                    if self.tick_states[idx].fired {
+                        continue;
+                    }
+                    self.tick_states[idx].accum_ms += elapsed_ms;
+                    if self.tick_states[idx].accum_ms < interval {
+                        continue;
+                    }
+                    self.tick_states[idx].fired = true;
+                    self.tick_states[idx].accum_ms = 0.0;
+
+                    let mut locals = BTreeMap::new();
+                    for (param, arg_expr) in action.params.iter().zip(tick.args.iter()) {
+                        let arg_val =
+                            eval_expr_pure(arg_expr, &self.app, Some(&screen), &working_state, 0)?;
+                        let val = match &param.ty {
+                            Some(ty) => arg_val.coerce_to(ty, &self.app)?,
+                            None => arg_val,
+                        };
+                        locals.insert(param.name.clone(), val);
+                    }
+
+                    eval_stmt_async(
+                        &action.body,
+                        &self.app,
+                        &screen,
+                        &mut working_shared,
+                        &mut working_local,
+                        &mut working_state,
+                        &locals,
+                        host,
+                        &mut animations,
+                        &mut pending_nav,
+                    )
+                    .await?;
+                    executed_any = true;
+                    if pending_nav.is_some() {
+                        break 'ticks;
+                    }
+                }
+                TickMode::Every => {
+                    let max_accum = interval * (MAX_CATCHUP_STEPS_PER_TICK as f64);
+                    let next_accum = (self.tick_states[idx].accum_ms + elapsed_ms).min(max_accum);
+                    self.tick_states[idx].accum_ms = next_accum;
+
+                    let mut steps = 0usize;
+                    while self.tick_states[idx].accum_ms >= interval
+                        && steps < MAX_CATCHUP_STEPS_PER_TICK
+                    {
+                        if steps > 0
+                            && let Some(expr) = &tick.when
+                        {
+                            let still_enabled = eval_expr_pure(
+                                expr,
+                                &self.app,
+                                Some(&screen),
+                                &working_state,
+                                0,
+                            )?
                             .as_bool()
                             .ok_or_else(|| {
                                 RuntimeError::TypeError(
                                     "on-tick ':when' must evaluate to :bool".to_string(),
                                 )
                             })?;
-                    if !still_enabled {
-                        self.tick_accumulators[idx] = 0.0;
-                        break;
+                            if !still_enabled {
+                                self.tick_states[idx] = TickRuntimeState::default();
+                                break;
+                            }
+                        }
+
+                        self.tick_states[idx].accum_ms -= interval;
+                        steps += 1;
+
+                        let mut locals = BTreeMap::new();
+                        for (param, arg_expr) in action.params.iter().zip(tick.args.iter()) {
+                            let arg_val = eval_expr_pure(
+                                arg_expr,
+                                &self.app,
+                                Some(&screen),
+                                &working_state,
+                                0,
+                            )?;
+                            let val = match &param.ty {
+                                Some(ty) => arg_val.coerce_to(ty, &self.app)?,
+                                None => arg_val,
+                            };
+                            locals.insert(param.name.clone(), val);
+                        }
+
+                        eval_stmt_async(
+                            &action.body,
+                            &self.app,
+                            &screen,
+                            &mut working_shared,
+                            &mut working_local,
+                            &mut working_state,
+                            &locals,
+                            host,
+                            &mut animations,
+                            &mut pending_nav,
+                        )
+                        .await?;
+                        executed_any = true;
+                        if pending_nav.is_some() {
+                            break 'ticks;
+                        }
                     }
                 }
-
-                self.tick_accumulators[idx] -= interval;
-                steps += 1;
-
-                let mut locals = BTreeMap::new();
-                for (param, arg_expr) in action.params.iter().zip(tick.args.iter()) {
-                    let arg_val =
-                        eval_expr_pure(arg_expr, &self.app, Some(screen), &working_state, 0)?;
-                    let val = match &param.ty {
-                        Some(ty) => arg_val.coerce_to(ty, &self.app)?,
-                        None => arg_val,
-                    };
-                    locals.insert(param.name.clone(), val);
-                }
-
-                eval_stmt_async(
-                    &action.body,
-                    &self.app,
-                    screen,
-                    &mut working_state,
-                    &locals,
-                    host,
-                    &mut animations,
-                )
-                .await?;
-                executed_any = true;
             }
         }
 
@@ -1002,31 +1817,13 @@ impl Runtime {
             return Ok(None);
         }
 
-        let new_tree = render_view(&self.app, screen, &working_state)?;
-        let state_changes = diff_state(&self.state, &working_state);
-
-        let mut node_patches = Vec::new();
-        let structure_changed = diff_trees(&self.tree, &new_tree, &mut node_patches);
-        let full_tree = if structure_changed {
-            node_patches.clear();
-            Some(new_tree.clone())
-        } else {
-            None
-        };
-
-        self.revision += 1;
-        self.state = working_state;
-        self.tree = new_tree;
-
-        Ok(Some(RenderDiff {
-            revision: self.revision,
-            state_changes,
-            tokens_changed: false,
-            tokens: None,
-            node_patches,
-            full_tree,
+        let diff = self.commit_action_result(
+            working_shared,
+            working_local,
+            pending_nav,
             animations,
-        }))
+        )?;
+        Ok(Some(diff))
     }
 
     pub async fn dispatch_action<H: CapabilityHost>(
@@ -1035,17 +1832,18 @@ impl Runtime {
         args: &[RuntimeValue],
         host: &H,
     ) -> Result<RenderDiff, RuntimeError> {
+        let active_name = self.active_screen().to_string();
         let screen = self
             .app
             .screens
             .iter()
-            .find(|s| s.name == self.active_screen)
-            .ok_or_else(|| RuntimeError::ScreenNotFound(self.active_screen.clone()))?;
+            .find(|s| s.name == active_name)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(active_name.clone()))?
+            .clone();
 
-        let action = screen
-            .actions
-            .iter()
-            .find(|a| a.name == action_name)
+        let (_, action) = self
+            .app
+            .resolve_action(Some(&screen), action_name)
             .ok_or_else(|| RuntimeError::ActionNotFound(action_name.to_string()))?;
 
         if args.len() != action.params.len() {
@@ -1065,44 +1863,28 @@ impl Runtime {
             locals.insert(param.name.clone(), val);
         }
 
-        let mut working_state = self.state.clone();
+        let top = self.screen_stack.last().unwrap().clone();
+        let mut working_shared = self.shared_state.clone();
+        let mut working_local = top.local_state.clone();
+        let mut working_state = combine_state(&working_shared, &top.params, &working_local);
         let mut animations = Vec::new();
+        let mut pending_nav: Option<NavigationCommand> = None;
+
         eval_stmt_async(
             &action.body,
             &self.app,
-            screen,
+            &screen,
+            &mut working_shared,
+            &mut working_local,
             &mut working_state,
             &locals,
             host,
             &mut animations,
+            &mut pending_nav,
         )
         .await?;
 
-        let new_tree = render_view(&self.app, screen, &working_state)?;
-        let state_changes = diff_state(&self.state, &working_state);
-
-        let mut node_patches = Vec::new();
-        let structure_changed = diff_trees(&self.tree, &new_tree, &mut node_patches);
-        let full_tree = if structure_changed {
-            node_patches.clear();
-            Some(new_tree.clone())
-        } else {
-            None
-        };
-
-        self.revision += 1;
-        self.state = working_state;
-        self.tree = new_tree;
-
-        Ok(RenderDiff {
-            revision: self.revision,
-            state_changes,
-            tokens_changed: false,
-            tokens: None,
-            node_patches,
-            full_tree,
-            animations,
-        })
+        self.commit_action_result(working_shared, working_local, pending_nav, animations)
     }
 
     /// Replays node animations declared with `:animate-on :<event>/<source-id>`.
@@ -1111,149 +1893,228 @@ impl Runtime {
         event: &str,
         source_id: &str,
     ) -> Result<RenderDiff, RuntimeError> {
+        let active = self.active_screen().to_string();
         let screen = self
             .app
             .screens
             .iter()
-            .find(|s| s.name == self.active_screen)
-            .ok_or_else(|| RuntimeError::ScreenNotFound(self.active_screen.clone()))?;
-        let animations = crate::ast::collect_animation_trigger_targets(
-            &screen.view,
-            event,
-            source_id,
-        );
+            .find(|s| s.name == active)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(active.clone()))?;
+        let animations =
+            crate::ast::collect_animation_trigger_targets(&screen.view, event, source_id);
         self.revision += 1;
         Ok(RenderDiff {
             revision: self.revision,
+            screen: None,
+            screens: None,
+            can_go_back: None,
+            replace_state: false,
             state_changes: BTreeMap::new(),
+            shared_state: None,
             tokens_changed: false,
             tokens: None,
             node_patches: Vec::new(),
             full_tree: None,
             animations,
+            component_prop_links: component_prop_links_for(&self.app, &active),
         })
     }
 
-    /// Sets a single state variable on the active screen, validates its existence and type,
-    /// re-renders the view tree, bumps revision, and returns the resulting `RenderDiff`.
+    /// Sets a single state variable (app shared state or active screen local state),
+    /// validates its existence and type, re-renders the view tree, bumps revision,
+    /// and returns the resulting `RenderDiff`.
     pub fn set_state(
         &mut self,
         name: &str,
         value: RuntimeValue,
     ) -> Result<RenderDiff, RuntimeError> {
+        let active = self.active_screen().to_string();
         let screen = self
             .app
             .screens
             .iter()
-            .find(|s| s.name == self.active_screen)
-            .ok_or_else(|| RuntimeError::ScreenNotFound(self.active_screen.clone()))?;
+            .find(|s| s.name == active)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(active.clone()))?
+            .clone();
 
-        let decl = screen
-            .states
-            .iter()
-            .find(|s| s.name == name)
-            .ok_or_else(|| RuntimeError::UnknownState(name.to_string()))?;
+        let mut working_shared = self.shared_state.clone();
+        let mut working_local = self.screen_stack.last().unwrap().local_state.clone();
 
-        let coerced = value.coerce_to(&decl.ty, &self.app)?;
-        let mut working_state = self.state.clone();
-        working_state.insert(name.to_string(), coerced);
-
-        let new_tree = render_view(&self.app, screen, &working_state)?;
-        let state_changes = diff_state(&self.state, &working_state);
-
-        let mut node_patches = Vec::new();
-        let structure_changed = diff_trees(&self.tree, &new_tree, &mut node_patches);
-        let full_tree = if structure_changed {
-            node_patches.clear();
-            Some(new_tree.clone())
+        if let Some(decl) = self.app.find_state(name) {
+            let coerced = value.coerce_to(&decl.ty, &self.app)?;
+            working_shared.insert(name.to_string(), coerced);
+        } else if let Some(decl) = screen.find_state(name) {
+            let coerced = value.coerce_to(&decl.ty, &self.app)?;
+            working_local.insert(name.to_string(), coerced);
         } else {
-            None
-        };
+            return Err(RuntimeError::UnknownState(name.to_string()));
+        }
 
-        self.revision += 1;
-        self.state = working_state;
-        self.tree = new_tree;
-
-        Ok(RenderDiff {
-            revision: self.revision,
-            state_changes,
-            tokens_changed: false,
-            tokens: None,
-            node_patches,
-            full_tree,
-            animations: Vec::new(),
-        })
+        self.commit_action_result(working_shared, working_local, None, Vec::new())
     }
 
     /// Syncs any key in `shared` that exists with a matching `ValueType` in this runtime's
-    /// active screen, ignoring absent or type-incompatible keys.
+    /// app shared states or active screen states, ignoring absent or type-incompatible keys.
     pub fn sync_shared_state(
         &mut self,
         shared: &BTreeMap<String, RuntimeValue>,
     ) -> Result<RenderDiff, RuntimeError> {
+        let active = self.active_screen().to_string();
         let screen = self
             .app
             .screens
             .iter()
-            .find(|s| s.name == self.active_screen)
-            .ok_or_else(|| RuntimeError::ScreenNotFound(self.active_screen.clone()))?;
+            .find(|s| s.name == active)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(active.clone()))?
+            .clone();
 
-        let mut working_state = self.state.clone();
+        let top = self.screen_stack.last().unwrap().clone();
+        let mut working_shared = self.shared_state.clone();
+        let mut working_local = top.local_state.clone();
+        for decl in &self.app.states {
+            if let Some(shared_val) = shared.get(&decl.name)
+                && let Ok(coerced) = shared_val.clone().coerce_to(&decl.ty, &self.app)
+            {
+                working_shared.insert(decl.name.clone(), coerced);
+            }
+        }
         for decl in &screen.states {
             if let Some(shared_val) = shared.get(&decl.name)
                 && let Ok(coerced) = shared_val.clone().coerce_to(&decl.ty, &self.app)
             {
-                working_state.insert(decl.name.clone(), coerced);
+                working_local.insert(decl.name.clone(), coerced);
             }
         }
 
+        let working_state = combine_state(&working_shared, &top.params, &working_local);
         let state_changes = diff_state(&self.state, &working_state);
         if state_changes.is_empty() {
             return Ok(RenderDiff {
                 revision: self.revision,
+                screen: None,
+                screens: None,
+                can_go_back: None,
+                replace_state: false,
                 state_changes,
+                shared_state: None,
                 tokens_changed: false,
                 tokens: None,
                 node_patches: Vec::new(),
                 full_tree: None,
                 animations: Vec::new(),
+                component_prop_links: component_prop_links_for(&self.app, &active),
             });
         }
 
-        let new_tree = render_view(&self.app, screen, &working_state)?;
-        let mut node_patches = Vec::new();
-        let structure_changed = diff_trees(&self.tree, &new_tree, &mut node_patches);
-        let full_tree = if structure_changed {
-            node_patches.clear();
-            Some(new_tree.clone())
-        } else {
-            None
-        };
-
-        self.revision += 1;
-        self.state = working_state;
-        self.tree = new_tree;
-
-        Ok(RenderDiff {
-            revision: self.revision,
-            state_changes,
-            tokens_changed: false,
-            tokens: None,
-            node_patches,
-            full_tree,
-            animations: Vec::new(),
-        })
+        self.commit_action_result(working_shared, working_local, None, Vec::new())
     }
+}
+
+fn init_app_state(app: &App) -> Result<BTreeMap<String, RuntimeValue>, RuntimeError> {
+    let empty = BTreeMap::new();
+    let mut state = BTreeMap::new();
+    for decl in &app.states {
+        let val = eval_expr_pure(&decl.init, app, None, &empty, 0)?.coerce_to(&decl.ty, app)?;
+        state.insert(decl.name.clone(), val);
+    }
+    Ok(state)
+}
+
+fn default_value_for_type(app: &App, ty: &ValueType, depth: usize) -> RuntimeValue {
+    match ty {
+        ValueType::Int => RuntimeValue::Int(0),
+        ValueType::Float => RuntimeValue::Float(0.0),
+        ValueType::Bool => RuntimeValue::Bool(false),
+        ValueType::String => RuntimeValue::Str(String::new()),
+        ValueType::Unit => RuntimeValue::Unit,
+        ValueType::List(_) => RuntimeValue::List(Vec::new()),
+        ValueType::Option(_) => RuntimeValue::Option(None),
+        ValueType::Result { ok, .. } => {
+            RuntimeValue::ok(default_value_for_type(app, ok, depth + 1))
+        }
+        ValueType::Named(name) if depth < 8 => {
+            if let Some(record) = app.find_record(name) {
+                let mut fields = BTreeMap::new();
+                for f in &record.fields {
+                    fields.insert(f.name.clone(), default_value_for_type(app, &f.ty, depth + 1));
+                }
+                RuntimeValue::Record {
+                    type_name: name.clone(),
+                    fields,
+                }
+            } else if let Some(variant) = app.find_enum(name).and_then(|e| e.variants.first()) {
+                RuntimeValue::Enum {
+                    enum_name: name.clone(),
+                    variant: variant.name.clone(),
+                    payload: variant
+                        .payload
+                        .as_ref()
+                        .map(|p| Box::new(default_value_for_type(app, p, depth + 1))),
+                }
+            } else {
+                RuntimeValue::Unit
+            }
+        }
+        ValueType::Named(_) => RuntimeValue::Unit,
+    }
+}
+
+fn default_screen_params(app: &App, screen: &Screen) -> BTreeMap<String, RuntimeValue> {
+    let mut params = BTreeMap::new();
+    for param in &screen.params {
+        params.insert(
+            param.name.clone(),
+            default_value_for_type(app, &param.ty, 0),
+        );
+    }
+    params
+}
+
+fn bind_screen_params(
+    app: &App,
+    screen: &Screen,
+    args: &[RuntimeValue],
+) -> Result<BTreeMap<String, RuntimeValue>, RuntimeError> {
+    if args.len() != screen.params.len() {
+        return Err(RuntimeError::ArityMismatch {
+            action: screen.name.clone(),
+            expected: screen.params.len(),
+            got: args.len(),
+        });
+    }
+    let mut params = BTreeMap::new();
+    for (param, arg) in screen.params.iter().zip(args.iter()) {
+        params.insert(param.name.clone(), arg.clone().coerce_to(&param.ty, app)?);
+    }
+    Ok(params)
+}
+
+fn combine_state(
+    shared: &BTreeMap<String, RuntimeValue>,
+    params: &BTreeMap<String, RuntimeValue>,
+    local: &BTreeMap<String, RuntimeValue>,
+) -> BTreeMap<String, RuntimeValue> {
+    let mut combined = shared.clone();
+    for (k, v) in params {
+        combined.insert(k.clone(), v.clone());
+    }
+    for (k, v) in local {
+        combined.insert(k.clone(), v.clone());
+    }
+    combined
 }
 
 fn init_screen_state(
     app: &App,
     screen: &Screen,
+    shared_state: &BTreeMap<String, RuntimeValue>,
+    params: &BTreeMap<String, RuntimeValue>,
 ) -> Result<BTreeMap<String, RuntimeValue>, RuntimeError> {
     let empty = BTreeMap::new();
+    let init_env = combine_state(shared_state, params, &empty);
     let mut state = BTreeMap::new();
     for decl in &screen.states {
-        let val = eval_expr_pure(&decl.init, app, Some(screen), &empty, 0)?
+        let val = eval_expr_pure(&decl.init, app, Some(screen), &init_env, 0)?
             .coerce_to(&decl.ty, app)?;
         state.insert(decl.name.clone(), val);
     }
@@ -1276,16 +2137,22 @@ fn diff_state(
 fn diff_trees(old: &RenderNode, new: &RenderNode, patches: &mut Vec<NodePatch>) -> bool {
     if old.id != new.id
         || old.source_id != new.source_id
+        || old.component_name != new.component_name
         || old.kind != new.kind
         || old.active_branch != new.active_branch
         || old.children.len() != new.children.len()
     {
         return true;
     }
-    if old.props != new.props {
+    if old.props != new.props
+        || old.base_props != new.base_props
+        || old.states != new.states
+    {
         patches.push(NodePatch {
             id: new.id.clone(),
             props: new.props.clone(),
+            base_props: new.base_props.clone(),
+            states: new.states.clone(),
             active_branch: new.active_branch,
         });
     }
@@ -1320,10 +2187,47 @@ fn render_node(
         (format!("{raw_id}{id_suffix}"), Some(raw_id))
     };
 
-    let mut resolved_props = Vec::with_capacity(node.props.len());
+    let mut base_resolved_props = Vec::with_capacity(node.props.len());
     for prop in &node.props {
-        resolved_props.push(resolve_prop(app, screen, prop, env, state)?);
+        base_resolved_props.push(resolve_prop(app, screen, prop, env, state)?);
     }
+
+    let mut effective_props = base_resolved_props.clone();
+    let mut rendered_states = Vec::with_capacity(node.states.len());
+    for state_override in &node.states {
+        let active = eval_expr_pure(&state_override.condition, app, Some(screen), env, 0)?
+            .as_bool()
+            .ok_or_else(|| {
+                RuntimeError::TypeError(format!(
+                    "state ':{}' condition must evaluate to :bool",
+                    state_override.name
+                ))
+            })?;
+        let mut state_props = Vec::with_capacity(state_override.props.len());
+        for prop in &state_override.props {
+            let resolved = resolve_prop(app, screen, prop, env, state)?;
+            if active {
+                if let Some(existing) = effective_props.iter_mut().find(|p| p.name == resolved.name)
+                {
+                    *existing = resolved.clone();
+                } else {
+                    effective_props.push(resolved.clone());
+                }
+            }
+            state_props.push(resolved);
+        }
+        rendered_states.push(RenderNodeState {
+            name: state_override.name.clone(),
+            active,
+            condition_source: state_override.condition_raw.clone(),
+            props: state_props,
+        });
+    }
+    let stored_base_props = if rendered_states.is_empty() {
+        Vec::new()
+    } else {
+        base_resolved_props
+    };
 
     if node.kind == ViewKind::If {
         let cond_expr = node.condition.as_ref().ok_or_else(|| {
@@ -1341,11 +2245,19 @@ fn render_node(
         }
         .ok_or_else(|| RuntimeError::TypeError("if view node must have 2 branches".to_string()))?;
         let rendered_branch = render_node(app, screen, branch, env, state, id_suffix)?;
+        let component_name = node
+            .instance
+            .as_ref()
+            .map(|inst| inst.component.clone())
+            .or_else(|| node.component.clone());
         return Ok(RenderNode {
             id,
             source_id,
+            component_name,
             kind: node.kind.as_str().to_string(),
-            props: resolved_props,
+            props: effective_props,
+            base_props: stored_base_props,
+            states: rendered_states,
             active_branch: Some(cond_val),
             children: vec![rendered_branch],
         });
@@ -1403,11 +2315,19 @@ fn render_node(
             )?);
         }
 
+        let component_name = node
+            .instance
+            .as_ref()
+            .map(|inst| inst.component.clone())
+            .or_else(|| node.component.clone());
         return Ok(RenderNode {
             id,
             source_id,
+            component_name,
             kind: node.kind.as_str().to_string(),
-            props: resolved_props,
+            props: effective_props,
+            base_props: stored_base_props,
+            states: rendered_states,
             active_branch: None,
             children,
         });
@@ -1418,11 +2338,19 @@ fn render_node(
         children.push(render_node(app, screen, child, env, state, id_suffix)?);
     }
 
+    let component_name = node
+        .instance
+        .as_ref()
+        .map(|inst| inst.component.clone())
+        .or_else(|| node.component.clone());
     Ok(RenderNode {
         id,
         source_id,
+        component_name,
         kind: node.kind.as_str().to_string(),
-        props: resolved_props,
+        props: effective_props,
+        base_props: stored_base_props,
+        states: rendered_states,
         active_branch: None,
         children,
     })
@@ -1435,7 +2363,10 @@ fn resolve_prop(
     env: &BTreeMap<String, RuntimeValue>,
     state: &BTreeMap<String, RuntimeValue>,
 ) -> Result<ResolvedProp, RuntimeError> {
-    let is_color_prop = matches!(prop.name.as_str(), "bg" | "color" | "border-color");
+    let is_color_prop = matches!(
+        prop.name.as_str(),
+        "bg" | "color" | "border-color" | "accent"
+    );
 
     let (value, provenance) = match &prop.value {
         PropValue::Literal(lit) => {
@@ -1450,6 +2381,7 @@ fn resolve_prop(
                 LiteralValue::Str(s) => ResolvedPropValue::String { value: s.clone() },
                 LiteralValue::Int(i) => ResolvedPropValue::Number { value: *i as f64 },
                 LiteralValue::Float(f) => ResolvedPropValue::Number { value: *f },
+                LiteralValue::Percent(p) => ResolvedPropValue::Percent { value: *p },
                 LiteralValue::Bool(b) => ResolvedPropValue::Bool { value: *b },
                 LiteralValue::Keyword(kw) => ResolvedPropValue::Keyword { value: kw.clone() },
             };
@@ -1507,6 +2439,22 @@ fn resolve_prop(
                 source: raw.clone(),
             },
         ),
+        PropValue::AssetRef { name, raw } => {
+            let asset = app
+                .find_asset(name)
+                .ok_or_else(|| RuntimeError::UnknownToken(raw.clone()))?;
+            (
+                ResolvedPropValue::Asset {
+                    name: asset.name.clone(),
+                    path: asset.path.clone(),
+                },
+                PropProvenance::Token {
+                    token_ref: raw.clone(),
+                    category: "asset".to_string(),
+                    token_name: name.clone(),
+                },
+            )
+        }
         PropValue::ActionCall { name, args } => {
             let mut resolved_args = Vec::with_capacity(args.len());
             for arg in args {
@@ -1530,15 +2478,18 @@ fn resolve_prop(
             let current = state
                 .get(name)
                 .ok_or_else(|| RuntimeError::UnknownState(name.clone()))?;
-            let value = current
-                .as_str()
-                .ok_or_else(|| {
-                    RuntimeError::TypeError(format!(
-                        "state '{name}' bound to :bind must be :string, got {}",
-                        current.type_label()
-                    ))
-                })?
-                .to_string();
+            let value = match current {
+                RuntimeValue::Str(s) => s.clone(),
+                RuntimeValue::Bool(b) => b.to_string(),
+                RuntimeValue::Int(i) => i.to_string(),
+                RuntimeValue::Float(f) => format_number(*f),
+                other => {
+                    return Err(RuntimeError::TypeError(format!(
+                        "state '{name}' bound to :bind must be :string, :bool, :int, or :float, got {}",
+                        other.type_label()
+                    )));
+                }
+            };
             (
                 ResolvedPropValue::StateBind {
                     state_name: name.clone(),
@@ -1557,6 +2508,16 @@ fn resolve_prop(
                     dark: s,
                 },
                 RuntimeValue::Str(s) => ResolvedPropValue::String { value: s },
+                RuntimeValue::List(items)
+                    if prop.name == "options"
+                        || items.iter().all(|v| matches!(v, RuntimeValue::Str(_))) =>
+                {
+                    let values = items
+                        .into_iter()
+                        .map(|v| v.to_display_string())
+                        .collect();
+                    ResolvedPropValue::StringList { values }
+                }
                 RuntimeValue::Int(i) => ResolvedPropValue::Number { value: i as f64 },
                 RuntimeValue::Float(f) => ResolvedPropValue::Number { value: f },
                 RuntimeValue::Bool(b) => ResolvedPropValue::Bool { value: b },
@@ -1673,33 +2634,60 @@ fn match_pattern(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_stmt_async<'a, H: CapabilityHost>(
     stmt: &'a Stmt,
     app: &'a App,
     screen: &'a Screen,
+    shared_state: &'a mut BTreeMap<String, RuntimeValue>,
+    local_state: &'a mut BTreeMap<String, RuntimeValue>,
     state: &'a mut BTreeMap<String, RuntimeValue>,
     locals: &'a BTreeMap<String, RuntimeValue>,
     host: &'a H,
     animations: &'a mut Vec<String>,
+    pending_nav: &'a mut Option<NavigationCommand>,
 ) -> Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send + 'a>> {
     Box::pin(async move {
+        if pending_nav.is_some() {
+            return Ok(());
+        }
         match stmt {
             Stmt::Do { stmts, .. } => {
                 for s in stmts {
-                    eval_stmt_async(s, app, screen, state, locals, host, &mut *animations).await?;
+                    eval_stmt_async(
+                        s,
+                        app,
+                        screen,
+                        &mut *shared_state,
+                        &mut *local_state,
+                        &mut *state,
+                        locals,
+                        host,
+                        &mut *animations,
+                        &mut *pending_nav,
+                    )
+                    .await?;
+                    if pending_nav.is_some() {
+                        break;
+                    }
                 }
                 Ok(())
             }
             Stmt::Set { target, value, .. } => {
-                let decl = screen
-                    .states
-                    .iter()
-                    .find(|s| s.name == *target)
-                    .ok_or_else(|| RuntimeError::UnknownState(target.clone()))?;
                 let val = eval_expr_async(value, app, screen, state, locals, host).await?;
-                let coerced = val.coerce_to(&decl.ty, app)?;
-                state.insert(target.clone(), coerced);
-                Ok(())
+                if let Some(decl) = app.find_state(target) {
+                    let coerced = val.coerce_to(&decl.ty, app)?;
+                    shared_state.insert(target.clone(), coerced.clone());
+                    state.insert(target.clone(), coerced);
+                    Ok(())
+                } else if let Some(decl) = screen.find_state(target) {
+                    let coerced = val.coerce_to(&decl.ty, app)?;
+                    local_state.insert(target.clone(), coerced.clone());
+                    state.insert(target.clone(), coerced);
+                    Ok(())
+                } else {
+                    Err(RuntimeError::UnknownState(target.clone()))
+                }
             }
             Stmt::Await { expr, .. } => {
                 let _ = eval_expr_async(expr, app, screen, state, locals, host).await?;
@@ -1707,6 +2695,40 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
             }
             Stmt::Animate { node_id, .. } => {
                 animations.push(node_id.clone());
+                Ok(())
+            }
+            Stmt::Navigate {
+                screen: target_screen,
+                args,
+                ..
+            } => {
+                let mut eval_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    eval_args.push(eval_expr_async(arg, app, screen, state, locals, host).await?);
+                }
+                *pending_nav = Some(NavigationCommand::Navigate {
+                    screen: target_screen.clone(),
+                    args: eval_args,
+                });
+                Ok(())
+            }
+            Stmt::Replace {
+                screen: target_screen,
+                args,
+                ..
+            } => {
+                let mut eval_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    eval_args.push(eval_expr_async(arg, app, screen, state, locals, host).await?);
+                }
+                *pending_nav = Some(NavigationCommand::Replace {
+                    screen: target_screen.clone(),
+                    args: eval_args,
+                });
+                Ok(())
+            }
+            Stmt::Back { .. } => {
+                *pending_nav = Some(NavigationCommand::Back);
                 Ok(())
             }
             Stmt::If {
@@ -1726,14 +2748,29 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
                         then_branch,
                         app,
                         screen,
-                        state,
+                        &mut *shared_state,
+                        &mut *local_state,
+                        &mut *state,
                         locals,
                         host,
                         &mut *animations,
+                        &mut *pending_nav,
                     )
                     .await
                 } else if let Some(eb) = else_branch {
-                    eval_stmt_async(eb, app, screen, state, locals, host, &mut *animations).await
+                    eval_stmt_async(
+                        eb,
+                        app,
+                        screen,
+                        &mut *shared_state,
+                        &mut *local_state,
+                        &mut *state,
+                        locals,
+                        host,
+                        &mut *animations,
+                        &mut *pending_nav,
+                    )
+                    .await
                 } else {
                     Ok(())
                 }
@@ -1750,10 +2787,13 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
                     body,
                     app,
                     screen,
-                    state,
+                    &mut *shared_state,
+                    &mut *local_state,
+                    &mut *state,
                     &inner_locals,
                     host,
                     &mut *animations,
+                    &mut *pending_nav,
                 )
                 .await
             }
@@ -1772,10 +2812,13 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
                             &arm.body,
                             app,
                             screen,
-                            state,
+                            &mut *shared_state,
+                            &mut *local_state,
+                            &mut *state,
                             &arm_locals,
                             host,
                             &mut *animations,
+                            &mut *pending_nav,
                         )
                         .await;
                     }

@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Refinel 96試行 中間表現ベンチマーク</title>
+<style>
+  :root {
+    --background: #0f1117;
+    --foreground: #e5e7eb;
+    --muted-foreground: #9ca3af;
+    --chart-1: #5b8def;
+    --chart-2: #38bdf8;
+    --chart-3: #34d399;
+    --chart-4: #f59e0b;
+    --radius: 10px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --c-json: var(--chart-1, #5b8def);
+    --c-hybrid: var(--chart-2, #38bdf8);
+    --c-dsl: var(--chart-3, #34d399);
+    --c-ts: var(--chart-4, #f59e0b);
+    --surface: color-mix(in srgb, var(--foreground, #e5e7eb) 5%, transparent);
+    --surface-strong: color-mix(in srgb, var(--foreground, #e5e7eb) 9%, transparent);
+    --track: color-mix(in srgb, var(--foreground, #e5e7eb) 10%, transparent);
+    --ink: var(--foreground, #e5e7eb);
+    --muted-ink: var(--muted-foreground, #9ca3af);
+    --r: var(--radius, 10px);
+  }
+
+  * {
+    box-sizing: border-box;
+    border: none;
+    outline: none;
+    box-shadow: none;
+  }
+
+  html {
+    background: var(--background, #0f1117);
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    color: var(--ink);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+    font-size: 13px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    background: transparent;
+  }
+
+  .wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    width: 100%;
+    max-width: 728px;
+    margin: 0 auto;
+    padding: 16px 12px 20px;
+  }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    align-items: center;
+    padding: 10px 14px;
+    background: var(--surface);
+    border-radius: var(--r);
+  }
+
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+
+  .swatch {
+    width: 12px;
+    height: 12px;
+    border-radius: 3px;
+    flex-shrink: 0;
+  }
+
+  .tick-swatch {
+    width: 3px;
+    height: 14px;
+    border-radius: 2px;
+    background: var(--ink);
+    flex-shrink: 0;
+  }
+
+  .panel {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .panel-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  @media (max-width: 520px) {
+    .kpi-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .kpi-card {
+    background: var(--surface);
+    border-radius: var(--r);
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .kpi-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+
+  .kpi-head-text {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .kpi-accent {
+    width: 4px;
+    height: 16px;
+    border-radius: 2px;
+    flex-shrink: 0;
+  }
+
+  .kpi-metrics {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .kpi-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+  }
+
+  .kpi-label {
+    font-size: 11px;
+    color: var(--muted-ink);
+    white-space: nowrap;
+  }
+
+  .kpi-val {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .kpi-val-lg {
+    font-size: 20px;
+    font-weight: 800;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .chart-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  @media (max-width: 720px) {
+    .chart-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .model-card {
+    background: var(--surface);
+    border-radius: var(--r);
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .model-name {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+
+  .bar-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .bar-row {
+    display: grid;
+    grid-template-columns: 158px minmax(0, 1fr) 36px;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .stacked-row {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .stacked-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+  }
+
+  .bar-label {
+    font-size: 11.5px;
+    color: var(--muted-ink);
+    white-space: nowrap;
+  }
+
+  .bar-track {
+    position: relative;
+    height: 13px;
+    border-radius: 4px;
+    background: var(--track);
+    overflow: visible;
+  }
+
+  .bar-fill {
+    height: 100%;
+    border-radius: 4px;
+  }
+
+  .median-tick {
+    position: absolute;
+    top: -4px;
+    width: 3px;
+    height: 21px;
+    background: var(--ink);
+    border-radius: 2px;
+    transform: translateX(-50%);
+  }
+
+  .bar-val {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--ink);
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .scale-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  @media (max-width: 720px) {
+    .scale-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .scale-card {
+    background: var(--surface);
+    border-radius: var(--r);
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .scale-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+  }
+
+  .scale-title {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+
+  .scale-highlight {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--ink);
+    background: var(--surface-strong);
+    padding: 2px 9px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="legend" aria-label="方式の凡例">
+    <span class="legend-item"><span class="swatch" style="background: var(--c-json);"></span>JSONのみ</span>
+    <span class="legend-item"><span class="swatch" style="background: var(--c-hybrid);"></span>UIはJSON・ロジックはDSL</span>
+    <span class="legend-item"><span class="swatch" style="background: var(--c-dsl);"></span>すべてDSL</span>
+    <span class="legend-item"><span class="swatch" style="background: var(--c-ts);"></span>すべてTS風DSL</span>
+    <span class="legend-item"><span class="tick-swatch"></span>中央値マーカー</span>
+  </div>
+
+  <section class="panel">
+    <h2 class="panel-title">24試行 方式別サマリー</h2>
+    <div class="kpi-grid" id="kpi-grid"></div>
+  </section>
+
+  <section class="panel">
+    <h2 class="panel-title">モデル別 初回完全合格数</h2>
+    <div class="chart-grid" id="pass-grid"></div>
+  </section>
+
+  <section class="panel">
+    <h2 class="panel-title">モデル別 総生成時間 平均と中央値</h2>
+    <div class="chart-grid" id="time-grid"></div>
+  </section>
+
+  <section class="panel">
+    <h2 class="panel-title">整形後コード規模 平均と中央値</h2>
+    <div class="scale-grid" id="scale-grid"></div>
+  </section>
+</div>
+
+<script>
+  const MODES = [
+    { key: "json", label: "JSONのみ", color: "var(--c-json)" },
+    { key: "hybrid", label: "UIはJSON・ロジックはDSL", color: "var(--c-hybrid)" },
+    { key: "dsl", label: "すべてDSL", color: "var(--c-dsl)" },
+    { key: "ts", label: "すべてTS風DSL", color: "var(--c-ts)" }
+  ];
+
+  const SUMMARY_24 = [
+    { key: "json", pass: "22/24", medSec: "34.0s", avgSec: "44.1s", medChars: "49,487" },
+    { key: "hybrid", pass: "23/24", medSec: "28.3s", avgSec: "32.6s", medChars: "17,377" },
+    { key: "dsl", pass: "18/24", medSec: "26.4s", avgSec: "31.6s", medChars: "6,184" },
+    { key: "ts", pass: "18/24", medSec: "19.8s", avgSec: "24.4s", medChars: "6,052" }
+  ];
+
+  const PASS_BY_MODEL = [
+    { model: "Gemini Helium Low", vals: { json: 6, hybrid: 6, dsl: 6, ts: 5 } },
+    { model: "Gemini Helium High", vals: { json: 6, hybrid: 6, dsl: 6, ts: 5 } },
+    { model: "DeepSeek V4.1 Flash 1214 Low", vals: { json: 5, hybrid: 5, dsl: 3, ts: 2 } },
+    { model: "DeepSeek V4.1 Flash 1214 High", vals: { json: 5, hybrid: 6, dsl: 3, ts: 6 } }
+  ];
+
+  const TIME_BY_MODEL = [
+    {
+      model: "Gemini Helium Low",
+      vals: {
+        json: [25.0, 21.5],
+        hybrid: [15.0, 13.0],
+        dsl: [10.0, 9.5],
+        ts: [11.2, 10.0]
+      }
+    },
+    {
+      model: "Gemini Helium High",
+      vals: {
+        json: [53.2, 51.0],
+        hybrid: [38.2, 36.0],
+        dsl: [40.2, 38.5],
+        ts: [34.2, 32.0]
+      }
+    },
+    {
+      model: "DeepSeek V4.1 Flash 1214 Low",
+      vals: {
+        json: [37.0, 32.5],
+        hybrid: [26.4, 19.4],
+        dsl: [22.4, 20.5],
+        ts: [26.3, 26.1]
+      }
+    },
+    {
+      model: "DeepSeek V4.1 Flash 1214 High",
+      vals: {
+        json: [61.3, 50.0],
+        hybrid: [50.8, 55.8],
+        dsl: [53.9, 57.0],
+        ts: [25.9, 25.9]
+      }
+    }
+  ];
+
+  const SCALE_PANELS = [
+    {
+      title: "整形文字数",
+      badge: "JSONはDSL比 6.79倍 / 中央値8.00倍",
+      max: 52000,
+      rows: [
+        { key: "json", avg: 47191, med: 49487, unit: "文字" },
+        { key: "hybrid", avg: 19021, med: 17377, unit: "文字" },
+        { key: "dsl", avg: 6955, med: 6184, unit: "文字" },
+        { key: "ts", avg: 6885, med: 6052, unit: "文字" }
+      ]
+    },
+    {
+      title: "整形行数",
+      badge: "JSONはDSL比 17.26倍 / 中央値17.83倍",
+      max: 1800,
+      rows: [
+        { key: "json", avg: 1661, med: 1614, unit: "行" },
+        { key: "hybrid", avg: 658, med: 625, unit: "行" },
+        { key: "dsl", avg: 96, med: 90, unit: "行" },
+        { key: "ts", avg: 151, med: 140, unit: "行" }
+      ]
+    }
+  ];
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function modeByKey(key) {
+    return MODES.find((m) => m.key === key);
+  }
+
+  function renderKpis() {
+    const grid = document.getElementById("kpi-grid");
+    for (const s of SUMMARY_24) {
+      const m = modeByKey(s.key);
+      const card = el("div", "kpi-card");
+
+      const head = el("div", "kpi-head");
+      const accent = el("span", "kpi-accent");
+      accent.style.background = m.color;
+      head.appendChild(accent);
+      head.appendChild(el("span", "kpi-head-text", m.label));
+      card.appendChild(head);
+
+      const metrics = el("div", "kpi-metrics");
+
+      const r1 = el("div", "kpi-row");
+      r1.appendChild(el("span", "kpi-label", "初回合格"));
+      r1.appendChild(el("span", "kpi-val-lg", s.pass));
+      metrics.appendChild(r1);
+
+      const r2 = el("div", "kpi-row");
+      r2.appendChild(el("span", "kpi-label", "総秒数 中央値/平均"));
+      r2.appendChild(el("span", "kpi-val", s.medSec + " / " + s.avgSec));
+      metrics.appendChild(r2);
+
+      const r3 = el("div", "kpi-row");
+      r3.appendChild(el("span", "kpi-label", "整形文字数 中央値"));
+      r3.appendChild(el("span", "kpi-val", s.medChars));
+      metrics.appendChild(r3);
+
+      card.appendChild(metrics);
+      grid.appendChild(card);
+    }
+  }
+
+  function renderPass() {
+    const grid = document.getElementById("pass-grid");
+    for (const item of PASS_BY_MODEL) {
+      const card = el("div", "model-card");
+      card.appendChild(el("h3", "model-name", item.model));
+      const rows = el("div", "bar-rows");
+      for (const m of MODES) {
+        const v = item.vals[m.key];
+        const row = el("div", "bar-row");
+        row.appendChild(el("span", "bar-label", m.label));
+
+        const track = el("div", "bar-track");
+        const fill = el("div", "bar-fill");
+        fill.style.width = ((v / 6) * 100).toFixed(1) + "%";
+        fill.style.background = m.color;
+        track.appendChild(fill);
+        row.appendChild(track);
+
+        row.appendChild(el("span", "bar-val", v + "/6"));
+        rows.appendChild(row);
+      }
+      card.appendChild(rows);
+      grid.appendChild(card);
+    }
+  }
+
+  function renderTime() {
+    const maxSec = 65;
+    const grid = document.getElementById("time-grid");
+    for (const item of TIME_BY_MODEL) {
+      const card = el("div", "model-card");
+      card.appendChild(el("h3", "model-name", item.model));
+      const rows = el("div", "bar-rows");
+      for (const m of MODES) {
+        const pair = item.vals[m.key];
+        const avg = pair[0];
+        const med = pair[1];
+
+        const row = el("div", "stacked-row");
+        const meta = el("div", "stacked-meta");
+        meta.appendChild(el("span", "bar-label", m.label));
+        meta.appendChild(
+          el("span", "bar-val", "平均 " + avg.toFixed(1) + "s / 中央値 " + med.toFixed(1) + "s")
+        );
+        row.appendChild(meta);
+
+        const track = el("div", "bar-track");
+        const fill = el("div", "bar-fill");
+        fill.style.width = Math.min(100, (avg / maxSec) * 100).toFixed(1) + "%";
+        fill.style.background = m.color;
+        track.appendChild(fill);
+
+        const tick = el("div", "median-tick");
+        tick.style.left = Math.min(100, (med / maxSec) * 100).toFixed(1) + "%";
+        track.appendChild(tick);
+
+        row.appendChild(track);
+        rows.appendChild(row);
+      }
+      card.appendChild(rows);
+      grid.appendChild(card);
+    }
+  }
+
+  function renderScale() {
+    const grid = document.getElementById("scale-grid");
+    for (const panel of SCALE_PANELS) {
+      const card = el("div", "scale-card");
+      const head = el("div", "scale-head");
+      head.appendChild(el("h3", "scale-title", panel.title));
+      head.appendChild(el("span", "scale-highlight", panel.badge));
+      card.appendChild(head);
+
+      const rows = el("div", "bar-rows");
+      for (const r of panel.rows) {
+        const m = modeByKey(r.key);
+        const row = el("div", "stacked-row");
+        const meta = el("div", "stacked-meta");
+        meta.appendChild(el("span", "bar-label", m.label));
+        meta.appendChild(
+          el(
+            "span",
+            "bar-val",
+            "平均 " + r.avg.toLocaleString("en-US") + " / 中央値 " + r.med.toLocaleString("en-US")
+          )
+        );
+        row.appendChild(meta);
+
+        const track = el("div", "bar-track");
+        const fill = el("div", "bar-fill");
+        fill.style.width = Math.min(100, (r.avg / panel.max) * 100).toFixed(1) + "%";
+        fill.style.background = m.color;
+        track.appendChild(fill);
+
+        const tick = el("div", "median-tick");
+        tick.style.left = Math.min(100, (r.med / panel.max) * 100).toFixed(1) + "%";
+        track.appendChild(tick);
+
+        row.appendChild(track);
+        rows.appendChild(row);
+      }
+      card.appendChild(rows);
+      grid.appendChild(card);
+    }
+  }
+
+  renderKpis();
+  renderPass();
+  renderTime();
+  renderScale();
+</script>
+</body>
+</html>

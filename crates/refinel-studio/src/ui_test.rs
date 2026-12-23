@@ -22,6 +22,10 @@ pub enum TestStep {
         name: String,
         value: RuntimeValue,
     },
+    SelectScreen {
+        screen: String,
+    },
+    NavigateBack,
     InvokeAction {
         name: String,
         times: usize,
@@ -83,6 +87,8 @@ pub enum TestStep {
         motion_animate: Option<Option<String>>,
         motion_keyframes: Option<String>,
         motion_easing: Option<String>,
+        screen: Option<String>,
+        can_go_back: Option<bool>,
     },
     AssertNodeSize {
         node_id: String,
@@ -106,6 +112,19 @@ pub enum TestStep {
     },
     SelectStyle {
         style: String,
+    },
+    SelectNodeState {
+        state: Option<String>,
+    },
+    ToggleStateMenu {
+        open: bool,
+    },
+    ToggleStatePropMenu {
+        open: bool,
+    },
+    TogglePropStateOverride {
+        prop: String,
+        enabled: bool,
     },
     SelectCategory {
         category: String,
@@ -182,6 +201,24 @@ pub enum TestStep {
     },
     SetAiSettingsOpen {
         open: bool,
+    },
+    OpenComponentTab {
+        name: String,
+    },
+    OpenScreenTab {
+        name: String,
+    },
+    SwitchTab {
+        index: usize,
+    },
+    CloseTab {
+        index: usize,
+    },
+    ToggleWorkspacePicker {
+        open: bool,
+    },
+    CreateComponent {
+        name: String,
     },
     SetInputText {
         target: String,
@@ -598,7 +635,20 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .get("motion_easing")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
+                screen: item
+                    .get("screen")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                can_go_back: item.get("can_go_back").and_then(Value::as_bool),
             },
+            "select_screen" => TestStep::SelectScreen {
+                screen: item
+                    .get("screen")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "select_screen missing 'screen'".to_string())?
+                    .to_string(),
+            },
+            "navigate_back" => TestStep::NavigateBack,
             "assert_node_size" => TestStep::AssertNodeSize {
                 node_id: item
                     .get("node_id")
@@ -650,6 +700,27 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
+            },
+            "select_node_state" => TestStep::SelectNodeState {
+                state: item
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("base"))
+                    .map(String::from),
+            },
+            "toggle_state_menu" => TestStep::ToggleStateMenu {
+                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "toggle_state_prop_menu" => TestStep::ToggleStatePropMenu {
+                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "toggle_prop_state_override" => TestStep::TogglePropStateOverride {
+                prop: item
+                    .get("prop")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             },
             "select_category" => TestStep::SelectCategory {
                 category: item
@@ -764,6 +835,36 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     as usize,
             },
             "add_motion_keyframe" => TestStep::MotionAddKeyframe,
+            "open_component_tab" => TestStep::OpenComponentTab {
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "open_component_tab missing 'name'".to_string())?
+                    .to_string(),
+            },
+            "open_screen_tab" => TestStep::OpenScreenTab {
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "open_screen_tab missing 'name'".to_string())?
+                    .to_string(),
+            },
+            "switch_tab" => TestStep::SwitchTab {
+                index: item.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
+            },
+            "close_tab" => TestStep::CloseTab {
+                index: item.get("index").and_then(Value::as_u64).unwrap_or(1) as usize,
+            },
+            "toggle_workspace_picker" => TestStep::ToggleWorkspacePicker {
+                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "create_component" => TestStep::CreateComponent {
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "create_component missing 'name'".to_string())?
+                    .to_string(),
+            },
             "remove_motion_keyframe" => TestStep::MotionRemoveKeyframe,
             "convert_motion_to_custom" => TestStep::MotionConvertCustom,
             "set_motion_curve" => TestStep::MotionSetCurve {

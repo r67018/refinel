@@ -6,6 +6,84 @@ use crate::widgets::{self, SegmentStyle};
 use gpui::{AnyElement, FontWeight, MouseButton, Window, div, prelude::*, px};
 use std::rc::Rc;
 
+pub struct ScreenSwitcherCallbacks {
+    pub on_select_screen: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_navigate_back: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+}
+
+/// Renders the floating screen switcher pill when an app defines multiple screens.
+/// Follows the zero-border soft-surface HUD design language.
+pub fn render_screen_switcher(
+    client: &StudioClientState,
+    theme: &ResolvedTheme,
+    available_width: f32,
+    callbacks: &ScreenSwitcherCallbacks,
+) -> Option<AnyElement> {
+    if client.is_comparing_variants() {
+        return None;
+    }
+    let snap = client.snapshot.as_ref()?;
+    if snap.screens.len() <= 1 {
+        return None;
+    }
+
+    let compact = available_width < 420.0;
+    let item_gap = if compact { 4.0 } else { 6.0 };
+    let pad_x = if compact { 7.0 } else { 9.0 };
+    let pad_y = if compact { 5.0 } else { 6.0 };
+    let btn_h = if compact { 23.0 } else { 25.0 };
+    let btn_font = if compact { 11.0 } else { 11.5 };
+    let icon_btn_size = if compact { 22.0 } else { 24.0 };
+
+    let mut pill = div()
+        .id("refinel_screen_switcher")
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(item_gap))
+        .px(px(pad_x))
+        .py(px(pad_y))
+        .rounded(px(18.0))
+        .bg(theme.hud_surface)
+        .shadow(theme.hud_shadows())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+    if snap.can_go_back {
+        let on_back = Rc::clone(&callbacks.on_navigate_back);
+        pill = pill.child(widgets::icon_circle_button(
+            "hud_screen_back",
+            Icon::ArrowLeft,
+            icon_btn_size,
+            false,
+            true,
+            theme,
+            move |window, cx| on_back(window, cx),
+        ));
+    }
+
+    for (idx, screen_name) in snap.screens.iter().enumerate() {
+        let is_active = *screen_name == snap.screen;
+        let on_select = Rc::clone(&callbacks.on_select_screen);
+        let target_name = screen_name.clone();
+        pill = pill.child(widgets::pill_button(
+            format!("hud_screen_tab_{idx}"),
+            screen_name.clone(),
+            None,
+            is_active,
+            true,
+            true,
+            None,
+            btn_h,
+            btn_font,
+            theme,
+            move |window, cx| on_select(target_name.clone(), window, cx),
+        ));
+    }
+
+    Some(pill.into_any_element())
+}
+
 pub struct HudCallbacks {
     pub on_set_edit_mode: Rc<dyn Fn(bool, &mut Window, &mut gpui::App)>,
     pub on_dismiss_comparison: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
@@ -13,6 +91,7 @@ pub struct HudCallbacks {
     pub on_redo: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_cycle_theme: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_mock: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_toggle_workspace_picker: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_edit_panel: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
@@ -22,6 +101,7 @@ pub fn render_floating_hud(
     theme: &ResolvedTheme,
     motion: &mut MotionStore,
     available_width: f32,
+    workspace_picker_open: bool,
     callbacks: &HudCallbacks,
 ) -> AnyElement {
     let is_comparing = client.is_comparing_variants();
@@ -179,6 +259,17 @@ pub fn render_floating_hud(
         true,
         theme,
         move |window, cx| on_mock(window, cx),
+    ));
+
+    let on_workspace_picker = Rc::clone(&callbacks.on_toggle_workspace_picker);
+    pill = pill.child(widgets::icon_circle_button(
+        "hud_workspace_picker",
+        Icon::Columns,
+        icon_btn_size,
+        workspace_picker_open,
+        !is_comparing,
+        theme,
+        move |window, cx| on_workspace_picker(window, cx),
     ));
 
     // Edit panel toggle: opens the docked `要素 / スタイル / テーマ` editor even without a selection.
