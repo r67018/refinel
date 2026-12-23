@@ -272,14 +272,25 @@ impl StudioView {
             preview_theme.is_dark,
         );
         for spec in insp_specs {
+            let is_tok_name = spec.key.starts_with("tok_name:");
             let style = TextInputStyle {
                 font_family: if spec.monospace {
                     self.fonts.mono()
                 } else {
                     ui_font_family()
                 },
-                font_weight: FontWeight::NORMAL,
-                font_size: if spec.monospace { 11.5 } else { 12.0 },
+                font_weight: if is_tok_name {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                },
+                font_size: if spec.monospace {
+                    11.5
+                } else if is_tok_name {
+                    12.5
+                } else {
+                    12.0
+                },
                 text_color: theme.text_primary,
                 placeholder_color: theme.text_tertiary,
                 selection_bg: theme.accent.opacity(0.28),
@@ -290,7 +301,7 @@ impl StudioView {
                     2.0
                 } else if spec.key.starts_with("font_custom:") {
                     6.0
-                } else if spec.key.starts_with("icon_search:") {
+                } else if spec.key.starts_with("icon_search:") || is_tok_name {
                     0.0
                 } else {
                     9.0
