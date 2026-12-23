@@ -382,6 +382,25 @@ pub struct ComponentSummary {
     pub file: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<ComponentParamSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used_in_screens: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub searchable_texts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScreenSummary {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_heading: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub searchable_texts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub navigates_to: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub navigated_from: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used_components: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -397,6 +416,8 @@ pub struct TokensSnapshot {
     pub project_root: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub screens: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screen_summaries: Vec<ScreenSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<ComponentSummary>,
     #[serde(default)]
@@ -435,6 +456,7 @@ impl TokensSnapshot {
             assets: Vec::new(),
             project_root: None,
             screens: Vec::new(),
+            screen_summaries: Vec::new(),
             components: Vec::new(),
             usage_counts: BTreeMap::new(),
         }
@@ -469,25 +491,305 @@ impl TokensSnapshot {
     pub fn from_app(app: &App, root: &ViewNode) -> Self {
         let mut snap = Self::from_app_for_view(&app.tokens, &app.styles, &app.assets, root);
         snap.screens = app.screens.iter().map(|s| s.name.clone()).collect();
+        let (screen_summaries, comp_usage_by_name) = compute_screen_and_component_metadata(app);
+        snap.screen_summaries = screen_summaries;
         snap.components = app
             .components
             .iter()
-            .map(|c| ComponentSummary {
-                name: c.name.clone(),
-                file: String::new(),
-                params: c
-                    .params
-                    .iter()
-                    .map(|p| ComponentParamSummary {
-                        name: p.name.clone(),
-                        kind: crate::component::component_param_kind_label(&p.kind),
-                        default_preview: crate::component::component_param_default_preview(p),
-                    })
-                    .collect(),
+            .map(|c| {
+                let mut searchable_texts = Vec::new();
+                collect_node_searchable_texts(&c.view, &mut searchable_texts, false);
+                ComponentSummary {
+                    name: c.name.clone(),
+                    file: String::new(),
+                    params: c
+                        .params
+                        .iter()
+                        .map(|p| ComponentParamSummary {
+                            name: p.name.clone(),
+                            kind: crate::component::component_param_kind_label(&p.kind),
+                            default_preview: crate::component::component_param_default_preview(p),
+                        })
+                        .collect(),
+                    used_in_screens: comp_usage_by_name
+                        .get(c.name.as_str())
+                        .cloned()
+                        .unwrap_or_default(),
+                    searchable_texts,
+                }
             })
             .collect();
         snap
     }
+}
+
+fn push_unique_capped(list: &mut Vec<String>, value: &str, cap: usize) {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || list.len() >= cap {
+        return;
+    }
+    if !list.iter().any(|existing| existing == trimmed) {
+        list.push(trimmed.to_string());
+    }
+}
+
+fn collect_expr_static_strings(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Str(s, _) => push_unique_capped(out, s, 64),
+        Expr::StrConcat { args, .. } | Expr::ListLiteral { items: args, .. } => {
+            for arg in args {
+                collect_expr_static_strings(arg, out);
+            }
+        }
+        Expr::If {
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_expr_static_strings(then_expr, out);
+            collect_expr_static_strings(else_expr, out);
+        }
+        Expr::Match { arms, .. } => {
+            for arm in arms {
+                collect_expr_static_strings(&arm.body, out);
+            }
+        }
+        Expr::Let { body, .. } => collect_expr_static_strings(body, out),
+        _ => {}
+    }
+}
+
+fn collect_node_searchable_texts(
+    node: &ViewNode,
+    out: &mut Vec<String>,
+    skip_expanded_component_body: bool,
+) {
+    if let Some(instance) = node.instance.as_deref() {
+        for arg in &instance.args {
+            if !arg.explicit {
+                continue;
+            }
+            match &arg.value {
+                PropValue::Literal(LiteralValue::Str(s)) => push_unique_capped(out, s, 64),
+                PropValue::Expr { expr, .. } => collect_expr_static_strings(expr, out),
+                _ => {}
+            }
+        }
+        for child in &instance.slot_children {
+            collect_node_searchable_texts(child, out, skip_expanded_component_body);
+        }
+        if skip_expanded_component_body {
+            return;
+        }
+    }
+
+    for prop in &node.props {
+        if !matches!(prop.name.as_str(), "value" | "label" | "placeholder") {
+            continue;
+        }
+        match &prop.value {
+            PropValue::Literal(LiteralValue::Str(s)) => push_unique_capped(out, s, 64),
+            PropValue::Expr { expr, .. } => collect_expr_static_strings(expr, out),
+            _ => {}
+        }
+    }
+    for child in &node.children {
+        collect_node_searchable_texts(child, out, skip_expanded_component_body);
+    }
+}
+
+fn extract_screen_primary_heading(root: &ViewNode) -> Option<String> {
+    fn visit(node: &ViewNode, best: &mut Option<(f64, String)>) {
+        if node.instance.is_some() {
+            if let Some(instance) = node.instance.as_deref() {
+                for child in &instance.slot_children {
+                    visit(child, best);
+                }
+            }
+            return;
+        }
+        if node.component.is_some() {
+            return;
+        }
+        if node.kind == ViewKind::Text
+            && let Some(val_prop) = node.prop("value")
+            && let PropValue::Literal(LiteralValue::Str(raw)) = &val_prop.value
+        {
+            let trimmed = raw.trim();
+            if trimmed.chars().count() >= 2 && trimmed.chars().count() <= 48 {
+                let size = match node.prop("size").map(|p| &p.value) {
+                    Some(PropValue::Literal(LiteralValue::Int(i))) => *i as f64,
+                    Some(PropValue::Literal(LiteralValue::Float(f))) => *f,
+                    _ => 14.0,
+                };
+                let is_bold = matches!(
+                    node.prop("weight").map(|p| &p.value),
+                    Some(PropValue::Literal(LiteralValue::Keyword(k)))
+                        if matches!(k.trim_start_matches(':'), "semibold" | "bold" | "heavy" | "black")
+                );
+                let score = size + if is_bold { 2.0 } else { 0.0 };
+                let replace = match best {
+                    None => true,
+                    Some((best_score, _)) => score > *best_score,
+                };
+                if replace {
+                    *best = Some((score, trimmed.to_string()));
+                }
+            }
+        }
+        for child in &node.children {
+            visit(child, best);
+        }
+    }
+    let mut best = None;
+    visit(root, &mut best);
+    best.map(|(_, text)| text)
+}
+
+fn collect_stmt_nav_targets(stmt: &Stmt, out: &mut Vec<String>) {
+    match stmt {
+        Stmt::Navigate { screen, .. } | Stmt::Replace { screen, .. } => {
+            if !out.iter().any(|s| s == screen) {
+                out.push(screen.clone());
+            }
+        }
+        Stmt::Do { stmts, .. } => {
+            for s in stmts {
+                collect_stmt_nav_targets(s, out);
+            }
+        }
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_stmt_nav_targets(then_branch, out);
+            if let Some(eb) = else_branch {
+                collect_stmt_nav_targets(eb, out);
+            }
+        }
+        Stmt::Let { body, .. } => collect_stmt_nav_targets(body, out),
+        Stmt::Match { arms, .. } => {
+            for arm in arms {
+                collect_stmt_nav_targets(&arm.body, out);
+            }
+        }
+        Stmt::Set { .. } | Stmt::Await { .. } | Stmt::Animate { .. } | Stmt::Back { .. } | Stmt::Expr(_) => {}
+    }
+}
+
+fn collect_view_called_actions_and_components(
+    node: &ViewNode,
+    called_actions: &mut Vec<String>,
+    used_components: &mut Vec<String>,
+) {
+    if let Some(instance) = node.instance.as_deref()
+        && !used_components.iter().any(|c| c == &instance.component)
+    {
+        used_components.push(instance.component.clone());
+    }
+    for prop in node
+        .props
+        .iter()
+        .chain(node.states.iter().flat_map(|s| s.props.iter()))
+    {
+        if let PropValue::ActionCall { name, .. } = &prop.value
+            && !called_actions.iter().any(|a| a == name)
+        {
+            called_actions.push(name.clone());
+        }
+    }
+    for child in &node.children {
+        collect_view_called_actions_and_components(child, called_actions, used_components);
+    }
+}
+
+fn compute_screen_and_component_metadata(
+    app: &App,
+) -> (Vec<ScreenSummary>, HashMap<String, Vec<String>>) {
+    let screen_order: Vec<&str> = app.screens.iter().map(|s| s.name.as_str()).collect();
+    let app_action_targets: HashMap<&str, Vec<String>> = app
+        .actions
+        .iter()
+        .map(|a| {
+            let mut targets = Vec::new();
+            collect_stmt_nav_targets(&a.body, &mut targets);
+            (a.name.as_str(), targets)
+        })
+        .collect();
+
+    let mut comp_usage: HashMap<String, Vec<String>> = HashMap::new();
+    let mut raw_nav_to: Vec<(String, Vec<String>)> = Vec::with_capacity(app.screens.len());
+    let mut summaries: Vec<ScreenSummary> = Vec::with_capacity(app.screens.len());
+
+    for screen in &app.screens {
+        let mut called_actions = Vec::new();
+        let mut used_components = Vec::new();
+        collect_view_called_actions_and_components(
+            &screen.view,
+            &mut called_actions,
+            &mut used_components,
+        );
+        for tick in &screen.ticks {
+            if !called_actions.iter().any(|a| a == &tick.action) {
+                called_actions.push(tick.action.clone());
+            }
+        }
+        for comp_name in &used_components {
+            let entry = comp_usage.entry(comp_name.clone()).or_default();
+            if !entry.iter().any(|s| s == &screen.name) {
+                entry.push(screen.name.clone());
+            }
+        }
+
+        let mut nav_to = Vec::new();
+        for action in &screen.actions {
+            collect_stmt_nav_targets(&action.body, &mut nav_to);
+        }
+        for action_name in &called_actions {
+            if let Some(targets) = app_action_targets.get(action_name.as_str()) {
+                for target in targets {
+                    if !nav_to.iter().any(|t| t == target) {
+                        nav_to.push(target.clone());
+                    }
+                }
+            }
+        }
+        nav_to.retain(|t| t != &screen.name && screen_order.contains(&t.as_str()));
+        nav_to.sort_by_key(|t| {
+            screen_order
+                .iter()
+                .position(|name| *name == t.as_str())
+                .unwrap_or(usize::MAX)
+        });
+
+        let primary_heading = extract_screen_primary_heading(&screen.view);
+        let mut searchable_texts = Vec::new();
+        collect_node_searchable_texts(&screen.view, &mut searchable_texts, true);
+
+        raw_nav_to.push((screen.name.clone(), nav_to.clone()));
+        summaries.push(ScreenSummary {
+            name: screen.name.clone(),
+            primary_heading,
+            searchable_texts,
+            navigates_to: nav_to,
+            navigated_from: Vec::new(),
+            used_components,
+        });
+    }
+
+    for summary in &mut summaries {
+        for (source_screen, targets) in &raw_nav_to {
+            if source_screen != &summary.name
+                && targets.iter().any(|t| t == &summary.name)
+                && !summary.navigated_from.iter().any(|s| s == source_screen)
+            {
+                summary.navigated_from.push(source_screen.clone());
+            }
+        }
+    }
+
+    (summaries, comp_usage)
 }
 
 pub fn compute_token_usage_counts(root: &ViewNode) -> BTreeMap<String, usize> {
@@ -977,6 +1279,7 @@ pub struct Runtime {
     app: App,
     shared_state: BTreeMap<String, RuntimeValue>,
     screen_stack: Vec<ScreenInstance>,
+    last_screen_params: HashMap<String, BTreeMap<String, RuntimeValue>>,
     state: BTreeMap<String, RuntimeValue>,
     tokens: TokensSnapshot,
     tree: RenderNode,
@@ -1008,6 +1311,7 @@ impl Runtime {
             app,
             shared_state,
             screen_stack,
+            last_screen_params: HashMap::new(),
             state,
             tokens,
             tree,
@@ -1016,6 +1320,67 @@ impl Runtime {
         };
         runtime.sync_tick_states();
         Ok(runtime)
+    }
+
+    fn resolve_screen_params(&self, screen: &Screen) -> BTreeMap<String, RuntimeValue> {
+        let cached = self.last_screen_params.get(&screen.name);
+        let mut out = BTreeMap::new();
+        for param in &screen.params {
+            let val = cached
+                .and_then(|map| map.get(&param.name))
+                .cloned()
+                .and_then(|v| v.coerce_to(&param.ty, &self.app).ok())
+                .unwrap_or_else(|| default_value_for_type(&self.app, &param.ty, 0));
+            out.insert(param.name.clone(), val);
+        }
+        out
+    }
+
+    /// Renders a non-destructive preview snapshot of any declared screen without mutating
+    /// `screen_stack`, `local_state`, `shared_state`, or `revision`.
+    pub fn preview_screen(&self, screen_name: &str) -> Result<RuntimeSnapshot, RuntimeError> {
+        let target_screen = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == screen_name)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(screen_name.to_string()))?;
+
+        let preview_state = if let Some(existing) = self
+            .screen_stack
+            .iter()
+            .rev()
+            .find(|inst| inst.screen_name == target_screen.name)
+        {
+            combine_state(&self.shared_state, &existing.params, &existing.local_state)
+        } else {
+            let params = self.resolve_screen_params(target_screen);
+            let local_state =
+                init_screen_state(&self.app, target_screen, &self.shared_state, &params)?;
+            combine_state(&self.shared_state, &params, &local_state)
+        };
+
+        let tokens = TokensSnapshot::from_app(&self.app, &target_screen.view);
+        let tree = render_view(&self.app, target_screen, &preview_state)?;
+
+        Ok(RuntimeSnapshot {
+            app_name: self.app.name.clone(),
+            screen: target_screen.name.clone(),
+            screens: self.screens(),
+            can_go_back: self.can_go_back(),
+            tokens,
+            capabilities: self
+                .app
+                .capabilities
+                .iter()
+                .map(|c| c.name.clone())
+                .collect(),
+            state: preview_state,
+            shared_state: self.shared_state.clone(),
+            tree,
+            revision: self.revision,
+            component_prop_links: component_prop_links_for(&self.app, &target_screen.name),
+        })
     }
 
     pub fn app(&self) -> &App {
@@ -1145,7 +1510,7 @@ impl Runtime {
         {
             self.screen_stack.truncate(pos + 1);
         } else {
-            let params = default_screen_params(&self.app, &target_screen);
+            let params = self.resolve_screen_params(&target_screen);
             let local_state =
                 init_screen_state(&self.app, &target_screen, &self.shared_state, &params)?;
             self.screen_stack = vec![ScreenInstance {
@@ -1340,11 +1705,31 @@ impl Runtime {
             None
         };
 
+        let mut new_last_params: HashMap<String, BTreeMap<String, RuntimeValue>> = HashMap::new();
+        for screen in &new_app.screens {
+            if let Some(prev_params) = self.last_screen_params.get(&screen.name) {
+                let mut coerced = BTreeMap::new();
+                for param in &screen.params {
+                    if let Some(val) = prev_params
+                        .get(&param.name)
+                        .cloned()
+                        .and_then(|v| v.coerce_to(&param.ty, &new_app).ok())
+                    {
+                        coerced.insert(param.name.clone(), val);
+                    }
+                }
+                if !coerced.is_empty() {
+                    new_last_params.insert(screen.name.clone(), coerced);
+                }
+            }
+        }
+
         self.revision += 1;
         let next_tick_count = screen.ticks.len();
         self.app = new_app;
         self.shared_state = new_shared;
         self.screen_stack = new_stack;
+        self.last_screen_params = new_last_params;
         self.state = new_state;
         self.tokens = new_tokens;
         self.tree = new_tree;
@@ -1499,6 +1884,10 @@ impl Runtime {
                         .ok_or_else(|| RuntimeError::ScreenNotFound(screen.clone()))?
                         .clone();
                     let params = bind_screen_params(&self.app, &target, &args)?;
+                    if !params.is_empty() {
+                        self.last_screen_params
+                            .insert(target.name.clone(), params.clone());
+                    }
                     let local_state =
                         init_screen_state(&self.app, &target, &self.shared_state, &params)?;
                     if self.screen_stack.len() >= MAX_NAVIGATION_STACK_DEPTH {
@@ -1520,6 +1909,10 @@ impl Runtime {
                         .ok_or_else(|| RuntimeError::ScreenNotFound(screen.clone()))?
                         .clone();
                     let params = bind_screen_params(&self.app, &target, &args)?;
+                    if !params.is_empty() {
+                        self.last_screen_params
+                            .insert(target.name.clone(), params.clone());
+                    }
                     let local_state =
                         init_screen_state(&self.app, &target, &self.shared_state, &params)?;
                     let inst = ScreenInstance {
@@ -1557,12 +1950,7 @@ impl Runtime {
         let next_can_go_back = self.can_go_back();
 
         let (tokens_changed, new_tokens) = if navigated {
-            let computed = TokensSnapshot::from_app_for_view(
-                &self.app.tokens,
-                &self.app.styles,
-                &self.app.assets,
-                &active_screen.view,
-            );
+            let computed = TokensSnapshot::from_app(&self.app, &active_screen.view);
             let changed = computed != self.tokens;
             (changed, Some(computed))
         } else {

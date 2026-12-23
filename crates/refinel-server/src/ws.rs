@@ -170,6 +170,10 @@ enum WorkItem {
         target: crate::protocol::EditTarget,
         component_params: std::collections::BTreeMap<String, RuntimeValue>,
     },
+    PreviewTarget {
+        target: crate::protocol::EditTarget,
+        component_params: std::collections::BTreeMap<String, RuntimeValue>,
+    },
     CreateComponent {
         name: String,
     },
@@ -376,6 +380,28 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                                 can_undo,
                                 can_redo,
                             },
+                        );
+                    }
+                    Err(err) => {
+                        send_direct(
+                            &worker_direct_tx,
+                            &ServerMessage::Error {
+                                message: err.to_string(),
+                            },
+                        );
+                    }
+                },
+                WorkItem::PreviewTarget {
+                    target,
+                    component_params,
+                } => match worker_session
+                    .preview_target_snapshot(&target, &component_params)
+                    .await
+                {
+                    Ok(snapshot) => {
+                        send_direct(
+                            &worker_direct_tx,
+                            &ServerMessage::TargetPreview { target, snapshot },
                         );
                     }
                     Err(err) => {
@@ -674,6 +700,15 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                     component_params,
                 }) => {
                     let _ = work_tx.send(WorkItem::SetEditTarget {
+                        target,
+                        component_params,
+                    });
+                }
+                Ok(ClientMessage::PreviewTarget {
+                    target,
+                    component_params,
+                }) => {
+                    let _ = work_tx.send(WorkItem::PreviewTarget {
                         target,
                         component_params,
                     });

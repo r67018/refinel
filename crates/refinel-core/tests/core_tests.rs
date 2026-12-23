@@ -7134,11 +7134,17 @@ async fn navigation_shared_state_and_typed_screen_params_end_to_end() {
     assert!(!rt.can_go_back());
     assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(11)));
 
-    // Direct screen switching to parameterized screen produces valid typed defaults while keeping shared state.
+    // Direct screen switching to a previously visited parameterized screen restores the
+    // remembered real parameter value while keeping shared state.
     let sel_diff = rt.select_screen("Detail").expect("select Detail");
     assert_eq!(sel_diff.screen.as_deref(), Some("Detail"));
-    assert_eq!(rt.state().get("note-id"), Some(&RuntimeValue::Int(0)));
+    assert_eq!(rt.state().get("note-id"), Some(&RuntimeValue::Int(42)));
     assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(11)));
+
+    // An unvisited parameterized screen falls back cleanly to typed defaults.
+    let mut fresh_rt = Runtime::new(parse_app(source).expect("parse")).expect("fresh runtime");
+    fresh_rt.select_screen("Detail").expect("select unvisited Detail");
+    assert_eq!(fresh_rt.state().get("note-id"), Some(&RuntimeValue::Int(0)));
 
     // Screen-scoped node IDs: unscoped "header" is ambiguous across Home/Detail/Settings,
     // while "Detail::header" or passing default screen edits only Detail's node.

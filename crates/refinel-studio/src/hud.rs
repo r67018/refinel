@@ -1,107 +1,110 @@
 use crate::backend::{ConnectionState, InspectorPresentation, RightDockTab, StudioClientState};
-use crate::icons::Icon;
+use crate::icons::{Icon, catalog_icon};
 use crate::motion::{MotionStore, SpringSpec};
 use crate::theme::ResolvedTheme;
-use crate::widgets::{self, SegmentStyle};
+use crate::widgets;
 use gpui::{AnyElement, FontWeight, MouseButton, Window, div, prelude::*, px};
+use refinel_server::EditTarget;
 use std::rc::Rc;
 
-pub struct ScreenSwitcherCallbacks {
-    pub on_select_screen: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
-    pub on_navigate_back: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
-}
-
-/// Renders the floating screen switcher pill when an app defines multiple screens.
-/// Follows the zero-border soft-surface HUD design language.
-pub fn render_screen_switcher(
+/// Renders a compact floating back button at top-left during Operate mode when the
+/// runtime navigation stack can go back.
+pub fn render_back_button_pill(
     client: &StudioClientState,
     theme: &ResolvedTheme,
-    available_width: f32,
-    callbacks: &ScreenSwitcherCallbacks,
+    on_navigate_back: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 ) -> Option<AnyElement> {
-    if client.is_comparing_variants() {
+    if client.is_comparing_variants()
+        || client.is_edit_mode()
+        || client.is_component_tab_active()
+        || client.is_hover_preview_active()
+    {
         return None;
     }
     let snap = client.snapshot.as_ref()?;
-    if snap.screens.len() <= 1 {
+    if !snap.can_go_back {
         return None;
     }
 
-    let compact = available_width < 420.0;
-    let item_gap = if compact { 4.0 } else { 6.0 };
-    let pad_x = if compact { 7.0 } else { 9.0 };
-    let pad_y = if compact { 5.0 } else { 6.0 };
-    let btn_h = if compact { 23.0 } else { 25.0 };
-    let btn_font = if compact { 11.0 } else { 11.5 };
-    let icon_btn_size = if compact { 22.0 } else { 24.0 };
+    Some(
+        div()
+            .id("refinel_back_pill")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded_full()
+            .bg(theme.hud_surface)
+            .shadow(theme.hud_shadows())
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.control_hover))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_navigate_back(window, cx);
+            })
+            .child(crate::icons::lucide_icon(
+                Icon::ArrowLeft,
+                13.0,
+                theme.text_primary,
+            ))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .child("戻る"),
+            )
+            .into_any_element(),
+    )
+}
 
-    let mut pill = div()
-        .id("refinel_screen_switcher")
+/// Renders a subtle non-intrusive badge while a hover preview is temporarily displayed on the canvas.
+pub fn render_hover_preview_badge(target: &EditTarget, theme: &ResolvedTheme) -> AnyElement {
+    let icon_name = if target.is_component() {
+        "component"
+    } else {
+        "smartphone"
+    };
+    div()
+        .id("refinel_hover_preview_badge")
         .flex()
         .flex_row()
-        .flex_wrap()
         .items_center()
-        .gap(px(item_gap))
-        .px(px(pad_x))
-        .py(px(pad_y))
-        .rounded(px(18.0))
+        .gap(px(6.0))
+        .px(px(10.0))
+        .py(px(5.5))
+        .rounded_full()
         .bg(theme.hud_surface)
         .shadow(theme.hud_shadows())
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-    if snap.can_go_back {
-        let on_back = Rc::clone(&callbacks.on_navigate_back);
-        pill = pill.child(widgets::icon_circle_button(
-            "hud_screen_back",
-            Icon::ArrowLeft,
-            icon_btn_size,
-            false,
-            true,
-            theme,
-            move |window, cx| on_back(window, cx),
-        ));
-    }
-
-    for (idx, screen_name) in snap.screens.iter().enumerate() {
-        let is_active = *screen_name == snap.screen;
-        let on_select = Rc::clone(&callbacks.on_select_screen);
-        let target_name = screen_name.clone();
-        pill = pill.child(widgets::pill_button(
-            format!("hud_screen_tab_{idx}"),
-            screen_name.clone(),
-            None,
-            is_active,
-            true,
-            true,
-            None,
-            btn_h,
-            btn_font,
-            theme,
-            move |window, cx| on_select(target_name.clone(), window, cx),
-        ));
-    }
-
-    Some(pill.into_any_element())
+        .child(catalog_icon(icon_name, 12.0, theme.accent))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_primary)
+                .child(format!("プレビュー · {}", target.name())),
+        )
+        .into_any_element()
 }
 
 pub struct HudCallbacks {
-    pub on_set_edit_mode: Rc<dyn Fn(bool, &mut Window, &mut gpui::App)>,
     pub on_dismiss_comparison: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_undo: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_redo: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_cycle_theme: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_mock: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
-    pub on_toggle_workspace_picker: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_edit_panel: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
-/// Renders the floating translucent corner HUD pill (ZERO borders, soft multi-layer shadow).
+/// Renders the streamlined floating translucent corner HUD pill (ZERO borders, soft multi-layer shadow).
+/// Mode switching and screen/component drawers live in the left 4-icon tool rail.
 pub fn render_floating_hud(
     client: &StudioClientState,
     theme: &ResolvedTheme,
     motion: &mut MotionStore,
     available_width: f32,
-    workspace_picker_open: bool,
     callbacks: &HudCallbacks,
 ) -> AnyElement {
     let is_comparing = client.is_comparing_variants();
@@ -110,7 +113,6 @@ pub fn render_floating_hud(
     let pad_x = if compact { 7.0 } else { 10.0 };
     let pad_y = if compact { 5.0 } else { 6.0 };
     let icon_btn_size = if compact { 22.0 } else { 24.0 };
-    let mode_w = if compact { 78.0 } else { 96.0 };
     let mode_h = if compact { 23.0 } else { 25.0 };
     let mode_font = if compact { 11.0 } else { 11.5 };
 
@@ -157,23 +159,6 @@ pub fn render_floating_hud(
             move |window, cx| on_dismiss(window, cx),
         ));
     } else {
-        let mode_idx = usize::from(client.is_edit_mode());
-        let on_mode = Rc::clone(&callbacks.on_set_edit_mode);
-        pill = pill.child(widgets::segmented_control(
-            "hud_mode",
-            "hud_mode_seg",
-            &["操作", "編集"],
-            mode_idx,
-            mode_w,
-            mode_h,
-            mode_font,
-            true,
-            SegmentStyle::Accent,
-            theme,
-            motion,
-            move |idx, window, cx| on_mode(idx == 1, window, cx),
-        ));
-
         // Spring-animated Option/Alt momentary badge
         let opt_t = motion.animate(
             "hud_option_badge",
@@ -259,17 +244,6 @@ pub fn render_floating_hud(
         true,
         theme,
         move |window, cx| on_mock(window, cx),
-    ));
-
-    let on_workspace_picker = Rc::clone(&callbacks.on_toggle_workspace_picker);
-    pill = pill.child(widgets::icon_circle_button(
-        "hud_workspace_picker",
-        Icon::Columns,
-        icon_btn_size,
-        workspace_picker_open,
-        !is_comparing,
-        theme,
-        move |window, cx| on_workspace_picker(window, cx),
     ));
 
     // Edit panel toggle: opens the docked `要素 / スタイル / テーマ` editor even without a selection.

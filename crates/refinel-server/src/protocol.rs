@@ -88,6 +88,10 @@ pub enum ServerMessage {
         #[serde(default)]
         can_redo: bool,
     },
+    TargetPreview {
+        target: EditTarget,
+        snapshot: RuntimeSnapshot,
+    },
     Diff {
         diff: RenderDiff,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +184,11 @@ pub enum ClientMessage {
         ops: Vec<RewriteOp>,
     },
     SetEditTarget {
+        target: EditTarget,
+        #[serde(default)]
+        component_params: BTreeMap<String, RuntimeValue>,
+    },
+    PreviewTarget {
         target: EditTarget,
         #[serde(default)]
         component_params: BTreeMap<String, RuntimeValue>,

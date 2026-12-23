@@ -300,7 +300,9 @@ impl Render for StudioView {
         self.sync_text_inputs(&chrome_theme, &preview_theme, window, cx);
 
         let is_comparing = self.client.is_comparing_variants();
-        let inspector_visible = !is_comparing && self.client.selected_node_id.is_some();
+        let hover_previewing = !is_comparing && self.client.is_hover_preview_active();
+        let inspector_visible =
+            !is_comparing && !hover_previewing && self.client.selected_node_id.is_some();
         let popover_visible =
             inspector_visible && self.client.presentation == InspectorPresentation::Popover;
         let chat_docked = self.client.chat_is_docked();
@@ -314,19 +316,25 @@ impl Render for StudioView {
         let vp = window.viewport_size();
         let total_w = f32::from(vp.width).max(320.0);
         let total_h = f32::from(vp.height).max(240.0);
-        let layout = InsetWorkspaceLayout::compute(
-            total_w,
-            0.0,
-            if right_dock_visible {
-                if chat_docked {
-                    chat_panel::CHAT_PANEL_WIDTH
-                } else {
-                    RefinelPopoverLayout::DEFAULT_WIDTH
-                }
+        let requested_right_w = if right_dock_visible {
+            if chat_docked {
+                chat_panel::CHAT_PANEL_WIDTH
             } else {
-                0.0
-            },
-        );
+                RefinelPopoverLayout::DEFAULT_WIDTH
+            }
+        } else {
+            0.0
+        };
+        let left_rail_w = left_rail::LEFT_RAIL_WIDTH;
+        let drawer_open = !is_comparing && self.client.left_drawer != LeftDrawerKind::None;
+        let can_pin_drawer = (total_w - left_rail_w - requested_right_w)
+            >= left_drawer::LEFT_DRAWER_PIN_MIN_CANVAS_AND_DRAWER_WIDTH;
+        // On wide viewports, dock the drawer beside the canvas so hover previews are never occluded;
+        // on narrow viewports, float as an overlay and auto-close on selection.
+        let drawer_docked = drawer_open && can_pin_drawer;
+        let left_reserved_w =
+            left_rail_w + if drawer_docked { left_drawer::LEFT_DRAWER_WIDTH } else { 0.0 };
+        let layout = InsetWorkspaceLayout::compute(total_w, left_reserved_w, requested_right_w);
         let right_side_w = layout.right_width;
         let canvas_w = layout.canvas_width;
         let canvas_h = total_h;
@@ -363,7 +371,7 @@ impl Render for StudioView {
                 &self.canvas_text_inputs,
                 &comp_cbs,
             )
-        } else if let Some(ref snap) = self.client.snapshot {
+        } else if let Some(snap) = self.client.canvas_snapshot() {
             let vh_act = view_handle.clone();
             let vh_sel = view_handle.clone();
             let vh_edit = view_handle.clone();
@@ -554,28 +562,51 @@ impl Render for StudioView {
 
             let opts = CanvasRenderOptions {
                 scope_id: "main",
-                allow_editing: true,
-                apply_live_overrides: true,
+                allow_editing: !hover_previewing,
+                apply_live_overrides: !hover_previewing,
                 root_corner_radius: 0.0,
-                hovered_node_id: self.hovered_canvas_node.as_deref(),
-                hovered_spacing_handle: self.hovered_spacing_handle,
-                active_spacing_drag: active_spacing,
-                active_drop_preview: active_drop,
+                hovered_node_id: if hover_previewing {
+                    None
+                } else {
+                    self.hovered_canvas_node.as_deref()
+                },
+                hovered_spacing_handle: if hover_previewing {
+                    None
+                } else {
+                    self.hovered_spacing_handle
+                },
+                active_spacing_drag: if hover_previewing {
+                    None
+                } else {
+                    active_spacing
+                },
+                active_drop_preview: if hover_previewing { None } else { active_drop },
                 animation_now_ms: Some(self.animation_now_ms),
                 animation_starts: Some(&self.animation_node_starts),
-                inline_text_edit: self.inline_text_edit.as_ref().map(|edit| {
-                    canvas_view::InlineTextEditRender {
-                        node_id: edit.node_id.as_str(),
-                        input: &edit.input,
-                    }
-                }),
-                open_select_id: self.open_select_id.as_deref(),
-                open_date_picker: self
-                    .open_date_picker
-                    .as_ref()
-                    .map(|(id, y, m)| (id.as_str(), *y, *m)),
+                inline_text_edit: if hover_previewing {
+                    None
+                } else {
+                    self.inline_text_edit.as_ref().map(|edit| {
+                        canvas_view::InlineTextEditRender {
+                            node_id: edit.node_id.as_str(),
+                            input: &edit.input,
+                        }
+                    })
+                },
+                open_select_id: if hover_previewing {
+                    None
+                } else {
+                    self.open_select_id.as_deref()
+                },
+                open_date_picker: if hover_previewing {
+                    None
+                } else {
+                    self.open_date_picker
+                        .as_ref()
+                        .map(|(id, y, m)| (id.as_str(), *y, *m))
+                },
                 revealed_passwords: Some(&self.revealed_passwords),
-                is_component_preview: self.client.is_component_tab_active(),
+                is_component_preview: self.client.canvas_is_component_preview(),
             };
 
             canvas_view::render_canvas_tree(
@@ -609,23 +640,189 @@ impl Render for StudioView {
                 .into_any_element()
         };
 
-        // Floating HUD callbacks
-        let hud_cbs = HudCallbacks {
-            on_set_edit_mode: {
+        // Left 4-icon tool rail callbacks
+        let left_rail_cbs = LeftRailCallbacks {
+            on_select_operate: {
                 let vh = view_handle.clone();
-                Rc::new(move |enabled, window, cx| {
+                Rc::new(move |window, cx| {
                     vh.update(cx, |this, cx| {
-                        window.focus(&this.focus_handle);
-                        this.client.is_pinned_edit_mode = enabled;
-                        this.sync_option_modifier(window, cx);
-                        if !this.client.is_edit_mode() {
-                            this.hovered_canvas_node = None;
-                            this.hovered_spacing_handle = None;
+                        this.finish_inline_text_edit(cx);
+                        this.client.is_pinned_edit_mode = false;
+                        this.select_node(None, None, None);
+                        this.hovered_canvas_node = None;
+                        this.hovered_spacing_handle = None;
+                        this.clear_left_drawer_hover();
+                        if !this.client.left_drawer_pinned {
+                            this.client.left_drawer = LeftDrawerKind::None;
                         }
+                        if this.client.is_component_tab_active()
+                            && let Some(screen) =
+                                this.client.active_app_screen_name().map(String::from)
+                        {
+                            let msg = this.client.select_app_screen(screen);
+                            this.backend.send(msg);
+                        }
+                        window.focus(&this.focus_handle);
+                        this.sync_option_modifier(window, cx);
                         cx.notify();
                     });
                 })
             },
+            on_select_edit: {
+                let vh = view_handle.clone();
+                Rc::new(move |window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.client.is_pinned_edit_mode = true;
+                        this.clear_left_drawer_hover();
+                        if !this.client.left_drawer_pinned {
+                            this.client.left_drawer = LeftDrawerKind::None;
+                        }
+                        window.focus(&this.focus_handle);
+                        this.sync_option_modifier(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_screens: {
+                let vh = view_handle.clone();
+                Rc::new(move |window, cx| {
+                    vh.update(cx, |this, cx| {
+                        let next = if this.client.left_drawer == LeftDrawerKind::Screens {
+                            LeftDrawerKind::None
+                        } else {
+                            LeftDrawerKind::Screens
+                        };
+                        this.set_left_drawer(next, Some(window), cx);
+                    });
+                })
+            },
+            on_toggle_components: {
+                let vh = view_handle.clone();
+                Rc::new(move |window, cx| {
+                    vh.update(cx, |this, cx| {
+                        let next = if this.client.left_drawer == LeftDrawerKind::Components {
+                            LeftDrawerKind::None
+                        } else {
+                            LeftDrawerKind::Components
+                        };
+                        this.set_left_drawer(next, Some(window), cx);
+                    });
+                })
+            },
+        };
+        let left_rail_el = left_rail::render_left_tool_rail(
+            &self.client,
+            &chrome_theme,
+            &left_rail_cbs,
+        );
+
+        let left_drawer_el = if drawer_open {
+            let drawer_cbs = LeftDrawerCallbacks {
+                on_hover_row: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |row, _w, cx| {
+                        vh.update(cx, |this, cx| {
+                            this.schedule_hover_left_drawer_row(row, cx);
+                        });
+                    })
+                },
+                on_leave_drawer: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |_w, cx| {
+                        vh.update(cx, |this, cx| {
+                            this.clear_left_drawer_hover();
+                            cx.notify();
+                        });
+                    })
+                },
+                on_confirm_row: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |row, window, cx| {
+                        vh.update(cx, |this, cx| {
+                            this.confirm_left_drawer_row(row, Some(window), cx);
+                        });
+                    })
+                },
+                on_toggle_pin: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |_w, cx| {
+                        vh.update(cx, |this, cx| {
+                            this.client.left_drawer_pinned = !this.client.left_drawer_pinned;
+                            this.persist_studio_settings_now();
+                            cx.notify();
+                        });
+                    })
+                },
+                on_close: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |window, cx| {
+                        vh.update(cx, |this, cx| {
+                            this.set_left_drawer(LeftDrawerKind::None, Some(window), cx);
+                        });
+                    })
+                },
+                on_clear_search: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |_w, cx| {
+                        vh.update(cx, |this, cx| {
+                            this.clear_left_drawer_search(cx);
+                        });
+                    })
+                },
+                on_toggle_new_component: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |window, cx| {
+                        vh.update(cx, |this, cx| {
+                            this.left_drawer_new_component_open =
+                                !this.left_drawer_new_component_open;
+                            if this.left_drawer_new_component_open {
+                                let handle = this.new_component_input.read(cx).focus_handle(cx);
+                                window.focus(&handle);
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_submit_new_component: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |_w, cx| {
+                        vh.update(cx, |this, cx| {
+                            let name = this.new_component_draft.clone();
+                            this.create_new_component_tab(name, cx);
+                        });
+                    })
+                },
+                on_key_nav: {
+                    let vh = view_handle.clone();
+                    Rc::new(move |delta, _w, cx| {
+                        vh.update(cx, |this, cx| {
+                            this.step_left_drawer_selection(delta, cx);
+                        });
+                    })
+                },
+            };
+            Some(left_drawer::render_left_drawer(
+                self.client.left_drawer,
+                &self.client,
+                &chrome_theme,
+                drawer_docked,
+                can_pin_drawer,
+                self.hovered_drawer_row.as_ref(),
+                self.last_confirmed_drawer_row.as_ref(),
+                &self.left_drawer_search_input,
+                &self.left_drawer_search_query,
+                self.left_drawer_new_component_open,
+                &self.new_component_input,
+                &self.new_component_draft,
+                &self.left_drawer_scroll,
+                &drawer_cbs,
+            ))
+        } else {
+            None
+        };
+
+        // Floating HUD callbacks
+        let hud_cbs = HudCallbacks {
             on_dismiss_comparison: {
                 let vh = view_handle.clone();
                 Rc::new(move |_w, cx| {
@@ -682,16 +879,6 @@ impl Render for StudioView {
                     });
                 })
             },
-            on_toggle_workspace_picker: {
-                let vh = view_handle.clone();
-                Rc::new(move |_w, cx| {
-                    vh.update(cx, |this, cx| {
-                        this.context_menu = None;
-                        this.workspace_picker_open = !this.workspace_picker_open;
-                        cx.notify();
-                    });
-                })
-            },
             on_toggle_edit_panel: {
                 let vh = view_handle.clone();
                 Rc::new(move |window, cx| {
@@ -732,44 +919,30 @@ impl Render for StudioView {
             &chrome_theme,
             &mut self.motion,
             canvas_w,
-            self.workspace_picker_open,
             &hud_cbs,
         );
 
-        let screen_switcher_cbs = hud::ScreenSwitcherCallbacks {
-            on_select_screen: {
-                let vh = view_handle.clone();
-                Rc::new(move |screen, window, cx| {
-                    vh.update(cx, |this, cx| {
-                        this.finish_inline_text_edit(cx);
-                        window.focus(&this.focus_handle);
-                        this.hovered_canvas_node = None;
-                        this.hovered_spacing_handle = None;
-                        this.backend.send(ClientMessage::SelectScreen { screen });
-                        cx.notify();
-                    });
-                })
-            },
-            on_navigate_back: {
-                let vh = view_handle.clone();
-                Rc::new(move |window, cx| {
-                    vh.update(cx, |this, cx| {
-                        this.finish_inline_text_edit(cx);
-                        window.focus(&this.focus_handle);
-                        this.hovered_canvas_node = None;
-                        this.hovered_spacing_handle = None;
-                        this.backend.send(ClientMessage::NavigateBack);
-                        cx.notify();
-                    });
-                })
-            },
+        let back_pill_el = hud::render_back_button_pill(&self.client, &chrome_theme, {
+            let vh = view_handle.clone();
+            Rc::new(move |window, cx| {
+                vh.update(cx, |this, cx| {
+                    this.finish_inline_text_edit(cx);
+                    window.focus(&this.focus_handle);
+                    this.hovered_canvas_node = None;
+                    this.hovered_spacing_handle = None;
+                    this.backend.send(ClientMessage::NavigateBack);
+                    cx.notify();
+                });
+            })
+        });
+        let hover_preview_badge_el = if hover_previewing {
+            self.client
+                .hover_preview_target
+                .as_ref()
+                .map(|target| hud::render_hover_preview_badge(target, &chrome_theme))
+        } else {
+            None
         };
-        let screen_switcher_el = hud::render_screen_switcher(
-            &self.client,
-            &chrome_theme,
-            canvas_w,
-            &screen_switcher_cbs,
-        );
 
         // Inspector callbacks (shared between Floating Popover and Outward Side Panel)
         let insp_cbs = InspectorCallbacks {
@@ -1375,7 +1548,7 @@ impl Render for StudioView {
             trigger_target_search_query: &self.trigger_target_search_query,
         };
 
-        // Build Canvas Column (inset inside fixed window size alongside any docked side panels)
+        // Build Canvas Column (inset inside fixed window size alongside left rail + any docked side panels)
         let show_tab_bar = self.client.open_tabs.len() >= 2;
         let mut canvas_viewport = div()
             .relative()
@@ -1392,14 +1565,49 @@ impl Render for StudioView {
                     .right(px(12.0))
                     .child(hud_el),
             );
-        if self.workspace_picker_open {
+
+        if let Some(badge_el) = hover_preview_badge_el {
+            let badge_left = if drawer_open && !drawer_docked {
+                left_drawer::LEFT_DRAWER_WIDTH + 20.0
+            } else {
+                12.0
+            };
             canvas_viewport = canvas_viewport.child(
                 div()
                     .absolute()
-                    .top(px(52.0))
-                    .right(px(12.0))
-                    .child(self.render_workspace_picker_popover(&chrome_theme, cx)),
+                    .top(px(12.0))
+                    .left(px(badge_left))
+                    .child(badge_el),
             );
+        } else if let Some(back_el) = back_pill_el {
+            let back_left = if drawer_open && !drawer_docked {
+                left_drawer::LEFT_DRAWER_WIDTH + 20.0
+            } else {
+                12.0
+            };
+            canvas_viewport = canvas_viewport.child(
+                div()
+                    .absolute()
+                    .top(px(12.0))
+                    .left(px(back_left))
+                    .child(back_el),
+            );
+        }
+
+        let mut docked_drawer_el = None;
+        if let Some(drawer_el) = left_drawer_el {
+            if drawer_docked {
+                docked_drawer_el = Some(drawer_el);
+            } else {
+                canvas_viewport = canvas_viewport.child(
+                    div()
+                        .absolute()
+                        .top(px(10.0))
+                        .bottom(px(10.0))
+                        .left(px(10.0))
+                        .child(drawer_el),
+                );
+            }
         }
 
         let mut canvas_col = div()
@@ -1415,7 +1623,12 @@ impl Render for StudioView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.context_menu = None;
-                    this.workspace_picker_open = false;
+                    this.clear_left_drawer_hover();
+                    if this.client.left_drawer != LeftDrawerKind::None
+                        && !this.client.left_drawer_pinned
+                    {
+                        this.set_left_drawer(LeftDrawerKind::None, Some(window), cx);
+                    }
                     this.inspector_ui.font_menu_open_key = None;
                     this.inspector_ui.style_menu_open_key = None;
                     this.style_search_draft.clear();
@@ -1431,23 +1644,6 @@ impl Render for StudioView {
                 el.child(self.render_workspace_tab_bar(&chrome_theme, cx))
             })
             .child(canvas_viewport);
-
-        if let Some(switcher_el) = screen_switcher_el {
-            let switcher_top = if canvas_w < 560.0 { 52.0 } else { 12.0 };
-            let switcher_max_w = if canvas_w < 560.0 {
-                (canvas_w - 24.0).max(120.0)
-            } else {
-                (canvas_w - 300.0).max(140.0)
-            };
-            canvas_col = canvas_col.child(
-                div()
-                    .absolute()
-                    .top(px(switcher_top))
-                    .left(px(12.0))
-                    .max_w(px(switcher_max_w))
-                    .child(switcher_el),
-            );
-        }
 
         // Floating Inspector Popover (default non-shrinking presentation)
         if popover_visible {
@@ -1807,7 +2003,7 @@ impl Render for StudioView {
             );
         }
 
-        // Root Row: Canvas Column + Optional Right-Hand Tabbed Dock
+        // Root Row: Left Tool Rail + Optional Docked Left Drawer + Canvas Column + Optional Right-Hand Tabbed Dock
         let mut root = div()
             .id("refinel_studio_root")
             .key_context("StudioRoot")
@@ -1818,6 +2014,7 @@ impl Render for StudioView {
             .h_full()
             .font_family(ui_font_family())
             .bg(chrome_theme.canvas_bg)
+            .on_key_down(cx.listener(Self::on_root_key_down))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
@@ -1830,6 +2027,10 @@ impl Render for StudioView {
             .on_action(cx.listener(Self::action_quit))
             .on_action(cx.listener(Self::action_restart));
 
+        root = root.child(left_rail_el);
+        if let Some(drawer_el) = docked_drawer_el {
+            root = root.child(drawer_el);
+        }
         root = root.child(canvas_col);
 
         if right_dock_visible {

@@ -48,7 +48,7 @@ pub use runtime::{
     AssetSnapshot, CapabilityCallRecord, CapabilityHost, ColorPair, ColorTokenSnapshot,
     ComponentParamSummary, ComponentSummary, MockCapabilityHost, NodePatch, NumberTokenSnapshot,
     PropProvenance, RenderDiff, RenderNode, RenderNodeState, ResolvedProp, ResolvedPropValue,
-    Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue, TokensSnapshot,
+    Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue, ScreenSummary, TokensSnapshot,
     compute_token_usage_counts, eval_pure_function, http_invalid_url_result, http_ok_result,
     http_request_failed_result,
 };

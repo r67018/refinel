@@ -9,6 +9,8 @@ pub mod chat_panel;
 pub mod comparison;
 pub mod hud;
 pub mod inspector;
+pub mod left_drawer;
+pub mod left_rail;
 pub mod storage;
 pub mod studio_view;
 pub mod ui_test;

@@ -772,3 +772,79 @@ fn app_level_actions_reject_duplicates_and_screen_only_animate() {
         "{errs:?}"
     );
 }
+
+#[tokio::test]
+async fn screen_metadata_navigation_graph_param_memory_and_non_destructive_preview() {
+    use refinel_core::RuntimeValue;
+    let source = include_str!("../../../examples/notes.rfl");
+    let app = parse_app(source).expect("parse notes.rfl");
+    let mut rt = Runtime::new(app).expect("runtime");
+
+    let snap = rt.snapshot();
+    assert_eq!(snap.tokens.screen_summaries.len(), 3);
+    let home = snap
+        .tokens
+        .screen_summaries
+        .iter()
+        .find(|s| s.name == "Home")
+        .expect("Home summary");
+    assert!(home.navigates_to.contains(&"Detail".to_string()));
+    assert!(home.navigates_to.contains(&"Settings".to_string()));
+    assert!(home.used_components.contains(&"NotesNavBar".to_string()));
+
+    let settings = snap
+        .tokens
+        .screen_summaries
+        .iter()
+        .find(|s| s.name == "Settings")
+        .expect("Settings summary");
+    assert_eq!(settings.primary_heading.as_deref(), Some("Settings"));
+    assert!(settings.searchable_texts.iter().any(|t| t == "Author Name"));
+    assert!(settings.navigated_from.contains(&"Home".to_string()));
+
+    let navbar = snap
+        .tokens
+        .components
+        .iter()
+        .find(|c| c.name == "NotesNavBar")
+        .expect("NotesNavBar summary");
+    assert_eq!(navbar.used_in_screens, vec!["Home", "Detail", "Settings"]);
+
+    // Type local draft on Home, navigate to Detail(2) to record real param note-id=2, then go back.
+    rt.set_state("draft-title", RuntimeValue::Str("Keep me".to_string()))
+        .expect("set draft-title");
+    let host = MockCapabilityHost::new();
+    rt.dispatch_action("open-detail", &[RuntimeValue::Int(2)], &host)
+        .await
+        .expect("navigate Detail(2)");
+    assert_eq!(rt.active_screen(), "Detail");
+    rt.navigate_back().expect("back to Home");
+    assert_eq!(rt.active_screen(), "Home");
+
+    let rev_before = rt.revision();
+    let draft_before = rt.state().get("draft-title").cloned();
+
+    // Non-destructive preview of Detail uses remembered note-id=2 and leaves live runtime untouched.
+    let detail_preview = rt.preview_screen("Detail").expect("preview Detail");
+    assert_eq!(detail_preview.screen, "Detail");
+    assert_eq!(
+        detail_preview.state.get("note-id"),
+        Some(&RuntimeValue::Int(2))
+    );
+    assert_eq!(
+        detail_preview.state.get("edit-title"),
+        Some(&RuntimeValue::Str("Check mobile targets".to_string()))
+    );
+    assert_eq!(rt.active_screen(), "Home");
+    assert_eq!(rt.revision(), rev_before);
+    assert_eq!(rt.state().get("draft-title").cloned(), draft_before);
+    assert!(!rt.can_go_back());
+
+    // Direct select_screen also restores the remembered real parameter.
+    rt.select_screen("Detail").expect("select Detail");
+    assert_eq!(rt.state().get("note-id"), Some(&RuntimeValue::Int(2)));
+    assert_eq!(
+        rt.state().get("edit-title"),
+        Some(&RuntimeValue::Str("Check mobile targets".to_string()))
+    );
+}

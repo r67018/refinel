@@ -1002,7 +1002,42 @@ impl StudioView {
                     driver.advance();
                 }
                 TestStep::ToggleWorkspacePicker { open } => {
-                    self.workspace_picker_open = open;
+                    let kind = if open {
+                        LeftDrawerKind::Components
+                    } else {
+                        LeftDrawerKind::None
+                    };
+                    self.set_left_drawer(kind, Some(window), cx);
+                    driver.advance();
+                }
+                TestStep::SetLeftDrawer { drawer } => {
+                    self.set_left_drawer(drawer, Some(window), cx);
+                    driver.advance();
+                }
+                TestStep::SetLeftDrawerPinned { pinned } => {
+                    self.client.left_drawer_pinned = pinned;
+                    driver.advance();
+                }
+                TestStep::HoverPreviewTarget { kind, name } => {
+                    let target = if kind == "component" {
+                        refinel_server::EditTarget::Component { name }
+                    } else {
+                        refinel_server::EditTarget::Screen { name }
+                    };
+                    self.hover_left_drawer_target(Some(target), cx);
+                    driver.advance();
+                }
+                TestStep::ClearHoverPreview => {
+                    self.hover_left_drawer_target(None, cx);
+                    driver.advance();
+                }
+                TestStep::ConfirmDrawerTarget { kind, name } => {
+                    let target = if kind == "component" {
+                        refinel_server::EditTarget::Component { name }
+                    } else {
+                        refinel_server::EditTarget::Screen { name }
+                    };
+                    self.confirm_left_drawer_target(target, Some(window), cx);
                     driver.advance();
                 }
                 TestStep::CreateComponent { name } => {
@@ -1023,6 +1058,8 @@ impl StudioView {
                         "ai_api_key" => Some(self.ai_api_key_input.clone()),
                         "ai_base_url" => Some(self.ai_base_url_input.clone()),
                         "style_search" => Some(self.style_search_input.clone()),
+                        "drawer_search" => Some(self.left_drawer_search_input.clone()),
+                        "new_component" => Some(self.new_component_input.clone()),
                         "trigger_target_search" => {
                             Some(self.trigger_target_search_input.clone())
                         }

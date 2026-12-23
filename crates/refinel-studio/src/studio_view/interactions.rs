@@ -52,7 +52,17 @@ impl StudioView {
             inp.update_style_and_placeholder("スタイルを検索", search_style.clone());
         });
         self.trigger_target_search_input.update(cx, |inp, _| {
-            inp.update_style_and_placeholder("ターゲットを検索", search_style);
+            inp.update_style_and_placeholder("ターゲットを検索", search_style.clone());
+        });
+        let drawer_placeholder = match self.client.left_drawer {
+            LeftDrawerKind::Components => "部品名や文字で検索",
+            _ => "画面名や文字で検索",
+        };
+        self.left_drawer_search_input.update(cx, |inp, _| {
+            inp.update_style_and_placeholder(drawer_placeholder, search_style.clone());
+        });
+        self.new_component_input.update(cx, |inp, _| {
+            inp.update_style_and_placeholder("Card", search_style);
         });
 
         let ai_mono_style = TextInputStyle {
@@ -1718,8 +1728,10 @@ impl StudioView {
         if self.inline_text_edit.is_some() {
             self.finish_inline_text_edit(cx);
             window.focus(&self.focus_handle);
-        } else if self.workspace_picker_open {
-            self.workspace_picker_open = false;
+        } else if self.client.hover_preview_target.is_some() || self.hovered_drawer_row.is_some() {
+            self.clear_left_drawer_hover();
+        } else if self.client.left_drawer != LeftDrawerKind::None {
+            self.set_left_drawer(LeftDrawerKind::None, Some(window), cx);
         } else if self.context_menu.is_some() {
             self.context_menu = None;
         } else if self.inspector_ui.font_menu_open_key.is_some() {
@@ -2041,288 +2053,6 @@ impl StudioView {
             bar = bar.child(item);
         }
 
-        bar = bar.child(
-            div()
-                .id("workspace_tab_add_btn")
-                .w(px(26.0))
-                .h(px(26.0))
-                .rounded(px(7.0))
-                .bg(if self.workspace_picker_open {
-                    theme.accent
-                } else {
-                    theme.control_fill
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _window, cx| {
-                        cx.stop_propagation();
-                        this.workspace_picker_open = !this.workspace_picker_open;
-                        cx.notify();
-                    }),
-                )
-                .child(lucide_icon(
-                    Icon::Plus,
-                    12.5,
-                    if self.workspace_picker_open {
-                        theme.on_accent
-                    } else {
-                        theme.text_secondary
-                    },
-                )),
-        );
-
         bar
-    }
-
-    pub(super) fn render_workspace_picker_popover(
-        &self,
-        theme: &ResolvedTheme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mut bg = theme.popover_surface;
-        bg.a = 1.0;
-
-        let screens: Vec<String> = self
-            .client
-            .snapshot
-            .as_ref()
-            .map(|s| s.tokens.screens.clone())
-            .unwrap_or_default();
-        let components: Vec<String> = self
-            .client
-            .snapshot
-            .as_ref()
-            .map(|s| s.tokens.components.iter().map(|c| c.name.clone()).collect())
-            .unwrap_or_default();
-        let active_target = self.client.active_target().cloned();
-
-        let mut pop = div()
-            .id("refinel_workspace_picker")
-            .w(px(240.0))
-            .p(px(10.0))
-            .rounded(px(12.0))
-            .bg(bg)
-            .shadow(theme.popover_shadows())
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-        if !screens.is_empty() {
-            let mut sec = div().flex().flex_col().gap(px(3.0)).child(
-                div()
-                    .px(px(6.0))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_tertiary)
-                    .child("画面"),
-            );
-            for screen_name in screens {
-                let target = refinel_server::EditTarget::Screen {
-                    name: screen_name.clone(),
-                };
-                let is_active = active_target.as_ref() == Some(&target);
-                let open_target = target.clone();
-                sec = sec.child(
-                    div()
-                        .id(SharedString::from(format!("ws_pick_screen:{screen_name}")))
-                        .w_full()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.0))
-                        .cursor_pointer()
-                        .when(is_active, |el| el.bg(theme.accent.opacity(0.14)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _window, cx| {
-                                cx.stop_propagation();
-                                this.open_workspace_tab(open_target.clone(), cx);
-                            }),
-                        )
-                        .child(crate::icons::catalog_icon(
-                            "monitor",
-                            13.0,
-                            if is_active {
-                                theme.accent
-                            } else {
-                                theme.text_secondary
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(if is_active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if is_active {
-                                    theme.accent
-                                } else {
-                                    theme.text_primary
-                                })
-                                .child(screen_name),
-                        ),
-                );
-            }
-            pop = pop.child(sec);
-        }
-
-        let mut comp_sec = div().flex().flex_col().gap(px(3.0)).child(
-            div()
-                .px(px(6.0))
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_tertiary)
-                .child("コンポーネント"),
-        );
-        if components.is_empty() {
-            comp_sec = comp_sec.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.text_tertiary)
-                    .child("なし"),
-            );
-        } else {
-            for comp_name in components {
-                let target = refinel_server::EditTarget::Component {
-                    name: comp_name.clone(),
-                };
-                let is_active = active_target.as_ref() == Some(&target);
-                let open_target = target.clone();
-                comp_sec = comp_sec.child(
-                    div()
-                        .id(SharedString::from(format!("ws_pick_comp:{comp_name}")))
-                        .w_full()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.0))
-                        .cursor_pointer()
-                        .when(is_active, |el| el.bg(theme.accent.opacity(0.14)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _window, cx| {
-                                cx.stop_propagation();
-                                this.open_workspace_tab(open_target.clone(), cx);
-                            }),
-                        )
-                        .child(crate::icons::catalog_icon(
-                            "component",
-                            13.0,
-                            if is_active {
-                                theme.accent
-                            } else {
-                                theme.text_secondary
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(if is_active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if is_active {
-                                    theme.accent
-                                } else {
-                                    theme.text_primary
-                                })
-                                .child(comp_name),
-                        ),
-                );
-            }
-        }
-        pop = pop.child(comp_sec);
-
-        let draft = self.new_component_draft.trim().to_string();
-        let can_create = !draft.is_empty()
-            && draft
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_ascii_uppercase())
-            && draft
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
-        let create_name = draft.clone();
-
-        let mut create_btn = div()
-            .id("ws_create_comp_btn")
-            .px(px(10.0))
-            .h(px(28.0))
-            .rounded(px(7.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .text_size(px(12.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .bg(if can_create {
-                theme.accent
-            } else {
-                theme.control_fill
-            })
-            .text_color(if can_create {
-                theme.on_accent
-            } else {
-                theme.text_tertiary
-            })
-            .child("作成");
-        if can_create {
-            create_btn = create_btn.cursor_pointer().on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _window, cx| {
-                    cx.stop_propagation();
-                    this.create_new_component_tab(create_name.clone(), cx);
-                }),
-            );
-        }
-
-        let new_sec = div()
-            .flex()
-            .flex_col()
-            .gap(px(5.0))
-            .child(
-                div()
-                    .px(px(6.0))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_tertiary)
-                    .child("新規コンポーネント"),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .rounded(px(7.0))
-                            .bg(theme.recessed_fill)
-                            .child(self.new_component_input.clone()),
-                    )
-                    .child(create_btn),
-            );
-        pop = pop.child(new_sec);
-
-        pop
     }
 }

@@ -7787,3 +7787,79 @@ async fn apply_edits_atomically_creates_shared_navbar_component_shared_actions_a
     assert_eq!(lang_ref["topic"], json!("components"));
     assert!(lang_ref["components"]["example_shared_navbar"].is_object());
 }
+
+#[tokio::test]
+async fn preview_target_snapshot_is_non_destructive_for_screens_and_components() {
+    use refinel_server::EditTarget;
+    use std::collections::BTreeMap;
+
+    let source = include_str!("../../../examples/notes.rfl").to_string();
+    let session = DevSession::from_source(source, None).expect("load notes.rfl");
+
+    // Push Detail(2) onto stack, modify local state, and commit one edit so can_undo is true.
+    session
+        .invoke_action("open-detail", vec![RuntimeValue::Int(2)])
+        .await
+        .expect("open Detail(2)");
+    session
+        .set_state("edit-title", RuntimeValue::Str("Unsaved draft".to_string()))
+        .await
+        .expect("set local edit-title");
+    session
+        .commit_ops(vec![refinel_core::RewriteOp::SetNodePropLiteral {
+            node_id: "Detail::title".to_string(),
+            prop: "size".to_string(),
+            value: refinel_core::ast::LiteralValue::Int(22),
+        }])
+        .await
+        .expect("commit edit");
+
+    let before = session.get_state().await;
+    assert_eq!(before.screen, "Detail");
+    assert!(before.can_go_back);
+    assert!(before.can_undo);
+    assert_eq!(
+        before.state.get("edit-title"),
+        Some(&RuntimeValue::Str("Unsaved draft".to_string()))
+    );
+
+    // Preview Settings screen non-destructively.
+    let settings_preview = session
+        .preview_target_snapshot(
+            &EditTarget::Screen {
+                name: "Settings".to_string(),
+            },
+            &BTreeMap::new(),
+        )
+        .await
+        .expect("preview Settings");
+    assert_eq!(settings_preview.screen, "Settings");
+    assert!(settings_preview.tree.find_by_id("author_input").is_some());
+
+    // Preview NotesNavBar component non-destructively and verify screen/component metadata is kept.
+    let comp_preview = session
+        .preview_target_snapshot(
+            &EditTarget::Component {
+                name: "NotesNavBar".to_string(),
+            },
+            &BTreeMap::new(),
+        )
+        .await
+        .expect("preview NotesNavBar");
+    assert_eq!(comp_preview.tokens.screen_summaries.len(), 3);
+    assert!(
+        comp_preview
+            .tokens
+            .components
+            .iter()
+            .any(|c| c.name == "NotesNavBar" && c.used_in_screens.len() == 3)
+    );
+
+    // Live runtime state, navigation stack, revision, and undo history must be 100% untouched.
+    let after = session.get_state().await;
+    assert_eq!(after.screen, before.screen);
+    assert_eq!(after.can_go_back, before.can_go_back);
+    assert_eq!(after.can_undo, before.can_undo);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.state, before.state);
+}

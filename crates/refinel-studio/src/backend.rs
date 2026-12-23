@@ -94,6 +94,16 @@ pub enum RightDockTab {
     Chat,
 }
 
+/// Active drawer panel toggled from the left-hand 4-icon tool rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftDrawerKind {
+    #[default]
+    None,
+    Screens,
+    Components,
+}
+
 #[derive(Debug, Clone)]
 pub struct ToastState {
     pub message: String,
@@ -142,6 +152,10 @@ pub struct StudioClientState {
     pub chat_presentation: InspectorPresentation,
     pub right_dock_tab: RightDockTab,
     pub edit_panel_open: bool,
+    pub left_drawer: LeftDrawerKind,
+    pub left_drawer_pinned: bool,
+    pub hover_preview_target: Option<EditTarget>,
+    pub hover_preview_cache: HashMap<EditTarget, (u64, RuntimeSnapshot)>,
     pub open_tabs: Vec<StudioTabState>,
     pub active_tab_index: usize,
     pub selected_node_id: Option<String>,
@@ -216,6 +230,10 @@ impl StudioClientState {
             chat_presentation: InspectorPresentation::SidePanel,
             right_dock_tab: RightDockTab::Chat,
             edit_panel_open: false,
+            left_drawer: LeftDrawerKind::None,
+            left_drawer_pinned: false,
+            hover_preview_target: None,
+            hover_preview_cache: HashMap::new(),
             selected_node_id: None,
             selected_property: None,
             ai_request_note: String::new(),
@@ -278,6 +296,112 @@ impl StudioClientState {
             .get(self.active_tab_index)
             .map(|tab| tab.component_params.clone())
             .unwrap_or_default()
+    }
+
+    pub fn current_revision(&self) -> u64 {
+        self.snapshot.as_ref().map(|s| s.revision).unwrap_or(0)
+    }
+
+    /// Returns the name of the currently active app screen (even while a component tab is focused).
+    pub fn active_app_screen_name(&self) -> Option<&str> {
+        if let Some(tab) = self.open_tabs.first()
+            && let EditTarget::Screen { name } = &tab.target
+        {
+            return Some(name.as_str());
+        }
+        self.snapshot
+            .as_ref()
+            .filter(|_| !self.is_component_tab_active())
+            .map(|s| s.screen.as_str())
+    }
+
+    /// Requests or resolves a non-destructive hover preview for a screen or component.
+    /// Returns `Some(ClientMessage::PreviewTarget)` only when the preview is not yet cached
+    /// at the current revision.
+    pub fn set_hover_preview(&mut self, target: Option<EditTarget>) -> Option<ClientMessage> {
+        self.hover_preview_target = target.clone();
+        let target = target?;
+        if self.active_target() == Some(&target) {
+            return None;
+        }
+        let rev = self.current_revision();
+        if let Some((cached_rev, _)) = self.hover_preview_cache.get(&target)
+            && *cached_rev == rev
+        {
+            return None;
+        }
+        Some(ClientMessage::PreviewTarget {
+            target,
+            component_params: BTreeMap::new(),
+        })
+    }
+
+    pub fn clear_hover_preview(&mut self) {
+        self.hover_preview_target = None;
+    }
+
+    pub fn is_hover_preview_active(&self) -> bool {
+        let Some(target) = self.hover_preview_target.as_ref() else {
+            return false;
+        };
+        if self.active_target() == Some(target) {
+            return false;
+        }
+        self.hover_preview_cache
+            .get(target)
+            .is_some_and(|(rev, _)| *rev == self.current_revision())
+    }
+
+    /// Returns the snapshot to render on the main canvas, substituting the cached hover
+    /// preview when active without mutating `self.snapshot`.
+    pub fn canvas_snapshot(&self) -> Option<&RuntimeSnapshot> {
+        if let Some(target) = self.hover_preview_target.as_ref()
+            && self.active_target() != Some(target)
+            && let Some((rev, snap)) = self.hover_preview_cache.get(target)
+            && *rev == self.current_revision()
+        {
+            return Some(snap);
+        }
+        self.snapshot.as_ref()
+    }
+
+    pub fn canvas_is_component_preview(&self) -> bool {
+        if self.is_hover_preview_active() {
+            return self
+                .hover_preview_target
+                .as_ref()
+                .is_some_and(EditTarget::is_component);
+        }
+        self.is_component_tab_active()
+    }
+
+    /// Switches the primary app screen tab to `screen_name` and focuses it without
+    /// spawning extra screen tabs.
+    pub fn select_app_screen(&mut self, screen_name: String) -> ClientMessage {
+        self.clear_hover_preview();
+        if self.open_tabs.is_empty() {
+            self.ensure_primary_screen_tab(&screen_name);
+        } else {
+            self.save_active_tab_ui_state();
+            if let Some(first) = self.open_tabs.first_mut() {
+                first.target = EditTarget::Screen {
+                    name: screen_name.clone(),
+                };
+                first.selected_node_id = None;
+                first.selected_property = None;
+            }
+            self.active_tab_index = 0;
+            self.restore_active_tab_ui_state();
+        }
+        ClientMessage::SetEditTarget {
+            target: EditTarget::Screen { name: screen_name },
+            component_params: BTreeMap::new(),
+        }
+    }
+
+    fn prune_hover_preview_cache(&mut self, rev: u64) {
+        self.hover_preview_cache
+            .retain(|_, (cached_rev, _)| *cached_rev == rev);
     }
 
     pub fn ensure_primary_screen_tab(&mut self, screen_name: &str) {
@@ -1693,7 +1817,20 @@ impl StudioClientState {
                     self.selected_node_id = None;
                     self.selected_property = None;
                 }
+                let rev = snapshot.revision;
                 self.snapshot = Some(snapshot);
+                self.prune_hover_preview_cache(rev);
+                None
+            }
+            ServerMessage::TargetPreview { target, snapshot } => {
+                let rev = self.current_revision();
+                let stored_rev = if snapshot.revision == rev || self.snapshot.is_none() {
+                    snapshot.revision
+                } else {
+                    rev
+                };
+                self.hover_preview_cache
+                    .insert(target, (stored_rev, snapshot));
                 None
             }
             ServerMessage::TargetSnapshot {
@@ -1739,7 +1876,9 @@ impl StudioClientState {
                     self.selected_node_id = None;
                     self.selected_property = None;
                 }
+                let rev = snapshot.revision;
                 self.snapshot = Some(snapshot);
+                self.prune_hover_preview_cache(rev);
                 None
             }
             ServerMessage::Diff {
@@ -1775,6 +1914,14 @@ impl StudioClientState {
                     self.selected_node_id = None;
                     self.selected_property = None;
                     self.preview_node_state = None;
+                    if let Some(next_screen) = diff.screen.as_ref()
+                        && let Some(tab) = self.open_tabs.first_mut()
+                        && !tab.target.is_component()
+                    {
+                        tab.target = EditTarget::Screen {
+                            name: next_screen.clone(),
+                        };
+                    }
                 }
                 if let Some(ref mut current) = self.snapshot {
                     apply_diff_to_snapshot(current, diff);
@@ -1785,6 +1932,8 @@ impl StudioClientState {
                         self.selected_property = None;
                     }
                 }
+                let rev = self.current_revision();
+                self.prune_hover_preview_cache(rev);
                 if should_clear {
                     self.clear_all_live_overrides();
                     self.remote_preview = PreviewOverlay::default();
@@ -3115,6 +3264,26 @@ async fn dispatch_in_process_message(
                         can_undo,
                         can_redo,
                     },
+                )));
+            }
+            Err(err) => {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        },
+        ClientMessage::PreviewTarget {
+            target,
+            component_params,
+        } => match session
+            .preview_target_snapshot(&target, &component_params)
+            .await
+        {
+            Ok(snapshot) => {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::TargetPreview { target, snapshot },
                 )));
             }
             Err(err) => {

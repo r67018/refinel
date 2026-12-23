@@ -201,6 +201,21 @@ pub enum TestStep {
     ToggleWorkspacePicker {
         open: bool,
     },
+    SetLeftDrawer {
+        drawer: crate::backend::LeftDrawerKind,
+    },
+    SetLeftDrawerPinned {
+        pinned: bool,
+    },
+    HoverPreviewTarget {
+        kind: String,
+        name: String,
+    },
+    ClearHoverPreview,
+    ConfirmDrawerTarget {
+        kind: String,
+        name: String,
+    },
     CreateComponent {
         name: String,
     },
@@ -802,6 +817,46 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
             },
             "toggle_workspace_picker" => TestStep::ToggleWorkspacePicker {
                 open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "set_left_drawer" => {
+                let raw = item
+                    .get("drawer")
+                    .and_then(Value::as_str)
+                    .unwrap_or("none");
+                let drawer = match raw {
+                    "screens" => crate::backend::LeftDrawerKind::Screens,
+                    "components" => crate::backend::LeftDrawerKind::Components,
+                    _ => crate::backend::LeftDrawerKind::None,
+                };
+                TestStep::SetLeftDrawer { drawer }
+            }
+            "set_left_drawer_pinned" => TestStep::SetLeftDrawerPinned {
+                pinned: item.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+            },
+            "hover_preview_target" => TestStep::HoverPreviewTarget {
+                kind: item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("screen")
+                    .to_string(),
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "hover_preview_target missing 'name'".to_string())?
+                    .to_string(),
+            },
+            "clear_hover_preview" => TestStep::ClearHoverPreview,
+            "confirm_drawer_target" => TestStep::ConfirmDrawerTarget {
+                kind: item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("screen")
+                    .to_string(),
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "confirm_drawer_target missing 'name'".to_string())?
+                    .to_string(),
             },
             "create_component" => TestStep::CreateComponent {
                 name: item

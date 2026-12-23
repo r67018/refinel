@@ -7,8 +7,8 @@ use render::collect_animation_targets;
 use render::inline_text_edit_target_is_valid;
 
 use crate::backend::{
-    BackendEvent, InspectorPresentation, RightDockTab, StudioBackend, StudioClientState,
-    StudioLaunchMode, editable_node_id,
+    BackendEvent, InspectorPresentation, LeftDrawerKind, RightDockTab, StudioBackend,
+    StudioClientState, StudioLaunchMode, editable_node_id,
 };
 use crate::canvas_view::{
     self, CanvasCallbacks, CanvasRenderOptions, DropTargetPreview, NodeBoundsRegistry,
@@ -26,6 +26,8 @@ use crate::inspector::{
     update_keyframe_channel,
 };
 use crate::layout::{InsetWorkspaceLayout, LayoutRect, RefinelPopoverLayout};
+use crate::left_drawer::{self, LeftDrawerCallbacks};
+use crate::left_rail::{self, LeftRailCallbacks};
 use crate::motion::MotionStore;
 use crate::storage::{self, StudioSettings, StudioState, StudioStorage};
 use crate::text_input::{
@@ -45,9 +47,9 @@ use refinel_server::{
 };
 use gpui::{
     App, Application, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
-    ModifiersChangedEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
-    SharedString, Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds,
-    WindowOptions, actions, div, point, prelude::*, px, size,
+    KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollHandle, SharedString, Subscription, TitlebarOptions, Window, WindowAppearance,
+    WindowBounds, WindowOptions, actions, div, point, prelude::*, px, size,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -317,7 +319,15 @@ pub struct StudioView {
     open_date_picker: Option<(String, i32, u32)>,
     revealed_passwords: std::collections::HashSet<String>,
     context_menu: Option<ContextMenuState>,
-    workspace_picker_open: bool,
+    left_drawer_search_input: Entity<StudioTextInput>,
+    left_drawer_search_draft: String,
+    left_drawer_search_query: String,
+    _left_drawer_search_sub: Subscription,
+    left_drawer_scroll: ScrollHandle,
+    left_drawer_new_component_open: bool,
+    hovered_drawer_row: Option<left_drawer::DrawerRowKey>,
+    hover_preview_dwell: left_drawer::HoverPreviewDwell,
+    last_confirmed_drawer_row: Option<left_drawer::DrawerRowKey>,
     new_component_input: Entity<StudioTextInput>,
     new_component_draft: String,
     _new_component_sub: Subscription,
@@ -377,6 +387,7 @@ impl StudioView {
             client.right_dock_tab = RightDockTab::Chat;
         }
         client.mock_mode = studio_settings.mock_mode;
+        client.left_drawer_pinned = studio_settings.left_drawer_pinned;
         if client.mock_mode {
             backend.send(ClientMessage::SetMockMode { enabled: true });
         }
@@ -616,6 +627,30 @@ impl StudioView {
                 }
             });
 
+        let left_drawer_search_input = cx.new(|cx| {
+            StudioTextInput::new(
+                cx,
+                String::new(),
+                "画面名や文字で検索",
+                TextInputStyle::default(),
+            )
+        });
+        let left_drawer_search_sub = cx.subscribe(
+            &left_drawer_search_input,
+            |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed(val) => {
+                    this.left_drawer_search_draft = val.clone();
+                    this.left_drawer_search_query = val.trim().to_string();
+                    this.clear_left_drawer_hover();
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(_) => {
+                    this.confirm_highlighted_drawer_target(cx);
+                }
+                TextInputEvent::Blurred(_) => {}
+            },
+        );
+
         let new_component_input = cx.new(|cx| {
             StudioTextInput::new(cx, String::new(), "Card", TextInputStyle::default())
         });
@@ -737,6 +772,9 @@ impl StudioView {
                         {
                             view.persist_studio_state_now();
                         }
+                        if view.poll_pending_hover_preview(now) {
+                            dirty = true;
+                        }
                         if view.ui_test.as_ref().is_some_and(UiTestDriver::is_active) {
                             dirty = true;
                         }
@@ -823,7 +861,15 @@ impl StudioView {
             open_date_picker: None,
             revealed_passwords: std::collections::HashSet::new(),
             context_menu: None,
-            workspace_picker_open: false,
+            left_drawer_search_input,
+            left_drawer_search_draft: String::new(),
+            left_drawer_search_query: String::new(),
+            _left_drawer_search_sub: left_drawer_search_sub,
+            left_drawer_scroll: ScrollHandle::new(),
+            left_drawer_new_component_open: false,
+            hovered_drawer_row: None,
+            hover_preview_dwell: left_drawer::HoverPreviewDwell::default(),
+            last_confirmed_drawer_row: None,
             new_component_input,
             new_component_draft: String::new(),
             _new_component_sub: new_component_sub,
@@ -1111,6 +1157,7 @@ impl StudioView {
             chat_presentation: self.client.chat_presentation,
             mock_mode: self.client.mock_mode,
             ai_advanced_settings_open: self.ai_advanced_settings_open,
+            left_drawer_pinned: self.client.left_drawer_pinned,
         };
         if next != self.studio_settings {
             self.studio_settings = next;
@@ -1542,6 +1589,267 @@ impl StudioView {
         }
     }
 
+    pub(super) fn set_left_drawer(
+        &mut self,
+        kind: LeftDrawerKind,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.clear_left_drawer_hover();
+        self.left_drawer_new_component_open = false;
+        self.left_drawer_search_draft.clear();
+        self.left_drawer_search_query.clear();
+        self.left_drawer_search_input
+            .update(cx, |inp, cx| inp.set_text("", cx));
+        self.left_drawer_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.client.left_drawer = kind;
+        if let Some(window) = window {
+            if kind == LeftDrawerKind::None {
+                window.focus(&self.focus_handle);
+            } else {
+                let handle = self.left_drawer_search_input.read(cx).focus_handle(cx);
+                window.focus(&handle);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn clear_left_drawer_hover(&mut self) {
+        self.hover_preview_dwell.cancel();
+        self.hovered_drawer_row = None;
+        self.client.clear_hover_preview();
+    }
+
+    pub(super) fn clear_left_drawer_search(&mut self, cx: &mut Context<Self>) {
+        self.left_drawer_search_draft.clear();
+        self.left_drawer_search_query.clear();
+        self.left_drawer_search_input
+            .update(cx, |inp, cx| inp.set_text("", cx));
+        self.clear_left_drawer_hover();
+        cx.notify();
+    }
+
+    pub(super) fn schedule_hover_left_drawer_row(
+        &mut self,
+        row: left_drawer::DrawerRowKey,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hovered_drawer_row.as_ref() == Some(&row)
+            && (self.hover_preview_dwell.is_pending_for(&row)
+                || self.client.hover_preview_target.as_ref() == Some(&row.target))
+        {
+            return;
+        }
+        self.hovered_drawer_row = Some(row.clone());
+        self.hover_preview_dwell.schedule(row, Instant::now());
+        cx.notify();
+    }
+
+    pub(super) fn poll_pending_hover_preview(&mut self, now: Instant) -> bool {
+        let Some(row) = self.hover_preview_dwell.poll_ready(now) else {
+            return false;
+        };
+        if self.client.left_drawer == LeftDrawerKind::None
+            || self.hovered_drawer_row.as_ref() != Some(&row)
+        {
+            return false;
+        }
+        if let Some(msg) = self.client.set_hover_preview(Some(row.target)) {
+            self.backend.send(msg);
+        }
+        true
+    }
+
+    pub(super) fn hover_left_drawer_row(
+        &mut self,
+        row: Option<left_drawer::DrawerRowKey>,
+        cx: &mut Context<Self>,
+    ) {
+        self.hover_preview_dwell.cancel();
+        let target = row.as_ref().map(|r| r.target.clone());
+        self.hovered_drawer_row = row;
+        if let Some(msg) = self.client.set_hover_preview(target) {
+            self.backend.send(msg);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn hover_left_drawer_target(
+        &mut self,
+        target: Option<refinel_server::EditTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        let row = target.and_then(|t| {
+            let snap = self.client.snapshot.as_ref()?;
+            let rows = left_drawer::ordered_drawer_rows(
+                self.client.left_drawer,
+                &snap.tokens,
+                self.client.active_app_screen_name(),
+                self.client.active_component_name(),
+                &self.left_drawer_search_query,
+            );
+            rows.into_iter()
+                .find(|r| r.target == t)
+                .or(Some(left_drawer::DrawerRowKey {
+                    section: if t.is_component() {
+                        left_drawer::DrawerSection::ComponentAll
+                    } else {
+                        left_drawer::DrawerSection::ScreenAll
+                    },
+                    target: t,
+                }))
+        });
+        self.hover_left_drawer_row(row, cx);
+    }
+
+    pub(super) fn step_left_drawer_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let Some(snap) = self.client.snapshot.as_ref() else {
+            return;
+        };
+        let rows = left_drawer::ordered_drawer_rows(
+            self.client.left_drawer,
+            &snap.tokens,
+            self.client.active_app_screen_name(),
+            self.client.active_component_name(),
+            &self.left_drawer_search_query,
+        );
+        if rows.is_empty() {
+            return;
+        }
+        let cur_idx = self
+            .hovered_drawer_row
+            .as_ref()
+            .and_then(|cur| rows.iter().position(|r| r == cur))
+            .or_else(|| {
+                self.client
+                    .active_target()
+                    .and_then(|t| rows.iter().position(|r| &r.target == t))
+            });
+        let len = rows.len() as i32;
+        let next_idx = match cur_idx {
+            Some(idx) => ((idx as i32 + delta).rem_euclid(len)) as usize,
+            None if delta >= 0 => 0,
+            None => rows.len() - 1,
+        };
+        let next_row = rows[next_idx].clone();
+        self.hover_left_drawer_row(Some(next_row), cx);
+    }
+
+    pub(super) fn confirm_left_drawer_row(
+        &mut self,
+        row: left_drawer::DrawerRowKey,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_confirmed_drawer_row = Some(row.clone());
+        self.confirm_left_drawer_target(row.target, window, cx);
+    }
+
+    pub(super) fn confirm_left_drawer_target(
+        &mut self,
+        target: refinel_server::EditTarget,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_debounced_commits_now();
+        self.finish_inline_text_edit(cx);
+        self.context_menu = None;
+        self.hovered_canvas_node = None;
+        self.hovered_spacing_handle = None;
+        self.open_select_id = None;
+        self.open_date_picker = None;
+        self.clear_left_drawer_hover();
+
+        if !self.client.left_drawer_pinned {
+            self.client.left_drawer = LeftDrawerKind::None;
+            self.left_drawer_new_component_open = false;
+            self.left_drawer_search_draft.clear();
+            self.left_drawer_search_query.clear();
+            self.left_drawer_search_input
+                .update(cx, |inp, cx| inp.set_text("", cx));
+        }
+
+        match target {
+            refinel_server::EditTarget::Screen { name } => {
+                let msg = self.client.select_app_screen(name);
+                self.backend.send(msg);
+            }
+            refinel_server::EditTarget::Component { name } => {
+                self.open_workspace_tab(refinel_server::EditTarget::Component { name }, cx);
+            }
+        }
+        if let Some(window) = window {
+            window.focus(&self.focus_handle);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn confirm_highlighted_drawer_target(&mut self, cx: &mut Context<Self>) {
+        if self.client.left_drawer == LeftDrawerKind::None {
+            return;
+        }
+        let row = self.hovered_drawer_row.clone().or_else(|| {
+            let snap = self.client.snapshot.as_ref()?;
+            left_drawer::ordered_drawer_rows(
+                self.client.left_drawer,
+                &snap.tokens,
+                self.client.active_app_screen_name(),
+                self.client.active_component_name(),
+                &self.left_drawer_search_query,
+            )
+            .into_iter()
+            .next()
+        });
+        if let Some(row) = row {
+            self.confirm_left_drawer_row(row, None, cx);
+        }
+    }
+
+    pub(super) fn on_root_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.client.left_drawer == LeftDrawerKind::None
+            || ev.keystroke.modifiers.control
+            || ev.keystroke.modifiers.platform
+            || ev.keystroke.modifiers.alt
+        {
+            return;
+        }
+        match ev.keystroke.key.as_str() {
+            "up" => {
+                cx.stop_propagation();
+                self.step_left_drawer_selection(-1, cx);
+            }
+            "down" => {
+                cx.stop_propagation();
+                self.step_left_drawer_selection(1, cx);
+            }
+            "enter" => {
+                cx.stop_propagation();
+                let row = self.hovered_drawer_row.clone().or_else(|| {
+                    let snap = self.client.snapshot.as_ref()?;
+                    left_drawer::ordered_drawer_rows(
+                        self.client.left_drawer,
+                        &snap.tokens,
+                        self.client.active_app_screen_name(),
+                        self.client.active_component_name(),
+                        &self.left_drawer_search_query,
+                    )
+                    .into_iter()
+                    .next()
+                });
+                if let Some(row) = row {
+                    self.confirm_left_drawer_row(row, Some(window), cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn open_workspace_tab(
         &mut self,
         target: refinel_server::EditTarget,
@@ -1550,7 +1858,7 @@ impl StudioView {
         self.flush_debounced_commits_now();
         self.finish_inline_text_edit(cx);
         self.context_menu = None;
-        self.workspace_picker_open = false;
+        self.clear_left_drawer_hover();
         self.open_select_id = None;
         self.open_date_picker = None;
         self.inspector_ui.armed_state_overrides.clear();
@@ -1565,7 +1873,7 @@ impl StudioView {
         self.flush_debounced_commits_now();
         self.finish_inline_text_edit(cx);
         self.context_menu = None;
-        self.workspace_picker_open = false;
+        self.clear_left_drawer_hover();
         self.open_select_id = None;
         self.open_date_picker = None;
         self.inspector_ui.armed_state_overrides.clear();
@@ -1580,6 +1888,7 @@ impl StudioView {
         self.flush_debounced_commits_now();
         self.finish_inline_text_edit(cx);
         self.context_menu = None;
+        self.clear_left_drawer_hover();
         self.open_select_id = None;
         self.open_date_picker = None;
         self.inspector_ui.armed_state_overrides.clear();
@@ -1596,7 +1905,11 @@ impl StudioView {
             return;
         }
         self.flush_debounced_commits_now();
-        self.workspace_picker_open = false;
+        self.left_drawer_new_component_open = false;
+        if !self.client.left_drawer_pinned {
+            self.client.left_drawer = LeftDrawerKind::None;
+        }
+        self.clear_left_drawer_hover();
         self.new_component_draft.clear();
         self.new_component_input
             .update(cx, |inp, cx| inp.set_text("", cx));

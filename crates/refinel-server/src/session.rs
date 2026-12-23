@@ -775,13 +775,10 @@ impl DevSession {
                         .map_err(SessionError::InvalidComponent)?;
                 let rt = Runtime::new(preview_app)?;
                 let mut snap = enrich_snapshot(rt.snapshot(), doc.source_path.as_deref());
-                snap.tokens.screens = doc
-                    .resolved
-                    .app
-                    .screens
-                    .iter()
-                    .map(|s| s.name.clone())
-                    .collect();
+                let app_tokens = doc.runtime.tokens();
+                snap.tokens.screens = app_tokens.screens.clone();
+                snap.tokens.screen_summaries = app_tokens.screen_summaries.clone();
+                snap.tokens.components = app_tokens.components.clone();
                 for comp in &mut snap.tokens.components {
                     if let Some(loaded) =
                         doc.resolved.components.iter().find(|c| c.name == comp.name)
@@ -789,7 +786,51 @@ impl DevSession {
                         comp.file = loaded.file.clone();
                     }
                 }
+                snap.revision = doc.runtime.revision();
                 Ok((snap, doc.source.clone(), doc.can_undo(), doc.can_redo()))
+            }
+        }
+    }
+
+    /// Generates a non-destructive preview snapshot for any screen or component without
+    /// modifying live runtime state, `screen_stack`, selection, or undo history.
+    pub async fn preview_target_snapshot(
+        &self,
+        target: &EditTarget,
+        param_overrides: &BTreeMap<String, RuntimeValue>,
+    ) -> Result<RuntimeSnapshot, SessionError> {
+        let doc = self.doc.lock().await;
+        match target {
+            EditTarget::Screen { name } => {
+                let mut snap = doc.runtime.preview_screen(name)?;
+                for comp in &mut snap.tokens.components {
+                    if let Some(loaded) =
+                        doc.resolved.components.iter().find(|c| c.name == comp.name)
+                    {
+                        comp.file = loaded.file.clone();
+                    }
+                }
+                Ok(enrich_snapshot(snap, doc.source_path.as_deref()))
+            }
+            EditTarget::Component { name } => {
+                let preview_app =
+                    build_component_preview_app(&doc.resolved.app, name, param_overrides)
+                        .map_err(SessionError::InvalidComponent)?;
+                let rt = Runtime::new(preview_app)?;
+                let mut snap = enrich_snapshot(rt.snapshot(), doc.source_path.as_deref());
+                let app_tokens = doc.runtime.tokens();
+                snap.tokens.screens = app_tokens.screens.clone();
+                snap.tokens.screen_summaries = app_tokens.screen_summaries.clone();
+                snap.tokens.components = app_tokens.components.clone();
+                for comp in &mut snap.tokens.components {
+                    if let Some(loaded) =
+                        doc.resolved.components.iter().find(|c| c.name == comp.name)
+                    {
+                        comp.file = loaded.file.clone();
+                    }
+                }
+                snap.revision = doc.runtime.revision();
+                Ok(snap)
             }
         }
     }
