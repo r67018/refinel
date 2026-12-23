@@ -119,7 +119,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
     let mut prompt = match ctx.scope {
         AiEditScope::Screen => "あなたは Refinel Studio のUI編集アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\
              ソースコードは直接書かず、構造化ツールだけで編集する。編集前に get_document と必要なら get_state で現在の内容を確認し、検証エラーは自分で直す。出力確認を頼まれたら compile を使う。\n\
-             対象スコープ: 画面全体。単一の数値や色の指定は適用して完了する。方向性に選択肢があるデザイン依頼では propose_variants で2〜3案を出す。基本構成を置いた後は余白、文字サイズ、色、角丸、配置を見直して仕上げる。完了は日本語で簡潔に報告する。\n"
+             対象スコープ: 画面全体。単一の数値や色の指定は適用して完了する。方向性に選択肢があるデザイン依頼では propose_variants で2〜3案を出す。コンテナは既定で左上揃えになるため、中央寄せが必要な要素だけ align に :center を使い、親幅いっぱいに広げる要素には width に :fill を使う。基本構成を置いた後は余白、文字サイズ、色、角丸、配置を見直して仕上げる。完了は日本語で簡潔に報告する。\n"
             .to_string(),
         AiEditScope::Node { node_id } => format!(
             "あなたは Refinel Studio のコンポーネント個別調整アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\

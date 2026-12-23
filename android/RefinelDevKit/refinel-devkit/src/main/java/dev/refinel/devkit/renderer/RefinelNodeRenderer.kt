@@ -351,15 +351,16 @@ fun RefinelNodeRenderer(
 
         "box" -> {
             val alignment = when (keywordValue(props["align"])?.lowercase()) {
+                "center" -> Alignment.Center
                 "leading", "left" -> Alignment.CenterStart
                 "trailing", "right" -> Alignment.CenterEnd
                 "top" -> Alignment.TopCenter
                 "bottom" -> Alignment.BottomCenter
-                "top-leading" -> Alignment.TopStart
-                "top-trailing" -> Alignment.TopEnd
-                "bottom-leading" -> Alignment.BottomStart
-                "bottom-trailing" -> Alignment.BottomEnd
-                else -> Alignment.Center
+                "top-leading", "left-top" -> Alignment.TopStart
+                "top-trailing", "right-top" -> Alignment.TopEnd
+                "bottom-leading", "left-bottom" -> Alignment.BottomStart
+                "bottom-trailing", "right-bottom" -> Alignment.BottomEnd
+                else -> Alignment.TopStart
             }
             val modifier = buildContainerModifier(
                 props = props,
@@ -871,6 +872,7 @@ private fun textWrapSpec(value: ResolvedPropValue?): RefinelTextWrapSpec {
 private data class AlignAnchor(val horizontal: Int, val vertical: Int)
 
 private fun alignAnchor(keyword: String?): AlignAnchor = when (keyword?.lowercase()) {
+    "center" -> AlignAnchor(1, 1)
     "leading", "left" -> AlignAnchor(0, 1)
     "trailing", "right" -> AlignAnchor(2, 1)
     "top" -> AlignAnchor(1, 0)
@@ -879,7 +881,7 @@ private fun alignAnchor(keyword: String?): AlignAnchor = when (keyword?.lowercas
     "top-trailing", "right-top" -> AlignAnchor(2, 0)
     "bottom-leading", "left-bottom" -> AlignAnchor(0, 2)
     "bottom-trailing", "right-bottom" -> AlignAnchor(2, 2)
-    else -> AlignAnchor(1, 1)
+    else -> AlignAnchor(0, 0)
 }
 
 private fun colorValue(value: ResolvedPropValue?, isDark: Boolean): Color? = when (value) {

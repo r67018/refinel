@@ -2608,7 +2608,7 @@ fn addable_props_for_kind(kind: &str) -> Vec<AddablePropSpec> {
             AddablePropSpec { name: "weight", label: "ウェイト", default_value: LiteralValue::Keyword("semibold".into()) },
             AddablePropSpec { name: "size", label: "サイズ", default_value: LiteralValue::Int(16) },
             AddablePropSpec { name: "color", label: "文字色", default_value: LiteralValue::Str("#2563EB".into()) },
-            AddablePropSpec { name: "align", label: "テキスト揃え", default_value: LiteralValue::Keyword("center".into()) },
+            AddablePropSpec { name: "align", label: "テキスト揃え", default_value: LiteralValue::Keyword("leading".into()) },
             AddablePropSpec { name: "bg", label: "背景色", default_value: LiteralValue::Str("#E2E8F0".into()) },
             AddablePropSpec { name: "padding", label: "パディング", default_value: LiteralValue::Int(8) },
             AddablePropSpec { name: "radius", label: "角丸", default_value: LiteralValue::Int(8) },
@@ -2629,7 +2629,7 @@ fn addable_props_for_kind(kind: &str) -> Vec<AddablePropSpec> {
         "vstack" | "hstack" => vec![
             AddablePropSpec { name: "gap", label: "要素間隔", default_value: LiteralValue::Int(12) },
             AddablePropSpec { name: "padding", label: "パディング", default_value: LiteralValue::Int(16) },
-            AddablePropSpec { name: "align", label: "整列", default_value: LiteralValue::Keyword("center".into()) },
+            AddablePropSpec { name: "align", label: "整列", default_value: LiteralValue::Keyword("top-leading".into()) },
             AddablePropSpec { name: "bg", label: "背景色", default_value: LiteralValue::Str("#F1F5F9".into()) },
             AddablePropSpec { name: "radius", label: "角丸", default_value: LiteralValue::Int(12) },
             AddablePropSpec { name: "width", label: "幅", default_value: LiteralValue::Int(240) },
@@ -2637,7 +2637,7 @@ fn addable_props_for_kind(kind: &str) -> Vec<AddablePropSpec> {
         ],
         "box" => vec![
             AddablePropSpec { name: "padding", label: "パディング", default_value: LiteralValue::Int(12) },
-            AddablePropSpec { name: "align", label: "整列", default_value: LiteralValue::Keyword("center".into()) },
+            AddablePropSpec { name: "align", label: "整列", default_value: LiteralValue::Keyword("top-leading".into()) },
             AddablePropSpec { name: "bg", label: "背景色", default_value: LiteralValue::Str("#F1F5F9".into()) },
             AddablePropSpec { name: "radius", label: "角丸", default_value: LiteralValue::Int(12) },
             AddablePropSpec { name: "width", label: "幅", default_value: LiteralValue::Int(120) },

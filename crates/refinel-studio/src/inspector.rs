@@ -5976,7 +5976,7 @@ fn render_align_editor(
 ) -> AnyElement {
     let current = match effective {
         ResolvedPropValue::Keyword { value } => fonts::normalize_keyword(value).to_string(),
-        _ => "center".to_string(),
+        _ => "top-leading".to_string(),
     };
     let anchor = AlignAnchor::from_keyword(Some(current.as_str()));
     let edit_id = editable_node_id(node).to_string();
@@ -6694,10 +6694,10 @@ fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) -> ResolvedPr
             ResolvedPropValue::Number { value: 0.0 }
         }
         "align" => ResolvedPropValue::Keyword {
-            value: if kind == "text-field" {
+            value: if matches!(kind, "text" | "text-field") {
                 "leading".to_string()
             } else {
-                "center".to_string()
+                "top-leading".to_string()
             },
         },
         "wrap" => ResolvedPropValue::Keyword {
@@ -7339,8 +7339,10 @@ mod tests {
             align_axis_keyword(Some("top-leading"), None, Some(AxisAlign::End)),
             "bottom-leading"
         );
-        assert_eq!(align_axis_keyword(None, Some(AxisAlign::Start), None), "leading");
-        assert_eq!(align_axis_keyword(None, None, Some(AxisAlign::Start)), "top");
+        assert_eq!(align_axis_keyword(None, Some(AxisAlign::End), None), "top-trailing");
+        assert_eq!(align_axis_keyword(None, None, Some(AxisAlign::End)), "bottom-leading");
+        assert_eq!(align_axis_keyword(None, Some(AxisAlign::Center), None), "top");
+        assert_eq!(align_axis_keyword(None, None, Some(AxisAlign::Center)), "leading");
         assert_eq!(
             align_axis_keyword(Some("top"), Some(AxisAlign::Center), None),
             "top"

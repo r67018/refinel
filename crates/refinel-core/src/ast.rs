@@ -910,10 +910,17 @@ pub struct AlignAnchor {
 }
 
 impl AlignAnchor {
+    pub const TOP_LEADING: Self = Self {
+        horizontal: AxisAlign::Start,
+        vertical: AxisAlign::Start,
+    };
+
     pub const CENTER: Self = Self {
         horizontal: AxisAlign::Center,
         vertical: AxisAlign::Center,
     };
+
+    pub const DEFAULT: Self = Self::TOP_LEADING;
 
     pub const fn new(horizontal: AxisAlign, vertical: AxisAlign) -> Self {
         Self {
@@ -924,18 +931,19 @@ impl AlignAnchor {
 
     pub fn from_keyword(keyword: Option<&str>) -> Self {
         let Some(raw) = keyword else {
-            return Self::CENTER;
+            return Self::DEFAULT;
         };
         match raw.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
+            "center" => Self::CENTER,
             "leading" | "left" => Self::new(AxisAlign::Start, AxisAlign::Center),
             "trailing" | "right" => Self::new(AxisAlign::End, AxisAlign::Center),
             "top" => Self::new(AxisAlign::Center, AxisAlign::Start),
             "bottom" => Self::new(AxisAlign::Center, AxisAlign::End),
-            "top-leading" | "left-top" => Self::new(AxisAlign::Start, AxisAlign::Start),
+            "top-leading" | "left-top" => Self::TOP_LEADING,
             "top-trailing" | "right-top" => Self::new(AxisAlign::End, AxisAlign::Start),
             "bottom-leading" | "left-bottom" => Self::new(AxisAlign::Start, AxisAlign::End),
             "bottom-trailing" | "right-bottom" => Self::new(AxisAlign::End, AxisAlign::End),
-            _ => Self::CENTER,
+            _ => Self::DEFAULT,
         }
     }
 

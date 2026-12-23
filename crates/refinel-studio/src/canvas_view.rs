@@ -2006,7 +2006,6 @@ fn render_node_inner(
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_center()
                 .when(icon_name.is_some() && has_text, |el| el.gap(px(6.0)))
                 .p(px(padding))
                 .rounded(px(radius))
@@ -2015,6 +2014,11 @@ fn render_node_inner(
                 .text_size(px(size_pt))
                 .line_height(px((size_pt * 1.24).max(16.0)))
                 .text_color(fg);
+            d = match text_align.as_str() {
+                "center" => d.justify_center(),
+                "trailing" | "right" => d.justify_end(),
+                _ => d.justify_start(),
+            };
             if !is_root
                 && number_val(props.get("width")).is_none()
                 && !is_fill_val(props.get("width"))
@@ -3069,6 +3073,18 @@ pub fn inline_text_edit_style(
     } else {
         (size_pt * 1.24).max(16.0)
     };
+    let align = if is_button {
+        TextHorizontalAlign::Center
+    } else {
+        match keyword_val(props.get("align"))
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("center") => TextHorizontalAlign::Center,
+            Some("trailing") | Some("right") => TextHorizontalAlign::Trailing,
+            _ => TextHorizontalAlign::Leading,
+        }
+    };
     Some(TextInputStyle {
         font_family: family,
         font_weight: weight.to_gpui(),
@@ -3081,7 +3097,7 @@ pub fn inline_text_edit_style(
         radius: 0.0,
         pad_x,
         pad_y,
-        align: TextHorizontalAlign::Center,
+        align,
         masked: false,
         multiline: false,
         max_lines: 1,
@@ -3868,6 +3884,6 @@ mod tests {
             (line_height - 29.76).abs() < 0.01,
             "line_height={line_height}"
         );
-        assert_eq!(style.align, TextHorizontalAlign::Center);
+        assert_eq!(style.align, TextHorizontalAlign::Leading);
     }
 }

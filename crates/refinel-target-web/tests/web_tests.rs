@@ -1645,8 +1645,8 @@ fn named_styles_apply_to_matching_nodes_and_keep_local_overrides() {
 }
 
 #[test]
-fn non_root_stacks_center_children_along_main_axis() {
-    let src = r##"(app CenteredStacks
+fn stacks_default_to_top_leading_and_center_when_requested() {
+    let src = r##"(app DefaultAndCenteredStacks
   (tokens
     (color :bg :light "#FFFFFF" :dark "#111827")
     (space :sm 8))
@@ -1662,15 +1662,16 @@ fn non_root_stacks_center_children_along_main_axis() {
     let css = &bundle.files["styles.css"];
 
     let root = web_css_rule(css, "[data-refinel-id=\"root\"]");
-    assert_eq!(web_css_value(root, "justify-content"), "center");
+    assert_eq!(web_css_value(root, "align-items"), "flex-start");
+    assert_eq!(web_css_value(root, "justify-content"), "flex-start");
 
     let header = web_css_rule(css, "[data-refinel-id=\"header\"]");
     assert_eq!(web_css_value(header, "align-items"), "center");
     assert_eq!(web_css_value(header, "justify-content"), "center");
 
     let panel = web_css_rule(css, "[data-refinel-id=\"panel\"]");
-    assert_eq!(web_css_value(panel, "align-items"), "center");
-    assert_eq!(web_css_value(panel, "justify-content"), "center");
+    assert_eq!(web_css_value(panel, "align-items"), "flex-start");
+    assert_eq!(web_css_value(panel, "justify-content"), "flex-start");
 }
 
 #[test]

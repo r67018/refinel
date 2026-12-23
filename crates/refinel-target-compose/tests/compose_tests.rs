@@ -131,11 +131,11 @@ fn compiles_counter_example_to_unstyled_jetpack_compose() {
     // Layouts, testTags, and conditional keys
     assert!(screen.contains("Column("));
     assert!(screen.contains(
-        "verticalArrangement = Arrangement.spacedBy(RefinelTokens.spaceMd, alignment = Alignment.CenterVertically)"
+        "verticalArrangement = Arrangement.spacedBy(RefinelTokens.spaceMd, alignment = Alignment.Top)"
     ));
     assert!(screen.contains("Row("));
     assert!(screen.contains(
-        "horizontalArrangement = Arrangement.spacedBy(RefinelTokens.spaceSm, alignment = Alignment.CenterHorizontally)"
+        "horizontalArrangement = Arrangement.spacedBy(RefinelTokens.spaceSm, alignment = Alignment.Start)"
     ));
     assert!(screen.contains(".testTag(\"home\")"));
     assert!(screen.contains(".testTag(\"title\")"));

@@ -216,7 +216,7 @@ fn stmt_schema() -> Value {
 fn node_schema() -> Value {
     json!({
         "type": "object",
-        "description": "View node {id,kind,props?,condition?,for?,children?}. Props hold JSON literals, ':keyword/:token/:icon/:style' strings, {action,args}, {bind}, or expression objects. if needs condition and 2 children; for uses {item,items,key?} and 1 child.",
+        "description": "View node {id,kind,props?,condition?,for?,children?}. Props hold JSON literals, ':keyword/:token/:icon/:style' strings, {action,args}, {bind}, or expression objects. Containers default to top-leading alignment and text defaults to leading; use align ':center' only when centering is intended and width/height ':fill' to fill available space. if needs condition and 2 children; for uses {item,items,key?} and 1 child.",
         "properties": {
             "id": { "type": "string" },
             "kind": {

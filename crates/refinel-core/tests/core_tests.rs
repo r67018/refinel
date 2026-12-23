@@ -1940,6 +1940,53 @@ fn verify_stacks_accept_two_dimensional_align_keywords() {
 }
 
 #[test]
+fn align_anchor_defaults_to_top_leading_and_parses_all_keywords() {
+    use refinel_core::{AlignAnchor, AxisAlign};
+
+    assert_eq!(AlignAnchor::from_keyword(None), AlignAnchor::TOP_LEADING);
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("unknown")),
+        AlignAnchor::TOP_LEADING
+    );
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("center")),
+        AlignAnchor::CENTER
+    );
+    assert_eq!(
+        AlignAnchor::from_keyword(Some(":top-leading")),
+        AlignAnchor::new(AxisAlign::Start, AxisAlign::Start)
+    );
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("leading")),
+        AlignAnchor::new(AxisAlign::Start, AxisAlign::Center)
+    );
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("trailing")),
+        AlignAnchor::new(AxisAlign::End, AxisAlign::Center)
+    );
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("top")),
+        AlignAnchor::new(AxisAlign::Center, AxisAlign::Start)
+    );
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("bottom")),
+        AlignAnchor::new(AxisAlign::Center, AxisAlign::End)
+    );
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("top-trailing")),
+        AlignAnchor::new(AxisAlign::End, AxisAlign::Start)
+    );
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("bottom-leading")),
+        AlignAnchor::new(AxisAlign::Start, AxisAlign::End)
+    );
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("bottom-trailing")),
+        AlignAnchor::new(AxisAlign::End, AxisAlign::End)
+    );
+}
+
+#[test]
 fn verify_text_wrap_accepts_modes_and_rejects_invalid_values() {
     let valid = r#"
 (app WrapApp
