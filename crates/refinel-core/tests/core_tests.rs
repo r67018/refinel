@@ -711,39 +711,22 @@ fn shared_json_protocol_wire_format_matches_contract() {
 
 #[test]
 fn target_id_parsing_formatting_and_enumeration() {
-    assert_eq!(TargetId::all().len(), 5);
-    assert_eq!(
-        TargetId::all(),
-        &[
-            TargetId::SwiftUi,
-            TargetId::Web,
-            TargetId::Compose,
-            TargetId::WinUi3,
-            TargetId::Gtk4,
-        ]
-    );
+    assert_eq!(TargetId::all().len(), 2);
+    assert_eq!(TargetId::all(), &[TargetId::SwiftUi, TargetId::Compose]);
 
     assert_eq!(TargetId::parse("swiftui"), Some(TargetId::SwiftUi));
     assert_eq!(TargetId::parse("SwiftUI"), Some(TargetId::SwiftUi));
-    assert_eq!(TargetId::parse("web"), Some(TargetId::Web));
-    assert_eq!(TargetId::parse(" web "), Some(TargetId::Web));
     assert_eq!(TargetId::parse("compose"), Some(TargetId::Compose));
     assert_eq!(TargetId::parse("jetpack-compose"), Some(TargetId::Compose));
     assert_eq!(TargetId::parse("jetpack_compose"), Some(TargetId::Compose));
-    assert_eq!(TargetId::parse("winui3"), Some(TargetId::WinUi3));
-    assert_eq!(TargetId::parse("winui"), Some(TargetId::WinUi3));
-    assert_eq!(TargetId::parse("winui-3"), Some(TargetId::WinUi3));
-    assert_eq!(TargetId::parse("gtk4"), Some(TargetId::Gtk4));
-    assert_eq!(TargetId::parse("gtk"), Some(TargetId::Gtk4));
-    assert_eq!(TargetId::parse("gtk-4"), Some(TargetId::Gtk4));
+    assert_eq!(TargetId::parse("web"), None);
+    assert_eq!(TargetId::parse("winui3"), None);
+    assert_eq!(TargetId::parse("gtk4"), None);
     assert_eq!(TargetId::parse("flutter"), None);
     assert_eq!(TargetId::parse(""), None);
 
     assert_eq!(TargetId::SwiftUi.as_str(), "swiftui");
-    assert_eq!(TargetId::Web.as_str(), "web");
     assert_eq!(TargetId::Compose.as_str(), "compose");
-    assert_eq!(TargetId::WinUi3.as_str(), "winui3");
-    assert_eq!(TargetId::Gtk4.as_str(), "gtk4");
 
     for &target in TargetId::all() {
         assert_eq!(TargetId::parse(target.as_str()), Some(target));
@@ -783,35 +766,40 @@ fn compiler_registry_registers_and_dispatches_targets() {
     assert!(registry.supported_targets().is_empty());
 
     registry.register(StubCompiler {
-        target: TargetId::Web,
-        file_name: "index.html",
-    });
-    registry.register(StubCompiler {
         target: TargetId::Compose,
         file_name: "HomeScreen.kt",
     });
 
-    assert_eq!(
-        registry.supported_targets(),
-        vec!["compose".to_string(), "web".to_string()]
-    );
-
-    let web_bundle = registry.compile(TargetId::Web, &app).unwrap();
-    assert_eq!(web_bundle.target, "web");
-    assert_eq!(
-        web_bundle.files.get("index.html").map(String::as_str),
-        Some("app=CounterApp")
-    );
-    assert_eq!(web_bundle.permissions, vec!["clipboard/copy".to_string()]);
+    assert_eq!(registry.supported_targets(), vec!["compose".to_string()]);
 
     // Alias lookup via compile_by_name
     let compose_bundle = registry.compile_by_name("jetpack-compose", &app).unwrap();
     assert_eq!(compose_bundle.target, "compose");
-    assert!(compose_bundle.files.contains_key("HomeScreen.kt"));
+    assert_eq!(
+        compose_bundle.files.get("HomeScreen.kt").map(String::as_str),
+        Some("app=CounterApp")
+    );
+    assert_eq!(
+        compose_bundle.permissions,
+        vec!["clipboard/copy".to_string()]
+    );
 
     // Known TargetId that is not registered -> UnsupportedTarget
-    let unregistered = registry.compile(TargetId::Gtk4, &app).unwrap_err();
-    assert!(matches!(unregistered, CompileError::UnsupportedTarget(ref t) if t == "gtk4"));
+    let unregistered = registry.compile(TargetId::SwiftUi, &app).unwrap_err();
+    assert!(matches!(unregistered, CompileError::UnsupportedTarget(ref t) if t == "swiftui"));
+
+    // Register SwiftUi and compile directly
+    registry.register(StubCompiler {
+        target: TargetId::SwiftUi,
+        file_name: "HomeView.swift",
+    });
+    assert_eq!(
+        registry.supported_targets(),
+        vec!["compose".to_string(), "swiftui".to_string()]
+    );
+    let swift_bundle = registry.compile(TargetId::SwiftUi, &app).unwrap();
+    assert_eq!(swift_bundle.target, "swiftui");
+    assert!(swift_bundle.files.contains_key("HomeView.swift"));
 
     // Completely unknown target name -> UnsupportedTarget
     let unknown = registry.compile_by_name("flutter", &app).unwrap_err();
@@ -834,24 +822,12 @@ fn verify_for_target_enforces_capability_support_matrix() {
 
     for &target in TargetId::all() {
         assert!(capability_supported_on("clipboard/copy", target));
-        assert!(!capability_supported_on("foo/bar", target));
-    }
-    assert!(!capability_supported_on("haptics/impact", TargetId::Web));
-    assert!(!capability_supported_on(
-        "biometrics/authenticate",
-        TargetId::Web
-    ));
-    for target in [
-        TargetId::SwiftUi,
-        TargetId::Compose,
-        TargetId::WinUi3,
-        TargetId::Gtk4,
-    ] {
         assert!(capability_supported_on("haptics/impact", target));
         assert!(capability_supported_on("biometrics/authenticate", target));
+        assert!(!capability_supported_on("foo/bar", target));
     }
 
-    // 1. clipboard/copy passes on Web, SwiftUi, and all other targets
+    // 1. clipboard/copy passes on all targets
     for &target in TargetId::all() {
         let rep = verify_source_for_target(COUNTER_RFL, Some(target));
         assert!(
@@ -861,7 +837,7 @@ fn verify_for_target_enforces_capability_support_matrix() {
         );
     }
 
-    // 2. haptics/impact passes on native targets, fails with E014 on Web
+    // 2. haptics/impact passes on all native targets
     let haptics_app = r#"
 (app HapticsApp
   (capabilities
@@ -873,12 +849,7 @@ fn verify_for_target_enforces_capability_support_matrix() {
       (button :id "btn" :label "Buzz" :on-tap (call buzz)))))
 "#;
     assert!(verify_source(haptics_app).valid);
-    for target in [
-        TargetId::SwiftUi,
-        TargetId::Compose,
-        TargetId::WinUi3,
-        TargetId::Gtk4,
-    ] {
+    for &target in TargetId::all() {
         let rep = verify_source_for_target(haptics_app, Some(target));
         assert!(
             rep.valid,
@@ -886,31 +857,8 @@ fn verify_for_target_enforces_capability_support_matrix() {
             target, rep.diagnostics
         );
     }
-    let haptics_web = verify_source_for_target(haptics_app, Some(TargetId::Web));
-    assert!(!haptics_web.valid);
-    let e014_diags: Vec<_> = haptics_web
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error && d.code == "E014")
-        .collect();
-    assert!(
-        e014_diags.len() >= 2,
-        "expected E014 on both (use ...) and call site, got: {:?}",
-        haptics_web.diagnostics
-    );
-    assert!(
-        e014_diags
-            .iter()
-            .all(|d| { d.message.contains("haptics/impact") && d.message.contains("web") })
-    );
 
-    // StubCompiler using verify_app_for_target("", app, Some(Web)) rejects haptics/impact
-    let haptics_ast = parse_app(haptics_app).unwrap();
-    let app_web_rep = verify_app_for_target("", &haptics_ast, Some(TargetId::Web));
-    assert!(!app_web_rep.valid);
-    assert!(app_web_rep.diagnostics.iter().any(|d| d.code == "E014"));
-
-    // 3. biometrics/authenticate passes on SwiftUi/native, fails with E014 on Web
+    // 3. biometrics/authenticate passes on all native targets
     let bio_app = r#"
 (app BioApp
   (capabilities
@@ -925,12 +873,9 @@ fn verify_for_target_enforces_capability_support_matrix() {
         (button :id "btn" :label "Unlock" :on-tap (call unlock))))))
 "#;
     assert!(verify_source(bio_app).valid);
-    assert!(verify_source_for_target(bio_app, Some(TargetId::SwiftUi)).valid);
-    let bio_web = verify_source_for_target(bio_app, Some(TargetId::Web));
-    assert!(!bio_web.valid);
-    assert!(bio_web.diagnostics.iter().any(|d| d.code == "E014"
-        && d.message.contains("biometrics/authenticate")
-        && d.message.contains("web")));
+    for &target in TargetId::all() {
+        assert!(verify_source_for_target(bio_app, Some(target)).valid);
+    }
 
     // 4. Unknown capability foo/bar still fails with unknown_capability
     let unknown_cap_app = r#"
@@ -943,36 +888,32 @@ fn verify_for_target_enforces_capability_support_matrix() {
     (view
       (button :id "btn" :label "Run" :on-tap (call run)))))
 "#;
-    let unknown_web = verify_source_for_target(unknown_cap_app, Some(TargetId::Web));
-    assert!(!unknown_web.valid);
+    let unknown_swift = verify_source_for_target(unknown_cap_app, Some(TargetId::SwiftUi));
+    assert!(!unknown_swift.valid);
     assert!(
-        unknown_web
+        unknown_swift
             .diagnostics
             .iter()
             .any(|d| d.code == "unknown_capability")
     );
     assert!(
-        !unknown_web.diagnostics.iter().any(|d| d.code == "E014"),
+        !unknown_swift.diagnostics.iter().any(|d| d.code == "E014"),
         "unknown capability should not emit E014"
     );
 
     for &target in TargetId::all() {
-        let expected = target != TargetId::Gtk4;
-        assert_eq!(
+        assert!(
             capability_supported_on("http/get", target),
-            expected,
             "http/get support for {}",
             target.as_str()
         );
-        assert_eq!(
+        assert!(
             capability_supported_on("http/post", target),
-            expected,
             "http/post support for {}",
             target.as_str()
         );
-        assert_eq!(
+        assert!(
             capability_supported_on("http/post-json", target),
-            expected,
             "http/post-json support for {}",
             target.as_str()
         );
@@ -1052,12 +993,7 @@ fn http_capabilities_support_builtin_response_types() {
         report.diagnostics
     );
 
-    for target in [
-        TargetId::SwiftUi,
-        TargetId::Web,
-        TargetId::Compose,
-        TargetId::WinUi3,
-    ] {
+    for &target in TargetId::all() {
         let target_report = verify_source_for_target(source, Some(target));
         assert!(
             target_report.valid,
@@ -1066,14 +1002,6 @@ fn http_capabilities_support_builtin_response_types() {
             target_report.diagnostics
         );
     }
-    let gtk4_report = verify_source_for_target(source, Some(TargetId::Gtk4));
-    assert!(!gtk4_report.valid);
-    assert!(
-        gtk4_report
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E014" && d.message.contains("http/get"))
-    );
 
     let bad_arity = r#"
 (app NetApp

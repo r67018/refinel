@@ -9,20 +9,14 @@ use thiserror::Error;
 #[serde(rename_all = "snake_case")]
 pub enum TargetId {
     SwiftUi,
-    Web,
     Compose,
-    WinUi3,
-    Gtk4,
 }
 
 impl TargetId {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "swiftui" => Some(Self::SwiftUi),
-            "web" => Some(Self::Web),
             "compose" | "jetpack-compose" | "jetpack_compose" => Some(Self::Compose),
-            "winui3" | "winui" | "winui-3" => Some(Self::WinUi3),
-            "gtk4" | "gtk" | "gtk-4" => Some(Self::Gtk4),
             _ => None,
         }
     }
@@ -30,21 +24,12 @@ impl TargetId {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::SwiftUi => "swiftui",
-            Self::Web => "web",
             Self::Compose => "compose",
-            Self::WinUi3 => "winui3",
-            Self::Gtk4 => "gtk4",
         }
     }
 
     pub fn all() -> &'static [TargetId] {
-        &[
-            Self::SwiftUi,
-            Self::Web,
-            Self::Compose,
-            Self::WinUi3,
-            Self::Gtk4,
-        ]
+        &[Self::SwiftUi, Self::Compose]
     }
 }
 

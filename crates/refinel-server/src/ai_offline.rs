@@ -235,13 +235,13 @@ fn is_icon_intent(norm: &str, lower: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AxisIntent {
+pub(crate) enum AxisIntent {
     Horizontal,
     Vertical,
     Toggle,
 }
 
-fn detect_axis_intent(norm: &str, lower: &str) -> Option<AxisIntent> {
+pub(crate) fn detect_axis_intent(norm: &str, lower: &str) -> Option<AxisIntent> {
     if norm.contains("並びを切り替え")
         || norm.contains("向きを切り替え")
         || norm.contains("軸を切り替え")
@@ -1235,12 +1235,6 @@ fn detect_target_name(lower: &str) -> Option<&'static str> {
         || contains_ascii_word(lower, "kotlin")
     {
         Some("compose")
-    } else if lower.contains("winui") || contains_ascii_word(lower, "windows") {
-        Some("winui3")
-    } else if lower.contains("gtk") || contains_ascii_word(lower, "linux") {
-        Some("gtk4")
-    } else if contains_ascii_word(lower, "web") || contains_ascii_word(lower, "html") {
-        Some("web")
     } else {
         None
     }
@@ -1498,7 +1492,7 @@ fn step_weight(current: Option<&str>, delta: i32) -> &'static str {
     WEIGHTS[next]
 }
 
-fn detect_color(original: &str, norm: &str, lower: &str) -> Option<(String, String)> {
+pub(crate) fn detect_color(original: &str, norm: &str, lower: &str) -> Option<(String, String)> {
     if let Some(hex) = extract_hex_color(original) {
         return Some((hex.clone(), hex));
     }
@@ -1565,7 +1559,7 @@ fn extract_quoted_string(text: &str) -> Option<String> {
     None
 }
 
-fn extract_number_near(text: &str, anchors: &[&str]) -> Option<f64> {
+pub(crate) fn extract_number_near(text: &str, anchors: &[&str]) -> Option<f64> {
     let lower = text.to_ascii_lowercase();
     for anchor in anchors {
         let anchor_lower = anchor.to_ascii_lowercase();
@@ -1758,7 +1752,7 @@ fn pick_stack_target<'a>(
     }
 }
 
-fn find_explicit_node_in_prompt<'a>(
+pub(crate) fn find_explicit_node_in_prompt<'a>(
     node: &'a RenderNode,
     lower_prompt: &str,
 ) -> Option<&'a RenderNode> {
@@ -1790,11 +1784,27 @@ fn find_role_hint_node<'a>(
     lower: &str,
     allowed_kinds: &[&str],
 ) -> Option<&'a RenderNode> {
+    if (norm.contains("サブタイトル") || lower.contains("subtitle"))
+        && allowed_kinds.contains(&"text")
+    {
+        return find_node_by_predicate(root, |n| {
+            n.kind == "text" && n.id.to_ascii_lowercase().contains("subtitle")
+        });
+    }
     if (norm.contains("タイトル") || norm.contains("見出し") || lower.contains("title"))
         && allowed_kinds.contains(&"text")
     {
         return find_node_by_predicate(root, |n| {
-            n.kind == "text" && n.id.to_ascii_lowercase().contains("title")
+            n.kind == "text" && n.id.eq_ignore_ascii_case("title")
+        })
+        .or_else(|| {
+            find_node_by_predicate(root, |n| {
+                let id = n.id.to_ascii_lowercase();
+                n.kind == "text"
+                    && id.contains("title")
+                    && !id.contains("subtitle")
+                    && !id.contains("sub_title")
+            })
         })
         .or_else(|| find_node_by_predicate(root, |n| n.kind == "text"));
     }
@@ -1821,7 +1831,7 @@ fn find_role_hint_node<'a>(
     None
 }
 
-fn find_node_by_predicate<F>(node: &RenderNode, pred: F) -> Option<&RenderNode>
+pub(crate) fn find_node_by_predicate<F>(node: &RenderNode, pred: F) -> Option<&RenderNode>
 where
     F: Fn(&RenderNode) -> bool + Copy,
 {

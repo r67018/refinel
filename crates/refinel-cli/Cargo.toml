@@ -13,10 +13,7 @@ default = ["all-targets"]
 all-targets = ["refinel-server/all-targets"]
 studio-fast = []
 target-swiftui = ["refinel-server/target-swiftui"]
-target-web = ["refinel-server/target-web"]
 target-compose = ["refinel-server/target-compose"]
-target-winui3 = ["refinel-server/target-winui3"]
-target-gtk4 = ["refinel-server/target-gtk4"]
 
 [dependencies]
 refinel-core = { path = "../refinel-core" }

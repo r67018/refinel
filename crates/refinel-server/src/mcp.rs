@@ -302,10 +302,16 @@ pub fn tool_definitions() -> Vec<Value> {
                         "description": "Set multiple properties at once on node_id (or state); null removes."
                     },
                     "prop": { "type": "string", "description": "Property name." },
-                    "value": { "description": "JSON literal, ':keyword/:token/:icon/:style' string, {action,args}, {bind}, or expression object with kind." },
+                    "value": {
+                        "type": ["string", "number", "boolean", "object"],
+                        "description": "JSON literal (numbers for size/radius/padding/gap/width/height/shadow), ':keyword/:token/:icon/:style' string, {action,args}, {bind}, or expression object with kind."
+                    },
                     "token_ref": { "type": "string", "description": "Token ref like ':color/primary'; with node_id+prop binds it, without updates definition." },
                     "icon_ref": { "type": "string", "description": "Icon ref like ':icon/copy'." },
-                    "toggle_stack_axis": { "type": "boolean" },
+                    "toggle_stack_axis": {
+                        "type": "boolean",
+                        "description": "Set true on a vstack or hstack node_id to toggle vertical/horizontal layout."
+                    },
                     "move_node": {
                         "type": "object",
                         "properties": {
@@ -435,7 +441,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "target": {
                         "type": "string",
-                        "enum": ["swiftui", "web", "compose", "winui3", "gtk4"],
+                        "enum": ["swiftui", "compose"],
                         "description": "Optional target to validate capability support."
                     }
                 }
@@ -449,7 +455,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "target": {
                         "type": "string",
-                        "enum": ["swiftui", "web", "compose", "winui3", "gtk4"],
+                        "enum": ["swiftui", "compose"],
                         "default": "swiftui"
                     },
                     "output_dir": { "type": "string" }
@@ -1912,6 +1918,22 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
                     prop,
                     value: LiteralValue::Keyword(s.clone()),
                 })
+            } else if is_numeric_prop(&prop)
+                && let Some(num_lit) = parse_numeric_literal_string(s)
+            {
+                Ok(RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop,
+                    value: num_lit,
+                })
+            } else if prop == "clip"
+                && let Some(b) = parse_bool_literal_string(s)
+            {
+                Ok(RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop,
+                    value: LiteralValue::Bool(b),
+                })
             } else {
                 Ok(RewriteOp::SetNodePropLiteral {
                     node_id,
@@ -1921,6 +1943,46 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
             }
         }
         _ => Err(format!("unsupported property value: {val}")),
+    }
+}
+
+fn is_numeric_prop(prop: &str) -> bool {
+    matches!(
+        prop,
+        "size"
+            | "radius"
+            | "padding"
+            | "margin"
+            | "gap"
+            | "width"
+            | "height"
+            | "border"
+            | "shadow"
+            | "offset-x"
+            | "offset-y"
+            | "duration"
+            | "delay"
+    )
+}
+
+fn parse_numeric_literal_string(raw: &str) -> Option<LiteralValue> {
+    let trimmed = raw.trim();
+    if let Ok(i) = trimmed.parse::<i64>() {
+        return Some(LiteralValue::Int(i));
+    }
+    if let Ok(f) = trimmed.parse::<f64>()
+        && f.is_finite()
+    {
+        return Some(LiteralValue::Float(f));
+    }
+    None
+}
+
+fn parse_bool_literal_string(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
     }
 }
 

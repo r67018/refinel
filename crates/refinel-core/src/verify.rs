@@ -107,20 +107,7 @@ pub struct CapabilitySignature {
     pub supported_targets: &'static [TargetId],
 }
 
-const ALL_TARGETS: &[TargetId] = &[
-    TargetId::SwiftUi,
-    TargetId::Web,
-    TargetId::Compose,
-    TargetId::WinUi3,
-    TargetId::Gtk4,
-];
-
-const NATIVE_TARGETS: &[TargetId] = &[
-    TargetId::SwiftUi,
-    TargetId::Compose,
-    TargetId::WinUi3,
-    TargetId::Gtk4,
-];
+const ALL_TARGETS: &[TargetId] = &[TargetId::SwiftUi, TargetId::Compose];
 
 static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|| {
     let http_headers = || ValueType::List(Box::new(ValueType::Named("HttpHeader".to_string())));
@@ -139,7 +126,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
             optional_params: Vec::new(),
             ret: ValueType::Unit,
             is_async: false,
-            supported_targets: NATIVE_TARGETS,
+            supported_targets: ALL_TARGETS,
         },
         CapabilitySignature {
             name: "biometrics/authenticate",
@@ -147,7 +134,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
             optional_params: Vec::new(),
             ret: ValueType::Bool,
             is_async: true,
-            supported_targets: NATIVE_TARGETS,
+            supported_targets: ALL_TARGETS,
         },
         CapabilitySignature {
             name: "http/get",
@@ -158,12 +145,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
                 err: Box::new(ValueType::Named("HttpError".to_string())),
             },
             is_async: true,
-            supported_targets: &[
-                TargetId::SwiftUi,
-                TargetId::Web,
-                TargetId::Compose,
-                TargetId::WinUi3,
-            ],
+            supported_targets: ALL_TARGETS,
         },
         CapabilitySignature {
             name: "http/post",
@@ -174,12 +156,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
                 err: Box::new(ValueType::Named("HttpError".to_string())),
             },
             is_async: true,
-            supported_targets: &[
-                TargetId::SwiftUi,
-                TargetId::Web,
-                TargetId::Compose,
-                TargetId::WinUi3,
-            ],
+            supported_targets: ALL_TARGETS,
         },
         CapabilitySignature {
             name: "http/post-json",
@@ -190,12 +167,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
                 err: Box::new(ValueType::Named("HttpError".to_string())),
             },
             is_async: true,
-            supported_targets: &[
-                TargetId::SwiftUi,
-                TargetId::Web,
-                TargetId::Compose,
-                TargetId::WinUi3,
-            ],
+            supported_targets: ALL_TARGETS,
         },
     ]
 });
