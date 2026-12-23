@@ -27,7 +27,10 @@ pub use icons::{
     IconEntry, IconShape, canonical_icon_name, expand_icon_path, is_known_icon, known_icons,
     lookup_icon, normalize_icon_name, search_icons,
 };
-pub use rewrite::{RewriteError, RewriteOp, apply_and_verify, apply_rewrites};
+pub use rewrite::{
+    RemoveTarget, RenameTarget, RewriteError, RewriteOp, UpsertTarget, apply_and_verify,
+    apply_rewrites,
+};
 pub use runtime::{
     CapabilityCallRecord, CapabilityHost, ColorPair, ColorTokenSnapshot, MockCapabilityHost,
     NodePatch, NumberTokenSnapshot, PropProvenance, RenderDiff, RenderNode, ResolvedProp,

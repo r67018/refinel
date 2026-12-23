@@ -119,11 +119,12 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
     let mut prompt = match ctx.scope {
         AiEditScope::Screen => "あなたは Refinel Studio のUI編集アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\
              ソースコードは直接書かず、構造化ツールだけで編集する。編集前に get_document と必要なら get_state で現在の内容を確認し、検証エラーは自分で直す。出力確認を頼まれたら compile を使う。\n\
+             画面やコンポーネント、スタイル、トークンなどの役割を変えたときは、必要に応じて rename で名前も分かりやすく更新し、不要な要素や定義は remove で整理する。既存画面を別名へ置き換えるときは replace_screen に screen_name を渡す。\n\
              対象スコープ: 画面全体。単一の数値や色の指定は適用して完了する。方向性に選択肢があるデザイン依頼では propose_variants で2〜3案を出す。基本構成を置いた後は余白、文字サイズ、色、角丸、配置を見直して仕上げる。完了は日本語で簡潔に報告する。\n"
             .to_string(),
         AiEditScope::Node { node_id } => format!(
             "あなたは Refinel Studio のコンポーネント個別調整アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\
-             ソースコードは直接書かず、update_node だけで編集する。編集前に get_document と get_selection で対象を確認し、検証エラーは自分で直す。単一の数値や色の指定は適用して完了する。余白、文字サイズ、色、角丸、配置を見直して仕上げ、完了は日本語で簡潔に報告する。\n\
+             ソースコードは直接書かず、update_node、rename、remove だけで編集する。編集前に get_document と get_selection で対象を確認し、検証エラーは自分で直す。役割が変わったときは rename で名前を更新し、削除を頼まれたときは remove を使う。単一の数値や色の指定は適用して完了する。余白、文字サイズ、色、角丸、配置を見直して仕上げ、完了は日本語で簡潔に報告する。\n\
              対象スコープ: 選択中コンポーネント {node_id} のみ。他のコンポーネントや共有トークン、共有スタイルは変更しない。\n"
         ),
     };
@@ -133,14 +134,15 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
             AiEditScope::Screen => {
                 prompt.push_str(
                     "\nツール呼び出しは <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>。複数同時可。\n\
-                     ツール: get_document {screen?,node_id?}, get_state {}, get_selection {}, update_node {node_id,prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node}, insert_node {parent_id,index?,node}, replace_node {node_id,node}, remove_node {node_id}, apply_edits {edits:[{tool,arguments}]}, replace_screen {screen}, remove_screen {name}, propose_variants {variants:[{title,screen}]}, set_capabilities {capabilities}, upsert_token/remove_token {category,name,light?,dark?,value?}, upsert_style/remove_style {name,props?}, upsert_record/remove_record {name,fields?}, upsert_enum/remove_enum {name,variants?}, upsert_function/remove_function {screen?,name,...}, upsert_state/remove_state {screen?,name,...}, upsert_action/remove_action {screen?,name,...}, rename_app {name}, verify {target?}, compile {target?}\n\
+                     ツール: get_document {screen?,node_id?}, get_state {}, get_selection {}, update_node {node_id,prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node}, insert_node {parent_id,index?,node}, replace_node {node_id,node}, apply_edits {edits:[{tool,arguments}]}, replace_screen {screen_name?,screen}, propose_variants {variants:[{title,screen}]}, set_capabilities {capabilities}, upsert {target,name,screen?,category?,light?,dark?,value?,props?,fields?,variants?,params?,return_type?,type?,initial?,body?}, rename {target,from?,to,screen?,category?}, remove {target,name,screen?,category?}, verify {target?}, compile {target?}\n\
+                     upsert の target は token/style/record/enum/function/state/action、rename は app/screen/node/style/token/state/action/function/record/enum、remove は screen/node/style/token/state/action/function/record/enum。\n\
                      値はリテラル、\":keyword/:token\"、{\"action\":\"名前\",\"args\":[...]}、{\"bind\":\"状態\"}、式オブジェクト。式は {\"kind\":\"var\",\"name\":\"x\"} などの kind 形式。ノードは {id,kind,props,children?,condition?,for?}、画面は {name,view,states?,functions?,actions?}。既存の get_document の形に合わせる。結果を見て必要なら続け、最後はツールタグなしで日本語の短い完了報告だけを返す。\n",
                 );
             }
             AiEditScope::Node { node_id } => {
                 prompt.push_str(&format!(
                     "\nツール呼び出しは <refinel_tool>{{\"name\":\"ツール名\",\"arguments\":{{...}}}}</refinel_tool>。複数同時可。\n\
-                     ツール: get_document {{node_id?}}, get_selection {{}}, get_state {{}}, update_node {{\"node_id\":\"{node_id}\",prop,value|token_ref|icon_ref|remove}}, verify {{target?}}\n\
+                     ツール: get_document {{node_id?}}, get_selection {{}}, get_state {{}}, update_node {{\"node_id\":\"{node_id}\",prop,value|token_ref|icon_ref|remove}}, rename {{\"target\":\"node\",\"from\":\"{node_id}\",\"to\":\"...\"}}, remove {{\"target\":\"node\",\"name\":\"{node_id}\"}}, verify {{target?}}\n\
                      結果を見て必要なら修正し、最後はツールタグなしで日本語の短い完了報告だけを返す。\n"
                 ));
             }
@@ -1578,27 +1580,13 @@ pub fn is_known_refinel_tool(name: &str) -> bool {
             | "update_node"
             | "insert_node"
             | "replace_node"
-            | "remove_node"
             | "apply_edits"
             | "replace_screen"
-            | "remove_screen"
             | "propose_variants"
             | "set_capabilities"
-            | "upsert_token"
-            | "remove_token"
-            | "upsert_style"
-            | "remove_style"
-            | "upsert_record"
-            | "remove_record"
-            | "upsert_enum"
-            | "remove_enum"
-            | "upsert_function"
-            | "remove_function"
-            | "upsert_state"
-            | "remove_state"
-            | "upsert_action"
-            | "remove_action"
-            | "rename_app"
+            | "upsert"
+            | "rename"
+            | "remove"
             | "verify"
             | "compile"
     )
@@ -1990,10 +1978,26 @@ fn build_openai_tools(scope: &AiEditScope) -> Vec<Value> {
             AiEditScope::Screen => !matches!(def["name"].as_str(), Some("get_source")),
             AiEditScope::Node { .. } => matches!(
                 def["name"].as_str(),
-                Some("get_document" | "get_selection" | "get_state" | "update_node" | "verify")
+                Some(
+                    "get_document"
+                        | "get_selection"
+                        | "get_state"
+                        | "update_node"
+                        | "rename"
+                        | "remove"
+                        | "verify"
+                )
             ),
         })
-        .map(|def| {
+        .map(|mut def| {
+            if matches!(scope, AiEditScope::Node { .. })
+                && matches!(def["name"].as_str(), Some("rename" | "remove"))
+                && let Some(target_schema) = def
+                    .pointer_mut("/inputSchema/properties/target")
+                    .and_then(Value::as_object_mut)
+            {
+                target_schema.insert("enum".to_string(), json!(["node"]));
+            }
             json!({
                 "type": "function",
                 "function": {

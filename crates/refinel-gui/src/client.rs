@@ -511,6 +511,12 @@ pub fn number_token_key(category: TokenCategory, name: &str) -> String {
 
 fn apply_diff_to_snapshot(snapshot: &mut RuntimeSnapshot, diff: RenderDiff) {
     snapshot.revision = diff.revision;
+    if let Some(app_name) = diff.app_name {
+        snapshot.app_name = app_name;
+    }
+    if let Some(screen) = diff.screen {
+        snapshot.screen = screen;
+    }
     for (k, v) in diff.state_changes {
         snapshot.state.insert(k, v);
     }

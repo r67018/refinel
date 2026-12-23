@@ -1,7 +1,9 @@
 use crate::ast::{
-    AlignAnchor, App, LiteralValue, ParseError, PropValue, TokenCategory, ViewKind, ViewNode,
+    AlignAnchor, App, Expr, LiteralValue, ParseError, Pattern, PropValue, Screen, Stmt,
+    TokenCategory, ViewKind, ViewNode, is_builtin_pure_fn, parse_animation_trigger_keyword,
     parse_app,
 };
+use std::collections::HashSet;
 use crate::document::{
     ActionSpec, EnumSpec, FnSpec, NodeSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec,
     StyleSpec,
@@ -60,6 +62,76 @@ pub enum RewriteError {
     InvalidMove(String),
     #[error("verification failed: {}", format_verify_errors(.0))]
     VerificationFailed(VerifyReport),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenameTarget {
+    App,
+    Screen,
+    Node,
+    Style,
+    Token,
+    State,
+    Action,
+    Function,
+    Record,
+    Enum,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoveTarget {
+    Screen,
+    Node,
+    Style,
+    Token,
+    State,
+    Action,
+    Function,
+    Record,
+    Enum,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "target", rename_all = "snake_case")]
+pub enum UpsertTarget {
+    ColorToken {
+        name: String,
+        #[serde(default)]
+        light: Option<String>,
+        #[serde(default)]
+        dark: Option<String>,
+    },
+    NumberToken {
+        category: TokenCategory,
+        name: String,
+        value: f64,
+    },
+    Style {
+        style: StyleSpec,
+    },
+    Record {
+        record: RecordSpec,
+    },
+    Enum {
+        enumeration: EnumSpec,
+    },
+    Function {
+        #[serde(default)]
+        screen_name: Option<String>,
+        function: FnSpec,
+    },
+    State {
+        #[serde(default)]
+        screen_name: Option<String>,
+        state: StateSpec,
+    },
+    Action {
+        #[serde(default)]
+        screen_name: Option<String>,
+        action: ActionSpec,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,86 +219,35 @@ pub enum RewriteOp {
         node_id: String,
         node: NodeSpec,
     },
-    RemoveNode {
-        node_id: String,
-    },
     UpsertScreen {
         #[serde(default)]
         screen_name: Option<String>,
         screen: ScreenSpec,
     },
-    RemoveScreen {
-        name: String,
-    },
     SetCapabilities {
         capabilities: Vec<String>,
     },
-    UpsertColorToken {
-        name: String,
+    Upsert {
+        #[serde(flatten)]
+        spec: UpsertTarget,
+    },
+    Rename {
+        target: RenameTarget,
         #[serde(default)]
-        light: Option<String>,
-        #[serde(default)]
-        dark: Option<String>,
-    },
-    UpsertNumberToken {
-        category: TokenCategory,
-        name: String,
-        value: f64,
-    },
-    RemoveToken {
-        category: TokenCategory,
-        name: String,
-    },
-    UpsertStyle {
-        style: StyleSpec,
-    },
-    RemoveStyle {
-        name: String,
-    },
-    UpsertRecord {
-        record: RecordSpec,
-    },
-    RemoveRecord {
-        name: String,
-    },
-    UpsertEnum {
-        enumeration: EnumSpec,
-    },
-    RemoveEnum {
-        name: String,
-    },
-    UpsertFunction {
+        from: Option<String>,
+        to: String,
         #[serde(default)]
         screen_name: Option<String>,
-        function: FnSpec,
-    },
-    RemoveFunction {
         #[serde(default)]
-        screen_name: Option<String>,
+        category: Option<TokenCategory>,
+    },
+    Remove {
+        target: RemoveTarget,
         name: String,
-    },
-    UpsertState {
         #[serde(default)]
         screen_name: Option<String>,
-        state: StateSpec,
-    },
-    RemoveState {
         #[serde(default)]
-        screen_name: Option<String>,
-        name: String,
-    },
-    UpsertAction {
-        #[serde(default)]
-        screen_name: Option<String>,
-        action: ActionSpec,
-    },
-    RemoveAction {
-        #[serde(default)]
-        screen_name: Option<String>,
-        name: String,
-    },
-    SetAppName {
-        name: String,
+        category: Option<TokenCategory>,
     },
 }
 
@@ -272,19 +293,12 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
             let formatted = value.to_sexpr_string();
 
             if prop_name == "id" {
-                if !matches!(value, LiteralValue::Str(_)) {
+                let LiteralValue::Str(new_id) = value else {
                     return Err(RewriteError::InvalidOp(
                         ":id must be a string literal".to_string(),
                     ));
-                }
-                if let Some(id_span) = node.id_span {
-                    return Ok(replace_span(source, id_span, &formatted));
-                }
-                return Ok(insert_at(
-                    source,
-                    node.props_insert_offset,
-                    &format!(" :id {formatted}"),
-                ));
+                };
+                return apply_rename_node(source, &app, node_id, new_id);
             }
 
             if let Some(entry) = node.prop(prop_name) {
@@ -595,65 +609,42 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
         RewriteOp::ReplaceNodeTree { node_id, node } => {
             apply_replace_node_tree(source, &app, node_id, node)
         }
-        RewriteOp::RemoveNode { node_id } => apply_remove_node(source, &app, node_id),
         RewriteOp::UpsertScreen {
             screen_name,
             screen,
         } => apply_upsert_screen(source, &app, screen_name.as_deref(), screen),
-        RewriteOp::RemoveScreen { name } => {
-            if app.screens.len() <= 1 {
-                return Err(RewriteError::InvalidOp(
-                    "cannot remove the last screen".to_string(),
-                ));
-            }
-            let screen = app
-                .screens
-                .iter()
-                .find(|screen| screen.name == *name)
-                .ok_or_else(|| RewriteError::ScreenNotFound(name.clone()))?;
-            Ok(remove_prop_span_cleanly(source, screen.span))
-        }
         RewriteOp::SetCapabilities { capabilities } => {
             apply_set_capabilities(source, &app, capabilities)
         }
-        RewriteOp::UpsertColorToken { name, light, dark } => {
-            apply_upsert_color_token(source, &app, name, light.as_deref(), dark.as_deref())
-        }
-        RewriteOp::UpsertNumberToken {
+        RewriteOp::Upsert { spec } => apply_upsert(source, &app, spec),
+        RewriteOp::Rename {
+            target,
+            from,
+            to,
+            screen_name,
             category,
+        } => apply_rename(
+            source,
+            &app,
+            *target,
+            from.as_deref(),
+            to,
+            screen_name.as_deref(),
+            *category,
+        ),
+        RewriteOp::Remove {
+            target,
             name,
-            value,
-        } => apply_upsert_number_token(source, &app, *category, name, *value),
-        RewriteOp::RemoveToken { category, name } => {
-            apply_remove_token(source, &app, *category, name)
-        }
-        RewriteOp::UpsertStyle { style } => apply_upsert_style(source, &app, style),
-        RewriteOp::RemoveStyle { name } => apply_remove_style(source, &app, name),
-        RewriteOp::UpsertRecord { record } => apply_upsert_record(source, &app, record),
-        RewriteOp::RemoveRecord { name } => apply_remove_record(source, &app, name),
-        RewriteOp::UpsertEnum { enumeration } => apply_upsert_enum(source, &app, enumeration),
-        RewriteOp::RemoveEnum { name } => apply_remove_enum(source, &app, name),
-        RewriteOp::UpsertFunction {
             screen_name,
-            function,
-        } => apply_upsert_function(source, &app, screen_name.as_deref(), function),
-        RewriteOp::RemoveFunction { screen_name, name } => {
-            apply_remove_function(source, &app, screen_name.as_deref(), name)
-        }
-        RewriteOp::UpsertState { screen_name, state } => {
-            apply_upsert_state(source, &app, screen_name.as_deref(), state)
-        }
-        RewriteOp::RemoveState { screen_name, name } => {
-            apply_remove_state(source, &app, screen_name.as_deref(), name)
-        }
-        RewriteOp::UpsertAction {
-            screen_name,
-            action,
-        } => apply_upsert_action(source, &app, screen_name.as_deref(), action),
-        RewriteOp::RemoveAction { screen_name, name } => {
-            apply_remove_action(source, &app, screen_name.as_deref(), name)
-        }
-        RewriteOp::SetAppName { name } => apply_set_app_name(source, &app, name),
+            category,
+        } => apply_remove(
+            source,
+            &app,
+            *target,
+            name,
+            screen_name.as_deref(),
+            *category,
+        ),
     }
 }
 
@@ -1352,15 +1343,7 @@ fn apply_set_node_prop_value(
         let PropValueSpec::Literal(LiteralValue::Str(id)) = value else {
             return Err(invalid_op(":id must be a string literal"));
         };
-        let formatted = escape_string(id);
-        if let Some(id_span) = node.id_span {
-            return Ok(replace_span(source, id_span, &formatted));
-        }
-        return Ok(insert_at(
-            source,
-            node.props_insert_offset,
-            &format!(" :id {formatted}"),
-        ));
+        return apply_rename_node(source, app, node_id, id);
     }
 
     let rendered = render_prop_value(&prop_name, value).map_err(invalid_op)?;
@@ -1403,8 +1386,51 @@ fn apply_remove_node(source: &str, app: &App, node_id: &str) -> Result<String, R
             parent.kind.as_str()
         )));
     }
+    let mut removed_ids = HashSet::new();
+    collect_node_ids(location.node, &mut removed_ids);
+
     let delete_span = compute_node_delete_span(source, location.node.span);
-    Ok(replace_span(source, delete_span, ""))
+    let mut edits: Vec<(Span, String)> = vec![(delete_span, String::new())];
+    let screen = &app.screens[location.screen_idx];
+    collect_removed_animate_on_props(
+        source,
+        &screen.view,
+        location.node.span,
+        &removed_ids,
+        &mut edits,
+    );
+    Ok(apply_span_edits(source, edits))
+}
+
+fn collect_node_ids<'a>(node: &'a ViewNode, out: &mut HashSet<&'a str>) {
+    if let Some(id) = node.id.as_deref() {
+        out.insert(id);
+    }
+    for child in &node.children {
+        collect_node_ids(child, out);
+    }
+}
+
+fn collect_removed_animate_on_props(
+    source: &str,
+    node: &ViewNode,
+    skip_span: Span,
+    removed_ids: &HashSet<&str>,
+    edits: &mut Vec<(Span, String)>,
+) {
+    if node.span == skip_span {
+        return;
+    }
+    if let Some(prop) = node.prop("animate-on")
+        && let PropValue::Literal(LiteralValue::Keyword(raw)) = &prop.value
+        && let Some((_, source_id)) = parse_animation_trigger_keyword(raw)
+        && removed_ids.contains(source_id)
+    {
+        edits.push((compute_prop_delete_span(source, prop.full_span), String::new()));
+    }
+    for child in &node.children {
+        collect_removed_animate_on_props(source, child, skip_span, removed_ids, edits);
+    }
 }
 
 fn apply_upsert_screen(
@@ -1766,21 +1792,1729 @@ fn apply_remove_action(
     Ok(remove_prop_span_cleanly(source, existing.span))
 }
 
-fn apply_set_app_name(source: &str, app: &App, name: &str) -> Result<String, RewriteError> {
-    let trimmed = name.trim();
+fn apply_upsert(source: &str, app: &App, spec: &UpsertTarget) -> Result<String, RewriteError> {
+    match spec {
+        UpsertTarget::ColorToken { name, light, dark } => {
+            apply_upsert_color_token(source, app, name, light.as_deref(), dark.as_deref())
+        }
+        UpsertTarget::NumberToken {
+            category,
+            name,
+            value,
+        } => apply_upsert_number_token(source, app, *category, name, *value),
+        UpsertTarget::Style { style } => apply_upsert_style(source, app, style),
+        UpsertTarget::Record { record } => apply_upsert_record(source, app, record),
+        UpsertTarget::Enum { enumeration } => apply_upsert_enum(source, app, enumeration),
+        UpsertTarget::Function {
+            screen_name,
+            function,
+        } => apply_upsert_function(source, app, screen_name.as_deref(), function),
+        UpsertTarget::State { screen_name, state } => {
+            apply_upsert_state(source, app, screen_name.as_deref(), state)
+        }
+        UpsertTarget::Action {
+            screen_name,
+            action,
+        } => apply_upsert_action(source, app, screen_name.as_deref(), action),
+    }
+}
+
+fn apply_remove(
+    source: &str,
+    app: &App,
+    target: RemoveTarget,
+    name: &str,
+    screen_name: Option<&str>,
+    category: Option<TokenCategory>,
+) -> Result<String, RewriteError> {
+    match target {
+        RemoveTarget::Screen => {
+            if app.screens.len() <= 1 {
+                return Err(RewriteError::InvalidOp(
+                    "cannot remove the last screen".to_string(),
+                ));
+            }
+            let screen = app
+                .screens
+                .iter()
+                .find(|screen| screen.name == name)
+                .ok_or_else(|| RewriteError::ScreenNotFound(name.to_string()))?;
+            Ok(remove_prop_span_cleanly(source, screen.span))
+        }
+        RemoveTarget::Node => apply_remove_node(source, app, name),
+        RemoveTarget::Style => apply_remove_style(source, app, name),
+        RemoveTarget::Token => {
+            let (cat, clean_name) = resolve_token_target(category, name)?;
+            apply_remove_token(source, app, cat, clean_name)
+        }
+        RemoveTarget::State => apply_remove_state(source, app, screen_name, name),
+        RemoveTarget::Action => apply_remove_action(source, app, screen_name, name),
+        RemoveTarget::Function => apply_remove_function(source, app, screen_name, name),
+        RemoveTarget::Record => apply_remove_record(source, app, name),
+        RemoveTarget::Enum => apply_remove_enum(source, app, name),
+    }
+}
+
+fn apply_rename(
+    source: &str,
+    app: &App,
+    target: RenameTarget,
+    from: Option<&str>,
+    to: &str,
+    screen_name: Option<&str>,
+    category: Option<TokenCategory>,
+) -> Result<String, RewriteError> {
+    match target {
+        RenameTarget::App => {
+            if let Some(current) = from.map(str::trim).filter(|s| !s.is_empty())
+                && current != app.name
+            {
+                return Err(invalid_op(format!(
+                    "app name is '{}', not '{current}'",
+                    app.name
+                )));
+            }
+            apply_set_app_name(source, app, to)
+        }
+        RenameTarget::Screen => {
+            let current = from
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(screen_name);
+            apply_rename_screen(source, app, current, to)
+        }
+        RenameTarget::Node => {
+            let node_id = require_rename_from(from, "node")?;
+            apply_rename_node_in_screen(source, app, screen_name, node_id, to)
+        }
+        RenameTarget::Style => {
+            let old_name = require_rename_from(from, "style")?;
+            apply_rename_style(source, app, old_name, to)
+        }
+        RenameTarget::Token => {
+            let old_ref = require_rename_from(from, "token")?;
+            let (cat, old_name) = resolve_token_target(category, old_ref)?;
+            apply_rename_token(source, app, cat, old_name, to)
+        }
+        RenameTarget::State => {
+            let old_name = require_rename_from(from, "state")?;
+            apply_rename_state(source, app, screen_name, old_name, to)
+        }
+        RenameTarget::Action => {
+            let old_name = require_rename_from(from, "action")?;
+            apply_rename_action(source, app, screen_name, old_name, to)
+        }
+        RenameTarget::Function => {
+            let old_name = require_rename_from(from, "function")?;
+            apply_rename_function(source, app, screen_name, old_name, to)
+        }
+        RenameTarget::Record => {
+            let old_name = require_rename_from(from, "record")?;
+            apply_rename_record(source, app, old_name, to)
+        }
+        RenameTarget::Enum => {
+            let old_name = require_rename_from(from, "enum")?;
+            apply_rename_enum(source, app, old_name, to)
+        }
+    }
+}
+
+fn require_rename_from<'a>(from: Option<&'a str>, what: &str) -> Result<&'a str, RewriteError> {
+    from.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid_op(format!("renaming a {what} requires 'from'")))
+}
+
+fn resolve_token_target(
+    explicit_category: Option<TokenCategory>,
+    raw_name: &str,
+) -> Result<(TokenCategory, &str), RewriteError> {
+    let trimmed = raw_name.trim().trim_start_matches(':');
+    if let Some((prefix, rest)) = trimmed.split_once('/') {
+        let inferred = match prefix {
+            "color" => TokenCategory::Color,
+            "space" => TokenCategory::Space,
+            "radius" => TokenCategory::Radius,
+            other => {
+                return Err(invalid_op(format!(
+                    "unknown token category '{other}' in '{raw_name}' (expected color, space, or radius)"
+                )));
+            }
+        };
+        if let Some(cat) = explicit_category
+            && cat != inferred
+        {
+            return Err(invalid_op(format!(
+                "token category '{}' conflicts with '{raw_name}'",
+                cat.as_str()
+            )));
+        }
+        if rest.is_empty() {
+            return Err(invalid_op(format!("invalid token name '{raw_name}'")));
+        }
+        return Ok((inferred, rest));
+    }
+    let Some(cat) = explicit_category else {
+        return Err(invalid_op(format!(
+            "token '{raw_name}' requires 'category' (color, space, or radius) or a ':category/name' reference"
+        )));
+    };
+    if trimmed.is_empty() {
+        return Err(invalid_op("token name cannot be empty"));
+    }
+    Ok((cat, trimmed))
+}
+
+fn validate_ascii_identifier<'a>(raw: &'a str, what: &str, example: &str) -> Result<&'a str, RewriteError> {
+    let trimmed = raw.trim();
+    let valid_chars = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    let starts_with_letter = trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic());
+    if trimmed.is_empty()
+        || !starts_with_letter
+        || !valid_chars
+        || matches!(trimmed, "true" | "false" | "none")
+    {
+        return Err(invalid_op(format!(
+            "invalid {what} '{raw}' (use an ASCII identifier like {example})"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn validate_symbol_ident<'a>(raw: &'a str, what: &str) -> Result<&'a str, RewriteError> {
+    let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed
             .chars()
             .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '"' | ';' | ','))
         || trimmed.starts_with(':')
         || trimmed.contains('/')
+        || trimmed.parse::<i64>().is_ok()
+        || (trimmed.contains('.') && trimmed.parse::<f64>().is_ok())
+        || matches!(trimmed, "true" | "false" | "none")
     {
-        return Err(invalid_op(format!("invalid app name '{name}'")));
+        return Err(invalid_op(format!("invalid {what} '{raw}'")));
     }
+    Ok(trimmed)
+}
+
+fn validate_keyword_name<'a>(raw: &'a str, what: &str) -> Result<&'a str, RewriteError> {
+    let trimmed = raw.trim().trim_start_matches(':');
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_whitespace() || matches!(c, ':' | '/' | '(' | ')' | '[' | ']' | '"' | ';' | ',')
+        })
+    {
+        return Err(invalid_op(format!("invalid {what} '{raw}'")));
+    }
+    Ok(trimmed)
+}
+
+fn validate_node_id(raw: &str) -> Result<&str, RewriteError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '#' | '/' | ':' | '(' | ')' | '[' | ']' | '"' | ';' | ','
+                )
+        })
+    {
+        return Err(invalid_op(format!(
+            "invalid node id '{raw}' (use a non-empty identifier without whitespace, '#', '/', or ':')"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn apply_span_edits(source: &str, mut edits: Vec<(Span, String)>) -> String {
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
+    edits.dedup_by(|a, b| a.0 == b.0);
+    let mut out = source.to_string();
+    for (span, repl) in edits {
+        out = replace_span(&out, span, &repl);
+    }
+    out
+}
+
+fn apply_set_app_name(source: &str, app: &App, name: &str) -> Result<String, RewriteError> {
+    let trimmed = validate_ascii_identifier(name, "app name", "CounterApp")?;
     if app.name == trimmed {
         return Ok(source.to_string());
     }
     Ok(replace_span(source, app.name_span, trimmed))
+}
+
+fn apply_rename_screen(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    name: &str,
+) -> Result<String, RewriteError> {
+    let trimmed = validate_ascii_identifier(name, "screen name", "Home or Settings")?;
+    let screen = find_screen(app, screen_name)?;
+    if screen.name == trimmed {
+        return Ok(source.to_string());
+    }
+    if app.screens.iter().any(|existing| existing.name == trimmed) {
+        return Err(invalid_op(format!("screen '{trimmed}' already exists")));
+    }
+    Ok(replace_span(source, screen.name_span, trimmed))
+}
+
+fn apply_rename_node(
+    source: &str,
+    app: &App,
+    node_id: &str,
+    new_id: &str,
+) -> Result<String, RewriteError> {
+    apply_rename_node_in_screen(source, app, None, node_id, new_id)
+}
+
+fn apply_rename_node_in_screen(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    node_id: &str,
+    new_id: &str,
+) -> Result<String, RewriteError> {
+    let trimmed = validate_node_id(new_id)?;
+    let loc = if let Some(screen_name) = screen_name {
+        let screen_idx = app
+            .screens
+            .iter()
+            .position(|s| s.name == screen_name)
+            .ok_or_else(|| RewriteError::ScreenNotFound(screen_name.to_string()))?;
+        find_node_location_in_tree(screen_idx, None, 0, &app.screens[screen_idx].view, node_id)
+            .or_else(|| {
+                template_node_id(node_id).and_then(|prefix| {
+                    find_node_location_in_tree(
+                        screen_idx,
+                        None,
+                        0,
+                        &app.screens[screen_idx].view,
+                        prefix,
+                    )
+                })
+            })
+            .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?
+    } else {
+        find_node_location(app, node_id)
+            .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?
+    };
+    let screen = &app.screens[loc.screen_idx];
+    let old_id = loc.node.id.as_deref();
+    if old_id == Some(trimmed) {
+        return Ok(source.to_string());
+    }
+    if screen.view.find_by_id(trimmed).is_some() {
+        return Err(invalid_op(format!(
+            "node id '{trimmed}' already exists in screen '{}'",
+            screen.name
+        )));
+    }
+
+    let formatted = escape_string(trimmed);
+    let mut edits: Vec<(Span, String)> = Vec::new();
+    if let Some(id_span) = loc.node.id_span {
+        edits.push((id_span, formatted.clone()));
+    } else {
+        edits.push((
+            Span::new(loc.node.props_insert_offset, loc.node.props_insert_offset),
+            format!(" :id {formatted}"),
+        ));
+    }
+
+    if let Some(old_id) = old_id {
+        collect_animate_on_renames(&screen.view, old_id, trimmed, &mut edits);
+        for action in &screen.actions {
+            collect_stmt_animate_renames(&action.body, old_id, &formatted, &mut edits);
+        }
+    }
+
+    Ok(apply_span_edits(source, edits))
+}
+
+fn apply_rename_style(
+    source: &str,
+    app: &App,
+    old_raw: &str,
+    new_raw: &str,
+) -> Result<String, RewriteError> {
+    let old_name = normalize_style_name(old_raw);
+    let new_name = validate_keyword_name(normalize_style_name(new_raw), "style name")?;
+    let style = app
+        .find_style(old_name)
+        .ok_or_else(|| RewriteError::TokenNotFound(format!(":style/{old_name}")))?;
+    if old_name == new_name {
+        return Ok(source.to_string());
+    }
+    if app.find_style(new_name).is_some() {
+        return Err(invalid_op(format!("style ':style/{new_name}' already exists")));
+    }
+
+    let mut edits = vec![(style.name_span, format!(":{new_name}"))];
+    for screen in &app.screens {
+        collect_style_ref_renames(&screen.view, old_name, new_name, &mut edits);
+    }
+    Ok(apply_span_edits(source, edits))
+}
+
+fn collect_style_ref_renames(
+    node: &ViewNode,
+    old_name: &str,
+    new_name: &str,
+    edits: &mut Vec<(Span, String)>,
+) {
+    for prop in &node.props {
+        if let PropValue::StyleRef { name, .. } = &prop.value
+            && name == old_name
+        {
+            edits.push((prop.value_span, format!(":style/{new_name}")));
+        }
+    }
+    for child in &node.children {
+        collect_style_ref_renames(child, old_name, new_name, edits);
+    }
+}
+
+fn apply_rename_token(
+    source: &str,
+    app: &App,
+    category: TokenCategory,
+    old_name: &str,
+    new_raw: &str,
+) -> Result<String, RewriteError> {
+    let cat_str = category.as_str();
+    let new_clean = normalize_token_name(new_raw, cat_str);
+    let new_name = validate_keyword_name(new_clean, "token name")?;
+
+    let token_span = match category {
+        TokenCategory::Color => {
+            let tok = app
+                .tokens
+                .find_color(old_name)
+                .ok_or_else(|| RewriteError::TokenNotFound(format!(":color/{old_name}")))?;
+            if old_name == new_name {
+                return Ok(source.to_string());
+            }
+            if app.tokens.find_color(new_name).is_some() {
+                return Err(invalid_op(format!("token ':color/{new_name}' already exists")));
+            }
+            tok.span
+        }
+        TokenCategory::Space => {
+            let tok = app
+                .tokens
+                .find_space(old_name)
+                .ok_or_else(|| RewriteError::TokenNotFound(format!(":space/{old_name}")))?;
+            if old_name == new_name {
+                return Ok(source.to_string());
+            }
+            if app.tokens.find_space(new_name).is_some() {
+                return Err(invalid_op(format!("token ':space/{new_name}' already exists")));
+            }
+            tok.span
+        }
+        TokenCategory::Radius => {
+            let tok = app
+                .tokens
+                .find_radius(old_name)
+                .ok_or_else(|| RewriteError::TokenNotFound(format!(":radius/{old_name}")))?;
+            if old_name == new_name {
+                return Ok(source.to_string());
+            }
+            if app.tokens.find_radius(new_name).is_some() {
+                return Err(invalid_op(format!("token ':radius/{new_name}' already exists")));
+            }
+            tok.span
+        }
+    };
+
+    let tok_sexpr = parse_sexpr(token_span.slice(source)).map_err(ParseError::from)?;
+    let name_span = tok_sexpr
+        .as_list()
+        .and_then(|items| items.get(1))
+        .map(|item| Span::new(token_span.start + item.span.start, token_span.start + item.span.end))
+        .ok_or_else(|| invalid_op("invalid token declaration span"))?;
+
+    let mut edits = vec![(name_span, format!(":{new_name}"))];
+    let replacement = format!(":{cat_str}/{new_name}");
+    for style in &app.styles {
+        for prop in &style.props {
+            if let PropValue::TokenRef {
+                category: c, name, ..
+            } = &prop.value
+                && *c == category
+                && name == old_name
+            {
+                edits.push((prop.value_span, replacement.clone()));
+            }
+        }
+    }
+    for screen in &app.screens {
+        collect_token_ref_renames(&screen.view, category, old_name, &replacement, &mut edits);
+    }
+    Ok(apply_span_edits(source, edits))
+}
+
+fn collect_token_ref_renames(
+    node: &ViewNode,
+    category: TokenCategory,
+    old_name: &str,
+    replacement: &str,
+    edits: &mut Vec<(Span, String)>,
+) {
+    for prop in &node.props {
+        if let PropValue::TokenRef {
+            category: c, name, ..
+        } = &prop.value
+            && *c == category
+            && name == old_name
+        {
+            edits.push((prop.value_span, replacement.to_string()));
+        }
+    }
+    for child in &node.children {
+        collect_token_ref_renames(child, category, old_name, replacement, edits);
+    }
+}
+
+fn apply_rename_state(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    old_name: &str,
+    new_raw: &str,
+) -> Result<String, RewriteError> {
+    let new_name = validate_symbol_ident(new_raw, "state name")?;
+    let screen = find_screen(app, screen_name)?;
+    let state = screen
+        .states
+        .iter()
+        .find(|item| item.name == old_name)
+        .ok_or_else(|| {
+            invalid_op(format!(
+                "state '{old_name}' not found in screen '{}'",
+                screen.name
+            ))
+        })?;
+    if old_name == new_name {
+        return Ok(source.to_string());
+    }
+    if screen.states.iter().any(|item| item.name == new_name) {
+        return Err(invalid_op(format!(
+            "state '{new_name}' already exists in screen '{}'",
+            screen.name
+        )));
+    }
+
+    let mut edits = vec![(state.name_span, new_name.to_string())];
+    let empty_shadow = HashSet::new();
+    for action in &screen.actions {
+        let mut shadowed = HashSet::new();
+        for param in &action.params {
+            shadowed.insert(param.name.as_str());
+        }
+        collect_stmt_var_renames(&action.body, old_name, new_name, &shadowed, &mut edits);
+    }
+    for tick in &screen.ticks {
+        if let Some(when) = &tick.when {
+            collect_expr_var_renames(when, old_name, new_name, &empty_shadow, &mut edits);
+        }
+        for arg in &tick.args {
+            collect_expr_var_renames(arg, old_name, new_name, &empty_shadow, &mut edits);
+        }
+    }
+    collect_view_state_renames(&screen.view, old_name, new_name, &empty_shadow, &mut edits);
+    Ok(apply_span_edits(source, edits))
+}
+
+fn pattern_binding_name(pattern: &Pattern) -> Option<&str> {
+    match pattern {
+        Pattern::Binding(name, _) => Some(name.as_str()),
+        Pattern::Some { inner, .. }
+        | Pattern::Ok { inner, .. }
+        | Pattern::Err { inner, .. } => inner.binding_name(),
+        Pattern::EnumVariant {
+            payload: Some(inner),
+            ..
+        } => inner.binding_name(),
+        _ => None,
+    }
+}
+
+fn collect_stmt_var_renames<'a>(
+    stmt: &'a Stmt,
+    old_name: &str,
+    new_name: &str,
+    shadowed: &HashSet<&'a str>,
+    edits: &mut Vec<(Span, String)>,
+) {
+    match stmt {
+        Stmt::Set {
+            target,
+            target_span,
+            value,
+            ..
+        } => {
+            if target == old_name {
+                edits.push((*target_span, new_name.to_string()));
+            }
+            collect_expr_var_renames(value, old_name, new_name, shadowed, edits);
+        }
+        Stmt::Do { stmts, .. } => {
+            for child in stmts {
+                collect_stmt_var_renames(child, old_name, new_name, shadowed, edits);
+            }
+        }
+        Stmt::Await { expr, .. } | Stmt::Expr(expr) => {
+            collect_expr_var_renames(expr, old_name, new_name, shadowed, edits);
+        }
+        Stmt::Animate { .. } => {}
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_expr_var_renames(cond, old_name, new_name, shadowed, edits);
+            collect_stmt_var_renames(then_branch, old_name, new_name, shadowed, edits);
+            if let Some(else_branch) = else_branch {
+                collect_stmt_var_renames(else_branch, old_name, new_name, shadowed, edits);
+            }
+        }
+        Stmt::Let { bindings, body, .. } => {
+            let mut inner = shadowed.clone();
+            for binding in bindings {
+                collect_expr_var_renames(&binding.value, old_name, new_name, &inner, edits);
+                inner.insert(binding.name.as_str());
+            }
+            collect_stmt_var_renames(body, old_name, new_name, &inner, edits);
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_expr_var_renames(scrutinee, old_name, new_name, shadowed, edits);
+            for arm in arms {
+                let mut inner = shadowed.clone();
+                if let Some(binding) = pattern_binding_name(&arm.pattern) {
+                    inner.insert(binding);
+                }
+                collect_stmt_var_renames(&arm.body, old_name, new_name, &inner, edits);
+            }
+        }
+    }
+}
+
+fn collect_expr_var_renames<'a>(
+    expr: &'a Expr,
+    old_name: &str,
+    new_name: &str,
+    shadowed: &HashSet<&'a str>,
+    edits: &mut Vec<(Span, String)>,
+) {
+    match expr {
+        Expr::Var(name, span) if name == old_name && !shadowed.contains(old_name) => {
+            edits.push((*span, new_name.to_string()));
+        }
+        Expr::ListLiteral { items, .. } => {
+            for item in items {
+                collect_expr_var_renames(item, old_name, new_name, shadowed, edits);
+            }
+        }
+        Expr::RecordConstruct { fields, .. } => {
+            for field in fields {
+                collect_expr_var_renames(&field.value, old_name, new_name, shadowed, edits);
+            }
+        }
+        Expr::FieldAccess { target, .. } => {
+            collect_expr_var_renames(target, old_name, new_name, shadowed, edits);
+        }
+        Expr::RecordUpdate { base, updates, .. } => {
+            collect_expr_var_renames(base, old_name, new_name, shadowed, edits);
+            for field in updates {
+                collect_expr_var_renames(&field.value, old_name, new_name, shadowed, edits);
+            }
+        }
+        Expr::EnumConstruct {
+            payload: Some(inner),
+            ..
+        }
+        | Expr::Some(inner, _)
+        | Expr::Ok(inner, _)
+        | Expr::Err(inner, _)
+        | Expr::Unary { expr: inner, .. } => {
+            collect_expr_var_renames(inner, old_name, new_name, shadowed, edits);
+        }
+        Expr::Let { bindings, body, .. } => {
+            let mut inner = shadowed.clone();
+            for binding in bindings {
+                collect_expr_var_renames(&binding.value, old_name, new_name, &inner, edits);
+                inner.insert(binding.name.as_str());
+            }
+            collect_expr_var_renames(body, old_name, new_name, &inner, edits);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_expr_var_renames(scrutinee, old_name, new_name, shadowed, edits);
+            for arm in arms {
+                let mut inner = shadowed.clone();
+                if let Some(binding) = pattern_binding_name(&arm.pattern) {
+                    inner.insert(binding);
+                }
+                collect_expr_var_renames(&arm.body, old_name, new_name, &inner, edits);
+            }
+        }
+        Expr::Lambda { params, body, .. } => {
+            let mut inner = shadowed.clone();
+            for param in params {
+                inner.insert(param.name.as_str());
+            }
+            collect_expr_var_renames(body, old_name, new_name, &inner, edits);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_expr_var_renames(left, old_name, new_name, shadowed, edits);
+            collect_expr_var_renames(right, old_name, new_name, shadowed, edits);
+        }
+        Expr::StrConcat { args, .. }
+        | Expr::CallCapability { args, .. }
+        | Expr::Call { args, .. } => {
+            for arg in args {
+                collect_expr_var_renames(arg, old_name, new_name, shadowed, edits);
+            }
+        }
+        Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_expr_var_renames(cond, old_name, new_name, shadowed, edits);
+            collect_expr_var_renames(then_expr, old_name, new_name, shadowed, edits);
+            collect_expr_var_renames(else_expr, old_name, new_name, shadowed, edits);
+        }
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::EnumConstruct { payload: None, .. }
+        | Expr::None { .. } => {}
+    }
+}
+
+fn collect_view_state_renames<'a>(
+    node: &'a ViewNode,
+    old_name: &str,
+    new_name: &str,
+    shadowed: &HashSet<&'a str>,
+    edits: &mut Vec<(Span, String)>,
+) {
+    for prop in &node.props {
+        match &prop.value {
+            PropValue::StateBind { name } if name == old_name => {
+                edits.push((prop.value_span, new_name.to_string()));
+            }
+            PropValue::Expr { expr, .. } => {
+                collect_expr_var_renames(expr, old_name, new_name, shadowed, edits);
+            }
+            PropValue::ActionCall { args, .. } => {
+                for arg in args {
+                    collect_expr_var_renames(arg, old_name, new_name, shadowed, edits);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(cond) = &node.condition {
+        collect_expr_var_renames(cond, old_name, new_name, shadowed, edits);
+    }
+    if let Some(for_loop) = &node.for_loop {
+        collect_expr_var_renames(&for_loop.items, old_name, new_name, shadowed, edits);
+        let mut inner = shadowed.clone();
+        inner.insert(for_loop.item_name.as_str());
+        if let Some(key) = &for_loop.key {
+            collect_expr_var_renames(key, old_name, new_name, &inner, edits);
+        }
+        for child in &node.children {
+            collect_view_state_renames(child, old_name, new_name, &inner, edits);
+        }
+    } else {
+        for child in &node.children {
+            collect_view_state_renames(child, old_name, new_name, shadowed, edits);
+        }
+    }
+}
+
+fn apply_rename_action(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    old_name: &str,
+    new_raw: &str,
+) -> Result<String, RewriteError> {
+    let new_name = validate_symbol_ident(new_raw, "action name")?;
+    let screen = find_screen(app, screen_name)?;
+    let action = screen
+        .actions
+        .iter()
+        .find(|item| item.name == old_name)
+        .ok_or_else(|| {
+            invalid_op(format!(
+                "action '{old_name}' not found in screen '{}'",
+                screen.name
+            ))
+        })?;
+    if old_name == new_name {
+        return Ok(source.to_string());
+    }
+    if screen.actions.iter().any(|item| item.name == new_name) {
+        return Err(invalid_op(format!(
+            "action '{new_name}' already exists in screen '{}'",
+            screen.name
+        )));
+    }
+
+    let mut edits = vec![(action.name_span, new_name.to_string())];
+    for tick in &screen.ticks {
+        if tick.action == old_name
+            && let Ok(sexpr) = parse_sexpr(tick.call_span.slice(source))
+            && let Some(item) = sexpr.as_list().and_then(|items| items.get(1))
+        {
+            edits.push((
+                Span::new(
+                    tick.call_span.start + item.span.start,
+                    tick.call_span.start + item.span.end,
+                ),
+                new_name.to_string(),
+            ));
+        }
+    }
+    collect_view_action_renames(source, &screen.view, old_name, new_name, &mut edits);
+    Ok(apply_span_edits(source, edits))
+}
+
+fn collect_view_action_renames(
+    source: &str,
+    node: &ViewNode,
+    old_name: &str,
+    new_name: &str,
+    edits: &mut Vec<(Span, String)>,
+) {
+    for prop in &node.props {
+        if let PropValue::ActionCall { name, .. } = &prop.value
+            && name == old_name
+            && let Ok(sexpr) = parse_sexpr(prop.value_span.slice(source))
+            && let Some(item) = sexpr.as_list().and_then(|items| items.get(1))
+        {
+            edits.push((
+                Span::new(
+                    prop.value_span.start + item.span.start,
+                    prop.value_span.start + item.span.end,
+                ),
+                new_name.to_string(),
+            ));
+        }
+    }
+    for child in &node.children {
+        collect_view_action_renames(source, child, old_name, new_name, edits);
+    }
+}
+
+fn apply_rename_function(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    old_name: &str,
+    new_raw: &str,
+) -> Result<String, RewriteError> {
+    let new_name = validate_symbol_ident(new_raw, "function name")?;
+    if is_builtin_pure_fn(new_name) {
+        return Err(invalid_op(format!(
+            "'{new_name}' is a built-in function name"
+        )));
+    }
+    if let Some(screen_name) = screen_name {
+        let screen = find_screen(app, Some(screen_name))?;
+        let func = screen
+            .functions
+            .iter()
+            .find(|item| item.name == old_name)
+            .ok_or_else(|| {
+                invalid_op(format!(
+                    "function '{old_name}' not found in screen '{}'",
+                    screen.name
+                ))
+            })?;
+        if old_name == new_name {
+            return Ok(source.to_string());
+        }
+        if screen.functions.iter().any(|item| item.name == new_name)
+            || app.functions.iter().any(|item| item.name == new_name)
+        {
+            return Err(invalid_op(format!("function '{new_name}' already exists")));
+        }
+        let mut edits = vec![(func.name_span, new_name.to_string())];
+        collect_screen_fn_call_renames(source, screen, old_name, new_name, &mut edits);
+        return Ok(apply_span_edits(source, edits));
+    }
+
+    let func = app
+        .functions
+        .iter()
+        .find(|item| item.name == old_name)
+        .ok_or_else(|| invalid_op(format!("function '{old_name}' not found")))?;
+    if old_name == new_name {
+        return Ok(source.to_string());
+    }
+    if app.functions.iter().any(|item| item.name == new_name)
+        || app
+            .screens
+            .iter()
+            .any(|s| s.functions.iter().any(|f| f.name == new_name))
+    {
+        return Err(invalid_op(format!("function '{new_name}' already exists")));
+    }
+    let mut edits = vec![(func.name_span, new_name.to_string())];
+    for f in &app.functions {
+        collect_expr_fn_call_renames(source, &f.body, old_name, new_name, &mut edits);
+    }
+    for screen in &app.screens {
+        collect_screen_fn_call_renames(source, screen, old_name, new_name, &mut edits);
+    }
+    Ok(apply_span_edits(source, edits))
+}
+
+fn collect_screen_fn_call_renames(
+    source: &str,
+    screen: &Screen,
+    old_name: &str,
+    new_name: &str,
+    edits: &mut Vec<(Span, String)>,
+) {
+    for state in &screen.states {
+        collect_expr_fn_call_renames(source, &state.init, old_name, new_name, edits);
+    }
+    for func in &screen.functions {
+        collect_expr_fn_call_renames(source, &func.body, old_name, new_name, edits);
+    }
+    for action in &screen.actions {
+        collect_stmt_fn_call_renames(source, &action.body, old_name, new_name, edits);
+    }
+    for tick in &screen.ticks {
+        if let Some(when) = &tick.when {
+            collect_expr_fn_call_renames(source, when, old_name, new_name, edits);
+        }
+        for arg in &tick.args {
+            collect_expr_fn_call_renames(source, arg, old_name, new_name, edits);
+        }
+    }
+    collect_view_fn_call_renames(source, &screen.view, old_name, new_name, edits);
+}
+
+fn collect_stmt_fn_call_renames(
+    source: &str,
+    stmt: &Stmt,
+    old_name: &str,
+    new_name: &str,
+    edits: &mut Vec<(Span, String)>,
+) {
+    match stmt {
+        Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
+            collect_expr_fn_call_renames(source, value, old_name, new_name, edits);
+        }
+        Stmt::Do { stmts, .. } => {
+            for child in stmts {
+                collect_stmt_fn_call_renames(source, child, old_name, new_name, edits);
+            }
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_expr_fn_call_renames(source, cond, old_name, new_name, edits);
+            collect_stmt_fn_call_renames(source, then_branch, old_name, new_name, edits);
+            if let Some(else_branch) = else_branch {
+                collect_stmt_fn_call_renames(source, else_branch, old_name, new_name, edits);
+            }
+        }
+        Stmt::Let { bindings, body, .. } => {
+            for b in bindings {
+                collect_expr_fn_call_renames(source, &b.value, old_name, new_name, edits);
+            }
+            collect_stmt_fn_call_renames(source, body, old_name, new_name, edits);
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_expr_fn_call_renames(source, scrutinee, old_name, new_name, edits);
+            for arm in arms {
+                collect_stmt_fn_call_renames(source, &arm.body, old_name, new_name, edits);
+            }
+        }
+        Stmt::Animate { .. } => {}
+    }
+}
+
+fn collect_expr_fn_call_renames(
+    source: &str,
+    expr: &Expr,
+    old_name: &str,
+    new_name: &str,
+    edits: &mut Vec<(Span, String)>,
+) {
+    match expr {
+        Expr::Call { name, args, span } => {
+            if name == old_name
+                && let Ok(sexpr) = parse_sexpr(span.slice(source))
+                && let Some(head) = sexpr.as_list().and_then(|items| items.first())
+            {
+                edits.push((
+                    Span::new(span.start + head.span.start, span.start + head.span.end),
+                    new_name.to_string(),
+                ));
+            }
+            for arg in args {
+                collect_expr_fn_call_renames(source, arg, old_name, new_name, edits);
+            }
+        }
+        Expr::ListLiteral { items, .. } => {
+            for item in items {
+                collect_expr_fn_call_renames(source, item, old_name, new_name, edits);
+            }
+        }
+        Expr::RecordConstruct { fields, .. } => {
+            for field in fields {
+                collect_expr_fn_call_renames(source, &field.value, old_name, new_name, edits);
+            }
+        }
+        Expr::FieldAccess { target, .. } => {
+            collect_expr_fn_call_renames(source, target, old_name, new_name, edits);
+        }
+        Expr::RecordUpdate { base, updates, .. } => {
+            collect_expr_fn_call_renames(source, base, old_name, new_name, edits);
+            for field in updates {
+                collect_expr_fn_call_renames(source, &field.value, old_name, new_name, edits);
+            }
+        }
+        Expr::EnumConstruct {
+            payload: Some(inner),
+            ..
+        }
+        | Expr::Some(inner, _)
+        | Expr::Ok(inner, _)
+        | Expr::Err(inner, _)
+        | Expr::Unary { expr: inner, .. } => {
+            collect_expr_fn_call_renames(source, inner, old_name, new_name, edits);
+        }
+        Expr::Let { bindings, body, .. } => {
+            for b in bindings {
+                collect_expr_fn_call_renames(source, &b.value, old_name, new_name, edits);
+            }
+            collect_expr_fn_call_renames(source, body, old_name, new_name, edits);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_expr_fn_call_renames(source, scrutinee, old_name, new_name, edits);
+            for arm in arms {
+                collect_expr_fn_call_renames(source, &arm.body, old_name, new_name, edits);
+            }
+        }
+        Expr::Lambda { body, .. } => {
+            collect_expr_fn_call_renames(source, body, old_name, new_name, edits);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_expr_fn_call_renames(source, left, old_name, new_name, edits);
+            collect_expr_fn_call_renames(source, right, old_name, new_name, edits);
+        }
+        Expr::StrConcat { args, .. } | Expr::CallCapability { args, .. } => {
+            for arg in args {
+                collect_expr_fn_call_renames(source, arg, old_name, new_name, edits);
+            }
+        }
+        Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_expr_fn_call_renames(source, cond, old_name, new_name, edits);
+            collect_expr_fn_call_renames(source, then_expr, old_name, new_name, edits);
+            collect_expr_fn_call_renames(source, else_expr, old_name, new_name, edits);
+        }
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::EnumConstruct { payload: None, .. }
+        | Expr::None { .. } => {}
+    }
+}
+
+fn collect_view_fn_call_renames(
+    source: &str,
+    node: &ViewNode,
+    old_name: &str,
+    new_name: &str,
+    edits: &mut Vec<(Span, String)>,
+) {
+    for prop in &node.props {
+        match &prop.value {
+            PropValue::Expr { expr, .. } => {
+                collect_expr_fn_call_renames(source, expr, old_name, new_name, edits);
+            }
+            PropValue::ActionCall { args, .. } => {
+                for arg in args {
+                    collect_expr_fn_call_renames(source, arg, old_name, new_name, edits);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(cond) = &node.condition {
+        collect_expr_fn_call_renames(source, cond, old_name, new_name, edits);
+    }
+    if let Some(for_loop) = &node.for_loop {
+        collect_expr_fn_call_renames(source, &for_loop.items, old_name, new_name, edits);
+        if let Some(key) = &for_loop.key {
+            collect_expr_fn_call_renames(source, key, old_name, new_name, edits);
+        }
+    }
+    for child in &node.children {
+        collect_view_fn_call_renames(source, child, old_name, new_name, edits);
+    }
+}
+
+fn apply_rename_record(
+    source: &str,
+    app: &App,
+    old_name: &str,
+    new_raw: &str,
+) -> Result<String, RewriteError> {
+    let new_name = validate_ascii_identifier(new_raw, "record name", "TaskItem")?;
+    let record = app
+        .records
+        .iter()
+        .find(|item| item.span != app.span && item.name == old_name)
+        .ok_or_else(|| {
+            if app.records.iter().any(|item| item.name == old_name) {
+                invalid_op(format!("'{old_name}' is a built-in record and cannot be renamed"))
+            } else {
+                invalid_op(format!("record '{old_name}' not found"))
+            }
+        })?;
+    if old_name == new_name {
+        return Ok(source.to_string());
+    }
+    if app.records.iter().any(|item| item.name == new_name)
+        || app.enums.iter().any(|item| item.name == new_name)
+    {
+        return Err(invalid_op(format!("type '{new_name}' already exists")));
+    }
+
+    let mut edits = vec![(record.name_span, new_name.to_string())];
+    collect_app_type_renames(source, app, old_name, new_name, true, false, &mut edits);
+    Ok(apply_span_edits(source, edits))
+}
+
+fn apply_rename_enum(
+    source: &str,
+    app: &App,
+    old_name: &str,
+    new_raw: &str,
+) -> Result<String, RewriteError> {
+    let new_name = validate_ascii_identifier(new_raw, "enum name", "TaskFilter")?;
+    let decl = app
+        .enums
+        .iter()
+        .find(|item| item.span != app.span && item.name == old_name)
+        .ok_or_else(|| {
+            if app.enums.iter().any(|item| item.name == old_name) {
+                invalid_op(format!("'{old_name}' is a built-in enum and cannot be renamed"))
+            } else {
+                invalid_op(format!("enum '{old_name}' not found"))
+            }
+        })?;
+    if old_name == new_name {
+        return Ok(source.to_string());
+    }
+    if app.records.iter().any(|item| item.name == new_name)
+        || app.enums.iter().any(|item| item.name == new_name)
+    {
+        return Err(invalid_op(format!("type '{new_name}' already exists")));
+    }
+
+    let mut edits = vec![(decl.name_span, new_name.to_string())];
+    collect_app_type_renames(source, app, old_name, new_name, false, true, &mut edits);
+    Ok(apply_span_edits(source, edits))
+}
+
+fn collect_type_sexpr_renames(
+    sexpr: &SExpr,
+    base_offset: usize,
+    old_name: &str,
+    new_name: &str,
+    edits: &mut Vec<(Span, String)>,
+) {
+    match &sexpr.kind {
+        SExprKind::Symbol(sym) if sym == old_name => {
+            edits.push((
+                Span::new(base_offset + sexpr.span.start, base_offset + sexpr.span.end),
+                new_name.to_string(),
+            ));
+        }
+        SExprKind::List(items) => {
+            for item in items.iter().skip(1) {
+                collect_type_sexpr_renames(item, base_offset, old_name, new_name, edits);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_type_span_renames(
+    source: &str,
+    span: Span,
+    old_name: &str,
+    new_name: &str,
+    edits: &mut Vec<(Span, String)>,
+) {
+    if let Ok(sexpr) = parse_sexpr(span.slice(source)) {
+        collect_type_sexpr_renames(&sexpr, span.start, old_name, new_name, edits);
+    }
+}
+
+fn collect_param_vec_type_renames(
+    source: &str,
+    form_span: Span,
+    vec_index: usize,
+    old_name: &str,
+    new_name: &str,
+    edits: &mut Vec<(Span, String)>,
+) {
+    let Ok(sexpr) = parse_sexpr(form_span.slice(source)) else {
+        return;
+    };
+    let Some(vec_expr) = sexpr.as_list().and_then(|items| items.get(vec_index)) else {
+        return;
+    };
+    let Some(items) = vec_expr.as_vector() else {
+        return;
+    };
+    let mut idx = 0;
+    while idx < items.len() {
+        idx += 1; // param name
+        if let Some(next) = items.get(idx) {
+            let is_type = next.as_keyword().is_some()
+                || next.as_list().is_some()
+                || next
+                    .as_symbol()
+                    .is_some_and(|s| s.chars().next().is_some_and(|c| c.is_ascii_uppercase()));
+            if is_type {
+                collect_type_sexpr_renames(next, form_span.start, old_name, new_name, edits);
+                idx += 1;
+            }
+        }
+    }
+}
+
+fn collect_app_type_renames(
+    source: &str,
+    app: &App,
+    old_name: &str,
+    new_name: &str,
+    is_record: bool,
+    is_enum: bool,
+    edits: &mut Vec<(Span, String)>,
+) {
+    for record in &app.records {
+        if record.span == app.span {
+            continue;
+        }
+        for field in &record.fields {
+            collect_type_span_renames(source, field.ty_span, old_name, new_name, edits);
+        }
+    }
+    for decl in &app.enums {
+        if decl.span == app.span {
+            continue;
+        }
+        for variant in &decl.variants {
+            if let Some(span) = variant.payload_span {
+                collect_type_span_renames(source, span, old_name, new_name, edits);
+            }
+        }
+    }
+    for func in &app.functions {
+        for param in &func.params {
+            collect_type_span_renames(source, param.ty_span, old_name, new_name, edits);
+        }
+        collect_type_span_renames(source, func.ret_ty_span, old_name, new_name, edits);
+        collect_expr_type_renames(
+            source, &func.body, old_name, new_name, is_record, is_enum, edits,
+        );
+    }
+    for screen in &app.screens {
+        for state in &screen.states {
+            if let Ok(sexpr) = parse_sexpr(state.span.slice(source))
+                && let Some(ty_expr) = sexpr.as_list().and_then(|items| items.get(2))
+            {
+                collect_type_sexpr_renames(ty_expr, state.span.start, old_name, new_name, edits);
+            }
+            collect_expr_type_renames(
+                source,
+                &state.init,
+                old_name,
+                new_name,
+                is_record,
+                is_enum,
+                edits,
+            );
+        }
+        for func in &screen.functions {
+            for param in &func.params {
+                collect_type_span_renames(source, param.ty_span, old_name, new_name, edits);
+            }
+            collect_type_span_renames(source, func.ret_ty_span, old_name, new_name, edits);
+            collect_expr_type_renames(
+                source, &func.body, old_name, new_name, is_record, is_enum, edits,
+            );
+        }
+        for action in &screen.actions {
+            collect_param_vec_type_renames(source, action.span, 2, old_name, new_name, edits);
+            collect_stmt_type_renames(
+                source,
+                &action.body,
+                old_name,
+                new_name,
+                is_record,
+                is_enum,
+                edits,
+            );
+        }
+        for tick in &screen.ticks {
+            if let Some(when) = &tick.when {
+                collect_expr_type_renames(
+                    source, when, old_name, new_name, is_record, is_enum, edits,
+                );
+            }
+            for arg in &tick.args {
+                collect_expr_type_renames(
+                    source, arg, old_name, new_name, is_record, is_enum, edits,
+                );
+            }
+        }
+        collect_view_type_renames(
+            source,
+            &screen.view,
+            old_name,
+            new_name,
+            is_record,
+            is_enum,
+            edits,
+        );
+    }
+}
+
+fn collect_pattern_enum_renames(
+    source: &str,
+    pattern: &Pattern,
+    old_name: &str,
+    new_name: &str,
+    edits: &mut Vec<(Span, String)>,
+) {
+    if let Pattern::EnumVariant {
+        enum_name,
+        variant,
+        span,
+        ..
+    } = pattern
+        && enum_name == old_name
+        && let Ok(sexpr) = parse_sexpr(span.slice(source))
+    {
+        let target_span = match &sexpr.kind {
+            SExprKind::Symbol(_) => *span,
+            SExprKind::List(items) if !items.is_empty() => Span::new(
+                span.start + items[0].span.start,
+                span.start + items[0].span.end,
+            ),
+            _ => return,
+        };
+        edits.push((target_span, format!("{new_name}/{variant}")));
+    }
+}
+
+fn collect_stmt_type_renames(
+    source: &str,
+    stmt: &Stmt,
+    old_name: &str,
+    new_name: &str,
+    is_record: bool,
+    is_enum: bool,
+    edits: &mut Vec<(Span, String)>,
+) {
+    match stmt {
+        Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
+            collect_expr_type_renames(
+                source, value, old_name, new_name, is_record, is_enum, edits,
+            );
+        }
+        Stmt::Do { stmts, .. } => {
+            for child in stmts {
+                collect_stmt_type_renames(
+                    source, child, old_name, new_name, is_record, is_enum, edits,
+                );
+            }
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_expr_type_renames(source, cond, old_name, new_name, is_record, is_enum, edits);
+            collect_stmt_type_renames(
+                source,
+                then_branch,
+                old_name,
+                new_name,
+                is_record,
+                is_enum,
+                edits,
+            );
+            if let Some(else_branch) = else_branch {
+                collect_stmt_type_renames(
+                    source,
+                    else_branch,
+                    old_name,
+                    new_name,
+                    is_record,
+                    is_enum,
+                    edits,
+                );
+            }
+        }
+        Stmt::Let { bindings, body, .. } => {
+            for b in bindings {
+                collect_expr_type_renames(
+                    source, &b.value, old_name, new_name, is_record, is_enum, edits,
+                );
+            }
+            collect_stmt_type_renames(source, body, old_name, new_name, is_record, is_enum, edits);
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_expr_type_renames(
+                source, scrutinee, old_name, new_name, is_record, is_enum, edits,
+            );
+            for arm in arms {
+                if is_enum {
+                    collect_pattern_enum_renames(source, &arm.pattern, old_name, new_name, edits);
+                }
+                collect_stmt_type_renames(
+                    source, &arm.body, old_name, new_name, is_record, is_enum, edits,
+                );
+            }
+        }
+        Stmt::Animate { .. } => {}
+    }
+}
+
+fn collect_expr_type_renames(
+    source: &str,
+    expr: &Expr,
+    old_name: &str,
+    new_name: &str,
+    is_record: bool,
+    is_enum: bool,
+    edits: &mut Vec<(Span, String)>,
+) {
+    match expr {
+        Expr::RecordConstruct {
+            type_name,
+            fields,
+            span,
+        } => {
+            if is_record
+                && type_name == old_name
+                && let Ok(sexpr) = parse_sexpr(span.slice(source))
+                && let Some(head) = sexpr.as_list().and_then(|items| items.first())
+            {
+                edits.push((
+                    Span::new(span.start + head.span.start, span.start + head.span.end),
+                    new_name.to_string(),
+                ));
+            }
+            for field in fields {
+                collect_expr_type_renames(
+                    source,
+                    &field.value,
+                    old_name,
+                    new_name,
+                    is_record,
+                    is_enum,
+                    edits,
+                );
+            }
+        }
+        Expr::EnumConstruct {
+            enum_name,
+            variant,
+            payload,
+            span,
+        } => {
+            if is_enum
+                && enum_name == old_name
+                && let Ok(sexpr) = parse_sexpr(span.slice(source))
+            {
+                let target_span = match &sexpr.kind {
+                    SExprKind::Symbol(_) => Some(*span),
+                    SExprKind::List(items) if !items.is_empty() => Some(Span::new(
+                        span.start + items[0].span.start,
+                        span.start + items[0].span.end,
+                    )),
+                    _ => None,
+                };
+                if let Some(target_span) = target_span {
+                    edits.push((target_span, format!("{new_name}/{variant}")));
+                }
+            }
+            if let Some(inner) = payload {
+                collect_expr_type_renames(
+                    source, inner, old_name, new_name, is_record, is_enum, edits,
+                );
+            }
+        }
+        Expr::None { ty: Some(_), span } => {
+            if let Ok(sexpr) = parse_sexpr(span.slice(source))
+                && let Some(ty_expr) = sexpr.as_list().and_then(|items| items.get(1))
+            {
+                collect_type_sexpr_renames(ty_expr, span.start, old_name, new_name, edits);
+            }
+        }
+        Expr::ListLiteral {
+            items,
+            elem_ty,
+            span,
+        } => {
+            if elem_ty.is_some()
+                && let Ok(sexpr) = parse_sexpr(span.slice(source))
+                && let Some(ty_expr) = sexpr.as_list().and_then(|list_items| list_items.get(1))
+            {
+                collect_type_sexpr_renames(ty_expr, span.start, old_name, new_name, edits);
+            }
+            for item in items {
+                collect_expr_type_renames(
+                    source, item, old_name, new_name, is_record, is_enum, edits,
+                );
+            }
+        }
+        Expr::FieldAccess { target, .. } => {
+            collect_expr_type_renames(
+                source, target, old_name, new_name, is_record, is_enum, edits,
+            );
+        }
+        Expr::RecordUpdate { base, updates, .. } => {
+            collect_expr_type_renames(source, base, old_name, new_name, is_record, is_enum, edits);
+            for field in updates {
+                collect_expr_type_renames(
+                    source,
+                    &field.value,
+                    old_name,
+                    new_name,
+                    is_record,
+                    is_enum,
+                    edits,
+                );
+            }
+        }
+        Expr::Some(inner, _)
+        | Expr::Ok(inner, _)
+        | Expr::Err(inner, _)
+        | Expr::Unary { expr: inner, .. } => {
+            collect_expr_type_renames(source, inner, old_name, new_name, is_record, is_enum, edits);
+        }
+        Expr::Let { bindings, body, .. } => {
+            for b in bindings {
+                collect_expr_type_renames(
+                    source, &b.value, old_name, new_name, is_record, is_enum, edits,
+                );
+            }
+            collect_expr_type_renames(source, body, old_name, new_name, is_record, is_enum, edits);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_expr_type_renames(
+                source, scrutinee, old_name, new_name, is_record, is_enum, edits,
+            );
+            for arm in arms {
+                if is_enum {
+                    collect_pattern_enum_renames(source, &arm.pattern, old_name, new_name, edits);
+                }
+                collect_expr_type_renames(
+                    source, &arm.body, old_name, new_name, is_record, is_enum, edits,
+                );
+            }
+        }
+        Expr::Lambda { body, span, .. } => {
+            collect_param_vec_type_renames(source, *span, 1, old_name, new_name, edits);
+            collect_expr_type_renames(source, body, old_name, new_name, is_record, is_enum, edits);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_expr_type_renames(source, left, old_name, new_name, is_record, is_enum, edits);
+            collect_expr_type_renames(source, right, old_name, new_name, is_record, is_enum, edits);
+        }
+        Expr::StrConcat { args, .. }
+        | Expr::CallCapability { args, .. }
+        | Expr::Call { args, .. } => {
+            for arg in args {
+                collect_expr_type_renames(
+                    source, arg, old_name, new_name, is_record, is_enum, edits,
+                );
+            }
+        }
+        Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_expr_type_renames(source, cond, old_name, new_name, is_record, is_enum, edits);
+            collect_expr_type_renames(
+                source, then_expr, old_name, new_name, is_record, is_enum, edits,
+            );
+            collect_expr_type_renames(
+                source, else_expr, old_name, new_name, is_record, is_enum, edits,
+            );
+        }
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::None { ty: None, .. } => {}
+    }
+}
+
+fn collect_view_type_renames(
+    source: &str,
+    node: &ViewNode,
+    old_name: &str,
+    new_name: &str,
+    is_record: bool,
+    is_enum: bool,
+    edits: &mut Vec<(Span, String)>,
+) {
+    for prop in &node.props {
+        match &prop.value {
+            PropValue::Expr { expr, .. } => {
+                collect_expr_type_renames(
+                    source, expr, old_name, new_name, is_record, is_enum, edits,
+                );
+            }
+            PropValue::ActionCall { args, .. } => {
+                for arg in args {
+                    collect_expr_type_renames(
+                        source, arg, old_name, new_name, is_record, is_enum, edits,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(cond) = &node.condition {
+        collect_expr_type_renames(source, cond, old_name, new_name, is_record, is_enum, edits);
+    }
+    if let Some(for_loop) = &node.for_loop {
+        collect_expr_type_renames(
+            source,
+            &for_loop.items,
+            old_name,
+            new_name,
+            is_record,
+            is_enum,
+            edits,
+        );
+        if let Some(key) = &for_loop.key {
+            collect_expr_type_renames(source, key, old_name, new_name, is_record, is_enum, edits);
+        }
+    }
+    for child in &node.children {
+        collect_view_type_renames(source, child, old_name, new_name, is_record, is_enum, edits);
+    }
+}
+
+fn collect_animate_on_renames(
+    node: &ViewNode,
+    old_id: &str,
+    new_id: &str,
+    edits: &mut Vec<(Span, String)>,
+) {
+    if let Some(prop) = node.prop("animate-on")
+        && let PropValue::Literal(LiteralValue::Keyword(raw)) = &prop.value
+        && let Some((event, source_id)) = parse_animation_trigger_keyword(raw)
+        && source_id == old_id
+    {
+        edits.push((prop.value_span, format!(":{event}/{new_id}")));
+    }
+    for child in &node.children {
+        collect_animate_on_renames(child, old_id, new_id, edits);
+    }
+}
+
+fn collect_stmt_animate_renames(
+    stmt: &Stmt,
+    old_id: &str,
+    formatted_new_id: &str,
+    edits: &mut Vec<(Span, String)>,
+) {
+    match stmt {
+        Stmt::Animate {
+            node_id,
+            node_id_span,
+            ..
+        } if node_id == old_id => {
+            edits.push((*node_id_span, formatted_new_id.to_string()));
+        }
+        Stmt::Do { stmts, .. } => {
+            for child in stmts {
+                collect_stmt_animate_renames(child, old_id, formatted_new_id, edits);
+            }
+        }
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_stmt_animate_renames(then_branch, old_id, formatted_new_id, edits);
+            if let Some(else_branch) = else_branch {
+                collect_stmt_animate_renames(else_branch, old_id, formatted_new_id, edits);
+            }
+        }
+        Stmt::Let { body, .. } => {
+            collect_stmt_animate_renames(body, old_id, formatted_new_id, edits);
+        }
+        Stmt::Match { arms, .. } => {
+            for arm in arms {
+                collect_stmt_animate_renames(&arm.body, old_id, formatted_new_id, edits);
+            }
+        }
+        Stmt::Animate { .. } | Stmt::Set { .. } | Stmt::Await { .. } | Stmt::Expr(_) => {}
+    }
 }
 
 fn replace_span(source: &str, span: Span, replacement: &str) -> String {
@@ -1799,7 +3533,7 @@ fn insert_at(source: &str, offset: usize, snippet: &str) -> String {
     out
 }
 
-fn remove_prop_span_cleanly(source: &str, span: Span) -> String {
+fn compute_prop_delete_span(source: &str, span: Span) -> Span {
     let bytes = source.as_bytes();
 
     // Scan horizontal whitespace immediately before `span.start`.
@@ -1834,5 +3568,9 @@ fn remove_prop_span_cleanly(source: &str, span: Span) -> String {
         (span.start, span.end)
     };
 
-    replace_span(source, Span::new(del_start, del_end), "")
+    Span::new(del_start, del_end)
+}
+
+fn remove_prop_span_cleanly(source: &str, span: Span) -> String {
+    replace_span(source, compute_prop_delete_span(source, span), "")
 }

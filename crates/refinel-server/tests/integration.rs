@@ -664,12 +664,14 @@ async fn mock_mode_and_http_mcp_endpoint_work() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 30);
+    assert_eq!(tools.len(), 16);
     assert!(tools.iter().any(|t| t["name"] == "propose_variants"));
     assert!(tools.iter().any(|t| t["name"] == "get_document"));
     assert!(tools.iter().any(|t| t["name"] == "insert_node"));
-    assert!(tools.iter().any(|t| t["name"] == "upsert_action"));
+    assert!(tools.iter().any(|t| t["name"] == "upsert"));
     assert!(tools.iter().any(|t| t["name"] == "replace_screen"));
+    assert!(tools.iter().any(|t| t["name"] == "rename"));
+    assert!(tools.iter().any(|t| t["name"] == "remove"));
     assert!(tools.iter().any(|t| t["name"] == "apply_edits"));
     let replace_screen = tools
         .iter()
@@ -3879,6 +3881,9 @@ async fn node_scoped_ai_offline_and_openai_enforce_component_only_scope() {
 
     let req_text = captured_req.lock().unwrap().clone();
     assert!(req_text.contains("\"name\":\"update_node\""));
+    assert!(req_text.contains("\"name\":\"rename\""));
+    assert!(req_text.contains("\"name\":\"remove\""));
+    assert!(req_text.contains("\"enum\":[\"node\"]"));
     assert!(!req_text.contains("\"name\":\"replace_screen\""));
     assert!(!req_text.contains("\"name\":\"propose_variants\""));
 }
@@ -4986,8 +4991,9 @@ async fn structured_mcp_edits_cover_views_logic_and_document_roundtrip() {
     // Cover document sections: logic, types, styles, tokens, capabilities.
     let edits: Vec<(&str, Value)> = vec![
         (
-            "upsert_action",
+            "upsert",
             json!({
+                "target": "action",
                 "screen": "Home",
                 "name": "reset",
                 "params": [],
@@ -4995,12 +5001,13 @@ async fn structured_mcp_edits_cover_views_logic_and_document_roundtrip() {
             }),
         ),
         (
-            "upsert_state",
-            json!({ "name": "bonus", "type": "int", "initial": 5 }),
+            "upsert",
+            json!({ "target": "state", "name": "bonus", "type": "int", "initial": 5 }),
         ),
         (
-            "upsert_function",
+            "upsert",
             json!({
+                "target": "function",
                 "name": "triple",
                 "params": [{ "name": "x", "type": "int" }],
                 "return_type": "int",
@@ -5008,8 +5015,9 @@ async fn structured_mcp_edits_cover_views_logic_and_document_roundtrip() {
             }),
         ),
         (
-            "upsert_function",
+            "upsert",
             json!({
+                "target": "function",
                 "screen": "Home",
                 "name": "double",
                 "params": [{ "name": "x", "type": "int" }],
@@ -5018,30 +5026,32 @@ async fn structured_mcp_edits_cover_views_logic_and_document_roundtrip() {
             }),
         ),
         (
-            "upsert_record",
+            "upsert",
             json!({
+                "target": "record",
                 "name": "Point",
                 "fields": [{ "name": "x", "type": "int" }, { "name": "y", "type": "int" }]
             }),
         ),
         (
-            "upsert_enum",
+            "upsert",
             json!({
+                "target": "enum",
                 "name": "Mode",
                 "variants": [{ "name": "Idle" }, { "name": "Busy", "payload": "string" }]
             }),
         ),
         (
-            "upsert_style",
-            json!({ "name": "muted", "props": { "size": 13, "color": ":color/primary", "weight": ":bold" } }),
+            "upsert",
+            json!({ "target": "style", "name": "muted", "props": { "size": 13, "color": ":color/primary", "weight": ":bold" } }),
         ),
         (
-            "upsert_token",
-            json!({ "category": "color", "name": "accent", "light": "#FF0000", "dark": "#00FF00" }),
+            "upsert",
+            json!({ "target": "token", "category": "color", "name": "accent", "light": "#FF0000", "dark": "#00FF00" }),
         ),
         (
-            "upsert_token",
-            json!({ "category": "space", "name": "xl", "value": 32 }),
+            "upsert",
+            json!({ "target": "token", "category": "space", "name": "xl", "value": 32 }),
         ),
     ];
     for (idx, (name, args)) in edits.iter().enumerate() {
@@ -5144,34 +5154,39 @@ async fn structured_mcp_edits_cover_views_logic_and_document_roundtrip() {
     assert!(!is_err, "add screen failed: {res}");
     let after_add = std::fs::read_to_string(&rfl_path).unwrap();
     assert!(after_add.contains("(screen Second"));
-    let (is_err, res) =
-        call_mcp_tool(&server, 34, "remove_screen", json!({ "name": "Second" })).await;
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        34,
+        "remove",
+        json!({ "target": "screen", "name": "Second" }),
+    )
+    .await;
     assert!(!is_err, "remove screen failed: {res}");
-    let (is_err, _) = call_mcp_tool(&server, 35, "remove_screen", json!({ "name": "Home" })).await;
+    let (is_err, _) = call_mcp_tool(
+        &server,
+        35,
+        "remove",
+        json!({ "target": "screen", "name": "Home" }),
+    )
+    .await;
     assert!(is_err, "removing the last screen must be rejected");
 
-    // Remove structured additions cleanly.
-    let removals: Vec<(&str, Value)> = vec![
-        ("remove_node", json!({ "node_id": "extra_btn" })),
-        ("remove_style", json!({ "name": "muted" })),
-        (
-            "remove_token",
-            json!({ "category": "color", "name": "accent" }),
-        ),
-        ("remove_token", json!({ "category": "space", "name": "xl" })),
-        ("remove_action", json!({ "name": "reset" })),
-        ("remove_state", json!({ "name": "bonus" })),
-        (
-            "remove_function",
-            json!({ "name": "double", "screen": "Home" }),
-        ),
-        ("remove_function", json!({ "name": "triple" })),
-        ("remove_record", json!({ "name": "Point" })),
-        ("remove_enum", json!({ "name": "Mode" })),
+    // Remove structured additions cleanly via unified `remove`.
+    let removals: Vec<Value> = vec![
+        json!({ "target": "node", "name": "extra_btn" }),
+        json!({ "target": "style", "name": "muted" }),
+        json!({ "target": "token", "category": "color", "name": "accent" }),
+        json!({ "target": "token", "name": ":space/xl" }),
+        json!({ "target": "action", "name": "reset" }),
+        json!({ "target": "state", "name": "bonus" }),
+        json!({ "target": "function", "name": "double", "screen": "Home" }),
+        json!({ "target": "function", "name": "triple" }),
+        json!({ "target": "record", "name": "Point" }),
+        json!({ "target": "enum", "name": "Mode" }),
     ];
-    for (idx, (name, args)) in removals.iter().enumerate() {
-        let (is_err, res) = call_mcp_tool(&server, 40 + idx as u64, name, args.clone()).await;
-        assert!(!is_err, "{name} failed: {res}");
+    for (idx, args) in removals.iter().enumerate() {
+        let (is_err, res) = call_mcp_tool(&server, 40 + idx as u64, "remove", args.clone()).await;
+        assert!(!is_err, "remove {args} failed: {res}");
     }
     let final_source = std::fs::read_to_string(&rfl_path).unwrap();
     assert!(!final_source.contains("extra_btn"));
@@ -5201,8 +5216,8 @@ async fn structured_mcp_edits_cover_views_logic_and_document_roundtrip() {
     let (is_err, res) = call_mcp_tool(
         &server,
         63,
-        "upsert_token",
-        json!({ "category": "radius", "name": "md", "value": 14 }),
+        "upsert",
+        json!({ "target": "token", "name": ":radius/md", "value": 14 }),
     )
     .await;
     assert!(!is_err, "update radius token failed: {res}");
@@ -5215,19 +5230,24 @@ async fn structured_mcp_edits_cover_views_logic_and_document_roundtrip() {
     let (is_err, res) = call_mcp_tool(
         &server,
         64,
-        "rename_app",
-        json!({ "name": "CounterRenamed" }),
+        "rename",
+        json!({ "target": "app", "to": "CounterRenamed" }),
     )
     .await;
-    assert!(!is_err, "rename_app failed: {res}");
+    assert!(!is_err, "rename app failed: {res}");
     assert!(
         std::fs::read_to_string(&rfl_path)
             .unwrap()
             .contains("(app CounterRenamed")
     );
-    let (is_err, res) =
-        call_mcp_tool(&server, 65, "rename_app", json!({ "name": "CounterApp" })).await;
-    assert!(!is_err, "rename_app restore failed: {res}");
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        65,
+        "rename",
+        json!({ "target": "app", "to": "CounterApp" }),
+    )
+    .await;
+    assert!(!is_err, "rename app restore failed: {res}");
     assert!(
         std::fs::read_to_string(&rfl_path)
             .unwrap()
@@ -5261,7 +5281,7 @@ N=$((N + 1))
 echo "$N" > "$COUNT_FILE"
 
 if [ "$N" -eq 1 ]; then
-  echo '<refinel_tool>{{"name":"apply_edits","arguments":{{"edits":[{{"tool":"upsert_action","arguments":{{"name":"reset","params":[],"body":{{"kind":"set","target":"count","value":0}}}}}},{{"tool":"insert_node","arguments":{{"parent_id":"buttons","index":0,"node":{{"id":"reset_btn","kind":"button","props":{{"label":"Reset","on-tap":{{"action":"reset"}}}}}}}}}}]}}}}</refinel_tool>'
+  echo '<refinel_tool>{{"name":"apply_edits","arguments":{{"edits":[{{"tool":"upsert","arguments":{{"target":"action","name":"reset","params":[],"body":{{"kind":"set","target":"count","value":0}}}}}},{{"tool":"insert_node","arguments":{{"parent_id":"buttons","index":0,"node":{{"id":"reset_btn","kind":"button","props":{{"label":"Reset","on-tap":{{"action":"reset"}}}}}}}}}}]}}}}</refinel_tool>'
   exit 0
 fi
 
@@ -5366,18 +5386,12 @@ async fn openai_screen_tools_advertise_structured_editing_only() {
         "get_document",
         "insert_node",
         "replace_node",
-        "remove_node",
         "apply_edits",
         "replace_screen",
         "propose_variants",
-        "upsert_token",
-        "upsert_style",
-        "upsert_record",
-        "upsert_enum",
-        "upsert_function",
-        "upsert_state",
-        "upsert_action",
-        "rename_app",
+        "upsert",
+        "rename",
+        "remove",
     ] {
         assert!(
             req_text.contains(&format!("\"name\":\"{tool}\"")),
@@ -5556,8 +5570,9 @@ async fn structured_edits_are_compact_batched_and_scoped() {
             "expected_revision": revision_before,
             "edits": [
                 {
-                    "tool": "upsert_action",
+                    "tool": "upsert",
                     "arguments": {
+                        "target": "action",
                         "name": "reset",
                         "params": [],
                         "body": {
@@ -5733,4 +5748,249 @@ async fn dev_session_tick_loop_advances_state_and_respects_pause() {
     assert_eq!(paused_val, later_val, "ticks must not advance while paused");
 
     tick_handle.abort();
+}
+
+#[tokio::test]
+async fn mcp_rename_screen_and_rename_node_sync_selection_and_batch_edits() {
+    let source = r##"
+(app RenameDemoApp
+  (screen Home
+    (state count :int 0)
+    (action pulse-title []
+      (do (set! count (+ count 1))
+          (animate "title")))
+    (view
+      (vstack :id "home_root"
+        (text :id "title" :value (str count) :animate :pulse :animate-on :tap/inc_btn)
+        (button :id "inc_btn" :label "+1" :on-tap (call pulse-title))))))
+"##;
+    let session = DevSession::from_source(source.to_string(), None).expect("session");
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+    let mut rx = session.subscribe();
+
+    // Select `title` before renaming so we verify SelectionSync follows the rename.
+    session.select_node(Some("title".to_string()), None, None);
+    let _ = rx.recv().await;
+
+    // Atomically rename screen, add state on the renamed active screen, rename nodes, and edit the renamed node.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        101,
+        "apply_edits",
+        json!({
+            "edits": [
+                { "tool": "rename", "arguments": { "target": "screen", "to": "CounterDashboard" } },
+                { "tool": "upsert", "arguments": { "target": "state", "name": "note", "type": "string", "initial": "ready" } },
+                { "tool": "rename", "arguments": { "target": "node", "from": "title", "to": "counter_heading" } },
+                { "tool": "rename", "arguments": { "target": "node", "from": "inc_btn", "to": "increment_btn" } },
+                { "tool": "update_node", "arguments": { "node_id": "counter_heading", "prop": "size", "value": 42 } }
+            ]
+        }),
+    )
+    .await;
+    assert!(!is_err, "apply_edits rename failed: {res}");
+
+    let state = session.get_state().await;
+    assert_eq!(state.screen, "CounterDashboard");
+    assert_eq!(
+        state.state.get("note"),
+        Some(&RuntimeValue::Str("ready".to_string()))
+    );
+
+    let updated_source = session.get_source().await.source;
+    assert!(updated_source.contains("(screen CounterDashboard"));
+    assert!(updated_source.contains("(animate \"counter_heading\")"));
+    assert!(updated_source.contains(":animate-on :tap/increment_btn"));
+    assert!(updated_source.contains("(text :id \"counter_heading\""));
+
+    // Broadcast contains Diff with updated screen name AND SelectionSync pointing to counter_heading.
+    let mut saw_screen_diff = false;
+    let mut saw_selection_sync = false;
+    for _ in 0..4 {
+        let Ok(Ok(msg)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await else {
+            break;
+        };
+        match msg {
+            ServerMessage::Diff { diff, .. }
+                if diff.screen.as_deref() == Some("CounterDashboard") =>
+            {
+                saw_screen_diff = true;
+            }
+            ServerMessage::SelectionSync {
+                selection: Some(sel),
+            } if sel.node_id == "counter_heading" && sel.screen == "CounterDashboard" => {
+                saw_selection_sync = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_screen_diff, "expected Diff carrying renamed screen");
+    assert!(
+        saw_selection_sync,
+        "expected SelectionSync updating selected node id and screen"
+    );
+
+    let sel = session.get_selection().await.expect("selection preserved");
+    assert_eq!(sel.node_id, "counter_heading");
+    assert_eq!(sel.screen, "CounterDashboard");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_node_ai_can_rename_target_component_and_continue_editing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("node-ai-rename");
+    let rfl_path = tmp.file("counter.rfl");
+    std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
+    let counter_file = tmp.file("turn_count.txt");
+    let script_path = tmp.file("mock_node_rename_cli.sh");
+
+    let script = format!(
+        r##"#!/bin/sh
+COUNT_FILE="{counter}"
+cat >/dev/null
+N=0
+if [ -f "$COUNT_FILE" ]; then
+  N=$(cat "$COUNT_FILE")
+fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+
+if [ "$N" -eq 1 ]; then
+  echo '<refinel_tool>{{"name":"rename","arguments":{{"target":"node","from":"copy_btn","to":"other_btn"}}}}</refinel_tool><refinel_tool>{{"name":"rename","arguments":{{"target":"screen","to":"Hacked"}}}}</refinel_tool><refinel_tool>{{"name":"rename","arguments":{{"target":"node","from":"inc_btn","to":"save_btn"}}}}</refinel_tool>'
+  exit 0
+fi
+
+if [ "$N" -eq 2 ]; then
+  echo '<refinel_tool>{{"name":"update_node","arguments":{{"node_id":"save_btn","prop":"label","value":"保存"}}}}</refinel_tool>'
+  exit 0
+fi
+
+echo '保存ボタンに変更しました。'
+"##,
+        counter = counter_file.display(),
+    );
+    std::fs::write(&script_path, script).expect("write script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod script");
+
+    let session = DevSession::load_file(&rfl_path).expect("load counter.rfl");
+    let cfg = AiConfig {
+        backend: AiBackendKind::CustomCli,
+        cli_preset: CliPreset::Custom,
+        cli_command: script_path.display().to_string(),
+        ..Default::default()
+    };
+    let chat = AiChatEngine::with_config(Arc::clone(&session), cfg);
+    let snap = chat
+        .send_node_message("inc_btn", "保存ボタンに変えて名前も更新して")
+        .await;
+
+    assert!(snap.last_error.is_none(), "unexpected error: {:?}", snap);
+    assert_eq!(snap.node_id.as_deref(), Some("save_btn"));
+    assert_eq!(snap.last_reply.as_deref(), Some("保存ボタンに変更しました。"));
+
+    let updated = std::fs::read_to_string(&rfl_path).expect("read updated rfl");
+    assert!(updated.contains("(screen Home"));
+    assert!(updated.contains("(button :id \"save_btn\" :label \"保存\""));
+    assert!(
+        updated.contains("(button :id \"copy_btn\""),
+        "other node must not be renamed in node-scoped mode"
+    );
+
+    // Component-scoped live AI can also remove ONLY the selected target component.
+    let del_script_path = tmp.file("mock_node_remove_cli.sh");
+    let del_counter_file = tmp.file("del_turn_count.txt");
+    let del_script = format!(
+        r##"#!/bin/sh
+COUNT_FILE="{counter}"
+cat >/dev/null
+N=0
+if [ -f "$COUNT_FILE" ]; then
+  N=$(cat "$COUNT_FILE")
+fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+
+if [ "$N" -eq 1 ]; then
+  echo '<refinel_tool>{{"name":"remove","arguments":{{"target":"node","name":"copy_btn"}}}}</refinel_tool><refinel_tool>{{"name":"remove","arguments":{{"target":"node","name":"save_btn"}}}}</refinel_tool>'
+  exit 0
+fi
+
+echo '保存ボタンを削除しました。'
+"##,
+        counter = del_counter_file.display(),
+    );
+    std::fs::write(&del_script_path, del_script).expect("write del script");
+    std::fs::set_permissions(&del_script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod del script");
+    chat.set_config(AiConfig {
+        backend: AiBackendKind::CustomCli,
+        cli_preset: CliPreset::Custom,
+        cli_command: del_script_path.display().to_string(),
+        ..Default::default()
+    });
+    let del_snap = chat.send_node_message("save_btn", "このボタンを削除して").await;
+    assert!(del_snap.last_error.is_none(), "del error: {:?}", del_snap);
+    assert_eq!(del_snap.last_reply.as_deref(), Some("保存ボタンを削除しました。"));
+    let after_del = std::fs::read_to_string(&rfl_path).expect("read after del");
+    assert!(!after_del.contains("save_btn"));
+    assert!(
+        after_del.contains("copy_btn"),
+        "other node must not be removed in node-scoped mode"
+    );
+}
+
+#[tokio::test]
+async fn deterministic_assistant_handles_screen_app_and_component_renames() {
+    let session = DevSession::from_source(COUNTER_RFL.to_string(), None).expect("session");
+    let chat = AiChatEngine::new(Arc::clone(&session));
+
+    let screen_reply = chat.send_user_message("画面名を Settings にして").await;
+    assert!(
+        screen_reply.content.contains("Settings"),
+        "reply: {}",
+        screen_reply.content
+    );
+    assert_eq!(session.get_state().await.screen, "Settings");
+
+    let app_reply = chat.send_user_message("アプリ名を NoteApp にして").await;
+    assert!(
+        app_reply.content.contains("NoteApp"),
+        "reply: {}",
+        app_reply.content
+    );
+    assert_eq!(session.get_state().await.app_name, "NoteApp");
+
+    let node_reply = chat
+        .send_user_message("title のコンポーネント名を counter_heading にして")
+        .await;
+    assert!(
+        node_reply.content.contains("counter_heading"),
+        "reply: {}",
+        node_reply.content
+    );
+    assert!(
+        session
+            .get_source()
+            .await
+            .source
+            .contains(":id \"counter_heading\"")
+    );
+
+    // Node-scoped offline assistant supports renaming + editing properties together.
+    let node_snap = chat
+        .send_node_message("counter_heading", "名前を hero_title にしてサイズを36にして")
+        .await;
+    assert!(node_snap.last_error.is_none(), "error: {:?}", node_snap);
+    assert_eq!(node_snap.node_id.as_deref(), Some("hero_title"));
+    let src = session.get_source().await.source;
+    assert!(src.contains(":id \"hero_title\""));
+    assert!(src.contains(":size 36"));
+
+    // Node-scoped offline assistant also supports deleting the target component.
+    let del_snap = chat.send_node_message("copy_btn", "削除して").await;
+    assert!(del_snap.last_error.is_none(), "delete error: {:?}", del_snap);
+    assert!(!session.get_source().await.source.contains("copy_btn"));
 }

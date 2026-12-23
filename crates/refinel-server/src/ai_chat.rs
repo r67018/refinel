@@ -12,7 +12,11 @@ use crate::storage::{
     default_secret_store,
 };
 use refinel_core::ast::{LiteralValue, TokenCategory};
-use refinel_core::{RenderNode, ResolvedPropValue, RewriteOp, apply_rewrites, verify_source};
+use refinel_core::document::PropValueSpec;
+use refinel_core::{
+    RemoveTarget, RenameTarget, RenderNode, ResolvedPropValue, RewriteOp, apply_rewrites,
+    verify_source,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,10 +29,10 @@ const MAX_EDIT_REPAIR_TURNS: usize = 4;
 const MAX_REFINEMENT_ROUNDS: usize = 1;
 const MAX_CONVERSATION_ITEMS: usize = 28;
 const MAX_VERIFY_ONLY_TURNS: usize = 4;
-const VERIFY_SCREEN_GUIDANCE: &str = "同じ検証をこれ以上繰り返しても画面は変わりません。検証結果を確認して update_node や insert_node、replace_node、replace_screen で変更を適用してください。";
-const VERIFY_NODE_GUIDANCE: &str = "同じ検証をこれ以上繰り返しても画面は変わりません。検証結果を確認して update_node で対象コンポーネントを更新してください。";
-const REPAIR_SCREEN_GUIDANCE: &str = "直前の変更は適用されていません。返されたエラー内容を確認し、失敗した部分だけを update_node、insert_node、replace_node、replace_screen、apply_edits などの構造化編集ツールで再適用してください。";
-const REPAIR_NODE_GUIDANCE: &str = "直前の変更は適用されていません。返されたエラーの行と内容を確認し、update_node で再適用してください。";
+const VERIFY_SCREEN_GUIDANCE: &str = "同じ検証をこれ以上繰り返しても画面は変わりません。検証結果を確認して update_node や insert_node、replace_node、rename、remove、replace_screen で変更を適用してください。";
+const VERIFY_NODE_GUIDANCE: &str = "同じ検証をこれ以上繰り返しても画面は変わりません。検証結果を確認して update_node、rename、remove で対象コンポーネントを更新してください。";
+const REPAIR_SCREEN_GUIDANCE: &str = "直前の変更は適用されていません。返されたエラー内容を確認し、失敗した部分だけを update_node、insert_node、replace_node、rename、remove、replace_screen、apply_edits などの構造化編集ツールで再適用してください。";
+const REPAIR_NODE_GUIDANCE: &str = "直前の変更は適用されていません。返されたエラーの行と内容を確認し、update_node、rename、remove で再適用してください。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1223,7 +1227,7 @@ impl AiChatEngine {
             root: snapshot.tree,
         };
         match run_deterministic_node_assistant(&self.session, &target_id, trimmed, &ctx).await {
-            Ok(reply) => self.finish_node_ai(target_id, Some(reply), None),
+            Ok((final_id, reply)) => self.finish_node_ai(final_id, Some(reply), None),
             Err(err) => self.finish_node_ai(target_id, None, Some(err)),
         }
     }
@@ -1242,8 +1246,9 @@ impl AiChatEngine {
             is_verify_intent(&normalized, &lower)
         };
         let cli_tool_protocol = cfg.backend == AiBackendKind::CustomCli;
-        let scope = AiEditScope::Node {
-            node_id: node_id.to_string(),
+        let mut current_node_id = node_id.to_string();
+        let mut scope = AiEditScope::Node {
+            node_id: current_node_id.clone(),
         };
         let undo_group_id = Some(self.session.next_undo_group_id());
 
@@ -1252,6 +1257,7 @@ impl AiChatEngine {
         let mut was_cancelled = false;
         let mut edited_since_last_verify = false;
         let mut applied_edit = false;
+        let mut removed_target = false;
         let mut verify_only_turns = 0usize;
         let mut last_verify_signature: Option<String> = None;
         let mut turn_limit = MAX_AGENT_TURNS + MAX_REFINEMENT_ROUNDS + 1;
@@ -1267,14 +1273,18 @@ impl AiChatEngine {
                 break;
             }
 
-            let (snapshot, _) = self.session.snapshot().await;
-            let target_node = snapshot.tree.find_by_id(node_id);
-            if target_node.is_none() {
-                return self.finish_node_ai(
-                    node_id.to_string(),
-                    None,
-                    Some(format!("対象の要素 {node_id} が見つかりませんでした。")),
-                );
+            if !removed_target {
+                let (snapshot, _) = self.session.snapshot().await;
+                let target_node = snapshot.tree.find_by_id(&current_node_id);
+                if target_node.is_none() {
+                    return self.finish_node_ai(
+                        current_node_id.clone(),
+                        None,
+                        Some(format!(
+                            "対象の要素 {current_node_id} が見つかりませんでした。"
+                        )),
+                    );
+                }
             }
             let prompt_ctx = PromptContext { scope: &scope };
             let system_prompt = build_system_prompt(&prompt_ctx, cli_tool_protocol);
@@ -1317,7 +1327,7 @@ impl AiChatEngine {
                     break;
                 }
                 Err(ProviderError::Failed(err_msg)) => {
-                    return self.finish_node_ai(node_id.to_string(), None, Some(err_msg));
+                    return self.finish_node_ai(current_node_id, None, Some(err_msg));
                 }
             };
 
@@ -1351,12 +1361,13 @@ impl AiChatEngine {
                         }
                         self.publish_node_snapshot();
                         conversation.push(ConversationItem::User(format!(
-                            "自動検証でエラーが見つかりました。対象コンポーネント {node_id} のみ修正してください: {diag_json}"
+                            "自動検証でエラーが見つかりました。対象コンポーネント {current_node_id} のみ修正してください: {diag_json}"
                         )));
                         continue;
                     }
                 }
                 if applied_edit
+                    && !removed_target
                     && polish_requested
                     && refinements_done < MAX_REFINEMENT_ROUNDS
                     && turn + 1 < turn_limit
@@ -1383,7 +1394,8 @@ impl AiChatEngine {
                     was_cancelled = true;
                     break;
                 }
-                if call.name == "update_node" {
+                let is_node_edit = matches!(call.name.as_str(), "update_node" | "rename" | "remove");
+                if is_node_edit {
                     turn_had_edit_attempt = true;
                 }
                 if call.name == "verify" {
@@ -1402,7 +1414,7 @@ impl AiChatEngine {
                 }
 
                 if let Err(scope_err) =
-                    validate_node_scoped_tool_call(node_id, &call.name, &call.arguments)
+                    validate_node_scoped_tool_call(&current_node_id, &call.name, &call.arguments)
                 {
                     tool_results.push(ToolResultItem {
                         tool_call_id: call.id.clone(),
@@ -1458,7 +1470,7 @@ impl AiChatEngine {
                 };
                 self.publish_node_snapshot();
 
-                if call.name == "update_node" {
+                if is_node_edit {
                     let unlocked = tokio::select! {
                         biased;
                         _ = cancel.wait_cancelled() => {
@@ -1507,11 +1519,27 @@ impl AiChatEngine {
                         if call.name == "verify" {
                             last_verify_signature = Some(verify_call_signature(&call.arguments));
                         }
-                        if call.name == "update_node" {
+                        if is_node_edit {
                             applied_edit = true;
                             edited_since_last_verify = true;
                             verify_only_turns = 0;
                             last_verify_signature = None;
+                            if call.name == "remove" {
+                                removed_target = true;
+                            }
+                            if let Some(renamed_id) = renamed_node_id_from_call(
+                                &current_node_id,
+                                &call.name,
+                                &call.arguments,
+                            ) {
+                                current_node_id = renamed_id;
+                                scope = AiEditScope::Node {
+                                    node_id: current_node_id.clone(),
+                                };
+                                let mut st =
+                                    self.node_state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.node_id = Some(current_node_id.clone());
+                            }
                         } else if call.name == "verify" && call.arguments.get("source").is_none() {
                             edited_since_last_verify = false;
                         }
@@ -1535,7 +1563,7 @@ impl AiChatEngine {
                         if call.name == "verify" {
                             last_verify_signature = Some(verify_call_signature(&call.arguments));
                         }
-                        if call.name == "update_node" {
+                        if is_node_edit {
                             turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
                         }
                         update_node_tool_status(
@@ -1545,7 +1573,7 @@ impl AiChatEngine {
                             ToolRunStatus::Error,
                         );
                         self.publish_node_snapshot();
-                        let output_json = if call.name == "update_node" {
+                        let output_json = if is_node_edit {
                             json!({ "error": err_msg, "hint": REPAIR_NODE_GUIDANCE }).to_string()
                         } else {
                             json!({ "error": err_msg }).to_string()
@@ -1575,28 +1603,30 @@ impl AiChatEngine {
         let summary = summarize_tool_records(&executed_tools);
         if was_cancelled {
             self.finish_node_ai(
-                node_id.to_string(),
+                current_node_id,
                 Some("調整を中断しました。".to_string()),
                 None,
             )
         } else if !final_reply.trim().is_empty() {
-            self.finish_node_ai(node_id.to_string(), Some(final_reply), None)
+            self.finish_node_ai(current_node_id, Some(final_reply), None)
         } else if applied_edit {
-            let reply = if refinements_done > 0 {
-                format!("{node_id} を細部まで調整しました。")
+            let reply = if removed_target {
+                format!("{current_node_id} を削除しました。")
+            } else if refinements_done > 0 {
+                format!("{current_node_id} を細部まで調整しました。")
             } else {
-                format!("{node_id} を調整しました。")
+                format!("{current_node_id} を調整しました。")
             };
-            self.finish_node_ai(node_id.to_string(), Some(reply), None)
+            self.finish_node_ai(current_node_id, Some(reply), None)
         } else if summary.is_some() {
             self.finish_node_ai(
-                node_id.to_string(),
+                current_node_id,
                 Some("変更は適用されていません。".to_string()),
                 None,
             )
         } else {
             self.finish_node_ai(
-                node_id.to_string(),
+                current_node_id,
                 None,
                 Some("応答が空でした。設定を確認して再度お試しください。".to_string()),
             )
@@ -1682,6 +1712,106 @@ fn build_refinement_prompt(scope: &AiEditScope) -> String {
     }
 }
 
+fn matches_target_node_id(candidate: &str, target_node_id: &str) -> bool {
+    if candidate == target_node_id {
+        return true;
+    }
+    let cand_base = candidate.split_once('#').map_or(candidate, |(p, _)| p);
+    let target_base = target_node_id
+        .split_once('#')
+        .map_or(target_node_id, |(p, _)| p);
+    !cand_base.is_empty() && cand_base == target_base
+}
+
+fn renamed_node_id_from_call(
+    current_node_id: &str,
+    tool_name: &str,
+    arguments: &Value,
+) -> Option<String> {
+    let apply_suffix = |next_base: &str| -> Option<String> {
+        let trimmed = next_base.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some((_, suffix)) = current_node_id.split_once('#') {
+            Some(format!("{trimmed}#{suffix}"))
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+
+    if tool_name == "rename"
+        && arguments.get("target").and_then(Value::as_str) == Some("node")
+    {
+        let req_id = arguments
+            .get("from")
+            .or_else(|| arguments.get("node_id"))
+            .or_else(|| arguments.get("name"))
+            .and_then(Value::as_str)?;
+        if !matches_target_node_id(req_id, current_node_id) {
+            return None;
+        }
+        let next = arguments
+            .get("to")
+            .or_else(|| arguments.get("new_id"))
+            .or_else(|| arguments.get("new_name"))
+            .and_then(Value::as_str)?;
+        return apply_suffix(next);
+    }
+
+    if tool_name == "update_node"
+        && let Ok(ops) = crate::mcp::parse_update_node_ops(arguments)
+    {
+        let mut tracked = current_node_id.to_string();
+        let mut changed = false;
+        for op in ops {
+            match op {
+                RewriteOp::Rename {
+                    target: RenameTarget::Node,
+                    from: Some(node_id),
+                    to: new_id,
+                    ..
+                } if matches_target_node_id(&node_id, &tracked) => {
+                    if let Some(next) = apply_suffix(&new_id) {
+                        tracked = next;
+                        changed = true;
+                    }
+                }
+                RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop,
+                    value: LiteralValue::Str(new_id),
+                } if prop.trim().trim_start_matches(':') == "id"
+                    && matches_target_node_id(&node_id, &tracked) =>
+                {
+                    if let Some(next) = apply_suffix(&new_id) {
+                        tracked = next;
+                        changed = true;
+                    }
+                }
+                RewriteOp::SetNodePropValue {
+                    node_id,
+                    prop,
+                    value: PropValueSpec::Literal(LiteralValue::Str(new_id)),
+                } if prop.trim().trim_start_matches(':') == "id"
+                    && matches_target_node_id(&node_id, &tracked) =>
+                {
+                    if let Some(next) = apply_suffix(&new_id) {
+                        tracked = next;
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            return Some(tracked);
+        }
+    }
+
+    None
+}
+
 pub(crate) fn validate_node_scoped_tool_call(
     target_node_id: &str,
     tool_name: &str,
@@ -1689,6 +1819,58 @@ pub(crate) fn validate_node_scoped_tool_call(
 ) -> Result<(), String> {
     match tool_name {
         "get_source" | "get_document" | "get_selection" | "get_state" | "verify" | "compile" => {
+            Ok(())
+        }
+        "rename" => {
+            let target = arguments
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if target != "node" {
+                return Err(format!(
+                    "個別調整モードでは target \"node\" のみ名前変更できます。対象コンポーネント {target_node_id} のみを編集してください"
+                ));
+            }
+            let req_id = arguments
+                .get("from")
+                .or_else(|| arguments.get("node_id"))
+                .or_else(|| arguments.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "rename には対象コンポーネントの from が必要です".to_string())?;
+            if !matches_target_node_id(req_id, target_node_id) {
+                return Err(format!(
+                    "個別調整モードのため {req_id} は変更できません。対象コンポーネント {target_node_id} のみを編集してください"
+                ));
+            }
+            Ok(())
+        }
+        "remove" => {
+            let target = arguments
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if target != "node" {
+                return Err(format!(
+                    "個別調整モードでは target \"node\" のみ削除できます。対象コンポーネント {target_node_id} のみを編集してください"
+                ));
+            }
+            let req_id = arguments
+                .get("name")
+                .or_else(|| arguments.get("node_id"))
+                .or_else(|| arguments.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "remove には対象コンポーネントの name が必要です".to_string())?;
+            if !matches_target_node_id(req_id, target_node_id) {
+                return Err(format!(
+                    "個別調整モードのため {req_id} は削除できません。対象コンポーネント {target_node_id} のみを編集してください"
+                ));
+            }
             Ok(())
         }
         "replace_screen" => Err(format!(
@@ -1707,26 +1889,44 @@ pub(crate) fn validate_node_scoped_tool_call(
                     | RewriteOp::SetNodePropValue { node_id, .. }
                     | RewriteOp::RemoveNodeProp { node_id, .. }
                     | RewriteOp::ToggleStackAxis { node_id } => {
-                        if node_id != target_node_id {
+                        if !matches_target_node_id(node_id, target_node_id) {
                             return Err(format!(
                                 "個別調整モードのため {node_id} は変更できません。対象コンポーネント {target_node_id} のみを編集してください"
+                            ));
+                        }
+                    }
+                    RewriteOp::Rename {
+                        target: RenameTarget::Node,
+                        from: Some(node_id),
+                        ..
+                    } => {
+                        if !matches_target_node_id(node_id, target_node_id) {
+                            return Err(format!(
+                                "個別調整モードのため {node_id} は変更できません。対象コンポーネント {target_node_id} のみを編集してください"
+                            ));
+                        }
+                    }
+                    RewriteOp::Remove {
+                        target: RemoveTarget::Node,
+                        name,
+                        ..
+                    } => {
+                        if !matches_target_node_id(name, target_node_id) {
+                            return Err(format!(
+                                "個別調整モードのため {name} は削除できません。対象コンポーネント {target_node_id} のみを編集してください"
                             ));
                         }
                     }
                     RewriteOp::InsertNode { .. }
                     | RewriteOp::MoveNode { .. }
                     | RewriteOp::InsertNodeTree { .. }
-                    | RewriteOp::ReplaceNodeTree { .. }
-                    | RewriteOp::RemoveNode { .. } => {
+                    | RewriteOp::ReplaceNodeTree { .. } => {
                         return Err(format!(
                             "個別調整モードのため要素の移動や追加はできません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
                         ));
                     }
                     RewriteOp::UpdateColorToken { .. }
-                    | RewriteOp::UpdateNumberToken { .. }
-                    | RewriteOp::UpsertColorToken { .. }
-                    | RewriteOp::UpsertNumberToken { .. }
-                    | RewriteOp::RemoveToken { .. } => {
+                    | RewriteOp::UpdateNumberToken { .. } => {
                         return Err(format!(
                             "個別調整モードのため共有トークンは変更できません。対象コンポーネント {target_node_id} へ直接プロパティを設定してください"
                         ));
@@ -1734,32 +1934,20 @@ pub(crate) fn validate_node_scoped_tool_call(
                     RewriteOp::SetStylePropLiteral { .. }
                     | RewriteOp::SetStylePropToken { .. }
                     | RewriteOp::SetStylePropIcon { .. }
-                    | RewriteOp::RemoveStyleProp { .. }
-                    | RewriteOp::UpsertStyle { .. }
-                    | RewriteOp::RemoveStyle { .. } => {
+                    | RewriteOp::RemoveStyleProp { .. } => {
                         return Err(format!(
                             "個別調整モードのため共有スタイルは変更できません。対象コンポーネント {target_node_id} へ直接プロパティを設定してください"
                         ));
                     }
-                    RewriteOp::ReplaceScreen { .. }
-                    | RewriteOp::UpsertScreen { .. }
-                    | RewriteOp::RemoveScreen { .. } => {
+                    RewriteOp::ReplaceScreen { .. } | RewriteOp::UpsertScreen { .. } => {
                         return Err(format!(
                             "個別調整モードのため画面全体は置き換えられません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
                         ));
                     }
                     RewriteOp::SetCapabilities { .. }
-                    | RewriteOp::UpsertRecord { .. }
-                    | RewriteOp::RemoveRecord { .. }
-                    | RewriteOp::UpsertEnum { .. }
-                    | RewriteOp::RemoveEnum { .. }
-                    | RewriteOp::UpsertFunction { .. }
-                    | RewriteOp::RemoveFunction { .. }
-                    | RewriteOp::UpsertState { .. }
-                    | RewriteOp::RemoveState { .. }
-                    | RewriteOp::UpsertAction { .. }
-                    | RewriteOp::RemoveAction { .. }
-                    | RewriteOp::SetAppName { .. } => {
+                    | RewriteOp::Upsert { .. }
+                    | RewriteOp::Rename { .. }
+                    | RewriteOp::Remove { .. } => {
                         return Err(format!(
                             "個別調整モードのため画面構成やロジックは変更できません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
                         ));
@@ -1872,11 +2060,6 @@ fn format_tool_detail(name: &str, args: &Value) -> String {
             .and_then(Value::as_str)
             .map(|id| format!("{id} · 更新"))
             .unwrap_or_else(|| "要素を更新".to_string()),
-        "remove_node" => args
-            .get("node_id")
-            .and_then(Value::as_str)
-            .map(|id| format!("{id} · 削除"))
-            .unwrap_or_else(|| "要素を削除".to_string()),
         "replace_screen" => args
             .get("screen_name")
             .and_then(Value::as_str)
@@ -1887,11 +2070,8 @@ fn format_tool_detail(name: &str, args: &Value) -> String {
             })
             .map(|s| format!("画面更新 · {s}"))
             .unwrap_or_else(|| "画面更新".to_string()),
-        "remove_screen" => args
-            .get("name")
-            .and_then(Value::as_str)
-            .map(|name| format!("画面削除 · {name}"))
-            .unwrap_or_else(|| "画面を削除".to_string()),
+        "rename" => format_rename_detail(args),
+        "remove" => format_remove_detail(args),
         "apply_edits" => args
             .get("edits")
             .and_then(Value::as_array)
@@ -1910,53 +2090,7 @@ fn format_tool_detail(name: &str, args: &Value) -> String {
             }
         }
         "set_capabilities" => "権限を更新".to_string(),
-        "upsert_token" | "remove_token" => {
-            let category = args
-                .get("category")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let name = args.get("name").and_then(Value::as_str).unwrap_or_default();
-            if category.is_empty() && name.is_empty() {
-                name.to_string()
-            } else {
-                format!("{category} · {name}")
-            }
-        }
-        "upsert_style" | "remove_style" => args
-            .get("name")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .unwrap_or_else(|| "スタイル".to_string()),
-        "upsert_record" | "remove_record" => args
-            .get("name")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .unwrap_or_else(|| "型".to_string()),
-        "upsert_enum" | "remove_enum" => args
-            .get("name")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .unwrap_or_else(|| "列挙型".to_string()),
-        "upsert_function" | "remove_function" => args
-            .get("name")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .unwrap_or_else(|| "関数".to_string()),
-        "upsert_state" | "remove_state" => args
-            .get("name")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .unwrap_or_else(|| "状態".to_string()),
-        "upsert_action" | "remove_action" => args
-            .get("name")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .unwrap_or_else(|| "アクション".to_string()),
-        "rename_app" => args
-            .get("name")
-            .and_then(Value::as_str)
-            .map(|name| format!("アプリ名 · {name}"))
-            .unwrap_or_else(|| "アプリ名を変更".to_string()),
+        "upsert" => format_upsert_detail(args),
         "verify" => args
             .get("target")
             .and_then(Value::as_str)
@@ -1968,6 +2102,134 @@ fn format_tool_detail(name: &str, args: &Value) -> String {
             .map(|t| format!("compile · {t}"))
             .unwrap_or_else(|| "compile".to_string()),
         other => other.to_string(),
+    }
+}
+
+fn clean_display_symbol(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for prefix in [":color/", ":space/", ":radius/", ":style/", ":icon/"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    trimmed.strip_prefix(':').unwrap_or(trimmed)
+}
+
+fn format_upsert_detail(args: &Value) -> String {
+    let target = args
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .map(clean_display_symbol)
+        .filter(|s| !s.is_empty());
+    match target {
+        "token" => {
+            let category = args.get("category").and_then(Value::as_str);
+            let is_color = category == Some("color")
+                || args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| n.trim().starts_with(":color/"))
+                || args.get("light").is_some()
+                || args.get("dark").is_some();
+            let prefix = if is_color {
+                "配色を変更"
+            } else {
+                "トークンを変更"
+            };
+            name.map(|n| format!("{prefix} · {n}"))
+                .unwrap_or_else(|| prefix.to_string())
+        }
+        "style" => name
+            .map(|n| format!("スタイルを変更 · {n}"))
+            .unwrap_or_else(|| "スタイルを変更".to_string()),
+        "record" | "enum" => "データ構成を変更".to_string(),
+        "function" => "処理を変更".to_string(),
+        "state" => "状態を変更".to_string(),
+        "action" => "動きを変更".to_string(),
+        _ => "構成を変更".to_string(),
+    }
+}
+
+fn format_rename_detail(args: &Value) -> String {
+    let target = args
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let from = args
+        .get("from")
+        .or_else(|| args.get("node_id"))
+        .or_else(|| args.get("name"))
+        .and_then(Value::as_str)
+        .map(clean_display_symbol)
+        .filter(|s| !s.is_empty());
+    let to = args
+        .get("to")
+        .or_else(|| args.get("new_name"))
+        .or_else(|| args.get("new_id"))
+        .and_then(Value::as_str)
+        .map(clean_display_symbol)
+        .filter(|s| !s.is_empty());
+    match target {
+        "app" => to
+            .map(|name| format!("アプリ名 · {name}"))
+            .unwrap_or_else(|| "アプリ名を変更".to_string()),
+        "screen" => to
+            .map(|name| format!("画面名 · {name}"))
+            .unwrap_or_else(|| "画面名を変更".to_string()),
+        "node" => match (from, to) {
+            (Some(old), Some(new)) => format!("{old} → {new}"),
+            (None, Some(new)) => format!("コンポーネント名 · {new}"),
+            _ => "コンポーネント名を変更".to_string(),
+        },
+        "style" => match (from, to) {
+            (Some(old), Some(new)) => format!("スタイル名 · {old} → {new}"),
+            _ => "スタイル名を変更".to_string(),
+        },
+        "token" => match (from, to) {
+            (Some(old), Some(new)) => format!("トークン名 · {old} → {new}"),
+            _ => "トークン名を変更".to_string(),
+        },
+        _ => match (from, to) {
+            (Some(old), Some(new)) => format!("名前変更 · {old} → {new}"),
+            (None, Some(new)) => format!("名前変更 · {new}"),
+            _ => "名前を変更".to_string(),
+        },
+    }
+}
+
+fn format_remove_detail(args: &Value) -> String {
+    let target = args
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let name = args
+        .get("name")
+        .or_else(|| args.get("node_id"))
+        .and_then(Value::as_str)
+        .map(clean_display_symbol)
+        .filter(|s| !s.is_empty());
+    match target {
+        "screen" => name
+            .map(|n| format!("画面を削除 · {n}"))
+            .unwrap_or_else(|| "画面を削除".to_string()),
+        "node" => name
+            .map(|n| format!("{n} · 削除"))
+            .unwrap_or_else(|| "要素を削除".to_string()),
+        "style" => name
+            .map(|n| format!("スタイルを削除 · {n}"))
+            .unwrap_or_else(|| "スタイルを削除".to_string()),
+        "token" => name
+            .map(|n| format!("トークンを削除 · {n}"))
+            .unwrap_or_else(|| "トークンを削除".to_string()),
+        "state" => "状態を削除".to_string(),
+        "action" => "動きを削除".to_string(),
+        "function" => "処理を削除".to_string(),
+        "record" | "enum" => "データ構成を削除".to_string(),
+        _ => "削除".to_string(),
     }
 }
 
@@ -2022,17 +2284,22 @@ async fn run_deterministic_assistant(
         return handle_compile(session, &lower).await;
     }
 
-    // 4. Layout axis toggle ("横並びにして", "縦並びにして", "並びを切り替え")
+    // 4. Explicit app/screen/component rename intents
+    if let Some(result) = try_handle_deterministic_rename(session, prompt, &normalized, &lower, ctx).await {
+        return result;
+    }
+
+    // 5. Layout axis toggle ("横並びにして", "縦並びにして", "並びを切り替え")
     if let Some(axis_intent) = detect_axis_intent(&normalized, &lower) {
         return handle_axis_toggle(session, &normalized, &lower, axis_intent, ctx).await;
     }
 
-    // 5. Icon addition ("コピーアイコンを付けて", "アイコンを追加")
+    // 6. Icon addition ("コピーアイコンを付けて", "アイコンを追加")
     if is_icon_intent(&normalized, &lower) {
         return handle_icon_addition(session, &normalized, &lower, ctx).await;
     }
 
-    // 6. Node property & token edits (size, font, weight, color, radius, padding, gap)
+    // 7. Node property & token edits (size, font, weight, color, radius, padding, gap)
     handle_property_edits(session, prompt, &normalized, &lower, ctx).await
 }
 
@@ -2041,15 +2308,37 @@ async fn run_deterministic_node_assistant(
     node_id: &str,
     prompt: &str,
     ctx: &AssistantContext,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let Some(node) = ctx.root.find_by_id(node_id) else {
         return Err(format!("対象の要素 {node_id} が見つかりませんでした。"));
     };
 
     let norm = normalize_prompt(prompt);
     let lower = norm.to_ascii_lowercase();
+
+    if is_node_remove_intent(&norm, &lower) {
+        session
+            .call_tool_direct("remove", json!({ "target": "node", "name": node.id }))
+            .await
+            .map_err(|err| format!("削除に失敗しました: {err}"))?;
+        return Ok((node.id.clone(), format!("{} を削除しました。", node.id)));
+    }
+
     let mut ops: Vec<RewriteOp> = Vec::new();
     let mut descriptions: Vec<String> = Vec::new();
+    let mut final_node_id = node.id.clone();
+    let mut pending_rename: Option<String> = None;
+
+    if is_node_rename_intent(&norm, &lower)
+        && let Some(new_id) = extract_rename_target(prompt, Some(&node.id))
+    {
+        final_node_id = if let Some((_, suffix)) = node.id.split_once('#') {
+            format!("{new_id}#{suffix}")
+        } else {
+            new_id.clone()
+        };
+        pending_rename = Some(new_id);
+    }
 
     if let Some(axis_intent) = detect_axis_intent(&norm, &lower)
         && matches!(node.kind.as_str(), "vstack" | "hstack")
@@ -2524,6 +2813,17 @@ async fn run_deterministic_node_assistant(
         }
     }
 
+    if let Some(new_id) = pending_rename {
+        ops.push(RewriteOp::Rename {
+            target: RenameTarget::Node,
+            from: Some(node.id.clone()),
+            to: new_id.clone(),
+            screen_name: None,
+            category: None,
+        });
+        descriptions.push(format!("{} の名前を {} に変更しました", node.id, new_id));
+    }
+
     if ops.is_empty() {
         return Err("調整内容を具体的に入力してください。例: 大きくして、青くして、太字にして、角丸を16に。".to_string());
     }
@@ -2533,7 +2833,206 @@ async fn run_deterministic_node_assistant(
         .await
         .map_err(|err| format!("変更の適用に失敗しました: {err}"))?;
 
-    Ok(format!("{}。", descriptions.join("。")))
+    Ok((final_node_id, format!("{}。", descriptions.join("。"))))
+}
+
+fn is_screen_rename_intent(norm: &str, lower: &str) -> bool {
+    norm.contains("画面名")
+        || norm.contains("画面の名前")
+        || norm.contains("スクリーン名")
+        || lower.contains("rename screen")
+        || lower.contains("screen name")
+}
+
+fn is_app_rename_intent(norm: &str, lower: &str) -> bool {
+    norm.contains("アプリ名")
+        || norm.contains("アプリの名前")
+        || lower.contains("rename app")
+        || lower.contains("app name")
+}
+
+fn is_component_rename_intent(norm: &str, lower: &str) -> bool {
+    norm.contains("コンポーネント名")
+        || norm.contains("コンポーネントの名前")
+        || norm.contains("要素名")
+        || norm.contains("要素の名前")
+        || norm.contains("ノード名")
+        || lower.contains("rename node")
+        || lower.contains("rename component")
+}
+
+fn is_node_rename_intent(norm: &str, lower: &str) -> bool {
+    if is_component_rename_intent(norm, lower) {
+        return true;
+    }
+    let mentions_name = norm.contains("名前") || norm.contains("名称") || lower.contains("rename");
+    let mentions_text_content = norm.contains("ラベル")
+        || norm.contains("テキスト")
+        || norm.contains("文言")
+        || lower.contains("label")
+        || lower.contains("text");
+    mentions_name && !mentions_text_content
+}
+
+fn extract_rename_target(prompt: &str, exclude: Option<&str>) -> Option<String> {
+    for (open, close) in [('"', '"'), ('\'', '\''), ('`', '`'), ('「', '」'), ('『', '』')] {
+        let mut rest = prompt;
+        let mut last_quoted = None;
+        while let Some(start) = rest.find(open) {
+            let after_open = &rest[start + open.len_utf8()..];
+            let Some(end) = after_open.find(close) else {
+                break;
+            };
+            let candidate = after_open[..end].trim();
+            if !candidate.is_empty() && exclude != Some(candidate) {
+                last_quoted = Some(candidate.to_string());
+            }
+            rest = &after_open[end + close.len_utf8()..];
+        }
+        if last_quoted.is_some() {
+            return last_quoted;
+        }
+    }
+
+    let mut last_ident: Option<String> = None;
+    let mut current = String::new();
+    let flush = |buf: &mut String, out: &mut Option<String>| {
+        if !buf.is_empty() {
+            let token = std::mem::take(buf);
+            let lower = token.to_ascii_lowercase();
+            let stopword = matches!(
+                lower.as_str(),
+                "rename"
+                    | "screen"
+                    | "app"
+                    | "node"
+                    | "component"
+                    | "name"
+                    | "id"
+                    | "to"
+                    | "as"
+                    | "the"
+                    | "this"
+                    | "set"
+                    | "change"
+            );
+            if !stopword
+                && token.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && exclude != Some(token.as_str())
+            {
+                *out = Some(token);
+            }
+        }
+    };
+    for ch in prompt.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+            current.push(ch);
+        } else {
+            flush(&mut current, &mut last_ident);
+        }
+    }
+    flush(&mut current, &mut last_ident);
+    last_ident
+}
+
+fn is_node_remove_intent(norm: &str, lower: &str) -> bool {
+    let asks_delete = norm.contains("削除")
+        || norm.contains("消して")
+        || norm.contains("消去")
+        || lower.contains("delete")
+        || lower.contains("remove");
+    if !asks_delete {
+        return false;
+    }
+    let mentions_prop = norm.contains("影")
+        || norm.contains("枠")
+        || norm.contains("余白")
+        || norm.contains("パディング")
+        || norm.contains("マージン")
+        || norm.contains("間隔")
+        || norm.contains("角丸")
+        || norm.contains("アイコン")
+        || norm.contains("背景")
+        || norm.contains("色")
+        || norm.contains("テキスト")
+        || norm.contains("ラベル")
+        || lower.contains("shadow")
+        || lower.contains("border")
+        || lower.contains("padding")
+        || lower.contains("margin")
+        || lower.contains("radius")
+        || lower.contains("icon")
+        || lower.contains("color");
+    !mentions_prop
+}
+
+async fn try_handle_deterministic_rename(
+    session: &Arc<DevSession>,
+    prompt: &str,
+    norm: &str,
+    lower: &str,
+    ctx: &AssistantContext,
+) -> Option<(String, Option<String>)> {
+    if is_screen_rename_intent(norm, lower) {
+        let new_name = extract_rename_target(prompt, None)?;
+        return match session
+            .call_tool_direct("rename", json!({ "target": "screen", "to": new_name }))
+            .await
+        {
+            Ok(_) => Some((
+                format!("画面の名前を {new_name} に変更しました。"),
+                Some(format!("rename: 画面名 · {new_name}")),
+            )),
+            Err(err) => Some((format!("画面名の変更に失敗しました: {err}"), None)),
+        };
+    }
+
+    if is_app_rename_intent(norm, lower) {
+        let new_name = extract_rename_target(prompt, None)?;
+        return match session
+            .call_tool_direct("rename", json!({ "target": "app", "to": new_name }))
+            .await
+        {
+            Ok(_) => Some((
+                format!("アプリの名前を {new_name} に変更しました。"),
+                Some(format!("rename: アプリ名 · {new_name}")),
+            )),
+            Err(err) => Some((format!("アプリ名の変更に失敗しました: {err}"), None)),
+        };
+    }
+
+    if is_component_rename_intent(norm, lower) {
+        let target = find_explicit_node_in_prompt(&ctx.root, lower)
+            .or_else(|| {
+                ctx.selection
+                    .as_ref()
+                    .and_then(|sel| ctx.root.find_by_id(&sel.node_id))
+            })
+            .or_else(|| {
+                find_role_hint_node(
+                    &ctx.root,
+                    norm,
+                    lower,
+                    &["text", "button", "text-field", "box", "vstack", "hstack"],
+                )
+            })?;
+        let new_id = extract_rename_target(prompt, Some(&target.id))?;
+        return match session
+            .call_tool_direct(
+                "rename",
+                json!({ "target": "node", "from": target.id, "to": new_id }),
+            )
+            .await
+        {
+            Ok(_) => Some((
+                format!("{} の名前を {} に変更しました。", target.id, new_id),
+                Some(format!("rename: {} → {}", target.id, new_id)),
+            )),
+            Err(err) => Some((format!("コンポーネント名の変更に失敗しました: {err}"), None)),
+        };
+    }
+
+    None
 }
 
 fn is_node_aesthetic_intent(norm: &str, lower: &str) -> bool {

@@ -1142,6 +1142,7 @@ impl StudioView {
             if self.client.selected_node_id.is_some()
                 && !self.client.is_comparing_variants()
                 && self.client.presentation == InspectorPresentation::SidePanel
+                && !(had_prev_node && self.client.right_dock_tab == RightDockTab::Chat)
             {
                 self.client.right_dock_tab = RightDockTab::Edit;
                 self.client.edit_panel_open = true;

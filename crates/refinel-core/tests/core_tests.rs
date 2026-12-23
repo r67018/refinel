@@ -4614,8 +4614,11 @@ mod structured_editing_tests {
 
         let (after_remove, app) = apply_and_verify(
             &after_insert,
-            &[RewriteOp::RemoveNode {
-                node_id: "extra_btn".to_string(),
+            &[RewriteOp::Remove {
+                target: refinel_core::RemoveTarget::Node,
+                name: "extra_btn".to_string(),
+                screen_name: None,
+                category: None,
             }],
         )
         .expect("remove node");
@@ -4753,25 +4756,33 @@ mod structured_editing_tests {
         let (after_tokens, app) = apply_and_verify(
             &after_caps,
             &[
-                RewriteOp::UpsertColorToken {
-                    name: "accent".to_string(),
-                    light: Some("#FF0000".to_string()),
-                    dark: Some("#00FF00".to_string()),
+                RewriteOp::Upsert {
+                    spec: refinel_core::UpsertTarget::ColorToken {
+                        name: "accent".to_string(),
+                        light: Some("#FF0000".to_string()),
+                        dark: Some("#00FF00".to_string()),
+                    },
                 },
-                RewriteOp::UpsertColorToken {
-                    name: "primary".to_string(),
-                    light: Some("#111111".to_string()),
-                    dark: None,
+                RewriteOp::Upsert {
+                    spec: refinel_core::UpsertTarget::ColorToken {
+                        name: "primary".to_string(),
+                        light: Some("#111111".to_string()),
+                        dark: None,
+                    },
                 },
-                RewriteOp::UpsertNumberToken {
-                    category: TokenCategory::Space,
-                    name: "xl".to_string(),
-                    value: 32.0,
+                RewriteOp::Upsert {
+                    spec: refinel_core::UpsertTarget::NumberToken {
+                        category: TokenCategory::Space,
+                        name: "xl".to_string(),
+                        value: 32.0,
+                    },
                 },
-                RewriteOp::UpsertNumberToken {
-                    category: TokenCategory::Radius,
-                    name: "md".to_string(),
-                    value: 14.0,
+                RewriteOp::Upsert {
+                    spec: refinel_core::UpsertTarget::NumberToken {
+                        category: TokenCategory::Radius,
+                        name: "md".to_string(),
+                        value: 14.0,
+                    },
                 },
             ],
         )
@@ -4784,13 +4795,17 @@ mod structured_editing_tests {
         let (after_remove_tokens, app) = apply_and_verify(
             &after_tokens,
             &[
-                RewriteOp::RemoveToken {
-                    category: TokenCategory::Color,
+                RewriteOp::Remove {
+                    target: refinel_core::RemoveTarget::Token,
                     name: "accent".to_string(),
+                    screen_name: None,
+                    category: Some(TokenCategory::Color),
                 },
-                RewriteOp::RemoveToken {
-                    category: TokenCategory::Space,
+                RewriteOp::Remove {
+                    target: refinel_core::RemoveTarget::Token,
                     name: "xl".to_string(),
+                    screen_name: None,
+                    category: Some(TokenCategory::Space),
                 },
             ],
         )
@@ -4810,8 +4825,10 @@ mod structured_editing_tests {
         };
         let (after_style, app) = apply_and_verify(
             &after_remove_tokens,
-            &[RewriteOp::UpsertStyle {
-                style: style.clone(),
+            &[RewriteOp::Upsert {
+                spec: refinel_core::UpsertTarget::Style {
+                    style: style.clone(),
+                },
             }],
         )
         .expect("insert style");
@@ -4825,8 +4842,10 @@ mod structured_editing_tests {
         };
         let (after_style, app) = apply_and_verify(
             &after_style,
-            &[RewriteOp::UpsertStyle {
-                style: updated_style,
+            &[RewriteOp::Upsert {
+                spec: refinel_core::UpsertTarget::Style {
+                    style: updated_style,
+                },
             }],
         )
         .expect("update style");
@@ -4837,8 +4856,11 @@ mod structured_editing_tests {
         );
         let (after_style, app) = apply_and_verify(
             &after_style,
-            &[RewriteOp::RemoveStyle {
+            &[RewriteOp::Remove {
+                target: refinel_core::RemoveTarget::Style,
                 name: "label".to_string(),
+                screen_name: None,
+                category: None,
             }],
         )
         .expect("remove style");
@@ -4860,100 +4882,112 @@ mod structured_editing_tests {
         let (after_types, app) = apply_and_verify(
             &after_style,
             &[
-                RewriteOp::UpsertRecord { record },
-                RewriteOp::UpsertEnum {
-                    enumeration: EnumSpec {
-                        name: "Mode".to_string(),
-                        variants: vec![
-                            EnumVariantSpec {
-                                name: "Idle".to_string(),
-                                payload: None,
-                            },
-                            EnumVariantSpec {
-                                name: "Busy".to_string(),
-                                payload: Some(TypeSpec::String),
-                            },
-                        ],
-                    },
+                RewriteOp::Upsert {
+                    spec: refinel_core::UpsertTarget::Record { record },
                 },
-                RewriteOp::UpsertFunction {
-                    screen_name: None,
-                    function: FnSpec {
-                        name: "double".to_string(),
-                        params: vec![ParamSpec {
-                            name: "value".to_string(),
-                            ty: Some(TypeSpec::Int),
-                        }],
-                        return_type: TypeSpec::Int,
-                        body: ExprSpec::Binary {
-                            op: "*".to_string(),
-                            left: Box::new(ExprSpec::Var("value".to_string())),
-                            right: Box::new(ExprSpec::Int(2)),
-                        },
-                    },
-                },
-                RewriteOp::UpsertState {
-                    screen_name: Some("Home".to_string()),
-                    state: StateSpec {
-                        name: "total".to_string(),
-                        ty: TypeSpec::Int,
-                        initial: ExprSpec::Int(0),
-                    },
-                },
-                RewriteOp::UpsertAction {
-                    screen_name: Some("Home".to_string()),
-                    action: ActionSpec {
-                        name: "set-total".to_string(),
-                        params: vec![ParamSpec {
-                            name: "next".to_string(),
-                            ty: Some(TypeSpec::Int),
-                        }],
-                        body: StmtSpec::Match {
-                            scrutinee: ExprSpec::Var("next".to_string()),
-                            arms: vec![
-                                StmtMatchArmSpec {
-                                    pattern: PatternSpec::Int(0),
-                                    body: StmtSpec::Set {
-                                        target: "count".to_string(),
-                                        value: ExprSpec::Int(0),
-                                    },
+                RewriteOp::Upsert {
+                    spec: refinel_core::UpsertTarget::Enum {
+                        enumeration: EnumSpec {
+                            name: "Mode".to_string(),
+                            variants: vec![
+                                EnumVariantSpec {
+                                    name: "Idle".to_string(),
+                                    payload: None,
                                 },
-                                StmtMatchArmSpec {
-                                    pattern: PatternSpec::Wildcard,
-                                    body: StmtSpec::Do {
-                                        statements: vec![
-                                            StmtSpec::Set {
-                                                target: "count".to_string(),
-                                                value: ExprSpec::Var("next".to_string()),
-                                            },
-                                            StmtSpec::Expr(ExprSpec::Call {
-                                                name: "double".to_string(),
-                                                args: vec![ExprSpec::Var("total".to_string())],
-                                            }),
-                                        ],
-                                    },
+                                EnumVariantSpec {
+                                    name: "Busy".to_string(),
+                                    payload: Some(TypeSpec::String),
                                 },
                             ],
                         },
                     },
                 },
-                RewriteOp::UpsertFunction {
-                    screen_name: Some("Home".to_string()),
-                    function: FnSpec {
-                        name: "local-inc".to_string(),
-                        params: vec![ParamSpec {
-                            name: "value".to_string(),
-                            ty: Some(TypeSpec::Int),
-                        }],
-                        return_type: TypeSpec::Int,
-                        body: ExprSpec::If {
-                            cond: Box::new(ExprSpec::Bool(true)),
-                            then_expr: Box::new(ExprSpec::Binary {
-                                op: "+".to_string(),
+                RewriteOp::Upsert {
+                    spec: refinel_core::UpsertTarget::Function {
+                        screen_name: None,
+                        function: FnSpec {
+                            name: "double".to_string(),
+                            params: vec![ParamSpec {
+                                name: "value".to_string(),
+                                ty: Some(TypeSpec::Int),
+                            }],
+                            return_type: TypeSpec::Int,
+                            body: ExprSpec::Binary {
+                                op: "*".to_string(),
                                 left: Box::new(ExprSpec::Var("value".to_string())),
-                                right: Box::new(ExprSpec::Int(1)),
-                            }),
-                            else_expr: Box::new(ExprSpec::Var("value".to_string())),
+                                right: Box::new(ExprSpec::Int(2)),
+                            },
+                        },
+                    },
+                },
+                RewriteOp::Upsert {
+                    spec: refinel_core::UpsertTarget::State {
+                        screen_name: Some("Home".to_string()),
+                        state: StateSpec {
+                            name: "total".to_string(),
+                            ty: TypeSpec::Int,
+                            initial: ExprSpec::Int(0),
+                        },
+                    },
+                },
+                RewriteOp::Upsert {
+                    spec: refinel_core::UpsertTarget::Action {
+                        screen_name: Some("Home".to_string()),
+                        action: ActionSpec {
+                            name: "set-total".to_string(),
+                            params: vec![ParamSpec {
+                                name: "next".to_string(),
+                                ty: Some(TypeSpec::Int),
+                            }],
+                            body: StmtSpec::Match {
+                                scrutinee: ExprSpec::Var("next".to_string()),
+                                arms: vec![
+                                    StmtMatchArmSpec {
+                                        pattern: PatternSpec::Int(0),
+                                        body: StmtSpec::Set {
+                                            target: "count".to_string(),
+                                            value: ExprSpec::Int(0),
+                                        },
+                                    },
+                                    StmtMatchArmSpec {
+                                        pattern: PatternSpec::Wildcard,
+                                        body: StmtSpec::Do {
+                                            statements: vec![
+                                                StmtSpec::Set {
+                                                    target: "count".to_string(),
+                                                    value: ExprSpec::Var("next".to_string()),
+                                                },
+                                                StmtSpec::Expr(ExprSpec::Call {
+                                                    name: "double".to_string(),
+                                                    args: vec![ExprSpec::Var("total".to_string())],
+                                                }),
+                                            ],
+                                        },
+                                    },
+                                ],
+                            },
+                        },
+                    },
+                },
+                RewriteOp::Upsert {
+                    spec: refinel_core::UpsertTarget::Function {
+                        screen_name: Some("Home".to_string()),
+                        function: FnSpec {
+                            name: "local-inc".to_string(),
+                            params: vec![ParamSpec {
+                                name: "value".to_string(),
+                                ty: Some(TypeSpec::Int),
+                            }],
+                            return_type: TypeSpec::Int,
+                            body: ExprSpec::If {
+                                cond: Box::new(ExprSpec::Bool(true)),
+                                then_expr: Box::new(ExprSpec::Binary {
+                                    op: "+".to_string(),
+                                    left: Box::new(ExprSpec::Var("value".to_string())),
+                                    right: Box::new(ExprSpec::Int(1)),
+                                }),
+                                else_expr: Box::new(ExprSpec::Var("value".to_string())),
+                            },
                         },
                     },
                 },
@@ -4970,27 +5004,41 @@ mod structured_editing_tests {
         let (after_removals, app) = apply_and_verify(
             &after_types,
             &[
-                RewriteOp::RemoveAction {
-                    screen_name: Some("Home".to_string()),
+                RewriteOp::Remove {
+                    target: refinel_core::RemoveTarget::Action,
                     name: "set-total".to_string(),
-                },
-                RewriteOp::RemoveState {
                     screen_name: Some("Home".to_string()),
+                    category: None,
+                },
+                RewriteOp::Remove {
+                    target: refinel_core::RemoveTarget::State,
                     name: "total".to_string(),
-                },
-                RewriteOp::RemoveFunction {
                     screen_name: Some("Home".to_string()),
+                    category: None,
+                },
+                RewriteOp::Remove {
+                    target: refinel_core::RemoveTarget::Function,
                     name: "local-inc".to_string(),
+                    screen_name: Some("Home".to_string()),
+                    category: None,
                 },
-                RewriteOp::RemoveFunction {
-                    screen_name: None,
+                RewriteOp::Remove {
+                    target: refinel_core::RemoveTarget::Function,
                     name: "double".to_string(),
+                    screen_name: None,
+                    category: None,
                 },
-                RewriteOp::RemoveRecord {
+                RewriteOp::Remove {
+                    target: refinel_core::RemoveTarget::Record,
                     name: "Point".to_string(),
+                    screen_name: None,
+                    category: None,
                 },
-                RewriteOp::RemoveEnum {
+                RewriteOp::Remove {
+                    target: refinel_core::RemoveTarget::Enum,
                     name: "Mode".to_string(),
+                    screen_name: None,
+                    category: None,
                 },
             ],
         )
@@ -5033,8 +5081,11 @@ mod structured_editing_tests {
         assert_eq!(app.screens.len(), 2);
         let (_, app) = apply_and_verify(
             &after_screen_add,
-            &[RewriteOp::RemoveScreen {
+            &[RewriteOp::Remove {
+                target: refinel_core::RemoveTarget::Screen,
                 name: "Second".to_string(),
+                screen_name: None,
+                category: None,
             }],
         )
         .expect("remove screen");
@@ -5086,8 +5137,13 @@ mod structured_editing_tests {
         assert_eq!(style_json["props"]["color"], json!(":color/primary"));
 
         let style: StyleSpec = serde_json::from_value(style_json).expect("style roundtrip");
-        let (updated, _) = apply_and_verify(source, &[RewriteOp::UpsertStyle { style }])
-            .expect("structured style upsert");
+        let (updated, _) = apply_and_verify(
+            source,
+            &[RewriteOp::Upsert {
+                spec: refinel_core::UpsertTarget::Style { style },
+            }],
+        )
+        .expect("structured style upsert");
         assert!(updated.contains("(style :heading"));
         assert!(updated.contains(":weight :bold"));
         let reparsed = parse_app(&updated).expect("parse updated styled app");
@@ -5779,4 +5835,366 @@ fn structured_document_supports_animate_statement_and_new_props() {
     .expect("structured screen replacement with animation features");
     let reparsed = parse_app(&updated).expect("parse updated animation app");
     assert_eq!(DocumentSpec::from_app(&reparsed), document);
+}
+
+#[test]
+fn rename_screen_preserves_body_and_validates_identifier() {
+    use refinel_core::RenameTarget;
+
+    let source = r##"
+(app DemoApp
+  (screen Home
+    (state count :int 1)
+    (action step [] (set! count (+ count 1)))
+    (on-tick :every 16 (call step))
+    (view
+      (vstack :id "root"
+        (text :id "title" :value (str count)))))
+  (screen Settings
+    (view
+      (vstack :id "settings_root"
+        (text :id "settings_title" :value "Settings")))))
+"##;
+
+    let (renamed, app) = apply_and_verify(
+        source,
+        &[RewriteOp::Rename {
+            target: RenameTarget::Screen,
+            from: Some("Home".to_string()),
+            to: "Dashboard".to_string(),
+            screen_name: None,
+            category: None,
+        }],
+    )
+    .expect("rename screen");
+    assert!(renamed.contains("(screen Dashboard"));
+    assert!(renamed.contains("(on-tick :every 16 (call step))"));
+    assert_eq!(app.screens[0].name, "Dashboard");
+    assert_eq!(app.screens[1].name, "Settings");
+
+    // Duplicate screen name is rejected.
+    let dup_err = apply_and_verify(
+        &renamed,
+        &[RewriteOp::Rename {
+            target: RenameTarget::Screen,
+            from: Some("Dashboard".to_string()),
+            to: "Settings".to_string(),
+            screen_name: None,
+            category: None,
+        }],
+    )
+    .expect_err("duplicate screen name must fail");
+    assert!(dup_err.to_string().contains("already exists"));
+
+    // Non-ASCII or invalid screen names are rejected so target compilers never fail.
+    for bad in ["設定", "123Screen"] {
+        assert!(
+            apply_and_verify(
+                &renamed,
+                &[RewriteOp::Rename {
+                    target: RenameTarget::Screen,
+                    from: Some("Dashboard".to_string()),
+                    to: bad.to_string(),
+                    screen_name: None,
+                    category: None,
+                }],
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn rename_node_updates_animation_references_and_remove_node_clears_dangling_triggers() {
+    use refinel_core::{RemoveTarget, RenameTarget};
+
+    let source = r##"
+(app AnimRenameApp
+  (screen Home
+    (state memo :string "")
+    (state flag :bool false)
+    (action trigger []
+      (if flag
+        (do (animate "hero_card")
+            (set! flag false))
+        (animate "hero_card")))
+    (view
+      (vstack :id "root"
+        (box :id "hero_card" :animate :pulse :animate-on :tap/press_btn
+          (text :id "card_label" :value "Hi" :animate :fade-in :animate-on :submit/memo_input))
+        (button :id "press_btn" :label "Press" :on-tap (call trigger))
+        (text-field :id "memo_input" :bind memo)))))
+"##;
+
+    let (updated, _) = apply_and_verify(
+        source,
+        &[
+            RewriteOp::Rename {
+                target: RenameTarget::Node,
+                from: Some("hero_card".to_string()),
+                to: "summary_card".to_string(),
+                screen_name: None,
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::Node,
+                from: Some("press_btn".to_string()),
+                to: "confirm_btn".to_string(),
+                screen_name: None,
+                category: None,
+            },
+            RewriteOp::SetNodePropLiteral {
+                node_id: "memo_input".to_string(),
+                prop: "id".to_string(),
+                value: LiteralValue::Str("note_field".to_string()),
+            },
+        ],
+    )
+    .expect("rename nodes with animation refs");
+
+    assert!(updated.contains("(box :id \"summary_card\" :animate :pulse :animate-on :tap/confirm_btn"));
+    assert!(updated.contains(":animate-on :submit/note_field"));
+    assert!(updated.contains("(animate \"summary_card\")"));
+    assert!(!updated.contains("hero_card"));
+    assert!(!updated.contains("press_btn"));
+    assert!(!updated.contains("memo_input"));
+
+    // Duplicate ID is rejected.
+    let dup_err = apply_and_verify(
+        &updated,
+        &[RewriteOp::Rename {
+            target: RenameTarget::Node,
+            from: Some("confirm_btn".to_string()),
+            to: "summary_card".to_string(),
+            screen_name: None,
+            category: None,
+        }],
+    )
+    .expect_err("duplicate node id must fail");
+    assert!(dup_err.to_string().contains("already exists"));
+
+    // IDs with '#' or '/' or whitespace are rejected.
+    for bad in ["bad#1", "bad/id", "bad id", ":bad", ""] {
+        assert!(
+            apply_and_verify(
+                &updated,
+                &[RewriteOp::Rename {
+                    target: RenameTarget::Node,
+                    from: Some("confirm_btn".to_string()),
+                    to: bad.to_string(),
+                    screen_name: None,
+                    category: None,
+                }],
+            )
+            .is_err(),
+            "expected invalid node id '{bad}' to fail"
+        );
+    }
+
+    // Removing a trigger source button automatically clears dangling :animate-on on surviving nodes.
+    let (after_remove, _) = apply_and_verify(
+        &updated,
+        &[RewriteOp::Remove {
+            target: RemoveTarget::Node,
+            name: "confirm_btn".to_string(),
+            screen_name: None,
+            category: None,
+        }],
+    )
+    .expect("remove node clears dangling animate-on");
+    assert!(!after_remove.contains("confirm_btn"));
+    assert!(!after_remove.contains(":animate-on :tap/"));
+    assert!(after_remove.contains(":animate-on :submit/note_field"));
+}
+
+#[test]
+fn unified_rename_updates_styles_tokens_states_actions_functions_records_and_enums() {
+    use refinel_core::RenameTarget;
+
+    let source = r##"
+(app FullRenameApp
+  (tokens
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (space :gap-md 16))
+  (styles
+    (style :card :padding :space/gap-md :bg :color/accent))
+  (record Item (id :int) (title :string))
+  (enum Status Open (Closed :string))
+  (fn format-item [it Item] :string (. it title))
+  (screen Home
+    (state items (list Item) [(Item :id 1 :title "First")])
+    (state status Status Status/Open)
+    (state draft :string "")
+    (fn count-items [xs (list Item)] :int (len xs))
+    (action save [items :string]
+      (do
+        (set! draft items)
+        (set! status (Status/Closed "done"))))
+    (action tick-step []
+      (match status
+        (case Status/Open (set! status (Status/Closed draft)))
+        (case (Status/Closed msg) (set! draft msg))))
+    (on-tick :every 100 (call tick-step))
+    (view
+      (vstack :id "root" :gap :space/gap-md
+        (box :id "panel" :style :style/card
+          (text :id "heading" :value (str (count-items items) " " (format-item (Item :id 2 :title draft))) :color :color/accent))
+        (text-field :id "input" :bind draft :on-submit (call save "ok"))
+        (button :id "go_btn" :label "Go" :on-tap (call save "hi"))))))
+"##;
+
+    let (updated, _) = apply_and_verify(
+        source,
+        &[
+            RewriteOp::Rename {
+                target: RenameTarget::Token,
+                from: Some(":color/accent".to_string()),
+                to: "brand".to_string(),
+                screen_name: None,
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::Token,
+                from: Some("gap-md".to_string()),
+                to: "gutter".to_string(),
+                screen_name: None,
+                category: Some(TokenCategory::Space),
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::Style,
+                from: Some("card".to_string()),
+                to: "surface-card".to_string(),
+                screen_name: None,
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::Record,
+                from: Some("Item".to_string()),
+                to: "TaskItem".to_string(),
+                screen_name: None,
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::Enum,
+                from: Some("Status".to_string()),
+                to: "TaskState".to_string(),
+                screen_name: None,
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::Function,
+                from: Some("format-item".to_string()),
+                to: "render-task".to_string(),
+                screen_name: None,
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::Function,
+                from: Some("count-items".to_string()),
+                to: "task-total".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::State,
+                from: Some("items".to_string()),
+                to: "tasks".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::State,
+                from: Some("draft".to_string()),
+                to: "note".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::Action,
+                from: Some("save".to_string()),
+                to: "commit".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::Action,
+                from: Some("tick-step".to_string()),
+                to: "advance".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+            },
+        ],
+    )
+    .expect("unified rename across all targets");
+
+    assert!(updated.contains("(color :brand"));
+    assert!(updated.contains("(space :gutter 16)"));
+    assert!(updated.contains("(style :surface-card :padding :space/gutter :bg :color/brand)"));
+    assert!(updated.contains(":style :style/surface-card"));
+    assert!(updated.contains("(record TaskItem"));
+    assert!(updated.contains("(enum TaskState"));
+    assert!(updated.contains("TaskState/Open"));
+    assert!(updated.contains("(TaskState/Closed"));
+    assert!(updated.contains("(fn render-task [it TaskItem]"));
+    assert!(updated.contains("(fn task-total [xs (list TaskItem)]"));
+    assert!(updated.contains("(state tasks (list TaskItem)"));
+    assert!(updated.contains("(state note :string"));
+    assert!(updated.contains(":bind note"));
+    // Shadowed parameter `items` inside action `commit` must stay `items` while state `draft` became `note`.
+    assert!(updated.contains("(action commit [items :string]"));
+    assert!(updated.contains("(set! note items)"));
+    assert!(updated.contains("(on-tick :every 100 (call advance))"));
+    assert!(updated.contains(":on-tap (call commit \"hi\")"));
+}
+
+#[test]
+fn runtime_reload_with_screen_preserves_state_and_emits_name_diffs() {
+    use refinel_core::RenameTarget;
+
+    let source = r##"
+(app MultiApp
+  (screen Home
+    (state count :int 0)
+    (view
+      (vstack :id "home_root"
+        (text :id "home_text" :value (str count)))))
+  (screen Settings
+    (state enabled :bool false)
+    (view
+      (vstack :id "settings_root"
+        (text :id "settings_text" :value (if enabled "On" "Off"))))))
+"##;
+
+    let app = parse_app(source).expect("parse");
+    let mut rt = Runtime::new(app).expect("runtime");
+    rt.set_state("count", RuntimeValue::Int(7)).expect("set state");
+
+    let (_, renamed_app) = apply_and_verify(
+        source,
+        &[
+            RewriteOp::Rename {
+                target: RenameTarget::App,
+                from: None,
+                to: "RenamedApp".to_string(),
+                screen_name: None,
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::Screen,
+                from: Some("Home".to_string()),
+                to: "Overview".to_string(),
+                screen_name: None,
+                category: None,
+            },
+        ],
+    )
+    .expect("rename app and screen");
+
+    let diff = rt
+        .reload_with_screen(renamed_app, Some("Overview"))
+        .expect("reload");
+    assert_eq!(diff.app_name.as_deref(), Some("RenamedApp"));
+    assert_eq!(diff.screen.as_deref(), Some("Overview"));
+    assert_eq!(rt.active_screen(), "Overview");
+    assert_eq!(rt.state().get("count"), Some(&RuntimeValue::Int(7)));
 }

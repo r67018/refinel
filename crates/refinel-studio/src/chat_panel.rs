@@ -1327,6 +1327,27 @@ pub(crate) fn format_designer_tool_label(tool: &ToolExecutionRecord) -> String {
                 clean_update_summary(trimmed)
             }
         }
+        "upsert" => {
+            if !trimmed.is_empty() && trimmed != "upsert" {
+                trimmed.to_string()
+            } else {
+                "構成を変更".to_string()
+            }
+        }
+        "rename" => {
+            if !trimmed.is_empty() && trimmed != "rename" {
+                trimmed.to_string()
+            } else {
+                "名前を変更".to_string()
+            }
+        }
+        "remove" => {
+            if !trimmed.is_empty() && trimmed != "remove" {
+                trimmed.to_string()
+            } else {
+                "削除".to_string()
+            }
+        }
         other => designer_label_for_tool_name(other)
             .unwrap_or("デザインを変更")
             .to_string(),
@@ -1375,23 +1396,14 @@ fn designer_label_for_tool_name(name: &str) -> Option<&'static str> {
     match name {
         "get_source" | "get_document" | "get_selection" | "get_state" => Some("画面を確認"),
         "replace_screen" => Some("画面を更新"),
-        "remove_screen" => Some("画面を削除"),
         "propose_variants" => Some("比較案を作成"),
         "verify" => Some("整合性を確認"),
         "compile" => Some("出力を確認"),
-        "update_node" | "insert_node" | "replace_node" | "remove_node" | "apply_edits" => {
-            Some("デザインを変更")
-        }
-        "upsert_token" | "remove_token" => Some("配色を変更"),
-        "upsert_style" | "remove_style" => Some("スタイルを変更"),
-        "upsert_record" | "remove_record" | "upsert_enum" | "remove_enum" => {
-            Some("データ構成を変更")
-        }
-        "upsert_function" | "remove_function" => Some("処理を変更"),
-        "upsert_state" | "remove_state" => Some("状態を変更"),
-        "upsert_action" | "remove_action" => Some("動きを変更"),
+        "update_node" | "insert_node" | "replace_node" | "apply_edits" => Some("デザインを変更"),
+        "upsert" => Some("構成を変更"),
         "set_capabilities" => Some("機能を更新"),
-        "rename_app" => Some("アプリ名を変更"),
+        "rename" => Some("名前を変更"),
+        "remove" => Some("削除"),
         _ => None,
     }
 }
@@ -1400,25 +1412,11 @@ const STRUCTURED_TOOL_NAMES: &[&str] = &[
     "get_document",
     "insert_node",
     "replace_node",
-    "remove_node",
     "apply_edits",
-    "remove_screen",
     "set_capabilities",
-    "upsert_token",
-    "remove_token",
-    "upsert_style",
-    "remove_style",
-    "upsert_record",
-    "remove_record",
-    "upsert_enum",
-    "remove_enum",
-    "upsert_function",
-    "remove_function",
-    "upsert_state",
-    "remove_state",
-    "upsert_action",
-    "remove_action",
-    "rename_app",
+    "upsert",
+    "rename",
+    "remove",
 ];
 
 fn format_structured_tool_summary(summary: &str) -> Option<String> {
@@ -1455,6 +1453,27 @@ fn format_structured_tool_summary(summary: &str) -> Option<String> {
                     "デザインを変更".to_string()
                 } else {
                     cleaned
+                }
+            }
+            "upsert" => {
+                if detail.is_empty() || detail == "upsert" {
+                    "構成を変更".to_string()
+                } else {
+                    detail.to_string()
+                }
+            }
+            "rename" => {
+                if detail.is_empty() || detail == "rename" {
+                    "名前を変更".to_string()
+                } else {
+                    detail.to_string()
+                }
+            }
+            "remove" => {
+                if detail.is_empty() || detail == "remove" {
+                    "削除".to_string()
+                } else {
+                    detail.to_string()
                 }
             }
             other => designer_label_for_tool_name(other)
@@ -1520,6 +1539,7 @@ fn humanize_prop_token(token: &str) -> String {
         "height" => "高さ".to_string(),
         "align" => "揃え".to_string(),
         "icon" => "アイコン".to_string(),
+        "id" => "名前".to_string(),
         "label" => "ラベル".to_string(),
         "value" => "テキスト".to_string(),
         "placeholder" => "プレースホルダ".to_string(),
@@ -1915,11 +1935,11 @@ mod tests {
             "整合性を確認"
         );
         assert_eq!(
-            format_designer_tool_summary("upsert_action: reset"),
+            format_designer_tool_summary("upsert: 動きを変更"),
             "動きを変更"
         );
         assert_eq!(
-            format_designer_tool_summary("upsert_state: bonus, insert_node: extra_btn · 追加"),
+            format_designer_tool_summary("upsert: 状態を変更, insert_node: extra_btn · 追加"),
             "状態を変更・デザインを変更"
         );
         assert_eq!(
@@ -1932,11 +1952,53 @@ mod tests {
         );
         let logic_rec = ToolExecutionRecord {
             id: "5".to_string(),
-            name: "upsert_function".to_string(),
-            detail: "triple".to_string(),
+            name: "upsert".to_string(),
+            detail: "処理を変更".to_string(),
             status: ToolRunStatus::Success,
         };
         assert_eq!(format_designer_tool_label(&logic_rec), "処理を変更");
+
+        let screen_rename_rec = ToolExecutionRecord {
+            id: "6".to_string(),
+            name: "rename".to_string(),
+            detail: "画面名 · Settings".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(
+            format_designer_tool_label(&screen_rename_rec),
+            "画面名 · Settings"
+        );
+        assert_eq!(
+            format_designer_tool_summary("rename: 画面名 · Settings"),
+            "画面名 · Settings"
+        );
+
+        let node_rename_rec = ToolExecutionRecord {
+            id: "7".to_string(),
+            name: "rename".to_string(),
+            detail: "title → hero_title".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(
+            format_designer_tool_label(&node_rename_rec),
+            "title → hero_title"
+        );
+        assert_eq!(
+            format_designer_tool_summary("rename: title → hero_title"),
+            "title → hero_title"
+        );
+
+        let remove_rec = ToolExecutionRecord {
+            id: "8".to_string(),
+            name: "remove".to_string(),
+            detail: "inc_btn · 削除".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(format_designer_tool_label(&remove_rec), "inc_btn · 削除");
+        assert_eq!(
+            format_designer_tool_summary("remove: inc_btn · 削除"),
+            "inc_btn · 削除"
+        );
     }
 
     #[test]

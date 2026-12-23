@@ -5,14 +5,14 @@ use crate::storage::{
     PersistedUndoHistory, StoragePaths, UNDO_HISTORY_SCHEMA_VERSION, UndoHistoryStore,
     canonical_project_path, current_unix_ms,
 };
-use refinel_core::ast::{Screen, ValueType, ViewNode};
-use refinel_core::document::DocumentSpec;
+use refinel_core::ast::{LiteralValue, Screen, ValueType, ViewNode};
+use refinel_core::document::{DocumentSpec, PropValueSpec};
 use refinel_core::{
     CapabilityCallRecord, CapabilityHost, CompileError, CompilerRegistry, MockCapabilityHost,
-    ParseError, RenderDiff, RewriteError, RewriteOp, Runtime, RuntimeError, RuntimeSnapshot,
-    RuntimeValue, TargetId, TokensSnapshot, VerifyReport, apply_and_verify, apply_rewrites,
-    http_invalid_url_result, http_ok_result, http_request_failed_result, parse_app, verify_source,
-    verify_source_for_target,
+    ParseError, RemoveTarget, RenameTarget, RenderDiff, RewriteError, RewriteOp, Runtime,
+    RuntimeError, RuntimeSnapshot, RuntimeValue, TargetId, TokensSnapshot, VerifyReport,
+    apply_and_verify, apply_rewrites, http_invalid_url_result, http_ok_result,
+    http_request_failed_result, parse_app, verify_source, verify_source_for_target,
 };
 use refinel_target_compose::ComposeCompiler;
 use refinel_target_gtk4::Gtk4Compiler;
@@ -689,6 +689,56 @@ impl DevSession {
         self.resolve_selection_with_doc(&doc)
     }
 
+    fn update_selection_after_renames(
+        &self,
+        doc: &SessionDoc,
+        node_renames: &[(String, String)],
+        removed_nodes: &[String],
+        screen_changed: bool,
+    ) -> Option<Option<SelectionState>> {
+        if node_renames.is_empty() && removed_nodes.is_empty() && !screen_changed {
+            return None;
+        }
+        let mut changed = false;
+        let mut cleared = false;
+        let has_selection = {
+            let mut sel = self.selection.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ctx) = sel.as_mut() {
+                let mut current = ctx.node_id.clone();
+                for (old_id, new_id) in node_renames {
+                    if let Some(renamed) = remap_node_id_for_rename(&current, old_id, new_id) {
+                        current = renamed;
+                        changed = true;
+                    }
+                }
+                let current_base = current.split_once('#').map_or(current.as_str(), |(p, _)| p);
+                if removed_nodes.iter().any(|removed| removed == current_base)
+                    || doc.runtime.find_rendered_node(&current).is_none()
+                        && active_screen_decl(&doc.runtime)
+                            .and_then(|s| s.view.find_by_id(current_base))
+                            .is_none()
+                {
+                    *sel = None;
+                    cleared = true;
+                } else if changed {
+                    ctx.node_id = current;
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if has_selection && (cleared || changed || screen_changed) {
+            Some(if cleared {
+                None
+            } else {
+                self.resolve_selection_with_doc(doc)
+            })
+        } else {
+            None
+        }
+    }
+
     pub async fn get_state(&self) -> StateResponse {
         let doc = self.doc.lock().await;
         let history = self
@@ -735,8 +785,13 @@ impl DevSession {
                 return Err(SessionError::RevisionConflict { expected, current });
             }
         }
+        let previous_screen = doc.runtime.active_screen().to_string();
+        let (preferred_screen, node_renames, removed_nodes) =
+            collect_op_rename_effects(&ops, &previous_screen);
         let (new_source, new_app) = apply_and_verify(&doc.source, &ops)?;
-        let diff = doc.runtime.reload(new_app)?;
+        let diff = doc
+            .runtime
+            .reload_with_screen(new_app, preferred_screen.as_deref())?;
 
         if let Some(path) = &doc.source_path {
             atomic_write_file(path, new_source.as_bytes())?;
@@ -745,6 +800,13 @@ impl DevSession {
         doc.record_undo(prev_source, undo_group_id);
         self.persist_history(&doc);
         self.refresh_cached_view(&doc.runtime);
+
+        let selection_sync = self.update_selection_after_renames(
+            &doc,
+            &node_renames,
+            &removed_nodes,
+            diff.screen.is_some(),
+        );
 
         let revision = diff.revision;
         let can_undo = doc.can_undo();
@@ -756,6 +818,9 @@ impl DevSession {
             can_undo,
             can_redo,
         });
+        if let Some(selection) = selection_sync {
+            let _ = self.tx.send(ServerMessage::SelectionSync { selection });
+        }
         self.clear_active_preview_if_present();
 
         Ok(CommitResult {
@@ -1650,6 +1715,124 @@ impl DevSession {
             }
         }
     }
+}
+
+fn collect_op_rename_effects(
+    ops: &[RewriteOp],
+    active_screen: &str,
+) -> (Option<String>, Vec<(String, String)>, Vec<String>) {
+    let mut tracked_screen = active_screen.to_string();
+    let mut screen_changed = false;
+    let mut node_renames: Vec<(String, String)> = Vec::new();
+    let mut removed_nodes: Vec<String> = Vec::new();
+
+    for op in ops {
+        match op {
+            RewriteOp::Rename {
+                target: RenameTarget::Screen,
+                from,
+                to,
+                screen_name,
+                ..
+            } => {
+                if from
+                    .as_deref()
+                    .or(screen_name.as_deref())
+                    .is_none_or(|target| target == tracked_screen)
+                {
+                    let next = to.trim();
+                    if !next.is_empty() && next != tracked_screen {
+                        tracked_screen = next.to_string();
+                        screen_changed = true;
+                    }
+                }
+            }
+            RewriteOp::UpsertScreen {
+                screen_name: Some(target),
+                screen,
+            } => {
+                if target == &tracked_screen {
+                    let next = screen.name.trim();
+                    if !next.is_empty() && next != tracked_screen {
+                        tracked_screen = next.to_string();
+                        screen_changed = true;
+                    }
+                }
+            }
+            RewriteOp::Rename {
+                target: RenameTarget::Node,
+                from: Some(node_id),
+                to: new_id,
+                ..
+            } => {
+                let old_base = node_id.split_once('#').map_or(node_id.as_str(), |(p, _)| p);
+                let next = new_id.trim();
+                if !old_base.is_empty() && !next.is_empty() && old_base != next {
+                    node_renames.push((old_base.to_string(), next.to_string()));
+                }
+            }
+            RewriteOp::Remove {
+                target: RemoveTarget::Node,
+                name,
+                ..
+            } => {
+                let base = name.split_once('#').map_or(name.as_str(), |(p, _)| p);
+                if !base.is_empty() {
+                    removed_nodes.push(base.to_string());
+                }
+            }
+            RewriteOp::SetNodePropLiteral {
+                node_id,
+                prop,
+                value: LiteralValue::Str(new_id),
+            } if prop.trim().trim_start_matches(':') == "id" => {
+                let old_base = node_id.split_once('#').map_or(node_id.as_str(), |(p, _)| p);
+                let next = new_id.trim();
+                if !old_base.is_empty() && !next.is_empty() && old_base != next {
+                    node_renames.push((old_base.to_string(), next.to_string()));
+                }
+            }
+            RewriteOp::SetNodePropValue {
+                node_id,
+                prop,
+                value: PropValueSpec::Literal(LiteralValue::Str(new_id)),
+            } if prop.trim().trim_start_matches(':') == "id" => {
+                let old_base = node_id.split_once('#').map_or(node_id.as_str(), |(p, _)| p);
+                let next = new_id.trim();
+                if !old_base.is_empty() && !next.is_empty() && old_base != next {
+                    node_renames.push((old_base.to_string(), next.to_string()));
+                }
+            }
+            RewriteOp::ReplaceNodeTree { node_id, node } => {
+                if let Some(new_id) = node.id.as_deref() {
+                    let old_base = node_id.split_once('#').map_or(node_id.as_str(), |(p, _)| p);
+                    let next = new_id.trim();
+                    if !old_base.is_empty() && !next.is_empty() && old_base != next {
+                        node_renames.push((old_base.to_string(), next.to_string()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (
+        screen_changed.then_some(tracked_screen),
+        node_renames,
+        removed_nodes,
+    )
+}
+
+fn remap_node_id_for_rename(current: &str, old_id: &str, new_id: &str) -> Option<String> {
+    if current == old_id {
+        return Some(new_id.to_string());
+    }
+    if let Some((prefix, suffix)) = current.split_once('#')
+        && prefix == old_id
+    {
+        return Some(format!("{new_id}#{suffix}"));
+    }
+    None
 }
 
 fn collect_ast_node_kinds(node: &ViewNode, out: &mut BTreeMap<String, String>) {

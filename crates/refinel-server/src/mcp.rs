@@ -1,6 +1,6 @@
 use crate::protocol::VariantProposalInput;
 use crate::session::{DEFAULT_DRAG_LOCK_TIMEOUT, DevSession};
-use refinel_core::RewriteOp;
+use refinel_core::{RemoveTarget, RenameTarget, RewriteOp, UpsertTarget};
 use refinel_core::ast::{LiteralValue, TokenCategory};
 use refinel_core::document::{
     ActionSpec, EnumSpec, FnSpec, NodeSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec,
@@ -206,13 +206,6 @@ fn expr_schema() -> Value {
     })
 }
 
-fn stmt_schema() -> Value {
-    json!({
-        "type": ["object", "array"],
-        "description": "Statement or sequence with kind: set, await, animate, do, if, let, match, expr. Expression objects and arrays are accepted."
-    })
-}
-
 fn node_schema() -> Value {
     json!({
         "type": "object",
@@ -221,7 +214,7 @@ fn node_schema() -> Value {
             "id": { "type": "string" },
             "kind": {
                 "type": "string",
-                "enum": ["vstack", "hstack", "box", "text", "button", "text-field", "if", "for"]
+                "enum": ["vstack", "hstack", "zstack", "box", "text", "button", "text-field", "if", "for"]
             },
             "props": { "type": "object", "additionalProperties": true },
             "condition": { "type": ["string", "number", "boolean", "object"], "description": "Expression." },
@@ -331,18 +324,6 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "remove_node",
-            "description": "Remove a view node from its container.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "node_id": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["node_id"]
-            }
-        }),
-        json!({
             "name": "apply_edits",
             "description": "Apply multiple edit tool calls atomically in order in one call.",
             "inputSchema": {
@@ -355,7 +336,7 @@ pub fn tool_definitions() -> Vec<Value> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "tool": { "type": "string", "description": "Edit tool name such as upsert_action, insert_node, replace_screen." },
+                                "tool": { "type": "string", "description": "Edit tool name such as upsert, insert_node, rename, remove, replace_screen." },
                                 "arguments": { "type": "object" }
                             },
                             "required": ["tool", "arguments"]
@@ -372,23 +353,11 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "screen_name": { "type": "string", "description": "Optional existing screen to replace." },
+                    "screen_name": { "type": "string", "description": "Existing screen name to replace. Set this when replacing and renaming an existing screen; omit only to match screen.name or add a new screen." },
                     "screen": screen_schema(),
                     "expected_revision": expected_revision_schema()
                 },
                 "required": ["screen"]
-            }
-        }),
-        json!({
-            "name": "remove_screen",
-            "description": "Remove a screen by name.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name"]
             }
         }),
         json!({
@@ -427,204 +396,69 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "upsert_token",
-            "description": "Create or update a design token.",
+            "name": "upsert",
+            "description": "Create or replace a named declaration. Targets: token {category?,name,light?,dark?,value?}; style {name,props}; record {name,fields}; enum {name,variants}; function {screen?,name,params?,return_type,body}; state {screen?,name,type,initial}; action {screen?,name,params?,body}.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "category": { "type": "string", "enum": ["color", "space", "radius"] },
+                    "target": {
+                        "type": "string",
+                        "enum": ["token", "style", "record", "enum", "function", "state", "action"]
+                    },
                     "name": { "type": "string" },
+                    "screen": { "type": "string", "description": "Optional screen name (defaults to active screen for state/action; omit for app-level function)." },
+                    "category": { "type": "string", "enum": ["color", "space", "radius"], "description": "Token category when target is 'token' (or inferred from ':color/name')." },
                     "light": { "type": "string" },
                     "dark": { "type": "string" },
                     "value": { "type": "number" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["category", "name"]
-            }
-        }),
-        json!({
-            "name": "remove_token",
-            "description": "Remove a design token.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "category": { "type": "string", "enum": ["color", "space", "radius"] },
-                    "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["category", "name"]
-            }
-        }),
-        json!({
-            "name": "upsert_style",
-            "description": "Create or replace a named style.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
                     "props": { "type": "object", "additionalProperties": true },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name", "props"]
-            }
-        }),
-        json!({
-            "name": "remove_style",
-            "description": "Remove a named style.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name"]
-            }
-        }),
-        json!({
-            "name": "upsert_record",
-            "description": "Create or replace a record type.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
                     "fields": { "type": "array", "items": { "type": "object", "description": "{name,type}" } },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name", "fields"]
-            }
-        }),
-        json!({
-            "name": "remove_record",
-            "description": "Remove a record type.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name"]
-            }
-        }),
-        json!({
-            "name": "upsert_enum",
-            "description": "Create or replace an enum type.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
                     "variants": { "type": "array", "items": { "type": "object", "description": "{name,payload?}" } },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name", "variants"]
-            }
-        }),
-        json!({
-            "name": "remove_enum",
-            "description": "Remove an enum type.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name"]
-            }
-        }),
-        json!({
-            "name": "upsert_function",
-            "description": "Create or replace a pure function. Omit screen for app-level; include screen for screen-level.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "screen": { "type": "string" },
-                    "name": { "type": "string" },
-                    "params": { "type": "array", "items": { "type": "object", "description": "{name,type}" } },
+                    "params": { "type": "array", "items": { "type": "object", "description": "{name,type?}" } },
                     "return_type": { "description": "Type string or object." },
-                    "body": expr_schema(),
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name", "return_type", "body"]
-            }
-        }),
-        json!({
-            "name": "remove_function",
-            "description": "Remove a pure function.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "screen": { "type": "string" },
-                    "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name"]
-            }
-        }),
-        json!({
-            "name": "upsert_state",
-            "description": "Create or replace a screen state. Defaults to the active screen.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "screen": { "type": "string" },
-                    "name": { "type": "string" },
                     "type": { "description": "Type string or object." },
                     "initial": expr_schema(),
+                    "body": { "description": "Expression for function, or statement/array (kind: set, await, animate, do, if, let, match, expr) for action." },
                     "expected_revision": expected_revision_schema()
                 },
-                "required": ["name", "type", "initial"]
+                "required": ["target", "name"]
             }
         }),
         json!({
-            "name": "remove_state",
-            "description": "Remove a screen state. Defaults to the active screen.",
+            "name": "rename",
+            "description": "Rename an app, screen, node, style, token, state, action, function, record, or enum and update references automatically. Omit 'from' only for 'app' or active 'screen'. Use ASCII identifiers for app, screen, record, and enum.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "screen": { "type": "string" },
-                    "name": { "type": "string" },
+                    "target": {
+                        "type": "string",
+                        "enum": ["app", "screen", "node", "style", "token", "state", "action", "function", "record", "enum"]
+                    },
+                    "from": { "type": "string", "description": "Current name or id. Optional for 'app' or active 'screen'." },
+                    "to": { "type": "string", "description": "New name or id." },
+                    "screen": { "type": "string", "description": "Optional screen name (defaults to active screen for screen/state/action; omit for app-level function)." },
+                    "category": { "type": "string", "enum": ["color", "space", "radius"], "description": "Token category when target is 'token' (or inferred from ':color/name')." },
                     "expected_revision": expected_revision_schema()
                 },
-                "required": ["name"]
+                "required": ["target", "to"]
             }
         }),
         json!({
-            "name": "upsert_action",
-            "description": "Create or replace a screen action. Defaults to the active screen.",
+            "name": "remove",
+            "description": "Remove a screen, node, style, token, state, action, function, record, or enum. Removing a node also clears dangling ':animate-on' references to it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "screen": { "type": "string" },
-                    "name": { "type": "string" },
-                    "params": { "type": "array", "items": { "type": "object", "description": "{name,type?}" } },
-                    "body": stmt_schema(),
+                    "target": {
+                        "type": "string",
+                        "enum": ["screen", "node", "style", "token", "state", "action", "function", "record", "enum"]
+                    },
+                    "name": { "type": "string", "description": "Name or node id to remove." },
+                    "screen": { "type": "string", "description": "Optional screen name (defaults to active screen for state/action; omit for app-level function)." },
+                    "category": { "type": "string", "enum": ["color", "space", "radius"], "description": "Token category when target is 'token' (or inferred from ':color/name')." },
                     "expected_revision": expected_revision_schema()
                 },
-                "required": ["name", "body"]
-            }
-        }),
-        json!({
-            "name": "remove_action",
-            "description": "Remove a screen action. Defaults to the active screen.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "screen": { "type": "string" },
-                    "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name"]
-            }
-        }),
-        json!({
-            "name": "rename_app",
-            "description": "Rename the app identifier.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "expected_revision": expected_revision_schema()
-                },
-                "required": ["name"]
+                "required": ["target", "name"]
             }
         }),
         json!({
@@ -707,6 +541,7 @@ pub(crate) async fn execute_local_tool_with_undo_group(
             if edits.len() > 50 {
                 return Err("apply_edits accepts at most 50 edits".to_string());
             }
+            let mut active_screen = session.get_state().await.screen;
             let mut ops = Vec::new();
             for (idx, edit) in edits.iter().enumerate() {
                 let tool = edit
@@ -730,12 +565,38 @@ pub(crate) async fn execute_local_tool_with_undo_group(
                         "edits[{idx}] must not set expected_revision; use top-level expected_revision"
                     ));
                 }
-                ops.extend(parse_edit_tool_ops(session, tool, edit_args).await?);
+                let parsed = parse_edit_tool_ops_with_screen(&active_screen, tool, edit_args)?;
+                for op in &parsed {
+                    match op {
+                        RewriteOp::Rename {
+                            target: RenameTarget::Screen,
+                            from,
+                            to,
+                            screen_name,
+                            ..
+                        } if from
+                            .as_deref()
+                            .or(screen_name.as_deref())
+                            .is_none_or(|target| target == active_screen) =>
+                        {
+                            active_screen = to.trim().to_string();
+                        }
+                        RewriteOp::UpsertScreen {
+                            screen_name: Some(target),
+                            screen,
+                        } if target == &active_screen => {
+                            active_screen = screen.name.trim().to_string();
+                        }
+                        _ => {}
+                    }
+                }
+                ops.extend(parsed);
             }
             commit_tool_ops(session, ops, &arguments, undo_group_id).await
         }
         name if is_edit_tool(name) => {
-            let ops = parse_edit_tool_ops(session, name, &arguments).await?;
+            let active_screen = session.get_state().await.screen;
+            let ops = parse_edit_tool_ops_with_screen(&active_screen, name, &arguments)?;
             commit_tool_ops(session, ops, &arguments, undo_group_id).await
         }
         "verify" => {
@@ -818,30 +679,58 @@ pub(crate) fn is_edit_tool(name: &str) -> bool {
         "update_node"
             | "insert_node"
             | "replace_node"
-            | "remove_node"
             | "replace_screen"
-            | "remove_screen"
             | "set_capabilities"
-            | "upsert_token"
-            | "remove_token"
-            | "upsert_style"
-            | "remove_style"
-            | "upsert_record"
-            | "remove_record"
-            | "upsert_enum"
-            | "remove_enum"
-            | "upsert_function"
-            | "remove_function"
-            | "upsert_state"
-            | "remove_state"
-            | "upsert_action"
-            | "remove_action"
-            | "rename_app"
+            | "upsert"
+            | "rename"
+            | "remove"
     )
 }
 
-async fn parse_edit_tool_ops(
-    session: &DevSession,
+fn parse_rename_target(raw: &str) -> Result<RenameTarget, String> {
+    match raw.trim() {
+        "app" => Ok(RenameTarget::App),
+        "screen" => Ok(RenameTarget::Screen),
+        "node" => Ok(RenameTarget::Node),
+        "style" => Ok(RenameTarget::Style),
+        "token" => Ok(RenameTarget::Token),
+        "state" => Ok(RenameTarget::State),
+        "action" => Ok(RenameTarget::Action),
+        "function" => Ok(RenameTarget::Function),
+        "record" => Ok(RenameTarget::Record),
+        "enum" => Ok(RenameTarget::Enum),
+        other => Err(format!(
+            "unknown rename target '{other}' (expected app, screen, node, style, token, state, action, function, record, or enum)"
+        )),
+    }
+}
+
+fn parse_remove_target(raw: &str) -> Result<RemoveTarget, String> {
+    match raw.trim() {
+        "screen" => Ok(RemoveTarget::Screen),
+        "node" => Ok(RemoveTarget::Node),
+        "style" => Ok(RemoveTarget::Style),
+        "token" => Ok(RemoveTarget::Token),
+        "state" => Ok(RemoveTarget::State),
+        "action" => Ok(RemoveTarget::Action),
+        "function" => Ok(RemoveTarget::Function),
+        "record" => Ok(RemoveTarget::Record),
+        "enum" => Ok(RemoveTarget::Enum),
+        other => Err(format!(
+            "unknown remove target '{other}' (expected screen, node, style, token, state, action, function, record, or enum)"
+        )),
+    }
+}
+
+fn optional_token_category(arguments: &Value) -> Result<Option<TokenCategory>, String> {
+    match optional_string_arg(arguments, "category")? {
+        Some(raw) => parse_token_category(&raw).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn parse_edit_tool_ops_with_screen(
+    active_screen: &str,
     name: &str,
     arguments: &Value,
 ) -> Result<Vec<RewriteOp>, String> {
@@ -873,10 +762,6 @@ async fn parse_edit_tool_ops(
             let node = parse_node_arg(arguments, "node")?;
             Ok(vec![RewriteOp::ReplaceNodeTree { node_id, node }])
         }
-        "remove_node" => {
-            let node_id = require_string_arg(arguments, "node_id")?;
-            Ok(vec![RewriteOp::RemoveNode { node_id }])
-        }
         "replace_screen" => {
             let screen_name = arguments
                 .get("screen_name")
@@ -901,10 +786,6 @@ async fn parse_edit_tool_ops(
                 Err("replace_screen requires a structured 'screen' object".to_string())
             }
         }
-        "remove_screen" => {
-            let name = require_string_arg(arguments, "name")?;
-            Ok(vec![RewriteOp::RemoveScreen { name }])
-        }
         "set_capabilities" => {
             let capabilities = arguments
                 .get("capabilities")
@@ -920,116 +801,155 @@ async fn parse_edit_tool_ops(
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(vec![RewriteOp::SetCapabilities { capabilities }])
         }
-        "upsert_token" => {
-            let category = require_string_arg(arguments, "category")?;
-            let name = require_string_arg(arguments, "name")?;
-            let op = match category.as_str() {
-                "color" => RewriteOp::UpsertColorToken {
-                    name,
-                    light: optional_string_arg(arguments, "light")?,
-                    dark: optional_string_arg(arguments, "dark")?,
-                },
-                "space" | "radius" => {
-                    let value =
-                        arguments
-                            .get("value")
-                            .and_then(Value::as_f64)
-                            .ok_or_else(|| {
-                                format!("upsert_token '{category}' requires numeric 'value'")
-                            })?;
-                    let category = if category == "space" {
-                        TokenCategory::Space
-                    } else {
-                        TokenCategory::Radius
-                    };
-                    RewriteOp::UpsertNumberToken {
-                        category,
-                        name,
-                        value,
+        "upsert" => {
+            let target = require_string_arg(arguments, "target")?;
+            let spec = match target.as_str() {
+                "token" => {
+                    let raw_name = require_string_arg(arguments, "name")?;
+                    let explicit_cat = optional_token_category(arguments)?;
+                    let (category, name) = infer_or_parse_token_category(explicit_cat, &raw_name)?;
+                    match category {
+                        TokenCategory::Color => UpsertTarget::ColorToken {
+                            name,
+                            light: optional_string_arg(arguments, "light")?,
+                            dark: optional_string_arg(arguments, "dark")?,
+                        },
+                        TokenCategory::Space | TokenCategory::Radius => {
+                            let value = arguments
+                                .get("value")
+                                .and_then(Value::as_f64)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "upsert token '{}' requires numeric 'value'",
+                                        category.as_str()
+                                    )
+                                })?;
+                            UpsertTarget::NumberToken {
+                                category,
+                                name,
+                                value,
+                            }
+                        }
+                    }
+                }
+                "style" => {
+                    let style: StyleSpec = serde_json::from_value(arguments.clone())
+                        .map_err(|e| format!("invalid style: {e}"))?;
+                    UpsertTarget::Style { style }
+                }
+                "record" => {
+                    let record: RecordSpec = serde_json::from_value(arguments.clone())
+                        .map_err(|e| format!("invalid record: {e}"))?;
+                    UpsertTarget::Record { record }
+                }
+                "enum" => {
+                    let enumeration: EnumSpec = serde_json::from_value(arguments.clone())
+                        .map_err(|e| format!("invalid enum: {e}"))?;
+                    UpsertTarget::Enum { enumeration }
+                }
+                "function" => {
+                    let screen_name = optional_screen_name(arguments)?;
+                    let function: FnSpec = serde_json::from_value(arguments.clone())
+                        .map_err(|e| format!("invalid function: {e}"))?;
+                    UpsertTarget::Function {
+                        screen_name,
+                        function,
+                    }
+                }
+                "state" => {
+                    let screen_name = Some(
+                        optional_screen_name(arguments)?
+                            .unwrap_or_else(|| active_screen.to_string()),
+                    );
+                    let state: StateSpec = serde_json::from_value(arguments.clone())
+                        .map_err(|e| format!("invalid state: {e}"))?;
+                    UpsertTarget::State { screen_name, state }
+                }
+                "action" => {
+                    let screen_name = Some(
+                        optional_screen_name(arguments)?
+                            .unwrap_or_else(|| active_screen.to_string()),
+                    );
+                    let action: ActionSpec = serde_json::from_value(arguments.clone())
+                        .map_err(|e| format!("invalid action: {e}"))?;
+                    UpsertTarget::Action {
+                        screen_name,
+                        action,
                     }
                 }
                 other => {
                     return Err(format!(
-                        "unknown token category '{other}' (expected color, space, or radius)"
+                        "unknown upsert target '{other}' (expected token, style, record, enum, function, state, or action)"
                     ));
                 }
             };
-            Ok(vec![op])
+            Ok(vec![RewriteOp::Upsert { spec }])
         }
-        "remove_token" => {
-            let category = parse_token_category(&require_string_arg(arguments, "category")?)?;
-            let name = require_string_arg(arguments, "name")?;
-            Ok(vec![RewriteOp::RemoveToken { category, name }])
-        }
-        "upsert_style" => {
-            let style: StyleSpec = serde_json::from_value(arguments.clone())
-                .map_err(|e| format!("invalid style: {e}"))?;
-            Ok(vec![RewriteOp::UpsertStyle { style }])
-        }
-        "remove_style" => {
-            let name = require_string_arg(arguments, "name")?;
-            Ok(vec![RewriteOp::RemoveStyle { name }])
-        }
-        "upsert_record" => {
-            let record: RecordSpec = serde_json::from_value(arguments.clone())
-                .map_err(|e| format!("invalid record: {e}"))?;
-            Ok(vec![RewriteOp::UpsertRecord { record }])
-        }
-        "remove_record" => {
-            let name = require_string_arg(arguments, "name")?;
-            Ok(vec![RewriteOp::RemoveRecord { name }])
-        }
-        "upsert_enum" => {
-            let enumeration: EnumSpec = serde_json::from_value(arguments.clone())
-                .map_err(|e| format!("invalid enum: {e}"))?;
-            Ok(vec![RewriteOp::UpsertEnum { enumeration }])
-        }
-        "remove_enum" => {
-            let name = require_string_arg(arguments, "name")?;
-            Ok(vec![RewriteOp::RemoveEnum { name }])
-        }
-        "upsert_function" => {
-            let screen_name = optional_screen_name(arguments)?;
-            let function: FnSpec = serde_json::from_value(arguments.clone())
-                .map_err(|e| format!("invalid function: {e}"))?;
-            Ok(vec![RewriteOp::UpsertFunction {
+        "rename" => {
+            let target = parse_rename_target(&require_string_arg(arguments, "target")?)?;
+            let explicit_screen = optional_string_arg(arguments, "screen")?
+                .or(optional_string_arg(arguments, "screen_name")?);
+            let from = optional_string_arg(arguments, "from")?
+                .or(optional_string_arg(arguments, "name")?)
+                .or(optional_string_arg(arguments, "node_id")?)
+                .or(optional_string_arg(arguments, "old_name")?);
+            let to = require_string_arg(arguments, "to")
+                .or_else(|_| require_string_arg(arguments, "new_name"))
+                .or_else(|_| require_string_arg(arguments, "new_id"))
+                .map_err(|_| "'to' must be a non-empty string".to_string())?;
+            let category = optional_token_category(arguments)?;
+            let screen_name = match target {
+                RenameTarget::Screen => Some(
+                    from.clone()
+                        .or(explicit_screen)
+                        .unwrap_or_else(|| active_screen.to_string()),
+                ),
+                RenameTarget::State | RenameTarget::Action => {
+                    Some(explicit_screen.unwrap_or_else(|| active_screen.to_string()))
+                }
+                RenameTarget::Node | RenameTarget::Function => explicit_screen,
+                RenameTarget::App
+                | RenameTarget::Style
+                | RenameTarget::Token
+                | RenameTarget::Record
+                | RenameTarget::Enum => None,
+            };
+            Ok(vec![RewriteOp::Rename {
+                target,
+                from,
+                to,
                 screen_name,
-                function,
+                category,
             }])
         }
-        "remove_function" => {
-            let screen_name = optional_screen_name(arguments)?;
-            let name = require_string_arg(arguments, "name")?;
-            Ok(vec![RewriteOp::RemoveFunction { screen_name, name }])
-        }
-        "upsert_state" => {
-            let screen_name = Some(active_or_arg_screen(session, arguments).await?);
-            let state: StateSpec = serde_json::from_value(arguments.clone())
-                .map_err(|e| format!("invalid state: {e}"))?;
-            Ok(vec![RewriteOp::UpsertState { screen_name, state }])
-        }
-        "remove_state" => {
-            let screen_name = Some(active_or_arg_screen(session, arguments).await?);
-            let name = require_string_arg(arguments, "name")?;
-            Ok(vec![RewriteOp::RemoveState { screen_name, name }])
-        }
-        "upsert_action" => {
-            let screen_name = Some(active_or_arg_screen(session, arguments).await?);
-            let action: ActionSpec = serde_json::from_value(arguments.clone())
-                .map_err(|e| format!("invalid action: {e}"))?;
-            Ok(vec![RewriteOp::UpsertAction {
+        "remove" => {
+            let target = parse_remove_target(&require_string_arg(arguments, "target")?)?;
+            let name = require_string_arg(arguments, "name")
+                .or_else(|_| require_string_arg(arguments, "node_id"))
+                .or_else(|_| require_string_arg(arguments, "id"))
+                .or_else(|_| require_string_arg(arguments, "screen_name"))
+                .map_err(|_| "'name' must be a non-empty string".to_string())?;
+            let explicit_screen = optional_string_arg(arguments, "screen")?
+                .or(optional_string_arg(arguments, "screen_name")?);
+            let category = optional_token_category(arguments)?;
+            let screen_name = match target {
+                RemoveTarget::State | RemoveTarget::Action => {
+                    Some(explicit_screen.unwrap_or_else(|| active_screen.to_string()))
+                }
+                RemoveTarget::Function => explicit_screen,
+                RemoveTarget::Screen
+                | RemoveTarget::Node
+                | RemoveTarget::Style
+                | RemoveTarget::Token
+                | RemoveTarget::Record
+                | RemoveTarget::Enum => None,
+            };
+            Ok(vec![RewriteOp::Remove {
+                target,
+                name,
                 screen_name,
-                action,
+                category,
             }])
-        }
-        "remove_action" => {
-            let screen_name = Some(active_or_arg_screen(session, arguments).await?);
-            let name = require_string_arg(arguments, "name")?;
-            Ok(vec![RewriteOp::RemoveAction { screen_name, name }])
-        }
-        "rename_app" => {
-            let name = require_string_arg(arguments, "name")?;
-            Ok(vec![RewriteOp::SetAppName { name }])
         }
         other => Err(format!("tool '{other}' is not an edit tool")),
     }
@@ -1077,8 +997,7 @@ fn changed_nodes_for_ops(ops: &[RewriteOp]) -> Vec<String> {
             | RewriteOp::SetNodePropIcon { node_id, .. }
             | RewriteOp::SetNodePropValue { node_id, .. }
             | RewriteOp::RemoveNodeProp { node_id, .. }
-            | RewriteOp::ToggleStackAxis { node_id }
-            | RewriteOp::RemoveNode { node_id } => push_unique_node(&mut nodes, node_id),
+            | RewriteOp::ToggleStackAxis { node_id } => push_unique_node(&mut nodes, node_id),
             RewriteOp::MoveNode {
                 node_id,
                 target_parent_id,
@@ -1107,6 +1026,22 @@ fn changed_nodes_for_ops(ops: &[RewriteOp]) -> Vec<String> {
                     push_unique_node(&mut nodes, id);
                 }
             }
+            RewriteOp::Rename {
+                target: RenameTarget::Node,
+                from,
+                to,
+                ..
+            } => {
+                if let Some(old_id) = from.as_deref() {
+                    push_unique_node(&mut nodes, old_id);
+                }
+                push_unique_node(&mut nodes, to);
+            }
+            RewriteOp::Remove {
+                target: RemoveTarget::Node,
+                name,
+                ..
+            } => push_unique_node(&mut nodes, name),
             RewriteOp::SetStylePropLiteral { .. }
             | RewriteOp::SetStylePropToken { .. }
             | RewriteOp::SetStylePropIcon { .. }
@@ -1115,24 +1050,10 @@ fn changed_nodes_for_ops(ops: &[RewriteOp]) -> Vec<String> {
             | RewriteOp::UpdateNumberToken { .. }
             | RewriteOp::ReplaceScreen { .. }
             | RewriteOp::UpsertScreen { .. }
-            | RewriteOp::RemoveScreen { .. }
             | RewriteOp::SetCapabilities { .. }
-            | RewriteOp::UpsertColorToken { .. }
-            | RewriteOp::UpsertNumberToken { .. }
-            | RewriteOp::RemoveToken { .. }
-            | RewriteOp::UpsertStyle { .. }
-            | RewriteOp::RemoveStyle { .. }
-            | RewriteOp::UpsertRecord { .. }
-            | RewriteOp::RemoveRecord { .. }
-            | RewriteOp::UpsertEnum { .. }
-            | RewriteOp::RemoveEnum { .. }
-            | RewriteOp::UpsertFunction { .. }
-            | RewriteOp::RemoveFunction { .. }
-            | RewriteOp::UpsertState { .. }
-            | RewriteOp::RemoveState { .. }
-            | RewriteOp::UpsertAction { .. }
-            | RewriteOp::RemoveAction { .. }
-            | RewriteOp::SetAppName { .. } => {}
+            | RewriteOp::Upsert { .. }
+            | RewriteOp::Rename { .. }
+            | RewriteOp::Remove { .. } => {}
         }
     }
     nodes
@@ -1212,13 +1133,6 @@ fn optional_screen_name(arguments: &Value) -> Result<Option<String>, String> {
     optional_string_arg(arguments, "screen")
 }
 
-async fn active_or_arg_screen(session: &DevSession, arguments: &Value) -> Result<String, String> {
-    if let Some(screen) = optional_screen_name(arguments)? {
-        return Ok(screen);
-    }
-    Ok(session.get_state().await.screen)
-}
-
 fn parse_node_arg(arguments: &Value, field: &str) -> Result<NodeSpec, String> {
     let value = arguments
         .get(field)
@@ -1244,6 +1158,34 @@ fn parse_token_category(raw: &str) -> Result<TokenCategory, String> {
             "unknown token category '{other}' (expected color, space, or radius)"
         )),
     }
+}
+
+fn infer_or_parse_token_category(
+    explicit: Option<TokenCategory>,
+    raw_name: &str,
+) -> Result<(TokenCategory, String), String> {
+    let trimmed = raw_name.trim().trim_start_matches(':');
+    if let Some((prefix, rest)) = trimmed.split_once('/') {
+        let inferred = parse_token_category(prefix)?;
+        if let Some(cat) = explicit
+            && cat != inferred
+        {
+            return Err(format!(
+                "token category '{}' conflicts with '{raw_name}'",
+                cat.as_str()
+            ));
+        }
+        if rest.is_empty() {
+            return Err(format!("invalid token name '{raw_name}'"));
+        }
+        return Ok((inferred, rest.to_string()));
+    }
+    let Some(cat) = explicit else {
+        return Err(format!(
+            "upsert token '{raw_name}' requires 'category' (color, space, or radius) or ':category/name'"
+        ));
+    };
+    Ok((cat, trimmed.to_string()))
 }
 
 fn parse_expected_revision(arguments: &Value) -> Result<Option<u64>, String> {

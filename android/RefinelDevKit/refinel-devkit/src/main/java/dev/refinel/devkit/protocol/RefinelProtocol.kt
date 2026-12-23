@@ -512,6 +512,9 @@ data class NodePatch(
 @Serializable
 data class RenderDiff(
     val revision: Long,
+    @SerialName("app_name")
+    val appName: String? = null,
+    val screen: String? = null,
     @SerialName("state_changes")
     val stateChanges: Map<String, RuntimeValue> = emptyMap(),
     @SerialName("tokens_changed")
@@ -547,6 +550,8 @@ data class RuntimeSnapshot(
             else -> tree
         }
         return copy(
+            appName = diff.appName ?: appName,
+            screen = diff.screen ?: screen,
             tokens = nextTokens,
             state = nextState,
             tree = nextTree,

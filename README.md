@@ -201,19 +201,12 @@ AI editing tools read and write a structured JSON document instead of raw `.rfl`
 | `update_node` | Update node properties with structured values, expressions, action calls, token bindings, token definitions, `toggle_stack_axis`, or `move_node` |
 | `insert_node` | Insert a structured node tree into a container at an index |
 | `replace_node` | Replace an existing node in place with a structured node tree |
-| `remove_node` | Remove a view node from a container |
 | `apply_edits` | Apply multiple edit tool calls atomically in order in one call |
 | `replace_screen` | Create or replace a screen from a structured screen object containing its states, functions, actions, and view tree |
-| `remove_screen` | Remove a screen while keeping at least one screen |
 | `set_capabilities` | Replace the app capability declarations |
-| `upsert_token` / `remove_token` | Create, update, or remove color, space, and radius tokens |
-| `upsert_style` / `remove_style` | Create, replace, or remove named styles |
-| `upsert_record` / `remove_record` | Create, replace, or remove record type declarations |
-| `upsert_enum` / `remove_enum` | Create, replace, or remove enum declarations |
-| `upsert_function` / `remove_function` | Create, replace, or remove app-level or screen-level pure functions |
-| `upsert_state` / `remove_state` | Create, replace, or remove screen state declarations |
-| `upsert_action` / `remove_action` | Create, replace, or remove screen actions with structured statement bodies |
-| `rename_app` | Rename the app identifier |
+| `upsert` | Create or replace `token`, `style`, `record`, `enum`, `function`, `state`, or `action` declarations |
+| `rename` | Rename `app`, `screen`, `node`, `style`, `token`, `state`, `action`, `function`, `record`, or `enum` with automatic reference updates |
+| `remove` | Remove `screen`, `node`, `style`, `token`, `state`, `action`, `function`, `record`, or `enum` |
 | `verify` | Run syntax, unique node ID, abstract icon, token, capability, optional target capability compatibility, and type checks |
 | `compile` | Emit zero-dependency source files for `swiftui`, `web`, `compose`, `winui3`, or `gtk4` with no dev runtime or interpreter dependency |
 | `propose_variants` | Propose verified structured screen variants for live side-by-side comparison with shared state sync |

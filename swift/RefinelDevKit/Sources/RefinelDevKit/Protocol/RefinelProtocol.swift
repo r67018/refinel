@@ -592,8 +592,8 @@ public struct RuntimeSnapshot: Codable, Sendable, Equatable {
             newTree = tree
         }
         return RuntimeSnapshot(
-            appName: appName,
-            screen: screen,
+            appName: diff.appName ?? appName,
+            screen: diff.screen ?? screen,
             tokens: newTokens,
             capabilities: capabilities,
             state: newState,
@@ -623,6 +623,8 @@ public struct NodePatch: Codable, Sendable, Equatable {
 
 public struct RenderDiff: Codable, Sendable, Equatable {
     public let revision: UInt64
+    public let appName: String?
+    public let screen: String?
     public let stateChanges: [String: RuntimeValue]
     public let tokensChanged: Bool
     public let tokens: TokensSnapshot?
@@ -632,6 +634,8 @@ public struct RenderDiff: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case revision
+        case appName = "app_name"
+        case screen
         case stateChanges = "state_changes"
         case tokensChanged = "tokens_changed"
         case tokens
@@ -643,6 +647,8 @@ public struct RenderDiff: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         revision = try container.decode(UInt64.self, forKey: .revision)
+        appName = try container.decodeIfPresent(String.self, forKey: .appName)
+        screen = try container.decodeIfPresent(String.self, forKey: .screen)
         stateChanges = try container.decode([String: RuntimeValue].self, forKey: .stateChanges)
         tokensChanged = try container.decode(Bool.self, forKey: .tokensChanged)
         tokens = try container.decodeIfPresent(TokensSnapshot.self, forKey: .tokens)
@@ -653,6 +659,8 @@ public struct RenderDiff: Codable, Sendable, Equatable {
 
     public init(
         revision: UInt64,
+        appName: String? = nil,
+        screen: String? = nil,
         stateChanges: [String: RuntimeValue] = [:],
         tokensChanged: Bool = false,
         tokens: TokensSnapshot? = nil,
@@ -661,6 +669,8 @@ public struct RenderDiff: Codable, Sendable, Equatable {
         animations: [String] = []
     ) {
         self.revision = revision
+        self.appName = appName
+        self.screen = screen
         self.stateChanges = stateChanges
         self.tokensChanged = tokensChanged
         self.tokens = tokens

@@ -2,8 +2,8 @@ use crate::theme::ColorSchemePreference;
 use futures_util::{SinkExt, StreamExt};
 use refinel_core::ast::{PropValue, TokenCategory};
 use refinel_core::{
-    ColorPair, PropProvenance, RenderDiff, RenderNode, ResolvedProp, ResolvedPropValue, RewriteOp,
-    RuntimeSnapshot, RuntimeValue,
+    ColorPair, PropProvenance, RemoveTarget, RenameTarget, RenderDiff, RenderNode, ResolvedProp,
+    ResolvedPropValue, RewriteOp, RuntimeSnapshot, RuntimeValue,
 };
 use refinel_server::storage::{CachedModelList, ModelCacheStore, current_unix_ms};
 use refinel_server::{
@@ -420,8 +420,29 @@ impl StudioClientState {
                 node_id: self.resolve_editable_node_id(&node_id),
                 node,
             },
-            RewriteOp::RemoveNode { node_id } => RewriteOp::RemoveNode {
-                node_id: self.resolve_editable_node_id(&node_id),
+            RewriteOp::Rename {
+                target: RenameTarget::Node,
+                from,
+                to,
+                screen_name,
+                category,
+            } => RewriteOp::Rename {
+                target: RenameTarget::Node,
+                from: from.map(|id| self.resolve_editable_node_id(&id)),
+                to,
+                screen_name,
+                category,
+            },
+            RewriteOp::Remove {
+                target: RemoveTarget::Node,
+                name,
+                screen_name,
+                category,
+            } => RewriteOp::Remove {
+                target: RemoveTarget::Node,
+                name: self.resolve_editable_node_id(&name),
+                screen_name,
+                category,
             },
             other @ (RewriteOp::UpdateColorToken { .. }
             | RewriteOp::UpdateNumberToken { .. }
@@ -431,24 +452,10 @@ impl StudioClientState {
             | RewriteOp::RemoveStyleProp { .. }
             | RewriteOp::ReplaceScreen { .. }
             | RewriteOp::UpsertScreen { .. }
-            | RewriteOp::RemoveScreen { .. }
             | RewriteOp::SetCapabilities { .. }
-            | RewriteOp::UpsertColorToken { .. }
-            | RewriteOp::UpsertNumberToken { .. }
-            | RewriteOp::RemoveToken { .. }
-            | RewriteOp::UpsertStyle { .. }
-            | RewriteOp::RemoveStyle { .. }
-            | RewriteOp::UpsertRecord { .. }
-            | RewriteOp::RemoveRecord { .. }
-            | RewriteOp::UpsertEnum { .. }
-            | RewriteOp::RemoveEnum { .. }
-            | RewriteOp::UpsertFunction { .. }
-            | RewriteOp::RemoveFunction { .. }
-            | RewriteOp::UpsertState { .. }
-            | RewriteOp::RemoveState { .. }
-            | RewriteOp::UpsertAction { .. }
-            | RewriteOp::RemoveAction { .. }
-            | RewriteOp::SetAppName { .. }) => other,
+            | RewriteOp::Upsert { .. }
+            | RewriteOp::Rename { .. }
+            | RewriteOp::Remove { .. }) => other,
         }
     }
 
@@ -1513,6 +1520,12 @@ pub fn number_token_key(category: TokenCategory, name: &str) -> String {
 
 fn apply_diff_to_snapshot(snapshot: &mut RuntimeSnapshot, diff: RenderDiff) {
     snapshot.revision = diff.revision;
+    if let Some(app_name) = diff.app_name {
+        snapshot.app_name = app_name;
+    }
+    if let Some(screen) = diff.screen {
+        snapshot.screen = screen;
+    }
     for (k, v) in diff.state_changes {
         snapshot.state.insert(k, v);
     }
@@ -2552,6 +2565,8 @@ mod tests {
         client.apply_server_message(ServerMessage::Diff {
             diff: refinel_core::RenderDiff {
                 revision: 2,
+                app_name: None,
+                screen: None,
                 state_changes: BTreeMap::new(),
                 tokens_changed: false,
                 tokens: None,
@@ -3523,5 +3538,73 @@ mod tests {
                     && prop == "font"
                     && *value == refinel_core::ast::LiteralValue::Str("Menlo".to_string())
         ));
+    }
+
+    #[test]
+    fn diff_updates_app_and_screen_names_and_normalizes_rename_node_op() {
+        let app = refinel_core::parse_app(TEST_RFL).expect("parse");
+        let runtime = Runtime::new(app).expect("runtime");
+        let mut client = StudioClientState::new("ws://127.0.0.1:4199/ws".to_string(), true);
+        client.apply_server_message(ServerMessage::Snapshot {
+            snapshot: runtime.snapshot(),
+            source: TEST_RFL.to_string(),
+            can_undo: false,
+            can_redo: false,
+        });
+
+        client.apply_server_message(ServerMessage::Diff {
+            diff: refinel_core::RenderDiff {
+                revision: 2,
+                app_name: Some("RenamedApp".to_string()),
+                screen: Some("Settings".to_string()),
+                state_changes: BTreeMap::new(),
+                tokens_changed: false,
+                tokens: None,
+                node_patches: Vec::new(),
+                full_tree: None,
+                animations: Vec::new(),
+            },
+            source: None,
+            can_undo: true,
+            can_redo: false,
+        });
+
+        let snap = client.snapshot.as_ref().expect("snapshot");
+        assert_eq!(snap.app_name, "RenamedApp");
+        assert_eq!(snap.screen, "Settings");
+
+        let normalized = client.normalize_rewrite_op(RewriteOp::Rename {
+            target: RenameTarget::Node,
+            from: Some("task_row#1".to_string()),
+            to: "todo_row".to_string(),
+            screen_name: None,
+            category: None,
+        });
+        assert_eq!(
+            normalized,
+            RewriteOp::Rename {
+                target: RenameTarget::Node,
+                from: Some("task_row".to_string()),
+                to: "todo_row".to_string(),
+                screen_name: None,
+                category: None,
+            }
+        );
+
+        let normalized_remove = client.normalize_rewrite_op(RewriteOp::Remove {
+            target: RemoveTarget::Node,
+            name: "task_row#1".to_string(),
+            screen_name: None,
+            category: None,
+        });
+        assert_eq!(
+            normalized_remove,
+            RewriteOp::Remove {
+                target: RemoveTarget::Node,
+                name: "task_row".to_string(),
+                screen_name: None,
+                category: None,
+            }
+        );
     }
 }

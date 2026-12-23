@@ -317,6 +317,20 @@ final class RefinelDevKitTests: XCTestCase {
             )
         )
         XCTAssertEqual(legacy.animations, [])
+        XCTAssertNil(legacy.appName)
+        XCTAssertNil(legacy.screen)
+
+        let renamedDiff = try decoder.decode(
+            RenderDiff.self,
+            from: Data(
+                #"{"revision":3,"app_name":"RenamedApp","screen":"Settings","state_changes":{},"tokens_changed":false,"tokens":null,"node_patches":[],"full_tree":null}"#.utf8
+            )
+        )
+        XCTAssertEqual(renamedDiff.appName, "RenamedApp")
+        XCTAssertEqual(renamedDiff.screen, "Settings")
+        let updatedSnap = makeSampleSnapshot(count: 1).applyingDiff(renamedDiff)
+        XCTAssertEqual(updatedSnap.appName, "RenamedApp")
+        XCTAssertEqual(updatedSnap.screen, "Settings")
 
         let client = RefinelDevClient()
         let snap = makeSampleSnapshot(count: 1)

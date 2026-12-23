@@ -527,6 +527,10 @@ pub struct NodePatch {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderDiff {
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<String>,
     pub state_changes: BTreeMap<String, RuntimeValue>,
     pub tokens_changed: bool,
     pub tokens: Option<TokensSnapshot>,
@@ -788,14 +792,25 @@ impl Runtime {
 
     /// Hot-reloads a new verified `App` AST while preserving all type-compatible live state values.
     pub fn reload(&mut self, new_app: App) -> Result<RenderDiff, RuntimeError> {
+        self.reload_with_screen(new_app, None)
+    }
+
+    /// Hot-reloads a new verified `App` AST, preferring `preferred_screen` when the active screen
+    /// was renamed or replaced.
+    pub fn reload_with_screen(
+        &mut self,
+        new_app: App,
+        preferred_screen: Option<&str>,
+    ) -> Result<RenderDiff, RuntimeError> {
         let new_app = new_app.with_resolved_styles();
-        let screen = new_app
-            .screens
-            .iter()
-            .find(|s| s.name == self.active_screen)
+        let screen = preferred_screen
+            .and_then(|target| new_app.screens.iter().find(|s| s.name == target))
+            .or_else(|| new_app.screens.iter().find(|s| s.name == self.active_screen))
             .or_else(|| new_app.screens.first())
             .ok_or_else(|| RuntimeError::ScreenNotFound(self.active_screen.clone()))?;
         let next_screen_name = screen.name.clone();
+        let app_name_changed = new_app.name != self.app.name;
+        let screen_changed = next_screen_name != self.active_screen;
 
         let empty = BTreeMap::new();
         let mut new_state = BTreeMap::new();
@@ -821,8 +836,8 @@ impl Runtime {
         let tokens_changed = new_tokens != self.tokens;
 
         let mut node_patches = Vec::new();
-        let structure_changed = next_screen_name != self.active_screen
-            || diff_trees(&self.tree, &new_tree, &mut node_patches);
+        let structure_changed =
+            screen_changed || diff_trees(&self.tree, &new_tree, &mut node_patches);
         let full_tree = if structure_changed {
             node_patches.clear();
             Some(new_tree.clone())
@@ -846,6 +861,8 @@ impl Runtime {
 
         Ok(RenderDiff {
             revision: self.revision,
+            app_name: app_name_changed.then(|| self.app.name.clone()),
+            screen: screen_changed.then(|| self.active_screen.clone()),
             state_changes,
             tokens_changed,
             tokens: tokens_changed.then(|| self.tokens.clone()),
@@ -1020,6 +1037,8 @@ impl Runtime {
 
         Ok(Some(RenderDiff {
             revision: self.revision,
+            app_name: None,
+            screen: None,
             state_changes,
             tokens_changed: false,
             tokens: None,
@@ -1096,6 +1115,8 @@ impl Runtime {
 
         Ok(RenderDiff {
             revision: self.revision,
+            app_name: None,
+            screen: None,
             state_changes,
             tokens_changed: false,
             tokens: None,
@@ -1125,6 +1146,8 @@ impl Runtime {
         self.revision += 1;
         Ok(RenderDiff {
             revision: self.revision,
+            app_name: None,
+            screen: None,
             state_changes: BTreeMap::new(),
             tokens_changed: false,
             tokens: None,
@@ -1176,6 +1199,8 @@ impl Runtime {
 
         Ok(RenderDiff {
             revision: self.revision,
+            app_name: None,
+            screen: None,
             state_changes,
             tokens_changed: false,
             tokens: None,
@@ -1211,6 +1236,8 @@ impl Runtime {
         if state_changes.is_empty() {
             return Ok(RenderDiff {
                 revision: self.revision,
+                app_name: None,
+                screen: None,
                 state_changes,
                 tokens_changed: false,
                 tokens: None,
@@ -1236,6 +1263,8 @@ impl Runtime {
 
         Ok(RenderDiff {
             revision: self.revision,
+            app_name: None,
+            screen: None,
             state_changes,
             tokens_changed: false,
             tokens: None,
