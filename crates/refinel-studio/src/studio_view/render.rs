@@ -640,49 +640,8 @@ impl Render for StudioView {
                 .into_any_element()
         };
 
-        // Left 4-icon tool rail callbacks
+        // Left tool rail callbacks (Screens & Components drawers)
         let left_rail_cbs = LeftRailCallbacks {
-            on_select_operate: {
-                let vh = view_handle.clone();
-                Rc::new(move |window, cx| {
-                    vh.update(cx, |this, cx| {
-                        this.finish_inline_text_edit(cx);
-                        this.client.is_pinned_edit_mode = false;
-                        this.select_node(None, None, None);
-                        this.hovered_canvas_node = None;
-                        this.hovered_spacing_handle = None;
-                        this.clear_left_drawer_hover();
-                        if !this.client.left_drawer_pinned {
-                            this.client.left_drawer = LeftDrawerKind::None;
-                        }
-                        if this.client.is_component_tab_active()
-                            && let Some(screen) =
-                                this.client.active_app_screen_name().map(String::from)
-                        {
-                            let msg = this.client.select_app_screen(screen);
-                            this.backend.send(msg);
-                        }
-                        window.focus(&this.focus_handle);
-                        this.sync_option_modifier(window, cx);
-                        cx.notify();
-                    });
-                })
-            },
-            on_select_edit: {
-                let vh = view_handle.clone();
-                Rc::new(move |window, cx| {
-                    vh.update(cx, |this, cx| {
-                        this.client.is_pinned_edit_mode = true;
-                        this.clear_left_drawer_hover();
-                        if !this.client.left_drawer_pinned {
-                            this.client.left_drawer = LeftDrawerKind::None;
-                        }
-                        window.focus(&this.focus_handle);
-                        this.sync_option_modifier(window, cx);
-                        cx.notify();
-                    });
-                })
-            },
             on_toggle_screens: {
                 let vh = view_handle.clone();
                 Rc::new(move |window, cx| {
@@ -823,6 +782,23 @@ impl Render for StudioView {
 
         // Floating HUD callbacks
         let hud_cbs = HudCallbacks {
+            on_set_edit_mode: {
+                let vh = view_handle.clone();
+                Rc::new(move |enabled, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.finish_inline_text_edit(cx);
+                        window.focus(&this.focus_handle);
+                        this.client.is_pinned_edit_mode = enabled;
+                        this.clear_left_drawer_hover();
+                        this.sync_option_modifier(window, cx);
+                        if !this.client.is_edit_mode() {
+                            this.hovered_canvas_node = None;
+                            this.hovered_spacing_handle = None;
+                        }
+                        cx.notify();
+                    });
+                })
+            },
             on_dismiss_comparison: {
                 let vh = view_handle.clone();
                 Rc::new(move |_w, cx| {
@@ -875,39 +851,6 @@ impl Render for StudioView {
                             enabled: this.client.mock_mode,
                         });
                         this.persist_studio_settings_now();
-                        cx.notify();
-                    });
-                })
-            },
-            on_toggle_edit_panel: {
-                let vh = view_handle.clone();
-                Rc::new(move |window, cx| {
-                    vh.update(cx, |this, cx| {
-                        window.focus(&this.focus_handle);
-                        if this.client.is_comparing_variants() {
-                            cx.notify();
-                            return;
-                        }
-                        let active = this.client.right_dock_tab == RightDockTab::Edit
-                            && this.client.inspector_is_docked(false);
-                        if active {
-                            this.client.edit_panel_open = false;
-                            if this.client.chat_is_docked() {
-                                this.client.right_dock_tab = RightDockTab::Chat;
-                            } else {
-                                this.select_node(None, None, None);
-                            }
-                        } else {
-                            this.client.edit_panel_open = true;
-                            if this.client.presentation != InspectorPresentation::SidePanel {
-                                this.client.presentation = InspectorPresentation::SidePanel;
-                                this.popover_offset = (0.0, 0.0);
-                                this.studio_state.popover_offset = (0.0, 0.0);
-                            }
-                            this.client.right_dock_tab = RightDockTab::Edit;
-                            this.persist_studio_settings_now();
-                            this.schedule_studio_state_save(200);
-                        }
                         cx.notify();
                     });
                 })

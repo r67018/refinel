@@ -1,5 +1,5 @@
 use crate::backend::{LeftDrawerKind, StudioClientState};
-use crate::icons::{Icon, catalog_icon, lucide_icon};
+use crate::icons::catalog_icon;
 use crate::theme::ResolvedTheme;
 use gpui::{
     AnyElement, BoxShadow, Context, FontWeight, Hsla, MouseButton, SharedString, Window, div,
@@ -10,8 +10,6 @@ use std::rc::Rc;
 pub const LEFT_RAIL_WIDTH: f32 = 44.0;
 
 pub struct LeftRailCallbacks {
-    pub on_select_operate: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
-    pub on_select_edit: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_screens: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_components: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
@@ -60,7 +58,7 @@ pub fn build_studio_tooltip(
     }
 }
 
-/// Renders the slim 4-icon vertical tool rail anchored at the left edge of Studio.
+/// Renders the slim vertical tool rail anchored at the left edge of Studio (Screens & Components).
 /// Shows icons only; labels appear in hover tooltips.
 /// Zero borders: relies strictly on surface contrast and subtle active fills.
 pub fn render_left_tool_rail(
@@ -69,16 +67,9 @@ pub fn render_left_tool_rail(
     callbacks: &LeftRailCallbacks,
 ) -> AnyElement {
     let is_comparing = client.is_comparing_variants();
-    let is_edit = client.is_edit_mode();
     let screens_open = !is_comparing && client.left_drawer == LeftDrawerKind::Screens;
     let components_open = !is_comparing && client.left_drawer == LeftDrawerKind::Components;
-    let drawer_open = screens_open || components_open;
 
-    let operate_active = !is_comparing && !is_edit;
-    let edit_active = !is_comparing && is_edit;
-
-    let on_operate = Rc::clone(&callbacks.on_select_operate);
-    let on_edit = Rc::clone(&callbacks.on_select_edit);
     let on_screens = Rc::clone(&callbacks.on_toggle_screens);
     let on_components = Rc::clone(&callbacks.on_toggle_components);
 
@@ -96,47 +87,11 @@ pub fn render_left_tool_rail(
         .gap(px(6.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(rail_button(
-            "left_rail_operate",
-            "操作",
-            lucide_icon(
-                Icon::Play,
-                16.5,
-                rail_fg(operate_active, !drawer_open, !is_comparing, theme),
-            )
-            .into_any_element(),
-            operate_active,
-            !drawer_open,
-            !is_comparing,
-            theme,
-            move |w, cx| on_operate(w, cx),
-        ))
-        .child(rail_button(
-            "left_rail_edit",
-            "編集",
-            lucide_icon(
-                Icon::Edit,
-                16.5,
-                rail_fg(edit_active, !drawer_open, !is_comparing, theme),
-            )
-            .into_any_element(),
-            edit_active,
-            !drawer_open,
-            !is_comparing,
-            theme,
-            move |w, cx| on_edit(w, cx),
-        ))
-        .child(div().h(px(10.0)).flex_shrink_0())
-        .child(rail_button(
             "left_rail_screens",
             "画面",
-            catalog_icon(
-                "smartphone",
-                16.5,
-                rail_fg(screens_open, true, !is_comparing, theme),
-            )
-            .into_any_element(),
+            catalog_icon("smartphone", 16.5, rail_fg(screens_open, !is_comparing, theme))
+                .into_any_element(),
             screens_open,
-            true,
             !is_comparing,
             theme,
             move |w, cx| on_screens(w, cx),
@@ -147,11 +102,10 @@ pub fn render_left_tool_rail(
             catalog_icon(
                 "component",
                 16.5,
-                rail_fg(components_open, true, !is_comparing, theme),
+                rail_fg(components_open, !is_comparing, theme),
             )
             .into_any_element(),
             components_open,
-            true,
             !is_comparing,
             theme,
             move |w, cx| on_components(w, cx),
@@ -159,13 +113,11 @@ pub fn render_left_tool_rail(
         .into_any_element()
 }
 
-fn rail_fg(active: bool, strong_active: bool, enabled: bool, theme: &ResolvedTheme) -> Hsla {
+fn rail_fg(active: bool, enabled: bool, theme: &ResolvedTheme) -> Hsla {
     if !enabled {
         theme.text_tertiary
-    } else if active && strong_active {
-        theme.on_accent
     } else if active {
-        theme.accent
+        theme.on_accent
     } else {
         theme.text_secondary
     }
@@ -177,19 +129,16 @@ fn rail_button(
     label: &'static str,
     icon_el: AnyElement,
     active: bool,
-    strong_active: bool,
     enabled: bool,
     theme: &ResolvedTheme,
     on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    let bg = if active && strong_active && enabled {
+    let bg = if active && enabled {
         theme.accent
-    } else if active && enabled {
-        theme.accent.opacity(0.16)
     } else {
         gpui::transparent_black()
     };
-    let hover_bg = if active && strong_active && enabled {
+    let hover_bg = if active && enabled {
         theme.accent
     } else {
         theme.control_fill

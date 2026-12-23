@@ -1,8 +1,8 @@
-use crate::backend::{ConnectionState, InspectorPresentation, RightDockTab, StudioClientState};
+use crate::backend::StudioClientState;
 use crate::icons::{Icon, catalog_icon};
 use crate::motion::{MotionStore, SpringSpec};
 use crate::theme::ResolvedTheme;
-use crate::widgets;
+use crate::widgets::{self, SegmentStyle};
 use gpui::{AnyElement, FontWeight, MouseButton, Window, div, prelude::*, px};
 use refinel_server::EditTarget;
 use std::rc::Rc;
@@ -90,16 +90,16 @@ pub fn render_hover_preview_badge(target: &EditTarget, theme: &ResolvedTheme) ->
 }
 
 pub struct HudCallbacks {
+    pub on_set_edit_mode: Rc<dyn Fn(bool, &mut Window, &mut gpui::App)>,
     pub on_dismiss_comparison: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_undo: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_redo: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_cycle_theme: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_mock: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
-    pub on_toggle_edit_panel: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
-/// Renders the streamlined floating translucent corner HUD pill (ZERO borders, soft multi-layer shadow).
-/// Mode switching and screen/component drawers live in the left 4-icon tool rail.
+/// Renders the floating translucent corner HUD pill (ZERO borders, soft multi-layer shadow).
+/// Screen and component drawers live in the left tool rail.
 pub fn render_floating_hud(
     client: &StudioClientState,
     theme: &ResolvedTheme,
@@ -113,14 +113,9 @@ pub fn render_floating_hud(
     let pad_x = if compact { 7.0 } else { 10.0 };
     let pad_y = if compact { 5.0 } else { 6.0 };
     let icon_btn_size = if compact { 22.0 } else { 24.0 };
+    let mode_w = if compact { 78.0 } else { 96.0 };
     let mode_h = if compact { 23.0 } else { 25.0 };
     let mode_font = if compact { 11.0 } else { 11.5 };
-
-    let dot_color = match client.connection_state {
-        ConnectionState::Connected => theme.status_green,
-        ConnectionState::Connecting | ConnectionState::Reconnecting { .. } => theme.status_orange,
-        ConnectionState::Disconnected => theme.status_red,
-    };
 
     let mut pill = div()
         .id("refinel_floating_hud")
@@ -133,15 +128,7 @@ pub fn render_floating_hud(
         .rounded(px(18.0))
         .bg(theme.hud_surface)
         .shadow(theme.hud_shadows())
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            div()
-                .w(px(if compact { 7.0 } else { 8.0 }))
-                .h(px(if compact { 7.0 } else { 8.0 }))
-                .rounded_full()
-                .flex_shrink_0()
-                .bg(dot_color),
-        );
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
     if is_comparing {
         let on_dismiss = Rc::clone(&callbacks.on_dismiss_comparison);
@@ -159,7 +146,7 @@ pub fn render_floating_hud(
             move |window, cx| on_dismiss(window, cx),
         ));
     } else {
-        // Spring-animated Option/Alt momentary badge
+        // Spring-animated Option/Alt momentary badge at the leftmost edge of the HUD pill
         let opt_t = motion.animate(
             "hud_option_badge",
             if client.is_option_held { 1.0 } else { 0.0 },
@@ -196,6 +183,23 @@ pub fn render_floating_hud(
                     }),
             );
         }
+
+        let mode_idx = usize::from(client.is_edit_mode());
+        let on_mode = Rc::clone(&callbacks.on_set_edit_mode);
+        pill = pill.child(widgets::segmented_control(
+            "hud_mode",
+            "hud_mode_seg",
+            &["操作", "編集"],
+            mode_idx,
+            mode_w,
+            mode_h,
+            mode_font,
+            true,
+            SegmentStyle::Accent,
+            theme,
+            motion,
+            move |idx, window, cx| on_mode(idx == 1, window, cx),
+        ));
     }
 
     let on_undo = Rc::clone(&callbacks.on_undo);
@@ -244,22 +248,6 @@ pub fn render_floating_hud(
         true,
         theme,
         move |window, cx| on_mock(window, cx),
-    ));
-
-    // Edit panel toggle: opens the docked `要素 / スタイル / テーマ` editor even without a selection.
-    let edit_panel_active = !is_comparing
-        && client.presentation == InspectorPresentation::SidePanel
-        && client.right_dock_tab == RightDockTab::Edit
-        && client.inspector_is_docked(false);
-    let on_edit_panel = Rc::clone(&callbacks.on_toggle_edit_panel);
-    pill = pill.child(widgets::icon_circle_button(
-        "hud_edit_panel",
-        Icon::Edit,
-        icon_btn_size,
-        edit_panel_active,
-        !is_comparing,
-        theme,
-        move |window, cx| on_edit_panel(window, cx),
     ));
 
     pill.into_any_element()
