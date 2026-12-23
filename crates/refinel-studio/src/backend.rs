@@ -1,4 +1,5 @@
 use crate::theme::ColorSchemePreference;
+use crate::viewport::ViewportConfig;
 use futures_util::{SinkExt, StreamExt};
 use refinel_core::ast::{PropValue, TokenCategory};
 use refinel_core::{
@@ -198,6 +199,7 @@ pub struct StudioClientState {
     pub selected_property: Option<String>,
     pub ai_request_note: String,
     pub color_scheme_pref: ColorSchemePreference,
+    pub viewport: ViewportConfig,
     pub mock_mode: bool,
     pub chat_busy: bool,
     pub chat_messages: Vec<ChatMessage>,
@@ -274,6 +276,7 @@ impl StudioClientState {
             selected_property: None,
             ai_request_note: String::new(),
             color_scheme_pref: ColorSchemePreference::System,
+            viewport: ViewportConfig::Full,
             open_tabs: Vec::new(),
             active_tab_index: 0,
             mock_mode: false,

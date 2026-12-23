@@ -1,5 +1,6 @@
 use crate::backend::{InspectorPresentation, RightDockTab};
 use crate::theme::ColorSchemePreference;
+use crate::viewport::ViewportConfig;
 use refinel_core::ast::TokenCategory;
 use refinel_core::{RewriteOp, RuntimeValue};
 use serde_json::Value;
@@ -80,6 +81,10 @@ pub enum TestStep {
         input_text: Option<String>,
         window_width: Option<f32>,
         window_height: Option<f32>,
+        viewport_mode: Option<String>,
+        viewport_width: Option<u32>,
+        viewport_height: Option<u32>,
+        viewport_menu_open: Option<bool>,
         toast: Option<String>,
         animation_paused: Option<bool>,
         motion_keyframe_count: Option<usize>,
@@ -101,6 +106,13 @@ pub enum TestStep {
     SetTheme {
         pref: ColorSchemePreference,
     },
+    SetViewport {
+        config: ViewportConfig,
+    },
+    SetViewportMenuOpen {
+        open: bool,
+    },
+    RotateViewport,
     SetPresentation {
         presentation: InspectorPresentation,
     },
@@ -626,6 +638,19 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .get("window_height")
                     .and_then(Value::as_f64)
                     .map(|v| v as f32),
+                viewport_mode: item
+                    .get("viewport_mode")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                viewport_width: item
+                    .get("viewport_width")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32),
+                viewport_height: item
+                    .get("viewport_height")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32),
+                viewport_menu_open: item.get("viewport_menu_open").and_then(Value::as_bool),
                 toast: item
                     .get("toast")
                     .and_then(Value::as_str)
@@ -685,6 +710,42 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                 };
                 TestStep::SetTheme { pref }
             }
+            "set_viewport" => {
+                let mode = item.get("mode").and_then(Value::as_str).unwrap_or("full");
+                let config = match mode {
+                    "responsive" => ViewportConfig::Responsive {
+                        width: item
+                            .get("width")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(crate::viewport::DEFAULT_RESPONSIVE_WIDTH as u64)
+                            as u32,
+                        height: item
+                            .get("height")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(crate::viewport::DEFAULT_RESPONSIVE_HEIGHT as u64)
+                            as u32,
+                    }
+                    .sanitized(),
+                    "preset" => ViewportConfig::Preset {
+                        id: item
+                            .get("preset_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("iphone_16")
+                            .to_string(),
+                        landscape: item
+                            .get("landscape")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    }
+                    .sanitized(),
+                    _ => ViewportConfig::Full,
+                };
+                TestStep::SetViewport { config }
+            }
+            "set_viewport_menu_open" => TestStep::SetViewportMenuOpen {
+                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "rotate_viewport" => TestStep::RotateViewport,
             "set_presentation" => {
                 let mode = item
                     .get("mode")
@@ -1087,10 +1148,13 @@ mod tests {
             {"action": "toggle_animation_pause"},
             {"action": "simulate_click_point", "x": 700.0, "y": 400.0},
             {"action": "simulate_drag_point", "x1": 700.0, "y1": 400.0, "x2": 720.0, "y2": 420.0},
-            {"action": "assert_state", "animation_paused": true, "motion_animate": null, "motion_keyframe_count": 2, "motion_selected_keyframe": 1, "motion_keyframes": "0% opacity=0; 100% opacity=100", "motion_easing": "0.2 0.9 0.1 1"},
+            {"action": "set_viewport_menu_open", "open": true},
+            {"action": "set_viewport", "mode": "preset", "preset_id": "iphone_se"},
+            {"action": "rotate_viewport"},
+            {"action": "assert_state", "animation_paused": true, "viewport_mode": "preset", "viewport_width": 667, "viewport_height": 375, "viewport_menu_open": false, "motion_animate": null, "motion_keyframe_count": 2, "motion_selected_keyframe": 1, "motion_keyframes": "0% opacity=0; 100% opacity=100", "motion_easing": "0.2 0.9 0.1 1"},
             {"action": "exit"}
         ]"#;
         let steps = parse_script(json).expect("valid script");
-        assert_eq!(steps.len(), 36);
+        assert_eq!(steps.len(), 39);
     }
 }

@@ -35,6 +35,12 @@ use crate::text_input::{
 };
 use crate::theme::{self, ResolvedTheme};
 use crate::ui_test::{TestStep, UiTestDriver};
+use crate::viewport::{
+    self, DEFAULT_RESPONSIVE_HEIGHT, DEFAULT_RESPONSIVE_WIDTH, MAX_VIEWPORT_HEIGHT,
+    MAX_VIEWPORT_WIDTH, MIN_VIEWPORT_HEIGHT, MIN_VIEWPORT_WIDTH, ViewportConfig,
+    ViewportMenuCallbacks, ViewportResizeAxis, ViewportStageCallbacks, ViewportStageLayout,
+    ViewportToolbarCallbacks,
+};
 use crate::widgets;
 use refinel_core::ast::{LiteralValue, TokenCategory};
 use refinel_core::{
@@ -235,6 +241,13 @@ enum ActivePointerDrag {
         on_change: Option<(String, Vec<RuntimeValue>)>,
         change_event_source: Option<String>,
     },
+    ViewportResize {
+        axis: ViewportResizeAxis,
+        start_pos: Point<Pixels>,
+        start_w: u32,
+        start_h: u32,
+        centered_x: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +274,15 @@ pub struct StudioView {
     motion: MotionStore,
     inspector_ui: InspectorUiState,
     bounds_reg: Rc<RefCell<NodeBoundsRegistry>>,
+    workspace_origin: Rc<RefCell<(f32, f32)>>,
+    viewport_menu_open: bool,
+    viewport_last_responsive_size: (u32, u32),
+    viewport_stage_scroll: ScrollHandle,
+    viewport_menu_scroll: ScrollHandle,
+    viewport_width_input: Entity<StudioTextInput>,
+    _viewport_width_sub: Subscription,
+    viewport_height_input: Entity<StudioTextInput>,
+    _viewport_height_sub: Subscription,
     canvas_text_inputs: HashMap<String, Entity<StudioTextInput>>,
     canvas_input_subs: HashMap<String, Subscription>,
     canvas_input_meta: HashMap<String, CanvasTextInputMeta>,
@@ -379,6 +401,11 @@ impl StudioView {
             client.attach_model_cache_store(cache_store);
         }
         client.color_scheme_pref = studio_settings.color_scheme_pref;
+        client.viewport = studio_settings.viewport.clone().sanitized();
+        let initial_viewport_size = client
+            .viewport
+            .active_size()
+            .unwrap_or((DEFAULT_RESPONSIVE_WIDTH, DEFAULT_RESPONSIVE_HEIGHT));
         client.presentation = studio_settings.inspector_presentation;
         client.chat_presentation = studio_settings.chat_presentation;
         if client.chat_is_docked() {
@@ -668,6 +695,46 @@ impl StudioView {
             },
         );
 
+        let viewport_width_input = cx.new(|cx| {
+            StudioTextInput::new(
+                cx,
+                initial_viewport_size.0.to_string(),
+                "幅",
+                TextInputStyle::default(),
+            )
+        });
+        let viewport_width_sub = cx.subscribe(
+            &viewport_width_input,
+            |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed(val) => {
+                    this.apply_viewport_dimension_input(true, val, false, cx);
+                }
+                TextInputEvent::Submitted(val) | TextInputEvent::Blurred(val) => {
+                    this.apply_viewport_dimension_input(true, val, true, cx);
+                }
+            },
+        );
+
+        let viewport_height_input = cx.new(|cx| {
+            StudioTextInput::new(
+                cx,
+                initial_viewport_size.1.to_string(),
+                "高さ",
+                TextInputStyle::default(),
+            )
+        });
+        let viewport_height_sub = cx.subscribe(
+            &viewport_height_input,
+            |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed(val) => {
+                    this.apply_viewport_dimension_input(false, val, false, cx);
+                }
+                TextInputEvent::Submitted(val) | TextInputEvent::Blurred(val) => {
+                    this.apply_viewport_dimension_input(false, val, true, cx);
+                }
+            },
+        );
+
         let ui_test = UiTestDriver::from_env();
 
         // Restore root focus whenever a focused child input (e.g., canvas `text-field` on entering
@@ -803,6 +870,15 @@ impl StudioView {
             motion: MotionStore::new(),
             inspector_ui: InspectorUiState::default(),
             bounds_reg: Rc::new(RefCell::new(NodeBoundsRegistry::default())),
+            workspace_origin: Rc::new(RefCell::new((0.0, 0.0))),
+            viewport_menu_open: false,
+            viewport_last_responsive_size: initial_viewport_size,
+            viewport_stage_scroll: ScrollHandle::new(),
+            viewport_menu_scroll: ScrollHandle::new(),
+            viewport_width_input,
+            _viewport_width_sub: viewport_width_sub,
+            viewport_height_input,
+            _viewport_height_sub: viewport_height_sub,
             canvas_text_inputs: HashMap::new(),
             canvas_input_subs: HashMap::new(),
             canvas_input_meta: HashMap::new(),
@@ -1152,6 +1228,7 @@ impl StudioView {
         let next = StudioSettings {
             schema_version: storage::STUDIO_SETTINGS_SCHEMA_VERSION,
             color_scheme_pref: self.client.color_scheme_pref,
+            viewport: self.client.viewport.clone().sanitized(),
             inspector_presentation: self.client.presentation,
             chat_presentation: self.client.chat_presentation,
             mock_mode: self.client.mock_mode,
@@ -1163,6 +1240,94 @@ impl StudioView {
             if let Err(err) = self.studio_storage.save_settings(&self.studio_settings) {
                 tracing::warn!("failed to save studio settings: {err}");
             }
+        }
+    }
+
+    pub(super) fn set_viewport_config(&mut self, next: ViewportConfig, cx: &mut Context<Self>) {
+        let sanitized = next.sanitized();
+        let size_changed = self.client.viewport.active_size() != sanitized.active_size();
+        if let Some((w, h)) = sanitized.active_size() {
+            self.viewport_last_responsive_size = (w, h);
+            self.viewport_width_input
+                .update(cx, |inp, cx| inp.set_text(w.to_string(), cx));
+            self.viewport_height_input
+                .update(cx, |inp, cx| inp.set_text(h.to_string(), cx));
+        }
+        self.client.viewport = sanitized;
+        if size_changed {
+            self.viewport_stage_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+        }
+        self.persist_studio_settings_now();
+    }
+
+    fn apply_viewport_dimension_input(
+        &mut self,
+        is_width: bool,
+        raw: &str,
+        commit_clamp: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (cur_w, cur_h) = self
+            .client
+            .viewport
+            .active_size()
+            .unwrap_or(self.viewport_last_responsive_size);
+        let trimmed = raw.trim();
+        let parsed = trimmed.parse::<u32>().ok();
+        let (min_v, max_v) = if is_width {
+            (MIN_VIEWPORT_WIDTH, MAX_VIEWPORT_WIDTH)
+        } else {
+            (MIN_VIEWPORT_HEIGHT, MAX_VIEWPORT_HEIGHT)
+        };
+
+        if let Some(val) = parsed {
+            if (min_v..=max_v).contains(&val) {
+                let (next_w, next_h) = if is_width { (val, cur_h) } else { (cur_w, val) };
+                if next_w == cur_w && next_h == cur_h && self.client.viewport.is_active() {
+                    return;
+                }
+                self.viewport_last_responsive_size = (next_w, next_h);
+                self.client.viewport = self.client.viewport.with_dimensions(next_w, next_h);
+                self.persist_studio_settings_now();
+                cx.notify();
+                return;
+            }
+            if commit_clamp {
+                let clamped = val.clamp(min_v, max_v);
+                let (next_w, next_h) = if is_width {
+                    (clamped, cur_h)
+                } else {
+                    (cur_w, clamped)
+                };
+                if next_w == cur_w && next_h == cur_h && self.client.viewport.is_active() {
+                    let target = if is_width {
+                        &self.viewport_width_input
+                    } else {
+                        &self.viewport_height_input
+                    };
+                    target.update(cx, |inp, cx| inp.set_text(clamped.to_string(), cx));
+                    cx.notify();
+                    return;
+                }
+                self.set_viewport_config(
+                    ViewportConfig::Responsive {
+                        width: next_w,
+                        height: next_h,
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+        } else if commit_clamp {
+            let restore = if is_width { cur_w } else { cur_h };
+            let target = if is_width {
+                &self.viewport_width_input
+            } else {
+                &self.viewport_height_input
+            };
+            target.update(cx, |inp, cx| inp.set_text(restore.to_string(), cx));
+            cx.notify();
         }
     }
 
