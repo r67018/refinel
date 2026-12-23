@@ -1,0 +1,40 @@
+{
+  "model_label": "Gemini Helium High",
+  "task_id": "inventory_validation",
+  "mode": "json_only",
+  "transcript_path": "",
+  "attempts": [
+    {
+      "task_id": "inventory_validation",
+      "mode": "json_only",
+      "passed": true,
+      "decode_ok": true,
+      "static_verified": true,
+      "aot_compiled_all_targets": true,
+      "runtime_checks_passed": 8,
+      "failure_stage": null,
+      "error_message": null,
+      "repair_prompt": null,
+      "payload_metrics": {
+        "raw_lines": 961,
+        "raw_chars": 29967,
+        "canonical_lines": 1334,
+        "canonical_chars": 36162
+      },
+      "compiled_rfl_lines": 92
+    }
+  ],
+  "model_slug": "helium_high",
+  "stats": {
+    "first_turn_latency_sec": 44.0,
+    "first_turn_output_tokens": 15747,
+    "model_id": "gemini-helium-high",
+    "planner_steps": 2,
+    "pure_generation_sec": 44.0,
+    "total_cache_read_tokens": 8947,
+    "total_input_tokens": 24749,
+    "total_output_tokens": 15766,
+    "total_wall_sec": 45.0,
+    "unauthorized_tool_calls": []
+  }
+}

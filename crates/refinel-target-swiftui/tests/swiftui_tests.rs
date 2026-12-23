@@ -116,7 +116,7 @@ fn compile_swiftui_generates_pure_self_contained_bundle() {
     let home = &bundle.files["HomeView.swift"];
     assert!(home.contains("@State private var count: Int = 0"));
     assert!(home.contains("@State private var memo: String = \"\""));
-    assert!(home.contains("VStack(alignment: .center, spacing: RefinelTokens.spaceMd)"));
+    assert!(home.contains("VStack(alignment: .leading, spacing: RefinelTokens.spaceMd)"));
     assert!(home.contains("HStack(alignment: .center, spacing: RefinelTokens.spaceSm)"));
     assert!(home.contains("TextField(\"Type here\", text: $memo)"));
     assert!(home.contains(".textFieldStyle(.plain)"));
@@ -134,7 +134,7 @@ fn compile_swiftui_generates_pure_self_contained_bundle() {
 
     // Root frame MUST come before root background
     let frame_idx = home
-        .find(".frame(maxWidth: .infinity, maxHeight: .infinity)")
+        .find(".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)")
         .expect("root frame missing");
     let bg_idx = home
         .find(".background(RefinelTokens.colorBg)")
@@ -641,10 +641,12 @@ fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
     let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
     let home = &bundle.files["HomeView.swift"];
 
-    assert!(home.contains(".frame(maxWidth: .infinity, maxHeight: .infinity)"));
+    assert!(home.contains(
+        ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)"
+    ));
     assert!(!home.contains(".frame(width: 420"));
     assert!(!home.contains("height: 800"));
-    assert!(home.contains(".frame(width: 388, height: 120)"));
+    assert!(home.contains(".frame(width: 388, height: 120, alignment: .leading)"));
 
     swiftc_typecheck_bundle(&bundle.files, "root_full_viewport");
 }
@@ -670,11 +672,17 @@ fn compile_swiftui_maps_fill_to_infinite_frame_axes() {
     let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
     let home = &bundle.files["HomeView.swift"];
 
-    assert!(home.contains(".frame(maxWidth: .infinity)"));
-    assert!(home.contains(".frame(maxHeight: .infinity)"));
-    assert!(home.contains(".frame(maxWidth: .infinity, maxHeight: .infinity)"));
-    assert!(home.contains(".frame(minWidth: 120, maxWidth: 120, maxHeight: .infinity)"));
-    assert!(home.contains(".frame(maxWidth: .infinity, minHeight: 80, maxHeight: 80)"));
+    assert!(home.contains(".frame(maxWidth: .infinity, alignment: .leading)"));
+    assert!(home.contains(".frame(maxHeight: .infinity, alignment: .leading)"));
+    assert!(home.contains(
+        ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)"
+    ));
+    assert!(home.contains(
+        ".frame(minWidth: 120, maxWidth: 120, maxHeight: .infinity, alignment: .leading)"
+    ));
+    assert!(home.contains(
+        ".frame(maxWidth: .infinity, minHeight: 80, maxHeight: 80, alignment: .leading)"
+    ));
     assert!(!home.contains("width: :fill"));
     assert!(!home.contains("height: :fill"));
 
@@ -1189,4 +1197,100 @@ fn compile_swiftui_declarative_animation_triggers_and_typecheck() {
     assert!(home.contains(".onSubmit {"), "trigger-only text field should wire onSubmit:\n{home}");
 
     swiftc_typecheck_bundle(&bundle.files, "animate_triggers");
+}
+
+#[test]
+fn compiles_component_states_on_same_button_in_swiftui() {
+    let source = r##"
+(app StateToggleSwift
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#E2E8F0" :dark "#1E293B")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (radius :md 14))
+  (screen Home
+    (state active :bool false)
+    (action toggle []
+      (set! active (not active)))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (button :id "toggle_btn" :label "Off" :bg :color/surface :color :color/text
+                :radius :radius/md :on-tap (call toggle)
+          (when :on active
+            :label "On"
+            :bg :color/primary
+            :color :color/on-accent))))))
+"##;
+    let app = parse_app(source).expect("parse swift component state app");
+    let bundle = compile_swiftui(&app).expect("compile swift component state app");
+    let home = &bundle.files["HomeView.swift"];
+    assert!(home.contains("if active {"));
+    assert!(home.contains("\"On\""));
+    assert!(home.contains("\"Off\""));
+    swiftc_typecheck_bundle(&bundle.files, "component_states");
+}
+
+#[test]
+fn compile_swiftui_emits_percent_size_modifier_and_helper() {
+    let source = r##"
+(app PercentSwiftApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "half" :width 50% :height 25%)
+        (box :id "fixed_mixed" :width 120 :height 40%)))))
+"##;
+    let app = parse_app(source).expect("parse percent app");
+    let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
+    let home = &bundle.files["HomeView.swift"];
+    assert!(
+        home.contains(".refinelPercentSize(widthPercent: 50, heightPercent: 25, alignment: .leading)"),
+        "percent helper call missing:\n{home}"
+    );
+    assert!(
+        home.contains(".frame(width: 120, alignment: .leading)")
+            && home.contains(".refinelPercentSize(widthPercent: nil, heightPercent: 40, alignment: .leading)"),
+        "mixed fixed/percent frame missing:\n{home}"
+    );
+    assert!(!home.contains("width: 50"));
+    assert!(!home.contains("height: 25"));
+    let layout = &bundle.files["RefinelLayout.swift"];
+    assert!(layout.contains("struct RefinelPercentSizeModifier"));
+    assert!(layout.contains("struct RefinelProvideParentSizeModifier"));
+    swiftc_typecheck_bundle(&bundle.files, "percent_sizes");
+}
+
+#[test]
+fn compile_swiftui_navigation_shared_state_and_typed_params_typecheck() {
+    let source = include_str!("../../../examples/notes.rfl");
+    let app = parse_app(source).expect("parse notes.rfl");
+    let bundle = compile_swiftui(&app).expect("compile notes.rfl for swiftui");
+
+    assert!(bundle.files.contains_key("RefinelAppStore.swift"));
+    assert!(bundle.files.contains_key("HomeView.swift"));
+    assert!(bundle.files.contains_key("DetailView.swift"));
+    assert!(bundle.files.contains_key("SettingsView.swift"));
+    assert!(bundle.files.contains_key("NotesApp.swift"));
+
+    let store = &bundle.files["RefinelAppStore.swift"];
+    assert!(store.contains("case detail(noteId: Int)"));
+    assert!(store.contains("@Published public var notes: [Note]"));
+    assert!(store.contains("public func navigate(_ route: RefinelRoute)"));
+    assert!(store.contains("public func replace(_ route: RefinelRoute)"));
+    assert!(store.contains("public func back()"));
+    assert!(store.contains("public func goHome()"));
+    assert!(store.contains("public func openSettings()"));
+
+    let detail = &bundle.files["DetailView.swift"];
+    assert!(detail.contains("public init(store: RefinelAppStore, noteId: Int)"));
+    assert!(detail.contains("refinelStore.back()"));
+    assert!(detail.contains("refinelStore.goHome()"));
+
+    let settings = &bundle.files["SettingsView.swift"];
+    assert!(settings.contains("$refinelStore.authorName"));
+    assert!(settings.contains("refinelStore.goHome()"));
+
+    swiftc_typecheck_bundle(&bundle.files, "notes_navigation_shared_state");
 }

@@ -711,39 +711,22 @@ fn shared_json_protocol_wire_format_matches_contract() {
 
 #[test]
 fn target_id_parsing_formatting_and_enumeration() {
-    assert_eq!(TargetId::all().len(), 5);
-    assert_eq!(
-        TargetId::all(),
-        &[
-            TargetId::SwiftUi,
-            TargetId::Web,
-            TargetId::Compose,
-            TargetId::WinUi3,
-            TargetId::Gtk4,
-        ]
-    );
+    assert_eq!(TargetId::all().len(), 2);
+    assert_eq!(TargetId::all(), &[TargetId::SwiftUi, TargetId::Compose]);
 
     assert_eq!(TargetId::parse("swiftui"), Some(TargetId::SwiftUi));
     assert_eq!(TargetId::parse("SwiftUI"), Some(TargetId::SwiftUi));
-    assert_eq!(TargetId::parse("web"), Some(TargetId::Web));
-    assert_eq!(TargetId::parse(" web "), Some(TargetId::Web));
     assert_eq!(TargetId::parse("compose"), Some(TargetId::Compose));
     assert_eq!(TargetId::parse("jetpack-compose"), Some(TargetId::Compose));
     assert_eq!(TargetId::parse("jetpack_compose"), Some(TargetId::Compose));
-    assert_eq!(TargetId::parse("winui3"), Some(TargetId::WinUi3));
-    assert_eq!(TargetId::parse("winui"), Some(TargetId::WinUi3));
-    assert_eq!(TargetId::parse("winui-3"), Some(TargetId::WinUi3));
-    assert_eq!(TargetId::parse("gtk4"), Some(TargetId::Gtk4));
-    assert_eq!(TargetId::parse("gtk"), Some(TargetId::Gtk4));
-    assert_eq!(TargetId::parse("gtk-4"), Some(TargetId::Gtk4));
+    assert_eq!(TargetId::parse("web"), None);
+    assert_eq!(TargetId::parse("winui3"), None);
+    assert_eq!(TargetId::parse("gtk4"), None);
     assert_eq!(TargetId::parse("flutter"), None);
     assert_eq!(TargetId::parse(""), None);
 
     assert_eq!(TargetId::SwiftUi.as_str(), "swiftui");
-    assert_eq!(TargetId::Web.as_str(), "web");
     assert_eq!(TargetId::Compose.as_str(), "compose");
-    assert_eq!(TargetId::WinUi3.as_str(), "winui3");
-    assert_eq!(TargetId::Gtk4.as_str(), "gtk4");
 
     for &target in TargetId::all() {
         assert_eq!(TargetId::parse(target.as_str()), Some(target));
@@ -783,35 +766,40 @@ fn compiler_registry_registers_and_dispatches_targets() {
     assert!(registry.supported_targets().is_empty());
 
     registry.register(StubCompiler {
-        target: TargetId::Web,
-        file_name: "index.html",
-    });
-    registry.register(StubCompiler {
         target: TargetId::Compose,
         file_name: "HomeScreen.kt",
     });
 
-    assert_eq!(
-        registry.supported_targets(),
-        vec!["compose".to_string(), "web".to_string()]
-    );
-
-    let web_bundle = registry.compile(TargetId::Web, &app).unwrap();
-    assert_eq!(web_bundle.target, "web");
-    assert_eq!(
-        web_bundle.files.get("index.html").map(String::as_str),
-        Some("app=CounterApp")
-    );
-    assert_eq!(web_bundle.permissions, vec!["clipboard/copy".to_string()]);
+    assert_eq!(registry.supported_targets(), vec!["compose".to_string()]);
 
     // Alias lookup via compile_by_name
     let compose_bundle = registry.compile_by_name("jetpack-compose", &app).unwrap();
     assert_eq!(compose_bundle.target, "compose");
-    assert!(compose_bundle.files.contains_key("HomeScreen.kt"));
+    assert_eq!(
+        compose_bundle.files.get("HomeScreen.kt").map(String::as_str),
+        Some("app=CounterApp")
+    );
+    assert_eq!(
+        compose_bundle.permissions,
+        vec!["clipboard/copy".to_string()]
+    );
 
     // Known TargetId that is not registered -> UnsupportedTarget
-    let unregistered = registry.compile(TargetId::Gtk4, &app).unwrap_err();
-    assert!(matches!(unregistered, CompileError::UnsupportedTarget(ref t) if t == "gtk4"));
+    let unregistered = registry.compile(TargetId::SwiftUi, &app).unwrap_err();
+    assert!(matches!(unregistered, CompileError::UnsupportedTarget(ref t) if t == "swiftui"));
+
+    // Register SwiftUi and compile directly
+    registry.register(StubCompiler {
+        target: TargetId::SwiftUi,
+        file_name: "HomeView.swift",
+    });
+    assert_eq!(
+        registry.supported_targets(),
+        vec!["compose".to_string(), "swiftui".to_string()]
+    );
+    let swift_bundle = registry.compile(TargetId::SwiftUi, &app).unwrap();
+    assert_eq!(swift_bundle.target, "swiftui");
+    assert!(swift_bundle.files.contains_key("HomeView.swift"));
 
     // Completely unknown target name -> UnsupportedTarget
     let unknown = registry.compile_by_name("flutter", &app).unwrap_err();
@@ -834,24 +822,12 @@ fn verify_for_target_enforces_capability_support_matrix() {
 
     for &target in TargetId::all() {
         assert!(capability_supported_on("clipboard/copy", target));
-        assert!(!capability_supported_on("foo/bar", target));
-    }
-    assert!(!capability_supported_on("haptics/impact", TargetId::Web));
-    assert!(!capability_supported_on(
-        "biometrics/authenticate",
-        TargetId::Web
-    ));
-    for target in [
-        TargetId::SwiftUi,
-        TargetId::Compose,
-        TargetId::WinUi3,
-        TargetId::Gtk4,
-    ] {
         assert!(capability_supported_on("haptics/impact", target));
         assert!(capability_supported_on("biometrics/authenticate", target));
+        assert!(!capability_supported_on("foo/bar", target));
     }
 
-    // 1. clipboard/copy passes on Web, SwiftUi, and all other targets
+    // 1. clipboard/copy passes on all targets
     for &target in TargetId::all() {
         let rep = verify_source_for_target(COUNTER_RFL, Some(target));
         assert!(
@@ -861,7 +837,7 @@ fn verify_for_target_enforces_capability_support_matrix() {
         );
     }
 
-    // 2. haptics/impact passes on native targets, fails with E014 on Web
+    // 2. haptics/impact passes on all native targets
     let haptics_app = r#"
 (app HapticsApp
   (capabilities
@@ -873,12 +849,7 @@ fn verify_for_target_enforces_capability_support_matrix() {
       (button :id "btn" :label "Buzz" :on-tap (call buzz)))))
 "#;
     assert!(verify_source(haptics_app).valid);
-    for target in [
-        TargetId::SwiftUi,
-        TargetId::Compose,
-        TargetId::WinUi3,
-        TargetId::Gtk4,
-    ] {
+    for &target in TargetId::all() {
         let rep = verify_source_for_target(haptics_app, Some(target));
         assert!(
             rep.valid,
@@ -886,31 +857,8 @@ fn verify_for_target_enforces_capability_support_matrix() {
             target, rep.diagnostics
         );
     }
-    let haptics_web = verify_source_for_target(haptics_app, Some(TargetId::Web));
-    assert!(!haptics_web.valid);
-    let e014_diags: Vec<_> = haptics_web
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error && d.code == "E014")
-        .collect();
-    assert!(
-        e014_diags.len() >= 2,
-        "expected E014 on both (use ...) and call site, got: {:?}",
-        haptics_web.diagnostics
-    );
-    assert!(
-        e014_diags
-            .iter()
-            .all(|d| { d.message.contains("haptics/impact") && d.message.contains("web") })
-    );
 
-    // StubCompiler using verify_app_for_target("", app, Some(Web)) rejects haptics/impact
-    let haptics_ast = parse_app(haptics_app).unwrap();
-    let app_web_rep = verify_app_for_target("", &haptics_ast, Some(TargetId::Web));
-    assert!(!app_web_rep.valid);
-    assert!(app_web_rep.diagnostics.iter().any(|d| d.code == "E014"));
-
-    // 3. biometrics/authenticate passes on SwiftUi/native, fails with E014 on Web
+    // 3. biometrics/authenticate passes on all native targets
     let bio_app = r#"
 (app BioApp
   (capabilities
@@ -925,12 +873,9 @@ fn verify_for_target_enforces_capability_support_matrix() {
         (button :id "btn" :label "Unlock" :on-tap (call unlock))))))
 "#;
     assert!(verify_source(bio_app).valid);
-    assert!(verify_source_for_target(bio_app, Some(TargetId::SwiftUi)).valid);
-    let bio_web = verify_source_for_target(bio_app, Some(TargetId::Web));
-    assert!(!bio_web.valid);
-    assert!(bio_web.diagnostics.iter().any(|d| d.code == "E014"
-        && d.message.contains("biometrics/authenticate")
-        && d.message.contains("web")));
+    for &target in TargetId::all() {
+        assert!(verify_source_for_target(bio_app, Some(target)).valid);
+    }
 
     // 4. Unknown capability foo/bar still fails with unknown_capability
     let unknown_cap_app = r#"
@@ -943,36 +888,32 @@ fn verify_for_target_enforces_capability_support_matrix() {
     (view
       (button :id "btn" :label "Run" :on-tap (call run)))))
 "#;
-    let unknown_web = verify_source_for_target(unknown_cap_app, Some(TargetId::Web));
-    assert!(!unknown_web.valid);
+    let unknown_swift = verify_source_for_target(unknown_cap_app, Some(TargetId::SwiftUi));
+    assert!(!unknown_swift.valid);
     assert!(
-        unknown_web
+        unknown_swift
             .diagnostics
             .iter()
             .any(|d| d.code == "unknown_capability")
     );
     assert!(
-        !unknown_web.diagnostics.iter().any(|d| d.code == "E014"),
+        !unknown_swift.diagnostics.iter().any(|d| d.code == "E014"),
         "unknown capability should not emit E014"
     );
 
     for &target in TargetId::all() {
-        let expected = target != TargetId::Gtk4;
-        assert_eq!(
+        assert!(
             capability_supported_on("http/get", target),
-            expected,
             "http/get support for {}",
             target.as_str()
         );
-        assert_eq!(
+        assert!(
             capability_supported_on("http/post", target),
-            expected,
             "http/post support for {}",
             target.as_str()
         );
-        assert_eq!(
+        assert!(
             capability_supported_on("http/post-json", target),
-            expected,
             "http/post-json support for {}",
             target.as_str()
         );
@@ -1052,12 +993,7 @@ fn http_capabilities_support_builtin_response_types() {
         report.diagnostics
     );
 
-    for target in [
-        TargetId::SwiftUi,
-        TargetId::Web,
-        TargetId::Compose,
-        TargetId::WinUi3,
-    ] {
+    for &target in TargetId::all() {
         let target_report = verify_source_for_target(source, Some(target));
         assert!(
             target_report.valid,
@@ -1066,14 +1002,6 @@ fn http_capabilities_support_builtin_response_types() {
             target_report.diagnostics
         );
     }
-    let gtk4_report = verify_source_for_target(source, Some(TargetId::Gtk4));
-    assert!(!gtk4_report.valid);
-    assert!(
-        gtk4_report
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E014" && d.message.contains("http/get"))
-    );
 
     let bad_arity = r#"
 (app NetApp
@@ -1909,6 +1837,30 @@ fn rewrite_set_icon_and_toggle_stack_axis() {
 }
 
 #[test]
+fn align_anchor_defaults_to_leading_and_accepts_aliases() {
+    use refinel_core::{AlignAnchor, AxisAlign};
+
+    assert_eq!(AlignAnchor::from_keyword(None), AlignAnchor::LEADING);
+    assert_eq!(
+        AlignAnchor::LEADING,
+        AlignAnchor::new(AxisAlign::Start, AxisAlign::Center)
+    );
+    assert_eq!(AlignAnchor::from_keyword(Some("left")), AlignAnchor::LEADING);
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("right")),
+        AlignAnchor::new(AxisAlign::End, AxisAlign::Center)
+    );
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("right-bottom")),
+        AlignAnchor::new(AxisAlign::End, AxisAlign::End)
+    );
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("center")),
+        AlignAnchor::CENTER
+    );
+}
+
+#[test]
 fn verify_stacks_accept_two_dimensional_align_keywords() {
     let valid = r#"
 (app AlignApp
@@ -1918,7 +1870,13 @@ fn verify_stacks_accept_two_dimensional_align_keywords() {
         (hstack :id "row" :width :fill :align :leading
           (text :id "a" :value "A"))
         (vstack :id "panel" :height 120 :align :bottom-trailing
-          (text :id "b" :value "B"))))))
+          (text :id "b" :value "B"))
+        (vstack :id "left_alias" :align :left
+          (text :id "c" :value "C"))
+        (vstack :id "right_alias" :align :right
+          (text :id "d" :value "D"))
+        (vstack :id "corner_alias" :align :right-bottom
+          (text :id "e" :value "E"))))))
 "#;
     assert!(verify_source(valid).valid);
 
@@ -4535,6 +4493,7 @@ mod structured_editing_tests {
             id: Some(id.to_string()),
             kind: "text".to_string(),
             props: BTreeMap::from([("value".to_string(), prop_str(value))]),
+            states: Vec::new(),
             condition: None,
             for_loop: None,
             children: Vec::new(),
@@ -4596,6 +4555,7 @@ mod structured_editing_tests {
                     },
                 ),
             ]),
+            states: Vec::new(),
             condition: None,
             for_loop: None,
             children: Vec::new(),
@@ -4619,6 +4579,7 @@ mod structured_editing_tests {
                 name: "extra_btn".to_string(),
                 screen_name: None,
                 category: None,
+                shared: false,
             }],
         )
         .expect("remove node");
@@ -4653,6 +4614,7 @@ mod structured_editing_tests {
                     },
                 ),
             ]),
+            states: Vec::new(),
             condition: None,
             for_loop: None,
             children: Vec::new(),
@@ -4708,6 +4670,7 @@ mod structured_editing_tests {
             id: Some("rows".to_string()),
             kind: "for".to_string(),
             props: BTreeMap::new(),
+            states: Vec::new(),
             condition: None,
             for_loop: Some(ForSpec {
                 item: "row".to_string(),
@@ -4800,12 +4763,14 @@ mod structured_editing_tests {
                     name: "accent".to_string(),
                     screen_name: None,
                     category: Some(TokenCategory::Color),
+                    shared: false,
                 },
                 RewriteOp::Remove {
                     target: refinel_core::RemoveTarget::Token,
                     name: "xl".to_string(),
                     screen_name: None,
                     category: Some(TokenCategory::Space),
+                    shared: false,
                 },
             ],
         )
@@ -4861,6 +4826,7 @@ mod structured_editing_tests {
                 name: "label".to_string(),
                 screen_name: None,
                 category: None,
+                shared: false,
             }],
         )
         .expect("remove style");
@@ -4923,6 +4889,7 @@ mod structured_editing_tests {
                 RewriteOp::Upsert {
                     spec: refinel_core::UpsertTarget::State {
                         screen_name: Some("Home".to_string()),
+                        shared: false,
                         state: StateSpec {
                             name: "total".to_string(),
                             ty: TypeSpec::Int,
@@ -4933,6 +4900,7 @@ mod structured_editing_tests {
                 RewriteOp::Upsert {
                     spec: refinel_core::UpsertTarget::Action {
                         screen_name: Some("Home".to_string()),
+                        shared: false,
                         action: ActionSpec {
                             name: "set-total".to_string(),
                             params: vec![ParamSpec {
@@ -5009,36 +4977,42 @@ mod structured_editing_tests {
                     name: "set-total".to_string(),
                     screen_name: Some("Home".to_string()),
                     category: None,
+                    shared: false,
                 },
                 RewriteOp::Remove {
                     target: refinel_core::RemoveTarget::State,
                     name: "total".to_string(),
                     screen_name: Some("Home".to_string()),
                     category: None,
+                    shared: false,
                 },
                 RewriteOp::Remove {
                     target: refinel_core::RemoveTarget::Function,
                     name: "local-inc".to_string(),
                     screen_name: Some("Home".to_string()),
                     category: None,
+                    shared: false,
                 },
                 RewriteOp::Remove {
                     target: refinel_core::RemoveTarget::Function,
                     name: "double".to_string(),
                     screen_name: None,
                     category: None,
+                    shared: false,
                 },
                 RewriteOp::Remove {
                     target: refinel_core::RemoveTarget::Record,
                     name: "Point".to_string(),
                     screen_name: None,
                     category: None,
+                    shared: false,
                 },
                 RewriteOp::Remove {
                     target: refinel_core::RemoveTarget::Enum,
                     name: "Mode".to_string(),
                     screen_name: None,
                     category: None,
+                    shared: false,
                 },
             ],
         )
@@ -5052,6 +5026,7 @@ mod structured_editing_tests {
         // New screen creation and removal.
         let second_screen = ScreenSpec {
             name: "Second".to_string(),
+            params: Vec::new(),
             states: vec![StateSpec {
                 name: "flag".to_string(),
                 ty: TypeSpec::Bool,
@@ -5059,10 +5034,12 @@ mod structured_editing_tests {
             }],
             functions: Vec::new(),
             actions: Vec::new(),
+            ticks: Vec::new(),
             view: NodeSpec {
                 id: Some("second_root".to_string()),
                 kind: "vstack".to_string(),
                 props: BTreeMap::new(),
+                states: Vec::new(),
                 condition: None,
                 for_loop: None,
                 children: vec![simple_text("second_title", "Second")],
@@ -5086,6 +5063,7 @@ mod structured_editing_tests {
                 name: "Second".to_string(),
                 screen_name: None,
                 category: None,
+                shared: false,
             }],
         )
         .expect("remove screen");
@@ -5419,6 +5397,134 @@ fn on_tick_verify_rejects_invalid_declarations() {
         "got: {:?}",
         report.diagnostics
     );
+
+    let both_modes = r#"
+(app BadTickBoth
+  (screen Home
+    (action step [] (do))
+    (on-tick :every 16 :once 100 (call step))
+    (view (box :id "root"))))
+"#;
+    assert!(parse_app(both_modes).is_err());
+
+    let no_mode = r#"
+(app BadTickNone
+  (screen Home
+    (action step [] (do))
+    (on-tick :when true (call step))
+    (view (box :id "root"))))
+"#;
+    assert!(parse_app(no_mode).is_err());
+
+    let bad_once_interval = r#"
+(app BadOnceInterval
+  (screen Home
+    (action step [] (do))
+    (on-tick :once 0 (call step))
+    (view (box :id "root"))))
+"#;
+    let report = verify_source(bad_once_interval);
+    assert!(
+        report.diagnostics.iter().any(|d| d.code == "invalid_tick_interval"),
+        "got: {:?}",
+        report.diagnostics
+    );
+}
+
+#[tokio::test]
+async fn on_tick_once_fires_once_cancels_and_restarts_on_key_change() {
+    let source = r#"
+(app OnceTickApp
+  (screen Home
+    (state visible :bool false)
+    (state seq :int 0)
+    (state fired-count :int 0)
+    (state always-seq :int 1)
+    (state always-count :int 0)
+
+    (action show []
+      (do
+        (set! visible true)
+        (set! seq (+ seq 1))))
+
+    (action dismiss []
+      (set! visible false))
+
+    (action hide-by-timer []
+      (do
+        (set! visible false)
+        (set! fired-count (+ fired-count 1))))
+
+    (action bump-always []
+      (set! always-seq (+ always-seq 1)))
+
+    (action on-always-done []
+      (set! always-count (+ always-count 1)))
+
+    (on-tick :once 300 :when visible :key seq (call hide-by-timer))
+    (on-tick :once 100 :key always-seq (call on-always-done))
+
+    (view
+      (box :id "root"
+        (text :id "status" :value (str fired-count ":" always-count))))))
+"#;
+
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+    let app = parse_app(source).expect("parse OnceTickApp");
+    let mut runtime = Runtime::new(app).expect("init runtime");
+    let host = MockCapabilityHost::new();
+
+    // Unconditional :once fires once after 100ms, then becomes idle.
+    assert!(runtime.has_active_ticks());
+    assert!(runtime.advance_ticks(50.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(0)));
+
+    runtime.advance_ticks(50.0, &host).await.unwrap().expect("always once fires");
+    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(1)));
+    assert!(!runtime.has_active_ticks());
+
+    // Extra time does not re-fire :once.
+    assert!(runtime.advance_ticks(500.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(1)));
+
+    // Changing :key while :when is still true re-arms :once.
+    runtime.dispatch_action("bump-always", &[], &host).await.unwrap();
+    assert!(runtime.has_active_ticks());
+    runtime.advance_ticks(100.0, &host).await.unwrap().expect("always once re-fires on key");
+    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(2)));
+    assert!(!runtime.has_active_ticks());
+
+    // Show notice (visible=true, seq=1), wait 200ms, then tap again (seq=2) to extend countdown.
+    runtime.dispatch_action("show", &[], &host).await.unwrap();
+    assert!(runtime.has_active_ticks());
+    assert!(runtime.advance_ticks(200.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("visible"), Some(&RuntimeValue::Bool(true)));
+
+    // Repeated tap bumps :key while visible stays true -> countdown resets to 0.
+    runtime.dispatch_action("show", &[], &host).await.unwrap();
+    assert!(runtime.advance_ticks(200.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("visible"), Some(&RuntimeValue::Bool(true)));
+    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(0)));
+
+    // Remaining 100ms completes the 300ms window and fires exactly once.
+    runtime.advance_ticks(100.0, &host).await.unwrap().expect("hide fires");
+    assert_eq!(runtime.state().get("visible"), Some(&RuntimeValue::Bool(false)));
+    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(1)));
+    assert!(!runtime.has_active_ticks());
+
+    // Manual dismiss cancels pending :once timer; showing again restarts from 0.
+    runtime.dispatch_action("show", &[], &host).await.unwrap();
+    assert!(runtime.advance_ticks(250.0, &host).await.unwrap().is_none());
+    runtime.dispatch_action("dismiss", &[], &host).await.unwrap();
+    assert!(!runtime.has_active_ticks());
+    assert!(runtime.advance_ticks(200.0, &host).await.unwrap().is_none());
+    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(1)));
+
+    runtime.dispatch_action("show", &[], &host).await.unwrap();
+    assert!(runtime.advance_ticks(250.0, &host).await.unwrap().is_none());
+    runtime.advance_ticks(50.0, &host).await.unwrap().expect("fires after full 300ms");
+    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(2)));
 }
 
 #[tokio::test]
@@ -5905,6 +6011,496 @@ fn rename_screen_preserves_body_and_validates_identifier() {
 }
 
 #[test]
+fn rename_and_safe_remove_tokens_update_styles_and_nodes() {
+    let source = r##"(app Tokens
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#111111")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (space :sm 8)
+    (space :md 16)
+    (radius :md 12))
+  (styles
+    (style :card :padding :space/sm :bg :color/bg :radius :radius/md))
+  (screen Home
+    (view
+      (vstack :id "root" :gap :space/md :bg :color/bg
+        (box :id "panel" :style :style/card :padding :space/sm :radius :radius/md
+          (text :id "title" :value "Hi" :color :color/primary))))))
+"##;
+
+    // Rename color, space, and radius tokens; all node and style references follow.
+    let (renamed, app) = apply_and_verify(
+        source,
+        &[
+            RewriteOp::Rename {
+                target: refinel_core::RenameTarget::Token,
+                from: Some("primary".to_string()),
+                to: "accent".to_string(),
+                screen_name: None,
+                category: Some(TokenCategory::Color),
+            },
+            RewriteOp::Rename {
+                target: refinel_core::RenameTarget::Token,
+                from: Some("sm".to_string()),
+                to: "compact".to_string(),
+                screen_name: None,
+                category: Some(TokenCategory::Space),
+            },
+            RewriteOp::Rename {
+                target: refinel_core::RenameTarget::Token,
+                from: Some("md".to_string()),
+                to: "medium".to_string(),
+                screen_name: None,
+                category: Some(TokenCategory::Radius),
+            },
+        ],
+    )
+    .expect("rename tokens");
+
+    assert!(app.tokens.find_color("accent").is_some());
+    assert!(app.tokens.find_color("primary").is_none());
+    assert!(app.tokens.find_space("compact").is_some());
+    assert!(app.tokens.find_space("sm").is_none());
+    assert!(app.tokens.find_radius("medium").is_some());
+    assert!(app.tokens.find_radius("md").is_none());
+    assert!(renamed.contains(":color/accent"));
+    assert!(renamed.contains(":space/compact"));
+    assert!(renamed.contains(":radius/medium"));
+    assert!(!renamed.contains(":color/primary"));
+    assert!(!renamed.contains(":space/sm"));
+    assert!(!renamed.contains(":radius/md"));
+
+    // Duplicate rename must fail cleanly.
+    let dup_err = apply_rewrites(
+        &renamed,
+        &[RewriteOp::Rename {
+            target: refinel_core::RenameTarget::Token,
+            from: Some("compact".to_string()),
+            to: "md".to_string(),
+            screen_name: None,
+            category: Some(TokenCategory::Space),
+        }],
+    );
+    assert!(dup_err.is_err());
+
+    // Removing referenced tokens detaches their values to literals so verification still passes.
+    let (removed, app_after) = apply_and_verify(
+        &renamed,
+        &[
+            RewriteOp::Remove {
+                target: refinel_core::RemoveTarget::Token,
+                name: "accent".to_string(),
+                screen_name: None,
+                category: Some(TokenCategory::Color),
+                shared: false,
+            },
+            RewriteOp::Remove {
+                target: refinel_core::RemoveTarget::Token,
+                name: "compact".to_string(),
+                screen_name: None,
+                category: Some(TokenCategory::Space),
+                shared: false,
+            },
+            RewriteOp::Remove {
+                target: refinel_core::RemoveTarget::Token,
+                name: "medium".to_string(),
+                screen_name: None,
+                category: Some(TokenCategory::Radius),
+                shared: false,
+            },
+        ],
+    )
+    .expect("remove referenced tokens cleanly");
+
+    assert!(app_after.tokens.find_color("accent").is_none());
+    assert!(app_after.tokens.find_space("compact").is_none());
+    assert!(app_after.tokens.find_radius("medium").is_none());
+    assert!(removed.contains(":color \"#2563EB\""));
+    assert!(removed.contains(":padding 8"));
+    assert!(removed.contains(":radius 12"));
+}
+
+#[tokio::test]
+async fn component_states_parse_verify_runtime_rewrite_and_lower() {
+    let source = r##"
+(app ToggleApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#E2E8F0" :dark "#1E293B")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (space :md 16)
+    (radius :md 12))
+
+  (styles
+    (style :pill-on :bg :color/primary :color :color/on-accent))
+
+  (screen Home
+    (state active :bool false)
+    (action toggle []
+      (set! active (not active)))
+    (view
+      (vstack :id "root" :gap :space/md :padding :space/md :bg :color/bg
+        (button :id "toggle_btn" :label "Off" :bg :color/surface :color :color/text
+                :radius :radius/md :padding :space/md :on-tap (call toggle)
+          (when :on active
+            :label "On"
+            :style :style/pill-on))))))
+"##;
+
+    let report = verify_source(source);
+    assert!(report.valid, "valid component state app: {:?}", report.diagnostics);
+
+    let app = parse_app(source).expect("parse toggle app");
+    let mut rt = Runtime::new(app.clone()).expect("init runtime");
+    let host = MockCapabilityHost::new();
+
+    // Initially inactive: base props apply, state :on is inactive
+    let snap = rt.snapshot();
+    let btn = snap.tree.find_by_id("toggle_btn").expect("toggle_btn");
+    assert_eq!(btn.states.len(), 1);
+    assert_eq!(btn.states[0].name, "on");
+    assert!(!btn.states[0].active);
+    assert_eq!(
+        btn.props.iter().find(|p| p.name == "label").map(|p| &p.value),
+        Some(&ResolvedPropValue::String {
+            value: "Off".to_string()
+        })
+    );
+    assert_eq!(
+        btn.props.iter().find(|p| p.name == "bg").map(|p| &p.value),
+        Some(&ResolvedPropValue::Color {
+            light: "#E2E8F0".to_string(),
+            dark: "#1E293B".to_string()
+        })
+    );
+    assert!(!btn.base_props.is_empty());
+
+    // Toggle to active: same component updates label, bg, color while keeping base radius/padding
+    let diff = rt.dispatch_action("toggle", &[], &host).await.expect("toggle");
+    assert!(diff.full_tree.is_none(), "state change patches in place");
+    assert_eq!(diff.node_patches.len(), 1);
+    let btn_on = rt.snapshot().tree.find_by_id("toggle_btn").expect("toggle_btn").clone();
+    assert!(btn_on.states[0].active);
+    assert_eq!(
+        btn_on.props.iter().find(|p| p.name == "label").map(|p| &p.value),
+        Some(&ResolvedPropValue::String {
+            value: "On".to_string()
+        })
+    );
+    assert_eq!(
+        btn_on.props.iter().find(|p| p.name == "bg").map(|p| &p.value),
+        Some(&ResolvedPropValue::Color {
+            light: "#2563EB".to_string(),
+            dark: "#60A5FA".to_string()
+        })
+    );
+    assert_eq!(
+        btn_on.props.iter().find(|p| p.name == "radius").map(|p| &p.value),
+        Some(&ResolvedPropValue::Number { value: 12.0 })
+    );
+
+    // Editing a base property updates BOTH base and active state automatically
+    let (updated_base, updated_app) = apply_and_verify(
+        source,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "toggle_btn".to_string(),
+            prop: "radius".to_string(),
+            value: LiteralValue::Int(24),
+        }],
+    )
+    .expect("edit base radius");
+    let mut rt2 = Runtime::new(updated_app).expect("runtime 2");
+    rt2.dispatch_action("toggle", &[], &host).await.expect("toggle 2");
+    assert_eq!(
+        rt2.snapshot()
+            .tree
+            .find_by_id("toggle_btn")
+            .unwrap()
+            .props
+            .iter()
+            .find(|p| p.name == "radius")
+            .map(|p| &p.value),
+        Some(&ResolvedPropValue::Number { value: 24.0 })
+    );
+
+    // State rewrite ops: set prop, remove prop, upsert new state, update condition, remove state
+    let (with_state_edit, _) = apply_and_verify(
+        &updated_base,
+        &[
+            RewriteOp::SetNodeStatePropLiteral {
+                node_id: "toggle_btn".to_string(),
+                state_name: "on".to_string(),
+                prop: "label".to_string(),
+                value: LiteralValue::Str("Active".to_string()),
+            },
+            RewriteOp::SetNodeStatePropToken {
+                node_id: "toggle_btn".to_string(),
+                state_name: "on".to_string(),
+                prop: "bg".to_string(),
+                token_ref: ":color/primary".to_string(),
+            },
+            RewriteOp::UpsertNodeState {
+                node_id: "toggle_btn".to_string(),
+                state: refinel_core::NodeStateSpec {
+                    name: "off".to_string(),
+                    when: refinel_core::document::ExprSpec::Unary {
+                        op: "not".to_string(),
+                        expr: Box::new(refinel_core::document::ExprSpec::Var("active".to_string())),
+                    },
+                    props: std::collections::BTreeMap::from([(
+                        "label".to_string(),
+                        refinel_core::document::PropValueSpec::Literal(LiteralValue::Str(
+                            "Inactive".to_string(),
+                        )),
+                    )]),
+                },
+            },
+        ],
+    )
+    .expect("apply state rewrite ops");
+    assert!(with_state_edit.contains(":label \"Active\""));
+    assert!(with_state_edit.contains("(when :off (not active) :label \"Inactive\")"));
+
+    // Document JSON round-trip preserves states
+    let doc = refinel_core::document::DocumentSpec::from_app(&parse_app(&with_state_edit).unwrap());
+    let rendered = refinel_core::printer::render_screen_document(&doc.screens[0]).unwrap();
+    assert!(rendered.contains("(when :on active"));
+    assert!(rendered.contains("(when :off (not active)"));
+
+    // Lowering for AOT compilation prunes contradictory (:on active / :off (not active)) into 1 If (2 leaves, not 4)
+    let prepared = parse_app(&with_state_edit).unwrap().prepare_for_compile();
+    let root = &prepared.screens[0].view;
+    assert_eq!(root.children.len(), 1);
+    let lowered_if = &root.children[0];
+    assert_eq!(lowered_if.kind, refinel_core::ast::ViewKind::If);
+    assert_eq!(lowered_if.children[0].kind, refinel_core::ast::ViewKind::Button);
+    assert_eq!(lowered_if.children[1].kind, refinel_core::ast::ViewKind::Button);
+
+    // Removing a state prop & removing a state work cleanly
+    let (after_remove, _) = apply_and_verify(
+        &with_state_edit,
+        &[
+            RewriteOp::RemoveNodeStateProp {
+                node_id: "toggle_btn".to_string(),
+                state_name: "on".to_string(),
+                prop: "bg".to_string(),
+            },
+            RewriteOp::RemoveNodeState {
+                node_id: "toggle_btn".to_string(),
+                state_name: "off".to_string(),
+            },
+        ],
+    )
+    .expect("remove state prop and state");
+    assert!(!after_remove.contains("(when :off"));
+
+    // Verification catches invalid state conditions and duplicate state names
+    let bad_cond = source.replace("(when :on active", "(when :on 42");
+    assert!(
+        verify_source(&bad_cond)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "type_mismatch")
+    );
+    let dup_state = source.replace(
+        ":style :style/pill-on)",
+        ":style :style/pill-on) (when :on active :label \"Dup\")",
+    );
+    assert!(
+        verify_source(&dup_state)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "duplicate_view_state")
+    );
+}
+
+#[test]
+fn percentage_size_props_parse_verify_render_rewrite_and_resolve() {
+    use refinel_core::ast::PropEntry;
+    use refinel_core::document::{DocumentSpec, PropValueSpec};
+    use refinel_core::printer::render_prop_value;
+
+    let source = r##"(app PercentSizeApp
+  (styles
+    (style :half :width 50% :height 25%))
+  (screen Home
+    (view
+      (vstack :id "root" :width 100% :height 100%
+        (box :id "half" :style :style/half :width 50%)
+        (box :id "tall" :height 33.5%)))))
+"##;
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+    let app = parse_app(source).expect("parse percent app");
+    let half = app.screens[0].view.find_by_id("half").expect("half node");
+    assert_eq!(half.prop("width").and_then(PropEntry::percent), Some(50.0));
+    let tall = app.screens[0].view.find_by_id("tall").expect("tall node");
+    assert_eq!(tall.prop("height").and_then(PropEntry::percent), Some(33.5));
+
+    // Runtime resolves percentage literals to a dedicated wire value.
+    let runtime = Runtime::new(app.clone()).expect("runtime");
+    let tree = runtime.tree();
+    let tall = tree.find_by_id("tall").expect("tall");
+    assert_eq!(
+        tall.props
+            .iter()
+            .find(|p| p.name == "height")
+            .map(|p| p.value.clone()),
+        Some(ResolvedPropValue::Percent { value: 33.5 })
+    );
+
+    // Printer and structured JSON document render percentages as `NN%`.
+    let literal = PropValueSpec::Literal(LiteralValue::Percent(50.0));
+    assert_eq!(
+        render_prop_value("width", &literal).expect("render percent literal"),
+        "50%"
+    );
+    let document = DocumentSpec::from_app(&app);
+    let screen_json = serde_json::to_value(&document.screens[0]).expect("screen json");
+    assert_eq!(
+        screen_json["view"]["children"][0]["props"]["width"],
+        json!("50%")
+    );
+    assert_eq!(
+        screen_json["view"]["children"][1]["props"]["height"],
+        json!("33.5%")
+    );
+
+    // Rewrites insert and update percentage literals while preserving verification.
+    let (inserted, _) = apply_and_verify(
+        source,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "tall".to_string(),
+            prop: "width".to_string(),
+            value: LiteralValue::Percent(75.0),
+        }],
+    )
+    .expect("insert percent width");
+    assert!(inserted.contains(":width 75%"));
+    let (updated, updated_app) = apply_and_verify(
+        &inserted,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "half".to_string(),
+            prop: "width".to_string(),
+            value: LiteralValue::Percent(40.5),
+        }],
+    )
+    .expect("update percent width");
+    assert!(updated.contains(":width 40.5%"));
+    assert_eq!(
+        updated_app.screens[0]
+            .view
+            .find_by_id("half")
+            .unwrap()
+            .prop("width")
+            .and_then(PropEntry::percent),
+        Some(40.5)
+    );
+
+    // Percentages are limited to 0%..=100% and only valid for width/height.
+    for bad in ["-1%", "101%"] {
+        let bad_source = source.replace(":width 50%", &format!(":width {bad}"));
+        let report = verify_source(&bad_source);
+        assert!(
+            !report.valid,
+            "expected invalid percentage {bad} to be rejected"
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "invalid_prop_value")
+        );
+    }
+    let malformed = source.replace(":width 50%", ":width 50.5.5%");
+    assert!(
+        parse_app(&malformed).is_err(),
+        "malformed percentage should fail parsing"
+    );
+    let padding = source.replace(":width 50%", ":padding 50%");
+    assert!(
+        !verify_source(&padding).valid,
+        "percent padding must be rejected"
+    );
+    let font_size = source.replace(":height 33.5%", ":size 50%");
+    assert!(
+        !verify_source(&font_size).valid,
+        "percent size must be rejected"
+    );
+    let text_size = r##"(app PercentSizeText
+  (screen Home
+    (view
+      (vstack :id "root" (text :id "label" :value "Hi" :size 50%)))))
+"##;
+    assert!(
+        verify_source(text_size)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value"),
+        "percent text size must be rejected"
+    );
+    let bad_style = source.replace(":width 50% :height 25%", ":width 150%");
+    assert!(
+        verify_source(&bad_style)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_style_value")
+    );
+}
+
+#[test]
+fn all_examples_roundtrip_through_structured_document_and_printer() {
+    use refinel_core::document::DocumentSpec;
+    use refinel_core::printer::render_document;
+    use std::path::PathBuf;
+
+    let examples_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("examples");
+    let mut rfl_files: Vec<PathBuf> = std::fs::read_dir(&examples_dir)
+        .expect("read examples dir")
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            (path.extension().and_then(|ext| ext.to_str()) == Some("rfl")).then_some(path)
+        })
+        .collect();
+    rfl_files.sort();
+    assert!(!rfl_files.is_empty(), "expected at least one example .rfl");
+
+    for path in rfl_files {
+        let source = std::fs::read_to_string(&path).expect("read example");
+        let app = refinel_core::resolve_app_from_path(&source, &path)
+            .map(|resolved| resolved.app)
+            .unwrap_or_else(|err| panic!("failed to parse {}: {err:?}", path.display()));
+        let doc = DocumentSpec::from_app(&app);
+        let json_val = serde_json::to_value(&doc).expect("serialize DocumentSpec");
+        let decoded: DocumentSpec = serde_json::from_value(json_val)
+            .unwrap_or_else(|err| panic!("failed to decode DocumentSpec for {}: {err}", path.display()));
+        assert_eq!(decoded, doc, "JSON roundtrip mismatch for {}", path.display());
+
+        let printed = render_document(&decoded)
+            .unwrap_or_else(|err| panic!("failed to render DocumentSpec for {}: {err}", path.display()));
+        let report = verify_source(&printed);
+        assert!(
+            report.valid,
+            "rendered {} failed verification:\n{printed}\nerrors: {:?}",
+            path.display(),
+            report.diagnostics
+        );
+        let reparsed = parse_app(&printed).expect("reparse rendered example");
+        assert_eq!(
+            DocumentSpec::from_app(&reparsed),
+            doc,
+            "DocumentSpec roundtrip mismatch for {}:\n{printed}",
+            path.display()
+        );
+    }
+}
+
+#[test]
 fn rename_node_updates_animation_references_and_remove_node_clears_dangling_triggers() {
     use refinel_core::{RemoveTarget, RenameTarget};
 
@@ -5999,6 +6595,7 @@ fn rename_node_updates_animation_references_and_remove_node_clears_dangling_trig
             name: "confirm_btn".to_string(),
             screen_name: None,
             category: None,
+            shared: false,
         }],
     )
     .expect("remove node clears dangling animate-on");
@@ -6197,4 +6794,1160 @@ fn runtime_reload_with_screen_preserves_state_and_emits_name_diffs() {
     assert_eq!(diff.screen.as_deref(), Some("Overview"));
     assert_eq!(rt.active_screen(), "Overview");
     assert_eq!(rt.state().get("count"), Some(&RuntimeValue::Int(7)));
+}
+
+#[test]
+fn structured_tick_rewrites_and_invalid_prop_hints_work() {
+    use refinel_core::document::{DocumentSpec, ExprSpec, TickSpec};
+
+    let source = r##"(app GameDemo
+  (screen Home
+    (state running :bool true)
+    (state x :int 0)
+    (action step [] (set! x (+ x 1)))
+    (view
+      (zstack :id "stage" :width 320 :height 180 :clip true
+        (box :id "player" :width 24 :height 24 :offset-x x :offset-y 0)))))
+"##;
+    let (with_tick, app) = apply_and_verify(
+        source,
+        &[RewriteOp::Upsert {
+            spec: refinel_core::UpsertTarget::Tick {
+                screen_name: Some("Home".to_string()),
+                tick: TickSpec {
+                    every_ms: Some(16.0),
+                    once_ms: None,
+                    when: Some(ExprSpec::Var("running".to_string())),
+                    key: None,
+                    action: "step".to_string(),
+                    args: Vec::new(),
+                },
+            },
+        }],
+    )
+    .expect("upsert tick");
+    assert_eq!(app.screens[0].ticks.len(), 1);
+    assert_eq!(app.screens[0].ticks[0].interval_ms, 16.0);
+    assert_eq!(DocumentSpec::from_app(&app).screens[0].ticks.len(), 1);
+
+    let (updated_tick, app) = apply_and_verify(
+        &with_tick,
+        &[RewriteOp::Upsert {
+            spec: refinel_core::UpsertTarget::Tick {
+                screen_name: Some("Home".to_string()),
+                tick: TickSpec {
+                    every_ms: None,
+                    once_ms: Some(33.0),
+                    when: None,
+                    key: Some(ExprSpec::Var("x".to_string())),
+                    action: "step".to_string(),
+                    args: Vec::new(),
+                },
+            },
+        }],
+    )
+    .expect("replace existing tick");
+    assert_eq!(app.screens[0].ticks.len(), 1);
+    assert_eq!(app.screens[0].ticks[0].mode, refinel_core::TickMode::Once);
+    assert_eq!(app.screens[0].ticks[0].interval_ms, 33.0);
+    assert!(app.screens[0].ticks[0].when.is_none());
+    assert!(app.screens[0].ticks[0].key.is_some());
+
+    let (_, app) = apply_and_verify(
+        &updated_tick,
+        &[RewriteOp::Remove {
+            target: refinel_core::RemoveTarget::Tick,
+            name: "step".to_string(),
+            screen_name: Some("Home".to_string()),
+            category: None,
+            shared: false,
+        }],
+    )
+    .expect("remove tick");
+    assert!(app.screens[0].ticks.is_empty());
+
+    // Invalid animation prop error lists allowed properties and points to on-tick.
+    let bad = r##"(app BadAnim
+  (screen Home
+    (view
+      (box :id "dino" :animate-end "done"))))
+"##;
+    let report = verify_source(bad);
+    assert!(!report.valid);
+    let msg = &report.diagnostics[0].message;
+    assert!(msg.contains("on-tick"), "expected on-tick hint: {msg}");
+    assert!(msg.contains("offset-x"), "expected allowed props in error: {msg}");
+}
+
+#[test]
+fn language_schema_reference_covers_all_view_kinds_and_topics() {
+    use refinel_core::ast::ViewKind;
+    use refinel_core::schema::{
+        LANGUAGE_REFERENCE_TOPICS, language_reference_json, prompt_language_summary,
+    };
+
+    for topic in LANGUAGE_REFERENCE_TOPICS {
+        let value = language_reference_json(Some(topic))
+            .unwrap_or_else(|err| panic!("topic '{topic}' failed: {err}"));
+        assert_eq!(value["topic"], json!(topic));
+    }
+
+    let all = language_reference_json(None).expect("all reference");
+    let views = all["views"].as_array().expect("views array");
+    for kind in ViewKind::ALL {
+        assert!(
+            views.iter().any(|v| v["kind"] == json!(kind.as_str())),
+            "missing view kind '{}' in language reference",
+            kind.as_str()
+        );
+    }
+
+    let summary = prompt_language_summary();
+    assert!(summary.contains("zstack"));
+    assert!(summary.contains("ticks"));
+    assert!(summary.contains("get_language_reference"));
+
+    let std_ids = all["screen"]["component_states"]["standard_ids"]
+        .as_array()
+        .expect("standard component state ids");
+    assert!(std_ids.contains(&json!("selected")));
+    assert!(std_ids.contains(&json!("disabled")));
+    assert!(std_ids.contains(&json!("loading")));
+    assert!(std_ids.contains(&json!("completed")));
+
+    let mut seen_ids = std::collections::HashSet::new();
+    for spec in refinel_core::schema::STANDARD_NODE_STATES {
+        assert!(spec.id.is_ascii() && !spec.id.is_empty());
+        assert!(seen_ids.insert(spec.id), "duplicate standard state id: {}", spec.id);
+        assert!(!spec.label_ja.is_empty());
+        assert!(!spec.label_en.is_empty());
+        assert_eq!(
+            refinel_core::schema::localize_node_state_label(spec.id, refinel_core::schema::UiLocale::Ja),
+            spec.label_ja
+        );
+        assert_eq!(
+            refinel_core::schema::localize_node_state_label(spec.id, refinel_core::schema::UiLocale::En),
+            spec.label_en
+        );
+    }
+}
+
+#[test]
+fn imported_components_expand_params_defaults_slots_and_nested_components() {
+    use refinel_core::resolve_app;
+    use std::collections::HashMap;
+
+    let main_source = r##"(app ComponentApp
+  (import "components/card.rfl")
+  (tokens
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8)
+    (space :md 16))
+  (screen Home
+    (state count :int 1)
+    (action increment [] (set! count (+ count 1)))
+    (view
+      (vstack :id "root"
+        (StatCard :id "stats" :title "Count" :value (str count)
+                  :on-press (call increment) :accent :color/primary
+          (text :id "note" :value "Hello"))))))
+"##;
+    let badge_source = r##"(component Badge
+  (params
+    (label :string)
+    (tone :color :color/primary))
+  (view
+    (box :id "pill" :padding :space/sm :bg tone
+      (text :id "label" :value label :color :color/text))))
+"##;
+    let card_source = r##"(import "./badge.rfl")
+
+(component StatCard
+  (params
+    (title :string)
+    (value :string)
+    (on-press :action)
+    (accent :color :color/primary))
+  (view
+    (vstack :id "card" :gap :space/sm :padding :space/md :bg :color/surface
+      (Badge :id "badge" :label title :tone accent)
+      (text :id "value" :value value :color :color/text)
+      (button :id "button" :label "Add" :color :color/text
+              :on-tap (call on-press))
+      (slot))))
+"##;
+    let files: HashMap<&str, &str> = HashMap::from([
+        ("components/card.rfl", card_source),
+        ("components/badge.rfl", badge_source),
+    ]);
+    let resolved = resolve_app(main_source, Some("app.rfl"), |path| {
+        files
+            .get(path)
+            .map(|source| source.to_string())
+            .ok_or_else(|| format!("missing {path}"))
+    })
+    .expect("resolve components");
+    let report = resolved.verify(None);
+    assert!(report.valid, "expected valid, got: {:?}", report.diagnostics);
+    assert_eq!(resolved.components.len(), 2);
+    assert_eq!(resolved.imports, vec!["components/card.rfl"]);
+
+    let root = &resolved.app.screens[0].view;
+    assert_eq!(root.id.as_deref(), Some("root"));
+    let card = root.find_by_id("stats").expect("stats root id");
+    assert_eq!(card.kind, ViewKind::VStack);
+    let badge = root.find_by_id("stats/badge").expect("nested badge root");
+    assert_eq!(badge.kind, ViewKind::Box);
+    let label = root
+        .find_by_id("stats/badge/label")
+        .expect("nested badge label");
+    assert_eq!(
+        label.prop("value").unwrap().value,
+        PropValue::Literal(LiteralValue::Str("Count".to_string()))
+    );
+    let button = root.find_by_id("stats/button").unwrap();
+    match &button.prop("on-tap").unwrap().value {
+        PropValue::ActionCall { name, .. } => assert_eq!(name, "increment"),
+        other => panic!("unexpected on-tap: {other:?}"),
+    }
+    assert!(root.find_by_id("note").is_some());
+    assert!(root.find_by_id("stats/note").is_none());
+
+    let runtime = Runtime::new(resolved.app.clone()).expect("runtime");
+    let snapshot = runtime.snapshot();
+    let count_text = snapshot
+        .tree
+        .find_by_id("stats/value")
+        .expect("value text rendered");
+    assert!(
+        count_text
+            .props
+            .iter()
+            .any(|prop| prop.name == "value"
+                && matches!(&prop.value, ResolvedPropValue::String { value } if value == "1"))
+    );
+}
+
+#[test]
+fn component_resolution_reports_file_scoped_errors_and_rejects_invalid_graphs() {
+    use refinel_core::resolve_app;
+    use std::collections::HashMap;
+
+    let main = r##"(app Bad
+  (import "components/card.rfl")
+  (screen Home
+    (view
+      (vstack :id "root"
+        (Card :id "card" :title "Hi" :tone :color/primary)))))
+"##;
+    let card = "(component Card\n  (params (title :string) (tone :color))\n  (view\n    (box :id \"box\"\n      (text :id \"title\" :value (str title) :color :nope/token))))\n";
+    let files = HashMap::from([("components/card.rfl", card)]);
+    let resolved = resolve_app(main, Some("app.rfl"), |path| {
+        files
+            .get(path)
+            .map(|source| source.to_string())
+            .ok_or_else(|| "missing".to_string())
+    })
+    .expect("component graph loads");
+    let report = resolved.verify(None);
+    assert!(!report.valid);
+    let diag = report
+        .diagnostics
+        .iter()
+        .find(|diag| diag.file.as_deref() == Some("components/card.rfl"))
+        .expect("diagnostic points at component file");
+    assert_eq!(diag.line, 5);
+    assert!(diag.line_text.contains(":nope/token"));
+
+    let missing_prop = r##"(app MissingProp
+  (import "components/card.rfl")
+  (screen Home
+    (view (vstack :id "root" (Card :id "card")))))
+"##;
+    let card = "(component Card\n  (params (title :string))\n  (view (text :id \"title\" :value title)))\n";
+    let files = HashMap::from([("components/card.rfl", card)]);
+    let report = resolve_app(missing_prop, Some("app.rfl"), |path| {
+        files
+            .get(path)
+            .map(|source| source.to_string())
+            .ok_or_else(|| "missing".to_string())
+    })
+    .expect_err("missing required prop must fail");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diag| diag.message.contains("missing argument"))
+    );
+
+    let cyclic = r##"(app Cyclic
+  (import "components/a.rfl")
+  (screen Home (view (box :id "root"))))
+"##;
+    let files = HashMap::from([
+        (
+            "components/a.rfl",
+            "(import \"./b.rfl\")\n(component A (view (box :id \"a\")))\n",
+        ),
+        (
+            "components/b.rfl",
+            "(import \"./a.rfl\")\n(component B (view (box :id \"b\")))\n",
+        ),
+    ]);
+    let report = resolve_app(cyclic, Some("app.rfl"), |path| {
+        files
+            .get(path)
+            .map(|source| source.to_string())
+            .ok_or_else(|| "missing".to_string())
+    })
+    .expect_err("import cycle must fail");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diag| diag.code == "circular_import")
+    );
+
+    let self_recursive = r##"(app Recursive
+  (import "components/node.rfl")
+  (screen Home
+    (view (vstack :id "root" (Node :id "node")))))
+"##;
+    let files = HashMap::from([(
+        "components/node.rfl",
+        "(component Node\n  (view (vstack :id \"node\" (Node :id \"child\"))))\n",
+    )]);
+    let report = resolve_app(self_recursive, Some("app.rfl"), |path| {
+        files
+            .get(path)
+            .map(|source| source.to_string())
+            .ok_or_else(|| "missing".to_string())
+    })
+    .expect_err("recursive component must fail");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diag| diag.message.contains("cannot contain itself"))
+    );
+}
+
+#[test]
+fn component_source_editing_and_import_rewrites_roundtrip() {
+    use refinel_core::document::{ComponentParamSpec, ComponentSpec, ExprSpec, NodeSpec, PropValueSpec};
+    use refinel_core::ast::ValueType;
+    use refinel_core::{
+        ComponentParamKind, remove_component_source, upsert_component_source,
+    };
+
+    let mut props = BTreeMap::new();
+    props.insert(
+        "value".to_string(),
+        PropValueSpec::Expr(ExprSpec::Var("label".to_string())),
+    );
+    let component = ComponentSpec {
+        name: "Chip".to_string(),
+        file: String::new(),
+        params: vec![
+            ComponentParamSpec {
+                name: "label".to_string(),
+                kind: ComponentParamKind::Value(ValueType::String),
+                default: None,
+            },
+            ComponentParamSpec {
+                name: "tone".to_string(),
+                kind: ComponentParamKind::Color,
+                default: Some(PropValueSpec::TokenRef {
+                    category: TokenCategory::Color,
+                    name: "primary".to_string(),
+                }),
+            },
+        ],
+        view: NodeSpec {
+            id: Some("chip".to_string()),
+            kind: "box".to_string(),
+            props: BTreeMap::from([(
+                "bg".to_string(),
+                PropValueSpec::Expr(ExprSpec::Var("tone".to_string())),
+            )]),
+            states: Vec::new(),
+            condition: None,
+            for_loop: None,
+            children: vec![
+                NodeSpec {
+                    id: Some("label".to_string()),
+                    kind: "text".to_string(),
+                    props,
+                    states: Vec::new(),
+                    condition: None,
+                    for_loop: None,
+                    children: Vec::new(),
+                },
+                NodeSpec {
+                    id: None,
+                    kind: "slot".to_string(),
+                    props: BTreeMap::new(),
+                    states: Vec::new(),
+                    condition: None,
+                    for_loop: None,
+                    children: Vec::new(),
+                },
+            ],
+        },
+    };
+    let source = upsert_component_source("", &component).expect("create component source");
+    assert!(source.contains("(component Chip"));
+    assert!(source.contains("(label :string)"));
+    assert!(source.contains("(tone :color :color/primary)"));
+    assert!(source.contains("(slot)"));
+    let files = std::collections::HashMap::from([("components/chip.rfl", source.as_str())]);
+    let resolved = refinel_core::resolve_app(
+        "(app Demo\n  (tokens (color :surface :light \"#FFFFFF\" :dark \"#1E293B\") (color :primary :light \"#2563EB\" :dark \"#60A5FA\") (color :text :light \"#0F172A\" :dark \"#F8FAFC\"))\n  (import \"components/chip.rfl\")\n  (screen Home (view (vstack :id \"root\" (Chip :id \"c\" :label \"Hi\")))))\n",
+        Some("app.rfl"),
+        |path| {
+            files
+                .get(path)
+                .map(|source| source.to_string())
+                .ok_or_else(|| "missing".to_string())
+        },
+    );
+    assert!(resolved.is_ok());
+
+    let updated = upsert_component_source(
+        &source,
+        &ComponentSpec {
+            name: "Other".to_string(),
+            file: String::new(),
+            params: Vec::new(),
+            view: NodeSpec {
+                id: None,
+                kind: "box".to_string(),
+                props: BTreeMap::new(),
+                states: Vec::new(),
+                condition: None,
+                for_loop: None,
+                children: Vec::new(),
+            },
+        },
+    )
+    .expect("append second component");
+    assert!(updated.contains("(component Chip"));
+    assert!(updated.contains("(component Other"));
+    let removed = remove_component_source(&updated, "Other")
+        .expect("remove one component")
+        .expect("file retains Chip");
+    assert!(!removed.contains("(component Other"));
+    assert!(removed.contains("(component Chip"));
+    assert!(
+        remove_component_source(&removed, "Chip")
+            .expect("remove last component")
+            .is_none()
+    );
+
+    let app = r##"(app Imports
+  (screen Home (view (box :id "root"))))
+"##;
+    let with_import = apply_rewrites(
+        app,
+        &[RewriteOp::AddImport {
+            path: "./components/chip.rfl".to_string(),
+        }],
+    )
+    .expect("add import");
+    assert!(with_import.contains("(import \"components/chip.rfl\")"));
+    let again = apply_rewrites(
+        &with_import,
+        &[RewriteOp::AddImport {
+            path: "components/chip.rfl".to_string(),
+        }],
+    )
+    .expect("idempotent import");
+    assert_eq!(again, with_import);
+    let without = apply_rewrites(
+        &with_import,
+        &[RewriteOp::RemoveImport {
+            path: "components/chip.rfl".to_string(),
+        }],
+    )
+    .expect("remove import");
+    assert!(!without.contains("components/chip.rfl"));
+    assert!(parse_app(&without).is_ok());
+}
+
+#[test]
+fn project_rewrite_routes_component_definition_and_call_site_edits() {
+    use refinel_core::{apply_rewrite_to_project, resolve_app};
+    use std::collections::BTreeMap;
+
+    let main_source = r##"(app Edit
+  (import "components/pill.rfl")
+  (tokens
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (space :sm 8)
+    (space :md 16))
+  (screen Home
+    (view
+      (vstack :id "home"
+        (Pill :id "p" :label "Hello")))))
+"##;
+    let component_source = r##"(component Pill
+  (params (label :string))
+  (view
+    (vstack :id "root" :gap :space/sm :padding :space/md
+      (text :id "title" :value label :size 16 :color :color/text)
+      (text :id "fixed" :value "Fixed" :size 12 :color :color/text))))
+"##;
+    let component_files = BTreeMap::from([(
+        "components/pill.rfl".to_string(),
+        component_source.to_string(),
+    )]);
+    let resolve_with = |main: &str, files: &BTreeMap<String, String>| {
+        resolve_app(main, Some("app.rfl"), |path| {
+            files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| "missing".to_string())
+        })
+        .expect("resolve")
+    };
+
+    let resolved = resolve_with(main_source, &component_files);
+    let result = apply_rewrite_to_project(
+        &resolved,
+        main_source,
+        &component_files,
+        &RewriteOp::SetNodePropLiteral {
+            node_id: "p/fixed".to_string(),
+            prop: "size".to_string(),
+            value: LiteralValue::Int(18),
+        },
+    )
+    .expect("edit definition prop");
+    assert_eq!(result.main_source, main_source);
+    assert!(
+        result.component_files["components/pill.rfl"].contains(":size 18"),
+        "{:?}",
+        result.component_files
+    );
+
+    let resolved = resolve_with(&result.main_source, &result.component_files);
+    let result = apply_rewrite_to_project(
+        &resolved,
+        &result.main_source,
+        &result.component_files,
+        &RewriteOp::SetNodePropLiteral {
+            node_id: "p/title".to_string(),
+            prop: "value".to_string(),
+            value: LiteralValue::Str("Updated".to_string()),
+        },
+    )
+    .expect("edit argument-derived prop");
+    assert!(result.main_source.contains(":label \"Updated\""), "{}", result.main_source);
+    assert!(
+        result.component_files["components/pill.rfl"].contains(":value label"),
+        "{:?}",
+        result.component_files
+    );
+
+    let resolved = resolve_with(&result.main_source, &result.component_files);
+    let result = apply_rewrite_to_project(
+        &resolved,
+        &result.main_source,
+        &result.component_files,
+        &RewriteOp::RemoveNodeProp {
+            node_id: "p/fixed".to_string(),
+            prop: "size".to_string(),
+        },
+    )
+    .expect("remove definition prop");
+    assert!(!result.component_files["components/pill.rfl"].contains(":size 18"));
+    let resolved = resolve_with(&result.main_source, &result.component_files);
+    assert!(resolved.verify(None).valid);
+    assert!(component_files.contains_key("components/pill.rfl"));
+}
+
+#[test]
+fn runtime_snapshot_groups_shared_component_definition_props_for_live_preview() {
+    let source = r##"(app ComponentLinks
+  (tokens
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8))
+  (component Card [title :string]
+    (view
+      (vstack :id "root" :gap :space/sm
+        (text :id "value" :value "Fixed" :size 12 :color :color/text)
+        (text :id "title" :value title :size 14 :color :color/text)
+        (slot))))
+  (screen Home
+    (view
+      (vstack :id "home"
+        (Card :id "a" :title "A" (text :id "a_note" :value "Note A"))
+        (Card :id "b" :title "B" (text :id "b_note" :value "Note B"))))))
+"##;
+    let app = parse_app(source).expect("parse");
+    let runtime = Runtime::new(app).expect("runtime");
+    let snapshot = runtime.snapshot();
+    let links = &snapshot.component_prop_links;
+    let a_value = links
+        .get("a/value")
+        .expect("a/value component prop links");
+    let b_value = links
+        .get("b/value")
+        .expect("b/value component prop links");
+    assert_eq!(a_value.get("size"), b_value.get("size"));
+    assert!(a_value.get("size").is_some());
+    // Fixed definition props are shared, while call-site argument-derived props
+    // and slot children are instance-specific.
+    assert_eq!(
+        links
+            .get("a/title")
+            .and_then(|p| p.get("value"))
+            .map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        links
+            .get("b/title")
+            .and_then(|p| p.get("value"))
+            .map(String::as_str),
+        Some("")
+    );
+    assert!(!links.contains_key("a_note"));
+    assert!(!links.contains_key("b_note"));
+    assert!(!links.contains_key("home"));
+    // Missing props inserted on a component template are shared across instances.
+    let a_insert = links
+        .get("a/value")
+        .and_then(|p| p.get("*"))
+        .expect("missing-prop insertion link");
+    let b_insert = links
+        .get("b/value")
+        .and_then(|p| p.get("*"))
+        .expect("missing-prop insertion link");
+    assert_eq!(a_insert, b_insert);
+}
+
+#[tokio::test]
+async fn japanese_component_state_names_parse_verify_rewrite_and_lower() {
+    let source = r##"
+(app LitBadgeApp
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#F1F5F9" :dark "#1E293B")
+    (color :amber :light "#F59E0B" :dark "#FBBF24")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A"))
+  (screen Home
+    (state lit :bool false)
+    (action toggle [] (set! lit (not lit)))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (button :id "badge" :label "バッジ" :bg :color/surface :color :color/text :on-tap (call toggle)
+          (when :点灯 lit
+            :bg :color/amber
+            :color :color/on-accent))))))
+"##;
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    let updated = apply_rewrites(
+        source,
+        &[RewriteOp::SetNodeStatePropLiteral {
+            node_id: "badge".to_string(),
+            state_name: "点灯".to_string(),
+            prop: "radius".to_string(),
+            value: LiteralValue::Int(20),
+        }],
+    )
+    .expect("rewrite japanese state prop");
+    assert!(updated.contains("(when :点灯 lit"));
+    assert!(updated.contains(":radius 20"));
+
+    let app = parse_app(&updated).expect("re-parse updated");
+    let mut rt = Runtime::new(app.clone()).expect("runtime");
+    let host = MockCapabilityHost::new();
+    rt.dispatch_action("toggle", &[], &host)
+        .await
+        .expect("toggle");
+    let snap = rt.snapshot();
+    let badge = snap.tree.find_by_id("badge").expect("badge");
+    assert_eq!(badge.states[0].name, "点灯");
+    assert!(badge.states[0].active);
+
+    let lowered = app.prepare_for_compile();
+    assert!(refinel_core::verify::verify_app(&updated, &lowered).valid);
+}
+
+#[test]
+fn project_rewrite_edits_component_state_in_imported_component_file() {
+    use refinel_core::{apply_rewrite_to_project, resolve_app};
+    use std::collections::BTreeMap;
+
+    let main_src = r##"(app ChipDemo
+  (tokens
+    (color :bg :light "#0F0F0F" :dark "#0F0F0F")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (radius :pill 999))
+  (import "components/chip.rfl")
+  (screen Home
+    (state selected :int 0)
+    (action pick [idx :int] (set! selected idx))
+    (view
+      (hstack :id "bar" :bg :color/bg
+        (Chip :id "chip_all" :label "すべて" :tap (call pick 0) :active (= selected 0))
+        (Chip :id "chip_music" :label "音楽" :tap (call pick 1) :active (= selected 1))))))
+"##;
+    let chip_src = r##"(component Chip
+  (params
+    (label :string)
+    (tap :action)
+    (active :bool false))
+  (view
+    (button :id "chip_btn" :bg "#272727" :color "#F1F1F1" :label label :on-tap (call tap) :padding 9 :radius :radius/pill :size 13 :weight :medium
+      (when :選択中 active :bg "#F1F1F1" :color "#1A1A1A" :weight :bold))))
+"##;
+
+    let mut files = BTreeMap::from([("components/chip.rfl".to_string(), chip_src.to_string())]);
+    let resolve = |main: &str, fs: &BTreeMap<String, String>| {
+        resolve_app(main, Some("app.rfl"), |p| {
+            fs.get(p).cloned().ok_or_else(|| format!("missing {p}"))
+        })
+        .expect("resolve")
+    };
+
+    // 1. Update existing prop inside imported component's :選択中 state
+    let resolved = resolve(main_src, &files);
+    let res = apply_rewrite_to_project(
+        &resolved,
+        main_src,
+        &files,
+        &RewriteOp::SetNodeStatePropLiteral {
+            node_id: "chip_all".to_string(),
+            state_name: "選択中".to_string(),
+            prop: "bg".to_string(),
+            value: LiteralValue::Str("#2563EB".to_string()),
+        },
+    )
+    .expect("rewrite existing state prop");
+    assert_eq!(res.main_source, main_src);
+    assert!(res.component_files["components/chip.rfl"].contains(":bg \"#2563EB\""));
+    files = res.component_files;
+
+    // 2. Insert new prop into imported component's :選択中 state
+    let resolved = resolve(main_src, &files);
+    let res = apply_rewrite_to_project(
+        &resolved,
+        main_src,
+        &files,
+        &RewriteOp::SetNodeStatePropLiteral {
+            node_id: "chip_all".to_string(),
+            state_name: "選択中".to_string(),
+            prop: "padding".to_string(),
+            value: LiteralValue::Int(14),
+        },
+    )
+    .expect("insert new state prop");
+    assert!(res.component_files["components/chip.rfl"].contains(":padding 14"));
+    files = res.component_files;
+
+    // 3. Remove prop from imported component's :選択中 state
+    let resolved = resolve(main_src, &files);
+    let res = apply_rewrite_to_project(
+        &resolved,
+        main_src,
+        &files,
+        &RewriteOp::RemoveNodeStateProp {
+            node_id: "chip_all".to_string(),
+            state_name: "選択中".to_string(),
+            prop: "padding".to_string(),
+        },
+    )
+    .expect("remove state prop");
+    assert!(!res.component_files["components/chip.rfl"].contains(":padding 14"));
+    files = res.component_files;
+
+    // 4. Re-resolve & verify succeeds cleanly
+    let final_resolved = resolve(main_src, &files);
+    assert!(refinel_core::verify::verify_app(main_src, &final_resolved.app).valid);
+}
+
+#[tokio::test]
+async fn navigation_shared_state_and_typed_screen_params_end_to_end() {
+    let source = r##"
+(app NotesApp
+  (state total-edits :int 0)
+  (state accent-label :string "Home")
+
+  (screen Home
+    (state draft :string "draft-1")
+
+    (action open-detail [note-id :int]
+      (do
+        (set! total-edits (+ total-edits 1))
+        (navigate Detail note-id draft)))
+
+    (action replace-settings []
+      (replace Settings))
+
+    (view
+      (vstack :id "root"
+        (text :id "header" :value (str accent-label ":" total-edits ":" draft))
+        (button :id "open_btn" :label "Open" :on-tap (call open-detail 42))
+        (button :id "settings_btn" :label "Settings" :on-tap (call replace-settings)))))
+
+  (screen Detail [note-id :int initial-title :string]
+    (state local-title :string initial-title)
+
+    (action save-and-back []
+      (do
+        (set! total-edits (+ total-edits 10))
+        (set! accent-label local-title)
+        (back)))
+
+    (view
+      (vstack :id "root"
+        (text :id "header" :value (str "Detail #" note-id " " local-title " (" total-edits ")"))
+        (button :id "back_btn" :label "Back" :on-tap (call save-and-back)))))
+
+  (screen Settings
+    (action go-home []
+      (replace Home))
+
+    (view
+      (vstack :id "root"
+        (text :id "header" :value (str "Settings " total-edits))
+        (button :id "home_btn" :label "Home" :on-tap (call go-home))))))
+"##;
+
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    let app = parse_app(source).expect("parse multi-screen app");
+    let mut rt = Runtime::new(app).expect("init runtime");
+    let host = MockCapabilityHost::new();
+
+    assert_eq!(rt.active_screen(), "Home");
+    assert!(!rt.can_go_back());
+    assert_eq!(rt.screens(), vec!["Home", "Detail", "Settings"]);
+
+    // Navigate Home -> Detail with typed params; shared state updates and local state is preserved on stack.
+    let diff = rt
+        .dispatch_action("open-detail", &[RuntimeValue::Int(42)], &host)
+        .await
+        .expect("navigate to Detail");
+    assert_eq!(diff.screen.as_deref(), Some("Detail"));
+    assert_eq!(diff.can_go_back, Some(true));
+    assert!(diff.replace_state);
+    assert!(diff.full_tree.is_some());
+    assert_eq!(rt.active_screen(), "Detail");
+    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(
+        rt.state().get("local-title"),
+        Some(&RuntimeValue::Str("draft-1".to_string()))
+    );
+
+    // Update Detail local state, then save and go back.
+    rt.set_state("local-title", RuntimeValue::Str("Updated".to_string()))
+        .expect("set local-title");
+    let back_diff = rt
+        .dispatch_action("save-and-back", &[], &host)
+        .await
+        .expect("back to Home");
+    assert_eq!(back_diff.screen.as_deref(), Some("Home"));
+    assert_eq!(back_diff.can_go_back, Some(false));
+    assert_eq!(rt.active_screen(), "Home");
+    // Shared state persisted from Detail, and Home's local draft was preserved on the stack.
+    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(11)));
+    assert_eq!(
+        rt.shared_state().get("accent-label"),
+        Some(&RuntimeValue::Str("Updated".to_string()))
+    );
+    assert_eq!(
+        rt.state().get("draft"),
+        Some(&RuntimeValue::Str("draft-1".to_string()))
+    );
+
+    // Replace Home -> Settings does not push onto the stack.
+    let rep_diff = rt
+        .dispatch_action("replace-settings", &[], &host)
+        .await
+        .expect("replace Settings");
+    assert_eq!(rep_diff.screen.as_deref(), Some("Settings"));
+    assert!(!rt.can_go_back());
+    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(11)));
+
+    // Direct screen switching to a previously visited parameterized screen restores the
+    // remembered real parameter value while keeping shared state.
+    let sel_diff = rt.select_screen("Detail").expect("select Detail");
+    assert_eq!(sel_diff.screen.as_deref(), Some("Detail"));
+    assert_eq!(rt.state().get("note-id"), Some(&RuntimeValue::Int(42)));
+    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(11)));
+
+    // An unvisited parameterized screen falls back cleanly to typed defaults.
+    let mut fresh_rt = Runtime::new(parse_app(source).expect("parse")).expect("fresh runtime");
+    fresh_rt.select_screen("Detail").expect("select unvisited Detail");
+    assert_eq!(fresh_rt.state().get("note-id"), Some(&RuntimeValue::Int(0)));
+
+    // Screen-scoped node IDs: unscoped "header" is ambiguous across Home/Detail/Settings,
+    // while "Detail::header" or passing default screen edits only Detail's node.
+    let ambiguous = apply_rewrites(
+        source,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "header".to_string(),
+            prop: "size".to_string(),
+            value: LiteralValue::Int(24),
+        }],
+    );
+    assert!(matches!(
+        ambiguous,
+        Err(refinel_core::RewriteError::AmbiguousNodeId { .. })
+    ));
+
+    let scoped = apply_rewrites(
+        source,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "Detail::header".to_string(),
+            prop: "size".to_string(),
+            value: LiteralValue::Int(24),
+        }],
+    )
+    .expect("scoped rewrite");
+    let reparsed = parse_app(&scoped).expect("reparse scoped");
+    assert!(reparsed.screens[0].view.find_by_id("header").unwrap().prop("size").is_none());
+    assert!(reparsed.screens[1].view.find_by_id("header").unwrap().prop("size").is_some());
+
+    // App-level shared state upsert and remove via RewriteOp.
+    let (with_shared, app2) = apply_and_verify(
+        source,
+        &[RewriteOp::Upsert {
+            spec: refinel_core::UpsertTarget::State {
+                screen_name: None,
+                shared: true,
+                state: refinel_core::document::StateSpec {
+                    name: "theme-accent".to_string(),
+                    ty: refinel_core::document::TypeSpec::String,
+                    initial: refinel_core::document::ExprSpec::Str("blue".to_string()),
+                },
+            },
+        }],
+    )
+    .expect("upsert shared state");
+    assert!(app2.find_state("theme-accent").is_some());
+
+    let (_, app3) = apply_and_verify(
+        &with_shared,
+        &[RewriteOp::Remove {
+            target: refinel_core::RemoveTarget::State,
+            name: "theme-accent".to_string(),
+            screen_name: None,
+            category: None,
+            shared: true,
+        }],
+    )
+    .expect("remove shared state");
+    assert!(app3.find_state("theme-accent").is_none());
+}
+
+#[test]
+fn verify_rejects_invalid_navigation_and_shared_state_conflicts() {
+    // 1. Entry screen with params is rejected
+    let entry_params = r##"
+(app BadEntry
+  (screen Home [id :int]
+    (view (vstack :id "root" (text :id "t" :value (str id))))))
+"##;
+    let rep = verify_source(entry_params);
+    assert!(!rep.valid);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "entry_screen_params"));
+
+    // 2. Unknown target screen and wrong arg type/arity are rejected
+    let bad_nav = r##"
+(app BadNav
+  (screen Home
+    (action go [] (navigate Missing))
+    (action go2 [] (navigate Detail "not-an-int"))
+    (view (vstack :id "root" (text :id "t" :value "hi"))))
+  (screen Detail [id :int]
+    (action mutate [] (set! id 2))
+    (view (vstack :id "root" (text :id "t" :value (str id))))))
+"##;
+    let rep = verify_source(bad_nav);
+    assert!(!rep.valid);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "unknown_screen"));
+    assert!(rep.diagnostics.iter().any(|d| d.code == "type_mismatch"));
+    assert!(rep.diagnostics.iter().any(|d| d.code == "immutable_screen_param"));
+
+    // 3. Screen state colliding with shared state is rejected
+    let dup = r##"
+(app DupState
+  (state count :int 0)
+  (screen Home
+    (state count :int 1)
+    (view (vstack :id "root" (text :id "t" :value (str count))))))
+"##;
+    let rep = verify_source(dup);
+    assert!(!rep.valid);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "duplicate_state"));
+}
+
+#[tokio::test]
+async fn new_ui_components_and_assets_parse_verify_run_rewrite_and_roundtrip() {
+    let source = r##"
+(app FormShowcase
+  (assets
+    (image :hero "assets/hero.png")
+    (image :avatar "assets/avatar.webp"))
+
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#F8FAFC" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :muted :light "#94A3B8" :dark "#64748B")
+    (space :md 16)
+    (radius :md 10))
+
+  (screen Home
+    (state enabled :bool true)
+    (state agreed :bool false)
+    (state volume :float 45.0)
+    (state role :string "Designer")
+    (state due :string "2026-12-23")
+    (state bio :string "Hello\nRefinel")
+    (state secret :string "s3cr3t")
+    (state changed_count :int 0)
+
+    (action mark-changed []
+      (set! changed_count (+ changed_count 1)))
+
+    (view
+      (vstack :id "root" :gap :space/md :padding :space/md :bg :color/bg
+        (image :id "hero_img" :src :asset/hero :alt "Hero banner" :fit :cover :width 320 :height 160 :radius :radius/md)
+        (toggle :id "enable_toggle" :label "Notifications" :bind enabled :accent :color/accent :on-change (call mark-changed))
+        (checkbox :id "agree_cb" :label "Accept terms" :bind agreed :accent :color/accent :on-change (call mark-changed))
+        (slider :id "vol_slider" :bind volume :min 0 :max 100 :step 5 :accent :color/accent :on-change (call mark-changed))
+        (select :id "role_select" :bind role :options ["Designer" "Engineer" "PM"] :placeholder "Select role" :on-change (call mark-changed))
+        (date-picker :id "due_picker" :bind due :min "2026-01-01" :max "2026-12-31" :placeholder "Pick a date" :on-change (call mark-changed))
+        (text-area :id "bio_area" :bind bio :placeholder "Write a bio" :rows 4 :bg :color/surface :radius :radius/md)
+        (password-field :id "pass_input" :bind secret :placeholder "Password" :on-submit (call mark-changed) :bg :color/surface :radius :radius/md)
+        (spinner :id "busy_spinner" :size 24 :color :color/accent)
+        (divider :id "sep_line" :orientation :horizontal :thickness 1 :color :color/muted)))))
+"##;
+
+    let report = verify_source(source);
+    assert!(
+        report.valid,
+        "expected valid app, diagnostics: {:?}",
+        report.diagnostics
+    );
+
+    let app = parse_app(source).expect("parse app");
+    assert_eq!(app.assets.len(), 2);
+    assert_eq!(app.assets[0].name, "hero");
+    assert_eq!(app.assets[0].path, "assets/hero.png");
+
+    // Roundtrip through structured DocumentSpec and printer
+    let doc = refinel_core::document::DocumentSpec::from_app(&app);
+    assert_eq!(doc.assets.len(), 2);
+    let printed = refinel_core::printer::render_document(&doc).expect("render document");
+    let rep_printed = verify_source(&printed);
+    assert!(
+        rep_printed.valid,
+        "printed document should verify cleanly: {:?}\n{}",
+        rep_printed.diagnostics, printed
+    );
+
+    // Runtime evaluation and typed state bindings
+    let mut rt = Runtime::new(app).expect("runtime init");
+    let snap = rt.snapshot();
+    assert_eq!(snap.tokens.assets.len(), 2);
+    assert_eq!(snap.tokens.usage_counts.get(":asset/hero"), Some(&1));
+
+    let hero = snap.tree.find_by_id("hero_img").expect("hero_img");
+    assert!(hero.props.iter().any(|p| p.name == "src"
+        && matches!(
+            &p.value,
+            ResolvedPropValue::Asset { name, path } if name == "hero" && path == "assets/hero.png"
+        )));
+
+    let sel = snap.tree.find_by_id("role_select").expect("role_select");
+    assert!(sel.props.iter().any(|p| p.name == "options"
+        && matches!(
+            &p.value,
+            ResolvedPropValue::StringList { values } if values == &vec!["Designer", "Engineer", "PM"]
+        )));
+
+    let toggle = snap.tree.find_by_id("enable_toggle").expect("enable_toggle");
+    assert!(toggle.props.iter().any(|p| p.name == "bind"
+        && matches!(
+            &p.value,
+            ResolvedPropValue::StateBind { state_name, value } if state_name == "enabled" && value == "true"
+        )));
+
+    let diff = rt
+        .set_state("enabled", RuntimeValue::Bool(false))
+        .expect("set bool state");
+    assert_eq!(diff.state_changes.get("enabled"), Some(&RuntimeValue::Bool(false)));
+
+    let diff = rt
+        .set_state("volume", RuntimeValue::Float(75.0))
+        .expect("set float state");
+    assert_eq!(diff.state_changes.get("volume"), Some(&RuntimeValue::Float(75.0)));
+
+    // Asset rewrite ops: upsert, switch node src, remove unused asset
+    let (after_upsert, app2) = apply_and_verify(
+        source,
+        &[
+            RewriteOp::Upsert {
+                spec: refinel_core::UpsertTarget::Asset {
+                    name: "banner".to_string(),
+                    path: "assets/banner.jpg".to_string(),
+                },
+            },
+            RewriteOp::SetNodePropAsset {
+                node_id: "hero_img".to_string(),
+                prop: "src".to_string(),
+                asset_ref: ":asset/banner".to_string(),
+            },
+            RewriteOp::Remove {
+                target: refinel_core::RemoveTarget::Asset,
+                name: "avatar".to_string(),
+                screen_name: None,
+                category: None,
+                shared: false,
+            },
+        ],
+    )
+    .expect("asset rewrites");
+    assert!(after_upsert.contains("(image :banner \"assets/banner.jpg\")"));
+    assert!(after_upsert.contains(":src :asset/banner"));
+    assert!(!after_upsert.contains(":avatar"));
+    assert_eq!(app2.assets.len(), 2);
+
+    // Negative checks: wrong bind types, unknown asset, bad date, slider min >= max
+    let invalid_source = r#"
+(app BadApp
+  (assets
+    (image :bad "../escape.png"))
+  (screen Home
+    (state flag :bool false)
+    (state count :int 0)
+    (state name :string "")
+    (view
+      (vstack :id "root"
+        (image :id "img1" :src :asset/missing)
+        (toggle :id "t1" :bind name)
+        (slider :id "s1" :bind flag :min 100 :max 10)
+        (date-picker :id "d1" :bind name :min "2026-02-30")))))
+"#;
+    let bad = verify_source(invalid_source);
+    assert!(!bad.valid);
+    let codes: Vec<&str> = bad.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"invalid_asset_path"), "codes: {codes:?}");
+    assert!(codes.contains(&"unknown_asset_ref"), "codes: {codes:?}");
+    assert!(codes.contains(&"type_mismatch"), "codes: {codes:?}");
+    assert!(codes.contains(&"invalid_prop_value"), "codes: {codes:?}");
 }

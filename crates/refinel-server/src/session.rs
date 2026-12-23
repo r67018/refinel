@@ -1,24 +1,26 @@
 use crate::protocol::{
-    PreviewOverlay, SelectionState, ServerMessage, VariantProposalInput, VariantSnapshot,
+    EditTarget, PreviewOverlay, SelectionState, ServerMessage, VariantProposalInput,
+    VariantSnapshot,
 };
 use crate::storage::{
     PersistedUndoHistory, StoragePaths, UNDO_HISTORY_SCHEMA_VERSION, UndoHistoryStore,
     canonical_project_path, current_unix_ms,
 };
 use refinel_core::ast::{LiteralValue, Screen, ValueType, ViewNode};
-use refinel_core::document::{DocumentSpec, PropValueSpec};
+use refinel_core::document::{ComponentSpec, DocumentSpec, PropValueSpec};
 use refinel_core::{
     CapabilityCallRecord, CapabilityHost, CompileError, CompilerRegistry, MockCapabilityHost,
-    ParseError, RemoveTarget, RenameTarget, RenderDiff, RewriteError, RewriteOp, Runtime,
-    RuntimeError, RuntimeSnapshot, RuntimeValue, TargetId, TokensSnapshot, VerifyReport,
-    apply_and_verify, apply_rewrites, http_invalid_url_result, http_ok_result,
-    http_request_failed_result, parse_app, verify_source, verify_source_for_target,
+    ParseError, RemoveTarget, RenameTarget, RenderDiff, ResolvedApp, RewriteError, RewriteOp,
+    Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue, TargetId, TokensSnapshot, VerifyReport,
+    apply_rewrite_to_project_in_screen, apply_rewrite_to_project_scoped, apply_rewrite_with_app,
+    build_component_preview_app, default_component_file_path, http_invalid_url_result,
+    http_ok_result, http_request_failed_result, normalize_import_path, parse_scoped_node_id,
+    remove_component_source, resolve_app, resolve_app_from_path, upsert_component_source,
 };
+#[cfg(feature = "target-compose")]
 use refinel_target_compose::ComposeCompiler;
-use refinel_target_gtk4::Gtk4Compiler;
+#[cfg(feature = "target-swiftui")]
 use refinel_target_swiftui::SwiftUiCompiler;
-use refinel_target_web::WebCompiler;
-use refinel_target_winui3::WinUi3Compiler;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -34,6 +36,20 @@ const BROADCAST_CAPACITY: usize = 256;
 const CAPABILITY_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_DRAG_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone)]
+pub enum BatchEdit {
+    Rewrite(RewriteOp),
+    UpsertComponent {
+        component: ComponentSpec,
+        file: Option<String>,
+        import: bool,
+    },
+    RemoveComponent {
+        name: String,
+        file: Option<String>,
+    },
+}
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -55,10 +71,12 @@ pub enum SessionError {
     Runtime(#[from] RuntimeError),
     #[error("compile error: {0}")]
     Compile(#[from] CompileError),
-    #[error("unsupported target '{0}' (supported: swiftui, web, compose, winui3, gtk4)")]
+    #[error("unsupported target '{0}' (supported: swiftui, compose)")]
     UnsupportedTarget(String),
     #[error("unsafe output file path '{0}'")]
     UnsafeOutputPath(String),
+    #[error("invalid component: {0}")]
+    InvalidComponent(String),
     #[error("revision conflict: expected {expected}, current {current}")]
     RevisionConflict { expected: u64, current: u64 },
 }
@@ -71,7 +89,11 @@ fn format_diagnostics(report: &VerifyReport) -> String {
         .diagnostics
         .iter()
         .map(|d| {
-            let mut msg = format!("[{}] {}:{} {}", d.code, d.line, d.column, d.message);
+            let location = match d.file.as_deref() {
+                Some(file) => format!("{file}:{}:{}", d.line, d.column),
+                None => format!("{}:{}", d.line, d.column),
+            };
+            let mut msg = format!("[{}] {} {}", d.code, location, d.message);
             if !d.line_text.is_empty() {
                 msg.push_str(&format!(" | {}", d.line_text));
             }
@@ -102,7 +124,13 @@ pub struct DocumentResponse {
 pub struct StateResponse {
     pub app_name: String,
     pub screen: String,
+    #[serde(default)]
+    pub screens: Vec<String>,
+    #[serde(default)]
+    pub can_go_back: bool,
     pub state: BTreeMap<String, RuntimeValue>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared_state: BTreeMap<String, RuntimeValue>,
     pub revision: u64,
     pub mock_mode: bool,
     pub connected_clients: usize,
@@ -117,6 +145,7 @@ pub struct StateResponse {
 pub struct CommitResult {
     pub ok: bool,
     pub revision: u64,
+    pub changed: bool,
     pub diff: RenderDiff,
 }
 
@@ -148,6 +177,19 @@ pub struct CompileOutput {
     pub permissions: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComponentEditResult {
+    pub ok: bool,
+    pub revision: u64,
+    #[serde(default)]
+    pub changed: bool,
+    pub file: String,
+    #[serde(default)]
+    pub imported: bool,
+    #[serde(default)]
+    pub removed_file: bool,
+}
+
 #[derive(Debug, Clone)]
 struct SelectionContext {
     node_id: String,
@@ -171,16 +213,24 @@ struct ComparisonState {
 
 #[derive(Debug, Clone)]
 struct UndoEntry {
-    source: String,
+    snapshot: ProjectSnapshot,
     group_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ProjectSnapshot {
+    main_source: String,
+    component_files: BTreeMap<String, String>,
 }
 
 struct SessionDoc {
     source_path: Option<PathBuf>,
     source: String,
+    component_files: BTreeMap<String, String>,
+    resolved: ResolvedApp,
     runtime: Runtime,
     undo_stack: Vec<UndoEntry>,
-    redo_stack: Vec<String>,
+    redo_stack: Vec<ProjectSnapshot>,
     comparison: Option<ComparisonState>,
 }
 
@@ -193,8 +243,15 @@ impl SessionDoc {
         !self.redo_stack.is_empty()
     }
 
-    fn record_undo(&mut self, prev_source: String, group_id: Option<u64>) {
-        if prev_source == self.source {
+    fn snapshot(&self) -> ProjectSnapshot {
+        ProjectSnapshot {
+            main_source: self.source.clone(),
+            component_files: self.component_files.clone(),
+        }
+    }
+
+    fn record_undo(&mut self, prev: ProjectSnapshot, group_id: Option<u64>) {
+        if prev == self.snapshot() {
             return;
         }
         self.redo_stack.clear();
@@ -202,13 +259,13 @@ impl SessionDoc {
             && let Some(top) = self.undo_stack.last()
             && top.group_id == Some(gid)
         {
-            if top.source == self.source {
+            if top.snapshot == self.snapshot() {
                 self.undo_stack.pop();
             }
             return;
         }
         self.undo_stack.push(UndoEntry {
-            source: prev_source,
+            snapshot: prev,
             group_id,
         });
     }
@@ -235,13 +292,195 @@ struct PendingCapability {
 }
 
 pub fn default_compiler_registry() -> CompilerRegistry {
+    #[allow(unused_mut)]
     let mut registry = CompilerRegistry::new();
+    #[cfg(feature = "target-swiftui")]
     registry.register(SwiftUiCompiler);
-    registry.register(WebCompiler);
+    #[cfg(feature = "target-compose")]
     registry.register(ComposeCompiler);
-    registry.register(WinUi3Compiler);
-    registry.register(Gtk4Compiler);
     registry
+}
+
+fn disk_root_for(source_path: Option<&Path>) -> Option<PathBuf> {
+    source_path.map(|path| {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    })
+}
+
+fn enrich_tokens_snapshot(tokens: &mut TokensSnapshot, source_path: Option<&Path>) {
+    let root = disk_root_for(source_path);
+    tokens.project_root = root.as_ref().map(|p| p.to_string_lossy().into_owned());
+    for asset in &mut tokens.assets {
+        if asset.path.starts_with("http://") || asset.path.starts_with("https://") {
+            asset.resolved_path = Some(asset.path.clone());
+            asset.exists = true;
+            continue;
+        }
+        if let Some(root_dir) = &root {
+            let full = root_dir.join(&asset.path);
+            asset.resolved_path = Some(full.to_string_lossy().into_owned());
+            if let Ok(meta) = std::fs::metadata(&full)
+                && meta.is_file()
+            {
+                asset.exists = true;
+                asset.size_bytes = Some(meta.len());
+            } else {
+                asset.exists = false;
+                asset.size_bytes = None;
+            }
+        }
+    }
+}
+
+fn enrich_snapshot(mut snapshot: RuntimeSnapshot, source_path: Option<&Path>) -> RuntimeSnapshot {
+    enrich_tokens_snapshot(&mut snapshot.tokens, source_path);
+    snapshot
+}
+
+fn enrich_diff(mut diff: RenderDiff, source_path: Option<&Path>) -> RenderDiff {
+    if let Some(tokens) = diff.tokens.as_mut() {
+        enrich_tokens_snapshot(tokens, source_path);
+    }
+    diff
+}
+
+fn asset_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
+        Some("avif") => "image/avif",
+        _ => "application/octet-stream",
+    }
+}
+
+fn copy_project_assets_to_dir(
+    app: &refinel_core::App,
+    source_path: Option<&Path>,
+    output_dir: &Path,
+) -> std::io::Result<()> {
+    let Some(root) = disk_root_for(source_path) else {
+        return Ok(());
+    };
+    let mut rel_paths: HashSet<String> = HashSet::new();
+    for asset in &app.assets {
+        if !asset.path.starts_with("http://") && !asset.path.starts_with("https://") {
+            rel_paths.insert(asset.path.clone());
+        }
+    }
+    fn collect_direct_image_srcs(node: &ViewNode, out: &mut HashSet<String>) {
+        if node.kind == refinel_core::ast::ViewKind::Image
+            && let Some(prop) = node.prop("src")
+            && let refinel_core::ast::PropValue::Literal(refinel_core::ast::LiteralValue::Str(s)) =
+                &prop.value
+            && !s.starts_with("http://")
+            && !s.starts_with("https://")
+            && !s.starts_with('/')
+        {
+            out.insert(s.clone());
+        }
+        for child in &node.children {
+            collect_direct_image_srcs(child, out);
+        }
+    }
+    for screen in &app.screens {
+        collect_direct_image_srcs(&screen.view, &mut rel_paths);
+    }
+    for rel in rel_paths {
+        let rel_path = Path::new(&rel);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            continue;
+        }
+        let src = root.join(rel_path);
+        if src.is_file() {
+            let dst = output_dir.join(rel_path);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_project_state(
+    source: &str,
+    source_path: Option<&Path>,
+    component_files: &BTreeMap<String, String>,
+) -> Result<ResolvedApp, VerifyReport> {
+    let main_file_name = source_path
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str());
+    let disk_root = disk_root_for(source_path);
+    resolve_app(source, main_file_name, |rel| {
+        if let Some(known) = component_files.get(rel) {
+            return Ok(known.clone());
+        }
+        let Some(root) = &disk_root else {
+            return Err(format!(
+                "component import '{rel}' cannot be resolved without a project file path"
+            ));
+        };
+        std::fs::read_to_string(root.join(rel))
+            .map_err(|err| format!("failed to read component file '{rel}': {err}"))
+    })
+}
+
+fn resolve_project_from_disk(
+    source: &str,
+    source_path: Option<&Path>,
+) -> Result<ResolvedApp, VerifyReport> {
+    match source_path {
+        Some(path) => resolve_app_from_path(source, path),
+        None => resolve_app(source, None, |rel| {
+            Err(format!(
+                "component import '{rel}' cannot be resolved without a project file path"
+            ))
+        }),
+    }
+}
+
+fn resolve_and_verify(
+    source: &str,
+    source_path: Option<&Path>,
+    component_files: &BTreeMap<String, String>,
+    target: Option<TargetId>,
+) -> Result<ResolvedApp, VerifyReport> {
+    let resolved = resolve_project_state(source, source_path, component_files)?;
+    let report = resolved.verify(target);
+    if !report.valid {
+        return Err(report);
+    }
+    Ok(resolved)
+}
+
+fn resolve_and_verify_from_disk(
+    source: &str,
+    source_path: Option<&Path>,
+    target: Option<TargetId>,
+) -> Result<ResolvedApp, VerifyReport> {
+    let resolved = resolve_project_from_disk(source, source_path)?;
+    let report = resolved.verify(target);
+    if !report.valid {
+        return Err(report);
+    }
+    Ok(resolved)
 }
 
 struct CachedView {
@@ -311,18 +550,22 @@ impl DevSession {
         source_path: Option<PathBuf>,
         history_store: Option<UndoHistoryStore>,
     ) -> Result<Arc<Self>, SessionError> {
-        let report = verify_source(&source);
-        if !report.valid {
-            return Err(SessionError::VerificationFailed(report));
-        }
-        let app = parse_app(&source)?;
-        let runtime = Runtime::new(app)?;
+        let resolved = resolve_and_verify_from_disk(
+            &source,
+            source_path.as_deref(),
+            None,
+        )
+        .map_err(SessionError::VerificationFailed)?;
+        let component_files = resolved.component_files.clone();
+        let runtime = Runtime::new(resolved.app.clone())?;
         let initial_has_active_ticks = runtime.has_active_ticks();
         let initial_cached = build_cached_view(&runtime);
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let history_store = history_store.filter(|_| source_path.is_some());
         let (undo_stack, redo_stack) = match (&history_store, &source_path) {
-            (Some(store), Some(path)) => restore_undo_history(store, path, &source),
+            (Some(store), Some(path)) => {
+                restore_undo_history(store, path, &source, &component_files)
+            }
             _ => (Vec::new(), Vec::new()),
         };
 
@@ -331,6 +574,8 @@ impl DevSession {
             doc: AsyncMutex::new(SessionDoc {
                 source_path,
                 source,
+                component_files,
+                resolved,
                 runtime,
                 undo_stack,
                 redo_stack,
@@ -492,17 +737,338 @@ impl DevSession {
 
     pub async fn snapshot(&self) -> (RuntimeSnapshot, String) {
         let doc = self.doc.lock().await;
-        (doc.runtime.snapshot(), doc.source.clone())
+        (
+            enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref()),
+            doc.source.clone(),
+        )
     }
 
     pub async fn snapshot_with_history(&self) -> (RuntimeSnapshot, String, bool, bool) {
         let doc = self.doc.lock().await;
         (
-            doc.runtime.snapshot(),
+            enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref()),
             doc.source.clone(),
             doc.can_undo(),
             doc.can_redo(),
         )
+    }
+
+    pub async fn target_snapshot_with_history(
+        &self,
+        target: &EditTarget,
+        param_overrides: &BTreeMap<String, RuntimeValue>,
+    ) -> Result<(RuntimeSnapshot, String, bool, bool), SessionError> {
+        let mut doc = self.doc.lock().await;
+        match target {
+            EditTarget::Screen { name } => {
+                if doc.runtime.active_screen() != name {
+                    doc.runtime.switch_screen(name)?;
+                    self.refresh_cached_view(&doc.runtime);
+                }
+                let snap = enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref());
+                Ok((snap, doc.source.clone(), doc.can_undo(), doc.can_redo()))
+            }
+            EditTarget::Component { name } => {
+                let preview_app =
+                    build_component_preview_app(&doc.resolved.app, name, param_overrides)
+                        .map_err(SessionError::InvalidComponent)?;
+                let rt = Runtime::new(preview_app)?;
+                let mut snap = enrich_snapshot(rt.snapshot(), doc.source_path.as_deref());
+                let app_tokens = doc.runtime.tokens();
+                snap.tokens.screens = app_tokens.screens.clone();
+                snap.tokens.screen_summaries = app_tokens.screen_summaries.clone();
+                snap.tokens.components = app_tokens.components.clone();
+                for comp in &mut snap.tokens.components {
+                    if let Some(loaded) =
+                        doc.resolved.components.iter().find(|c| c.name == comp.name)
+                    {
+                        comp.file = loaded.file.clone();
+                    }
+                }
+                snap.revision = doc.runtime.revision();
+                Ok((snap, doc.source.clone(), doc.can_undo(), doc.can_redo()))
+            }
+        }
+    }
+
+    /// Generates a non-destructive preview snapshot for any screen or component without
+    /// modifying live runtime state, `screen_stack`, selection, or undo history.
+    pub async fn preview_target_snapshot(
+        &self,
+        target: &EditTarget,
+        param_overrides: &BTreeMap<String, RuntimeValue>,
+    ) -> Result<RuntimeSnapshot, SessionError> {
+        let doc = self.doc.lock().await;
+        match target {
+            EditTarget::Screen { name } => {
+                let mut snap = doc.runtime.preview_screen(name)?;
+                for comp in &mut snap.tokens.components {
+                    if let Some(loaded) =
+                        doc.resolved.components.iter().find(|c| c.name == comp.name)
+                    {
+                        comp.file = loaded.file.clone();
+                    }
+                }
+                Ok(enrich_snapshot(snap, doc.source_path.as_deref()))
+            }
+            EditTarget::Component { name } => {
+                let preview_app =
+                    build_component_preview_app(&doc.resolved.app, name, param_overrides)
+                        .map_err(SessionError::InvalidComponent)?;
+                let rt = Runtime::new(preview_app)?;
+                let mut snap = enrich_snapshot(rt.snapshot(), doc.source_path.as_deref());
+                let app_tokens = doc.runtime.tokens();
+                snap.tokens.screens = app_tokens.screens.clone();
+                snap.tokens.screen_summaries = app_tokens.screen_summaries.clone();
+                snap.tokens.components = app_tokens.components.clone();
+                for comp in &mut snap.tokens.components {
+                    if let Some(loaded) =
+                        doc.resolved.components.iter().find(|c| c.name == comp.name)
+                    {
+                        comp.file = loaded.file.clone();
+                    }
+                }
+                snap.revision = doc.runtime.revision();
+                Ok(snap)
+            }
+        }
+    }
+
+    pub async fn create_starter_component(&self, raw_name: &str) -> Result<String, SessionError> {
+        let name = raw_name.trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_uppercase())
+            || !name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            return Err(SessionError::InvalidComponent(
+                "コンポーネント名は大文字の英字で始めてください".to_string(),
+            ));
+        }
+        {
+            let doc = self.doc.lock().await;
+            if doc.resolved.app.components.iter().any(|c| c.name == name) {
+                return Err(SessionError::InvalidComponent(format!(
+                    "'{name}' はすでに存在します"
+                )));
+            }
+        }
+
+        let (has_surface, has_text, has_space_md, has_radius_md) = {
+            let doc = self.doc.lock().await;
+            let t = &doc.resolved.app.tokens;
+            (
+                t.colors.iter().any(|c| c.name == "surface"),
+                t.colors.iter().any(|c| c.name == "text"),
+                t.spaces.iter().any(|s| s.name == "md"),
+                t.radii.iter().any(|r| r.name == "md"),
+            )
+        };
+
+        let mut root_props = BTreeMap::new();
+        root_props.insert(
+            "padding".to_string(),
+            if has_space_md {
+                refinel_core::document::PropValueSpec::TokenRef {
+                    category: refinel_core::ast::TokenCategory::Space,
+                    name: "md".to_string(),
+                }
+            } else {
+                refinel_core::document::PropValueSpec::Literal(
+                    refinel_core::ast::LiteralValue::Int(16),
+                )
+            },
+        );
+        root_props.insert(
+            "radius".to_string(),
+            if has_radius_md {
+                refinel_core::document::PropValueSpec::TokenRef {
+                    category: refinel_core::ast::TokenCategory::Radius,
+                    name: "md".to_string(),
+                }
+            } else {
+                refinel_core::document::PropValueSpec::Literal(
+                    refinel_core::ast::LiteralValue::Int(12),
+                )
+            },
+        );
+        root_props.insert(
+            "bg".to_string(),
+            if has_surface {
+                refinel_core::document::PropValueSpec::TokenRef {
+                    category: refinel_core::ast::TokenCategory::Color,
+                    name: "surface".to_string(),
+                }
+            } else {
+                refinel_core::document::PropValueSpec::Literal(
+                    refinel_core::ast::LiteralValue::Str("#FFFFFF".to_string()),
+                )
+            },
+        );
+        root_props.insert(
+            "gap".to_string(),
+            refinel_core::document::PropValueSpec::Literal(refinel_core::ast::LiteralValue::Int(8)),
+        );
+
+        let mut title_props = BTreeMap::new();
+        title_props.insert(
+            "value".to_string(),
+            refinel_core::document::PropValueSpec::Expr(refinel_core::document::ExprSpec::Var(
+                "title".to_string(),
+            )),
+        );
+        title_props.insert(
+            "size".to_string(),
+            refinel_core::document::PropValueSpec::Literal(refinel_core::ast::LiteralValue::Int(16)),
+        );
+        title_props.insert(
+            "weight".to_string(),
+            refinel_core::document::PropValueSpec::Literal(
+                refinel_core::ast::LiteralValue::Keyword("semibold".to_string()),
+            ),
+        );
+        if has_text {
+            title_props.insert(
+                "color".to_string(),
+                refinel_core::document::PropValueSpec::TokenRef {
+                    category: refinel_core::ast::TokenCategory::Color,
+                    name: "text".to_string(),
+                },
+            );
+        }
+
+        let spec = ComponentSpec {
+            name: name.to_string(),
+            file: default_component_file_path(name),
+            params: vec![refinel_core::document::ComponentParamSpec {
+                name: "title".to_string(),
+                kind: refinel_core::ComponentParamKind::Value(
+                    refinel_core::ast::ValueType::String,
+                ),
+                default: Some(refinel_core::document::PropValueSpec::Literal(
+                    refinel_core::ast::LiteralValue::Str(name.to_string()),
+                )),
+            }],
+            view: refinel_core::document::NodeSpec {
+                id: Some("root".to_string()),
+                kind: "vstack".to_string(),
+                props: root_props,
+                states: Vec::new(),
+                condition: None,
+                for_loop: None,
+                children: vec![refinel_core::document::NodeSpec {
+                    id: Some("title".to_string()),
+                    kind: "text".to_string(),
+                    props: title_props,
+                    states: Vec::new(),
+                    condition: None,
+                    for_loop: None,
+                    children: Vec::new(),
+                }],
+            },
+        };
+
+        self.upsert_component(spec, None, true, None, None).await?;
+        Ok(name.to_string())
+    }
+
+    pub async fn resolve_asset_file(&self, rel_path: &str) -> Option<(PathBuf, &'static str)> {
+        let trimmed = rel_path.trim().trim_start_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let candidate = Path::new(trimmed);
+        if candidate.is_absolute()
+            || candidate
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return None;
+        }
+        let doc = self.doc.lock().await;
+        let root = disk_root_for(doc.source_path.as_deref())?;
+        let full = root.join(candidate);
+        if full.is_file() {
+            Some((full.clone(), asset_mime_type(&full)))
+        } else {
+            None
+        }
+    }
+
+    pub async fn list_assets(&self) -> Value {
+        let doc = self.doc.lock().await;
+        let mut tokens = doc.runtime.tokens().clone();
+        enrich_tokens_snapshot(&mut tokens, doc.source_path.as_deref());
+        let mut discovered_files = Vec::new();
+        if let Some(root) = disk_root_for(doc.source_path.as_deref()) {
+            let assets_dir = root.join("assets");
+            if let Ok(entries) = std::fs::read_dir(&assets_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file()
+                        && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    {
+                        let rel = format!("assets/{name}");
+                        if refinel_core::validate_asset_path(&rel).is_ok() {
+                            discovered_files.push(rel);
+                        }
+                    }
+                }
+            }
+        }
+        discovered_files.sort();
+        let declared: Vec<Value> = tokens
+            .assets
+            .iter()
+            .map(|a| {
+                let usage = tokens
+                    .usage_counts
+                    .get(&format!(":asset/{}", a.name))
+                    .copied()
+                    .unwrap_or(0);
+                serde_json::json!({
+                    "name": a.name,
+                    "path": a.path,
+                    "resolved_path": a.resolved_path,
+                    "exists": a.exists,
+                    "size_bytes": a.size_bytes,
+                    "usage_count": usage,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "project_root": tokens.project_root,
+            "assets": declared,
+            "discovered_files": discovered_files,
+        })
+    }
+
+    pub async fn copy_file_into_assets(
+        &self,
+        source_file: &Path,
+        target_rel: &str,
+    ) -> Result<String, SessionError> {
+        refinel_core::validate_asset_path(target_rel)
+            .map_err(SessionError::UnsafeOutputPath)?;
+        let doc = self.doc.lock().await;
+        let Some(root) = disk_root_for(doc.source_path.as_deref()) else {
+            return Err(SessionError::UnsafeOutputPath(
+                "cannot import asset file for an in-memory session without a project path"
+                    .to_string(),
+            ));
+        };
+        let dst = root.join(target_rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if source_file != dst {
+            std::fs::copy(source_file, &dst)?;
+        }
+        Ok(target_rel.to_string())
     }
 
     pub async fn variants_message(&self) -> ServerMessage {
@@ -555,7 +1121,7 @@ impl DevSession {
     ) {
         let doc = self.doc.lock().await;
         (
-            doc.runtime.snapshot(),
+            enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref()),
             doc.source.clone(),
             doc.can_undo(),
             doc.can_redo(),
@@ -568,7 +1134,7 @@ impl DevSession {
         let rx = self.tx.subscribe();
         let selection = self.resolve_selection_with_doc(&doc);
         InitialWsState {
-            snapshot: doc.runtime.snapshot(),
+            snapshot: enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref()),
             source: doc.source.clone(),
             can_undo: doc.can_undo(),
             can_redo: doc.can_redo(),
@@ -603,6 +1169,27 @@ impl DevSession {
     pub async fn get_document(&self) -> DocumentResponse {
         let doc = self.doc.lock().await;
         let revision = doc.runtime.revision();
+        let mut document = DocumentSpec::from_app(doc.runtime.app());
+        document.imports = doc.resolved.imports.clone();
+        let imported_files: HashMap<&str, &str> = doc
+            .resolved
+            .components
+            .iter()
+            .map(|c| (c.name.as_str(), c.file.as_str()))
+            .collect();
+        document.components = doc
+            .runtime
+            .app()
+            .components
+            .iter()
+            .map(|decl| {
+                let file = imported_files
+                    .get(decl.name.as_str())
+                    .copied()
+                    .unwrap_or("");
+                ComponentSpec::from_decl(decl, file)
+            })
+            .collect();
         DocumentResponse {
             path: doc
                 .source_path
@@ -610,8 +1197,27 @@ impl DevSession {
                 .map(|p| p.to_string_lossy().into_owned()),
             revision,
             active_screen: doc.runtime.active_screen().to_string(),
-            document: DocumentSpec::from_app(doc.runtime.app()),
+            document,
         }
+    }
+
+    pub async fn get_component(&self, name: &str) -> Option<ComponentSpec> {
+        let doc = self.doc.lock().await;
+        let imported_file = doc
+            .resolved
+            .components
+            .iter()
+            .find(|component| component.name == name)
+            .map(|component| component.file.as_str())
+            .unwrap_or("");
+        doc.runtime
+            .app()
+            .find_component(name)
+            .map(|decl| ComponentSpec::from_decl(decl, imported_file))
+    }
+
+    pub async fn active_screen_name(&self) -> String {
+        self.doc.lock().await.runtime.active_screen().to_string()
     }
 
     pub fn select_node(
@@ -749,7 +1355,10 @@ impl DevSession {
         StateResponse {
             app_name: doc.runtime.app().name.clone(),
             screen: doc.runtime.active_screen().to_string(),
+            screens: doc.runtime.screens(),
+            can_go_back: doc.runtime.can_go_back(),
             state: doc.runtime.state().clone(),
+            shared_state: doc.runtime.shared_state().clone(),
             revision: doc.runtime.revision(),
             mock_mode: self.is_mock_mode(),
             connected_clients: self.connected_clients(),
@@ -761,6 +1370,15 @@ impl DevSession {
 
     pub async fn commit_ops(&self, ops: Vec<RewriteOp>) -> Result<CommitResult, SessionError> {
         self.commit_ops_checked(ops, None).await
+    }
+
+    pub async fn commit_ops_for_target(
+        &self,
+        target: Option<&EditTarget>,
+        ops: Vec<RewriteOp>,
+    ) -> Result<CommitResult, SessionError> {
+        self.commit_ops_checked_with_group_and_target(ops, None, None, target)
+            .await
     }
 
     pub async fn commit_ops_checked(
@@ -778,6 +1396,18 @@ impl DevSession {
         expected_revision: Option<u64>,
         undo_group_id: Option<u64>,
     ) -> Result<CommitResult, SessionError> {
+        self.commit_ops_checked_with_group_and_target(ops, expected_revision, undo_group_id, None)
+            .await
+    }
+
+    pub async fn commit_ops_checked_with_group_and_target(
+        &self,
+        ops: Vec<RewriteOp>,
+        expected_revision: Option<u64>,
+        undo_group_id: Option<u64>,
+        target: Option<&EditTarget>,
+    ) -> Result<CommitResult, SessionError> {
+        let component_scope = target.and_then(EditTarget::component_name);
         let mut doc = self.doc.lock().await;
         if let Some(expected) = expected_revision {
             let current = doc.runtime.revision();
@@ -785,19 +1415,73 @@ impl DevSession {
                 return Err(SessionError::RevisionConflict { expected, current });
             }
         }
+        let mut new_source = doc.source.clone();
+        let mut working_files = doc.component_files.clone();
         let previous_screen = doc.runtime.active_screen().to_string();
         let (preferred_screen, node_renames, removed_nodes) =
             collect_op_rename_effects(&ops, &previous_screen);
-        let (new_source, new_app) = apply_and_verify(&doc.source, &ops)?;
+        let mut active_screen = previous_screen;
+        for op in &ops {
+            let resolved = resolve_project_state(
+                &new_source,
+                doc.source_path.as_deref(),
+                &working_files,
+            )
+            .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
+            let result = if component_scope.is_some() {
+                apply_rewrite_to_project_scoped(
+                    &resolved,
+                    &new_source,
+                    &working_files,
+                    component_scope,
+                    op,
+                )?
+            } else {
+                apply_rewrite_to_project_in_screen(
+                    &resolved,
+                    &new_source,
+                    &working_files,
+                    op,
+                    Some(&active_screen),
+                )?
+            };
+            new_source = result.main_source;
+            working_files = result.component_files;
+            advance_active_screen_for_op(&mut active_screen, op);
+        }
+        let new_resolved = resolve_and_verify(
+            &new_source,
+            doc.source_path.as_deref(),
+            &working_files,
+            None,
+        )
+        .map_err(SessionError::VerificationFailed)?;
+        let changed = new_source != doc.source
+            || new_resolved.component_files != doc.component_files;
         let diff = doc
             .runtime
-            .reload_with_screen(new_app, preferred_screen.as_deref())?;
+            .reload_with_screen(new_resolved.app.clone(), preferred_screen.as_deref())?;
 
         if let Some(path) = &doc.source_path {
-            atomic_write_file(path, new_source.as_bytes())?;
+            if new_source != doc.source {
+                atomic_write_file(path, new_source.as_bytes())?;
+            }
+            let root = disk_root_for(Some(path)).unwrap_or_default();
+            for (rel, contents) in &new_resolved.component_files {
+                if doc.component_files.get(rel) != Some(contents) {
+                    let target = root.join(rel);
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    atomic_write_file(&target, contents.as_bytes())?;
+                }
+            }
         }
-        let prev_source = std::mem::replace(&mut doc.source, new_source);
-        doc.record_undo(prev_source, undo_group_id);
+        let prev_snapshot = doc.snapshot();
+        doc.source = new_source;
+        doc.component_files = new_resolved.component_files.clone();
+        doc.resolved = new_resolved;
+        doc.record_undo(prev_snapshot, undo_group_id);
         self.persist_history(&doc);
         self.refresh_cached_view(&doc.runtime);
 
@@ -808,6 +1492,7 @@ impl DevSession {
             diff.screen.is_some(),
         );
 
+        let diff = enrich_diff(diff, doc.source_path.as_deref());
         let revision = diff.revision;
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
@@ -826,7 +1511,489 @@ impl DevSession {
         Ok(CommitResult {
             ok: true,
             revision,
+            changed,
             diff,
+        })
+    }
+
+    pub async fn commit_batch_edits_checked_with_group(
+        &self,
+        edits: Vec<BatchEdit>,
+        expected_revision: Option<u64>,
+        undo_group_id: Option<u64>,
+    ) -> Result<CommitResult, SessionError> {
+        let mut doc = self.doc.lock().await;
+        if let Some(expected) = expected_revision {
+            let current = doc.runtime.revision();
+            if current != expected {
+                return Err(SessionError::RevisionConflict { expected, current });
+            }
+        }
+        let mut upserts = Vec::new();
+        let mut rewrites = Vec::new();
+        let mut removals = Vec::new();
+        for edit in edits {
+            match edit {
+                BatchEdit::UpsertComponent { .. } => upserts.push(edit),
+                BatchEdit::Rewrite(op) => rewrites.push(op),
+                BatchEdit::RemoveComponent { .. } => removals.push(edit),
+            }
+        }
+
+        let mut new_source = doc.source.clone();
+        let mut working_files = doc.component_files.clone();
+        let mut removed_files: Vec<String> = Vec::new();
+        let previous_screen = doc.runtime.active_screen().to_string();
+        let (preferred_screen, node_renames, removed_nodes) =
+            collect_op_rename_effects(&rewrites, &previous_screen);
+        let mut active_screen = previous_screen;
+        let root = disk_root_for(doc.source_path.as_deref());
+        let main_file_name = doc
+            .source_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .map(String::from);
+
+        for edit in upserts {
+            let BatchEdit::UpsertComponent {
+                component,
+                file,
+                import,
+            } = edit
+            else {
+                unreachable!()
+            };
+            let current_resolved =
+                resolve_project_state(&new_source, doc.source_path.as_deref(), &working_files)
+                    .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
+            let file_key = match file.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+                Some(raw) => {
+                    normalize_import_path(None, raw).map_err(SessionError::InvalidComponent)?
+                }
+                None => current_resolved
+                    .components
+                    .iter()
+                    .find(|existing| existing.name == component.name)
+                    .map(|existing| existing.file.clone())
+                    .unwrap_or_else(|| default_component_file_path(&component.name)),
+            };
+            if main_file_name.as_deref() == Some(file_key.as_str()) {
+                return Err(SessionError::InvalidComponent(format!(
+                    "component file '{file_key}' cannot overwrite the main app file"
+                )));
+            }
+            let old_file_source = if let Some(known) = working_files.get(&file_key) {
+                known.clone()
+            } else if let Some(root) = &root {
+                std::fs::read_to_string(root.join(&file_key)).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let new_file_source = upsert_component_source(&old_file_source, &component)
+                .map_err(SessionError::InvalidComponent)?;
+            working_files.insert(file_key.clone(), new_file_source);
+            removed_files.retain(|f| f != &file_key);
+            if import {
+                new_source = apply_rewrite_with_app(
+                    &new_source,
+                    &current_resolved.app,
+                    &RewriteOp::AddImport { path: file_key },
+                )?;
+            }
+        }
+
+        for op in &rewrites {
+            let resolved =
+                resolve_project_state(&new_source, doc.source_path.as_deref(), &working_files)
+                    .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
+            let result = apply_rewrite_to_project_in_screen(
+                &resolved,
+                &new_source,
+                &working_files,
+                op,
+                Some(&active_screen),
+            )?;
+            new_source = result.main_source;
+            working_files = result.component_files;
+            advance_active_screen_for_op(&mut active_screen, op);
+        }
+
+        for edit in removals {
+            let BatchEdit::RemoveComponent { name, file } = edit else {
+                unreachable!()
+            };
+            let current_resolved =
+                resolve_project_state(&new_source, doc.source_path.as_deref(), &working_files)
+                    .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
+            let requested_file = match file.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+                Some(raw) => Some(
+                    normalize_import_path(None, raw).map_err(SessionError::InvalidComponent)?,
+                ),
+                None => None,
+            };
+            let component = current_resolved
+                .components
+                .iter()
+                .find(|component| {
+                    component.name == name
+                        && requested_file
+                            .as_deref()
+                            .is_none_or(|file| component.file == file)
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    SessionError::InvalidComponent(format!("component '{name}' not found"))
+                })?;
+            let file_key = component.file;
+            let old_file_source = if let Some(known) = working_files.get(&file_key) {
+                known.clone()
+            } else if let Some(root) = &root {
+                std::fs::read_to_string(root.join(&file_key))
+                    .map_err(|err| SessionError::InvalidComponent(err.to_string()))?
+            } else {
+                return Err(SessionError::InvalidComponent(format!(
+                    "component file '{file_key}' is unavailable"
+                )));
+            };
+            let new_file_source = remove_component_source(&old_file_source, &name)
+                .map_err(SessionError::InvalidComponent)?;
+            match new_file_source {
+                Some(source) => {
+                    working_files.insert(file_key, source);
+                }
+                None => {
+                    working_files.remove(&file_key);
+                    if !removed_files.contains(&file_key) {
+                        removed_files.push(file_key.clone());
+                    }
+                    new_source = apply_rewrite_with_app(
+                        &new_source,
+                        &current_resolved.app,
+                        &RewriteOp::RemoveImport { path: file_key },
+                    )?;
+                }
+            }
+        }
+
+        let new_resolved = resolve_and_verify(
+            &new_source,
+            doc.source_path.as_deref(),
+            &working_files,
+            None,
+        )
+        .map_err(SessionError::VerificationFailed)?;
+        let changed =
+            new_source != doc.source || new_resolved.component_files != doc.component_files;
+        let diff = doc
+            .runtime
+            .reload_with_screen(new_resolved.app.clone(), preferred_screen.as_deref())?;
+
+        if let Some(path) = &doc.source_path {
+            if new_source != doc.source {
+                atomic_write_file(path, new_source.as_bytes())?;
+            }
+            let root = disk_root_for(Some(path)).unwrap_or_default();
+            for (rel, contents) in &new_resolved.component_files {
+                if doc.component_files.get(rel) != Some(contents) {
+                    let target = root.join(rel);
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    atomic_write_file(&target, contents.as_bytes())?;
+                }
+            }
+            for rel in &removed_files {
+                if !new_resolved.component_files.contains_key(rel) {
+                    let target = root.join(rel);
+                    match std::fs::remove_file(&target) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+        }
+
+        let prev_snapshot = doc.snapshot();
+        doc.source = new_source;
+        doc.component_files = new_resolved.component_files.clone();
+        doc.resolved = new_resolved;
+        doc.record_undo(prev_snapshot, undo_group_id);
+        self.persist_history(&doc);
+        self.refresh_cached_view(&doc.runtime);
+
+        let selection_sync = self.update_selection_after_renames(
+            &doc,
+            &node_renames,
+            &removed_nodes,
+            diff.screen.is_some(),
+        );
+        let diff = enrich_diff(diff, doc.source_path.as_deref());
+        let revision = diff.revision;
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let source = doc.source.clone();
+        let _ = self.tx.send(ServerMessage::Diff {
+            diff: diff.clone(),
+            source: Some(source),
+            can_undo,
+            can_redo,
+        });
+        if let Some(selection) = selection_sync {
+            let _ = self.tx.send(ServerMessage::SelectionSync { selection });
+        }
+        self.clear_active_preview_if_present();
+
+        Ok(CommitResult {
+            ok: true,
+            revision,
+            changed,
+            diff,
+        })
+    }
+
+    pub async fn upsert_component(
+        &self,
+        component: ComponentSpec,
+        file: Option<String>,
+        import: bool,
+        expected_revision: Option<u64>,
+        undo_group_id: Option<u64>,
+    ) -> Result<ComponentEditResult, SessionError> {
+        let mut doc = self.doc.lock().await;
+        if let Some(expected) = expected_revision {
+            let current = doc.runtime.revision();
+            if current != expected {
+                return Err(SessionError::RevisionConflict { expected, current });
+            }
+        }
+        let file_key = match file.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+            Some(raw) => {
+                normalize_import_path(None, raw).map_err(SessionError::InvalidComponent)?
+            }
+            None => doc
+                .resolved
+                .components
+                .iter()
+                .find(|existing| existing.name == component.name)
+                .map(|existing| existing.file.clone())
+                .unwrap_or_else(|| default_component_file_path(&component.name)),
+        };
+        let main_file_name = doc
+            .source_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str());
+        if main_file_name == Some(file_key.as_str()) {
+            return Err(SessionError::InvalidComponent(format!(
+                "component file '{file_key}' cannot overwrite the main app file"
+            )));
+        }
+        let root = disk_root_for(doc.source_path.as_deref());
+        let old_file_source = if let Some(known) = doc.component_files.get(&file_key) {
+            known.clone()
+        } else if let Some(root) = &root {
+            std::fs::read_to_string(root.join(&file_key)).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let new_file_source = upsert_component_source(&old_file_source, &component)
+            .map_err(SessionError::InvalidComponent)?;
+        let mut candidate_files = doc.component_files.clone();
+        candidate_files.insert(file_key.clone(), new_file_source.clone());
+        let new_main = if import {
+            apply_rewrite_with_app(
+                &doc.source,
+                &doc.resolved.app,
+                &RewriteOp::AddImport {
+                    path: file_key.clone(),
+                },
+            )?
+        } else {
+            doc.source.clone()
+        };
+        let new_resolved = resolve_and_verify(
+            &new_main,
+            doc.source_path.as_deref(),
+            &candidate_files,
+            None,
+        )
+        .map_err(SessionError::VerificationFailed)?;
+
+        if let Some(path) = &doc.source_path {
+            if new_main != doc.source {
+                atomic_write_file(path, new_main.as_bytes())?;
+            }
+            let root = disk_root_for(Some(path)).unwrap_or_default();
+            let target = root.join(&file_key);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if new_file_source != old_file_source || !target.exists() {
+                atomic_write_file(&target, new_file_source.as_bytes())?;
+            }
+        }
+
+        let diff = enrich_diff(doc.runtime.reload(new_resolved.app.clone())?, doc.source_path.as_deref());
+        let imported = new_resolved.imports.contains(&file_key);
+        let prev_snapshot = doc.snapshot();
+        doc.source = new_main;
+        doc.component_files = new_resolved.component_files.clone();
+        doc.resolved = new_resolved;
+        doc.record_undo(prev_snapshot, undo_group_id);
+        self.persist_history(&doc);
+        self.refresh_cached_view(&doc.runtime);
+
+        let revision = diff.revision;
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let source = doc.source.clone();
+        let _ = self.tx.send(ServerMessage::Diff {
+            diff,
+            source: Some(source),
+            can_undo,
+            can_redo,
+        });
+        self.clear_active_preview_if_present();
+
+        Ok(ComponentEditResult {
+            ok: true,
+            revision,
+            changed: true,
+            file: file_key,
+            imported,
+            removed_file: false,
+        })
+    }
+
+    pub async fn remove_component(
+        &self,
+        name: &str,
+        file: Option<String>,
+        expected_revision: Option<u64>,
+        undo_group_id: Option<u64>,
+    ) -> Result<ComponentEditResult, SessionError> {
+        let mut doc = self.doc.lock().await;
+        if let Some(expected) = expected_revision {
+            let current = doc.runtime.revision();
+            if current != expected {
+                return Err(SessionError::RevisionConflict { expected, current });
+            }
+        }
+        let requested_file = match file.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+            Some(raw) => Some(
+                normalize_import_path(None, raw).map_err(SessionError::InvalidComponent)?,
+            ),
+            None => None,
+        };
+        let component = doc
+            .resolved
+            .components
+            .iter()
+            .find(|component| {
+                component.name == name
+                    && requested_file
+                        .as_deref()
+                        .is_none_or(|file| component.file == file)
+            })
+            .cloned()
+            .ok_or_else(|| {
+                SessionError::InvalidComponent(format!("component '{name}' not found"))
+            })?;
+        let file_key = component.file.clone();
+        let root = disk_root_for(doc.source_path.as_deref());
+        let old_file_source = if let Some(known) = doc.component_files.get(&file_key) {
+            known.clone()
+        } else if let Some(root) = &root {
+            std::fs::read_to_string(root.join(&file_key))
+                .map_err(|err| SessionError::InvalidComponent(err.to_string()))?
+        } else {
+            return Err(SessionError::InvalidComponent(format!(
+                "component file '{file_key}' is unavailable"
+            )));
+        };
+        let new_file_source = remove_component_source(&old_file_source, name)
+            .map_err(SessionError::InvalidComponent)?;
+        let removed_file = new_file_source.is_none();
+        let mut candidate_files = doc.component_files.clone();
+        match &new_file_source {
+            Some(source) => {
+                candidate_files.insert(file_key.clone(), source.clone());
+            }
+            None => {
+                candidate_files.remove(&file_key);
+            }
+        }
+        let new_main = if removed_file {
+            apply_rewrite_with_app(
+                &doc.source,
+                &doc.resolved.app,
+                &RewriteOp::RemoveImport {
+                    path: file_key.clone(),
+                },
+            )?
+        } else {
+            doc.source.clone()
+        };
+        let new_resolved = resolve_and_verify(
+            &new_main,
+            doc.source_path.as_deref(),
+            &candidate_files,
+            None,
+        )
+        .map_err(SessionError::VerificationFailed)?;
+
+        if let Some(path) = &doc.source_path {
+            if new_main != doc.source {
+                atomic_write_file(path, new_main.as_bytes())?;
+            }
+            let root = disk_root_for(Some(path)).unwrap_or_default();
+            let target = root.join(&file_key);
+            match &new_file_source {
+                Some(source) => {
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    atomic_write_file(&target, source.as_bytes())?;
+                }
+                None => match std::fs::remove_file(&target) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                },
+            }
+        }
+
+        let diff = enrich_diff(doc.runtime.reload(new_resolved.app.clone())?, doc.source_path.as_deref());
+        let imported = new_resolved.imports.contains(&file_key);
+        let prev_snapshot = doc.snapshot();
+        doc.source = new_main;
+        doc.component_files = new_resolved.component_files.clone();
+        doc.resolved = new_resolved;
+        doc.record_undo(prev_snapshot, undo_group_id);
+        self.persist_history(&doc);
+        self.refresh_cached_view(&doc.runtime);
+
+        let revision = diff.revision;
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let source = doc.source.clone();
+        let _ = self.tx.send(ServerMessage::Diff {
+            diff,
+            source: Some(source),
+            can_undo,
+            can_redo,
+        });
+        self.clear_active_preview_if_present();
+
+        Ok(ComponentEditResult {
+            ok: true,
+            revision,
+            changed: true,
+            file: file_key,
+            imported,
+            removed_file,
         })
     }
 
@@ -842,11 +2009,31 @@ impl DevSession {
         };
 
         let disk_source = tokio::fs::read_to_string(&path).await?;
-        {
+        let root = disk_root_for(Some(&path)).unwrap_or_default();
+        let changed_on_disk = {
             let doc = self.doc.lock().await;
-            if doc.source == disk_source {
-                return Ok(false);
+            if doc.source != disk_source {
+                true
+            } else {
+                let mut changed = false;
+                for (rel, known) in &doc.component_files {
+                    match tokio::fs::read_to_string(root.join(rel)).await {
+                        Ok(disk) if disk != *known => {
+                            changed = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                changed
             }
+        };
+        if !changed_on_disk {
+            return Ok(false);
         }
 
         if !self
@@ -857,23 +2044,20 @@ impl DevSession {
         }
 
         let mut doc = self.doc.lock().await;
-        if doc.source == disk_source {
-            return Ok(false);
-        }
+        let disk_source = std::fs::read_to_string(&path)?;
+        let resolved = resolve_and_verify_from_disk(&disk_source, Some(&path), None)
+            .map_err(SessionError::VerificationFailed)?;
+        doc.runtime.reload(resolved.app.clone())?;
 
-        let report = verify_source(&disk_source);
-        if !report.valid {
-            return Err(SessionError::VerificationFailed(report));
-        }
-        let new_app = parse_app(&disk_source)?;
-        doc.runtime.reload(new_app)?;
-
-        let prev_source = std::mem::replace(&mut doc.source, disk_source);
-        doc.record_undo(prev_source, None);
+        let prev_snapshot = doc.snapshot();
+        doc.source = disk_source;
+        doc.component_files = resolved.component_files.clone();
+        doc.resolved = resolved;
+        doc.record_undo(prev_snapshot, None);
         self.persist_history(&doc);
         self.refresh_cached_view(&doc.runtime);
 
-        let snapshot = doc.runtime.snapshot();
+        let snapshot = enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref());
         let source = doc.source.clone();
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
@@ -893,15 +2077,15 @@ impl DevSession {
     pub fn spawn_file_watcher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let session = Arc::clone(self);
         tokio::spawn(async move {
-            let mut last_failed_source: Option<String> = None;
+            let mut last_failed_signature: Option<String> = None;
             let mut interval = tokio::time::interval(Duration::from_millis(500));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
                 interval.tick().await;
-                let source_path = {
+                let (source_path, tracked_files) = {
                     let doc = session.doc.lock().await;
-                    doc.source_path.clone()
+                    (doc.source_path.clone(), doc.component_files.clone())
                 };
                 let Some(path) = source_path else {
                     break;
@@ -909,18 +2093,28 @@ impl DevSession {
                 let Ok(disk_source) = tokio::fs::read_to_string(&path).await else {
                     continue;
                 };
-                if last_failed_source.as_deref() == Some(disk_source.as_str()) {
+                let root = disk_root_for(Some(&path)).unwrap_or_default();
+                let mut signature = disk_source.clone();
+                for rel in tracked_files.keys() {
+                    signature.push('\u{1f}');
+                    if let Ok(source) = tokio::fs::read_to_string(root.join(rel)).await {
+                        signature.push_str(&source);
+                    } else {
+                        signature.push_str("<missing>");
+                    }
+                }
+                if last_failed_signature.as_deref() == Some(signature.as_str()) {
                     continue;
                 }
                 match session.reload_from_disk_if_changed().await {
                     Ok(true) => {
-                        last_failed_source = None;
+                        last_failed_signature = None;
                     }
                     Ok(false) => {
-                        last_failed_source = None;
+                        last_failed_signature = None;
                     }
                     Err(err) => {
-                        last_failed_source = Some(disk_source);
+                        last_failed_signature = Some(signature);
                         let _ = session.tx.send(ServerMessage::Error {
                             message: format!("外部編集の検証に失敗しました: {err}"),
                         });
@@ -932,28 +2126,18 @@ impl DevSession {
 
     pub async fn undo(&self) -> Result<Option<RuntimeSnapshot>, SessionError> {
         let mut doc = self.doc.lock().await;
-        let Some(target_source) = doc.undo_stack.last().map(|e| e.source.clone()) else {
+        let Some(target) = doc.undo_stack.last().map(|entry| entry.snapshot.clone()) else {
             return Ok(None);
         };
-
-        let report = verify_source(&target_source);
-        if !report.valid {
-            return Err(SessionError::VerificationFailed(report));
-        }
-        let app = parse_app(&target_source)?;
-        doc.runtime.reload(app)?;
-
-        if let Some(path) = &doc.source_path {
-            atomic_write_file(path, target_source.as_bytes())?;
-        }
-
+        let current_snapshot = doc.snapshot();
+        let snapshot = enrich_snapshot(
+            self.restore_project_snapshot(&mut doc, target).await?,
+            doc.source_path.as_deref(),
+        );
         doc.undo_stack.pop();
-        let prev_source = std::mem::replace(&mut doc.source, target_source);
-        doc.redo_stack.push(prev_source);
+        doc.redo_stack.push(current_snapshot);
         self.persist_history(&doc);
-        self.refresh_cached_view(&doc.runtime);
 
-        let snapshot = doc.runtime.snapshot();
         let source = doc.source.clone();
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
@@ -970,31 +2154,21 @@ impl DevSession {
 
     pub async fn redo(&self) -> Result<Option<RuntimeSnapshot>, SessionError> {
         let mut doc = self.doc.lock().await;
-        let Some(target_source) = doc.redo_stack.last().cloned() else {
+        let Some(target) = doc.redo_stack.last().cloned() else {
             return Ok(None);
         };
-
-        let report = verify_source(&target_source);
-        if !report.valid {
-            return Err(SessionError::VerificationFailed(report));
-        }
-        let app = parse_app(&target_source)?;
-        doc.runtime.reload(app)?;
-
-        if let Some(path) = &doc.source_path {
-            atomic_write_file(path, target_source.as_bytes())?;
-        }
-
+        let current_snapshot = doc.snapshot();
+        let snapshot = enrich_snapshot(
+            self.restore_project_snapshot(&mut doc, target).await?,
+            doc.source_path.as_deref(),
+        );
         doc.redo_stack.pop();
-        let prev_source = std::mem::replace(&mut doc.source, target_source);
         doc.undo_stack.push(UndoEntry {
-            source: prev_source,
+            snapshot: current_snapshot,
             group_id: None,
         });
         self.persist_history(&doc);
-        self.refresh_cached_view(&doc.runtime);
 
-        let snapshot = doc.runtime.snapshot();
         let source = doc.source.clone();
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
@@ -1007,6 +2181,42 @@ impl DevSession {
         self.clear_active_preview_if_present();
 
         Ok(Some(snapshot))
+    }
+
+    async fn restore_project_snapshot(
+        &self,
+        doc: &mut SessionDoc,
+        target: ProjectSnapshot,
+    ) -> Result<RuntimeSnapshot, SessionError> {
+        let resolved = resolve_and_verify(
+            &target.main_source,
+            doc.source_path.as_deref(),
+            &target.component_files,
+            None,
+        )
+        .map_err(SessionError::VerificationFailed)?;
+        doc.runtime.reload(resolved.app.clone())?;
+        if let Some(path) = &doc.source_path {
+            if target.main_source != doc.source {
+                atomic_write_file(path, target.main_source.as_bytes())?;
+            }
+            let root = disk_root_for(Some(path)).unwrap_or_default();
+            for (rel, content) in &target.component_files {
+                if doc.component_files.get(rel) == Some(content) {
+                    continue;
+                }
+                let target_path = root.join(rel);
+                if let Some(parent) = target_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                atomic_write_file(&target_path, content.as_bytes())?;
+            }
+        }
+        doc.source = target.main_source;
+        doc.component_files = target.component_files;
+        doc.resolved = resolved;
+        self.refresh_cached_view(&doc.runtime);
+        Ok(doc.runtime.snapshot())
     }
 
     pub async fn set_state(
@@ -1028,6 +2238,44 @@ impl DevSession {
         Ok(diff)
     }
 
+    pub async fn select_screen(&self, screen: &str) -> Result<RenderDiff, SessionError> {
+        let mut doc = self.doc.lock().await;
+        let diff = doc.runtime.select_screen(screen)?;
+        self.refresh_cached_view(&doc.runtime);
+        if diff.screen.is_some() {
+            self.select_node(None, None, None);
+        }
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let _ = self.tx.send(ServerMessage::Diff {
+            diff: diff.clone(),
+            source: None,
+            can_undo,
+            can_redo,
+        });
+        Ok(diff)
+    }
+
+    pub async fn navigate_back(&self) -> Result<Option<RenderDiff>, SessionError> {
+        let mut doc = self.doc.lock().await;
+        let Some(diff) = doc.runtime.navigate_back()? else {
+            return Ok(None);
+        };
+        self.refresh_cached_view(&doc.runtime);
+        if diff.screen.is_some() {
+            self.select_node(None, None, None);
+        }
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let _ = self.tx.send(ServerMessage::Diff {
+            diff: diff.clone(),
+            source: None,
+            can_undo,
+            can_redo,
+        });
+        Ok(Some(diff))
+    }
+
     pub async fn invoke_action(
         &self,
         action: &str,
@@ -1037,6 +2285,9 @@ impl DevSession {
         let host = SessionCapabilityHost { session: self };
         let diff = doc.runtime.dispatch_action(action, &args, &host).await?;
         self.refresh_cached_view(&doc.runtime);
+        if diff.screen.is_some() {
+            self.select_node(None, None, None);
+        }
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
         let _ = self.tx.send(ServerMessage::Diff {
@@ -1076,6 +2327,9 @@ impl DevSession {
             return Ok(None);
         };
         self.refresh_cached_view(&doc.runtime);
+        if diff.screen.is_some() {
+            self.select_node(None, None, None);
+        }
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
         let _ = self.tx.send(ServerMessage::Diff {
@@ -1194,22 +2448,27 @@ impl DevSession {
             let full_source = if starts_with_app_form(trimmed_sexpr) {
                 trimmed_sexpr.to_string()
             } else {
-                apply_rewrites(
+                apply_rewrite_with_app(
                     &doc.source,
-                    &[RewriteOp::ReplaceScreen {
+                    &doc.resolved.app,
+                    &RewriteOp::ReplaceScreen {
                         screen_name: Some(active_screen.clone()),
                         new_sexpr: trimmed_sexpr.to_string(),
-                    }],
+                    },
                 )?
             };
 
-            let report = verify_source(&full_source);
-            if !report.valid {
-                return Err(SessionError::VariantVerificationFailed { id, report });
-            }
-
-            let app = parse_app(&full_source)?;
-            let runtime = Runtime::new(app)?;
+            let resolved = resolve_and_verify(
+                &full_source,
+                doc.source_path.as_deref(),
+                &doc.component_files,
+                None,
+            )
+            .map_err(|report| SessionError::VariantVerificationFailed {
+                id: id.clone(),
+                report,
+            })?;
+            let runtime = Runtime::new(resolved.app)?;
 
             built_variants.push(ComparisonVariant {
                 id,
@@ -1475,13 +2734,15 @@ impl DevSession {
             (variant.source.clone(), variant.runtime.state().clone())
         };
 
-        let report = verify_source(&adopted_source);
-        if !report.valid {
-            return Err(SessionError::VerificationFailed(report));
-        }
-        let adopted_app = parse_app(&adopted_source)?;
+        let adopted_resolved = resolve_and_verify(
+            &adopted_source,
+            doc.source_path.as_deref(),
+            &doc.component_files,
+            None,
+        )
+        .map_err(SessionError::VerificationFailed)?;
 
-        doc.runtime.reload(adopted_app)?;
+        doc.runtime.reload(adopted_resolved.app.clone())?;
         if !adopted_live_state.is_empty() {
             doc.runtime.sync_shared_state(&adopted_live_state)?;
         }
@@ -1490,13 +2751,16 @@ impl DevSession {
             atomic_write_file(path, adopted_source.as_bytes())?;
         }
 
-        let prev_source = std::mem::replace(&mut doc.source, adopted_source);
-        doc.record_undo(prev_source, None);
+        let prev_snapshot = doc.snapshot();
+        doc.source = adopted_source;
+        doc.component_files = adopted_resolved.component_files.clone();
+        doc.resolved = adopted_resolved;
+        doc.record_undo(prev_snapshot, None);
         doc.comparison = None;
         self.persist_history(&doc);
         self.refresh_cached_view(&doc.runtime);
 
-        let snapshot = doc.runtime.snapshot();
+        let snapshot = enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref());
         let source = doc.source.clone();
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
@@ -1522,7 +2786,7 @@ impl DevSession {
         let mut doc = self.doc.lock().await;
         doc.comparison = None;
         self.refresh_cached_view(&doc.runtime);
-        let snapshot = doc.runtime.snapshot();
+        let snapshot = enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref());
         let source = doc.source.clone();
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
@@ -1551,12 +2815,15 @@ impl DevSession {
             ),
             None => None,
         };
+        let doc = self.doc.lock().await;
         let report = match candidate_source {
-            Some(src) => verify_source_for_target(&src, target_id),
-            None => {
-                let doc = self.doc.lock().await;
-                verify_source_for_target(&doc.source, target_id)
+            Some(src) => {
+                match resolve_project_state(&src, doc.source_path.as_deref(), &doc.component_files) {
+                    Ok(resolved) => resolved.verify(target_id),
+                    Err(report) => report,
+                }
             }
+            None => doc.resolved.verify(target_id),
         };
         Ok(report)
     }
@@ -1571,21 +2838,23 @@ impl DevSession {
             return Err(SessionError::UnsupportedTarget(target));
         };
 
-        let source = match candidate_source {
-            Some(src) => src,
-            None => {
-                let doc = self.doc.lock().await;
-                doc.source.clone()
-            }
+        let (source, source_path, component_files) = {
+            let doc = self.doc.lock().await;
+            (
+                candidate_source.unwrap_or_else(|| doc.source.clone()),
+                doc.source_path.clone(),
+                doc.component_files.clone(),
+            )
         };
 
-        let report = verify_source_for_target(&source, Some(target_id));
-        if !report.valid {
-            return Err(SessionError::VerificationFailed(report));
-        }
-
-        let app = parse_app(&source)?;
-        let bundle = self.registry.compile_by_name(&target, &app)?;
+        let resolved = resolve_and_verify(
+            &source,
+            source_path.as_deref(),
+            &component_files,
+            Some(target_id),
+        )
+        .map_err(SessionError::VerificationFailed)?;
+        let bundle = self.registry.compile_by_name(&target, &resolved.app)?;
 
         if let Some(dir) = &output_dir {
             std::fs::create_dir_all(dir)?;
@@ -1604,6 +2873,7 @@ impl DevSession {
                 }
                 std::fs::write(full_path, contents)?;
             }
+            copy_project_assets_to_dir(&resolved.app, source_path.as_deref(), dir)?;
         }
 
         Ok(CompileOutput {
@@ -1717,6 +2987,37 @@ impl DevSession {
     }
 }
 
+fn advance_active_screen_for_op(tracked_screen: &mut String, op: &RewriteOp) {
+    match op {
+        RewriteOp::Rename {
+            target: RenameTarget::Screen,
+            from,
+            to,
+            screen_name,
+            ..
+        } if from
+            .as_deref()
+            .or(screen_name.as_deref())
+            .is_none_or(|target| target == tracked_screen.as_str()) =>
+        {
+            let next = to.trim();
+            if !next.is_empty() && next != tracked_screen.as_str() {
+                *tracked_screen = next.to_string();
+            }
+        }
+        RewriteOp::UpsertScreen {
+            screen_name: Some(target),
+            screen,
+        } if target == tracked_screen.as_str() => {
+            let next = screen.name.trim();
+            if !next.is_empty() && next != tracked_screen.as_str() {
+                *tracked_screen = next.to_string();
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_op_rename_effects(
     ops: &[RewriteOp],
     active_screen: &str,
@@ -1727,45 +3028,20 @@ fn collect_op_rename_effects(
     let mut removed_nodes: Vec<String> = Vec::new();
 
     for op in ops {
+        let before = tracked_screen.clone();
+        advance_active_screen_for_op(&mut tracked_screen, op);
+        if tracked_screen != before {
+            screen_changed = true;
+        }
         match op {
-            RewriteOp::Rename {
-                target: RenameTarget::Screen,
-                from,
-                to,
-                screen_name,
-                ..
-            } => {
-                if from
-                    .as_deref()
-                    .or(screen_name.as_deref())
-                    .is_none_or(|target| target == tracked_screen)
-                {
-                    let next = to.trim();
-                    if !next.is_empty() && next != tracked_screen {
-                        tracked_screen = next.to_string();
-                        screen_changed = true;
-                    }
-                }
-            }
-            RewriteOp::UpsertScreen {
-                screen_name: Some(target),
-                screen,
-            } => {
-                if target == &tracked_screen {
-                    let next = screen.name.trim();
-                    if !next.is_empty() && next != tracked_screen {
-                        tracked_screen = next.to_string();
-                        screen_changed = true;
-                    }
-                }
-            }
             RewriteOp::Rename {
                 target: RenameTarget::Node,
                 from: Some(node_id),
                 to: new_id,
                 ..
             } => {
-                let old_base = node_id.split_once('#').map_or(node_id.as_str(), |(p, _)| p);
+                let (_, bare) = parse_scoped_node_id(node_id);
+                let old_base = bare.split_once('#').map_or(bare, |(p, _)| p);
                 let next = new_id.trim();
                 if !old_base.is_empty() && !next.is_empty() && old_base != next {
                     node_renames.push((old_base.to_string(), next.to_string()));
@@ -1776,7 +3052,8 @@ fn collect_op_rename_effects(
                 name,
                 ..
             } => {
-                let base = name.split_once('#').map_or(name.as_str(), |(p, _)| p);
+                let (_, bare) = parse_scoped_node_id(name);
+                let base = bare.split_once('#').map_or(bare, |(p, _)| p);
                 if !base.is_empty() {
                     removed_nodes.push(base.to_string());
                 }
@@ -1786,7 +3063,8 @@ fn collect_op_rename_effects(
                 prop,
                 value: LiteralValue::Str(new_id),
             } if prop.trim().trim_start_matches(':') == "id" => {
-                let old_base = node_id.split_once('#').map_or(node_id.as_str(), |(p, _)| p);
+                let (_, bare) = parse_scoped_node_id(node_id);
+                let old_base = bare.split_once('#').map_or(bare, |(p, _)| p);
                 let next = new_id.trim();
                 if !old_base.is_empty() && !next.is_empty() && old_base != next {
                     node_renames.push((old_base.to_string(), next.to_string()));
@@ -1797,7 +3075,8 @@ fn collect_op_rename_effects(
                 prop,
                 value: PropValueSpec::Literal(LiteralValue::Str(new_id)),
             } if prop.trim().trim_start_matches(':') == "id" => {
-                let old_base = node_id.split_once('#').map_or(node_id.as_str(), |(p, _)| p);
+                let (_, bare) = parse_scoped_node_id(node_id);
+                let old_base = bare.split_once('#').map_or(bare, |(p, _)| p);
                 let next = new_id.trim();
                 if !old_base.is_empty() && !next.is_empty() && old_base != next {
                     node_renames.push((old_base.to_string(), next.to_string()));
@@ -1805,7 +3084,8 @@ fn collect_op_rename_effects(
             }
             RewriteOp::ReplaceNodeTree { node_id, node } => {
                 if let Some(new_id) = node.id.as_deref() {
-                    let old_base = node_id.split_once('#').map_or(node_id.as_str(), |(p, _)| p);
+                    let (_, bare) = parse_scoped_node_id(node_id);
+                    let old_base = bare.split_once('#').map_or(bare, |(p, _)| p);
                     let next = new_id.trim();
                     if !old_base.is_empty() && !next.is_empty() && old_base != next {
                         node_renames.push((old_base.to_string(), next.to_string()));
@@ -2102,7 +3382,8 @@ fn restore_undo_history(
     store: &UndoHistoryStore,
     project_path: &Path,
     current_source: &str,
-) -> (Vec<UndoEntry>, Vec<String>) {
+    component_files: &BTreeMap<String, String>,
+) -> (Vec<UndoEntry>, Vec<ProjectSnapshot>) {
     let persisted = match store.load(project_path) {
         Ok(Some(persisted)) => persisted,
         Ok(None) => return (Vec::new(), Vec::new()),
@@ -2131,13 +3412,28 @@ fn restore_undo_history(
     }
 
     let mut had_invalid = false;
+    let has_component_snapshots = !persisted.undo_component_files.is_empty()
+        || !persisted.redo_component_files.is_empty();
     let undo_stack = persisted
         .undo_stack
         .into_iter()
-        .filter_map(|source| {
-            if verify_source(&source).valid {
+        .enumerate()
+        .filter_map(|(idx, source)| {
+            let files = if has_component_snapshots {
+                persisted
+                    .undo_component_files
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                component_files.clone()
+            };
+            if resolve_and_verify(&source, Some(project_path), &files, None).is_ok() {
                 Some(UndoEntry {
-                    source,
+                    snapshot: ProjectSnapshot {
+                        main_source: source,
+                        component_files: files,
+                    },
                     group_id: None,
                 })
             } else {
@@ -2149,9 +3445,22 @@ fn restore_undo_history(
     let redo_stack = persisted
         .redo_stack
         .into_iter()
-        .filter_map(|source| {
-            if verify_source(&source).valid {
-                Some(source)
+        .enumerate()
+        .filter_map(|(idx, source)| {
+            let files = if has_component_snapshots {
+                persisted
+                    .redo_component_files
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                component_files.clone()
+            };
+            if resolve_and_verify(&source, Some(project_path), &files, None).is_ok() {
+                Some(ProjectSnapshot {
+                    main_source: source,
+                    component_files: files,
+                })
             } else {
                 had_invalid = true;
                 None
@@ -2182,7 +3491,7 @@ fn save_undo_history(
     project_path: &Path,
     current_source: &str,
     undo_stack: &[UndoEntry],
-    redo_stack: &[String],
+    redo_stack: &[ProjectSnapshot],
 ) {
     if undo_stack.is_empty() && redo_stack.is_empty() {
         if let Err(err) = store.delete(project_path) {
@@ -2203,9 +3512,40 @@ fn save_undo_history(
         current_source: current_source.to_string(),
         undo_stack: undo_stack
             .iter()
-            .map(|entry| entry.source.clone())
+            .map(|entry| entry.snapshot.main_source.clone())
             .collect(),
-        redo_stack: redo_stack.to_vec(),
+        redo_stack: redo_stack
+            .iter()
+            .map(|snapshot| snapshot.main_source.clone())
+            .collect(),
+        undo_component_files: if undo_stack
+            .iter()
+            .any(|entry| !entry.snapshot.component_files.is_empty())
+            || redo_stack
+                .iter()
+                .any(|snapshot| !snapshot.component_files.is_empty())
+        {
+            undo_stack
+                .iter()
+                .map(|entry| entry.snapshot.component_files.clone())
+                .collect()
+        } else {
+            Vec::new()
+        },
+        redo_component_files: if undo_stack
+            .iter()
+            .any(|entry| !entry.snapshot.component_files.is_empty())
+            || redo_stack
+                .iter()
+                .any(|snapshot| !snapshot.component_files.is_empty())
+        {
+            redo_stack
+                .iter()
+                .map(|snapshot| snapshot.component_files.clone())
+                .collect()
+        } else {
+            Vec::new()
+        },
     };
     if let Err(err) = store.save(project_path, &persisted) {
         warn!(

@@ -1,0 +1,59 @@
+{
+  "model_label": "DeepSeek V4.1 Flash 1214 Low",
+  "task_id": "inventory_validation",
+  "mode": "hybrid",
+  "transcript_path": "",
+  "stats": {
+    "model_id": "deepseek-flash-low",
+    "planner_steps": 2,
+    "total_input_tokens": 0,
+    "total_cache_read_tokens": 0,
+    "total_output_tokens": 0,
+    "first_turn_output_tokens": 0,
+    "first_turn_latency_sec": 12.189,
+    "pure_generation_sec": 19.862,
+    "total_wall_sec": 19.862,
+    "unauthorized_tool_calls": []
+  },
+  "attempts": [
+    {
+      "task_id": "inventory_validation",
+      "mode": "hybrid",
+      "passed": false,
+      "decode_ok": true,
+      "static_verified": false,
+      "aot_compiled_all_targets": false,
+      "runtime_checks_passed": 0,
+      "failure_stage": "static_verification",
+      "error_message": "[type_mismatch] line 82: property ':value' expects :string, got :int",
+      "repair_prompt": "Verification failed at stage `StaticVerification` with the following error(s):\n\n[type_mismatch] line 82: property ':value' expects :string, got :int\n\nFix all reported issues while preserving all task requirements. Output ONLY the complete corrected Hybrid JSON object (JSON UI/declarations + DSL strings for logic) with no extra commentary.",
+      "payload_metrics": {
+        "raw_lines": 250,
+        "raw_chars": 9369,
+        "canonical_lines": 427,
+        "canonical_chars": 11604
+      },
+      "compiled_rfl_lines": 82
+    },
+    {
+      "task_id": "inventory_validation",
+      "mode": "hybrid",
+      "passed": true,
+      "decode_ok": true,
+      "static_verified": true,
+      "aot_compiled_all_targets": true,
+      "runtime_checks_passed": 8,
+      "failure_stage": null,
+      "error_message": null,
+      "repair_prompt": null,
+      "payload_metrics": {
+        "raw_lines": 250,
+        "raw_chars": 9375,
+        "canonical_lines": 427,
+        "canonical_chars": 11610
+      },
+      "compiled_rfl_lines": 82
+    }
+  ],
+  "model_slug": "dsflash_low"
+}

@@ -3,10 +3,12 @@ use crate::animation::{
     parse_keyframes,
 };
 use crate::ast::{
-    ActionDecl, App, BinaryOp, EnumDecl, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue,
-    RecordDecl, Screen, Stmt, StyleDef, TextWrap, TokenCategory, UnaryOp, ValueType, ViewKind,
-    ViewNode, is_builtin_pure_fn, parse_app,
+    ActionDecl, App, BinaryOp, ComponentDecl, ComponentInstance, ComponentParamKind, EnumDecl,
+    Expr, FieldInit, FnDecl, LiteralValue, Pattern, PropEntry, PropValue, RecordDecl, Screen,
+    StateDecl, Stmt, StyleDef, TextWrap, TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode,
+    is_builtin_pure_fn, parse_app,
 };
+use crate::component::component_check_view;
 use crate::icons::is_known_icon;
 use crate::span::{Span, span_to_line_col};
 use crate::target::TargetId;
@@ -21,7 +23,7 @@ pub enum Severity {
     Warning,
 }
 
-fn source_line_excerpt(source: &str, line: usize, column: usize) -> String {
+pub(crate) fn source_line_excerpt(source: &str, line: usize, column: usize) -> String {
     let Some(text) = source.lines().nth(line.saturating_sub(1)) else {
         return String::new();
     };
@@ -77,6 +79,8 @@ pub struct Diagnostic {
     pub column: usize,
     #[serde(default)]
     pub line_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,20 +107,7 @@ pub struct CapabilitySignature {
     pub supported_targets: &'static [TargetId],
 }
 
-const ALL_TARGETS: &[TargetId] = &[
-    TargetId::SwiftUi,
-    TargetId::Web,
-    TargetId::Compose,
-    TargetId::WinUi3,
-    TargetId::Gtk4,
-];
-
-const NATIVE_TARGETS: &[TargetId] = &[
-    TargetId::SwiftUi,
-    TargetId::Compose,
-    TargetId::WinUi3,
-    TargetId::Gtk4,
-];
+const ALL_TARGETS: &[TargetId] = &[TargetId::SwiftUi, TargetId::Compose];
 
 static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|| {
     let http_headers = || ValueType::List(Box::new(ValueType::Named("HttpHeader".to_string())));
@@ -135,7 +126,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
             optional_params: Vec::new(),
             ret: ValueType::Unit,
             is_async: false,
-            supported_targets: NATIVE_TARGETS,
+            supported_targets: ALL_TARGETS,
         },
         CapabilitySignature {
             name: "biometrics/authenticate",
@@ -143,7 +134,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
             optional_params: Vec::new(),
             ret: ValueType::Bool,
             is_async: true,
-            supported_targets: NATIVE_TARGETS,
+            supported_targets: ALL_TARGETS,
         },
         CapabilitySignature {
             name: "http/get",
@@ -154,12 +145,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
                 err: Box::new(ValueType::Named("HttpError".to_string())),
             },
             is_async: true,
-            supported_targets: &[
-                TargetId::SwiftUi,
-                TargetId::Web,
-                TargetId::Compose,
-                TargetId::WinUi3,
-            ],
+            supported_targets: ALL_TARGETS,
         },
         CapabilitySignature {
             name: "http/post",
@@ -170,12 +156,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
                 err: Box::new(ValueType::Named("HttpError".to_string())),
             },
             is_async: true,
-            supported_targets: &[
-                TargetId::SwiftUi,
-                TargetId::Web,
-                TargetId::Compose,
-                TargetId::WinUi3,
-            ],
+            supported_targets: ALL_TARGETS,
         },
         CapabilitySignature {
             name: "http/post-json",
@@ -186,12 +167,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
                 err: Box::new(ValueType::Named("HttpError".to_string())),
             },
             is_async: true,
-            supported_targets: &[
-                TargetId::SwiftUi,
-                TargetId::Web,
-                TargetId::Compose,
-                TargetId::WinUi3,
-            ],
+            supported_targets: ALL_TARGETS,
         },
     ]
 });
@@ -209,6 +185,7 @@ const RESERVED_FORMS: &[&str] = &[
     "app",
     "capabilities",
     "use",
+    "assets",
     "tokens",
     "record",
     "enum",
@@ -238,9 +215,11 @@ const RESERVED_FORMS: &[&str] = &[
     "or",
     "mod",
     "call",
+    "navigate",
+    "back",
 ];
 
-const IMPURE_FORMS: &[&str] = &["set!", "await", "do"];
+const IMPURE_FORMS: &[&str] = &["set!", "await", "do", "navigate", "back"];
 
 pub fn lookup_capability(name: &str) -> Option<&'static CapabilitySignature> {
     CAPABILITY_REGISTRY.iter().find(|sig| sig.name == name)
@@ -283,6 +262,7 @@ pub fn verify_source_for_target(source: &str, target: Option<TargetId>) -> Verif
                     line: loc.line,
                     column: loc.column,
                     line_text: source_line_excerpt(source, loc.line, loc.column),
+                    file: None,
                 }],
             }
         }
@@ -303,15 +283,157 @@ pub fn verify_app_for_target(source: &str, app: &App, target: Option<TargetId>) 
         records_by_name: HashMap::new(),
         enums_by_name: HashMap::new(),
         app_fns: HashMap::new(),
+        app_states: HashMap::new(),
+        app_actions: HashMap::new(),
+        screens_by_name: HashMap::new(),
     };
     verifier.verify();
-    let valid = !verifier
+    let mut seen = HashSet::new();
+    let diagnostics: Vec<Diagnostic> = verifier
         .diagnostics
+        .into_iter()
+        .filter(|d| {
+            seen.insert((
+                d.severity == Severity::Error,
+                d.code.clone(),
+                d.span.start,
+                d.span.end,
+                d.message.clone(),
+            ))
+        })
+        .collect();
+    let valid = !diagnostics.iter().any(|d| d.severity == Severity::Error);
+    VerifyReport { valid, diagnostics }
+}
+
+/// A copy of `app` whose only screen is the body of `comp`, with value
+/// parameters as states and callbacks as empty actions, so the definition can
+/// be checked even when it has no instance.
+fn component_check_app(app: &App, comp: &ComponentDecl) -> App {
+    let mut synthetic = app.clone();
+    synthetic.components = Vec::new();
+    let value_param_names: HashSet<&str> = comp
+        .params
         .iter()
-        .any(|d| d.severity == Severity::Error);
-    VerifyReport {
-        valid,
-        diagnostics: verifier.diagnostics,
+        .filter(|p| matches!(p.kind, ComponentParamKind::Value(_)))
+        .map(|p| p.name.as_str())
+        .collect();
+    let action_param_names: HashSet<&str> = comp
+        .params
+        .iter()
+        .filter(|p| p.kind == ComponentParamKind::Action)
+        .map(|p| p.name.as_str())
+        .collect();
+    synthetic
+        .states
+        .retain(|st| !value_param_names.contains(st.name.as_str()));
+    synthetic.actions = app
+        .actions
+        .iter()
+        .filter(|a| !action_param_names.contains(a.name.as_str()))
+        .map(|a| ActionDecl {
+            name: a.name.clone(),
+            name_span: a.name_span,
+            params: a.params.clone(),
+            body: Stmt::Do {
+                stmts: Vec::new(),
+                span: a.span,
+            },
+            span: a.span,
+        })
+        .collect();
+    let states = comp
+        .params
+        .iter()
+        .filter_map(|p| match &p.kind {
+            ComponentParamKind::Value(ty) => Some(StateDecl {
+                name: p.name.clone(),
+                name_span: p.name_span,
+                ty: ty.clone(),
+                init: placeholder_expr(app, ty, p.span, 0),
+                span: p.span,
+            }),
+            _ => None,
+        })
+        .collect();
+    let actions = comp
+        .params
+        .iter()
+        .filter(|p| p.kind == ComponentParamKind::Action)
+        .map(|p| ActionDecl {
+            name: p.name.clone(),
+            name_span: p.name_span,
+            params: Vec::new(),
+            body: Stmt::Do {
+                stmts: Vec::new(),
+                span: p.span,
+            },
+            span: p.span,
+        })
+        .collect();
+    synthetic.screens = vec![Screen {
+        name: comp.name.clone(),
+        name_span: comp.name_span,
+        params: Vec::new(),
+        states,
+        functions: Vec::new(),
+        actions,
+        ticks: Vec::new(),
+        view: component_check_view(comp),
+        span: comp.span,
+    }];
+    synthetic
+}
+
+fn placeholder_expr(app: &App, ty: &ValueType, span: Span, depth: usize) -> Expr {
+    match ty {
+        ValueType::Int | ValueType::Unit => Expr::Int(0, span),
+        ValueType::Float => Expr::Float(0.0, span),
+        ValueType::Bool => Expr::Bool(false, span),
+        ValueType::String => Expr::Str(String::new(), span),
+        ValueType::List(inner) => Expr::ListLiteral {
+            items: Vec::new(),
+            elem_ty: Some((**inner).clone()),
+            span,
+        },
+        ValueType::Option(inner) => Expr::None {
+            ty: Some((**inner).clone()),
+            span,
+        },
+        ValueType::Result { ok, .. } => {
+            Expr::Ok(Box::new(placeholder_expr(app, ok, span, depth + 1)), span)
+        }
+        ValueType::Named(name) if depth < 8 => {
+            if let Some(record) = app.find_record(name) {
+                Expr::RecordConstruct {
+                    type_name: name.clone(),
+                    fields: record
+                        .fields
+                        .iter()
+                        .map(|f| FieldInit {
+                            name: f.name.clone(),
+                            name_span: span,
+                            value: placeholder_expr(app, &f.ty, span, depth + 1),
+                            span,
+                        })
+                        .collect(),
+                    span,
+                }
+            } else if let Some(variant) = app.find_enum(name).and_then(|e| e.variants.first()) {
+                Expr::EnumConstruct {
+                    enum_name: name.clone(),
+                    variant: variant.name.clone(),
+                    payload: variant
+                        .payload
+                        .as_ref()
+                        .map(|p| Box::new(placeholder_expr(app, p, span, depth + 1))),
+                    span,
+                }
+            } else {
+                Expr::Int(0, span)
+            }
+        }
+        ValueType::Named(_) => Expr::Int(0, span),
     }
 }
 
@@ -334,6 +456,13 @@ pub fn infer_expr_type(
         records_by_name: app.records.iter().map(|r| (r.name.as_str(), r)).collect(),
         enums_by_name: app.enums.iter().map(|e| (e.name.as_str(), e)).collect(),
         app_fns: app.functions.iter().map(|f| (f.name.as_str(), f)).collect(),
+        app_states: app
+            .states
+            .iter()
+            .map(|s| (s.name.as_str(), s.ty.clone()))
+            .collect(),
+        app_actions: app.actions.iter().map(|a| (a.name.as_str(), a)).collect(),
+        screens_by_name: app.screens.iter().map(|s| (s.name.as_str(), s)).collect(),
     };
     let screen_fns: HashMap<&str, &FnDecl> = screen
         .map(|s| s.functions.iter().map(|f| (f.name.as_str(), f)).collect())
@@ -423,7 +552,10 @@ pub fn stmt_contains_async_capability(stmt: &Stmt) -> bool {
         Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
             expr_contains_async_capability(value)
         }
-        Stmt::Animate { .. } => false,
+        Stmt::Animate { .. } | Stmt::Back { .. } => false,
+        Stmt::Navigate { args, .. } | Stmt::Replace { args, .. } => {
+            args.iter().any(expr_contains_async_capability)
+        }
         Stmt::If {
             cond,
             then_branch,
@@ -516,7 +648,10 @@ pub fn stmt_contains_any_capability(stmt: &Stmt) -> bool {
         Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
             expr_contains_any_capability(value)
         }
-        Stmt::Animate { .. } => false,
+        Stmt::Animate { .. } | Stmt::Back { .. } => false,
+        Stmt::Navigate { args, .. } | Stmt::Replace { args, .. } => {
+            args.iter().any(expr_contains_any_capability)
+        }
         Stmt::If {
             cond,
             then_branch,
@@ -616,6 +751,9 @@ struct Verifier<'a> {
     records_by_name: HashMap<&'a str, &'a RecordDecl>,
     enums_by_name: HashMap<&'a str, &'a EnumDecl>,
     app_fns: HashMap<&'a str, &'a FnDecl>,
+    app_states: HashMap<&'a str, ValueType>,
+    app_actions: HashMap<&'a str, &'a ActionDecl>,
+    screens_by_name: HashMap<&'a str, &'a Screen>,
 }
 
 impl<'a> Verifier<'a> {
@@ -629,6 +767,7 @@ impl<'a> Verifier<'a> {
             line: loc.line,
             column: loc.column,
             line_text: source_line_excerpt(self.source, loc.line, loc.column),
+            file: None,
         });
     }
 
@@ -642,6 +781,7 @@ impl<'a> Verifier<'a> {
             line: loc.line,
             column: loc.column,
             line_text: source_line_excerpt(self.source, loc.line, loc.column),
+            file: None,
         });
     }
 
@@ -655,11 +795,215 @@ impl<'a> Verifier<'a> {
         }
 
         self.verify_capabilities();
+        self.verify_assets();
         self.verify_tokens();
         self.verify_styles();
         self.verify_types();
         self.verify_app_functions();
+        self.verify_app_states();
+        self.register_screens();
+        self.verify_app_actions();
+        self.verify_components();
         self.verify_screens();
+    }
+
+    fn verify_components(&mut self) {
+        for comp in &self.app.components {
+            for param in &comp.params {
+                if let ComponentParamKind::Value(ty) = &param.kind {
+                    self.verify_value_type(
+                        ty,
+                        param.kind_span,
+                        false,
+                        &format!("parameter '{}' of component '{}'", param.name, comp.name),
+                    );
+                }
+            }
+            // Check the body on its own. Only diagnostics inside the body are
+            // kept; everything else is reported by this verifier already.
+            let synthetic = component_check_app(self.app, comp);
+            let report = verify_app_for_target(self.source, &synthetic, self.target);
+            let body = comp.view.span;
+            self.diagnostics.extend(
+                report
+                    .diagnostics
+                    .into_iter()
+                    .filter(|d| d.span.start >= body.start && d.span.end <= body.end),
+            );
+        }
+    }
+
+    fn verify_component_args(
+        &mut self,
+        instance: &'a ComponentInstance,
+        env: &HashMap<&'a str, InferredType>,
+        actions: &HashMap<&'a str, &'a ActionDecl>,
+        pure_ctx: &CheckCtx<'_, 'a>,
+    ) {
+        for arg in &instance.args {
+            let label = format!(
+                "argument ':{}' of component '{}'",
+                arg.name, instance.component
+            );
+            match &arg.kind {
+                ComponentParamKind::Value(ty) => {
+                    let actual = match &arg.value {
+                        PropValue::Literal(LiteralValue::Str(_)) => {
+                            InferredType::Known(ValueType::String)
+                        }
+                        PropValue::Literal(LiteralValue::Int(_)) if *ty == ValueType::Float => {
+                            InferredType::Known(ValueType::Float)
+                        }
+                        PropValue::Literal(LiteralValue::Int(_)) => {
+                            InferredType::Known(ValueType::Int)
+                        }
+                        PropValue::Literal(LiteralValue::Float(_)) => {
+                            InferredType::Known(ValueType::Float)
+                        }
+                        PropValue::Literal(LiteralValue::Bool(_)) => {
+                            InferredType::Known(ValueType::Bool)
+                        }
+                        PropValue::Expr { expr, .. } => {
+                            self.check_expr(expr, env, pure_ctx, Some(ty))
+                        }
+                        _ => {
+                            self.error(
+                                "invalid_component_arg",
+                                format!("{label} expects a {} value", ty.display_name()),
+                                arg.value_span,
+                            );
+                            continue;
+                        }
+                    };
+                    self.expect_assignable(&actual, ty, arg.value_span, &label);
+                }
+                ComponentParamKind::Color => match &arg.value {
+                    PropValue::Literal(LiteralValue::Str(hex)) => {
+                        if !is_valid_hex_color(hex) {
+                            self.error(
+                                "invalid_color_hex",
+                                format!(
+                                    "invalid color literal '{hex}' for {label} (expected #RRGGBB or #RRGGBBAA)"
+                                ),
+                                arg.value_span,
+                            );
+                        }
+                    }
+                    PropValue::TokenRef {
+                        category: TokenCategory::Color,
+                        name,
+                        raw,
+                    } => {
+                        if self.app.tokens.find_color(name).is_none() {
+                            self.error(
+                                "unknown_token_ref",
+                                format!("undefined color token '{raw}'"),
+                                arg.value_span,
+                            );
+                        }
+                    }
+                    _ => self.error(
+                        "invalid_component_arg",
+                        format!("{label} expects a :color/* token or hex color string"),
+                        arg.value_span,
+                    ),
+                },
+                ComponentParamKind::Space | ComponentParamKind::Radius => {
+                    let expected = if arg.kind == ComponentParamKind::Space {
+                        TokenCategory::Space
+                    } else {
+                        TokenCategory::Radius
+                    };
+                    match &arg.value {
+                        PropValue::Literal(LiteralValue::Int(_) | LiteralValue::Float(_)) => {}
+                        PropValue::TokenRef {
+                            category,
+                            name,
+                            raw,
+                        } if *category == expected => {
+                            let found = match expected {
+                                TokenCategory::Space => self.app.tokens.find_space(name).is_some(),
+                                _ => self.app.tokens.find_radius(name).is_some(),
+                            };
+                            if !found {
+                                self.error(
+                                    "unknown_token_ref",
+                                    format!("undefined {} token '{raw}'", expected.as_str()),
+                                    arg.value_span,
+                                );
+                            }
+                        }
+                        _ => self.error(
+                            "invalid_component_arg",
+                            format!(
+                                "{label} expects a :{}/* token or a number",
+                                expected.as_str()
+                            ),
+                            arg.value_span,
+                        ),
+                    }
+                }
+                ComponentParamKind::Action => match &arg.value {
+                    PropValue::ActionCall { name, args } => {
+                        self.verify_action_call(
+                            name,
+                            args,
+                            arg.value_span,
+                            env,
+                            actions,
+                            pure_ctx,
+                        );
+                    }
+                    _ => self.error(
+                        "invalid_component_arg",
+                        format!("{label} must be (call <action> ...)"),
+                        arg.value_span,
+                    ),
+                },
+            }
+        }
+    }
+
+    fn verify_action_call(
+        &mut self,
+        name: &str,
+        args: &'a [Expr],
+        span: Span,
+        env: &HashMap<&'a str, InferredType>,
+        actions: &HashMap<&'a str, &'a ActionDecl>,
+        pure_ctx: &CheckCtx<'_, 'a>,
+    ) {
+        let Some(action) = actions.get(name) else {
+            self.error(
+                "unknown_action",
+                format!("action '{name}' is not defined in this screen"),
+                span,
+            );
+            return;
+        };
+        if args.len() != action.params.len() {
+            self.error(
+                "action_arity_mismatch",
+                format!(
+                    "action '{name}' expects {} argument(s), got {}",
+                    action.params.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+        for (idx, arg) in args.iter().enumerate() {
+            let expected_ty = action.params.get(idx).and_then(|p| p.ty.as_ref());
+            let actual = self.check_expr(arg, env, pure_ctx, expected_ty);
+            if let Some(exp) = expected_ty {
+                self.expect_assignable(
+                    &actual,
+                    exp,
+                    arg.span(),
+                    &format!("argument {} of action '{name}'", idx + 1),
+                );
+            }
+        }
     }
 
     fn verify_capabilities(&mut self) {
@@ -694,6 +1038,28 @@ impl<'a> Verifier<'a> {
                     format!("capability '{}' is declared more than once", cap.name),
                     cap.span,
                 );
+            }
+        }
+    }
+
+    fn verify_assets(&mut self) {
+        let mut seen_assets = HashSet::new();
+        for asset in &self.app.assets {
+            if asset.name.trim().is_empty() {
+                self.error(
+                    "invalid_asset_name",
+                    "asset name cannot be empty",
+                    asset.name_span,
+                );
+            } else if !seen_assets.insert(asset.name.as_str()) {
+                self.error(
+                    "duplicate_asset",
+                    format!("duplicate asset ':asset/{}'", asset.name),
+                    asset.span,
+                );
+            }
+            if let Err(msg) = validate_asset_path(&asset.path) {
+                self.error("invalid_asset_path", msg, asset.path_span);
             }
         }
     }
@@ -837,7 +1203,7 @@ impl<'a> Verifier<'a> {
             return;
         }
         match prop.name.as_str() {
-            "color" | "bg" | "border-color" => match &prop.value {
+            "color" | "bg" | "border-color" | "accent" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
                         self.error(
@@ -907,6 +1273,20 @@ impl<'a> Verifier<'a> {
                                 "invalid_style_value",
                                 format!(
                                     "property ':{}' in style ':style/{}' has an invalid numeric value",
+                                    prop.name, style.name
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                    PropValue::Literal(LiteralValue::Percent(p)) => {
+                        let allowed = matches!(prop.name.as_str(), "width" | "height");
+                        let valid = allowed && p.is_finite() && (0.0..=100.0).contains(p);
+                        if !valid {
+                            self.error(
+                                "invalid_style_value",
+                                format!(
+                                    "property ':{}' in style ':style/{}' must be a percentage from 0% to 100% for width or height",
                                     prop.name, style.name
                                 ),
                                 prop.value_span,
@@ -1007,6 +1387,10 @@ impl<'a> Verifier<'a> {
                             | "bottom"
                             | "left"
                             | "right"
+                            | "left-top"
+                            | "right-top"
+                            | "left-bottom"
+                            | "right-bottom"
                             | "top-leading"
                             | "top-trailing"
                             | "bottom-leading"
@@ -1272,8 +1656,56 @@ impl<'a> Verifier<'a> {
         let empty_screen_fns: HashMap<&'a str, &'a FnDecl> = HashMap::new();
         self.check_fn_call_graph(&self.app.functions, &empty_screen_fns);
 
+        let app_state_names: HashSet<&'a str> =
+            self.app.states.iter().map(|st| st.name.as_str()).collect();
+        let forbidden = (!app_state_names.is_empty()).then_some(&app_state_names);
         for f in &self.app.functions {
-            self.verify_fn_body(f, &empty_screen_fns, None);
+            self.verify_fn_body(f, &empty_screen_fns, forbidden);
+        }
+    }
+
+    fn verify_app_states(&mut self) {
+        let empty_screen_fns: HashMap<&'a str, &'a FnDecl> = HashMap::new();
+        let empty_env: HashMap<&'a str, InferredType> = HashMap::new();
+        let pure_ctx = CheckCtx {
+            screen_fns: &empty_screen_fns,
+            allow_capabilities: false,
+            enclosing_fn: None,
+            forbidden_states: None,
+        };
+        for st in &self.app.states {
+            if st.ty == ValueType::Unit {
+                self.error(
+                    "invalid_state_type",
+                    format!("shared state '{}' cannot have type :unit", st.name),
+                    st.span,
+                );
+            } else {
+                self.verify_value_type(
+                    &st.ty,
+                    st.span,
+                    false,
+                    &format!("shared state '{}'", st.name),
+                );
+            }
+            if self
+                .app_states
+                .insert(st.name.as_str(), st.ty.clone())
+                .is_some()
+            {
+                self.error(
+                    "duplicate_state",
+                    format!("duplicate shared state '{}'", st.name),
+                    st.name_span,
+                );
+            }
+            let init_ty = self.check_expr(&st.init, &empty_env, &pure_ctx, Some(&st.ty));
+            self.expect_assignable(
+                &init_ty,
+                &st.ty,
+                st.init.span(),
+                &format!("shared state '{}' initializer", st.name),
+            );
         }
     }
 
@@ -1414,7 +1846,7 @@ impl<'a> Verifier<'a> {
         );
     }
 
-    fn verify_screens(&mut self) {
+    fn register_screens(&mut self) {
         if self.app.screens.is_empty() {
             self.error(
                 "missing_screen",
@@ -1423,15 +1855,134 @@ impl<'a> Verifier<'a> {
             );
             return;
         }
-        let mut seen_screens = HashSet::new();
-        for screen in &self.app.screens {
-            if !seen_screens.insert(screen.name.as_str()) {
+        for (idx, screen) in self.app.screens.iter().enumerate() {
+            if self
+                .screens_by_name
+                .insert(screen.name.as_str(), screen)
+                .is_some()
+            {
                 self.error(
                     "duplicate_screen",
                     format!("duplicate screen '{}'", screen.name),
                     screen.name_span,
                 );
             }
+            if idx == 0 && !screen.params.is_empty() {
+                self.error(
+                    "entry_screen_params",
+                    format!(
+                        "entry screen '{}' cannot declare parameters; pass parameters only to screens reached via navigate/replace",
+                        screen.name
+                    ),
+                    screen.params[0].span,
+                );
+            }
+            let mut seen_params = HashSet::new();
+            for param in &screen.params {
+                if !seen_params.insert(param.name.as_str()) {
+                    self.error(
+                        "duplicate_param",
+                        format!(
+                            "duplicate parameter '{}' in screen '{}'",
+                            param.name, screen.name
+                        ),
+                        param.name_span,
+                    );
+                }
+                if self.app_states.contains_key(param.name.as_str()) {
+                    self.error(
+                        "duplicate_state",
+                        format!(
+                            "parameter '{}' in screen '{}' duplicates an app shared state",
+                            param.name, screen.name
+                        ),
+                        param.name_span,
+                    );
+                }
+                self.verify_value_type(
+                    &param.ty,
+                    param.ty_span,
+                    false,
+                    &format!("parameter '{}' of screen '{}'", param.name, screen.name),
+                );
+            }
+        }
+    }
+
+    fn verify_app_actions(&mut self) {
+        for action in &self.app.actions {
+            if self
+                .app_actions
+                .insert(action.name.as_str(), action)
+                .is_some()
+            {
+                self.error(
+                    "duplicate_action",
+                    format!("duplicate shared action '{}'", action.name),
+                    action.name_span,
+                );
+            }
+        }
+
+        let empty_screen_fns: HashMap<&'a str, &'a FnDecl> = HashMap::new();
+        let empty_param_names: HashSet<&'a str> = HashSet::new();
+        let empty_animation_targets: HashMap<&'a str, bool> = HashMap::new();
+        let state_types = self.app_states.clone();
+        let base_env: HashMap<&'a str, InferredType> = state_types
+            .iter()
+            .map(|(k, v)| (*k, InferredType::Known(v.clone())))
+            .collect();
+        let action_ctx = CheckCtx {
+            screen_fns: &empty_screen_fns,
+            allow_capabilities: true,
+            enclosing_fn: None,
+            forbidden_states: None,
+        };
+
+        for action in &self.app.actions {
+            let mut action_env = base_env.clone();
+            let mut seen_params = HashSet::new();
+            for param in &action.params {
+                if !seen_params.insert(param.name.as_str()) {
+                    self.error(
+                        "duplicate_param",
+                        format!(
+                            "duplicate parameter '{}' in shared action '{}'",
+                            param.name, action.name
+                        ),
+                        param.span,
+                    );
+                }
+                let param_ty = match &param.ty {
+                    Some(t) => {
+                        self.verify_value_type(
+                            t,
+                            param.span,
+                            false,
+                            &format!("parameter '{}' of shared action '{}'", param.name, action.name),
+                        );
+                        InferredType::Known(t.clone())
+                    }
+                    None => InferredType::Any,
+                };
+                action_env.insert(param.name.as_str(), param_ty);
+            }
+            self.check_stmt(
+                &action.body,
+                &state_types,
+                &empty_param_names,
+                &action_env,
+                &action_ctx,
+                &empty_animation_targets,
+            );
+        }
+    }
+
+    fn verify_screens(&mut self) {
+        if self.app.screens.is_empty() {
+            return;
+        }
+        for screen in &self.app.screens {
             self.verify_screen(screen);
         }
     }
@@ -1463,8 +2014,14 @@ impl<'a> Verifier<'a> {
         }
         self.check_fn_call_graph(&screen.functions, &screen_fns);
 
-        // 2. Collect screen state names (so pure functions give helpful error if referencing state)
+        // 2. Collect state & screen param names (so pure functions give helpful error if referencing state)
         let mut state_names_set: HashSet<&'a str> = HashSet::new();
+        for st in &self.app.states {
+            state_names_set.insert(st.name.as_str());
+        }
+        for param in &screen.params {
+            state_names_set.insert(param.name.as_str());
+        }
         for st in &screen.states {
             state_names_set.insert(st.name.as_str());
         }
@@ -1474,9 +2031,19 @@ impl<'a> Verifier<'a> {
             self.verify_fn_body(f, &screen_fns, Some(&state_names_set));
         }
 
-        // 3. Validate states
-        let mut state_types: HashMap<&'a str, ValueType> = HashMap::new();
-        let empty_env: HashMap<&'a str, InferredType> = HashMap::new();
+        // 3. Validate states (mutable = app shared states + screen local states;
+        //    readable = mutable + screen params)
+        let mut state_types: HashMap<&'a str, ValueType> = self.app_states.clone();
+        let mut screen_param_names: HashSet<&'a str> = HashSet::new();
+        let mut init_env: HashMap<&'a str, InferredType> = self
+            .app_states
+            .iter()
+            .map(|(k, v)| (*k, InferredType::Known(v.clone())))
+            .collect();
+        for param in &screen.params {
+            screen_param_names.insert(param.name.as_str());
+            init_env.insert(param.name.as_str(), InferredType::Known(param.ty.clone()));
+        }
         let pure_ctx = CheckCtx {
             screen_fns: &screen_fns,
             allow_capabilities: false,
@@ -1498,7 +2065,25 @@ impl<'a> Verifier<'a> {
                     &format!("state '{}' in screen '{}'", st.name, screen.name),
                 );
             }
-            if state_types
+            if self.app_states.contains_key(st.name.as_str()) {
+                self.error(
+                    "duplicate_state",
+                    format!(
+                        "state '{}' in screen '{}' duplicates an app shared state",
+                        st.name, screen.name
+                    ),
+                    st.name_span,
+                );
+            } else if screen_param_names.contains(st.name.as_str()) {
+                self.error(
+                    "duplicate_state",
+                    format!(
+                        "state '{}' in screen '{}' duplicates a screen parameter",
+                        st.name, screen.name
+                    ),
+                    st.name_span,
+                );
+            } else if state_types
                 .insert(st.name.as_str(), st.ty.clone())
                 .is_some()
             {
@@ -1508,7 +2093,7 @@ impl<'a> Verifier<'a> {
                     st.name_span,
                 );
             }
-            let init_ty = self.check_expr(&st.init, &empty_env, &pure_ctx, Some(&st.ty));
+            let init_ty = self.check_expr(&st.init, &init_env, &pure_ctx, Some(&st.ty));
             self.expect_assignable(
                 &init_ty,
                 &st.ty,
@@ -1517,13 +2102,20 @@ impl<'a> Verifier<'a> {
             );
         }
 
-        // 4. Collect action declarations & check uniqueness
-        let mut actions_by_name: HashMap<&'a str, &'a ActionDecl> = HashMap::new();
+        // 4. Collect action declarations & check uniqueness (include app-level shared actions)
+        let mut actions_by_name: HashMap<&'a str, &'a ActionDecl> = self.app_actions.clone();
+        let mut screen_action_names: HashSet<&'a str> = HashSet::new();
         for action in &screen.actions {
-            if actions_by_name
-                .insert(action.name.as_str(), action)
-                .is_some()
-            {
+            if self.app_actions.contains_key(action.name.as_str()) {
+                self.error(
+                    "duplicate_action",
+                    format!(
+                        "action '{}' in screen '{}' duplicates an app-level shared action",
+                        action.name, screen.name
+                    ),
+                    action.name_span,
+                );
+            } else if !screen_action_names.insert(action.name.as_str()) {
                 self.error(
                     "duplicate_action",
                     format!(
@@ -1532,14 +2124,19 @@ impl<'a> Verifier<'a> {
                     ),
                     action.name_span,
                 );
+            } else {
+                actions_by_name.insert(action.name.as_str(), action);
             }
         }
 
         // 5. Validate action bodies
-        let base_env: HashMap<&'a str, InferredType> = state_types
+        let mut base_env: HashMap<&'a str, InferredType> = state_types
             .iter()
             .map(|(k, v)| (*k, InferredType::Known(v.clone())))
             .collect();
+        for param in &screen.params {
+            base_env.insert(param.name.as_str(), InferredType::Known(param.ty.clone()));
+        }
         let mut animation_targets: HashMap<&'a str, bool> = HashMap::new();
         collect_view_animation_targets(&screen.view, &mut animation_targets);
         let action_ctx = CheckCtx {
@@ -1580,6 +2177,7 @@ impl<'a> Verifier<'a> {
             self.check_stmt(
                 &action.body,
                 &state_types,
+                &screen_param_names,
                 &action_env,
                 &action_ctx,
                 &animation_targets,
@@ -1588,14 +2186,15 @@ impl<'a> Verifier<'a> {
 
         // 5b. Validate on-tick declarations
         for tick in &screen.ticks {
-            if !tick.every_ms.is_finite() || tick.every_ms <= 0.0 {
+            if !tick.interval_ms.is_finite() || tick.interval_ms <= 0.0 {
                 self.error(
                     "invalid_tick_interval",
                     format!(
-                        "on-tick ':every' must be a positive finite number in milliseconds, got {}",
-                        tick.every_ms
+                        "on-tick '{}' must be a positive finite number in milliseconds, got {}",
+                        tick.mode.keyword(),
+                        tick.interval_ms
                     ),
-                    tick.every_span,
+                    tick.interval_span,
                 );
             }
             if let Some(when_expr) = &tick.when {
@@ -1607,6 +2206,16 @@ impl<'a> Verifier<'a> {
                     when_expr.span(),
                     "on-tick ':when' condition",
                 );
+            }
+            if let Some(key_expr) = &tick.key {
+                let key_ty = self.check_expr(key_expr, &base_env, &pure_ctx, None);
+                if matches!(key_ty, InferredType::Known(ValueType::Unit)) {
+                    self.error(
+                        "type_mismatch",
+                        "on-tick ':key' expression cannot have type :unit",
+                        key_expr.span(),
+                    );
+                }
             }
             let Some(action) = actions_by_name.get(tick.action.as_str()) else {
                 self.error(
@@ -1691,11 +2300,11 @@ impl<'a> Verifier<'a> {
                     if let Some((event, source_id)) =
                         crate::ast::parse_animation_trigger_keyword(raw)
                     {
-                        if !matches!(event, "tap" | "submit") {
+                        if !matches!(event, "tap" | "submit" | "change") {
                             self.error(
                                 "invalid_prop_value",
                                 format!(
-                                    "unknown animation trigger event '{event}' in ':animate-on' (use :tap/<button-id> or :submit/<text-field-id>)"
+                                    "unknown animation trigger event '{event}' in ':animate-on' (use :tap/<button-id>, :submit/<text-field-id>, or :change/<control-id>)"
                                 ),
                                 prop.value_span,
                             );
@@ -1703,13 +2312,21 @@ impl<'a> Verifier<'a> {
                             let valid_source = matches!(
                                 (event, source.kind),
                                 ("tap", ViewKind::Button)
-                                    | ("submit", ViewKind::TextField)
+                                    | ("submit", ViewKind::TextField | ViewKind::PasswordField)
+                                    | (
+                                        "change",
+                                        ViewKind::Toggle
+                                            | ViewKind::Checkbox
+                                            | ViewKind::Slider
+                                            | ViewKind::Select
+                                            | ViewKind::DatePicker
+                                    )
                             );
                             if !valid_source {
-                                let expected = if event == "tap" {
-                                    "a button node"
-                                } else {
-                                    "a text-field node"
+                                let expected = match event {
+                                    "tap" => "a button node",
+                                    "submit" => "a text-field or password-field node",
+                                    _ => "a toggle, checkbox, slider, select, or date-picker node",
                                 };
                                 self.error(
                                     "invalid_animation_trigger_source",
@@ -1761,6 +2378,7 @@ impl<'a> Verifier<'a> {
         &mut self,
         stmt: &'a Stmt,
         state_types: &HashMap<&'a str, ValueType>,
+        screen_params: &HashSet<&'a str>,
         env: &HashMap<&'a str, InferredType>,
         ctx: &CheckCtx<'_, 'a>,
         animation_targets: &HashMap<&'a str, bool>,
@@ -1768,7 +2386,7 @@ impl<'a> Verifier<'a> {
         match stmt {
             Stmt::Do { stmts, .. } => {
                 for s in stmts {
-                    self.check_stmt(s, state_types, env, ctx, animation_targets);
+                    self.check_stmt(s, state_types, screen_params, env, ctx, animation_targets);
                 }
             }
             Stmt::Set {
@@ -1788,11 +2406,19 @@ impl<'a> Verifier<'a> {
                 }
                 None => {
                     let _ = self.check_expr(value, env, ctx, None);
-                    self.error(
-                        "unknown_state",
-                        format!("set! references undeclared state '{target}'"),
-                        *target_span,
-                    );
+                    if screen_params.contains(target.as_str()) {
+                        self.error(
+                            "immutable_screen_param",
+                            format!("cannot mutate read-only screen parameter '{target}' with set!"),
+                            *target_span,
+                        );
+                    } else {
+                        self.error(
+                            "unknown_state",
+                            format!("set! references undeclared state '{target}'"),
+                            *target_span,
+                        );
+                    }
                 }
             },
             Stmt::Await { expr, span } => {
@@ -1828,6 +2454,62 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
+            Stmt::Navigate {
+                screen,
+                screen_span,
+                args,
+                span,
+            }
+            | Stmt::Replace {
+                screen,
+                screen_span,
+                args,
+                span,
+            } => {
+                let op = if matches!(stmt, Stmt::Navigate { .. }) {
+                    "navigate"
+                } else {
+                    "replace"
+                };
+                match self.screens_by_name.get(screen.as_str()).copied() {
+                    Some(target_screen) => {
+                        if args.len() != target_screen.params.len() {
+                            self.error(
+                                "screen_arity_mismatch",
+                                format!(
+                                    "{op} to screen '{screen}' expects {} argument(s), got {}",
+                                    target_screen.params.len(),
+                                    args.len()
+                                ),
+                                *span,
+                            );
+                        }
+                        for (idx, arg) in args.iter().enumerate() {
+                            let expected = target_screen.params.get(idx).map(|p| &p.ty);
+                            let actual = self.check_expr(arg, env, ctx, expected);
+                            if let Some(exp) = expected {
+                                self.expect_assignable(
+                                    &actual,
+                                    exp,
+                                    arg.span(),
+                                    &format!("argument {} of {op} to screen '{screen}'", idx + 1),
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        for arg in args {
+                            self.check_expr(arg, env, ctx, None);
+                        }
+                        self.error(
+                            "unknown_screen",
+                            format!("{op} references undeclared screen '{screen}'"),
+                            *screen_span,
+                        );
+                    }
+                }
+            }
+            Stmt::Back { .. } => {}
             Stmt::If {
                 cond,
                 then_branch,
@@ -1836,9 +2518,16 @@ impl<'a> Verifier<'a> {
             } => {
                 let cond_ty = self.check_expr(cond, env, ctx, Some(&ValueType::Bool));
                 self.expect_assignable(&cond_ty, &ValueType::Bool, cond.span(), "if condition");
-                self.check_stmt(then_branch, state_types, env, ctx, animation_targets);
+                self.check_stmt(
+                    then_branch,
+                    state_types,
+                    screen_params,
+                    env,
+                    ctx,
+                    animation_targets,
+                );
                 if let Some(eb) = else_branch {
-                    self.check_stmt(eb, state_types, env, ctx, animation_targets);
+                    self.check_stmt(eb, state_types, screen_params, env, ctx, animation_targets);
                 }
             }
             Stmt::Let { bindings, body, .. } => {
@@ -1847,7 +2536,14 @@ impl<'a> Verifier<'a> {
                     let val_ty = self.check_expr(&binding.value, &local_env, ctx, None);
                     local_env.insert(binding.name.as_str(), val_ty);
                 }
-                self.check_stmt(body, state_types, &local_env, ctx, animation_targets);
+                self.check_stmt(
+                    body,
+                    state_types,
+                    screen_params,
+                    &local_env,
+                    ctx,
+                    animation_targets,
+                );
             }
             Stmt::Match {
                 scrutinee,
@@ -1859,7 +2555,14 @@ impl<'a> Verifier<'a> {
                 for arm in arms {
                     let mut arm_env = env.clone();
                     self.check_pattern(&arm.pattern, &scrut_ty, &mut arm_env, &mut tracker);
-                    self.check_stmt(&arm.body, state_types, &arm_env, ctx, animation_targets);
+                    self.check_stmt(
+                        &arm.body,
+                        state_types,
+                        screen_params,
+                        &arm_env,
+                        ctx,
+                        animation_targets,
+                    );
                 }
                 self.finish_exhaustiveness(&scrut_ty, &tracker, *span);
             }
@@ -4269,6 +4972,9 @@ impl<'a> Verifier<'a> {
         }
 
         // 2. Duplicate prop check + per-prop validation
+        if let Some(instance) = node.instance.as_deref() {
+            self.verify_component_args(instance, env, actions, pure_ctx);
+        }
         let mut seen_props = HashSet::new();
         for prop in &node.props {
             if !seen_props.insert(prop.name.as_str()) {
@@ -4283,6 +4989,98 @@ impl<'a> Verifier<'a> {
                 );
             }
             self.verify_prop(node.kind, prop, state_types, env, actions, pure_ctx);
+        }
+
+        // 2b. Component state overrides `(when :<name> <cond> :prop val ...)`
+        if !node.states.is_empty() {
+            if matches!(node.kind, ViewKind::If | ViewKind::For) {
+                self.error(
+                    "invalid_view_state",
+                    format!(
+                        "'{}' node cannot define component state overrides",
+                        node.kind.as_str()
+                    ),
+                    node.states[0].span,
+                );
+            } else {
+                const MAX_VIEW_STATES_PER_NODE: usize = 8;
+                if node.states.len() > MAX_VIEW_STATES_PER_NODE {
+                    self.error(
+                        "too_many_view_states",
+                        format!(
+                            "node '{}' defines {} states (maximum {MAX_VIEW_STATES_PER_NODE})",
+                            node.id.as_deref().unwrap_or(node.kind.as_str()),
+                            node.states.len()
+                        ),
+                        node.states[MAX_VIEW_STATES_PER_NODE].span,
+                    );
+                }
+                let mut seen_states = HashSet::new();
+                for state_override in &node.states {
+                    if state_override.name.trim().is_empty() || state_override.name.contains('/') {
+                        self.error(
+                            "invalid_view_state_name",
+                            format!(
+                                "invalid component state name '{}' on node '{}'",
+                                state_override.name,
+                                node.id.as_deref().unwrap_or(node.kind.as_str())
+                            ),
+                            state_override.name_span,
+                        );
+                    } else if !seen_states.insert(state_override.name.as_str()) {
+                        self.error(
+                            "duplicate_view_state",
+                            format!(
+                                "duplicate component state ':{}' on node '{}'",
+                                state_override.name,
+                                node.id.as_deref().unwrap_or(node.kind.as_str())
+                            ),
+                            state_override.name_span,
+                        );
+                    }
+
+                    let cond_ty = self.check_expr(
+                        &state_override.condition,
+                        env,
+                        pure_ctx,
+                        Some(&ValueType::Bool),
+                    );
+                    self.expect_assignable(
+                        &cond_ty,
+                        &ValueType::Bool,
+                        state_override.condition.span(),
+                        &format!("state ':{}' condition", state_override.name),
+                    );
+
+                    let mut seen_state_props = HashSet::new();
+                    for prop in &state_override.props {
+                        if !seen_state_props.insert(prop.name.as_str()) {
+                            self.error(
+                                "duplicate_prop",
+                                format!(
+                                    "duplicate property ':{}' in state ':{}' on node '{}'",
+                                    prop.name,
+                                    state_override.name,
+                                    node.id.as_deref().unwrap_or(node.kind.as_str())
+                                ),
+                                prop.key_span,
+                            );
+                        }
+                        if matches!(prop.name.as_str(), "id" | "bind") {
+                            self.error(
+                                "invalid_view_state_prop",
+                                format!(
+                                    "property ':{}' cannot be overridden inside state ':{}'",
+                                    prop.name, state_override.name
+                                ),
+                                prop.key_span,
+                            );
+                            continue;
+                        }
+                        self.verify_prop(node.kind, prop, state_types, env, actions, pure_ctx);
+                    }
+                }
+            }
         }
 
         self.verify_motion_timeline(node);
@@ -4303,19 +5101,80 @@ impl<'a> Verifier<'a> {
                     node.span,
                 );
             }
-            ViewKind::TextField if node.prop("bind").is_none() => {
+            ViewKind::Image if node.prop("src").is_none() => {
                 self.error(
                     "missing_required_prop",
-                    "text-field node requires ':bind' property",
+                    "image node requires ':src' property",
                     node.span,
                 );
+            }
+            ViewKind::TextField
+            | ViewKind::TextArea
+            | ViewKind::PasswordField
+            | ViewKind::Toggle
+            | ViewKind::Checkbox
+            | ViewKind::Slider
+            | ViewKind::DatePicker
+                if node.prop("bind").is_none() =>
+            {
+                self.error(
+                    "missing_required_prop",
+                    format!("{} node requires ':bind' property", node.kind.as_str()),
+                    node.span,
+                );
+            }
+            ViewKind::Select => {
+                if node.prop("bind").is_none() {
+                    self.error(
+                        "missing_required_prop",
+                        "select node requires ':bind' property",
+                        node.span,
+                    );
+                }
+                if node.prop("options").is_none() {
+                    self.error(
+                        "missing_required_prop",
+                        "select node requires ':options' property",
+                        node.span,
+                    );
+                }
             }
             _ => {}
         }
 
+        // Cross-property range validation for slider
+        if node.kind == ViewKind::Slider {
+            let min_val = node.prop("min").and_then(|p| static_number(&p.value));
+            let max_val = node.prop("max").and_then(|p| static_number(&p.value));
+            if let (Some(min), Some(max)) = (min_val, max_val)
+                && min >= max
+            {
+                let span = node
+                    .prop("max")
+                    .map_or(node.span, |p| p.value_span);
+                self.error(
+                    "invalid_prop_value",
+                    format!("slider ':min' ({min}) must be less than ':max' ({max})"),
+                    span,
+                );
+            }
+        }
+
         // 4. Children & condition validation
         match node.kind {
-            ViewKind::Text | ViewKind::Button | ViewKind::TextField => {
+            ViewKind::Text
+            | ViewKind::Button
+            | ViewKind::TextField
+            | ViewKind::TextArea
+            | ViewKind::PasswordField
+            | ViewKind::Image
+            | ViewKind::Toggle
+            | ViewKind::Checkbox
+            | ViewKind::Slider
+            | ViewKind::Select
+            | ViewKind::DatePicker
+            | ViewKind::Spinner
+            | ViewKind::Divider => {
                 if !node.children.is_empty() {
                     self.error(
                         "unexpected_children",
@@ -4467,10 +5326,21 @@ impl<'a> Verifier<'a> {
         pure_ctx: &CheckCtx<'_, 'a>,
     ) {
         if !is_prop_allowed(kind, &prop.name) {
+            let allowed = crate::schema::allowed_props_for_view(kind);
             let hint = match prop.name.as_str() {
-                "on-tap" => " (only button nodes support :on-tap)",
-                "on-submit" | "bind" => " (only text-field nodes support this property)",
-                _ => "",
+                "on-tap" => " (only button nodes support :on-tap)".to_string(),
+                "on-submit" => " (only text-field and password-field nodes support :on-submit)".to_string(),
+                "on-change" => " (only toggle, checkbox, slider, select, and date-picker nodes support :on-change)".to_string(),
+                "bind" => " (only interactive input nodes support :bind)".to_string(),
+                name if name.contains("animate") || name.contains("tick") => format!(
+                    " (for UI transitions use :animate, :animate-on, :duration, :delay, :loop, :easing, :keyframes, or (animate \"<node-id>\"); for continuous motion/loops use screen on-tick with :offset-x/:offset-y; allowed on '{}': {})",
+                    kind.as_str(),
+                    allowed.join(", ")
+                ),
+                _ if allowed.is_empty() => {
+                    format!(" ('{}' nodes do not accept properties)", kind.as_str())
+                }
+                _ => format!(" (allowed: {})", allowed.join(", ")),
             };
             self.error(
                 "invalid_prop",
@@ -4517,7 +5387,7 @@ impl<'a> Verifier<'a> {
                     prop.value_span,
                 ),
             },
-            "value" | "label" | "placeholder" => match &prop.value {
+            "value" | "label" | "placeholder" | "alt" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(_)) => {}
                 PropValue::Expr { expr, .. } => {
                     let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::String));
@@ -4539,18 +5409,247 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "bind" => match &prop.value {
-                PropValue::StateBind { name } => match state_types.get(name.as_str()) {
-                    Some(ValueType::String) => {}
-                    Some(other) => {
+            "src" => match &prop.value {
+                PropValue::AssetRef { name, raw } => {
+                    if self.app.find_asset(name).is_none() {
                         self.error(
-                            "type_mismatch",
-                            format!(
-                                "property ':bind' requires a :string state, but state '{name}' has type {}",
-                                other.display_name()
-                            ),
+                            "unknown_asset_ref",
+                            format!("undefined asset '{raw}'"),
                             prop.value_span,
                         );
+                    }
+                }
+                PropValue::Literal(LiteralValue::Str(s)) => {
+                    if s.trim().is_empty() {
+                        self.error(
+                            "invalid_prop_value",
+                            "property ':src' cannot be empty",
+                            prop.value_span,
+                        );
+                    }
+                }
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::String));
+                    self.expect_assignable(
+                        &ty,
+                        &ValueType::String,
+                        prop.value_span,
+                        "property ':src'",
+                    );
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':src' must be an ':asset/<name>' reference, path/URL string, or string expression",
+                        prop.value_span,
+                    );
+                }
+            },
+            "fit" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::IMAGE_FIT_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':fit' must be :cover, :contain, or :fill",
+                        prop.value_span,
+                    );
+                }
+            },
+            "orientation" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::ORIENTATION_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':orientation' must be :horizontal or :vertical",
+                        prop.value_span,
+                    );
+                }
+            },
+            "thickness" => {
+                self.verify_dimension_prop(
+                    prop,
+                    TokenCategory::Space,
+                    true,
+                    false,
+                    env,
+                    pure_ctx,
+                );
+            }
+            "disabled" => match &prop.value {
+                PropValue::Literal(LiteralValue::Bool(_)) => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::Bool));
+                    self.expect_assignable(
+                        &ty,
+                        &ValueType::Bool,
+                        prop.value_span,
+                        "property ':disabled'",
+                    );
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':disabled' must be a boolean literal or boolean expression",
+                        prop.value_span,
+                    );
+                }
+            },
+            "options" => match &prop.value {
+                PropValue::Expr { expr, .. } => {
+                    let expected = ValueType::List(Box::new(ValueType::String));
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&expected));
+                    self.expect_assignable(
+                        &ty,
+                        &expected,
+                        prop.value_span,
+                        "property ':options'",
+                    );
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':options' must be a (list :string) expression such as [\"Option A\" \"Option B\"]",
+                        prop.value_span,
+                    );
+                }
+            },
+            "min" | "max" => {
+                if kind == ViewKind::DatePicker {
+                    match &prop.value {
+                        PropValue::Literal(LiteralValue::Str(s)) => {
+                            if !is_valid_iso_date(s) {
+                                self.error(
+                                    "invalid_prop_value",
+                                    format!(
+                                        "property ':{}' on date-picker must be an ISO date 'YYYY-MM-DD', got '{s}'",
+                                        prop.name
+                                    ),
+                                    prop.value_span,
+                                );
+                            }
+                        }
+                        PropValue::Expr { expr, .. } => {
+                            let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::String));
+                            self.expect_assignable(
+                                &ty,
+                                &ValueType::String,
+                                prop.value_span,
+                                &format!("property ':{}'", prop.name),
+                            );
+                        }
+                        _ => {
+                            self.error(
+                                "invalid_prop_value",
+                                format!(
+                                    "property ':{}' on date-picker must be a 'YYYY-MM-DD' string or string expression",
+                                    prop.name
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                } else {
+                    match &prop.value {
+                        PropValue::Literal(LiteralValue::Int(_)) => {}
+                        PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() => {}
+                        PropValue::Expr { expr, .. } => {
+                            let ty = self.check_expr(expr, env, pure_ctx, None);
+                            match ty {
+                                InferredType::Known(ValueType::Int | ValueType::Float)
+                                | InferredType::Any
+                                | InferredType::Error => {}
+                                other => {
+                                    self.error(
+                                        "type_mismatch",
+                                        format!(
+                                            "property ':{}' expects a numeric value, got {}",
+                                            prop.name,
+                                            other.display()
+                                        ),
+                                        prop.value_span,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            self.error(
+                                "invalid_prop_value",
+                                format!("property ':{}' must be a finite number", prop.name),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                }
+            }
+            "step" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i > 0 => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() && *f > 0.0 => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, None);
+                    match ty {
+                        InferredType::Known(ValueType::Int | ValueType::Float)
+                        | InferredType::Any
+                        | InferredType::Error => {}
+                        other => {
+                            self.error(
+                                "type_mismatch",
+                                format!(
+                                    "property ':step' expects a positive number, got {}",
+                                    other.display()
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':step' must be a positive number",
+                        prop.value_span,
+                    );
+                }
+            },
+            "rows" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i > 0 => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::Int));
+                    self.expect_assignable(&ty, &ValueType::Int, prop.value_span, "property ':rows'");
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':rows' must be a positive integer",
+                        prop.value_span,
+                    );
+                }
+            },
+            "bind" => match &prop.value {
+                PropValue::StateBind { name } => match state_types.get(name.as_str()) {
+                    Some(ty) => {
+                        let valid = match kind {
+                            ViewKind::Toggle | ViewKind::Checkbox => *ty == ValueType::Bool,
+                            ViewKind::Slider => matches!(ty, ValueType::Int | ValueType::Float),
+                            _ => *ty == ValueType::String,
+                        };
+                        if !valid {
+                            let expected = match kind {
+                                ViewKind::Toggle | ViewKind::Checkbox => ":bool",
+                                ViewKind::Slider => ":int or :float",
+                                _ => ":string",
+                            };
+                            self.error(
+                                "type_mismatch",
+                                format!(
+                                    "property ':bind' on '{}' requires a {expected} state, but state '{name}' has type {}",
+                                    kind.as_str(),
+                                    ty.display_name()
+                                ),
+                                prop.value_span,
+                            );
+                        }
                     }
                     None => {
                         self.error(
@@ -4563,7 +5662,7 @@ impl<'a> Verifier<'a> {
                 _ => {
                     self.error(
                         "invalid_prop_value",
-                        "property ':bind' must reference a :string state symbol",
+                        "property ':bind' must reference a state symbol",
                         prop.value_span,
                     );
                 }
@@ -4588,7 +5687,7 @@ impl<'a> Verifier<'a> {
                     self.error(
                         "invalid_prop_value",
                         format!(
-                            "property ':animate' must be a static keyword; valid values are {}. Expressions are not supported, so use (if ...) to render different nodes when the animation depends on state",
+                            "property ':animate' must be a static keyword; valid values are {}. Use (when :<state> <cond> :animate ...) on the same node when the animation depends on state",
                             animation_preset_choices()
                         ),
                         prop.value_span,
@@ -4669,7 +5768,7 @@ impl<'a> Verifier<'a> {
             "duration" | "delay" => {
                 self.verify_animation_number_prop(prop, env, pure_ctx);
             }
-            "color" | "bg" | "border-color" => match &prop.value {
+            "color" | "bg" | "border-color" | "accent" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
                         self.error(
@@ -4708,8 +5807,8 @@ impl<'a> Verifier<'a> {
                     self.error(
                         "invalid_prop_value",
                         format!(
-                            "property ':{}' must be a :color/* token or hex color string; expressions are not supported. Use (if ...) to render different nodes when the color depends on state",
-                            prop.name,
+                            "property ':{}' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :{} ...) on the same node when the color depends on state",
+                            prop.name, prop.name,
                         ),
                         prop.value_span,
                     );
@@ -4845,39 +5944,9 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "on-tap" | "on-submit" => match &prop.value {
+            "on-tap" | "on-submit" | "on-change" => match &prop.value {
                 PropValue::ActionCall { name, args } => {
-                    let Some(action) = actions.get(name.as_str()) else {
-                        self.error(
-                            "unknown_action",
-                            format!("action '{name}' is not defined in this screen"),
-                            prop.value_span,
-                        );
-                        return;
-                    };
-                    if args.len() != action.params.len() {
-                        self.error(
-                            "action_arity_mismatch",
-                            format!(
-                                "action '{name}' expects {} argument(s), got {}",
-                                action.params.len(),
-                                args.len()
-                            ),
-                            prop.value_span,
-                        );
-                    }
-                    for (idx, arg) in args.iter().enumerate() {
-                        let expected_ty = action.params.get(idx).and_then(|p| p.ty.as_ref());
-                        let actual = self.check_expr(arg, env, pure_ctx, expected_ty);
-                        if let Some(exp) = expected_ty {
-                            self.expect_assignable(
-                                &actual,
-                                exp,
-                                arg.span(),
-                                &format!("argument {} of action '{name}'", idx + 1),
-                            );
-                        }
-                    }
+                    self.verify_action_call(name, args, prop.value_span, env, actions, pure_ctx);
                 }
                 _ => {
                     self.error(
@@ -5012,7 +6081,7 @@ impl<'a> Verifier<'a> {
                 "invalid_prop_value",
                 if allow_fill {
                     format!(
-                        "property ':{}' must be a number, :{}/* token, or :fill",
+                        "property ':{}' must be a number, a percentage from 0% to 100%, :{}/* token, or :fill",
                         prop.name,
                         expected_cat.as_str()
                     )
@@ -5021,6 +6090,27 @@ impl<'a> Verifier<'a> {
                         "property ':{}' must be a number or :{}/* token",
                         prop.name,
                         expected_cat.as_str()
+                    )
+                },
+                prop.value_span,
+            );
+            return;
+        }
+        if let PropValue::Literal(LiteralValue::Percent(p)) = &prop.value {
+            if allow_fill && p.is_finite() && (0.0..=100.0).contains(p) {
+                return;
+            }
+            self.error(
+                "invalid_prop_value",
+                if allow_fill {
+                    format!(
+                        "property ':{}' must be a percentage from 0% to 100%, got {}%",
+                        prop.name, p
+                    )
+                } else {
+                    format!(
+                        "property ':{}' does not accept a percentage value",
+                        prop.name
                     )
                 },
                 prop.value_span,
@@ -5121,11 +6211,19 @@ impl<'a> Verifier<'a> {
                 _ => {
                 self.error(
                     "invalid_prop_value",
-                    format!(
-                        "property ':{}' must be a number or :{}/* token",
-                        prop.name,
-                        expected_cat.as_str()
-                    ),
+                    if allow_fill {
+                        format!(
+                            "property ':{}' must be a number, a percentage from 0% to 100%, :{}/* token, or :fill",
+                            prop.name,
+                            expected_cat.as_str()
+                        )
+                    } else {
+                        format!(
+                            "property ':{}' must be a number or :{}/* token",
+                            prop.name,
+                            expected_cat.as_str()
+                        )
+                    },
                     prop.value_span,
                 );
             }
@@ -5517,230 +6615,130 @@ fn unify_inferred(a: &InferredType, b: &InferredType) -> Option<InferredType> {
     }
 }
 
-fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
-    match kind {
-        ViewKind::VStack | ViewKind::HStack => {
-            matches!(
-                prop,
-                "gap"
-                    | "padding"
-                    | "margin"
-                    | "bg"
-                    | "border"
-                    | "border-color"
-                    | "radius"
-                    | "shadow"
-                    | "align"
-                    | "width"
-                    | "height"
-                    | "offset-x"
-                    | "offset-y"
-                    | "clip"
-                    | "animate"
-                    | "animate-on"
-                    | "duration"
-                    | "delay"
-                    | "loop"
-                    | "easing"
-                    | "keyframes"
-                    | "style"
-            )
-        }
-        ViewKind::Box | ViewKind::ZStack => {
-            matches!(
-                prop,
-                "padding"
-                    | "margin"
-                    | "bg"
-                    | "border"
-                    | "border-color"
-                    | "radius"
-                    | "shadow"
-                    | "align"
-                    | "width"
-                    | "height"
-                    | "offset-x"
-                    | "offset-y"
-                    | "clip"
-                    | "animate"
-                    | "animate-on"
-                    | "duration"
-                    | "delay"
-                    | "loop"
-                    | "easing"
-                    | "keyframes"
-                    | "style"
-            )
-        }
-        ViewKind::Text => {
-            matches!(
-                prop,
-                "value"
-                    | "icon"
-                    | "size"
-                    | "weight"
-                    | "font"
-                    | "color"
-                    | "bg"
-                    | "border"
-                    | "border-color"
-                    | "padding"
-                    | "margin"
-                    | "radius"
-                    | "shadow"
-                    | "width"
-                    | "height"
-                    | "offset-x"
-                    | "offset-y"
-                    | "align"
-                    | "wrap"
-                    | "animate"
-                    | "animate-on"
-                    | "duration"
-                    | "delay"
-                    | "loop"
-                    | "easing"
-                    | "keyframes"
-                    | "style"
-            )
-        }
-        ViewKind::Button => {
-            matches!(
-                prop,
-                "label"
-                    | "icon"
-                    | "on-tap"
-                    | "size"
-                    | "weight"
-                    | "font"
-                    | "color"
-                    | "bg"
-                    | "border"
-                    | "border-color"
-                    | "padding"
-                    | "margin"
-                    | "radius"
-                    | "shadow"
-                    | "width"
-                    | "height"
-                    | "offset-x"
-                    | "offset-y"
-                    | "animate"
-                    | "animate-on"
-                    | "duration"
-                    | "delay"
-                    | "loop"
-                    | "easing"
-                    | "keyframes"
-                    | "style"
-            )
-        }
-        ViewKind::TextField => {
-            matches!(
-                prop,
-                "placeholder"
-                    | "bind"
-                    | "on-submit"
-                    | "font"
-                    | "weight"
-                    | "size"
-                    | "color"
-                    | "bg"
-                    | "border"
-                    | "border-color"
-                    | "padding"
-                    | "margin"
-                    | "radius"
-                    | "shadow"
-                    | "width"
-                    | "height"
-                    | "offset-x"
-                    | "offset-y"
-                    | "align"
-                    | "animate"
-                    | "animate-on"
-                    | "duration"
-                    | "delay"
-                    | "loop"
-                    | "easing"
-                    | "keyframes"
-                    | "style"
-            )
-        }
-        ViewKind::If | ViewKind::For => false,
-    }
+pub(crate) fn is_prop_allowed(kind: ViewKind, prop: &str) -> bool {
+    crate::schema::allowed_props_for_view(kind).contains(&prop)
 }
 
 fn is_styleable_prop(prop: &str) -> bool {
-    matches!(
-        prop,
-        "gap"
-            | "padding"
-            | "margin"
-            | "bg"
-            | "border"
-            | "border-color"
-            | "radius"
-            | "shadow"
-            | "align"
-            | "wrap"
-            | "width"
-            | "height"
-            | "color"
-            | "icon"
-            | "size"
-            | "weight"
-            | "font"
-    )
+    crate::schema::STYLEABLE_PROPS.contains(&prop)
 }
 
 fn is_valid_weight(kw: &str) -> bool {
-    matches!(
-        kw,
-        "ultra-light"
-            | "thin"
-            | "light"
-            | "regular"
-            | "medium"
-            | "semibold"
-            | "bold"
-            | "heavy"
-            | "black"
-    )
+    crate::schema::FONT_WEIGHT_KEYWORDS.contains(&kw)
 }
 
 fn is_valid_font_preset(kw: &str) -> bool {
-    matches!(
-        kw,
-        "system" | "default" | "rounded" | "serif" | "mono" | "monospaced"
-    )
+    crate::schema::FONT_PRESET_KEYWORDS.contains(&kw)
 }
 
 fn is_valid_align(kind: ViewKind, kw: &str) -> bool {
-    match kind {
-        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => matches!(
-            kw,
-            "center"
-                | "leading"
-                | "trailing"
-                | "top"
-                | "bottom"
-                | "top-leading"
-                | "top-trailing"
-                | "bottom-leading"
-                | "bottom-trailing"
-        ),
-        ViewKind::Text | ViewKind::TextField => matches!(kw, "leading" | "center" | "trailing"),
-        _ => false,
+    crate::schema::valid_align_keywords(kind).contains(&kw)
+}
+
+fn static_number(value: &PropValue) -> Option<f64> {
+    match value {
+        PropValue::Literal(LiteralValue::Int(i)) => Some(*i as f64),
+        PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() => Some(*f),
+        _ => None,
     }
+}
+
+pub fn is_valid_iso_date(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Ok(year) = raw[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = raw[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = raw[8..10].parse::<u32>() else {
+        return false;
+    };
+    if year == 0 || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= max_day
+}
+
+pub fn validate_asset_path(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("asset path cannot be empty".to_string());
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(());
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/')
+        || normalized
+            .chars()
+            .nth(1)
+            .is_some_and(|ch| ch == ':')
+    {
+        return Err(format!(
+            "asset path '{raw}' must be relative to the project or an http(s) URL"
+        ));
+    }
+    let mut depth: usize = 0;
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    return Err(format!("asset path '{raw}' escapes the project root"));
+                }
+                depth -= 1;
+            }
+            s if s.contains('\0') => {
+                return Err(format!("asset path '{raw}' contains an invalid character"));
+            }
+            _ => depth += 1,
+        }
+    }
+    let lower = normalized.to_ascii_lowercase();
+    let valid_ext = [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".ico", ".avif",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext));
+    if !valid_ext {
+        return Err(format!(
+            "asset path '{raw}' must have a supported image extension (.png, .jpg, .jpeg, .webp, .gif, .svg, .bmp, .ico, .avif)"
+        ));
+    }
+    Ok(())
 }
 
 fn align_choices(kind: ViewKind) -> &'static str {
     match kind {
         ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
-            ":center, :leading, :trailing, :top, :bottom, :top-leading, :top-trailing, :bottom-leading, :bottom-trailing"
+            ":center, :leading, :left, :trailing, :right, :top, :bottom, :top-leading, :left-top, :top-trailing, :right-top, :bottom-leading, :left-bottom, :bottom-trailing, :right-bottom"
         }
-        ViewKind::Text | ViewKind::TextField => ":leading, :center, :trailing",
-        ViewKind::Button | ViewKind::If | ViewKind::For => "",
+        ViewKind::Text
+        | ViewKind::TextField
+        | ViewKind::TextArea
+        | ViewKind::PasswordField
+        | ViewKind::Select => ":leading, :left, :center, :trailing, :right",
+        ViewKind::Button
+        | ViewKind::Image
+        | ViewKind::Toggle
+        | ViewKind::Checkbox
+        | ViewKind::Slider
+        | ViewKind::DatePicker
+        | ViewKind::Spinner
+        | ViewKind::Divider
+        | ViewKind::If
+        | ViewKind::For => "",
     }
 }

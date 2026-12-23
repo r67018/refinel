@@ -1,5 +1,6 @@
 use crate::backend::{InspectorPresentation, RightDockTab};
 use crate::theme::ColorSchemePreference;
+use refinel_core::ast::TokenCategory;
 use refinel_core::{RewriteOp, RuntimeValue};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -21,6 +22,10 @@ pub enum TestStep {
         name: String,
         value: RuntimeValue,
     },
+    SelectScreen {
+        screen: String,
+    },
+    NavigateBack,
     InvokeAction {
         name: String,
         times: usize,
@@ -82,6 +87,8 @@ pub enum TestStep {
         motion_animate: Option<Option<String>>,
         motion_keyframes: Option<String>,
         motion_easing: Option<String>,
+        screen: Option<String>,
+        can_go_back: Option<bool>,
     },
     AssertNodeSize {
         node_id: String,
@@ -106,6 +113,19 @@ pub enum TestStep {
     SelectStyle {
         style: String,
     },
+    SelectNodeState {
+        state: Option<String>,
+    },
+    ToggleStateMenu {
+        open: bool,
+    },
+    ToggleStatePropMenu {
+        open: bool,
+    },
+    TogglePropStateOverride {
+        prop: String,
+        enabled: bool,
+    },
     SelectCategory {
         category: String,
     },
@@ -115,6 +135,21 @@ pub enum TestStep {
     ExpandThemeColor {
         token: String,
         mode: String,
+    },
+    ExpandThemeMenu {
+        category: TokenCategory,
+        open: bool,
+    },
+    SelectThemeToken {
+        category: TokenCategory,
+        token: String,
+    },
+    AddThemeToken {
+        category: TokenCategory,
+    },
+    DeleteThemeToken {
+        category: TokenCategory,
+        token: String,
     },
     ExpandFontMenu {
         open: bool,
@@ -166,6 +201,39 @@ pub enum TestStep {
     },
     SetAiSettingsOpen {
         open: bool,
+    },
+    OpenComponentTab {
+        name: String,
+    },
+    OpenScreenTab {
+        name: String,
+    },
+    SwitchTab {
+        index: usize,
+    },
+    CloseTab {
+        index: usize,
+    },
+    ToggleWorkspacePicker {
+        open: bool,
+    },
+    SetLeftDrawer {
+        drawer: crate::backend::LeftDrawerKind,
+    },
+    SetLeftDrawerPinned {
+        pinned: bool,
+    },
+    HoverPreviewTarget {
+        kind: String,
+        name: String,
+    },
+    ClearHoverPreview,
+    ConfirmDrawerTarget {
+        kind: String,
+        name: String,
+    },
+    CreateComponent {
+        name: String,
     },
     SetInputText {
         target: String,
@@ -582,7 +650,20 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .get("motion_easing")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
+                screen: item
+                    .get("screen")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                can_go_back: item.get("can_go_back").and_then(Value::as_bool),
             },
+            "select_screen" => TestStep::SelectScreen {
+                screen: item
+                    .get("screen")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "select_screen missing 'screen'".to_string())?
+                    .to_string(),
+            },
+            "navigate_back" => TestStep::NavigateBack,
             "assert_node_size" => TestStep::AssertNodeSize {
                 node_id: item
                     .get("node_id")
@@ -635,6 +716,27 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .unwrap_or("")
                     .to_string(),
             },
+            "select_node_state" => TestStep::SelectNodeState {
+                state: item
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("base"))
+                    .map(String::from),
+            },
+            "toggle_state_menu" => TestStep::ToggleStateMenu {
+                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "toggle_state_prop_menu" => TestStep::ToggleStatePropMenu {
+                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "toggle_prop_state_override" => TestStep::TogglePropStateOverride {
+                prop: item
+                    .get("prop")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            },
             "select_category" => TestStep::SelectCategory {
                 category: item
                     .get("category")
@@ -659,6 +761,45 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .get("mode")
                     .and_then(Value::as_str)
                     .unwrap_or("light")
+                    .to_string(),
+            },
+            "expand_theme_menu" => TestStep::ExpandThemeMenu {
+                category: parse_test_token_category(
+                    item.get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or("space"),
+                )?,
+                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "select_theme_token" => TestStep::SelectThemeToken {
+                category: parse_test_token_category(
+                    item.get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or("space"),
+                )?,
+                token: item
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "select_theme_token missing 'token'".to_string())?
+                    .to_string(),
+            },
+            "add_theme_token" => TestStep::AddThemeToken {
+                category: parse_test_token_category(
+                    item.get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or("space"),
+                )?,
+            },
+            "delete_theme_token" => TestStep::DeleteThemeToken {
+                category: parse_test_token_category(
+                    item.get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or("space"),
+                )?,
+                token: item
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "delete_theme_token missing 'token'".to_string())?
                     .to_string(),
             },
             "expand_icon_menu" => TestStep::ExpandIconMenu {
@@ -709,6 +850,76 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     as usize,
             },
             "add_motion_keyframe" => TestStep::MotionAddKeyframe,
+            "open_component_tab" => TestStep::OpenComponentTab {
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "open_component_tab missing 'name'".to_string())?
+                    .to_string(),
+            },
+            "open_screen_tab" => TestStep::OpenScreenTab {
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "open_screen_tab missing 'name'".to_string())?
+                    .to_string(),
+            },
+            "switch_tab" => TestStep::SwitchTab {
+                index: item.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
+            },
+            "close_tab" => TestStep::CloseTab {
+                index: item.get("index").and_then(Value::as_u64).unwrap_or(1) as usize,
+            },
+            "toggle_workspace_picker" => TestStep::ToggleWorkspacePicker {
+                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "set_left_drawer" => {
+                let raw = item
+                    .get("drawer")
+                    .and_then(Value::as_str)
+                    .unwrap_or("none");
+                let drawer = match raw {
+                    "screens" => crate::backend::LeftDrawerKind::Screens,
+                    "components" => crate::backend::LeftDrawerKind::Components,
+                    _ => crate::backend::LeftDrawerKind::None,
+                };
+                TestStep::SetLeftDrawer { drawer }
+            }
+            "set_left_drawer_pinned" => TestStep::SetLeftDrawerPinned {
+                pinned: item.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+            },
+            "hover_preview_target" => TestStep::HoverPreviewTarget {
+                kind: item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("screen")
+                    .to_string(),
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "hover_preview_target missing 'name'".to_string())?
+                    .to_string(),
+            },
+            "clear_hover_preview" => TestStep::ClearHoverPreview,
+            "confirm_drawer_target" => TestStep::ConfirmDrawerTarget {
+                kind: item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("screen")
+                    .to_string(),
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "confirm_drawer_target missing 'name'".to_string())?
+                    .to_string(),
+            },
+            "create_component" => TestStep::CreateComponent {
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "create_component missing 'name'".to_string())?
+                    .to_string(),
+            },
             "remove_motion_keyframe" => TestStep::MotionRemoveKeyframe,
             "convert_motion_to_custom" => TestStep::MotionConvertCustom,
             "set_motion_curve" => TestStep::MotionSetCurve {
@@ -827,6 +1038,15 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
         steps.push(step);
     }
     Ok(steps)
+}
+
+fn parse_test_token_category(raw: &str) -> Result<TokenCategory, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "color" => Ok(TokenCategory::Color),
+        "space" => Ok(TokenCategory::Space),
+        "radius" => Ok(TokenCategory::Radius),
+        other => Err(format!("unknown token category '{other}'")),
+    }
 }
 
 #[cfg(test)]

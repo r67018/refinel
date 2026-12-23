@@ -34,9 +34,6 @@ struct CounterDevApp: App {
         #if os(macOS)
         .defaultSize(width: 920, height: 620)
         #endif
-        .commands {
-            RefinelDevCommands(client: client)
-        }
     }
 
     private static func resolveWebSocketURL() -> URL {

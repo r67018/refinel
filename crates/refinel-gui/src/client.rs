@@ -846,6 +846,7 @@ mod tests {
                 }],
             },
             revision: 1,
+            component_prop_links: Default::default(),
         }
     }
 
