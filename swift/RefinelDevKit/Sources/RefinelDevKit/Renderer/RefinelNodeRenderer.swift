@@ -1,18 +1,6 @@
 import SwiftUI
 
-public enum RefinelCanvasCoordinateSpace {
-    public static let name = "refinel-canvas"
-}
-
-public struct RefinelNodeFramePreferenceKey: PreferenceKey {
-    public static let defaultValue: [String: CGRect] = [:]
-
-    public static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
-    }
-}
-
-/// Typography descriptor and SwiftUI `Font` resolver shared between renderer, inspector, and tests.
+/// Typography descriptor and SwiftUI `Font` resolver shared between renderer and tests.
 public enum RefinelFontDescriptor: Equatable, Sendable {
     case system(design: String, size: CGFloat, weight: String)
     case custom(name: String, size: CGFloat, weight: String)
@@ -248,12 +236,11 @@ public enum RefinelIcons {
 }
 
 /// Recursively renders a Refinel `RenderNode` tree with visual parity to compiled SwiftUI,
-/// merging 60fps in-memory preview overrides and supporting Run, Edit, and Comparison modes.
+/// merging 60fps remote preview overrides from GPUI Studio.
 public struct RefinelNodeRenderer: View {
     public let node: RenderNode
     public let client: RefinelDevClient
     public let isRoot: Bool
-    public let allowEditing: Bool
     public let applyPreviewOverrides: Bool
     public let onInvokeAction: ((String, [RuntimeValue]) -> Void)?
     public let onSetState: ((String, RuntimeValue) -> Void)?
@@ -264,7 +251,6 @@ public struct RefinelNodeRenderer: View {
         node: RenderNode,
         client: RefinelDevClient,
         isRoot: Bool = false,
-        allowEditing: Bool = true,
         applyPreviewOverrides: Bool = true,
         onInvokeAction: ((String, [RuntimeValue]) -> Void)? = nil,
         onSetState: ((String, RuntimeValue) -> Void)? = nil
@@ -272,11 +258,6 @@ public struct RefinelNodeRenderer: View {
         self.node = node
         self.client = client
         self.isRoot = isRoot
-        #if os(iOS)
-        self.allowEditing = false
-        #else
-        self.allowEditing = allowEditing
-        #endif
         self.applyPreviewOverrides = applyPreviewOverrides
         self.onInvokeAction = onInvokeAction
         self.onSetState = onSetState
@@ -287,22 +268,6 @@ public struct RefinelNodeRenderer: View {
         return environmentColorScheme
         #else
         return client.colorSchemeOverride.preferredColorScheme ?? environmentColorScheme
-        #endif
-    }
-
-    private var isEditModeActive: Bool {
-        #if os(iOS)
-        return false
-        #else
-        return allowEditing && client.isEditMode
-        #endif
-    }
-
-    private var isSelected: Bool {
-        #if os(iOS)
-        return false
-        #else
-        return isEditModeActive && client.selectedNodeID == node.id
         #endif
     }
 
@@ -323,31 +288,12 @@ public struct RefinelNodeRenderer: View {
                 childRenderer(for: child, isRoot: false)
             }
         } else {
-            #if os(iOS)
             renderedBody(props: resolvedProps).modifier(
                 RefinelNodeMotion(
                     props: resolvedProps,
                     replayToken: client.animationReplayToken(for: node)
                 )
             )
-            #else
-            renderedBody(props: resolvedProps).modifier(
-                RefinelNodeMotion(
-                    props: resolvedProps,
-                    replayToken: client.animationReplayToken(for: node)
-                )
-            )
-                .background {
-                    if allowEditing {
-                        GeometryReader { proxy in
-                            Color.clear.preference(
-                                key: RefinelNodeFramePreferenceKey.self,
-                                value: [node.id: proxy.frame(in: .named(RefinelCanvasCoordinateSpace.name))]
-                            )
-                        }
-                    }
-                }
-            #endif
         }
     }
 
@@ -461,15 +407,6 @@ public struct RefinelNodeRenderer: View {
                 shadow: shadowVal,
                 isRoot: isRoot
             )
-            .refinelEditSelection(
-                nodeID: node.id,
-                cornerRadius: radiusVal ?? 6,
-                isEditMode: isEditModeActive,
-                isSelected: isSelected,
-                isRoot: isRoot,
-                interceptTapWithGesture: true,
-                onSelect: { client.selectNode(node.id) }
-            )
             .id(node.id)
 
         case "button":
@@ -496,12 +433,6 @@ public struct RefinelNodeRenderer: View {
             let action = actionValue(props["on-tap"])
 
             Button {
-                #if !os(iOS)
-                if isEditModeActive {
-                    client.selectNode(node.id)
-                    return
-                }
-                #endif
                 if let action {
                     triggerAction(action.name, args: action.args)
                 }
@@ -564,7 +495,6 @@ public struct RefinelNodeRenderer: View {
                 : nil
 
             RefinelTextFieldView(
-                nodeID: node.id,
                 placeholder: placeholder,
                 stateName: bound?.stateName,
                 externalValue: bound?.value ?? "",
@@ -581,9 +511,6 @@ public struct RefinelNodeRenderer: View {
                 borderColor: borderColor,
                 shadow: shadowVal,
                 isRoot: isRoot,
-                isEditMode: isEditModeActive,
-                isSelected: isSelected,
-                onSelect: { client.selectNode(node.id) },
                 onSetState: { name, value in
                     triggerSetState(name: name, value: value)
                 },
@@ -617,7 +544,6 @@ public struct RefinelNodeRenderer: View {
             node: child,
             client: client,
             isRoot: isRoot,
-            allowEditing: allowEditing,
             applyPreviewOverrides: applyPreviewOverrides,
             onInvokeAction: onInvokeAction,
             onSetState: onSetState
@@ -708,15 +634,6 @@ public struct RefinelNodeRenderer: View {
         }
 
         spaced
-            .refinelEditSelection(
-                nodeID: node.id,
-                cornerRadius: radiusVal,
-                isEditMode: isEditModeActive,
-                isSelected: isSelected,
-                isRoot: isRoot,
-                interceptTapWithGesture: true,
-                onSelect: { client.selectNode(node.id) }
-            )
             .id(node.id)
     }
 
@@ -877,15 +794,6 @@ public struct RefinelNodeRenderer: View {
         }
         bordered
             .padding(margin ?? 0)
-            .refinelEditSelection(
-                nodeID: node.id,
-                cornerRadius: radius,
-                isEditMode: isEditModeActive,
-                isSelected: isSelected,
-                isRoot: false,
-                interceptTapWithGesture: false,
-                onSelect: {}
-            )
     }
 
     // MARK: - Prop Value Converters
@@ -998,7 +906,6 @@ public struct RefinelNodeRenderer: View {
 // MARK: - Live TextField View
 
 private struct RefinelTextFieldView: View {
-    let nodeID: String
     let placeholder: String
     let stateName: String?
     let externalValue: String
@@ -1015,18 +922,13 @@ private struct RefinelTextFieldView: View {
     let borderColor: Color?
     let shadow: CGFloat?
     let isRoot: Bool
-    let isEditMode: Bool
-    let isSelected: Bool
-    let onSelect: () -> Void
     let onSetState: (String, RuntimeValue) -> Void
     let onSubmit: (() -> Void)?
 
     @State private var localText: String
     @State private var pendingEchoValues: [String] = []
-    @FocusState private var isFocused: Bool
 
     init(
-        nodeID: String,
         placeholder: String,
         stateName: String?,
         externalValue: String,
@@ -1043,13 +945,9 @@ private struct RefinelTextFieldView: View {
         borderColor: Color?,
         shadow: CGFloat?,
         isRoot: Bool,
-        isEditMode: Bool,
-        isSelected: Bool,
-        onSelect: @escaping () -> Void,
         onSetState: @escaping (String, RuntimeValue) -> Void,
         onSubmit: (() -> Void)?
     ) {
-        self.nodeID = nodeID
         self.placeholder = placeholder
         self.stateName = stateName
         self.externalValue = externalValue
@@ -1066,9 +964,6 @@ private struct RefinelTextFieldView: View {
         self.borderColor = borderColor
         self.shadow = shadow
         self.isRoot = isRoot
-        self.isEditMode = isEditMode
-        self.isSelected = isSelected
-        self.onSelect = onSelect
         self.onSetState = onSetState
         self.onSubmit = onSubmit
         _localText = State(initialValue: externalValue)
@@ -1090,32 +985,23 @@ private struct RefinelTextFieldView: View {
             }
         )
 
-        let baseField = Group {
+        let effectiveField = Group {
             if let align {
                 TextField(placeholder, text: binding)
                     .textFieldStyle(.plain)
                     .font(font)
                     .foregroundStyle(fgColor ?? Color.primary)
                     .multilineTextAlignment(align)
-                    .focused($isFocused)
             } else {
                 TextField(placeholder, text: binding)
                     .textFieldStyle(.plain)
                     .font(font)
                     .foregroundStyle(fgColor ?? Color.primary)
-                    .focused($isFocused)
             }
         }
         .onSubmit {
-            if !isEditMode {
-                onSubmit?()
-            }
+            onSubmit?()
         }
-        #if !os(iOS)
-        let effectiveField = baseField.allowsHitTesting(!isEditMode)
-        #else
-        let effectiveField = baseField
-        #endif
 
         let padded = Group {
             if let padding {
@@ -1163,26 +1049,6 @@ private struct RefinelTextFieldView: View {
         }
 
         spaced
-            #if !os(iOS)
-            .overlay {
-                if isEditMode {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            onSelect()
-                        }
-                }
-            }
-            #endif
-            .refinelEditSelection(
-                nodeID: nodeID,
-                cornerRadius: radius ?? 6,
-                isEditMode: isEditMode,
-                isSelected: isSelected,
-                isRoot: isRoot,
-                interceptTapWithGesture: false,
-                onSelect: onSelect
-            )
             .onChange(of: externalValue) { _, incoming in
                 if let echoIndex = pendingEchoValues.firstIndex(of: incoming) {
                     pendingEchoValues.removeSubrange(0...echoIndex)
@@ -1197,13 +1063,6 @@ private struct RefinelTextFieldView: View {
                 pendingEchoValues.removeAll()
                 localText = externalValue
             }
-            #if !os(iOS)
-            .onChange(of: isEditMode) { _, editing in
-                if editing {
-                    isFocused = false
-                }
-            }
-            #endif
     }
 }
 
@@ -1220,133 +1079,6 @@ private extension View {
         }
     }
 }
-
-// MARK: - Dashed Edit Selection Outline
-
-private extension View {
-    @ViewBuilder
-    func refinelEditSelection(
-        nodeID: String,
-        cornerRadius: CGFloat,
-        isEditMode: Bool,
-        isSelected: Bool,
-        isRoot: Bool,
-        interceptTapWithGesture: Bool,
-        onSelect: @escaping () -> Void
-    ) -> some View {
-        #if os(iOS)
-        self
-        #else
-        self.modifier(EditSelectionModifier(
-            nodeID: nodeID,
-            cornerRadius: cornerRadius,
-            isEditMode: isEditMode,
-            isSelected: isSelected,
-            isRoot: isRoot,
-            interceptTapWithGesture: interceptTapWithGesture,
-            onSelect: onSelect
-        ))
-        #endif
-    }
-}
-
-#if !os(iOS)
-private struct EditSelectionModifier: ViewModifier {
-    let nodeID: String
-    let cornerRadius: CGFloat
-    let isEditMode: Bool
-    let isSelected: Bool
-    let isRoot: Bool
-    let interceptTapWithGesture: Bool
-    let onSelect: () -> Void
-
-    @State private var isHovered: Bool = false
-
-    private var showSelectionOutline: Bool {
-        isEditMode && isSelected
-    }
-
-    private var showHoverOutline: Bool {
-        isEditMode && !isSelected && isHovered && !isRoot
-    }
-
-    private var outlinePadding: CGFloat {
-        isRoot ? 4 : -3.5
-    }
-
-    private var outlineCornerRadius: CGFloat {
-        if isRoot {
-            return cornerRadius > 0.5 ? max(cornerRadius - 4, 6) : 8
-        }
-        return cornerRadius > 0.5 ? cornerRadius + 3.5 : 6
-    }
-
-    func body(content: Content) -> some View {
-        let decorated = content
-            .overlay {
-                if showSelectionOutline || showHoverOutline {
-                    RoundedRectangle(cornerRadius: outlineCornerRadius, style: .continuous)
-                        .stroke(
-                            showSelectionOutline
-                                ? Color.accentColor
-                                : Color.accentColor.opacity(0.48),
-                            style: StrokeStyle(
-                                lineWidth: showSelectionOutline ? 1.5 : 1.25,
-                                lineCap: .round,
-                                dash: showSelectionOutline ? [5.5, 4.0] : [5.0, 4.0]
-                            )
-                        )
-                        .padding(outlinePadding)
-                        .allowsHitTesting(false)
-                }
-            }
-            .animation(RefinelMotion.selectionSnappy, value: showSelectionOutline)
-            .animation(RefinelMotion.selectionSnappy, value: showHoverOutline)
-            .overlay(alignment: .topLeading) {
-                ZStack(alignment: .topLeading) {
-                    if showSelectionOutline {
-                        Text(nodeID)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .lineLimit(1)
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.accentColor, in: Capsule())
-                            .fixedSize()
-                            .shadow(color: Color.black.opacity(0.08), radius: 1.5, y: 0.5)
-                            .shadow(color: Color.black.opacity(0.18), radius: 5, y: 2)
-                            .padding(isRoot ? 12 : 0)
-                            .offset(y: isRoot ? 0 : -26)
-                            .allowsHitTesting(false)
-                            .transition(RefinelMotion.selectionPillTransition)
-                    }
-                }
-                .animation(RefinelMotion.selectionSnappy, value: showSelectionOutline)
-            }
-            .onHover { hovering in
-                isHovered = isEditMode ? hovering : false
-            }
-            .onChange(of: isEditMode) { _, editing in
-                if !editing {
-                    isHovered = false
-                }
-            }
-
-        if interceptTapWithGesture {
-            decorated
-                .contentShape(Rectangle())
-                .gesture(
-                    TapGesture().onEnded {
-                        onSelect()
-                    },
-                    including: isEditMode ? .all : .subviews
-                )
-        } else {
-            decorated
-        }
-    }
-}
-#endif
 
 
 /// Drives live preview motion with the same keyframe timeline, per-segment cubic-bezier easing,

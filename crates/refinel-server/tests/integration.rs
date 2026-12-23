@@ -1786,7 +1786,7 @@ async fn target_aware_verify_and_five_target_compile_via_mcp() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    let expected_targets = json!(["swiftui", "web", "compose", "winui3", "gtk4"]);
+    let expected_targets = json!(["swiftui", "compose"]);
     let verify_tool = tools
         .iter()
         .find(|t| t["name"] == "verify")
@@ -1804,7 +1804,7 @@ async fn target_aware_verify_and_five_target_compile_via_mcp() {
         expected_targets
     );
 
-    // 1. Native-only capability (`haptics/impact`) fails verify on `web` with E014, passes on `swiftui`
+    // 1. Native capability (`haptics/impact`) passes verify on both `swiftui` and `compose`
     let haptics_source = r##"
 (app HapticDemo
   (capabilities
@@ -1822,32 +1822,9 @@ async fn target_aware_verify_and_five_target_compile_via_mcp() {
         (button :id "buzz_btn" :label "Buzz" :on-tap (call buzz))))))
 "##;
 
-    let (is_err, verify_web) = call_mcp_tool(
-        &remote_mcp,
-        101,
-        "verify",
-        json!({
-            "source": haptics_source,
-            "target": "web"
-        }),
-    )
-    .await;
-    assert!(
-        !is_err,
-        "verify should return structured diagnostics: {verify_web}"
-    );
-    assert_eq!(verify_web["valid"], json!(false));
-    let diags = verify_web["diagnostics"]
-        .as_array()
-        .expect("diagnostics array");
-    assert!(
-        diags.iter().any(|d| d["code"] == json!("E014")),
-        "expected E014 for haptics/impact on web, got: {diags:?}"
-    );
-
     let (is_err, verify_swiftui) = call_mcp_tool(
         &remote_mcp,
-        102,
+        101,
         "verify",
         json!({
             "source": haptics_source,
@@ -1858,36 +1835,39 @@ async fn target_aware_verify_and_five_target_compile_via_mcp() {
     assert!(!is_err, "verify swiftui failed: {verify_swiftui}");
     assert_eq!(verify_swiftui["valid"], json!(true));
 
-    // Unknown target returns a clear error
-    let (is_err, unknown_verify) =
-        call_mcp_tool(&remote_mcp, 103, "verify", json!({ "target": "flutter" })).await;
-    assert!(is_err);
-    assert!(
-        unknown_verify
-            .as_str()
-            .unwrap_or("")
-            .contains("unsupported"),
-        "expected unsupported target error, got: {unknown_verify}"
-    );
-
-    // Compiling haptics app for web must also fail cleanly with E014
-    let (is_err, compile_haptics_web) = call_mcp_tool(
+    let (is_err, verify_compose) = call_mcp_tool(
         &remote_mcp,
-        104,
-        "compile",
+        102,
+        "verify",
         json!({
-            "target": "web",
-            "source": haptics_source
+            "source": haptics_source,
+            "target": "compose"
         }),
     )
     .await;
-    assert!(is_err);
-    assert!(
-        compile_haptics_web.as_str().unwrap_or("").contains("E014"),
-        "expected E014 in compile error, got: {compile_haptics_web}"
-    );
+    assert!(!is_err, "verify compose failed: {verify_compose}");
+    assert_eq!(verify_compose["valid"], json!(true));
 
-    // 2. Compile counter.rfl across ALL 5 independent targets via MCP
+    // Removed or unknown target returns a clear error
+    for unsupported in ["web", "winui3", "gtk4", "flutter"] {
+        let (is_err, unknown_verify) = call_mcp_tool(
+            &remote_mcp,
+            103,
+            "verify",
+            json!({ "target": unsupported }),
+        )
+        .await;
+        assert!(is_err, "expected unsupported error for {unsupported}");
+        assert!(
+            unknown_verify
+                .as_str()
+                .unwrap_or("")
+                .contains("unsupported"),
+            "expected unsupported target error for {unsupported}, got: {unknown_verify}"
+        );
+    }
+
+    // 2. Compile counter.rfl across both native targets via MCP
     let target_specs: &[(&str, &[&str], &[&str])] = &[
         (
             "swiftui",
@@ -1900,18 +1880,6 @@ async fn target_aware_verify_and_five_target_compile_via_mcp() {
             &["refineldevkit", "interpreter", "runtime"],
         ),
         (
-            "web",
-            &["index.html", "styles.css", "app.js"],
-            &[
-                "react",
-                "reactdom",
-                "preact",
-                "vdom",
-                "virtualdom",
-                "refineldevkit",
-            ],
-        ),
-        (
             "compose",
             &[
                 "RefinelTokens.kt",
@@ -1920,21 +1888,6 @@ async fn target_aware_verify_and_five_target_compile_via_mcp() {
                 "CounterApp.kt",
             ],
             &["androidx.compose.material", "refineldevkit", "interpreter"],
-        ),
-        (
-            "winui3",
-            &[
-                "RefinelTokens.cs",
-                "RefinelCapabilities.cs",
-                "HomePage.xaml",
-                "HomePage.xaml.cs",
-            ],
-            &["refineldevkit", "interpreter", "react"],
-        ),
-        (
-            "gtk4",
-            &["style.css", "capabilities.rs", "home.rs"],
-            &["refineldevkit", "interpreter", "react"],
         ),
     ];
 
@@ -3037,7 +2990,7 @@ async fn openai_verify_probes_are_allowed_and_collapsed_in_work_log() {
             let response_body = if turn < 2 {
                 let arguments = json!({
                     "source": format!("(app Candidate{turn} (screen Home (view (text :id \"candidate\" :value \"x\"))))"),
-                    "target": "web"
+                    "target": "swiftui"
                 })
                 .to_string();
                 sse_tool_call(&format!("call_verify_{turn}"), "verify", &arguments)
@@ -3140,7 +3093,7 @@ async fn openai_repeated_verify_turns_are_stopped_with_guidance() {
             } else {
                 let arguments = json!({
                     "source": format!("(app Probe{turn} (screen Home (view (text :id \"p{turn}\" :value \"x\"))))"),
-                    "target": "web"
+                    "target": "swiftui"
                 })
                 .to_string();
                 sse_tool_call(&format!("call_verify_{turn}"), "verify", &arguments)

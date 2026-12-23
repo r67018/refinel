@@ -1,6 +1,6 @@
 # refinel
 
-Direct-editable app development platform built around a single OS-agnostic S-expression intermediate representation. One `.rfl` file serves as the canonical source written by structured AI editing tools and desktop developer tools, and as the AOT compilation source for zero-dependency native and Web apps.
+Direct-editable app development platform built around a single OS-agnostic S-expression intermediate representation. One `.rfl` file serves as the canonical source written by structured AI editing tools and desktop developer tools, and as the AOT compilation source for zero-dependency native macOS/Apple and Android apps.
 
 ## Repository Layout
 
@@ -8,14 +8,11 @@ Direct-editable app development platform built around a single OS-agnostic S-exp
 | --- | --- |
 | `crates/refinel-core` | OS-agnostic S-expression parser, target-aware static verifier, abstract `:icon/*` registry, span-preserving structural rewriter, runtime interpreter, token usage counter, and compiler registry |
 | `crates/refinel-target-swiftui` | Independent SwiftUI compiler emitting pure Apple platform Swift files with SF Symbols |
-| `crates/refinel-target-web` | Independent Web compiler emitting zero-framework HTML, CSS, pinpoint DOM JavaScript, and inline Lucide SVG icons |
 | `crates/refinel-target-compose` | Independent Android Jetpack Compose compiler emitting unstyled Foundation Kotlin files with Material Symbols |
-| `crates/refinel-target-winui3` | Independent Windows WinUI 3 compiler emitting unstyled XAML templates, C# code-behind, and Fluent Icons |
-| `crates/refinel-target-gtk4` | Independent Linux GTK 4 compiler emitting CSS-reset stylesheets, Rust GTK 4 modules, and Lucide icon helpers |
 | `crates/refinel-server` | WebSocket live sync server, 60fps `PreviewPatch` relay, bidirectional `SelectionSync`, drag-time AI lock, monotonic revision guard, unified Undo/Redo, Comparison Mode coordinator, built-in `AiChatEngine`, and MCP JSON-RPC 2.0 server |
 | `crates/refinel-studio` | Cross-platform Rust GPUI desktop Dev Studio with native CoreText/DirectWrite/Parley typography, Lucide vector icons, floating/inset Inspector, layout editing, In-App AI Chat, and Comparison Mode; strictly dev-only and never linked into compiled release apps |
 | `crates/refinel-cli` | `refinel` CLI binary |
-| `swift/RefinelDevKit` | Run-only iOS SwiftUI live preview runtime with zero phone HUD or editing UI, plus macOS SwiftUI host with SF Symbols `:icon/*` rendering, 60fps `PreviewPatch` sync, popover/side-panel Inspector, Comparison Mode, and `CounterDevApp` |
+| `swift/RefinelDevKit` | Run-only macOS and iOS SwiftUI live preview runtime with SF Symbols `:icon/*` rendering, 60fps `PreviewPatch` sync, and `CounterDevApp` |
 | `android/RefinelDevKit` | Run-only Android Jetpack Compose live preview runtime library and `sample-counter` dev app with OkHttp WebSocket sync, 60fps `PreviewPatch` rendering, Material Symbols `:icon/*` icons, and zero phone HUD or editing UI |
 | `swift/CounterRelease` | Pure zero-dependency SwiftUI verification package built from compiled output |
 | `examples/counter.rfl` | Counter example with light/dark tokens, `text-field`, conditional view, and `clipboard/copy` |
@@ -34,10 +31,10 @@ Rust のコマンドはリポジトリルートで `nix develop --command cargo 
 
 ```sh
 nix develop --command cargo run -p refinel-cli -- verify examples/counter.rfl
-nix develop --command cargo run -p refinel-cli -- verify examples/counter.rfl --target web
+nix develop --command cargo run -p refinel-cli -- verify examples/counter.rfl --target swiftui
 ```
 
-Pass `--target` with `swiftui`, `web`, `compose`, `winui3`, or `gtk4` to enforce target-specific capability support. Add `--json` for machine-readable diagnostics.
+Pass `--target` with `swiftui` or `compose` to enforce target-specific capability support. Add `--json` for machine-readable diagnostics.
 
 ### 2. Launch GPUI Dev Studio
 
@@ -73,9 +70,9 @@ Key GPUI Studio capabilities:
 nix develop --command cargo run -p refinel-cli -- dev examples/counter.rfl --port 4190
 ```
 
-### 4. Connect mobile thin runtimes
+### 4. Connect thin live preview runtimes
 
-macOS SwiftUI host with desktop editing tools, or embed `RefinelDevRootView` in an iOS app:
+Run-only SwiftUI live preview host on macOS, or embed `RefinelDevRootView` in a macOS or iOS app:
 
 ```sh
 cd swift/RefinelDevKit
@@ -85,8 +82,8 @@ swift run CounterDevApp --ws-url ws://127.0.0.1:4190/ws
 Android Jetpack Compose runtime in `android/RefinelDevKit`:
 
 - Open `android/RefinelDevKit` in Android Studio and run `:sample-counter`, or pass `--es ws_url ws://<host-ip>:4190/ws` to `CounterDevActivity`
-- Both iOS and Android mobile runtimes are run-only live preview and interaction clients with zero editing UI or HUD overlays on the phone, rendering live 60fps `PreviewPatch` updates from PC GPUI Studio while preserving runtime state
-- Editing controls, Inspector panels, and Comparison Mode remain available in PC GPUI Studio and the macOS SwiftUI host
+- Both SwiftUI and Android runtimes are run-only live preview and interaction clients with zero editing UI or HUD overlays, rendering live 60fps `PreviewPatch` updates from GPUI Studio while preserving runtime state
+- Editing controls, Inspector panels, and Comparison Mode live in GPUI Studio
 
 ### 5. Connect an external AI client via stdio MCP
 
@@ -96,16 +93,13 @@ nix develop --command cargo run -p refinel-cli -- mcp --server http://127.0.0.1:
 
 Pass `--file examples/counter.rfl` instead of `--server` to run stdio MCP directly against a file without a separate server.
 
-### 6. Compile to 5 native and Web AOT targets
+### 6. Compile to native AOT targets
 
-Supported `--target` values are `swiftui`, `web`, `compose`, `winui3`, and `gtk4`. Abstract `:icon/<name>` references compile to native platform icons on every target with zero bundled font or icon files.
+Supported `--target` values are `swiftui` and `compose`. Abstract `:icon/<name>` references compile to native platform icons on every target with zero bundled font or icon files.
 
 ```sh
 nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target swiftui --out swift/CounterRelease/Sources/CounterApp
-nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target web --out dist/web
 nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target compose --out dist/compose
-nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target winui3 --out dist/winui3
-nix develop --command cargo run -p refinel-cli -- compile examples/counter.rfl --target gtk4 --out dist/gtk4
 ```
 
 Build the generated zero-dependency SwiftUI package for macOS and iOS Simulator:
@@ -147,11 +141,11 @@ Declare `http/get`, `http/post`, or `http/post-json` to call HTTP from actions. 
 
 `http/get` takes a URL and optional request headers. `http/post` takes a URL, a body, and optional request headers, and sends the body as `text/plain; charset=utf-8`. `http/post-json` takes a URL, a JSON string, and optional request headers, and sends the body as `application/json`. A `Content-Type` entry in the request headers overrides the default. The JSON string is not validated or encoded by the capability.
 
-HTTP capabilities are available on `swiftui`, `web`, `compose`, and `winui3`; `gtk4` currently rejects them. Android apps need the `android.permission.INTERNET` permission in their manifest. Live preview sends HTTP from the dev server rather than from connected mobile runtimes.
+HTTP capabilities are available on both `swiftui` and `compose`. Android apps need the `android.permission.INTERNET` permission in their manifest. Live preview sends HTTP from the dev server rather than from connected runtimes.
 
 ## Animations
 
-Animated nodes on `swiftui`, `web`, `compose`, `winui3`, and `gtk4` share the same timeline model. Use a built-in preset (`:fade-in`, `:slide-up`, `:slide-down`, `:slide-left`, `:slide-right`, `:pulse`, `:float`, `:bounce`, or `:shake`) with `:duration`, `:delay`, `:loop` (`:once`, `:infinite`, or `:alternate`), and `:easing` (`:linear`, `:ease-in`, `:ease-out`, `:ease-in-out`, or `:spring`).
+Animated nodes on `swiftui` and `compose` share the same timeline model. Use a built-in preset (`:fade-in`, `:slide-up`, `:slide-down`, `:slide-left`, `:slide-right`, `:pulse`, `:float`, `:bounce`, or `:shake`) with `:duration`, `:delay`, `:loop` (`:once`, `:infinite`, or `:alternate`), and `:easing` (`:linear`, `:ease-in`, `:ease-out`, `:ease-in-out`, or `:spring`).
 
 For custom motion, use `:animate :custom` with up to eight keyframes and an optional cubic-bezier curve:
 
@@ -165,9 +159,9 @@ For custom motion, use `:animate :custom` with up to eight keyframes and an opti
   :keyframes "0% opacity=0 x=0 y=24; 55% opacity=100 x=0 y=-6; 100% opacity=100 x=0 y=0")
 ```
 
-Keyframe times are percentages (`0%` to `100%`), opacity is `0`–`100`, and `x`/`y` are pixel offsets. Easing applies between each pair of keyframes. Studio's 動き tab converts the selected preset into editable keyframes when choosing カスタム, previews changes live, and exposes replay and pause controls; the same evaluation is used by the SwiftUI and Android live runtime previews and all five compiled targets.
+Keyframe times are percentages (`0%` to `100%`), opacity is `0`–`100`, and `x`/`y` are pixel offsets. Easing applies between each pair of keyframes. Studio's 動き tab converts the selected preset into editable keyframes when choosing カスタム, previews changes live, and exposes replay and pause controls; the same evaluation is used by the SwiftUI and Android live runtime previews and both compiled targets.
 
-Actions can replay the `:animate` timeline of any animated node with `(animate "<node-id>")`. The statement replays all currently rendered instances of that node, including items inside `for` loops, after state updates are applied. This works in live preview on Studio and connected mobile runtimes and in all five compiled targets:
+Actions can replay the `:animate` timeline of any animated node with `(animate "<node-id>")`. The statement replays all currently rendered instances of that node, including items inside `for` loops, after state updates are applied. This works in live preview on Studio and connected runtimes and in both compiled targets:
 
 ```lisp
 (action press []
@@ -215,7 +209,7 @@ AI editing tools read and write a structured JSON document instead of raw `.rfl`
 | `upsert_action` / `remove_action` | Create, replace, or remove screen actions with structured statement bodies |
 | `rename_app` | Rename the app identifier |
 | `verify` | Run syntax, unique node ID, abstract icon, token, capability, optional target capability compatibility, and type checks |
-| `compile` | Emit zero-dependency source files for `swiftui`, `web`, `compose`, `winui3`, or `gtk4` with no dev runtime or interpreter dependency |
+| `compile` | Emit zero-dependency source files for `swiftui` or `compose` with no dev runtime or interpreter dependency |
 | `propose_variants` | Propose verified structured screen variants for live side-by-side comparison with shared state sync |
 
 ## Verification Commands

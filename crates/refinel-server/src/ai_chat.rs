@@ -3473,12 +3473,6 @@ fn detect_target_name(lower: &str) -> Option<&'static str> {
         || contains_ascii_word(lower, "kotlin")
     {
         Some("compose")
-    } else if lower.contains("winui") || contains_ascii_word(lower, "windows") {
-        Some("winui3")
-    } else if lower.contains("gtk") || contains_ascii_word(lower, "linux") {
-        Some("gtk4")
-    } else if contains_ascii_word(lower, "web") || contains_ascii_word(lower, "html") {
-        Some("web")
     } else {
         None
     }
@@ -4094,11 +4088,11 @@ mod tests {
     fn verify_probe_guard_allows_changed_candidates_but_blocks_duplicates() {
         let first = json!({
             "source": "(app A (screen Home (view (text :id \"t\" :value \"a\"))))",
-            "target": "web"
+            "target": "swiftui"
         });
         let second = json!({
             "source": "(app B (screen Home (view (text :id \"t\" :value \"b\"))))",
-            "target": "web"
+            "target": "swiftui"
         });
         let first_signature = verify_call_signature(&first);
 
@@ -4125,7 +4119,7 @@ mod tests {
 
     #[test]
     fn explicit_verify_request_is_never_blocked() {
-        let probe = json!({ "source": "(app A)", "target": "web" });
+        let probe = json!({ "source": "(app A)", "target": "swiftui" });
         let signature = verify_call_signature(&probe);
 
         assert!(!verify_probe_blocked(

@@ -611,9 +611,18 @@ final class RefinelDevKitTests: XCTestCase {
             ]
         )
 
-        client.setLiveNodePropOverride(nodeID: "memo_input", prop: "font", value: .string(value: "Avenir Next"))
-        client.setLiveNodePropOverride(nodeID: "memo_input", prop: "size", value: .number(value: 22))
-        client.setLiveNodePropOverride(nodeID: "memo_input", prop: "weight", value: .keyword(value: "bold"))
+        let remoteOverlay = RefinelPreviewOverlay(
+            nodeOverrides: [
+                "memo_input": [
+                    "font": .string(value: "Avenir Next"),
+                    "size": .number(value: 22),
+                    "weight": .keyword(value: "bold")
+                ]
+            ],
+            colorTokenOverrides: [:],
+            numberTokenOverrides: [:]
+        )
+        await client.handleServerMessage(.previewPatch(remoteOverlay))
 
         let effective = client.effectiveProps(for: memoField)
         let resolvedFont = RefinelTypography.descriptor(
@@ -636,58 +645,17 @@ final class RefinelDevKitTests: XCTestCase {
     }
 
     @MainActor
-    func testClientUndoRedoAndComparisonModeActions() async {
+    func testClientIgnoresDesktopEditingMessagesInRunOnlyMode() async {
         let client = RefinelDevClient()
-        var sent: [ClientMessage] = []
-        client.outgoingMessageHandler = { message in
-            sent.append(message)
-        }
-
         let snap = makeSampleSnapshot(count: 2)
         await client.handleServerMessage(.snapshot(snapshot: snap, source: "(app ...)", canUndo: true, canRedo: false))
-        XCTAssertTrue(client.canUndo)
-        XCTAssertFalse(client.canRedo)
 
-        // Redo is gated when canRedo == false
-        client.redo()
-        await Task.yield()
-        XCTAssertTrue(sent.isEmpty)
-
-        // Undo sends .undo
-        client.undo()
-        await Task.yield()
-        XCTAssertEqual(sent.last, .undo)
-
-        // Diff updates canUndo / canRedo
-        await client.handleServerMessage(.diff(diff: RenderDiff(revision: 2), canUndo: false, canRedo: true))
-        XCTAssertFalse(client.canUndo)
-        XCTAssertTrue(client.canRedo)
-
-        client.redo()
-        await Task.yield()
-        XCTAssertEqual(sent.last, .redo)
-
-        // Variants activate comparison mode
         let v1 = VariantSnapshot(id: "v1", title: "案A", snapshot: snap, sharedStateKeys: ["count"], localStateKeys: [])
-        let v2 = VariantSnapshot(id: "v2", title: "案B", snapshot: snap, sharedStateKeys: ["count"], localStateKeys: ["extra"])
-        await client.handleServerMessage(.variants(active: true, variants: [v1, v2], canUndo: true, canRedo: false))
-        XCTAssertTrue(client.variantsActive)
-        XCTAssertEqual(client.variants.count, 2)
+        await client.handleServerMessage(.variants(active: true, variants: [v1], canUndo: true, canRedo: false))
+        await client.handleServerMessage(.selectionSync(selection: nil))
+        await client.handleServerMessage(.dragLockState(active: true))
 
-        client.invokeVariantAction(variantId: "v1", action: "increment")
-        client.setVariantState(variantId: "v1", name: "input-text", value: .string("sync"))
-        client.adoptVariant(variantId: "v2")
-        client.dismissVariants()
-        await Task.yield()
-
-        XCTAssertTrue(sent.contains(.invokeVariantAction(variantId: "v1", action: "increment", args: [])))
-        XCTAssertTrue(sent.contains(.setVariantState(variantId: "v1", name: "input-text", value: .string("sync"))))
-        XCTAssertTrue(sent.contains(.adoptVariant(variantId: "v2")))
-        XCTAssertTrue(sent.contains(.dismissVariants))
-
-        await client.handleServerMessage(.variants(active: false, variants: [], canUndo: true, canRedo: false))
-        XCTAssertFalse(client.variantsActive)
-        XCTAssertTrue(client.variants.isEmpty)
+        XCTAssertEqual(client.snapshot?.state["count"], .int(2))
     }
 
     @MainActor
@@ -758,10 +726,10 @@ final class RefinelDevKitTests: XCTestCase {
         XCTAssertEqual(alphaColor.toHexString(), "#EF444480")
     }
 
-    // MARK: - 60fps Local Override Merging Without State Reset
+    // MARK: - 60fps Remote Preview Override Merging Without State Reset
 
     @MainActor
-    func testLiveOverridesMergeAt60FpsWithoutResettingState() async {
+    func testRemotePreviewOverridesMergeAt60FpsWithoutResettingState() async {
         let client = RefinelDevClient()
         var sentMessages: [ClientMessage] = []
         client.outgoingMessageHandler = { message in
@@ -772,19 +740,26 @@ final class RefinelDevKitTests: XCTestCase {
         await client.handleServerMessage(.snapshot(snapshot: snapshot, source: "(app CounterApp ...)"))
         XCTAssertEqual(client.snapshot?.state["count"], .int(5))
 
-        // 1. Live node literal override does NOT reset state or send WebSocket traffic
-        client.setLiveNodePropOverride(nodeID: "title", prop: "size", value: .number(value: 44))
-        let titleNode = client.snapshot?.tree.findNode(id: "title")
-        XCTAssertNotNil(titleNode)
-        if let titleNode {
+        // 1. Remote PreviewPatch applies node, color token, and space token overrides without resetting state
+        let overlay = RefinelPreviewOverlay(
+            nodeOverrides: [
+                "title": ["size": .number(value: 44)]
+            ],
+            colorTokenOverrides: [
+                "primary": RefinelColorPair(light: "#DC2626", dark: "#F87171")
+            ],
+            numberTokenOverrides: [
+                "space/md": 28
+            ]
+        )
+        await client.handleServerMessage(.previewPatch(overlay))
+
+        if let titleNode = client.snapshot?.tree.findNode(id: "title") {
             let effective = client.effectiveProps(for: titleNode)
             XCTAssertEqual(effective["size"], .number(value: 44))
+        } else {
+            XCTFail("Expected title node")
         }
-        XCTAssertEqual(client.snapshot?.state["count"], .int(5))
-        XCTAssertTrue(sentMessages.isEmpty)
-
-        // 2. Live color token override propagates simultaneously to EVERY node referencing :color/primary
-        client.setLiveColorTokenOverride(name: "primary", light: "#DC2626", dark: "#F87171")
         if let copyBtn = client.snapshot?.tree.findNode(id: "copy_btn"),
            let accentBadge = client.snapshot?.tree.findNode(id: "accent_dot") {
             XCTAssertEqual(
@@ -798,19 +773,15 @@ final class RefinelDevKitTests: XCTestCase {
         } else {
             XCTFail("Expected copy_btn and accent_dot in sample tree")
         }
-
-        // 3. Live number token override propagates to EVERY node referencing :space/md
-        client.setLiveNumberTokenOverride(category: .space, name: "md", value: 28)
         if let home = client.snapshot?.tree.findNode(id: "home") {
             XCTAssertEqual(client.effectiveProps(for: home)["gap"], .number(value: 28))
         }
 
-        // State must remain completely untouched
         XCTAssertEqual(client.snapshot?.state["count"], .int(5))
         XCTAssertEqual(client.snapshot?.state["copied"], .bool(false))
         XCTAssertTrue(sentMessages.isEmpty)
 
-        // 4. Applying server diff clears preview overrides while preserving live count == 5
+        // 2. Applying server diff clears preview overrides while preserving live count == 5
         let diff = RenderDiff(
             revision: 2,
             stateChanges: [:],
@@ -837,9 +808,7 @@ final class RefinelDevKitTests: XCTestCase {
             fullTree: nil
         )
         await client.handleServerMessage(.diff(diff: diff))
-        XCTAssertTrue(client.liveNodeOverrides.isEmpty)
-        XCTAssertTrue(client.liveColorTokenOverrides.isEmpty)
-        XCTAssertTrue(client.liveNumberTokenOverrides.isEmpty)
+        XCTAssertTrue(client.remotePreviewOverrides.isEmpty)
         XCTAssertEqual(client.snapshot?.revision, 2)
         XCTAssertEqual(client.snapshot?.state["count"], .int(5))
         if let updatedTitle = client.snapshot?.tree.findNode(id: "title") {
@@ -899,302 +868,26 @@ final class RefinelDevKitTests: XCTestCase {
         }
     }
 
-    // MARK: - Dual Edit-Mode, Popover Geometry, and Presentation Tests
+    // MARK: - Appearance & Opt-in UI Test Environment Tests
 
     @MainActor
-    func testEditModeSourcesAndMomentaryOptionHoldKeepsSelection() async {
-        let client = RefinelDevClient()
-        var sentMessages: [ClientMessage] = []
-        client.outgoingMessageHandler = { message in
-            sentMessages.append(message)
-        }
-
-        let snap = makeSampleSnapshot(count: 3)
-        await client.handleServerMessage(.snapshot(snapshot: snap, source: "(app CounterApp ...)"))
-
-        XCTAssertFalse(client.isPinnedEditMode)
-        XCTAssertFalse(client.isOptionKeyHeld)
-        XCTAssertFalse(client.isEditMode)
-
-        // Hold Option to enter momentary edit mode
-        client.isOptionKeyHeld = true
-        XCTAssertTrue(client.isEditMode)
-        XCTAssertFalse(client.isPinnedEditMode)
-
-        // Select a node while holding Option
-        client.selectNode("title")
-        XCTAssertEqual(client.selectedNodeID, "title")
-
-        // Release Option: returns to Run Mode while preserving selectedNodeID so popover stays open
-        client.isOptionKeyHeld = false
-        XCTAssertFalse(client.isEditMode)
-        XCTAssertEqual(client.selectedNodeID, "title")
-        XCTAssertEqual(client.selectedNode?.id, "title")
-
-        // Pin Edit Mode (switch / Cmd+E)
-        client.togglePinnedEditMode()
-        XCTAssertTrue(client.isPinnedEditMode)
-        XCTAssertTrue(client.isEditMode)
-
-        // Option press + release while pinned keeps Edit Mode active
-        client.isOptionKeyHeld = true
-        XCTAssertTrue(client.isEditMode)
-        client.isOptionKeyHeld = false
-        XCTAssertTrue(client.isEditMode)
-
-        // Unpin Edit Mode; selection remains open until explicitly dismissed
-        client.togglePinnedEditMode()
-        XCTAssertFalse(client.isPinnedEditMode)
-        XCTAssertFalse(client.isEditMode)
-        XCTAssertEqual(client.selectedNodeID, "title")
-
-        // Dismiss inspector cleanly
-        client.selectNode(nil)
-        XCTAssertNil(client.selectedNodeID)
-        await Task.yield()
-        XCTAssertEqual(sentMessages.last, .selectNode(nodeId: nil, property: nil, aiRequest: nil))
-    }
-
-    func testPopoverAnchorPlacementRightFlipLeftAndClamping() {
-        let canvas = CGSize(width: 920, height: 620)
-        let popover = CGSize(width: 310, height: 460)
-        let spacing: CGFloat = 12
-        let margin: CGFloat = 12
-        let topMargin: CGFloat = 54
-
-        // 1. Places to the right of an element when space allows
-        let centerNode = CGRect(x: 200, y: 240, width: 140, height: 44)
-        let rightPlacement = RefinelPopoverLayout.placement(
-            anchorFrame: centerNode,
-            canvasSize: canvas,
-            popoverSize: popover,
-            dragOffset: .zero,
-            spacing: spacing,
-            margin: margin,
-            topMargin: topMargin
-        )
-        XCTAssertEqual(rightPlacement.origin.x, centerNode.maxX + spacing, accuracy: 0.001)
-        XCTAssertGreaterThanOrEqual(rightPlacement.origin.y, topMargin)
-        XCTAssertLessThanOrEqual(rightPlacement.origin.y + popover.height, canvas.height - margin)
-        XCTAssertEqual(rightPlacement.clampedDragOffset, .zero)
-
-        // 2. Flips to the left when right side would overflow canvas width
-        let nearRightNode = CGRect(x: 640, y: 240, width: 220, height: 44)
-        let leftPlacement = RefinelPopoverLayout.placement(
-            anchorFrame: nearRightNode,
-            canvasSize: canvas,
-            popoverSize: popover,
-            dragOffset: .zero,
-            spacing: spacing,
-            margin: margin,
-            topMargin: topMargin
-        )
-        XCTAssertEqual(leftPlacement.origin.x, nearRightNode.minX - popover.width - spacing, accuracy: 0.001)
-        XCTAssertGreaterThanOrEqual(leftPlacement.origin.x, margin)
-
-        // 3. Clamps excessive drag offsets strictly inside visible canvas bounds
-        let draggedTopLeft = RefinelPopoverLayout.placement(
-            anchorFrame: centerNode,
-            canvasSize: canvas,
-            popoverSize: popover,
-            dragOffset: CGSize(width: -1500, height: -1500),
-            spacing: spacing,
-            margin: margin,
-            topMargin: topMargin
-        )
-        XCTAssertEqual(draggedTopLeft.origin.x, margin, accuracy: 0.001)
-        XCTAssertEqual(draggedTopLeft.origin.y, topMargin, accuracy: 0.001)
-        XCTAssertEqual(
-            rightPlacement.origin.x + draggedTopLeft.clampedDragOffset.width,
-            draggedTopLeft.origin.x,
-            accuracy: 0.001
-        )
-
-        let draggedBottomRight = RefinelPopoverLayout.placement(
-            anchorFrame: centerNode,
-            canvasSize: canvas,
-            popoverSize: popover,
-            dragOffset: CGSize(width: 2000, height: 2000),
-            spacing: spacing,
-            margin: margin,
-            topMargin: topMargin
-        )
-        XCTAssertEqual(draggedBottomRight.origin.x, canvas.width - popover.width - margin, accuracy: 0.001)
-        XCTAssertEqual(draggedBottomRight.origin.y, canvas.height - popover.height - margin, accuracy: 0.001)
-
-        // 4. Clamps safely when neither side fits on a narrow canvas or full-width root node
-        let narrowCanvas = CGSize(width: 500, height: 420)
-        let narrowPopover = RefinelPopoverLayout.popoverSize(
-            canvasSize: narrowCanvas,
-            preferredWidth: 310,
-            maxHeight: 520,
-            margin: margin,
-            topMargin: topMargin
-        )
-        XCTAssertEqual(narrowPopover.width, 310, accuracy: 0.001)
-        XCTAssertEqual(narrowPopover.height, narrowCanvas.height - topMargin - margin, accuracy: 0.001)
-
-        let rightEdgeNarrowNode = CGRect(x: 320, y: 150, width: 160, height: 40)
-        let clampedNarrow = RefinelPopoverLayout.placement(
-            anchorFrame: rightEdgeNarrowNode,
-            canvasSize: narrowCanvas,
-            popoverSize: narrowPopover,
-            spacing: spacing,
-            margin: margin,
-            topMargin: topMargin
-        )
-        XCTAssertEqual(clampedNarrow.origin.x, margin, accuracy: 0.001)
-
-        let fullWidthRoot = CGRect(x: 0, y: 0, width: canvas.width, height: canvas.height)
-        let rootPlacement = RefinelPopoverLayout.placement(
-            anchorFrame: fullWidthRoot,
-            canvasSize: canvas,
-            popoverSize: popover,
-            spacing: spacing,
-            margin: margin,
-            topMargin: topMargin
-        )
-        XCTAssertEqual(rootPlacement.origin.x, canvas.width - popover.width - margin, accuracy: 0.001)
-
-        // 5. Fallback with nil anchorFrame stays cleanly inside bounds
-        let fallbackPlacement = RefinelPopoverLayout.placement(
-            anchorFrame: nil,
-            canvasSize: canvas,
-            popoverSize: popover,
-            spacing: spacing,
-            margin: margin,
-            topMargin: topMargin
-        )
-        XCTAssertEqual(fallbackPlacement.origin.x, canvas.width - popover.width - margin, accuracy: 0.001)
-        XCTAssertEqual(fallbackPlacement.origin.y, topMargin, accuracy: 0.001)
-    }
-
-    @MainActor
-    func testInspectorPresentationSwitchingAndColorSchemeCycle() {
-        let client = RefinelDevClient()
-        XCTAssertEqual(client.inspectorPresentation, .popover)
-
-        client.toggleInspectorPresentation()
-        XCTAssertEqual(client.inspectorPresentation, .sidePanel)
-
-        client.toggleInspectorPresentation()
-        XCTAssertEqual(client.inspectorPresentation, .popover)
-
-        client.inspectorPresentation = .sidePanel
-        XCTAssertEqual(client.inspectorPresentation, .sidePanel)
-        XCTAssertEqual(RefinelInspectorPresentation.allCases, [.popover, .sidePanel])
-
+    func testColorSchemeCycleAndOptInUITestEnvironmentConfiguration() {
         XCTAssertEqual(RefinelColorSchemePreference.system.next, .light)
         XCTAssertEqual(RefinelColorSchemePreference.light.next, .dark)
         XCTAssertEqual(RefinelColorSchemePreference.dark.next, .system)
-    }
 
-    @MainActor
-    func testMotionPrimitivesAndBorderlessSegmentedControlConfiguration() {
-        let modeOptions = [
-            RefinelSegmentedOption(value: "run", title: "操作"),
-            RefinelSegmentedOption(value: "edit", title: "編集")
-        ]
-        XCTAssertEqual(modeOptions.map(\.id), ["run", "edit"])
-
-        var selected: String? = "run"
-        let hudSegmented = RefinelSegmentedControl(
-            options: modeOptions,
-            selection: selected,
-            style: .capsule,
-            expandsEqually: false
-        ) { next in
-            selected = next
-        }
-        XCTAssertEqual(hudSegmented.style, .capsule)
-        XCTAssertEqual(hudSegmented.selection, "run")
-
-        // Supports nil selection cleanly when a custom font is active outside preset keywords
-        let fontSegmented = RefinelSegmentedControl<String>(
-            options: [
-                RefinelSegmentedOption(value: "system", title: "System"),
-                RefinelSegmentedOption(value: "rounded", title: "Rounded"),
-                RefinelSegmentedOption(value: "serif", title: "Serif"),
-                RefinelSegmentedOption(value: "mono", title: "Mono")
-            ],
-            selection: nil,
-            style: .rounded(cornerRadius: 9)
-        ) { _ in }
-        XCTAssertNil(fontSegmented.selection)
-        XCTAssertEqual(fontSegmented.style, .rounded(cornerRadius: 9))
-
-        let defaultSpringStyle = RefinelSpringButtonStyle()
-        XCTAssertFalse(defaultSpringStyle.isAccent)
-        XCTAssertEqual(defaultSpringStyle.pressedScale, 0.965, accuracy: 0.0001)
-
-        let accentSpringStyle = RefinelSpringButtonStyle(shape: Capsule(), isAccent: true)
-        XCTAssertTrue(accentSpringStyle.isAccent)
-
-        // Ensure centralized motion tokens resolve cleanly on MainActor
-        _ = RefinelMotion.segmentedSpring
-        _ = RefinelMotion.pressSpring
-        _ = RefinelMotion.popoverPresentationSpring
-        _ = RefinelMotion.popoverAnchorSpring
-        _ = RefinelMotion.selectionSnappy
-        _ = RefinelMotion.toastSpring
-        _ = RefinelMotion.comparisonSpring
-        _ = RefinelMotion.popoverTransition
-        _ = RefinelMotion.selectionPillTransition
-        _ = RefinelMotion.toastTransition
-        _ = RefinelMotion.comparisonTransition
-
-        let steppedSlider = RefinelSteppedTrackSlider(
-            stepCount: 6,
-            selectedIndex: 2,
-            onStepChanged: { _ in },
-            onCommit: { _ in }
-        )
-        XCTAssertEqual(steppedSlider.stepCount, 6)
-        XCTAssertEqual(steppedSlider.selectedIndex, 2)
-        XCTAssertEqual(RefinelPopoverLayout.defaultWidth, 336, accuracy: 0.001)
-    }
-
-    @MainActor
-    func testOptInUITestEnvironmentConfiguration() async {
-        // 1. Empty environment must have zero effect on defaults
         let cleanClient = RefinelDevClient()
         cleanClient.applyUITestEnvironment([:])
         XCTAssertEqual(cleanClient.colorSchemeOverride, .system)
-        XCTAssertEqual(cleanClient.inspectorPresentation, .popover)
-        XCTAssertFalse(cleanClient.isPinnedEditMode)
-        XCTAssertNil(cleanClient.selectedNodeID)
-        XCTAssertNil(cleanClient.uiTestScrollTarget)
+        XCTAssertFalse(cleanClient.isUITestMode)
 
-        // 2. Populated UI test environment configures scheme, presentation, scroll target, and deferred selection
         let testClient = RefinelDevClient()
-        var sentMessages: [ClientMessage] = []
-        testClient.outgoingMessageHandler = { message in
-            sentMessages.append(message)
-        }
-
-        testClient.applyUITestEnvironment([
-            "REFINEL_UI_TEST_SCHEME": "light",
-            "REFINEL_UI_TEST_PRESENTATION": "side-panel",
-            "REFINEL_UI_TEST_SELECT": "title",
-            "REFINEL_UI_TEST_SCROLL_TO": "ai_request"
-        ])
+        testClient.applyUITestEnvironment(["REFINEL_UI_TEST_SCHEME": "light"])
         XCTAssertEqual(testClient.colorSchemeOverride, .light)
-        XCTAssertEqual(testClient.inspectorPresentation, .sidePanel)
-        XCTAssertTrue(testClient.isPinnedEditMode)
-        XCTAssertEqual(testClient.uiTestScrollTarget, "ai_request")
-        XCTAssertNil(testClient.selectedNodeID)
+        XCTAssertTrue(testClient.isUITestMode)
 
-        // Deferred selection activates automatically upon first snapshot
-        let snapshot = makeSampleSnapshot(count: 1)
-        await testClient.handleServerMessage(.snapshot(snapshot: snapshot, source: "(app ...)"))
-        await Task.yield()
-        XCTAssertEqual(testClient.selectedNodeID, "title")
-        XCTAssertEqual(sentMessages.last, .selectNode(nodeId: "title", property: nil, aiRequest: nil))
-
-        // Subsequent dismissal is not overridden by future snapshots
-        testClient.selectNode(nil)
-        await testClient.handleServerMessage(.snapshot(snapshot: snapshot, source: "(app ...)"))
-        XCTAssertNil(testClient.selectedNodeID)
+        testClient.applyUITestEnvironment(["REFINEL_UI_TEST_SCHEME": "dark"])
+        XCTAssertEqual(testClient.colorSchemeOverride, .dark)
     }
 
     // MARK: - Protocol v7 Tests (Icon, UsageCounts, PreviewPatch, SelectionSync, DragLock, Layout Rewrites)
@@ -1357,13 +1050,8 @@ final class RefinelDevKitTests: XCTestCase {
     }
 
     @MainActor
-    func testClientRemotePreviewPatchSelectionSyncDragLockAndLayoutRewrites() async {
+    func testClientRemotePreviewPatchAndClearPreview() async {
         let client = RefinelDevClient()
-        var sent: [ClientMessage] = []
-        client.outgoingMessageHandler = { message in
-            sent.append(message)
-        }
-
         let snapshot = makeSampleSnapshot(count: 9)
         await client.handleServerMessage(.snapshot(snapshot: snapshot, source: "(app CounterApp ...)"))
         XCTAssertEqual(client.snapshot?.state["count"], .int(9))
@@ -1391,71 +1079,15 @@ final class RefinelDevKitTests: XCTestCase {
         } else {
             XCTFail("Expected sample tree nodes")
         }
-        // Runtime state remains preserved!
         XCTAssertEqual(client.snapshot?.state["count"], .int(9))
 
-        // Local override takes precedence over remote override
-        client.setLiveNodePropOverride(nodeID: "title", prop: "size", value: .number(value: 50))
-        if let title = client.snapshot?.tree.findNode(id: "title") {
-            XCTAssertEqual(client.effectiveProps(for: title)["size"], .number(value: 50))
-        }
-
-        // ClearPreview clears remote overrides without disturbing runtime state
+        // 2. ClearPreview clears remote overrides without disturbing runtime state
         await client.handleServerMessage(.clearPreview)
         XCTAssertTrue(client.remotePreviewOverrides.isEmpty)
         if let copyBtn = client.snapshot?.tree.findNode(id: "copy_btn") {
             XCTAssertEqual(client.effectiveProps(for: copyBtn)["bg"], .color(light: "#2563EB", dark: "#60A5FA"))
         }
         XCTAssertEqual(client.snapshot?.state["count"], .int(9))
-
-        // 2. SelectionSync updates selection cleanly without echoing .selectNode back
-        let synced = RefinelSelectionState(
-            nodeId: "copy_btn",
-            nodeKind: "button",
-            screen: "Home",
-            property: "bg",
-            aiRequest: nil,
-            props: []
-        )
-        await client.handleServerMessage(.selectionSync(selection: synced))
-        await Task.yield()
-        XCTAssertEqual(client.selectedNodeID, "copy_btn")
-        XCTAssertEqual(client.selectedProperty, "bg")
-        XCTAssertTrue(sent.isEmpty)
-
-        await client.handleServerMessage(.selectionSync(selection: nil))
-        XCTAssertNil(client.selectedNodeID)
-        XCTAssertNil(client.selectedProperty)
-
-        // 3. DragLock (remote + local) and live previewPatch broadcast
-        await client.handleServerMessage(.dragLockState(active: true))
-        XCTAssertTrue(client.isRemoteDragLocked)
-        XCTAssertTrue(client.isDragLocked)
-        await client.handleServerMessage(.dragLockState(active: false))
-        XCTAssertFalse(client.isRemoteDragLocked)
-
-        client.setDragLock(true)
-        client.setDragLock(true) // deduped
-        client.setLiveNodePropOverride(nodeID: "title", prop: "size", value: .number(value: 38), broadcast: true)
-        client.setDragLock(false)
-        await Task.yield()
-
-        XCTAssertEqual(sent.filter { $0 == .setDragLock(active: true) }.count, 1)
-        XCTAssertEqual(sent.filter { $0 == .setDragLock(active: false) }.count, 1)
-        XCTAssertTrue(sent.contains { message in
-            if case .previewPatch(let overlay) = message {
-                return overlay.nodeOverrides["title"]?["size"] == .number(value: 38)
-            }
-            return false
-        })
-
-        // 4. Layout rewrite helpers (ToggleStackAxis & MoveNode)
-        client.toggleStackAxis(nodeID: "home")
-        client.moveNode(nodeID: "copy_btn", targetParentID: "home", index: 0)
-        await Task.yield()
-
-        XCTAssertTrue(sent.contains(.commitEdit(ops: [.toggleStackAxis(nodeId: "home")])))
-        XCTAssertTrue(sent.contains(.commitEdit(ops: [.moveNode(nodeId: "copy_btn", targetParentId: "home", index: 0)])))
     }
 
     // MARK: - List Rendering (`for`), `source_id`, and Resolved Action Arguments
@@ -1608,12 +1240,8 @@ final class RefinelDevKitTests: XCTestCase {
         XCTAssertEqual(patchedTree.findNode(id: "task_row#1")?.sourceId, "task_row")
         XCTAssertEqual(patchedTree.findNode(id: "task_row#1")?.prop(named: "gap")?.value, .number(value: 20))
 
-        // Client resolves rendered loop IDs to template editableNodeId on commit & shares template live overrides
+        // Client shares template remote preview overrides across loop instances
         let client = RefinelDevClient()
-        var sent: [ClientMessage] = []
-        client.outgoingMessageHandler = { message in
-            sent.append(message)
-        }
         let snapshot = RuntimeSnapshot(
             appName: "TasksApp",
             screen: "Home",
@@ -1625,20 +1253,18 @@ final class RefinelDevKitTests: XCTestCase {
         )
         await client.handleServerMessage(.snapshot(snapshot: snapshot, source: "(app TasksApp ...)"))
 
-        client.setLiveNodePropOverride(nodeID: row1.editableNodeId, prop: "gap", value: .number(value: 24))
+        let templateOverlay = RefinelPreviewOverlay(
+            nodeOverrides: [row1.editableNodeId: ["gap": .number(value: 24)]],
+            colorTokenOverrides: [:],
+            numberTokenOverrides: [:]
+        )
+        await client.handleServerMessage(.previewPatch(templateOverlay))
         XCTAssertEqual(client.effectiveProps(for: row1)["gap"], .number(value: 24))
         XCTAssertEqual(client.effectiveProps(for: row2)["gap"], .number(value: 24))
-
-        client.commitEdit(ops: [.setNodePropLiteral(nodeId: "task_row#1", prop: "gap", value: .int(24))])
-        client.toggleStackAxis(nodeID: "task_row#2")
-        await Task.yield()
-
-        XCTAssertTrue(sent.contains(.commitEdit(ops: [.setNodePropLiteral(nodeId: "task_row", prop: "gap", value: .int(24))])))
-        XCTAssertTrue(sent.contains(.commitEdit(ops: [.toggleStackAxis(nodeId: "task_row")])))
     }
 
     @MainActor
-    func testNonEditingRendererStillAppliesRemotePreviewPatches() async throws {
+    func testRendererAppliesRemotePreviewPatches() async throws {
         let client = RefinelDevClient()
         let snapshot = makeSampleSnapshot(count: 4)
         await client.handleServerMessage(.snapshot(snapshot: snapshot, source: "(app CounterApp ...)"))
@@ -1657,38 +1283,34 @@ final class RefinelDevKitTests: XCTestCase {
         )
         await client.handleServerMessage(.previewPatch(remoteOverlay))
 
-        // Runtime mode (allowEditing: false) keeps 60fps remote PreviewPatch rendering active
+        // Run-only renderer keeps 60fps remote PreviewPatch rendering active
         let runtimeTitleRenderer = RefinelNodeRenderer(
             node: titleNode,
             client: client,
-            isRoot: false,
-            allowEditing: false
+            isRoot: false
         )
-        XCTAssertFalse(runtimeTitleRenderer.allowEditing)
         XCTAssertTrue(runtimeTitleRenderer.applyPreviewOverrides)
         XCTAssertEqual(runtimeTitleRenderer.resolvedProps["size"], .number(value: 40))
 
         let runtimeButtonRenderer = RefinelNodeRenderer(
             node: copyBtn,
             client: client,
-            isRoot: false,
-            allowEditing: false
+            isRoot: false
         )
         XCTAssertEqual(
             runtimeButtonRenderer.resolvedProps["bg"],
             .color(light: "#16A34A", dark: "#4ADE80")
         )
 
-        // Comparison variant renderer (applyPreviewOverrides: false) isolates variant snapshots
-        let variantTitleRenderer = RefinelNodeRenderer(
+        // Renderer with applyPreviewOverrides: false reads base props
+        let baseTitleRenderer = RefinelNodeRenderer(
             node: titleNode,
             client: client,
             isRoot: false,
-            allowEditing: false,
             applyPreviewOverrides: false
         )
-        XCTAssertFalse(variantTitleRenderer.applyPreviewOverrides)
-        XCTAssertEqual(variantTitleRenderer.resolvedProps["size"], .number(value: 28))
+        XCTAssertFalse(baseTitleRenderer.applyPreviewOverrides)
+        XCTAssertEqual(baseTitleRenderer.resolvedProps["size"], .number(value: 28))
 
         // Clearing preview restores base props without disturbing runtime state
         await client.handleServerMessage(.clearPreview)

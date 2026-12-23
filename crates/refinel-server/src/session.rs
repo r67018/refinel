@@ -15,10 +15,7 @@ use refinel_core::{
     verify_source_for_target,
 };
 use refinel_target_compose::ComposeCompiler;
-use refinel_target_gtk4::Gtk4Compiler;
 use refinel_target_swiftui::SwiftUiCompiler;
-use refinel_target_web::WebCompiler;
-use refinel_target_winui3::WinUi3Compiler;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -55,7 +52,7 @@ pub enum SessionError {
     Runtime(#[from] RuntimeError),
     #[error("compile error: {0}")]
     Compile(#[from] CompileError),
-    #[error("unsupported target '{0}' (supported: swiftui, web, compose, winui3, gtk4)")]
+    #[error("unsupported target '{0}' (supported: swiftui, compose)")]
     UnsupportedTarget(String),
     #[error("unsafe output file path '{0}'")]
     UnsafeOutputPath(String),
@@ -237,10 +234,7 @@ struct PendingCapability {
 pub fn default_compiler_registry() -> CompilerRegistry {
     let mut registry = CompilerRegistry::new();
     registry.register(SwiftUiCompiler);
-    registry.register(WebCompiler);
     registry.register(ComposeCompiler);
-    registry.register(WinUi3Compiler);
-    registry.register(Gtk4Compiler);
     registry
 }
 

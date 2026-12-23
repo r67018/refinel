@@ -6,10 +6,7 @@ members = [
     "crates/refinel-studio",
     "crates/refinel-cli",
     "crates/refinel-target-swiftui",
-    "crates/refinel-target-web",
     "crates/refinel-target-compose",
-    "crates/refinel-target-winui3",
-    "crates/refinel-target-gtk4",
 ]
 
 [workspace.package]
