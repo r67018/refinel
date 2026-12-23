@@ -103,6 +103,12 @@ pub enum FunctionScope {
     Screen,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionScope {
+    App,
+    Screen,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportDecl {
     pub path: String,
@@ -148,6 +154,7 @@ pub struct App {
     pub enums: Vec<EnumDecl>,
     pub functions: Vec<FnDecl>,
     pub states: Vec<StateDecl>,
+    pub actions: Vec<ActionDecl>,
     /// User-defined components. Every instance in `screens` is already expanded
     /// into plain view nodes, so consumers that only render can ignore this.
     pub components: Vec<ComponentDecl>,
@@ -162,6 +169,23 @@ impl App {
 
     pub fn find_state(&self, name: &str) -> Option<&StateDecl> {
         self.states.iter().find(|s| s.name == name)
+    }
+
+    pub fn find_action(&self, name: &str) -> Option<&ActionDecl> {
+        self.actions.iter().find(|a| a.name == name)
+    }
+
+    pub fn resolve_action<'a>(
+        &'a self,
+        screen: Option<&'a Screen>,
+        name: &str,
+    ) -> Option<(ActionScope, &'a ActionDecl)> {
+        if let Some(scr) = screen
+            && let Some(action) = scr.actions.iter().find(|a| a.name == name)
+        {
+            return Some((ActionScope::Screen, action));
+        }
+        self.find_action(name).map(|a| (ActionScope::App, a))
     }
 
     pub fn find_screen(&self, name: &str) -> Option<&Screen> {
@@ -242,6 +266,16 @@ impl App {
         }
         for st in &self.states {
             if !st.ty.is_primitive() || expr_needs_logic_support(&st.init) {
+                return true;
+            }
+        }
+        for action in &self.actions {
+            if action
+                .params
+                .iter()
+                .any(|p| p.ty.as_ref().is_some_and(|t| !t.is_primitive()))
+                || stmt_needs_logic_support(&action.body)
+            {
                 return true;
             }
         }
@@ -603,6 +637,7 @@ pub struct ComponentArg {
     pub name: String,
     pub kind: ComponentParamKind,
     pub value: PropValue,
+    pub explicit: bool,
     pub key_span: Span,
     pub value_span: Span,
 }
@@ -612,6 +647,10 @@ pub struct ComponentArg {
 pub struct ComponentInstance {
     pub component: String,
     pub args: Vec<ComponentArg>,
+    /// Root built-in property overrides passed at the call site.
+    pub overrides: Vec<PropEntry>,
+    /// Child nodes passed into the component's `(slot)` at the call site.
+    pub slot_children: Vec<ViewNode>,
     /// Span of the `(Name ...)` call site.
     pub call_span: Span,
 }
@@ -649,6 +688,23 @@ impl Screen {
 
     pub fn find_state(&self, name: &str) -> Option<&StateDecl> {
         self.states.iter().find(|s| s.name == name)
+    }
+
+    pub fn find_action(&self, name: &str) -> Option<&ActionDecl> {
+        self.actions.iter().find(|a| a.name == name)
+    }
+
+    pub fn resolve_action<'a>(
+        &'a self,
+        screen: Option<&'a Screen>,
+        name: &str,
+    ) -> Option<(ActionScope, &'a ActionDecl)> {
+        if let Some(scr) = screen
+            && let Some(action) = scr.actions.iter().find(|a| a.name == name)
+        {
+            return Some((ActionScope::Screen, action));
+        }
+        self.find_action(name).map(|a| (ActionScope::App, a))
     }
 
     pub fn find_param(&self, name: &str) -> Option<&FnParam> {
@@ -1749,6 +1805,7 @@ pub(crate) fn parse_app_from_sexpr_with_components(
     let mut enums = Vec::new();
     let mut functions = Vec::new();
     let mut states = Vec::new();
+    let mut actions = Vec::new();
     let mut screen_exprs: Vec<&SExpr> = Vec::new();
     let mut component_exprs: Vec<&SExpr> = Vec::new();
     let mut imports = Vec::new();
@@ -1791,6 +1848,9 @@ pub(crate) fn parse_app_from_sexpr_with_components(
             }
             "state" => {
                 states.push(parse_state(source, section)?);
+            }
+            "action" => {
+                actions.push(parse_action(source, section)?);
             }
             "screen" => {
                 screen_exprs.push(section);
@@ -1849,6 +1909,7 @@ pub(crate) fn parse_app_from_sexpr_with_components(
         enums,
         functions,
         states,
+        actions,
         components,
         screens,
         span: expr.span,

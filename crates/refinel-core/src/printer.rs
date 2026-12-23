@@ -1182,6 +1182,16 @@ pub fn render_document(doc: &DocumentSpec) -> Result<String, String> {
         sections.push(indent_multiline(&render_state(state)?, 2));
     }
 
+    for action in &doc.actions {
+        sections.push(indent_multiline(&render_action(action, 0)?, 2));
+    }
+
+    for component in &doc.components {
+        if component.file.is_empty() {
+            sections.push(indent_multiline(&render_component(component, 0)?, 2));
+        }
+    }
+
     for screen in &doc.screens {
         sections.push(format!("  {}", render_screen(screen, 2)?));
     }

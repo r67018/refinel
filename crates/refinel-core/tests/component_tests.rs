@@ -576,3 +576,109 @@ fn editing_an_instance_root_writes_overrides_at_the_call_site() {
         assert!(matches!(err, RewriteError::InvalidOp(_)), "{prop}: {err:?}");
     }
 }
+
+#[tokio::test]
+async fn shared_navbar_component_uses_app_actions_and_shared_state_and_preserves_document_instances()
+{
+    use refinel_core::document::DocumentSpec;
+    use refinel_core::printer::render_document;
+
+    let source = app_source(
+        r##"
+  (state user-name :string "Alex")
+
+  (action go-home [] (replace Home))
+  (action go-settings [] (replace Settings))
+
+  (component AppNavBar [active :string]
+    (view
+      (hstack :id "root" :gap :space/md :bg :color/surface :radius :radius/md
+        (text :id "brand" :value user-name :color :color/text)
+        (button :id "home_tab" :label "Home" :bg :color/surface :color :color/text
+                :on-tap (call go-home)
+                (when :active (= active "Home") :bg :color/primary))
+        (button :id "settings_tab" :label "Settings" :bg :color/surface :color :color/text
+                :on-tap (call go-settings)
+                (when :active (= active "Settings") :bg :color/primary)))))
+
+  (screen Home
+    (view
+      (vstack :id "root"
+        (AppNavBar :id "nav" :active "Home")
+        (text :id "heading" :value "Home Screen" :color :color/text))))
+
+  (screen Settings
+    (view
+      (vstack :id "root"
+        (AppNavBar :id "nav" :active "Settings")
+        (text :id "heading" :value "Settings Screen" :color :color/text))))
+"##,
+    );
+
+    let report = verify_source(&source);
+    assert!(report.valid, "{:?}", report.diagnostics);
+    let app = parse_app(&source).expect("parse shared navbar app");
+
+    // Structured DocumentSpec must preserve unexpanded AppNavBar instances on every screen.
+    let doc = DocumentSpec::from_app(&app);
+    assert_eq!(doc.actions.len(), 2);
+    assert_eq!(doc.components.len(), 1);
+    assert_eq!(doc.components[0].name, "AppNavBar");
+    assert_eq!(doc.screens[0].view.children[0].kind, "AppNavBar");
+    assert_eq!(doc.screens[1].view.children[0].kind, "AppNavBar");
+    let printed = render_document(&doc).expect("render document");
+    assert!(printed.contains("(AppNavBar :id \"nav\" :active \"Home\")"), "{printed}");
+    assert!(printed.contains("(AppNavBar :id \"nav\" :active \"Settings\")"), "{printed}");
+    let reparsed = parse_app(&printed).expect("reparse rendered document");
+    assert_eq!(DocumentSpec::from_app(&reparsed), doc);
+
+    // Runtime dispatches shared app actions directly from the shared navbar component.
+    let mut rt = Runtime::new(app).expect("runtime");
+    assert_eq!(rt.active_screen(), "Home");
+    let brand = rt.tree().find_by_id("nav/brand").expect("brand node");
+    assert_eq!(
+        brand.props.iter().find(|p| p.name == "value").map(|p| &p.value),
+        Some(&ResolvedPropValue::String {
+            value: "Alex".to_string()
+        })
+    );
+
+    let host = MockCapabilityHost::new();
+    let diff = rt.dispatch_action("go-settings", &[], &host).await.expect("go-settings");
+    assert_eq!(diff.screen.as_deref(), Some("Settings"));
+    assert_eq!(rt.active_screen(), "Settings");
+
+    let diff = rt.dispatch_action("go-home", &[], &host).await.expect("go-home");
+    assert_eq!(diff.screen.as_deref(), Some("Home"));
+    assert_eq!(rt.active_screen(), "Home");
+}
+
+#[test]
+fn app_level_actions_reject_duplicates_and_screen_only_animate() {
+    let dup_screen_action = app_source(
+        r##"
+  (action go-home [] (replace Home))
+  (screen Home
+    (action go-home [] (replace Home))
+    (view (vstack :id "root")))
+"##,
+    );
+    let errs = errors(&dup_screen_action);
+    assert!(
+        errs.iter().any(|e| e.contains("duplicates an app-level shared action")),
+        "{errs:?}"
+    );
+
+    let animate_in_app_action = app_source(
+        r##"
+  (action pulse-root [] (animate "root"))
+  (screen Home
+    (view (vstack :id "root" :animate :pulse)))
+"##,
+    );
+    let errs = errors(&animate_in_app_action);
+    assert!(
+        errs.iter().any(|e| e.contains("animate target 'root'")),
+        "{errs:?}"
+    );
+}

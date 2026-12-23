@@ -1,5 +1,5 @@
 use crate::protocol::VariantProposalInput;
-use crate::session::{DEFAULT_DRAG_LOCK_TIMEOUT, DevSession};
+use crate::session::{BatchEdit, DEFAULT_DRAG_LOCK_TIMEOUT, DevSession};
 use refinel_core::RewriteOp;
 use refinel_core::ast::{LiteralValue, TokenCategory};
 use refinel_core::document::{
@@ -334,7 +334,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "apply_edits",
-            "description": "Apply 1-50 document edits atomically in order in one commit. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_asset, remove_asset, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state (pass shared:true for app-wide shared state), remove_state, upsert_action, remove_action, upsert_tick, remove_tick, rename_app. Node {id,kind,props?,condition?,for?,children?}; screen {name,params?,view,states?,functions?,actions?,ticks?}; replace_screen {op:\"replace_screen\",screen_name:\"Name\",screen:{name:\"Name\",view,...}}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Action statements use kind set, await, animate, navigate ({kind:\"navigate\",screen:\"Name\",args?:[]}), replace ({kind:\"replace\",screen:\"Name\",args?:[]}), back ({kind:\"back\"}), do, if, let, match, expr.",
+            "description": "Apply 1-50 document and component edits atomically in order in one commit. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, upsert_component, remove_component, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_asset, remove_asset, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state (pass shared:true for app-wide shared state), remove_state, upsert_action (pass shared:true for app-wide shared actions callable from all screens and shared components), remove_action, upsert_tick, remove_tick, rename_app. Node {id,kind,props?,condition?,for?,children?}; screen {name,params?,view,states?,functions?,actions?,ticks?}; replace_screen {op:\"replace_screen\",screen_name:\"Name\",screen:{name:\"Name\",view,...}}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Action statements use kind set, await, animate, navigate ({kind:\"navigate\",screen:\"Name\",args?:[]}), replace ({kind:\"replace\",screen:\"Name\",args?:[]}), back ({kind:\"back\"}), do, if, let, match, expr.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -402,7 +402,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "upsert_component",
-            "description": "Create/replace a component in a separate .rfl file and import it. In view, reference params by prop name and use kind 'slot' for children. Params: {name, type?, default?}; types string, int, float, bool, color, space, radius, action, or a record name.",
+            "description": "Create/replace a reusable component in a separate .rfl file and import it (can also be batched inside apply_edits). Always use this for shared app chrome (navigation bars, tab bars, sidebars, headers) reused across screens instead of duplicating nodes per screen. Components can directly read app-level shared states and call app-level shared actions (upsert_action with shared:true). In view, reference params by prop name and use kind 'slot' for children. Params: {name, type?, default?}; types string, int, float, bool, color, space, radius, action, or a record name.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -585,8 +585,8 @@ pub(crate) async fn execute_local_tool_with_undo_group(
                 .get("edits")
                 .and_then(Value::as_array)
                 .ok_or_else(|| "apply_edits requires an 'edits' array".to_string())?;
-            let ops = parse_apply_edits_ops(session, edits).await?;
-            commit_tool_ops(session, ops, &arguments, undo_group_id).await
+            let batch_edits = parse_apply_edits_batch(session, edits).await?;
+            commit_batch_edits(session, batch_edits, &arguments, undo_group_id).await
         }
         name if is_edit_tool(name) => {
             let ops = parse_edit_tool_ops(session, name, &arguments).await?;
@@ -663,6 +663,96 @@ pub(crate) async fn execute_local_tool_with_undo_group(
             serde_json::to_value(result).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown MCP tool '{other}'")),
+    }
+}
+
+pub(crate) async fn parse_apply_edits_batch(
+    session: &Arc<DevSession>,
+    edits: &[Value],
+) -> Result<Vec<BatchEdit>, String> {
+    if edits.is_empty() {
+        return Err("apply_edits requires at least one edit".to_string());
+    }
+    if edits.len() > 50 {
+        return Err("apply_edits accepts at most 50 edits".to_string());
+    }
+    let mut batch = Vec::new();
+    for (idx, edit) in edits.iter().enumerate() {
+        batch.extend(parse_single_batched_edit(session, idx, edit).await?);
+    }
+    Ok(batch)
+}
+
+async fn parse_single_batched_edit(
+    session: &Arc<DevSession>,
+    idx: usize,
+    edit: &Value,
+) -> Result<Vec<BatchEdit>, String> {
+    let edit_obj = edit
+        .as_object()
+        .ok_or_else(|| format!("edits[{idx}] must be an object"))?;
+    let (tool, edit_args) = if let Some(op) = edit_obj
+        .get("op")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|op| !op.is_empty())
+    {
+        if !is_edit_tool(op) && !is_component_edit_tool(op) {
+            return Err(format!("edits[{idx}].op '{op}' is not an edit tool"));
+        }
+        let mut flat = edit_obj.clone();
+        flat.remove("op");
+        (op.to_string(), Value::Object(flat))
+    } else {
+        let tool = edit_obj
+            .get("tool")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|tool| !tool.is_empty())
+            .ok_or_else(|| format!("edits[{idx}] requires a string 'tool' or 'op'"))?
+            .to_string();
+        if !is_edit_tool(&tool) && !is_component_edit_tool(&tool) {
+            return Err(format!("edits[{idx}].tool '{tool}' is not an edit tool"));
+        }
+        let edit_args = edit_obj
+            .get("arguments")
+            .filter(|value| value.is_object())
+            .cloned()
+            .ok_or_else(|| format!("edits[{idx}].arguments must be an object"))?;
+        (tool, edit_args)
+    };
+    if edit_args
+        .get("expected_revision")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(format!(
+            "edits[{idx}] must not set expected_revision; use top-level expected_revision"
+        ));
+    }
+    match tool.as_str() {
+        "upsert_component" => {
+            let component = parse_component_arg(&edit_args)?;
+            let file = optional_string_arg(&edit_args, "file")?;
+            let import = match edit_args.get("import") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err("'import' must be a boolean".to_string()),
+            };
+            Ok(vec![BatchEdit::UpsertComponent {
+                component,
+                file,
+                import,
+            }])
+        }
+        "remove_component" => {
+            let name = require_string_arg(&edit_args, "name")?;
+            let file = optional_string_arg(&edit_args, "file")?;
+            Ok(vec![BatchEdit::RemoveComponent { name, file }])
+        }
+        _ => {
+            let ops = parse_edit_tool_ops(session, &tool, &edit_args).await?;
+            Ok(ops.into_iter().map(BatchEdit::Rewrite).collect())
+        }
     }
 }
 
@@ -1106,18 +1196,47 @@ async fn parse_edit_tool_ops(
             }])
         }
         "upsert_action" => {
-            let screen_name = Some(active_or_arg_screen(session, arguments).await?);
+            let shared = arguments
+                .get("shared")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || arguments
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("app") || s.eq_ignore_ascii_case("shared"));
+            let screen_name = if shared {
+                None
+            } else {
+                Some(active_or_arg_screen(session, arguments).await?)
+            };
             let action: ActionSpec = serde_json::from_value(arguments.clone())
                 .map_err(|e| format!("invalid action: {e}"))?;
             Ok(vec![RewriteOp::UpsertAction {
                 screen_name,
+                shared,
                 action,
             }])
         }
         "remove_action" => {
-            let screen_name = Some(active_or_arg_screen(session, arguments).await?);
+            let shared = arguments
+                .get("shared")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || arguments
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("app") || s.eq_ignore_ascii_case("shared"));
+            let screen_name = if shared {
+                None
+            } else {
+                Some(active_or_arg_screen(session, arguments).await?)
+            };
             let name = require_string_arg(arguments, "name")?;
-            Ok(vec![RewriteOp::RemoveAction { screen_name, name }])
+            Ok(vec![RewriteOp::RemoveAction {
+                screen_name,
+                shared,
+                name,
+            }])
         }
         "upsert_tick" => {
             let screen_name = Some(active_or_arg_screen(session, arguments).await?);
@@ -1144,6 +1263,41 @@ async fn parse_edit_tool_ops(
         }
         other => Err(format!("tool '{other}' is not an edit tool")),
     }
+}
+
+async fn commit_batch_edits(
+    session: &Arc<DevSession>,
+    edits: Vec<BatchEdit>,
+    arguments: &Value,
+    undo_group_id: Option<u64>,
+) -> Result<Value, String> {
+    let expected_revision = parse_expected_revision(arguments)?;
+    if !session
+        .wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT)
+        .await
+    {
+        return Err("timed out waiting for active user drag lock to release".to_string());
+    }
+    let rewrite_ops: Vec<RewriteOp> = edits
+        .iter()
+        .filter_map(|edit| match edit {
+            BatchEdit::Rewrite(op) => Some(op.clone()),
+            _ => None,
+        })
+        .collect();
+    let changed_nodes = changed_nodes_for_ops(&rewrite_ops);
+    let res = session
+        .commit_batch_edits_checked_with_group(edits, expected_revision, undo_group_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut payload = serde_json::Map::new();
+    payload.insert("ok".to_string(), json!(res.ok));
+    payload.insert("revision".to_string(), json!(res.revision));
+    payload.insert("changed".to_string(), json!(res.changed));
+    if !changed_nodes.is_empty() {
+        payload.insert("changed_nodes".to_string(), json!(changed_nodes));
+    }
+    Ok(Value::Object(payload))
 }
 
 async fn commit_tool_ops(

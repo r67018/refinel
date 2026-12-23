@@ -49,6 +49,26 @@
   (state next-id :int 3)
   (state author-name :string "Alex")
 
+  (action go-home []
+    (replace Home))
+
+  (action open-settings []
+    (replace Settings))
+
+  (component NotesNavBar [active :string]
+    (view
+      (hstack :id "root" :gap :space/sm :padding :space/sm :bg :color/surface :radius :radius/md :width :fill :align :center
+        (button :id "home_tab" :label "Notes" :icon :icon/home
+                :bg :color/field :color :color/text :radius :radius/md
+                :on-tap (call go-home)
+                (when :active (= active "Home")
+                  :bg :color/primary :color :color/on-accent))
+        (button :id "settings_tab" :label "Settings" :icon :icon/settings
+                :bg :color/field :color :color/text :radius :radius/md
+                :on-tap (call open-settings)
+                (when :active (= active "Settings")
+                  :bg :color/primary :color :color/on-accent)))))
+
   (screen Home
     (state draft-title :string "")
 
@@ -63,18 +83,12 @@
     (action open-detail [note-id :int]
       (navigate Detail note-id))
 
-    (action open-settings []
-      (navigate Settings))
-
     (view
       (vstack :id "root" :gap :space/md :padding :space/lg :bg :color/bg :width 420
-        (hstack :id "header" :gap :space/md :width :fill :align :center
-          (text :id "title" :value (str author-name "'s Notes")
-                :size 24 :weight :bold :color :color/text)
-          (button :id "settings_btn" :label "" :icon :icon/settings
-                  :bg :color/surface :color :color/text :radius :radius/pill
-                  :width 36 :height 36
-                  :on-tap (call open-settings)))
+        (NotesNavBar :id "nav" :active "Home")
+
+        (text :id "title" :value (str author-name "'s Notes")
+              :size 24 :weight :bold :color :color/text)
 
         (hstack :id "composer" :gap :space/sm :padding :space/sm :bg :color/surface :radius :radius/md :width :fill
           (text-field :id "draft_input" :placeholder "New note title" :bind draft-title
@@ -112,6 +126,8 @@
 
     (view
       (vstack :id "root" :gap :space/md :padding :space/lg :bg :color/bg :width 420
+        (NotesNavBar :id "nav" :active "Detail")
+
         (hstack :id "header" :gap :space/sm :width :fill :align :center
           (button :id "back_btn" :label "Back"
                   :bg :color/surface :color :color/text :radius :radius/md
@@ -138,27 +154,15 @@
                 :size 13 :color :color/muted)))))
 
   (screen Settings
-    (action go-back []
-      (back))
-
-    (action reset-home []
-      (replace Home))
-
     (view
       (vstack :id "root" :gap :space/md :padding :space/lg :bg :color/bg :width 420
-        (hstack :id "header" :gap :space/sm :width :fill :align :center
-          (button :id "back_btn" :label "Back"
-                  :bg :color/surface :color :color/text :radius :radius/md
-                  :on-tap (call go-back))
-          (text :id "title" :value "Settings"
-                :size 20 :weight :bold :color :color/text))
+        (NotesNavBar :id "nav" :active "Settings")
+
+        (text :id "title" :value "Settings"
+              :size 20 :weight :bold :color :color/text)
 
         (box :id "author_card" :padding :space/md :bg :color/surface :radius :radius/md :width :fill
           (vstack :id "author_form" :gap :space/sm :width :fill
             (text :id "author_label" :value "Author Name" :size 13 :weight :semibold :color :color/muted)
             (text-field :id "author_input" :placeholder "Your name" :bind author-name
-                        :size 16 :color :color/text)))
-
-        (button :id "home_btn" :label "Return to Home"
-                :bg :color/primary :color :color/on-accent :radius :radius/md
-                :on-tap (call reset-home))))))
+                        :size 16 :color :color/text)))))))

@@ -4865,6 +4865,7 @@ mod structured_editing_tests {
                 },
                 RewriteOp::UpsertAction {
                     screen_name: Some("Home".to_string()),
+                    shared: false,
                     action: ActionSpec {
                         name: "set-total".to_string(),
                         params: vec![ParamSpec {
@@ -4935,6 +4936,7 @@ mod structured_editing_tests {
             &[
                 RewriteOp::RemoveAction {
                     screen_name: Some("Home".to_string()),
+                    shared: false,
                     name: "set-total".to_string(),
                 },
                 RewriteOp::RemoveState {

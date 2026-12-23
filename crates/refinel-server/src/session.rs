@@ -36,6 +36,20 @@ const CAPABILITY_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_DRAG_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Debug, Clone)]
+pub enum BatchEdit {
+    Rewrite(RewriteOp),
+    UpsertComponent {
+        component: ComponentSpec,
+        file: Option<String>,
+        import: bool,
+    },
+    RemoveComponent {
+        name: String,
+        file: Option<String>,
+    },
+}
+
 #[derive(Debug, Error)]
 pub enum SessionError {
     #[error("I/O error: {0}")]
@@ -933,7 +947,25 @@ impl DevSession {
         let revision = doc.runtime.revision();
         let mut document = DocumentSpec::from_app(doc.runtime.app());
         document.imports = doc.resolved.imports.clone();
-        document.components = doc.resolved.component_specs();
+        let imported_files: HashMap<&str, &str> = doc
+            .resolved
+            .components
+            .iter()
+            .map(|c| (c.name.as_str(), c.file.as_str()))
+            .collect();
+        document.components = doc
+            .runtime
+            .app()
+            .components
+            .iter()
+            .map(|decl| {
+                let file = imported_files
+                    .get(decl.name.as_str())
+                    .copied()
+                    .unwrap_or("");
+                ComponentSpec::from_decl(decl, file)
+            })
+            .collect();
         DocumentResponse {
             path: doc
                 .source_path
@@ -947,10 +979,17 @@ impl DevSession {
 
     pub async fn get_component(&self, name: &str) -> Option<ComponentSpec> {
         let doc = self.doc.lock().await;
-        doc.resolved
-            .component_specs()
-            .into_iter()
+        let imported_file = doc
+            .resolved
+            .components
+            .iter()
             .find(|component| component.name == name)
+            .map(|component| component.file.as_str())
+            .unwrap_or("");
+        doc.runtime
+            .app()
+            .find_component(name)
+            .map(|decl| ComponentSpec::from_decl(decl, imported_file))
     }
 
     pub async fn active_screen_name(&self) -> String {
@@ -1127,6 +1166,228 @@ impl DevSession {
                 }
             }
         }
+        let prev_snapshot = doc.snapshot();
+        doc.source = new_source;
+        doc.component_files = new_resolved.component_files.clone();
+        doc.resolved = new_resolved;
+        doc.record_undo(prev_snapshot, undo_group_id);
+        self.persist_history(&doc);
+        self.refresh_cached_view(&doc.runtime);
+
+        let diff = enrich_diff(diff, doc.source_path.as_deref());
+        let revision = diff.revision;
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let source = doc.source.clone();
+        let _ = self.tx.send(ServerMessage::Diff {
+            diff: diff.clone(),
+            source: Some(source),
+            can_undo,
+            can_redo,
+        });
+        self.clear_active_preview_if_present();
+
+        Ok(CommitResult {
+            ok: true,
+            revision,
+            changed,
+            diff,
+        })
+    }
+
+    pub async fn commit_batch_edits_checked_with_group(
+        &self,
+        edits: Vec<BatchEdit>,
+        expected_revision: Option<u64>,
+        undo_group_id: Option<u64>,
+    ) -> Result<CommitResult, SessionError> {
+        let mut doc = self.doc.lock().await;
+        if let Some(expected) = expected_revision {
+            let current = doc.runtime.revision();
+            if current != expected {
+                return Err(SessionError::RevisionConflict { expected, current });
+            }
+        }
+        let mut upserts = Vec::new();
+        let mut rewrites = Vec::new();
+        let mut removals = Vec::new();
+        for edit in edits {
+            match edit {
+                BatchEdit::UpsertComponent { .. } => upserts.push(edit),
+                BatchEdit::Rewrite(op) => rewrites.push(op),
+                BatchEdit::RemoveComponent { .. } => removals.push(edit),
+            }
+        }
+
+        let mut new_source = doc.source.clone();
+        let mut working_files = doc.component_files.clone();
+        let mut removed_files: Vec<String> = Vec::new();
+        let active_screen = doc.runtime.active_screen().to_string();
+        let root = disk_root_for(doc.source_path.as_deref());
+        let main_file_name = doc
+            .source_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .map(String::from);
+
+        for edit in upserts {
+            let BatchEdit::UpsertComponent {
+                component,
+                file,
+                import,
+            } = edit
+            else {
+                unreachable!()
+            };
+            let current_resolved =
+                resolve_project_state(&new_source, doc.source_path.as_deref(), &working_files)
+                    .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
+            let file_key = match file.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+                Some(raw) => {
+                    normalize_import_path(None, raw).map_err(SessionError::InvalidComponent)?
+                }
+                None => current_resolved
+                    .components
+                    .iter()
+                    .find(|existing| existing.name == component.name)
+                    .map(|existing| existing.file.clone())
+                    .unwrap_or_else(|| default_component_file_path(&component.name)),
+            };
+            if main_file_name.as_deref() == Some(file_key.as_str()) {
+                return Err(SessionError::InvalidComponent(format!(
+                    "component file '{file_key}' cannot overwrite the main app file"
+                )));
+            }
+            let old_file_source = if let Some(known) = working_files.get(&file_key) {
+                known.clone()
+            } else if let Some(root) = &root {
+                std::fs::read_to_string(root.join(&file_key)).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let new_file_source = upsert_component_source(&old_file_source, &component)
+                .map_err(SessionError::InvalidComponent)?;
+            working_files.insert(file_key.clone(), new_file_source);
+            removed_files.retain(|f| f != &file_key);
+            if import {
+                new_source = apply_rewrite_with_app(
+                    &new_source,
+                    &current_resolved.app,
+                    &RewriteOp::AddImport { path: file_key },
+                )?;
+            }
+        }
+
+        for op in &rewrites {
+            let resolved =
+                resolve_project_state(&new_source, doc.source_path.as_deref(), &working_files)
+                    .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
+            let result = apply_rewrite_to_project_in_screen(
+                &resolved,
+                &new_source,
+                &working_files,
+                op,
+                Some(&active_screen),
+            )?;
+            new_source = result.main_source;
+            working_files = result.component_files;
+        }
+
+        for edit in removals {
+            let BatchEdit::RemoveComponent { name, file } = edit else {
+                unreachable!()
+            };
+            let current_resolved =
+                resolve_project_state(&new_source, doc.source_path.as_deref(), &working_files)
+                    .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
+            let requested_file = match file.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+                Some(raw) => Some(
+                    normalize_import_path(None, raw).map_err(SessionError::InvalidComponent)?,
+                ),
+                None => None,
+            };
+            let component = current_resolved
+                .components
+                .iter()
+                .find(|component| {
+                    component.name == name
+                        && requested_file
+                            .as_deref()
+                            .is_none_or(|file| component.file == file)
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    SessionError::InvalidComponent(format!("component '{name}' not found"))
+                })?;
+            let file_key = component.file;
+            let old_file_source = if let Some(known) = working_files.get(&file_key) {
+                known.clone()
+            } else if let Some(root) = &root {
+                std::fs::read_to_string(root.join(&file_key))
+                    .map_err(|err| SessionError::InvalidComponent(err.to_string()))?
+            } else {
+                return Err(SessionError::InvalidComponent(format!(
+                    "component file '{file_key}' is unavailable"
+                )));
+            };
+            let new_file_source = remove_component_source(&old_file_source, &name)
+                .map_err(SessionError::InvalidComponent)?;
+            match new_file_source {
+                Some(source) => {
+                    working_files.insert(file_key, source);
+                }
+                None => {
+                    working_files.remove(&file_key);
+                    if !removed_files.contains(&file_key) {
+                        removed_files.push(file_key.clone());
+                    }
+                    new_source = apply_rewrite_with_app(
+                        &new_source,
+                        &current_resolved.app,
+                        &RewriteOp::RemoveImport { path: file_key },
+                    )?;
+                }
+            }
+        }
+
+        let new_resolved = resolve_and_verify(
+            &new_source,
+            doc.source_path.as_deref(),
+            &working_files,
+            None,
+        )
+        .map_err(SessionError::VerificationFailed)?;
+        let changed =
+            new_source != doc.source || new_resolved.component_files != doc.component_files;
+        let diff = doc.runtime.reload(new_resolved.app.clone())?;
+
+        if let Some(path) = &doc.source_path {
+            if new_source != doc.source {
+                atomic_write_file(path, new_source.as_bytes())?;
+            }
+            let root = disk_root_for(Some(path)).unwrap_or_default();
+            for (rel, contents) in &new_resolved.component_files {
+                if doc.component_files.get(rel) != Some(contents) {
+                    let target = root.join(rel);
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    atomic_write_file(&target, contents.as_bytes())?;
+                }
+            }
+            for rel in &removed_files {
+                if !new_resolved.component_files.contains_key(rel) {
+                    let target = root.join(rel);
+                    match std::fs::remove_file(&target) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+        }
+
         let prev_snapshot = doc.snapshot();
         doc.source = new_source;
         doc.component_files = new_resolved.component_files.clone();

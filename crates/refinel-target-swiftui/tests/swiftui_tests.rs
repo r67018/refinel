@@ -1280,14 +1280,17 @@ fn compile_swiftui_navigation_shared_state_and_typed_params_typecheck() {
     assert!(store.contains("public func navigate(_ route: RefinelRoute)"));
     assert!(store.contains("public func replace(_ route: RefinelRoute)"));
     assert!(store.contains("public func back()"));
+    assert!(store.contains("public func goHome()"));
+    assert!(store.contains("public func openSettings()"));
 
     let detail = &bundle.files["DetailView.swift"];
     assert!(detail.contains("public init(store: RefinelAppStore, noteId: Int)"));
     assert!(detail.contains("refinelStore.back()"));
+    assert!(detail.contains("refinelStore.goHome()"));
 
     let settings = &bundle.files["SettingsView.swift"];
     assert!(settings.contains("$refinelStore.authorName"));
-    assert!(settings.contains("refinelStore.replace(.home)"));
+    assert!(settings.contains("refinelStore.goHome()"));
 
     swiftc_typecheck_bundle(&bundle.files, "notes_navigation_shared_state");
 }

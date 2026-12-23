@@ -290,11 +290,15 @@ pub enum RewriteOp {
     UpsertAction {
         #[serde(default)]
         screen_name: Option<String>,
+        #[serde(default)]
+        shared: bool,
         action: ActionSpec,
     },
     RemoveAction {
         #[serde(default)]
         screen_name: Option<String>,
+        #[serde(default)]
+        shared: bool,
         name: String,
     },
     UpsertTick {
@@ -1102,11 +1106,14 @@ pub fn apply_rewrite_with_app_in_screen(
         } => apply_remove_state(source, app, screen_name.as_deref(), *shared, name),
         RewriteOp::UpsertAction {
             screen_name,
+            shared,
             action,
-        } => apply_upsert_action(source, app, screen_name.as_deref(), action),
-        RewriteOp::RemoveAction { screen_name, name } => {
-            apply_remove_action(source, app, screen_name.as_deref(), name)
-        }
+        } => apply_upsert_action(source, app, screen_name.as_deref(), *shared, action),
+        RewriteOp::RemoveAction {
+            screen_name,
+            shared,
+            name,
+        } => apply_remove_action(source, app, screen_name.as_deref(), *shared, name),
         RewriteOp::UpsertTick { screen_name, tick } => {
             apply_upsert_tick(source, app, screen_name.as_deref(), tick)
         }
@@ -3046,9 +3053,16 @@ fn apply_upsert_action(
     source: &str,
     app: &App,
     screen_name: Option<&str>,
+    shared: bool,
     action: &ActionSpec,
 ) -> Result<String, RewriteError> {
     let rendered = render_action(action, 0).map_err(invalid_op)?;
+    if shared {
+        if let Some(existing) = app.actions.iter().find(|item| item.name == action.name) {
+            return Ok(replace_existing_form(source, existing.span, &rendered));
+        }
+        return append_app_form(source, app, &rendered);
+    }
     let screen = find_screen(app, screen_name)?;
     if let Some(existing) = screen.actions.iter().find(|item| item.name == action.name) {
         return Ok(replace_existing_form(source, existing.span, &rendered));
@@ -3060,8 +3074,17 @@ fn apply_remove_action(
     source: &str,
     app: &App,
     screen_name: Option<&str>,
+    shared: bool,
     name: &str,
 ) -> Result<String, RewriteError> {
+    if shared {
+        let existing = app
+            .actions
+            .iter()
+            .find(|item| item.name == name)
+            .ok_or_else(|| invalid_op(format!("shared action '{name}' not found")))?;
+        return Ok(remove_prop_span_cleanly(source, existing.span));
+    }
     let screen = find_screen(app, screen_name)?;
     let existing = screen
         .actions

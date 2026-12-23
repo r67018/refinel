@@ -1444,11 +1444,24 @@ impl AiChatEngine {
             );
         }
 
-        if allow_new_screens
-            && (edit.get("op").and_then(Value::as_str) == Some("replace_screen")
-                || edit.get("tool").and_then(Value::as_str) == Some("replace_screen"))
-        {
-            // Defer cross-referencing screens in multi-screen batches so they verify atomically together.
+        let op_name = edit
+            .get("op")
+            .and_then(Value::as_str)
+            .or_else(|| edit.get("tool").and_then(Value::as_str));
+        if matches!(
+            op_name,
+            Some(
+                "replace_screen"
+                    | "remove_screen"
+                    | "upsert_component"
+                    | "remove_component"
+                    | "upsert_action"
+                    | "remove_action"
+                    | "upsert_state"
+                    | "remove_state"
+            )
+        ) {
+            // Defer cross-referencing screen, component, state, and action edits so they verify atomically together.
             return;
         }
         let single_args = json!({ "edits": [edit] });
