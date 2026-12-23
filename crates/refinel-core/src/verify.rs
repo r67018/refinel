@@ -213,6 +213,7 @@ const RESERVED_FORMS: &[&str] = &[
     "app",
     "capabilities",
     "use",
+    "assets",
     "tokens",
     "record",
     "enum",
@@ -770,6 +771,7 @@ impl<'a> Verifier<'a> {
         }
 
         self.verify_capabilities();
+        self.verify_assets();
         self.verify_tokens();
         self.verify_styles();
         self.verify_types();
@@ -1013,6 +1015,28 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    fn verify_assets(&mut self) {
+        let mut seen_assets = HashSet::new();
+        for asset in &self.app.assets {
+            if asset.name.trim().is_empty() {
+                self.error(
+                    "invalid_asset_name",
+                    "asset name cannot be empty",
+                    asset.name_span,
+                );
+            } else if !seen_assets.insert(asset.name.as_str()) {
+                self.error(
+                    "duplicate_asset",
+                    format!("duplicate asset ':asset/{}'", asset.name),
+                    asset.span,
+                );
+            }
+            if let Err(msg) = validate_asset_path(&asset.path) {
+                self.error("invalid_asset_path", msg, asset.path_span);
+            }
+        }
+    }
+
     fn verify_tokens(&mut self) {
         let mut seen_colors = HashSet::new();
         for color in &self.app.tokens.colors {
@@ -1152,7 +1176,7 @@ impl<'a> Verifier<'a> {
             return;
         }
         match prop.name.as_str() {
-            "color" | "bg" | "border-color" => match &prop.value {
+            "color" | "bg" | "border-color" | "accent" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
                         self.error(
@@ -2035,11 +2059,11 @@ impl<'a> Verifier<'a> {
                     if let Some((event, source_id)) =
                         crate::ast::parse_animation_trigger_keyword(raw)
                     {
-                        if !matches!(event, "tap" | "submit") {
+                        if !matches!(event, "tap" | "submit" | "change") {
                             self.error(
                                 "invalid_prop_value",
                                 format!(
-                                    "unknown animation trigger event '{event}' in ':animate-on' (use :tap/<button-id> or :submit/<text-field-id>)"
+                                    "unknown animation trigger event '{event}' in ':animate-on' (use :tap/<button-id>, :submit/<text-field-id>, or :change/<control-id>)"
                                 ),
                                 prop.value_span,
                             );
@@ -2047,13 +2071,21 @@ impl<'a> Verifier<'a> {
                             let valid_source = matches!(
                                 (event, source.kind),
                                 ("tap", ViewKind::Button)
-                                    | ("submit", ViewKind::TextField)
+                                    | ("submit", ViewKind::TextField | ViewKind::PasswordField)
+                                    | (
+                                        "change",
+                                        ViewKind::Toggle
+                                            | ViewKind::Checkbox
+                                            | ViewKind::Slider
+                                            | ViewKind::Select
+                                            | ViewKind::DatePicker
+                                    )
                             );
                             if !valid_source {
-                                let expected = if event == "tap" {
-                                    "a button node"
-                                } else {
-                                    "a text-field node"
+                                let expected = match event {
+                                    "tap" => "a button node",
+                                    "submit" => "a text-field or password-field node",
+                                    _ => "a toggle, checkbox, slider, select, or date-picker node",
                                 };
                                 self.error(
                                     "invalid_animation_trigger_source",
@@ -4742,19 +4774,80 @@ impl<'a> Verifier<'a> {
                     node.span,
                 );
             }
-            ViewKind::TextField if node.prop("bind").is_none() => {
+            ViewKind::Image if node.prop("src").is_none() => {
                 self.error(
                     "missing_required_prop",
-                    "text-field node requires ':bind' property",
+                    "image node requires ':src' property",
                     node.span,
                 );
+            }
+            ViewKind::TextField
+            | ViewKind::TextArea
+            | ViewKind::PasswordField
+            | ViewKind::Toggle
+            | ViewKind::Checkbox
+            | ViewKind::Slider
+            | ViewKind::DatePicker
+                if node.prop("bind").is_none() =>
+            {
+                self.error(
+                    "missing_required_prop",
+                    format!("{} node requires ':bind' property", node.kind.as_str()),
+                    node.span,
+                );
+            }
+            ViewKind::Select => {
+                if node.prop("bind").is_none() {
+                    self.error(
+                        "missing_required_prop",
+                        "select node requires ':bind' property",
+                        node.span,
+                    );
+                }
+                if node.prop("options").is_none() {
+                    self.error(
+                        "missing_required_prop",
+                        "select node requires ':options' property",
+                        node.span,
+                    );
+                }
             }
             _ => {}
         }
 
+        // Cross-property range validation for slider
+        if node.kind == ViewKind::Slider {
+            let min_val = node.prop("min").and_then(|p| static_number(&p.value));
+            let max_val = node.prop("max").and_then(|p| static_number(&p.value));
+            if let (Some(min), Some(max)) = (min_val, max_val)
+                && min >= max
+            {
+                let span = node
+                    .prop("max")
+                    .map_or(node.span, |p| p.value_span);
+                self.error(
+                    "invalid_prop_value",
+                    format!("slider ':min' ({min}) must be less than ':max' ({max})"),
+                    span,
+                );
+            }
+        }
+
         // 4. Children & condition validation
         match node.kind {
-            ViewKind::Text | ViewKind::Button | ViewKind::TextField => {
+            ViewKind::Text
+            | ViewKind::Button
+            | ViewKind::TextField
+            | ViewKind::TextArea
+            | ViewKind::PasswordField
+            | ViewKind::Image
+            | ViewKind::Toggle
+            | ViewKind::Checkbox
+            | ViewKind::Slider
+            | ViewKind::Select
+            | ViewKind::DatePicker
+            | ViewKind::Spinner
+            | ViewKind::Divider => {
                 if !node.children.is_empty() {
                     self.error(
                         "unexpected_children",
@@ -4909,7 +5002,9 @@ impl<'a> Verifier<'a> {
             let allowed = crate::schema::allowed_props_for_view(kind);
             let hint = match prop.name.as_str() {
                 "on-tap" => " (only button nodes support :on-tap)".to_string(),
-                "on-submit" | "bind" => " (only text-field nodes support this property)".to_string(),
+                "on-submit" => " (only text-field and password-field nodes support :on-submit)".to_string(),
+                "on-change" => " (only toggle, checkbox, slider, select, and date-picker nodes support :on-change)".to_string(),
+                "bind" => " (only interactive input nodes support :bind)".to_string(),
                 name if name.contains("animate") || name.contains("tick") => format!(
                     " (for UI transitions use :animate, :animate-on, :duration, :delay, :loop, :easing, :keyframes, or (animate \"<node-id>\"); for continuous motion/loops use screen on-tick with :offset-x/:offset-y; allowed on '{}': {})",
                     kind.as_str(),
@@ -4965,7 +5060,7 @@ impl<'a> Verifier<'a> {
                     prop.value_span,
                 ),
             },
-            "value" | "label" | "placeholder" => match &prop.value {
+            "value" | "label" | "placeholder" | "alt" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(_)) => {}
                 PropValue::Expr { expr, .. } => {
                     let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::String));
@@ -4987,18 +5082,247 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "bind" => match &prop.value {
-                PropValue::StateBind { name } => match state_types.get(name.as_str()) {
-                    Some(ValueType::String) => {}
-                    Some(other) => {
+            "src" => match &prop.value {
+                PropValue::AssetRef { name, raw } => {
+                    if self.app.find_asset(name).is_none() {
                         self.error(
-                            "type_mismatch",
-                            format!(
-                                "property ':bind' requires a :string state, but state '{name}' has type {}",
-                                other.display_name()
-                            ),
+                            "unknown_asset_ref",
+                            format!("undefined asset '{raw}'"),
                             prop.value_span,
                         );
+                    }
+                }
+                PropValue::Literal(LiteralValue::Str(s)) => {
+                    if s.trim().is_empty() {
+                        self.error(
+                            "invalid_prop_value",
+                            "property ':src' cannot be empty",
+                            prop.value_span,
+                        );
+                    }
+                }
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::String));
+                    self.expect_assignable(
+                        &ty,
+                        &ValueType::String,
+                        prop.value_span,
+                        "property ':src'",
+                    );
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':src' must be an ':asset/<name>' reference, path/URL string, or string expression",
+                        prop.value_span,
+                    );
+                }
+            },
+            "fit" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::IMAGE_FIT_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':fit' must be :cover, :contain, or :fill",
+                        prop.value_span,
+                    );
+                }
+            },
+            "orientation" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::ORIENTATION_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':orientation' must be :horizontal or :vertical",
+                        prop.value_span,
+                    );
+                }
+            },
+            "thickness" => {
+                self.verify_dimension_prop(
+                    prop,
+                    TokenCategory::Space,
+                    true,
+                    false,
+                    env,
+                    pure_ctx,
+                );
+            }
+            "disabled" => match &prop.value {
+                PropValue::Literal(LiteralValue::Bool(_)) => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::Bool));
+                    self.expect_assignable(
+                        &ty,
+                        &ValueType::Bool,
+                        prop.value_span,
+                        "property ':disabled'",
+                    );
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':disabled' must be a boolean literal or boolean expression",
+                        prop.value_span,
+                    );
+                }
+            },
+            "options" => match &prop.value {
+                PropValue::Expr { expr, .. } => {
+                    let expected = ValueType::List(Box::new(ValueType::String));
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&expected));
+                    self.expect_assignable(
+                        &ty,
+                        &expected,
+                        prop.value_span,
+                        "property ':options'",
+                    );
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':options' must be a (list :string) expression such as [\"Option A\" \"Option B\"]",
+                        prop.value_span,
+                    );
+                }
+            },
+            "min" | "max" => {
+                if kind == ViewKind::DatePicker {
+                    match &prop.value {
+                        PropValue::Literal(LiteralValue::Str(s)) => {
+                            if !is_valid_iso_date(s) {
+                                self.error(
+                                    "invalid_prop_value",
+                                    format!(
+                                        "property ':{}' on date-picker must be an ISO date 'YYYY-MM-DD', got '{s}'",
+                                        prop.name
+                                    ),
+                                    prop.value_span,
+                                );
+                            }
+                        }
+                        PropValue::Expr { expr, .. } => {
+                            let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::String));
+                            self.expect_assignable(
+                                &ty,
+                                &ValueType::String,
+                                prop.value_span,
+                                &format!("property ':{}'", prop.name),
+                            );
+                        }
+                        _ => {
+                            self.error(
+                                "invalid_prop_value",
+                                format!(
+                                    "property ':{}' on date-picker must be a 'YYYY-MM-DD' string or string expression",
+                                    prop.name
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                } else {
+                    match &prop.value {
+                        PropValue::Literal(LiteralValue::Int(_)) => {}
+                        PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() => {}
+                        PropValue::Expr { expr, .. } => {
+                            let ty = self.check_expr(expr, env, pure_ctx, None);
+                            match ty {
+                                InferredType::Known(ValueType::Int | ValueType::Float)
+                                | InferredType::Any
+                                | InferredType::Error => {}
+                                other => {
+                                    self.error(
+                                        "type_mismatch",
+                                        format!(
+                                            "property ':{}' expects a numeric value, got {}",
+                                            prop.name,
+                                            other.display()
+                                        ),
+                                        prop.value_span,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            self.error(
+                                "invalid_prop_value",
+                                format!("property ':{}' must be a finite number", prop.name),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                }
+            }
+            "step" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i > 0 => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() && *f > 0.0 => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, None);
+                    match ty {
+                        InferredType::Known(ValueType::Int | ValueType::Float)
+                        | InferredType::Any
+                        | InferredType::Error => {}
+                        other => {
+                            self.error(
+                                "type_mismatch",
+                                format!(
+                                    "property ':step' expects a positive number, got {}",
+                                    other.display()
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':step' must be a positive number",
+                        prop.value_span,
+                    );
+                }
+            },
+            "rows" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i > 0 => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::Int));
+                    self.expect_assignable(&ty, &ValueType::Int, prop.value_span, "property ':rows'");
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':rows' must be a positive integer",
+                        prop.value_span,
+                    );
+                }
+            },
+            "bind" => match &prop.value {
+                PropValue::StateBind { name } => match state_types.get(name.as_str()) {
+                    Some(ty) => {
+                        let valid = match kind {
+                            ViewKind::Toggle | ViewKind::Checkbox => *ty == ValueType::Bool,
+                            ViewKind::Slider => matches!(ty, ValueType::Int | ValueType::Float),
+                            _ => *ty == ValueType::String,
+                        };
+                        if !valid {
+                            let expected = match kind {
+                                ViewKind::Toggle | ViewKind::Checkbox => ":bool",
+                                ViewKind::Slider => ":int or :float",
+                                _ => ":string",
+                            };
+                            self.error(
+                                "type_mismatch",
+                                format!(
+                                    "property ':bind' on '{}' requires a {expected} state, but state '{name}' has type {}",
+                                    kind.as_str(),
+                                    ty.display_name()
+                                ),
+                                prop.value_span,
+                            );
+                        }
                     }
                     None => {
                         self.error(
@@ -5011,7 +5335,7 @@ impl<'a> Verifier<'a> {
                 _ => {
                     self.error(
                         "invalid_prop_value",
-                        "property ':bind' must reference a :string state symbol",
+                        "property ':bind' must reference a state symbol",
                         prop.value_span,
                     );
                 }
@@ -5117,7 +5441,7 @@ impl<'a> Verifier<'a> {
             "duration" | "delay" => {
                 self.verify_animation_number_prop(prop, env, pure_ctx);
             }
-            "color" | "bg" | "border-color" => match &prop.value {
+            "color" | "bg" | "border-color" | "accent" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
                         self.error(
@@ -5293,7 +5617,7 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "on-tap" | "on-submit" => match &prop.value {
+            "on-tap" | "on-submit" | "on-change" => match &prop.value {
                 PropValue::ActionCall { name, args } => {
                     self.verify_action_call(name, args, prop.value_span, env, actions, pure_ctx);
                 }
@@ -5984,12 +6308,110 @@ fn is_valid_align(kind: ViewKind, kw: &str) -> bool {
     crate::schema::valid_align_keywords(kind).contains(&kw)
 }
 
+fn static_number(value: &PropValue) -> Option<f64> {
+    match value {
+        PropValue::Literal(LiteralValue::Int(i)) => Some(*i as f64),
+        PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() => Some(*f),
+        _ => None,
+    }
+}
+
+pub fn is_valid_iso_date(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Ok(year) = raw[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = raw[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = raw[8..10].parse::<u32>() else {
+        return false;
+    };
+    if year == 0 || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= max_day
+}
+
+pub fn validate_asset_path(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("asset path cannot be empty".to_string());
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(());
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/')
+        || normalized
+            .chars()
+            .nth(1)
+            .is_some_and(|ch| ch == ':')
+    {
+        return Err(format!(
+            "asset path '{raw}' must be relative to the project or an http(s) URL"
+        ));
+    }
+    let mut depth: usize = 0;
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    return Err(format!("asset path '{raw}' escapes the project root"));
+                }
+                depth -= 1;
+            }
+            s if s.contains('\0') => {
+                return Err(format!("asset path '{raw}' contains an invalid character"));
+            }
+            _ => depth += 1,
+        }
+    }
+    let lower = normalized.to_ascii_lowercase();
+    let valid_ext = [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".ico", ".avif",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext));
+    if !valid_ext {
+        return Err(format!(
+            "asset path '{raw}' must have a supported image extension (.png, .jpg, .jpeg, .webp, .gif, .svg, .bmp, .ico, .avif)"
+        ));
+    }
+    Ok(())
+}
+
 fn align_choices(kind: ViewKind) -> &'static str {
     match kind {
         ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
             ":center, :leading, :left, :trailing, :right, :top, :bottom, :top-leading, :left-top, :top-trailing, :right-top, :bottom-leading, :left-bottom, :bottom-trailing, :right-bottom"
         }
-        ViewKind::Text | ViewKind::TextField => ":leading, :left, :center, :trailing, :right",
-        ViewKind::Button | ViewKind::If | ViewKind::For => "",
+        ViewKind::Text
+        | ViewKind::TextField
+        | ViewKind::TextArea
+        | ViewKind::PasswordField
+        | ViewKind::Select => ":leading, :left, :center, :trailing, :right",
+        ViewKind::Button
+        | ViewKind::Image
+        | ViewKind::Toggle
+        | ViewKind::Checkbox
+        | ViewKind::Slider
+        | ViewKind::DatePicker
+        | ViewKind::Spinner
+        | ViewKind::Divider
+        | ViewKind::If
+        | ViewKind::For => "",
     }
 }

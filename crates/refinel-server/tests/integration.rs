@@ -664,13 +664,14 @@ async fn mock_mode_and_http_mcp_endpoint_work() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     for tool in [
         "get_document",
         "get_language_reference",
         "update_node",
         "apply_edits",
         "propose_variants",
+        "list_assets",
         "list_components",
         "get_component",
         "upsert_component",
@@ -6194,7 +6195,7 @@ async fn apply_edits_accepts_flat_op_and_legacy_tool_entries() {
 #[test]
 fn mcp_tool_definitions_stay_compact() {
     let definitions = refinel_server::mcp::tool_definitions();
-    assert_eq!(definitions.len(), 11);
+    assert_eq!(definitions.len(), 12);
     let json = serde_json::to_string(&definitions).expect("serialize tool definitions");
     assert!(
         json.len() < 11000,
@@ -6207,6 +6208,7 @@ fn mcp_tool_definitions_stay_compact() {
         "update_node",
         "apply_edits",
         "propose_variants",
+        "list_assets",
         "list_components",
         "get_component",
         "upsert_component",

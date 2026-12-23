@@ -124,6 +124,8 @@ fn border_properties_expose_numeric_and_color_editors() {
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
@@ -454,6 +456,8 @@ fn unset_numeric_shows_auto_while_explicit_zero_shows_zero() {
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
@@ -587,6 +591,8 @@ fn inspector_specs_reflect_template_live_overrides_for_loop_items() {
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
@@ -667,6 +673,8 @@ fn root_node_hides_width_and_height_even_when_present_while_children_keep_them()
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
@@ -735,7 +743,7 @@ fn root_node_hides_width_and_height_even_when_present_while_children_keep_them()
 fn edit_pane_labels_and_parse_roundtrip() {
     assert_eq!(
         EditPane::ALL.map(EditPane::label),
-        ["要素", "スタイル", "テーマ"]
+        ["要素", "スタイル", "テーマ", "アセット"]
     );
     for pane in EditPane::ALL {
         assert_eq!(EditPane::from_index(pane.index()), pane);
@@ -744,6 +752,7 @@ fn edit_pane_labels_and_parse_roundtrip() {
     assert_eq!(EditPane::parse("element"), Some(EditPane::Element));
     assert_eq!(EditPane::parse("style"), Some(EditPane::Style));
     assert_eq!(EditPane::parse("theme"), Some(EditPane::Theme));
+    assert_eq!(EditPane::parse("assets"), Some(EditPane::Assets));
     assert_eq!(EditPane::parse("unknown"), None);
 }
 
@@ -777,6 +786,8 @@ fn element_color_token_slot_uses_detach_picker_input() {
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
@@ -1033,6 +1044,8 @@ fn motion_input_specs_include_timing_and_selected_keyframe_fields() {
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
@@ -1297,6 +1310,8 @@ fn width_height_mode_switch_handles_content_fill_and_fixed() {
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
@@ -1398,6 +1413,8 @@ fn animation_trigger_sources_collect_target_ids_for_events() {
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),

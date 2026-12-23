@@ -1,0 +1,58 @@
+(app ComponentShowcase
+  (assets
+    (image :hero "assets/hero.png"))
+
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :field :light "#F1F5F9" :dark "#334155")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :muted :light "#64748B" :dark "#94A3B8")
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :sep :light "#E2E8F0" :dark "#334155")
+    (space :xs 6)
+    (space :sm 10)
+    (space :md 16)
+    (space :lg 24)
+    (radius :md 12)
+    (radius :sm 8))
+
+  (screen Home
+    (state notifications :bool true)
+    (state agreed :bool true)
+    (state volume :int 65)
+    (state role :string "Designer")
+    (state release-date :string "2026-12-23")
+    (state bio :string "Building multi-platform interfaces with Refinel.")
+    (state password :string "refinel-secret")
+    (state status-text :string "Ready")
+
+    (action mark-updated []
+      (set! status-text "Updated"))
+
+    (view
+      (vstack :id "root" :gap :space/md :padding :space/lg :bg :color/bg :width 440
+        (image :id "hero_banner" :src :asset/hero :alt "Hero cover" :fit :cover :width 392 :height 140 :radius :radius/md)
+
+        (hstack :id "header_row" :gap :space/sm :width 392
+          (text :id "heading" :value "Profile Settings" :size 20 :weight :bold :color :color/text)
+          (spinner :id "sync_spinner" :size 18 :color :color/accent))
+
+        (divider :id "top_divider" :orientation :horizontal :thickness 1 :color :color/sep)
+
+        (vstack :id "form_card" :gap :space/md :padding :space/md :bg :color/surface :radius :radius/md :width 392
+          (toggle :id "notify_toggle" :label "Notifications" :bind notifications :accent :color/accent :color :color/text :width 360 :on-change (call mark-updated))
+          (checkbox :id "terms_checkbox" :label "Subscribe to updates" :bind agreed :accent :color/accent :color :color/text :on-change (call mark-updated))
+
+          (vstack :id "volume_group" :gap :space/xs :width 360
+            (text :id "volume_label" :value (str "Volume " volume "%") :size 13 :weight :medium :color :color/muted)
+            (slider :id "volume_slider" :bind volume :min 0 :max 100 :step 5 :accent :color/accent :width 360 :on-change (call mark-updated)))
+
+          (hstack :id "pickers_row" :gap :space/sm :width 360
+            (select :id "role_select" :bind role :options ["Designer" "Engineer" "Product Manager"] :placeholder "Role" :bg :color/field :color :color/text :accent :color/accent :radius :radius/sm :width 175 :on-change (call mark-updated))
+            (date-picker :id "date_input" :bind release-date :min "2026-01-01" :max "2027-12-31" :placeholder "Date" :bg :color/field :color :color/text :accent :color/accent :radius :radius/sm :width 175 :on-change (call mark-updated)))
+
+          (divider :id "mid_divider" :orientation :horizontal :thickness 1 :color :color/sep)
+
+          (text-area :id "bio_field" :bind bio :placeholder "Write a short bio" :rows 3 :bg :color/field :color :color/text :radius :radius/sm :width 360)
+          (password-field :id "password_input" :bind password :placeholder "Password" :bg :color/field :color :color/text :radius :radius/sm :width 360 :on-submit (call mark-updated)))))))

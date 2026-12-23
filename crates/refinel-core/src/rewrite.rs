@@ -4,14 +4,14 @@ use crate::ast::{
 };
 use crate::components::{ResolvedApp, normalize_import_path};
 use crate::document::{
-    ActionSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec, NodeStateSpec, PropValueSpec, RecordSpec,
-    ScreenSpec, StateSpec, StyleSpec, TickSpec,
+    ActionSpec, AssetSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec, NodeStateSpec, PropValueSpec,
+    RecordSpec, ScreenSpec, StateSpec, StyleSpec, TickSpec,
 };
 use crate::printer::{
-    render_action, render_capabilities, render_color_token, render_enum, render_expr,
-    render_function, render_node, render_node_state, render_number_token, render_prop_value,
-    render_record, render_screen, render_state, render_style, render_styles_section, render_tick,
-    render_tokens_section,
+    render_action, render_asset, render_assets_section, render_capabilities, render_color_token,
+    render_enum, render_expr, render_function, render_node, render_node_state, render_number_token,
+    render_prop_value, render_record, render_screen, render_state, render_style,
+    render_styles_section, render_tick, render_tokens_section,
 };
 use crate::sexpr::{SExpr, SExprKind, escape_string, format_number, parse_sexpr};
 use crate::span::Span;
@@ -83,6 +83,11 @@ pub enum RewriteOp {
         prop: String,
         icon_ref: String,
     },
+    SetNodePropAsset {
+        node_id: String,
+        prop: String,
+        asset_ref: String,
+    },
     SetStylePropLiteral {
         style_name: String,
         prop: String,
@@ -123,6 +128,12 @@ pub enum RewriteOp {
         state_name: String,
         prop: String,
         icon_ref: String,
+    },
+    SetNodeStatePropAsset {
+        node_id: String,
+        state_name: String,
+        prop: String,
+        asset_ref: String,
     },
     SetNodeStatePropValue {
         node_id: String,
@@ -226,6 +237,13 @@ pub enum RewriteOp {
         style: StyleSpec,
     },
     RemoveStyle {
+        name: String,
+    },
+    UpsertAsset {
+        name: String,
+        path: String,
+    },
+    RemoveAsset {
         name: String,
     },
     UpsertRecord {
@@ -405,6 +423,32 @@ pub fn apply_rewrite_with_app(
                 ));
             }
             let normalized_ref = normalize_icon_ref(icon_ref)?;
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            ensure_not_imported_internal(source, node, node_id)?;
+
+            if let Some(entry) = editable_node_prop(node, prop_name) {
+                Ok(replace_span(source, entry.value_span, &normalized_ref))
+            } else {
+                Ok(insert_at(
+                    source,
+                    node.props_insert_offset,
+                    &format!(" :{prop_name} {normalized_ref}"),
+                ))
+            }
+        }
+        RewriteOp::SetNodePropAsset {
+            node_id,
+            prop,
+            asset_ref,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            if prop_name == "id" {
+                return Err(RewriteError::InvalidOp(
+                    ":id cannot reference an asset".to_string(),
+                ));
+            }
+            let normalized_ref = normalize_asset_ref(asset_ref)?;
             let node = find_node(app, node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             ensure_not_imported_internal(source, node, node_id)?;
@@ -608,6 +652,38 @@ pub fn apply_rewrite_with_app(
             }
             let clean_state = normalize_state_override_name(state_name);
             let normalized_ref = normalize_icon_ref(icon_ref)?;
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            ensure_not_imported_internal(source, node, node_id)?;
+            let state = node.find_state(clean_state).ok_or_else(|| {
+                RewriteError::InvalidOp(format!(
+                    "state ':{clean_state}' not found on node '{node_id}'"
+                ))
+            })?;
+            if let Some(entry) = state.prop(prop_name) {
+                Ok(replace_span(source, entry.value_span, &normalized_ref))
+            } else {
+                Ok(insert_at(
+                    source,
+                    state.props_insert_offset,
+                    &format!(" :{prop_name} {normalized_ref}"),
+                ))
+            }
+        }
+        RewriteOp::SetNodeStatePropAsset {
+            node_id,
+            state_name,
+            prop,
+            asset_ref,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            if matches!(prop_name, "id" | "bind") {
+                return Err(RewriteError::InvalidOp(format!(
+                    ":{prop_name} cannot be overridden inside a component state"
+                )));
+            }
+            let clean_state = normalize_state_override_name(state_name);
+            let normalized_ref = normalize_asset_ref(asset_ref)?;
             let node = find_node(app, node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             ensure_not_imported_internal(source, node, node_id)?;
@@ -929,6 +1005,8 @@ pub fn apply_rewrite_with_app(
         }
         RewriteOp::UpsertStyle { style } => apply_upsert_style(source, app, style),
         RewriteOp::RemoveStyle { name } => apply_remove_style(source, app, name),
+        RewriteOp::UpsertAsset { name, path } => apply_upsert_asset(source, app, name, path),
+        RewriteOp::RemoveAsset { name } => apply_remove_asset(source, app, name),
         RewriteOp::UpsertRecord { record } => apply_upsert_record(source, app, record),
         RewriteOp::RemoveRecord { name } => apply_remove_record(source, app, name),
         RewriteOp::UpsertEnum { enumeration } => apply_upsert_enum(source, app, enumeration),
@@ -1058,6 +1136,29 @@ pub fn apply_rewrite_to_project(
                 ));
             }
             let normalized_ref = normalize_icon_ref(icon_ref)?;
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            if let Some(entry) = editable_node_prop(node, prop_name) {
+                patcher.replace_span(entry.value_span, &normalized_ref)?;
+            } else {
+                patcher.insert_at(
+                    node.props_insert_offset,
+                    &format!(" :{prop_name} {normalized_ref}"),
+                )?;
+            }
+        }
+        RewriteOp::SetNodePropAsset {
+            node_id,
+            prop,
+            asset_ref,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            if prop_name == "id" {
+                return Err(RewriteError::InvalidOp(
+                    ":id cannot reference an asset".to_string(),
+                ));
+            }
+            let normalized_ref = normalize_asset_ref(asset_ref)?;
             let node = find_node(app, node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             if let Some(entry) = editable_node_prop(node, prop_name) {
@@ -1250,6 +1351,36 @@ pub fn apply_rewrite_to_project(
             }
             let clean_state = normalize_state_override_name(state_name);
             let normalized_ref = normalize_icon_ref(icon_ref)?;
+            let node = find_node(app, node_id)
+                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let state = node.find_state(clean_state).ok_or_else(|| {
+                RewriteError::InvalidOp(format!(
+                    "state ':{clean_state}' not found on node '{node_id}'"
+                ))
+            })?;
+            if let Some(entry) = state.prop(prop_name) {
+                patcher.replace_span(entry.value_span, &normalized_ref)?;
+            } else {
+                patcher.insert_at(
+                    state.props_insert_offset,
+                    &format!(" :{prop_name} {normalized_ref}"),
+                )?;
+            }
+        }
+        RewriteOp::SetNodeStatePropAsset {
+            node_id,
+            state_name,
+            prop,
+            asset_ref,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            if matches!(prop_name, "id" | "bind") {
+                return Err(RewriteError::InvalidOp(format!(
+                    ":{prop_name} cannot be overridden inside a component state"
+                )));
+            }
+            let clean_state = normalize_state_override_name(state_name);
+            let normalized_ref = normalize_asset_ref(asset_ref)?;
             let node = find_node(app, node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             let state = node.find_state(clean_state).ok_or_else(|| {
@@ -2156,6 +2287,30 @@ fn normalize_icon_ref(raw: &str) -> Result<String, RewriteError> {
     }
 }
 
+fn normalize_asset_ref(raw: &str) -> Result<String, RewriteError> {
+    let trimmed = raw.trim();
+    let without_colon = trimmed.trim_start_matches(':');
+    if let Some((prefix, name)) = without_colon.split_once('/') {
+        if prefix != "asset" || name.is_empty() {
+            return Err(RewriteError::InvalidOp(format!(
+                "asset_ref '{raw}' must have form :asset/<name>"
+            )));
+        }
+        Ok(format!(":asset/{name}"))
+    } else if !without_colon.is_empty() {
+        Ok(format!(":asset/{without_colon}"))
+    } else {
+        Err(RewriteError::InvalidOp(
+            "asset_ref cannot be empty".to_string(),
+        ))
+    }
+}
+
+fn normalize_asset_name(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_start_matches(':');
+    trimmed.strip_prefix("asset/").unwrap_or(trimmed)
+}
+
 fn is_full_app_sexpr(trimmed: &str) -> bool {
     if let Some(rest) = trimmed.strip_prefix("(app") {
         rest.chars().next().is_some_and(char::is_whitespace)
@@ -2570,6 +2725,47 @@ fn apply_remove_style(source: &str, app: &App, name: &str) -> Result<String, Rew
         .find(|style| style.name == clean)
         .ok_or_else(|| RewriteError::TokenNotFound(format!(":style/{clean}")))?;
     Ok(remove_prop_span_cleanly(source, style.span))
+}
+
+fn apply_upsert_asset(
+    source: &str,
+    app: &App,
+    name: &str,
+    path: &str,
+) -> Result<String, RewriteError> {
+    let clean = normalize_asset_name(name).to_string();
+    let spec = AssetSpec {
+        name: clean.clone(),
+        path: path.to_string(),
+    };
+    let rendered = render_asset(&spec).map_err(invalid_op)?;
+    if let Some(existing) = app.assets.iter().find(|item| item.name == clean) {
+        return Ok(replace_existing_form(source, existing.span, &rendered));
+    }
+    let root = parse_root(source)?;
+    if let Some(section_span) = find_root_section_span(&root, "assets") {
+        let spans: Vec<Span> = app.assets.iter().map(|asset| asset.span).collect();
+        let indent = child_indent_for(source, section_span, &spans);
+        let close = section_span
+            .end
+            .checked_sub(1)
+            .ok_or_else(|| invalid_op("invalid assets section span"))?;
+        return Ok(insert_form_into_container(
+            source, close, &indent, &rendered,
+        ));
+    }
+    let section = render_assets_section(std::slice::from_ref(&spec)).map_err(invalid_op)?;
+    append_app_form(source, app, &section)
+}
+
+fn apply_remove_asset(source: &str, app: &App, name: &str) -> Result<String, RewriteError> {
+    let clean = normalize_asset_name(name);
+    let asset = app
+        .assets
+        .iter()
+        .find(|asset| asset.name == clean)
+        .ok_or_else(|| RewriteError::TokenNotFound(format!(":asset/{clean}")))?;
+    Ok(remove_prop_span_cleanly(source, asset.span))
 }
 
 fn apply_upsert_record(

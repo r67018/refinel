@@ -425,6 +425,25 @@ fn emit_node_css(
                 }
             }
         }
+        ViewKind::TextArea | ViewKind::PasswordField | ViewKind::Image | ViewKind::Toggle
+        | ViewKind::Checkbox | ViewKind::Slider | ViewKind::Select | ViewKind::DatePicker
+        | ViewKind::Spinner | ViewKind::Divider => {
+            if let Some(c) = node.prop("color") {
+                decls.push(format!("color: {};", emit_css_color(app, &c.value)?));
+            }
+            if let Some(bg) = node.prop("bg") {
+                decls.push(format!(
+                    "background-color: {};",
+                    emit_css_color(app, &bg.value)?
+                ));
+            }
+            if let Some(rad) = resolve_css_dimension(app, node.prop("radius"))? {
+                decls.push(format!("border-radius: {rad};"));
+            }
+            if let Some(margin) = resolve_css_dimension(app, node.prop("margin"))? {
+                decls.push(format!("margin: {margin};"));
+            }
+        }
         ViewKind::If | ViewKind::For => {}
     }
 
@@ -1871,6 +1890,132 @@ fn emit_gtk_widget(
             });
             var
         }
+        ViewKind::TextArea => {
+            let var = ctx.next_var("text_view", node_id);
+            let _ = writeln!(out, "    let {var} = gtk4::TextView::new();");
+            let _ = writeln!(out, "    {var}.set_wrap_mode(gtk4::WrapMode::WordChar);");
+            let _ = writeln!(out, "    {var}.set_widget_name({});", rust_string_literal(node_id));
+            let _ = writeln!(out, "    {var}.add_css_class({});", rust_string_literal(&css_class));
+            emit_gtk_size_request(out, ctx.app, node, &var)?;
+            var
+        }
+        ViewKind::PasswordField => {
+            let var = ctx.next_var("password", node_id);
+            let _ = writeln!(out, "    let {var} = gtk4::PasswordEntry::new();");
+            let _ = writeln!(out, "    {var}.set_show_peek_icon(true);");
+            let _ = writeln!(out, "    {var}.set_widget_name({});", rust_string_literal(node_id));
+            let _ = writeln!(out, "    {var}.add_css_class({});", rust_string_literal(&css_class));
+            emit_gtk_size_request(out, ctx.app, node, &var)?;
+            var
+        }
+        ViewKind::Image => {
+            let var = ctx.next_var("picture", node_id);
+            let src = match node.prop("src").map(|p| &p.value) {
+                Some(PropValue::AssetRef { name, .. }) => ctx
+                    .app
+                    .find_asset(name)
+                    .map(|a| a.path.clone())
+                    .unwrap_or_default(),
+                Some(PropValue::Literal(LiteralValue::Str(s))) => s.clone(),
+                _ => String::new(),
+            };
+            let _ = writeln!(
+                out,
+                "    let {var} = gtk4::Picture::for_filename({});",
+                rust_string_literal(&src)
+            );
+            let fit = match prop_keyword(node, "fit") {
+                Some("contain") => "gtk4::ContentFit::Contain",
+                Some("fill") => "gtk4::ContentFit::Fill",
+                _ => "gtk4::ContentFit::Cover",
+            };
+            let _ = writeln!(out, "    {var}.set_content_fit({fit});");
+            let _ = writeln!(out, "    {var}.set_widget_name({});", rust_string_literal(node_id));
+            let _ = writeln!(out, "    {var}.add_css_class({});", rust_string_literal(&css_class));
+            emit_gtk_size_request(out, ctx.app, node, &var)?;
+            var
+        }
+        ViewKind::Toggle => {
+            let var = ctx.next_var("switch", node_id);
+            let _ = writeln!(out, "    let {var} = gtk4::Switch::new();");
+            let _ = writeln!(out, "    {var}.set_widget_name({});", rust_string_literal(node_id));
+            let _ = writeln!(out, "    {var}.add_css_class({});", rust_string_literal(&css_class));
+            var
+        }
+        ViewKind::Checkbox => {
+            let var = ctx.next_var("check", node_id);
+            let lbl = match node.prop("label").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Str(s))) => s.as_str(),
+                _ => "",
+            };
+            let _ = writeln!(
+                out,
+                "    let {var} = gtk4::CheckButton::with_label({});",
+                rust_string_literal(lbl)
+            );
+            let _ = writeln!(out, "    {var}.set_widget_name({});", rust_string_literal(node_id));
+            let _ = writeln!(out, "    {var}.add_css_class({});", rust_string_literal(&css_class));
+            var
+        }
+        ViewKind::Slider => {
+            let var = ctx.next_var("scale", node_id);
+            let min = match node.prop("min").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => *i as f64,
+                Some(PropValue::Literal(LiteralValue::Float(f))) => *f,
+                _ => 0.0,
+            };
+            let max = match node.prop("max").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => *i as f64,
+                Some(PropValue::Literal(LiteralValue::Float(f))) => *f,
+                _ => 100.0,
+            };
+            let step = match node.prop("step").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => *i as f64,
+                Some(PropValue::Literal(LiteralValue::Float(f))) => *f,
+                _ => 1.0,
+            };
+            let _ = writeln!(
+                out,
+                "    let {var} = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, {min:?}, {max:?}, {step:?});"
+            );
+            let _ = writeln!(out, "    {var}.set_widget_name({});", rust_string_literal(node_id));
+            let _ = writeln!(out, "    {var}.add_css_class({});", rust_string_literal(&css_class));
+            var
+        }
+        ViewKind::Select => {
+            let var = ctx.next_var("dropdown", node_id);
+            let _ = writeln!(out, "    let {var} = gtk4::DropDown::from_strings(&[]);");
+            let _ = writeln!(out, "    {var}.set_widget_name({});", rust_string_literal(node_id));
+            let _ = writeln!(out, "    {var}.add_css_class({});", rust_string_literal(&css_class));
+            var
+        }
+        ViewKind::DatePicker => {
+            let var = ctx.next_var("calendar", node_id);
+            let _ = writeln!(out, "    let {var} = gtk4::Calendar::new();");
+            let _ = writeln!(out, "    {var}.set_widget_name({});", rust_string_literal(node_id));
+            let _ = writeln!(out, "    {var}.add_css_class({});", rust_string_literal(&css_class));
+            var
+        }
+        ViewKind::Spinner => {
+            let var = ctx.next_var("spinner", node_id);
+            let _ = writeln!(out, "    let {var} = gtk4::Spinner::new();");
+            let _ = writeln!(out, "    {var}.start();");
+            let _ = writeln!(out, "    {var}.set_widget_name({});", rust_string_literal(node_id));
+            let _ = writeln!(out, "    {var}.add_css_class({});", rust_string_literal(&css_class));
+            var
+        }
+        ViewKind::Divider => {
+            let var = ctx.next_var("separator", node_id);
+            let orient = if prop_keyword(node, "orientation") == Some("vertical") {
+                "gtk4::Orientation::Vertical"
+            } else {
+                "gtk4::Orientation::Horizontal"
+            };
+            let _ = writeln!(out, "    let {var} = gtk4::Separator::new({orient});");
+            let _ = writeln!(out, "    {var}.set_widget_name({});", rust_string_literal(node_id));
+            let _ = writeln!(out, "    {var}.add_css_class({});", rust_string_literal(&css_class));
+            var
+        }
         ViewKind::If => {
             let var = ctx.next_var("stack", node_id);
             let cond = node.condition.as_ref().ok_or_else(|| {
@@ -2765,6 +2910,28 @@ fn emit_gtk_dynamic_widget(
                 let _ = writeln!(out, "{pad}    }});");
                 let _ = writeln!(out, "{pad}}}");
             }
+            var
+        }
+        ViewKind::TextArea | ViewKind::PasswordField | ViewKind::Image | ViewKind::Toggle
+        | ViewKind::Checkbox | ViewKind::Slider | ViewKind::Select | ViewKind::DatePicker
+        | ViewKind::Spinner | ViewKind::Divider => {
+            let var = ctx.next_var("widget", node_id);
+            let ctor = match node.kind {
+                ViewKind::TextArea => "gtk4::TextView::new()",
+                ViewKind::PasswordField => "gtk4::PasswordEntry::new()",
+                ViewKind::Image => "gtk4::Picture::new()",
+                ViewKind::Toggle => "gtk4::Switch::new()",
+                ViewKind::Checkbox => "gtk4::CheckButton::new()",
+                ViewKind::Slider => "gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 100.0, 1.0)",
+                ViewKind::Select => "gtk4::DropDown::from_strings(&[])",
+                ViewKind::DatePicker => "gtk4::Calendar::new()",
+                ViewKind::Spinner => "gtk4::Spinner::new()",
+                ViewKind::Divider => "gtk4::Separator::new(gtk4::Orientation::Horizontal)",
+                _ => "gtk4::Box::new(gtk4::Orientation::Vertical, 0)",
+            };
+            let _ = writeln!(out, "{pad}let {var} = {ctor};");
+            let _ = writeln!(out, "{pad}{var}.set_widget_name({dyn_name});");
+            let _ = writeln!(out, "{pad}{var}.add_css_class({});", rust_string_literal(&css_class));
             var
         }
         ViewKind::If => {

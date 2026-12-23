@@ -386,6 +386,10 @@ sealed interface ResolvedPropValue {
     data class Str(val value: String) : ResolvedPropValue
 
     @Serializable
+    @SerialName("string_list")
+    data class StringList(val values: List<String>) : ResolvedPropValue
+
+    @Serializable
     @SerialName("number")
     data class Number(val value: Double) : ResolvedPropValue
 
@@ -408,6 +412,10 @@ sealed interface ResolvedPropValue {
     @Serializable
     @SerialName("icon")
     data class Icon(val name: String) : ResolvedPropValue
+
+    @Serializable
+    @SerialName("asset")
+    data class Asset(val name: String, val path: String) : ResolvedPropValue
 
     @Serializable
     @SerialName("action")

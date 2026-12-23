@@ -1,7 +1,7 @@
 use crate::ast::{
-    App, BinaryOp, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue, Screen, Stmt,
-    StyleDef, TextWrap, TickMode, TokenCategory, Tokens, UnaryOp, ValueType, ViewKind, ViewNode,
-    is_builtin_pure_fn,
+    App, AssetDecl, BinaryOp, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue, Screen,
+    Stmt, StyleDef, TextWrap, TickMode, TokenCategory, Tokens, UnaryOp, ValueType, ViewKind,
+    ViewNode, is_builtin_pure_fn,
 };
 use crate::sexpr::{escape_string, format_number};
 use serde::{Deserialize, Serialize};
@@ -354,6 +354,18 @@ pub struct NumberTokenSnapshot {
     pub value: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetSnapshot {
+    pub name: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    #[serde(default)]
+    pub exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokensSnapshot {
     pub colors: Vec<ColorTokenSnapshot>,
@@ -361,6 +373,10 @@ pub struct TokensSnapshot {
     pub radii: Vec<NumberTokenSnapshot>,
     #[serde(default)]
     pub styles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<AssetSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
     #[serde(default)]
     pub usage_counts: BTreeMap<String, usize>,
 }
@@ -394,13 +410,34 @@ impl TokensSnapshot {
                 })
                 .collect(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: BTreeMap::new(),
         }
     }
 
     pub fn from_tokens_for_view(tokens: &Tokens, styles: &[StyleDef], root: &ViewNode) -> Self {
+        Self::from_app_for_view(tokens, styles, &[], root)
+    }
+
+    pub fn from_app_for_view(
+        tokens: &Tokens,
+        styles: &[StyleDef],
+        assets: &[AssetDecl],
+        root: &ViewNode,
+    ) -> Self {
         let mut snap = Self::from_tokens(tokens);
         snap.styles = styles.iter().map(|style| style.name.clone()).collect();
+        snap.assets = assets
+            .iter()
+            .map(|asset| AssetSnapshot {
+                name: asset.name.clone(),
+                path: asset.path.clone(),
+                resolved_path: None,
+                exists: false,
+                size_bytes: None,
+            })
+            .collect();
         snap.usage_counts = compute_token_usage_counts(root);
         snap
     }
@@ -414,22 +451,34 @@ pub fn compute_token_usage_counts(root: &ViewNode) -> BTreeMap<String, usize> {
 
 fn collect_token_usage_counts(node: &ViewNode, counts: &mut BTreeMap<String, usize>) {
     for prop in &node.props {
-        if let PropValue::TokenRef {
-            category, name, ..
-        } = &prop.value
-        {
-            let key = format!(":{}/{}", category.as_str(), name);
-            *counts.entry(key).or_insert(0) += 1;
+        match &prop.value {
+            PropValue::TokenRef {
+                category, name, ..
+            } => {
+                let key = format!(":{}/{}", category.as_str(), name);
+                *counts.entry(key).or_insert(0) += 1;
+            }
+            PropValue::AssetRef { name, .. } => {
+                let key = format!(":asset/{name}");
+                *counts.entry(key).or_insert(0) += 1;
+            }
+            _ => {}
         }
     }
     for state in &node.states {
         for prop in &state.props {
-            if let PropValue::TokenRef {
-                category, name, ..
-            } = &prop.value
-            {
-                let key = format!(":{}/{}", category.as_str(), name);
-                *counts.entry(key).or_insert(0) += 1;
+            match &prop.value {
+                PropValue::TokenRef {
+                    category, name, ..
+                } => {
+                    let key = format!(":{}/{}", category.as_str(), name);
+                    *counts.entry(key).or_insert(0) += 1;
+                }
+                PropValue::AssetRef { name, .. } => {
+                    let key = format!(":asset/{name}");
+                    *counts.entry(key).or_insert(0) += 1;
+                }
+                _ => {}
             }
         }
     }
@@ -442,12 +491,14 @@ fn collect_token_usage_counts(node: &ViewNode, counts: &mut BTreeMap<String, usi
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResolvedPropValue {
     String { value: String },
+    StringList { values: Vec<String> },
     Number { value: f64 },
     Percent { value: f64 },
     Bool { value: bool },
     Color { light: String, dark: String },
     Keyword { value: String },
     Icon { name: String },
+    Asset { name: String, path: String },
     Action {
         name: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -856,7 +907,12 @@ impl Runtime {
             .ok_or_else(|| RuntimeError::ScreenNotFound("<default>".to_string()))?;
         let active_screen = screen.name.clone();
         let state = init_screen_state(&app, screen)?;
-        let tokens = TokensSnapshot::from_tokens_for_view(&app.tokens, &app.styles, &screen.view);
+        let tokens = TokensSnapshot::from_app_for_view(
+            &app.tokens,
+            &app.styles,
+            &app.assets,
+            &screen.view,
+        );
         let tree = render_view(&app, screen, &state)?;
         let tick_states = vec![TickRuntimeState::default(); screen.ticks.len()];
 
@@ -960,8 +1016,12 @@ impl Runtime {
             new_state.insert(decl.name.clone(), val);
         }
 
-        let new_tokens =
-            TokensSnapshot::from_tokens_for_view(&new_app.tokens, &new_app.styles, &screen.view);
+        let new_tokens = TokensSnapshot::from_app_for_view(
+            &new_app.tokens,
+            &new_app.styles,
+            &new_app.assets,
+            &screen.view,
+        );
         let new_tree = render_view(&new_app, screen, &new_state)?;
 
         let state_changes = diff_state(&self.state, &new_state);
@@ -1786,7 +1846,10 @@ fn resolve_prop(
     env: &BTreeMap<String, RuntimeValue>,
     state: &BTreeMap<String, RuntimeValue>,
 ) -> Result<ResolvedProp, RuntimeError> {
-    let is_color_prop = matches!(prop.name.as_str(), "bg" | "color" | "border-color");
+    let is_color_prop = matches!(
+        prop.name.as_str(),
+        "bg" | "color" | "border-color" | "accent"
+    );
 
     let (value, provenance) = match &prop.value {
         PropValue::Literal(lit) => {
@@ -1859,6 +1922,22 @@ fn resolve_prop(
                 source: raw.clone(),
             },
         ),
+        PropValue::AssetRef { name, raw } => {
+            let asset = app
+                .find_asset(name)
+                .ok_or_else(|| RuntimeError::UnknownToken(raw.clone()))?;
+            (
+                ResolvedPropValue::Asset {
+                    name: asset.name.clone(),
+                    path: asset.path.clone(),
+                },
+                PropProvenance::Token {
+                    token_ref: raw.clone(),
+                    category: "asset".to_string(),
+                    token_name: name.clone(),
+                },
+            )
+        }
         PropValue::ActionCall { name, args } => {
             let mut resolved_args = Vec::with_capacity(args.len());
             for arg in args {
@@ -1882,15 +1961,18 @@ fn resolve_prop(
             let current = state
                 .get(name)
                 .ok_or_else(|| RuntimeError::UnknownState(name.clone()))?;
-            let value = current
-                .as_str()
-                .ok_or_else(|| {
-                    RuntimeError::TypeError(format!(
-                        "state '{name}' bound to :bind must be :string, got {}",
-                        current.type_label()
-                    ))
-                })?
-                .to_string();
+            let value = match current {
+                RuntimeValue::Str(s) => s.clone(),
+                RuntimeValue::Bool(b) => b.to_string(),
+                RuntimeValue::Int(i) => i.to_string(),
+                RuntimeValue::Float(f) => format_number(*f),
+                other => {
+                    return Err(RuntimeError::TypeError(format!(
+                        "state '{name}' bound to :bind must be :string, :bool, :int, or :float, got {}",
+                        other.type_label()
+                    )));
+                }
+            };
             (
                 ResolvedPropValue::StateBind {
                     state_name: name.clone(),
@@ -1909,6 +1991,16 @@ fn resolve_prop(
                     dark: s,
                 },
                 RuntimeValue::Str(s) => ResolvedPropValue::String { value: s },
+                RuntimeValue::List(items)
+                    if prop.name == "options"
+                        || items.iter().all(|v| matches!(v, RuntimeValue::Str(_))) =>
+                {
+                    let values = items
+                        .into_iter()
+                        .map(|v| v.to_display_string())
+                        .collect();
+                    ResolvedPropValue::StringList { values }
+                }
                 RuntimeValue::Int(i) => ResolvedPropValue::Number { value: i as f64 },
                 RuntimeValue::Float(f) => ResolvedPropValue::Number { value: f },
                 RuntimeValue::Bool(b) => ResolvedPropValue::Bool { value: b },

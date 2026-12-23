@@ -118,8 +118,30 @@ fn rendered_prop_string(rendered: Option<&RenderNode>, prop_name: &str) -> Optio
     let prop = node.props.iter().find(|p| p.name == prop_name)?;
     match &prop.value {
         ResolvedPropValue::String { value } => Some(value.clone()),
+        ResolvedPropValue::Asset { path, .. } => Some(path.clone()),
         ResolvedPropValue::StateBind { value, .. } => Some(value.clone()),
+        ResolvedPropValue::Number { value } => Some(format_number(*value)),
         _ => None,
+    }
+}
+
+fn rendered_prop_string_list(rendered: Option<&RenderNode>, prop_name: &str) -> Vec<String> {
+    let Some(node) = rendered else {
+        return Vec::new();
+    };
+    match node.props.iter().find(|p| p.name == prop_name).map(|p| &p.value) {
+        Some(ResolvedPropValue::StringList { values }) => values.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn resolve_static_image_src(node: &ViewNode, rendered: Option<&RenderNode>) -> String {
+    if let Some(val) = rendered_prop_string(rendered, "src") {
+        return val;
+    }
+    match node.prop("src").map(|p| &p.value) {
+        Some(PropValue::Literal(LiteralValue::Str(s))) => s.clone(),
+        _ => String::new(),
     }
 }
 
@@ -376,11 +398,226 @@ fn emit_html_node(
                 })
                 .unwrap_or_default();
             let initial_value = rendered_prop_string(rendered, "bind").unwrap_or_default();
+            let disabled_attr = if matches!(
+                node.prop("disabled").map(|p| &p.value),
+                Some(PropValue::Literal(LiteralValue::Bool(true)))
+            ) {
+                " disabled"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
-                "{pad}<input class=\"refinel-text-field{root_cls}{anim_cls}{node_cls}\" type=\"text\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs} placeholder=\"{}\" value=\"{}\">",
+                "{pad}<input class=\"refinel-text-field{root_cls}{anim_cls}{node_cls}\" type=\"text\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs} placeholder=\"{}\" value=\"{}\"{disabled_attr}>",
                 html_escape(&placeholder),
                 html_escape(&initial_value)
+            );
+        }
+        ViewKind::TextArea => {
+            let placeholder = rendered_prop_string(rendered, "placeholder")
+                .or_else(|| match node.prop("placeholder").map(|p| &p.value) {
+                    Some(PropValue::Literal(LiteralValue::Str(s))) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let initial_value = rendered_prop_string(rendered, "bind").unwrap_or_default();
+            let rows = match node.prop("rows").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => *i,
+                _ => 4,
+            };
+            let disabled_attr = if matches!(
+                node.prop("disabled").map(|p| &p.value),
+                Some(PropValue::Literal(LiteralValue::Bool(true)))
+            ) {
+                " disabled"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "{pad}<textarea class=\"refinel-text-area{root_cls}{anim_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs} rows=\"{rows}\" placeholder=\"{}\"{disabled_attr}>{}</textarea>",
+                html_escape(&placeholder),
+                html_escape(&initial_value)
+            );
+        }
+        ViewKind::PasswordField => {
+            let placeholder = rendered_prop_string(rendered, "placeholder")
+                .or_else(|| match node.prop("placeholder").map(|p| &p.value) {
+                    Some(PropValue::Literal(LiteralValue::Str(s))) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let initial_value = rendered_prop_string(rendered, "bind").unwrap_or_default();
+            let disabled_attr = if matches!(
+                node.prop("disabled").map(|p| &p.value),
+                Some(PropValue::Literal(LiteralValue::Bool(true)))
+            ) {
+                " disabled"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "{pad}<input class=\"refinel-password-field{root_cls}{anim_cls}{node_cls}\" type=\"password\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs} placeholder=\"{}\" value=\"{}\"{disabled_attr}>",
+                html_escape(&placeholder),
+                html_escape(&initial_value)
+            );
+        }
+        ViewKind::Image => {
+            let src = resolve_static_image_src(node, rendered);
+            let alt = rendered_prop_string(rendered, "alt")
+                .or_else(|| match node.prop("alt").map(|p| &p.value) {
+                    Some(PropValue::Literal(LiteralValue::Str(s))) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "{pad}<img class=\"refinel-image{root_cls}{anim_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs} src=\"{}\" alt=\"{}\">",
+                html_escape(&src),
+                html_escape(&alt)
+            );
+        }
+        ViewKind::Toggle => {
+            let label = rendered_prop_string(rendered, "label")
+                .or_else(|| match node.prop("label").map(|p| &p.value) {
+                    Some(PropValue::Literal(LiteralValue::Str(s))) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let checked = rendered_prop_string(rendered, "bind").as_deref() == Some("true");
+            let checked_attr = if checked { " checked" } else { "" };
+            let disabled_attr = if matches!(
+                node.prop("disabled").map(|p| &p.value),
+                Some(PropValue::Literal(LiteralValue::Bool(true)))
+            ) {
+                " disabled"
+            } else {
+                ""
+            };
+            let label_html = if label.is_empty() {
+                String::new()
+            } else {
+                format!("<span class=\"refinel-control-label\">{}</span>", html_escape(&label))
+            };
+            let _ = writeln!(
+                out,
+                "{pad}<label class=\"refinel-toggle{root_cls}{anim_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs}>{label_html}<input type=\"checkbox\" role=\"switch\" class=\"refinel-toggle-input\"{checked_attr}{disabled_attr}><span class=\"refinel-toggle-track\"><span class=\"refinel-toggle-thumb\"></span></span></label>"
+            );
+        }
+        ViewKind::Checkbox => {
+            let label = rendered_prop_string(rendered, "label")
+                .or_else(|| match node.prop("label").map(|p| &p.value) {
+                    Some(PropValue::Literal(LiteralValue::Str(s))) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let checked = rendered_prop_string(rendered, "bind").as_deref() == Some("true");
+            let checked_attr = if checked { " checked" } else { "" };
+            let disabled_attr = if matches!(
+                node.prop("disabled").map(|p| &p.value),
+                Some(PropValue::Literal(LiteralValue::Bool(true)))
+            ) {
+                " disabled"
+            } else {
+                ""
+            };
+            let label_html = if label.is_empty() {
+                String::new()
+            } else {
+                format!("<span class=\"refinel-control-label\">{}</span>", html_escape(&label))
+            };
+            let _ = writeln!(
+                out,
+                "{pad}<label class=\"refinel-checkbox{root_cls}{anim_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs}><input type=\"checkbox\" class=\"refinel-checkbox-input\"{checked_attr}{disabled_attr}>{label_html}</label>"
+            );
+        }
+        ViewKind::Slider => {
+            let min = rendered_prop_string(rendered, "min").unwrap_or_else(|| "0".to_string());
+            let max = rendered_prop_string(rendered, "max").unwrap_or_else(|| "100".to_string());
+            let step = rendered_prop_string(rendered, "step").unwrap_or_else(|| "any".to_string());
+            let value = rendered_prop_string(rendered, "bind").unwrap_or_else(|| min.clone());
+            let disabled_attr = if matches!(
+                node.prop("disabled").map(|p| &p.value),
+                Some(PropValue::Literal(LiteralValue::Bool(true)))
+            ) {
+                " disabled"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "{pad}<input class=\"refinel-slider{root_cls}{anim_cls}{node_cls}\" type=\"range\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs} min=\"{}\" max=\"{}\" step=\"{}\" value=\"{}\"{disabled_attr}>",
+                html_escape(&min),
+                html_escape(&max),
+                html_escape(&step),
+                html_escape(&value)
+            );
+        }
+        ViewKind::Select => {
+            let current = rendered_prop_string(rendered, "bind").unwrap_or_default();
+            let placeholder = rendered_prop_string(rendered, "placeholder");
+            let options = rendered_prop_string_list(rendered, "options");
+            let disabled_attr = if matches!(
+                node.prop("disabled").map(|p| &p.value),
+                Some(PropValue::Literal(LiteralValue::Bool(true)))
+            ) {
+                " disabled"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "{pad}<select class=\"refinel-select{root_cls}{anim_cls}{node_cls}\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs}{disabled_attr}>"
+            );
+            if let Some(ph) = placeholder {
+                let sel = if current.is_empty() { " selected" } else { "" };
+                let _ = writeln!(
+                    out,
+                    "{pad}  <option value=\"\" disabled{sel}>{}</option>",
+                    html_escape(&ph)
+                );
+            }
+            for opt in options {
+                let sel = if opt == current { " selected" } else { "" };
+                let esc = html_escape(&opt);
+                let _ = writeln!(out, "{pad}  <option value=\"{esc}\"{sel}>{esc}</option>");
+            }
+            let _ = writeln!(out, "{pad}</select>");
+        }
+        ViewKind::DatePicker => {
+            let current = rendered_prop_string(rendered, "bind").unwrap_or_default();
+            let min_attr = rendered_prop_string(rendered, "min")
+                .map(|m| format!(" min=\"{}\"", html_escape(&m)))
+                .unwrap_or_default();
+            let max_attr = rendered_prop_string(rendered, "max")
+                .map(|m| format!(" max=\"{}\"", html_escape(&m)))
+                .unwrap_or_default();
+            let disabled_attr = if matches!(
+                node.prop("disabled").map(|p| &p.value),
+                Some(PropValue::Literal(LiteralValue::Bool(true)))
+            ) {
+                " disabled"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "{pad}<input class=\"refinel-date-picker{root_cls}{anim_cls}{node_cls}\" type=\"date\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs} value=\"{}\"{min_attr}{max_attr}{disabled_attr}>",
+                html_escape(&current)
+            );
+        }
+        ViewKind::Spinner => {
+            let _ = writeln!(
+                out,
+                "{pad}<div class=\"refinel-spinner{root_cls}{anim_cls}{node_cls}\" role=\"status\" aria-label=\"Loading\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs}></div>"
+            );
+        }
+        ViewKind::Divider => {
+            let orientation = prop_keyword(node, "orientation").unwrap_or("horizontal");
+            let _ = writeln!(
+                out,
+                "{pad}<div class=\"refinel-divider{root_cls}{anim_cls}{node_cls}\" role=\"separator\" aria-orientation=\"{orientation}\" data-refinel-id=\"{node_id}\"{source_attr}{anim_attrs}></div>"
             );
         }
         ViewKind::If => {
@@ -619,6 +856,21 @@ fn emit_css(app: &App) -> Result<String, CompileError> {
     out.push_str(".refinel-animated[data-refinel-easing=\"ease-in-out\"] { animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }\n");
     out.push_str(".refinel-animated[data-refinel-easing=\"spring\"] { animation-timing-function: cubic-bezier(0.34, 1.56, 0.64, 1); }\n\n");
     out.push_str("[data-refinel-animate-on]:not(.refinel-animate-playing) { animation-name: none !important; }\n\n");
+    out.push_str(".refinel-image { display: block; max-width: 100%; }\n");
+    out.push_str(".refinel-toggle { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; user-select: none; }\n");
+    out.push_str(".refinel-toggle-input { position: absolute; opacity: 0; width: 0; height: 0; }\n");
+    out.push_str(".refinel-toggle-track { position: relative; display: inline-flex; align-items: center; width: 44px; height: 24px; border-radius: 999px; background: rgba(128,128,128,0.28); transition: background 0.18s ease; flex-shrink: 0; }\n");
+    out.push_str(".refinel-toggle-thumb { position: absolute; left: 2px; width: 20px; height: 20px; border-radius: 999px; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.25); transition: transform 0.18s ease; }\n");
+    out.push_str(".refinel-toggle-input:checked + .refinel-toggle-track { background: var(--refinel-accent, #2563EB); }\n");
+    out.push_str(".refinel-toggle-input:checked + .refinel-toggle-track .refinel-toggle-thumb { transform: translateX(20px); }\n");
+    out.push_str(".refinel-checkbox { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }\n");
+    out.push_str(".refinel-checkbox-input { width: 18px; height: 18px; accent-color: var(--refinel-accent, #2563EB); cursor: pointer; }\n");
+    out.push_str(".refinel-slider { width: 100%; accent-color: var(--refinel-accent, #2563EB); cursor: pointer; }\n");
+    out.push_str(".refinel-select, .refinel-date-picker, .refinel-text-area, .refinel-password-field { border: none; outline: none; font: inherit; background: rgba(128,128,128,0.1); border-radius: 8px; width: 100%; max-width: 100%; }\n");
+    out.push_str(".refinel-text-area { resize: vertical; }\n");
+    out.push_str("@keyframes refinel-spin { to { transform: rotate(360deg); } }\n");
+    out.push_str(".refinel-spinner { display: inline-block; border-radius: 50%; border-style: solid; border-color: rgba(128,128,128,0.22); border-top-color: var(--refinel-spinner-color, #2563EB); animation: refinel-spin 0.85s linear infinite; flex-shrink: 0; }\n");
+    out.push_str(".refinel-divider { flex-shrink: 0; }\n\n");
 
     let multi_screen = app.screens.len() > 1;
     for screen in &app.screens {
@@ -904,7 +1156,8 @@ fn emit_css_node(
             emit_css_animation_declarations(out, node);
             out.push_str("}\n");
         }
-        ViewKind::TextField => {
+        ViewKind::TextField | ViewKind::TextArea | ViewKind::PasswordField | ViewKind::Select
+        | ViewKind::DatePicker => {
             let font_family = emit_css_font_family(node);
             let font_size = emit_css_dimension_prop(app, node.prop("size"))?
                 .unwrap_or_else(|| "16px".to_string());
@@ -914,13 +1167,17 @@ fn emit_css_node(
             let padding = emit_css_dimension_prop(app, node.prop("padding"))?
                 .unwrap_or_else(|| "10px 12px".to_string());
             let radius = emit_css_dimension_prop(app, node.prop("radius"))?
-                .unwrap_or_else(|| "0px".to_string());
+                .unwrap_or_else(|| "8px".to_string());
 
             let _ = writeln!(out, "\n{selector} {{");
             let _ = writeln!(out, "  font-family: {font_family};");
             let _ = writeln!(out, "  font-size: {font_size};");
             let _ = writeln!(out, "  font-weight: {font_weight};");
             let _ = writeln!(out, "  color: {color};");
+            if let Some(accent) = emit_css_color_prop(app, node.prop("accent"))? {
+                let _ = writeln!(out, "  --refinel-accent: {accent};");
+                let _ = writeln!(out, "  accent-color: {accent};");
+            }
             if let Some(align_kw) = prop_keyword(node, "align") {
                 let _ = writeln!(out, "  text-align: {};", css_text_align(align_kw));
             }
@@ -935,6 +1192,115 @@ fn emit_css_node(
             emit_css_dimensions_and_bg(out, app, node, is_root, parent_stack)?;
             let _ = writeln!(out, "  border-radius: {radius};");
             emit_css_shadow_props(out, app, node)?;
+            emit_css_animation_declarations(out, node);
+            out.push_str("}\n");
+        }
+        ViewKind::Image => {
+            let fit = match prop_keyword(node, "fit") {
+                Some("contain") => "contain",
+                Some("fill") => "fill",
+                _ => "cover",
+            };
+            let radius = emit_css_dimension_prop(app, node.prop("radius"))?
+                .unwrap_or_else(|| "0px".to_string());
+            let _ = writeln!(out, "\n{selector} {{");
+            let _ = writeln!(out, "  object-fit: {fit};");
+            if let Some(padding) = emit_css_dimension_prop(app, node.prop("padding"))? {
+                let _ = writeln!(out, "  padding: {padding};");
+            }
+            if let Some(margin) = emit_css_dimension_prop(app, node.prop("margin"))? {
+                let _ = writeln!(out, "  margin: {margin};");
+            }
+            emit_css_dimensions_and_bg(out, app, node, is_root, parent_stack)?;
+            let _ = writeln!(out, "  border-radius: {radius};");
+            emit_css_shadow_props(out, app, node)?;
+            emit_css_animation_declarations(out, node);
+            out.push_str("}\n");
+        }
+        ViewKind::Toggle | ViewKind::Checkbox => {
+            let font_family = emit_css_font_family(node);
+            let font_size = emit_css_dimension_prop(app, node.prop("size"))?
+                .unwrap_or_else(|| "15px".to_string());
+            let font_weight = css_font_weight(prop_keyword(node, "weight").unwrap_or("regular"));
+            let color = emit_css_color_prop(app, node.prop("color"))?
+                .unwrap_or_else(|| "var(--refinel-default-text)".to_string());
+            let _ = writeln!(out, "\n{selector} {{");
+            let _ = writeln!(out, "  font-family: {font_family};");
+            let _ = writeln!(out, "  font-size: {font_size};");
+            let _ = writeln!(out, "  font-weight: {font_weight};");
+            let _ = writeln!(out, "  color: {color};");
+            if let Some(accent) = emit_css_color_prop(app, node.prop("accent"))? {
+                let _ = writeln!(out, "  --refinel-accent: {accent};");
+            }
+            if let Some(padding) = emit_css_dimension_prop(app, node.prop("padding"))? {
+                let _ = writeln!(out, "  padding: {padding};");
+            }
+            if let Some(margin) = emit_css_dimension_prop(app, node.prop("margin"))? {
+                let _ = writeln!(out, "  margin: {margin};");
+            }
+            emit_css_dimensions_and_bg(out, app, node, is_root, parent_stack)?;
+            if let Some(radius) = emit_css_dimension_prop(app, node.prop("radius"))? {
+                let _ = writeln!(out, "  border-radius: {radius};");
+            }
+            emit_css_shadow_props(out, app, node)?;
+            emit_css_animation_declarations(out, node);
+            out.push_str("}\n");
+        }
+        ViewKind::Slider => {
+            let _ = writeln!(out, "\n{selector} {{");
+            if let Some(accent) = emit_css_color_prop(app, node.prop("accent"))?
+                .or(emit_css_color_prop(app, node.prop("color"))?)
+            {
+                let _ = writeln!(out, "  --refinel-accent: {accent};");
+                let _ = writeln!(out, "  accent-color: {accent};");
+            }
+            if let Some(padding) = emit_css_dimension_prop(app, node.prop("padding"))? {
+                let _ = writeln!(out, "  padding: {padding};");
+            }
+            if let Some(margin) = emit_css_dimension_prop(app, node.prop("margin"))? {
+                let _ = writeln!(out, "  margin: {margin};");
+            }
+            emit_css_dimensions_and_bg(out, app, node, is_root, parent_stack)?;
+            emit_css_shadow_props(out, app, node)?;
+            emit_css_animation_declarations(out, node);
+            out.push_str("}\n");
+        }
+        ViewKind::Spinner => {
+            let dim = emit_css_dimension_prop(app, node.prop("size"))?
+                .unwrap_or_else(|| "24px".to_string());
+            let _ = writeln!(out, "\n{selector} {{");
+            let _ = writeln!(out, "  width: {dim};");
+            let _ = writeln!(out, "  height: {dim};");
+            let _ = writeln!(out, "  border-width: max(2px, calc({dim} * 0.11));");
+            if let Some(color) = emit_css_color_prop(app, node.prop("color"))? {
+                let _ = writeln!(out, "  --refinel-spinner-color: {color};");
+            }
+            if let Some(margin) = emit_css_dimension_prop(app, node.prop("margin"))? {
+                let _ = writeln!(out, "  margin: {margin};");
+            }
+            emit_css_animation_declarations(out, node);
+            out.push_str("}\n");
+        }
+        ViewKind::Divider => {
+            let vertical = prop_keyword(node, "orientation") == Some("vertical");
+            let thickness = emit_css_dimension_prop(app, node.prop("thickness"))?
+                .unwrap_or_else(|| "1px".to_string());
+            let color = emit_css_color_prop(app, node.prop("color"))?
+                .unwrap_or_else(|| "rgba(128, 128, 128, 0.25)".to_string());
+            let _ = writeln!(out, "\n{selector} {{");
+            let _ = writeln!(out, "  background-color: {color};");
+            if vertical {
+                let _ = writeln!(out, "  width: {thickness};");
+                let _ = writeln!(out, "  align-self: stretch;");
+                let _ = writeln!(out, "  min-height: 20px;");
+            } else {
+                let _ = writeln!(out, "  height: {thickness};");
+                let _ = writeln!(out, "  width: 100%;");
+            }
+            if let Some(margin) = emit_css_dimension_prop(app, node.prop("margin"))? {
+                let _ = writeln!(out, "  margin: {margin};");
+            }
+            emit_css_dimensions_and_bg(out, app, node, is_root, parent_stack)?;
             emit_css_animation_declarations(out, node);
             out.push_str("}\n");
         }
@@ -1263,6 +1629,15 @@ fn css_token_slug(name: &str) -> String {
 // 3. JavaScript Emission (app.js) — Zero Framework, Pinpoint DOM Updates
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputControlKind {
+    Text,
+    BoolCheck,
+    Number,
+    Select,
+    Date,
+}
+
 #[derive(Debug, Clone)]
 enum BindingTarget<'a> {
     TextContent {
@@ -1276,7 +1651,9 @@ enum BindingTarget<'a> {
     InputPlaceholder(&'a Expr),
     InputBind {
         state_name: &'a str,
+        kind: InputControlKind,
     },
+    ImageSrc(&'a Expr),
     IfCondition(&'a Expr),
     StylePx {
         css_prop: &'static str,
@@ -1303,8 +1680,11 @@ struct TapWiring<'a> {
 struct InputWiring<'a> {
     node_id: &'a str,
     state_name: &'a str,
+    kind: InputControlKind,
     on_submit: Option<(&'a str, &'a [Expr])>,
+    on_change: Option<(&'a str, &'a [Expr])>,
     animation_targets: Vec<String>,
+    change_animation_targets: Vec<String>,
 }
 
 struct ForLoopWiring<'a> {
@@ -1577,7 +1957,7 @@ fn collect_view_analysis<'a>(
                 });
             }
         }
-        ViewKind::TextField => {
+        ViewKind::TextField | ViewKind::TextArea | ViewKind::PasswordField => {
             if let Some(p) = node.prop("placeholder")
                 && let PropValue::Expr { expr, .. } = &p.value
             {
@@ -1599,25 +1979,88 @@ fn collect_view_analysis<'a>(
                     deps,
                     target: BindingTarget::InputBind {
                         state_name: name.as_str(),
+                        kind: InputControlKind::Text,
                     },
                 });
-                let on_submit = node.prop("on-submit").and_then(|s| match &s.value {
+                let on_submit = if node.kind == ViewKind::TextArea {
+                    None
+                } else {
+                    node.prop("on-submit").and_then(|s| match &s.value {
+                        PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                        _ => None,
+                    })
+                };
+                let animation_targets = if node.kind == ViewKind::TextArea {
+                    Vec::new()
+                } else {
+                    refinel_core::collect_animation_trigger_targets(view_root, "submit", node_id)
+                };
+                inputs.push(InputWiring {
+                    node_id,
+                    state_name: name.as_str(),
+                    kind: InputControlKind::Text,
+                    on_submit,
+                    on_change: None,
+                    animation_targets,
+                    change_animation_targets: Vec::new(),
+                });
+            }
+        }
+        ViewKind::Toggle | ViewKind::Checkbox | ViewKind::Slider | ViewKind::Select
+        | ViewKind::DatePicker => {
+            let kind = match node.kind {
+                ViewKind::Toggle | ViewKind::Checkbox => InputControlKind::BoolCheck,
+                ViewKind::Slider => InputControlKind::Number,
+                ViewKind::Select => InputControlKind::Select,
+                _ => InputControlKind::Date,
+            };
+            if let Some(p) = node.prop("bind")
+                && let PropValue::StateBind { name } = &p.value
+            {
+                let mut deps = BTreeSet::new();
+                deps.insert(name.clone());
+                bindings.push(ReactiveBinding {
+                    node_id,
+                    deps,
+                    target: BindingTarget::InputBind {
+                        state_name: name.as_str(),
+                        kind,
+                    },
+                });
+                let on_change = node.prop("on-change").and_then(|s| match &s.value {
                     PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
                     _ => None,
                 });
-                let animation_targets = refinel_core::collect_animation_trigger_targets(
+                let change_animation_targets = refinel_core::collect_animation_trigger_targets(
                     view_root,
-                    "submit",
+                    "change",
                     node_id,
                 );
                 inputs.push(InputWiring {
                     node_id,
                     state_name: name.as_str(),
-                    on_submit,
-                    animation_targets,
+                    kind,
+                    on_submit: None,
+                    on_change,
+                    animation_targets: Vec::new(),
+                    change_animation_targets,
                 });
             }
         }
+        ViewKind::Image => {
+            if let Some(p) = node.prop("src")
+                && let PropValue::Expr { expr, .. } = &p.value
+            {
+                let mut deps = BTreeSet::new();
+                collect_expr_state_deps(expr, state_names, &HashSet::new(), &mut deps);
+                bindings.push(ReactiveBinding {
+                    node_id,
+                    deps,
+                    target: BindingTarget::ImageSrc(expr),
+                });
+            }
+        }
+        ViewKind::Spinner | ViewKind::Divider => {}
         ViewKind::If => {
             if let Some(cond) = &node.condition {
                 let mut deps = BTreeSet::new();
@@ -2214,17 +2657,69 @@ fn emit_screen_js(
             "{pad}  const input_{idx} = document.querySelector('{selector}');"
         );
         let _ = writeln!(out, "{pad}  if (input_{idx}) {{");
+        let ctrl_var = if input.kind == InputControlKind::BoolCheck {
+            let _ = writeln!(
+                out,
+                "{pad}    const ctrl_{idx} = input_{idx}.querySelector('input') || input_{idx};"
+            );
+            format!("ctrl_{idx}")
+        } else {
+            format!("input_{idx}")
+        };
+        let ev_name = match input.kind {
+            InputControlKind::BoolCheck | InputControlKind::Select | InputControlKind::Date => {
+                "change"
+            }
+            InputControlKind::Text | InputControlKind::Number => "input",
+        };
+        let is_int_state = matches!(state_types.get(input.state_name), Some(ValueType::Int));
+        let value_read = match input.kind {
+            InputControlKind::BoolCheck => "Boolean(event.target.checked)",
+            InputControlKind::Number if is_int_state => "Math.round(Number(event.target.value))",
+            InputControlKind::Number => "Number(event.target.value)",
+            InputControlKind::Text | InputControlKind::Select | InputControlKind::Date => {
+                "event.target.value"
+            }
+        };
         let _ = writeln!(
             out,
-            "{pad}    input_{idx}.addEventListener(\"input\", (event) => {{"
+            "{pad}    {ctrl_var}.addEventListener(\"{ev_name}\", (event) => {{"
         );
-        let _ = writeln!(out, "{pad}      state.{st_key} = event.target.value;");
+        let _ = writeln!(out, "{pad}      state.{st_key} = {value_read};");
         let _ = writeln!(out, "{pad}      {sync_name}();");
+        if let Some((action_name, args)) = input.on_change {
+            let action_decl = actions_map.get(action_name).copied();
+            let is_async = action_decl
+                .is_some_and(|a| a.is_async() || stmt_contains_any_capability(&a.body));
+            let fn_name = action_fn_name(action_name);
+            let mut arg_strs = Vec::with_capacity(args.len());
+            for arg in args {
+                arg_strs.push(emit_js_expr(
+                    arg,
+                    app,
+                    Some(screen),
+                    &state_types,
+                    &empty_params,
+                    true,
+                )?);
+            }
+            let call = format!("{fn_name}({})", arg_strs.join(", "));
+            if is_async {
+                let _ = writeln!(out, "{pad}      void {call};");
+            } else {
+                let _ = writeln!(out, "{pad}      {call};");
+            }
+        }
+        emit_js_trigger_animation_call(
+            out,
+            &input.change_animation_targets,
+            &format!("{pad}      "),
+        );
         let _ = writeln!(out, "{pad}    }});");
         if input.on_submit.is_some() || !input.animation_targets.is_empty() {
             let _ = writeln!(
                 out,
-                "{pad}    input_{idx}.addEventListener(\"keydown\", (event) => {{"
+                "{pad}    {ctrl_var}.addEventListener(\"keydown\", (event) => {{"
             );
             let _ = writeln!(
                 out,
@@ -2698,17 +3193,23 @@ fn emit_js_dynamic_node(
             }
             let _ = writeln!(out, "{pad}{parent_var}.appendChild({el_var});");
         }
-        ViewKind::TextField => {
+        ViewKind::TextField | ViewKind::TextArea | ViewKind::PasswordField => {
             let ph_js = emit_js_dynamic_string_prop(node.prop("placeholder"), ctx, env, locals)?;
-            let _ = writeln!(
-                out,
-                "{pad}const {el_var} = document.createElement(\"input\");"
-            );
-            let _ = writeln!(out, "{pad}{el_var}.type = \"text\";");
+            let (tag, cls) = match node.kind {
+                ViewKind::TextArea => ("textarea", "refinel-text-area"),
+                ViewKind::PasswordField => ("input", "refinel-password-field"),
+                _ => ("input", "refinel-text-field"),
+            };
+            let _ = writeln!(out, "{pad}const {el_var} = document.createElement(\"{tag}\");");
+            if node.kind == ViewKind::TextField {
+                let _ = writeln!(out, "{pad}{el_var}.type = \"text\";");
+            } else if node.kind == ViewKind::PasswordField {
+                let _ = writeln!(out, "{pad}{el_var}.type = \"password\";");
+            }
             let _ = writeln!(
                 out,
                 "{pad}{el_var}.className = {};",
-                js_string_literal(&format!("refinel-text-field {node_cls}"))
+                js_string_literal(&format!("{cls} {node_cls}"))
             );
             let _ = writeln!(
                 out,
@@ -2784,6 +3285,51 @@ fn emit_js_dynamic_node(
                 let _ = writeln!(out, "{pad}  }}");
                 let _ = writeln!(out, "{pad}}});");
             }
+            let _ = writeln!(out, "{pad}{parent_var}.appendChild({el_var});");
+        }
+        ViewKind::Image => {
+            let src_js = match node.prop("src").map(|p| &p.value) {
+                Some(PropValue::AssetRef { name, .. }) => js_string_literal(
+                    ctx.app
+                        .find_asset(name)
+                        .map(|a| a.path.as_str())
+                        .unwrap_or(""),
+                ),
+                _ => emit_js_dynamic_string_prop(node.prop("src"), ctx, env, locals)?,
+            };
+            let alt_js = emit_js_dynamic_string_prop(node.prop("alt"), ctx, env, locals)?;
+            let _ = writeln!(out, "{pad}const {el_var} = document.createElement(\"img\");");
+            let _ = writeln!(
+                out,
+                "{pad}{el_var}.className = {};",
+                js_string_literal(&format!("refinel-image {node_cls}"))
+            );
+            let _ = writeln!(out, "{pad}{el_var}.src = {src_js};");
+            let _ = writeln!(out, "{pad}{el_var}.alt = {alt_js};");
+            let _ = writeln!(out, "{pad}{el_var}.setAttribute(\"data-refinel-id\", {id_tpl});");
+            emit_js_dynamic_style_props(out, &el_var, node, ctx, env, locals, &pad)?;
+            emit_js_animation(out, &el_var, node, &pad);
+            let _ = writeln!(out, "{pad}{parent_var}.appendChild({el_var});");
+        }
+        ViewKind::Toggle | ViewKind::Checkbox | ViewKind::Slider | ViewKind::Select
+        | ViewKind::DatePicker | ViewKind::Spinner | ViewKind::Divider => {
+            let tag = match node.kind {
+                ViewKind::Select => "select",
+                ViewKind::Slider | ViewKind::DatePicker => "input",
+                ViewKind::Toggle | ViewKind::Checkbox => "label",
+                _ => "div",
+            };
+            let cls = format!("refinel-{} {node_cls}", node.kind.as_str());
+            let _ = writeln!(out, "{pad}const {el_var} = document.createElement(\"{tag}\");");
+            if node.kind == ViewKind::Slider {
+                let _ = writeln!(out, "{pad}{el_var}.type = \"range\";");
+            } else if node.kind == ViewKind::DatePicker {
+                let _ = writeln!(out, "{pad}{el_var}.type = \"date\";");
+            }
+            let _ = writeln!(out, "{pad}{el_var}.className = {};", js_string_literal(&cls));
+            let _ = writeln!(out, "{pad}{el_var}.setAttribute(\"data-refinel-id\", {id_tpl});");
+            emit_js_dynamic_style_props(out, &el_var, node, ctx, env, locals, &pad)?;
+            emit_js_animation(out, &el_var, node, &pad);
             let _ = writeln!(out, "{pad}{parent_var}.appendChild({el_var});");
         }
         ViewKind::If => {
@@ -2918,10 +3464,40 @@ fn emit_binding_mutation(
             let _ = writeln!(out, "{pad}  {var}.placeholder = {js};");
             let _ = writeln!(out, "{pad}}}");
         }
-        BindingTarget::InputBind { state_name } => {
+        BindingTarget::InputBind { state_name, kind } => {
             let st_key = js_ident(state_name);
-            let _ = writeln!(out, "{pad}if ({var} && {var}.value !== state.{st_key}) {{");
-            let _ = writeln!(out, "{pad}  {var}.value = state.{st_key};");
+            match kind {
+                InputControlKind::BoolCheck => {
+                    let _ = writeln!(out, "{pad}if ({var}) {{");
+                    let _ = writeln!(
+                        out,
+                        "{pad}  const __inp = {var}.querySelector('input') || {var};"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{pad}  if (__inp.checked !== Boolean(state.{st_key})) __inp.checked = Boolean(state.{st_key});"
+                    );
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                InputControlKind::Number => {
+                    let _ = writeln!(
+                        out,
+                        "{pad}if ({var} && Number({var}.value) !== state.{st_key}) {{"
+                    );
+                    let _ = writeln!(out, "{pad}  {var}.value = String(state.{st_key});");
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                InputControlKind::Text | InputControlKind::Select | InputControlKind::Date => {
+                    let _ = writeln!(out, "{pad}if ({var} && {var}.value !== state.{st_key}) {{");
+                    let _ = writeln!(out, "{pad}  {var}.value = state.{st_key};");
+                    let _ = writeln!(out, "{pad}}}");
+                }
+            }
+        }
+        BindingTarget::ImageSrc(expr) => {
+            let js = emit_js_expr(expr, app, Some(screen), state_types, &empty_params, true)?;
+            let _ = writeln!(out, "{pad}if ({var}) {{");
+            let _ = writeln!(out, "{pad}  {var}.src = {js};");
             let _ = writeln!(out, "{pad}}}");
         }
         BindingTarget::IfCondition(expr) => {

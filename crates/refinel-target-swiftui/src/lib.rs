@@ -1756,6 +1756,393 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
             emit_anim(out, &format!("{pad}    "));
         }
+        ViewKind::TextArea => {
+            let placeholder_expr = match node.prop("placeholder") {
+                Some(p) => emit_string_prop(ctx, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("text-area node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => swift_ident(name),
+                _ => {
+                    return Err(CompileError::Internal(
+                        "text-area :bind must be a state binding".to_string(),
+                    ));
+                }
+            };
+            let rows = match node.prop("rows").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => *i,
+                _ => 4,
+            };
+            let size = match node.prop("size") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "15".to_string(),
+            };
+            let font_expr = emit_font_expr(node, &size, "regular");
+            let fg = match node.prop("color") {
+                Some(p) => emit_color_prop(app, &p.value)?,
+                None => ".primary".to_string(),
+            };
+            let rad_val = match node.prop("radius") {
+                Some(r) => emit_dimension_prop(ctx, &r.value, env)?,
+                None => "8".to_string(),
+            };
+            let min_h = rows.max(1) * 22 + 16;
+            let _ = writeln!(out, "{pad}ZStack(alignment: .topLeading) {{");
+            let _ = writeln!(out, "{pad}    TextEditor(text: ${state_ident})");
+            let _ = writeln!(out, "{pad}        .scrollContentBackground(.hidden)");
+            let _ = writeln!(out, "{pad}        .font({font_expr})");
+            let _ = writeln!(out, "{pad}        .foregroundStyle({fg})");
+            let _ = writeln!(out, "{pad}        .frame(minHeight: {min_h})");
+            let _ = writeln!(out, "{pad}    if {state_ident}.isEmpty {{");
+            let _ = writeln!(out, "{pad}        Text({placeholder_expr})");
+            let _ = writeln!(out, "{pad}            .font({font_expr})");
+            let _ = writeln!(out, "{pad}            .foregroundStyle({fg}.opacity(0.45))");
+            let _ = writeln!(out, "{pad}            .padding(.top, 8)");
+            let _ = writeln!(out, "{pad}            .padding(.leading, 5)");
+            let _ = writeln!(out, "{pad}            .allowsHitTesting(false)");
+            let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{pad}}}");
+            let _ = writeln!(out, "{pad}    .padding(8)");
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
+            if let Some(bg) = node.prop("bg") {
+                let bg_val = emit_color_prop(app, &bg.value)?;
+                let _ = writeln!(out, "{pad}    .background({bg_val})");
+            }
+            let _ = writeln!(
+                out,
+                "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
+            );
+            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
+            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), &rad_val)?;
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::PasswordField => {
+            let placeholder_expr = match node.prop("placeholder") {
+                Some(p) => emit_string_prop(ctx, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("password-field node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => swift_ident(name),
+                _ => {
+                    return Err(CompileError::Internal(
+                        "password-field :bind must be a state binding".to_string(),
+                    ));
+                }
+            };
+            let size = match node.prop("size") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "16".to_string(),
+            };
+            let font_expr = emit_font_expr(node, &size, "regular");
+            let fg = match node.prop("color") {
+                Some(p) => emit_color_prop(app, &p.value)?,
+                None => ".primary".to_string(),
+            };
+            let rad_val = match node.prop("radius") {
+                Some(r) => emit_dimension_prop(ctx, &r.value, env)?,
+                None => "8".to_string(),
+            };
+            let _ = writeln!(
+                out,
+                "{pad}SecureField({placeholder_expr}, text: ${state_ident})"
+            );
+            let _ = writeln!(out, "{pad}    .textFieldStyle(.plain)");
+            let _ = writeln!(out, "{pad}    .font({font_expr})");
+            let _ = writeln!(out, "{pad}    .foregroundStyle({fg})");
+            let _ = writeln!(
+                out,
+                "{pad}    .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))"
+            );
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
+            if let Some(bg) = node.prop("bg") {
+                let bg_val = emit_color_prop(app, &bg.value)?;
+                let _ = writeln!(out, "{pad}    .background({bg_val})");
+            }
+            let _ = writeln!(
+                out,
+                "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
+            );
+            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
+            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), &rad_val)?;
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::Image => {
+            let src_val = match node.prop("src").map(|p| &p.value) {
+                Some(PropValue::AssetRef { name, .. }) => app
+                    .find_asset(name)
+                    .map(|a| a.path.clone())
+                    .unwrap_or_else(|| name.clone()),
+                Some(PropValue::Literal(LiteralValue::Str(s))) => s.clone(),
+                _ => String::new(),
+            };
+            let fit_mod = match prop_keyword(node, "fit") {
+                Some("contain") => ".scaledToFit()",
+                Some("fill") => "",
+                _ => ".scaledToFill()",
+            };
+            let rad_val = match node.prop("radius") {
+                Some(r) => emit_dimension_prop(ctx, &r.value, env)?,
+                None => "0".to_string(),
+            };
+            if src_val.starts_with("http://") || src_val.starts_with("https://") {
+                let _ = writeln!(
+                    out,
+                    "{pad}AsyncImage(url: URL(string: {})) {{ phase in",
+                    swift_string_literal(&src_val)
+                );
+                let _ = writeln!(out, "{pad}    if let image = phase.image {{");
+                let _ = writeln!(out, "{pad}        image.resizable(){fit_mod}");
+                let _ = writeln!(out, "{pad}    }} else {{ Color.secondary.opacity(0.12) }}");
+                let _ = writeln!(out, "{pad}}}");
+            } else {
+                let asset_name = std::path::Path::new(&src_val)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&src_val);
+                let _ = writeln!(
+                    out,
+                    "{pad}Image({})",
+                    swift_string_literal(asset_name)
+                );
+                let _ = writeln!(out, "{pad}    .resizable()");
+                if !fit_mod.is_empty() {
+                    let _ = writeln!(out, "{pad}    {fit_mod}");
+                }
+            }
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
+            let _ = writeln!(out, "{pad}    .clipped()");
+            let _ = writeln!(
+                out,
+                "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
+            );
+            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::Toggle => {
+            let label_expr = match node.prop("label") {
+                Some(p) => emit_string_prop(ctx, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("toggle node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => swift_ident(name),
+                _ => return Err(CompileError::Internal("toggle :bind must be a state binding".to_string())),
+            };
+            let _ = writeln!(out, "{pad}Toggle({label_expr}, isOn: ${state_ident})");
+            if let Some(accent) = node.prop("accent") {
+                let accent_val = emit_color_prop(app, &accent.value)?;
+                let _ = writeln!(out, "{pad}    .tint({accent_val})");
+            }
+            if let Some(change) = node.prop("on-change")
+                && let PropValue::ActionCall { name, args } = &change.value
+            {
+                let method = swift_ident(name);
+                let mut call_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    call_args.push(emit_expr(arg, env, None, true, ctx)?);
+                }
+                let _ = writeln!(
+                    out,
+                    "{pad}    .onChange(of: {state_ident}) {{ _, _ in {method}({}) }}",
+                    call_args.join(", ")
+                );
+            }
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::Checkbox => {
+            let label_expr = match node.prop("label") {
+                Some(p) => emit_string_prop(ctx, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("checkbox node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => swift_ident(name),
+                _ => return Err(CompileError::Internal("checkbox :bind must be a state binding".to_string())),
+            };
+            let accent = match node.prop("accent") {
+                Some(p) => emit_color_prop(app, &p.value)?,
+                None => "Color.accentColor".to_string(),
+            };
+            let fg = match node.prop("color") {
+                Some(p) => emit_color_prop(app, &p.value)?,
+                None => ".primary".to_string(),
+            };
+            let _ = writeln!(out, "{pad}Button(action: {{");
+            let _ = writeln!(out, "{pad}    {state_ident}.toggle()");
+            if let Some(change) = node.prop("on-change")
+                && let PropValue::ActionCall { name, args } = &change.value
+            {
+                let method = swift_ident(name);
+                let mut call_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    call_args.push(emit_expr(arg, env, None, true, ctx)?);
+                }
+                let _ = writeln!(out, "{pad}    {method}({})", call_args.join(", "));
+            }
+            let _ = writeln!(out, "{pad}}}) {{");
+            let _ = writeln!(out, "{pad}    HStack(spacing: 8) {{");
+            let _ = writeln!(
+                out,
+                "{pad}        Image(systemName: {state_ident} ? \"checkmark.square.fill\" : \"square\")"
+            );
+            let _ = writeln!(
+                out,
+                "{pad}            .foregroundStyle({state_ident} ? {accent} : Color.secondary)"
+            );
+            let _ = writeln!(out, "{pad}        Text({label_expr}).foregroundStyle({fg})");
+            let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{pad}}}");
+            let _ = writeln!(out, "{pad}    .buttonStyle(.plain)");
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::Slider => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("slider node missing :bind".to_string())
+            })?;
+            let (raw_state_name, state_ident) = match &bind_prop.value {
+                PropValue::StateBind { name } => (name.as_str(), swift_ident(name)),
+                _ => return Err(CompileError::Internal("slider :bind must be a state binding".to_string())),
+            };
+            let is_int = matches!(env.get(raw_state_name), Some(ValueType::Int));
+            let min_expr = match node.prop("min") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "0".to_string(),
+            };
+            let max_expr = match node.prop("max") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "100".to_string(),
+            };
+            let binding_expr = if is_int {
+                format!(
+                    "Binding(get: {{ Double({state_ident}) }}, set: {{ {state_ident} = Int($0.rounded()) }})"
+                )
+            } else {
+                format!("${state_ident}")
+            };
+            if let Some(step) = node.prop("step") {
+                let step_expr = emit_dimension_prop(ctx, &step.value, env)?;
+                let _ = writeln!(
+                    out,
+                    "{pad}Slider(value: {binding_expr}, in: Double({min_expr})...Double({max_expr}), step: Double({step_expr}))"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{pad}Slider(value: {binding_expr}, in: Double({min_expr})...Double({max_expr}))"
+                );
+            }
+            if let Some(accent) = node.prop("accent") {
+                let accent_val = emit_color_prop(app, &accent.value)?;
+                let _ = writeln!(out, "{pad}    .tint({accent_val})");
+            }
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::Select => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("select node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => swift_ident(name),
+                _ => return Err(CompileError::Internal("select :bind must be a state binding".to_string())),
+            };
+            let options_expr = match node.prop("options").map(|p| &p.value) {
+                Some(PropValue::Expr { expr, .. }) => emit_expr(
+                    expr,
+                    env,
+                    Some(&ValueType::List(Box::new(ValueType::String))),
+                    true,
+                    ctx,
+                )?,
+                _ => "[]".to_string(),
+            };
+            let _ = writeln!(out, "{pad}Picker(\"\", selection: ${state_ident}) {{");
+            let _ = writeln!(out, "{pad}    ForEach({options_expr}, id: \\.self) {{ option in");
+            let _ = writeln!(out, "{pad}        Text(option).tag(option)");
+            let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{pad}}}");
+            let _ = writeln!(out, "{pad}    .pickerStyle(.menu)");
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::DatePicker => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("date-picker node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => swift_ident(name),
+                _ => return Err(CompileError::Internal("date-picker :bind must be a state binding".to_string())),
+            };
+            let _ = writeln!(out, "{pad}DatePicker(\"\", selection: Binding(");
+            let _ = writeln!(out, "{pad}    get: {{");
+            let _ = writeln!(out, "{pad}        let fmt = DateFormatter()");
+            let _ = writeln!(out, "{pad}        fmt.dateFormat = \"yyyy-MM-dd\"");
+            let _ = writeln!(out, "{pad}        return fmt.date(from: {state_ident}) ?? Date()");
+            let _ = writeln!(out, "{pad}    }},");
+            let _ = writeln!(out, "{pad}    set: {{ newDate in");
+            let _ = writeln!(out, "{pad}        let fmt = DateFormatter()");
+            let _ = writeln!(out, "{pad}        fmt.dateFormat = \"yyyy-MM-dd\"");
+            let _ = writeln!(out, "{pad}        {state_ident} = fmt.string(from: newDate)");
+            let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{pad}), displayedComponents: .date)");
+            let _ = writeln!(out, "{pad}    .labelsHidden()");
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::Spinner => {
+            let size = match node.prop("size") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "24".to_string(),
+            };
+            let _ = writeln!(out, "{pad}ProgressView()");
+            let _ = writeln!(out, "{pad}    .progressViewStyle(.circular)");
+            if let Some(color) = node.prop("color") {
+                let c_val = emit_color_prop(app, &color.value)?;
+                let _ = writeln!(out, "{pad}    .tint({c_val})");
+            }
+            let _ = writeln!(out, "{pad}    .frame(width: {size}, height: {size})");
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::Divider => {
+            let vertical = prop_keyword(node, "orientation") == Some("vertical");
+            let thickness = match node.prop("thickness") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "1".to_string(),
+            };
+            let color = match node.prop("color") {
+                Some(p) => emit_color_prop(app, &p.value)?,
+                None => "Color.secondary.opacity(0.25)".to_string(),
+            };
+            let _ = writeln!(out, "{pad}Rectangle()");
+            let _ = writeln!(out, "{pad}    .fill({color})");
+            if vertical {
+                let _ = writeln!(out, "{pad}    .frame(width: {thickness})");
+            } else {
+                let _ = writeln!(out, "{pad}    .frame(height: {thickness})");
+            }
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
         ViewKind::If => {
             let cond = node.condition.as_ref().ok_or_else(|| {
                 CompileError::Internal("if view node missing condition".to_string())

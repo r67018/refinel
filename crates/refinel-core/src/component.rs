@@ -1404,7 +1404,8 @@ fn subst_prop_value(
         PropValue::Literal(_)
         | PropValue::TokenRef { .. }
         | PropValue::StyleRef { .. }
-        | PropValue::IconRef { .. } => {}
+        | PropValue::IconRef { .. }
+        | PropValue::AssetRef { .. } => {}
     }
     Ok(())
 }

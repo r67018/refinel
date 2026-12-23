@@ -667,7 +667,6 @@ pub(super) fn render_style_editor(
     }
     column.into_any_element()
 }
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_style_property_card(
     style_node: &RenderNode,
@@ -1013,6 +1012,287 @@ pub(super) fn render_theme_editor(
                 .child(body)
         }));
     }
+
+    column.into_any_element()
+}
+
+pub(super) fn render_assets_editor(
+    tokens: &TokensSnapshot,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    card_outer_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let mut column = div().flex().flex_col().gap(px(10.0)).w_full();
+
+    // Card 1: Registered assets
+    let mut list_body = div().flex().flex_col().gap(px(8.0)).w_full();
+    if tokens.assets.is_empty() {
+        list_body = list_body.child(
+            div()
+                .py(px(12.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(theme.text_tertiary)
+                .child("登録済みアセットなし"),
+        );
+    } else {
+        for asset in &tokens.assets {
+            let usage = tokens
+                .usage_counts
+                .get(&format!(":asset/{}", asset.name))
+                .copied()
+                .unwrap_or(0);
+            let thumb: AnyElement = if asset.exists
+                && let Some(resolved) = asset.resolved_path.as_deref()
+            {
+                let path = std::path::PathBuf::from(resolved);
+                if path.is_file() {
+                    div()
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .flex_shrink_0()
+                        .rounded(px(7.0))
+                        .overflow_hidden()
+                        .bg(theme.control_fill)
+                        .child(
+                            gpui::img(path)
+                                .w_full()
+                                .h_full()
+                                .rounded(px(7.0))
+                                .object_fit(gpui::ObjectFit::Cover),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .flex_shrink_0()
+                        .rounded(px(7.0))
+                        .bg(theme.control_fill)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(catalog_icon("image", 16.0, theme.text_tertiary))
+                        .into_any_element()
+                }
+            } else {
+                div()
+                    .w(px(36.0))
+                    .h(px(36.0))
+                    .flex_shrink_0()
+                    .rounded(px(7.0))
+                    .bg(theme.control_fill)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(catalog_icon("image", 16.0, theme.text_tertiary))
+                    .into_any_element()
+            };
+
+            let mut header_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(thumb)
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(asset.name.clone()),
+                        ),
+                );
+
+            let mut right_group = div().flex().flex_row().items_center().gap(px(6.0));
+            if usage > 0 {
+                right_group = right_group.child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(theme.recessed_fill)
+                        .font_family(fonts.mono())
+                        .text_size(px(10.5))
+                        .text_color(theme.text_secondary)
+                        .child(format!("{usage}")),
+                );
+            } else {
+                let on_commit = Rc::clone(&callbacks.on_commit_ops);
+                let del_name = asset.name.clone();
+                right_group = right_group.child(
+                    div()
+                        .id(SharedString::from(format!("asset_del:{}", asset.name)))
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(6.0))
+                        .bg(theme.recessed_fill)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_commit(
+                                vec![RewriteOp::RemoveAsset {
+                                    name: del_name.clone(),
+                                }],
+                                window,
+                                cx,
+                            );
+                        })
+                        .child(lucide_icon(Icon::Trash, 12.5, theme.text_secondary)),
+                );
+            }
+            header_row = header_row.child(right_group);
+
+            let path_key = format!("asset_path:{}", asset.name);
+            let mut item_col = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .w_full()
+                .p(px(8.0))
+                .rounded(px(9.0))
+                .bg(theme.recessed_fill)
+                .child(header_row);
+
+            if let Some(input_entity) = inputs.entities.get(&path_key) {
+                item_col = item_col.child(
+                    div()
+                        .w_full()
+                        .rounded(px(7.0))
+                        .bg(theme.card_surface)
+                        .child(input_entity.clone()),
+                );
+            }
+            list_body = list_body.child(item_col);
+        }
+    }
+
+    column = column.child(inspector_card(theme, card_outer_w, false, |card| {
+        card.child(editor_section_title("アセット", theme))
+            .child(list_body)
+    }));
+
+    // Card 2: Register new asset
+    let new_name = inputs
+        .drafts
+        .get("asset_new_name")
+        .cloned()
+        .unwrap_or_default();
+    let new_path = inputs
+        .drafts
+        .get("asset_new_path")
+        .cloned()
+        .unwrap_or_default();
+    let can_add = !new_name.trim().is_empty()
+        && refinel_core::validate_asset_path(new_path.trim()).is_ok();
+    let on_add = Rc::clone(&callbacks.on_commit_ops);
+    let add_name = new_name.trim().to_string();
+    let add_path = new_path.trim().to_string();
+
+    let mut form = div().flex().flex_col().gap(px(8.0)).w_full();
+    if let Some(name_input) = inputs.entities.get("asset_new_name") {
+        form = form.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_secondary)
+                        .child("名前"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(px(7.0))
+                        .bg(theme.recessed_fill)
+                        .child(name_input.clone()),
+                ),
+        );
+    }
+    if let Some(path_input) = inputs.entities.get("asset_new_path") {
+        form = form.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_secondary)
+                        .child("ファイルパス"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(px(7.0))
+                        .bg(theme.recessed_fill)
+                        .child(path_input.clone()),
+                ),
+        );
+    }
+    let mut add_btn = div()
+        .id("asset_add_btn")
+        .w_full()
+        .h(px(30.0))
+        .rounded(px(8.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .bg(if can_add {
+            theme.accent
+        } else {
+            theme.recessed_fill
+        })
+        .text_color(if can_add {
+            gpui::white()
+        } else {
+            theme.text_tertiary
+        })
+        .child("アセットを追加");
+    if can_add {
+        add_btn = add_btn
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_add(
+                    vec![RewriteOp::UpsertAsset {
+                        name: add_name.clone(),
+                        path: add_path.clone(),
+                    }],
+                    window,
+                    cx,
+                );
+            });
+    }
+    form = form.child(add_btn);
+
+    column = column.child(inspector_card(theme, card_outer_w, false, |card| {
+        card.child(editor_section_title("新規追加", theme))
+            .child(form)
+    }));
 
     column.into_any_element()
 }

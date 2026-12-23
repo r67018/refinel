@@ -388,6 +388,26 @@ impl StudioClientState {
                 prop,
                 icon_ref,
             },
+            RewriteOp::SetNodePropAsset {
+                node_id,
+                prop,
+                asset_ref,
+            } => RewriteOp::SetNodePropAsset {
+                node_id: self.resolve_editable_node_id(&node_id),
+                prop,
+                asset_ref,
+            },
+            RewriteOp::SetNodeStatePropAsset {
+                node_id,
+                state_name,
+                prop,
+                asset_ref,
+            } => RewriteOp::SetNodeStatePropAsset {
+                node_id: self.resolve_editable_node_id(&node_id),
+                state_name,
+                prop,
+                asset_ref,
+            },
             RewriteOp::RemoveNodeProp { node_id, prop } => RewriteOp::RemoveNodeProp {
                 node_id: self.resolve_editable_node_id(&node_id),
                 prop,
@@ -526,6 +546,8 @@ impl StudioClientState {
             | RewriteOp::RemoveToken { .. }
             | RewriteOp::UpsertStyle { .. }
             | RewriteOp::RemoveStyle { .. }
+            | RewriteOp::UpsertAsset { .. }
+            | RewriteOp::RemoveAsset { .. }
             | RewriteOp::UpsertRecord { .. }
             | RewriteOp::RemoveRecord { .. }
             | RewriteOp::UpsertEnum { .. }

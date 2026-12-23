@@ -301,6 +301,115 @@ fn disk_root_for(source_path: Option<&Path>) -> Option<PathBuf> {
     })
 }
 
+fn enrich_tokens_snapshot(tokens: &mut TokensSnapshot, source_path: Option<&Path>) {
+    let root = disk_root_for(source_path);
+    tokens.project_root = root.as_ref().map(|p| p.to_string_lossy().into_owned());
+    for asset in &mut tokens.assets {
+        if asset.path.starts_with("http://") || asset.path.starts_with("https://") {
+            asset.resolved_path = Some(asset.path.clone());
+            asset.exists = true;
+            continue;
+        }
+        if let Some(root_dir) = &root {
+            let full = root_dir.join(&asset.path);
+            asset.resolved_path = Some(full.to_string_lossy().into_owned());
+            if let Ok(meta) = std::fs::metadata(&full)
+                && meta.is_file()
+            {
+                asset.exists = true;
+                asset.size_bytes = Some(meta.len());
+            } else {
+                asset.exists = false;
+                asset.size_bytes = None;
+            }
+        }
+    }
+}
+
+fn enrich_snapshot(mut snapshot: RuntimeSnapshot, source_path: Option<&Path>) -> RuntimeSnapshot {
+    enrich_tokens_snapshot(&mut snapshot.tokens, source_path);
+    snapshot
+}
+
+fn enrich_diff(mut diff: RenderDiff, source_path: Option<&Path>) -> RenderDiff {
+    if let Some(tokens) = diff.tokens.as_mut() {
+        enrich_tokens_snapshot(tokens, source_path);
+    }
+    diff
+}
+
+fn asset_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
+        Some("avif") => "image/avif",
+        _ => "application/octet-stream",
+    }
+}
+
+fn copy_project_assets_to_dir(
+    app: &refinel_core::App,
+    source_path: Option<&Path>,
+    output_dir: &Path,
+) -> std::io::Result<()> {
+    let Some(root) = disk_root_for(source_path) else {
+        return Ok(());
+    };
+    let mut rel_paths: HashSet<String> = HashSet::new();
+    for asset in &app.assets {
+        if !asset.path.starts_with("http://") && !asset.path.starts_with("https://") {
+            rel_paths.insert(asset.path.clone());
+        }
+    }
+    fn collect_direct_image_srcs(node: &ViewNode, out: &mut HashSet<String>) {
+        if node.kind == refinel_core::ast::ViewKind::Image
+            && let Some(prop) = node.prop("src")
+            && let refinel_core::ast::PropValue::Literal(refinel_core::ast::LiteralValue::Str(s)) =
+                &prop.value
+            && !s.starts_with("http://")
+            && !s.starts_with("https://")
+            && !s.starts_with('/')
+        {
+            out.insert(s.clone());
+        }
+        for child in &node.children {
+            collect_direct_image_srcs(child, out);
+        }
+    }
+    for screen in &app.screens {
+        collect_direct_image_srcs(&screen.view, &mut rel_paths);
+    }
+    for rel in rel_paths {
+        let rel_path = Path::new(&rel);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            continue;
+        }
+        let src = root.join(rel_path);
+        if src.is_file() {
+            let dst = output_dir.join(rel_path);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
 fn resolve_project_state(
     source: &str,
     source_path: Option<&Path>,
@@ -619,17 +728,115 @@ impl DevSession {
 
     pub async fn snapshot(&self) -> (RuntimeSnapshot, String) {
         let doc = self.doc.lock().await;
-        (doc.runtime.snapshot(), doc.source.clone())
+        (
+            enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref()),
+            doc.source.clone(),
+        )
     }
 
     pub async fn snapshot_with_history(&self) -> (RuntimeSnapshot, String, bool, bool) {
         let doc = self.doc.lock().await;
         (
-            doc.runtime.snapshot(),
+            enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref()),
             doc.source.clone(),
             doc.can_undo(),
             doc.can_redo(),
         )
+    }
+
+    pub async fn resolve_asset_file(&self, rel_path: &str) -> Option<(PathBuf, &'static str)> {
+        let trimmed = rel_path.trim().trim_start_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let candidate = Path::new(trimmed);
+        if candidate.is_absolute()
+            || candidate
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return None;
+        }
+        let doc = self.doc.lock().await;
+        let root = disk_root_for(doc.source_path.as_deref())?;
+        let full = root.join(candidate);
+        if full.is_file() {
+            Some((full.clone(), asset_mime_type(&full)))
+        } else {
+            None
+        }
+    }
+
+    pub async fn list_assets(&self) -> Value {
+        let doc = self.doc.lock().await;
+        let mut tokens = doc.runtime.tokens().clone();
+        enrich_tokens_snapshot(&mut tokens, doc.source_path.as_deref());
+        let mut discovered_files = Vec::new();
+        if let Some(root) = disk_root_for(doc.source_path.as_deref()) {
+            let assets_dir = root.join("assets");
+            if let Ok(entries) = std::fs::read_dir(&assets_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file()
+                        && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    {
+                        let rel = format!("assets/{name}");
+                        if refinel_core::validate_asset_path(&rel).is_ok() {
+                            discovered_files.push(rel);
+                        }
+                    }
+                }
+            }
+        }
+        discovered_files.sort();
+        let declared: Vec<Value> = tokens
+            .assets
+            .iter()
+            .map(|a| {
+                let usage = tokens
+                    .usage_counts
+                    .get(&format!(":asset/{}", a.name))
+                    .copied()
+                    .unwrap_or(0);
+                serde_json::json!({
+                    "name": a.name,
+                    "path": a.path,
+                    "resolved_path": a.resolved_path,
+                    "exists": a.exists,
+                    "size_bytes": a.size_bytes,
+                    "usage_count": usage,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "project_root": tokens.project_root,
+            "assets": declared,
+            "discovered_files": discovered_files,
+        })
+    }
+
+    pub async fn copy_file_into_assets(
+        &self,
+        source_file: &Path,
+        target_rel: &str,
+    ) -> Result<String, SessionError> {
+        refinel_core::validate_asset_path(target_rel)
+            .map_err(SessionError::UnsafeOutputPath)?;
+        let doc = self.doc.lock().await;
+        let Some(root) = disk_root_for(doc.source_path.as_deref()) else {
+            return Err(SessionError::UnsafeOutputPath(
+                "cannot import asset file for an in-memory session without a project path"
+                    .to_string(),
+            ));
+        };
+        let dst = root.join(target_rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if source_file != dst {
+            std::fs::copy(source_file, &dst)?;
+        }
+        Ok(target_rel.to_string())
     }
 
     pub async fn variants_message(&self) -> ServerMessage {
@@ -682,7 +889,7 @@ impl DevSession {
     ) {
         let doc = self.doc.lock().await;
         (
-            doc.runtime.snapshot(),
+            enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref()),
             doc.source.clone(),
             doc.can_undo(),
             doc.can_redo(),
@@ -695,7 +902,7 @@ impl DevSession {
         let rx = self.tx.subscribe();
         let selection = self.resolve_selection_with_doc(&doc);
         InitialWsState {
-            snapshot: doc.runtime.snapshot(),
+            snapshot: enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref()),
             source: doc.source.clone(),
             can_undo: doc.can_undo(),
             can_redo: doc.can_redo(),
@@ -925,6 +1132,7 @@ impl DevSession {
         self.persist_history(&doc);
         self.refresh_cached_view(&doc.runtime);
 
+        let diff = enrich_diff(diff, doc.source_path.as_deref());
         let revision = diff.revision;
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
@@ -1027,7 +1235,7 @@ impl DevSession {
             }
         }
 
-        let diff = doc.runtime.reload(new_resolved.app.clone())?;
+        let diff = enrich_diff(doc.runtime.reload(new_resolved.app.clone())?, doc.source_path.as_deref());
         let imported = new_resolved.imports.contains(&file_key);
         let prev_snapshot = doc.snapshot();
         doc.source = new_main;
@@ -1157,7 +1365,7 @@ impl DevSession {
             }
         }
 
-        let diff = doc.runtime.reload(new_resolved.app.clone())?;
+        let diff = enrich_diff(doc.runtime.reload(new_resolved.app.clone())?, doc.source_path.as_deref());
         let imported = new_resolved.imports.contains(&file_key);
         let prev_snapshot = doc.snapshot();
         doc.source = new_main;
@@ -1249,7 +1457,7 @@ impl DevSession {
         self.persist_history(&doc);
         self.refresh_cached_view(&doc.runtime);
 
-        let snapshot = doc.runtime.snapshot();
+        let snapshot = enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref());
         let source = doc.source.clone();
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
@@ -1322,9 +1530,10 @@ impl DevSession {
             return Ok(None);
         };
         let current_snapshot = doc.snapshot();
-        let snapshot = self
-            .restore_project_snapshot(&mut doc, target)
-            .await?;
+        let snapshot = enrich_snapshot(
+            self.restore_project_snapshot(&mut doc, target).await?,
+            doc.source_path.as_deref(),
+        );
         doc.undo_stack.pop();
         doc.redo_stack.push(current_snapshot);
         self.persist_history(&doc);
@@ -1349,9 +1558,10 @@ impl DevSession {
             return Ok(None);
         };
         let current_snapshot = doc.snapshot();
-        let snapshot = self
-            .restore_project_snapshot(&mut doc, target)
-            .await?;
+        let snapshot = enrich_snapshot(
+            self.restore_project_snapshot(&mut doc, target).await?,
+            doc.source_path.as_deref(),
+        );
         doc.redo_stack.pop();
         doc.undo_stack.push(UndoEntry {
             snapshot: current_snapshot,
@@ -1906,7 +2116,7 @@ impl DevSession {
         self.persist_history(&doc);
         self.refresh_cached_view(&doc.runtime);
 
-        let snapshot = doc.runtime.snapshot();
+        let snapshot = enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref());
         let source = doc.source.clone();
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
@@ -1932,7 +2142,7 @@ impl DevSession {
         let mut doc = self.doc.lock().await;
         doc.comparison = None;
         self.refresh_cached_view(&doc.runtime);
-        let snapshot = doc.runtime.snapshot();
+        let snapshot = enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref());
         let source = doc.source.clone();
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
@@ -2019,6 +2229,7 @@ impl DevSession {
                 }
                 std::fs::write(full_path, contents)?;
             }
+            copy_project_assets_to_dir(&resolved.app, source_path.as_deref(), dir)?;
         }
 
         Ok(CompileOutput {

@@ -3,9 +3,9 @@ use crate::mcp::{McpBackend, McpServer, ToolRpcRequest, ToolRpcResponse};
 use crate::protocol::{ClientMessage, ServerMessage};
 use crate::session::DevSession;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -37,6 +37,7 @@ pub fn build_router_with_ai(session: Arc<DevSession>, ai_chat: Arc<AiChatEngine>
         .route("/health", get(health_handler))
         .route("/mcp", post(mcp_http_handler))
         .route("/rpc/tool", post(rpc_tool_handler))
+        .route("/assets/{*path}", get(asset_handler))
         .with_state(state)
 }
 
@@ -70,6 +71,24 @@ async fn shutdown_signal() {
 
 async fn health_handler() -> Json<Value> {
     Json(json!({ "status": "ok" }))
+}
+
+async fn asset_handler(
+    State(state): State<WsAppState>,
+    AxumPath(rel_path): AxumPath<String>,
+) -> Response {
+    let Some((full_path, mime)) = state.session.resolve_asset_file(&rel_path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match tokio::fs::read(&full_path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, mime)],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn rpc_tool_handler(

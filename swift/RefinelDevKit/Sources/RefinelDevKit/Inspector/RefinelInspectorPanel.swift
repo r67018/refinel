@@ -955,6 +955,14 @@ private struct PropertyEditorCard: View {
                     .foregroundStyle(.primary)
             case .icon(let name):
                 iconPickerEditor(current: RefinelIcons.normalize(name))
+            case .asset(let name, _):
+                Text(name)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.primary)
+            case .stringList(let values):
+                Text(values.joined(separator: ", "))
+                    .font(.caption)
+                    .foregroundStyle(.primary)
             }
         }
     }

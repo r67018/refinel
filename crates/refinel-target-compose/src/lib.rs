@@ -791,6 +791,8 @@ struct ScreenUsage {
     has_basic_text: bool,
     has_text_field: bool,
     has_text_field_submit: bool,
+    has_password_field: bool,
+    has_material_controls: bool,
     has_clickable: bool,
     has_if: bool,
     has_for: bool,
@@ -850,6 +852,38 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
             if node.prop("on-submit").is_some() {
                 usage.has_text_field_submit = true;
             }
+        }
+        ViewKind::TextArea => {
+            usage.has_text_field = true;
+            usage.has_box = true;
+            usage.has_basic_text = true;
+            if node.prop("align").is_some() {
+                usage.has_text_align = true;
+            }
+        }
+        ViewKind::PasswordField => {
+            usage.has_text_field = true;
+            usage.has_password_field = true;
+            usage.has_box = true;
+            usage.has_basic_text = true;
+            if node.prop("on-submit").is_some() {
+                usage.has_text_field_submit = true;
+            }
+        }
+        ViewKind::Image => {
+            usage.has_box = true;
+            usage.has_basic_text = true;
+        }
+        ViewKind::Toggle | ViewKind::Checkbox | ViewKind::Slider | ViewKind::Select
+        | ViewKind::DatePicker | ViewKind::Spinner => {
+            usage.has_material_controls = true;
+            usage.has_box = true;
+            usage.has_row = true;
+            usage.has_basic_text = true;
+            usage.has_clickable = true;
+        }
+        ViewKind::Divider => {
+            usage.has_box = true;
         }
         ViewKind::If => usage.has_if = true,
         ViewKind::For => usage.has_for = true,
@@ -1011,6 +1045,17 @@ fn emit_screen_imports(out: &mut String, screen: &Screen, usage: &ScreenUsage) {
     if usage.has_text_field_submit {
         out.push_str("import androidx.compose.foundation.text.KeyboardActions\n");
         out.push_str("import androidx.compose.foundation.text.KeyboardOptions\n");
+    }
+    if usage.has_password_field {
+        out.push_str("import androidx.compose.ui.text.input.PasswordVisualTransformation\n");
+    }
+    if usage.has_material_controls {
+        out.push_str("import androidx.compose.material3.Checkbox\n");
+        out.push_str("import androidx.compose.material3.CircularProgressIndicator\n");
+        out.push_str("import androidx.compose.material3.DropdownMenu\n");
+        out.push_str("import androidx.compose.material3.DropdownMenuItem\n");
+        out.push_str("import androidx.compose.material3.Slider\n");
+        out.push_str("import androidx.compose.material3.Switch\n");
     }
     if !usage.used_icons.is_empty() {
         out.push_str("import androidx.compose.material.icons.Icons\n");
@@ -1739,6 +1784,270 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}        }}");
             let _ = writeln!(out, "{pad}    }},");
             let _ = writeln!(out, "{pad})");
+        }
+        ViewKind::TextArea => {
+            let placeholder_expr = match node.prop("placeholder") {
+                Some(p) => emit_string_prop(&ctx.emit, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("text-area node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => kotlin_ident(name),
+                _ => return Err(CompileError::Internal("text-area :bind must be a state binding".to_string())),
+            };
+            let rows = match node.prop("rows").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => *i,
+                _ => 4,
+            };
+            let size = match node.prop("size") {
+                Some(p) => emit_sp_prop(&ctx.emit, &p.value, env)?,
+                None => "15.sp".to_string(),
+            };
+            let fg = match node.prop("color") {
+                Some(p) => emit_color_prop(ctx.app, &p.value)?,
+                None => "RefinelTokens.defaultForeground".to_string(),
+            };
+            let modifier = build_leaf_modifier(
+                &ctx.emit,
+                node,
+                env,
+                is_root,
+                &test_tag,
+                Some("horizontal = 12.dp, vertical = 10.dp"),
+                true,
+                parent_stack,
+            )?;
+            let _ = writeln!(out, "{pad}BasicTextField(");
+            let _ = writeln!(out, "{pad}    value = {state_ident},");
+            let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            let _ = writeln!(out, "{pad}    singleLine = false,");
+            let _ = writeln!(out, "{pad}    minLines = {rows},");
+            let _ = writeln!(out, "{pad}    textStyle = TextStyle(fontSize = {size}, color = {fg}),");
+            let _ = writeln!(out, "{pad}    modifier = {modifier},");
+            let _ = writeln!(out, "{pad}    decorationBox = {{ inner ->");
+            let _ = writeln!(out, "{pad}        Box {{");
+            let _ = writeln!(out, "{pad}            if ({state_ident}.isEmpty()) {{ BasicText(text = {placeholder_expr}, style = TextStyle(fontSize = {size}, color = {fg}.copy(alpha = 0.5f))) }}");
+            let _ = writeln!(out, "{pad}            inner()");
+            let _ = writeln!(out, "{pad}        }}");
+            let _ = writeln!(out, "{pad}    }},");
+            let _ = writeln!(out, "{pad})");
+        }
+        ViewKind::PasswordField => {
+            let placeholder_expr = match node.prop("placeholder") {
+                Some(p) => emit_string_prop(&ctx.emit, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("password-field node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => kotlin_ident(name),
+                _ => return Err(CompileError::Internal("password-field :bind must be a state binding".to_string())),
+            };
+            let size = match node.prop("size") {
+                Some(p) => emit_sp_prop(&ctx.emit, &p.value, env)?,
+                None => "16.sp".to_string(),
+            };
+            let fg = match node.prop("color") {
+                Some(p) => emit_color_prop(ctx.app, &p.value)?,
+                None => "RefinelTokens.defaultForeground".to_string(),
+            };
+            let modifier = build_leaf_modifier(
+                &ctx.emit,
+                node,
+                env,
+                is_root,
+                &test_tag,
+                Some("horizontal = 12.dp, vertical = 10.dp"),
+                true,
+                parent_stack,
+            )?;
+            let _ = writeln!(out, "{pad}BasicTextField(");
+            let _ = writeln!(out, "{pad}    value = {state_ident},");
+            let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            let _ = writeln!(out, "{pad}    singleLine = true,");
+            let _ = writeln!(out, "{pad}    visualTransformation = PasswordVisualTransformation(),");
+            let _ = writeln!(out, "{pad}    textStyle = TextStyle(fontSize = {size}, color = {fg}),");
+            let _ = writeln!(out, "{pad}    modifier = {modifier},");
+            let _ = writeln!(out, "{pad}    decorationBox = {{ inner ->");
+            let _ = writeln!(out, "{pad}        Box(contentAlignment = Alignment.CenterStart) {{");
+            let _ = writeln!(out, "{pad}            if ({state_ident}.isEmpty()) {{ BasicText(text = {placeholder_expr}, style = TextStyle(fontSize = {size}, color = {fg}.copy(alpha = 0.5f))) }}");
+            let _ = writeln!(out, "{pad}            inner()");
+            let _ = writeln!(out, "{pad}        }}");
+            let _ = writeln!(out, "{pad}    }},");
+            let _ = writeln!(out, "{pad})");
+        }
+        ViewKind::Image => {
+            let src_val = match node.prop("src").map(|p| &p.value) {
+                Some(PropValue::AssetRef { name, .. }) => ctx
+                    .app
+                    .find_asset(name)
+                    .map(|a| a.path.clone())
+                    .unwrap_or_else(|| name.clone()),
+                Some(PropValue::Literal(LiteralValue::Str(s))) => s.clone(),
+                _ => String::new(),
+            };
+            let alt_val = match node.prop("alt").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Str(s))) => s.clone(),
+                _ => src_val.clone(),
+            };
+            let modifier = build_leaf_modifier(
+                &ctx.emit,
+                node,
+                env,
+                is_root,
+                &test_tag,
+                None,
+                false,
+                parent_stack,
+            )?;
+            let _ = writeln!(
+                out,
+                "{pad}Box(modifier = {modifier}, contentAlignment = Alignment.Center) {{ BasicText(text = {}) }} // Image: {}",
+                kotlin_string_literal(&alt_val),
+                src_val
+            );
+        }
+        ViewKind::Toggle => {
+            let label_expr = match node.prop("label") {
+                Some(p) => emit_string_prop(&ctx.emit, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("toggle node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => kotlin_ident(name),
+                _ => return Err(CompileError::Internal("toggle :bind must be a state binding".to_string())),
+            };
+            let _ = writeln!(out, "{pad}Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {{");
+            let _ = writeln!(out, "{pad}    BasicText(text = {label_expr})");
+            let _ = writeln!(out, "{pad}    Switch(checked = {state_ident}, onCheckedChange = {{ {state_ident} = it }})");
+            let _ = writeln!(out, "{pad}}}");
+        }
+        ViewKind::Checkbox => {
+            let label_expr = match node.prop("label") {
+                Some(p) => emit_string_prop(&ctx.emit, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("checkbox node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => kotlin_ident(name),
+                _ => return Err(CompileError::Internal("checkbox :bind must be a state binding".to_string())),
+            };
+            let _ = writeln!(out, "{pad}Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {{");
+            let _ = writeln!(out, "{pad}    Checkbox(checked = {state_ident}, onCheckedChange = {{ {state_ident} = it }})");
+            let _ = writeln!(out, "{pad}    BasicText(text = {label_expr})");
+            let _ = writeln!(out, "{pad}}}");
+        }
+        ViewKind::Slider => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("slider node missing :bind".to_string())
+            })?;
+            let (raw_name, state_ident) = match &bind_prop.value {
+                PropValue::StateBind { name } => (name.as_str(), kotlin_ident(name)),
+                _ => return Err(CompileError::Internal("slider :bind must be a state binding".to_string())),
+            };
+            let is_int = matches!(env.get(raw_name), Some(ValueType::Int));
+            let min = match node.prop("min").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => format!("{i}f"),
+                Some(PropValue::Literal(LiteralValue::Float(f))) => format!("{f}f"),
+                _ => "0f".to_string(),
+            };
+            let max = match node.prop("max").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => format!("{i}f"),
+                Some(PropValue::Literal(LiteralValue::Float(f))) => format!("{f}f"),
+                _ => "100f".to_string(),
+            };
+            let assign = if is_int {
+                format!("{state_ident} = it.toInt()")
+            } else {
+                format!("{state_ident} = it.toDouble()")
+            };
+            let _ = writeln!(
+                out,
+                "{pad}Slider(value = {state_ident}.toFloat(), onValueChange = {{ {assign} }}, valueRange = {min}..{max})"
+            );
+        }
+        ViewKind::Select => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("select node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => kotlin_ident(name),
+                _ => return Err(CompileError::Internal("select :bind must be a state binding".to_string())),
+            };
+            let options_expr = match node.prop("options").map(|p| &p.value) {
+                Some(PropValue::Expr { expr, .. }) => emit_expr(
+                    expr,
+                    env,
+                    Some(&ValueType::List(Box::new(ValueType::String))),
+                    true,
+                    &ctx.emit,
+                )?,
+                _ => "emptyList()".to_string(),
+            };
+            let expanded_var = format!("{}_expanded", kotlin_ident(node_id));
+            let _ = writeln!(out, "{pad}Box {{");
+            let _ = writeln!(out, "{pad}    var {expanded_var} by remember {{ mutableStateOf(false) }}");
+            let _ = writeln!(out, "{pad}    BasicText(text = {state_ident}, modifier = Modifier.clickable {{ {expanded_var} = true }}.padding(10.dp))");
+            let _ = writeln!(out, "{pad}    DropdownMenu(expanded = {expanded_var}, onDismissRequest = {{ {expanded_var} = false }}) {{");
+            let _ = writeln!(out, "{pad}        {options_expr}.forEach {{ opt ->");
+            let _ = writeln!(out, "{pad}            DropdownMenuItem(text = {{ BasicText(text = opt) }}, onClick = {{ {state_ident} = opt; {expanded_var} = false }})");
+            let _ = writeln!(out, "{pad}        }}");
+            let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{pad}}}");
+        }
+        ViewKind::DatePicker => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("date-picker node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => kotlin_ident(name),
+                _ => return Err(CompileError::Internal("date-picker :bind must be a state binding".to_string())),
+            };
+            let placeholder_expr = match node.prop("placeholder") {
+                Some(p) => emit_string_prop(&ctx.emit, &p.value, env)?,
+                None => "\"YYYY-MM-DD\"".to_string(),
+            };
+            let _ = writeln!(
+                out,
+                "{pad}BasicText(text = if ({state_ident}.isEmpty()) {placeholder_expr} else {state_ident}, modifier = Modifier.padding(10.dp))"
+            );
+        }
+        ViewKind::Spinner => {
+            let color = match node.prop("color") {
+                Some(p) => emit_color_prop(ctx.app, &p.value)?,
+                None => "RefinelTokens.defaultForeground".to_string(),
+            };
+            let _ = writeln!(out, "{pad}CircularProgressIndicator(color = {color})");
+        }
+        ViewKind::Divider => {
+            let vertical = prop_keyword(node, "orientation") == Some("vertical");
+            let thickness = match node.prop("thickness").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => format!("{i}.dp"),
+                Some(PropValue::Literal(LiteralValue::Float(f))) => format!("{f}.dp"),
+                _ => "1.dp".to_string(),
+            };
+            let color = match node.prop("color") {
+                Some(p) => emit_color_prop(ctx.app, &p.value)?,
+                None => "RefinelTokens.defaultForeground.copy(alpha = 0.2f)".to_string(),
+            };
+            if vertical {
+                let _ = writeln!(
+                    out,
+                    "{pad}Box(modifier = Modifier.fillMaxHeight().width({thickness}).background({color}))"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{pad}Box(modifier = Modifier.fillMaxWidth().height({thickness}).background({color}))"
+                );
+            }
         }
         ViewKind::If => {
             let cond = node.condition.as_ref().ok_or_else(|| {

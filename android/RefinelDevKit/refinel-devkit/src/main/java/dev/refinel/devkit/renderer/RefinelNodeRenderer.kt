@@ -606,6 +606,132 @@ fun RefinelNodeRenderer(
             )
         }
 
+        "image" -> {
+            val alt = stringValue(props["alt"]) ?: stringValue(props["src"]) ?: "Image"
+            val widthVal = numberValue(props["width"]) ?: 200.0
+            val heightVal = numberValue(props["height"]) ?: 140.0
+            Box(
+                modifier = Modifier
+                    .width(widthVal.dp)
+                    .height(heightVal.dp)
+                    .background(defaultForeground.copy(alpha = 0.08f))
+                    .testTag(node.id),
+                contentAlignment = Alignment.Center,
+            ) {
+                BasicText(text = alt, style = TextStyle(color = defaultForeground.copy(alpha = 0.6f)))
+            }
+        }
+
+        "toggle" -> {
+            val label = stringValue(props["label"]) ?: ""
+            val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val checked = bound?.value == "true"
+            val accent = colorValue(props["accent"], isDark) ?: Color(0xFF2563EB)
+            val changeAction = actionValue(props["on-change"])
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .clickable {
+                        if (bound != null) {
+                            onSetState(bound.stateName, RuntimeValue.Bool(!checked))
+                        }
+                        if (changeAction != null) {
+                            onInvokeAction(changeAction.name, changeAction.args)
+                        }
+                    }
+                    .testTag(node.id),
+            ) {
+                if (label.isNotEmpty()) {
+                    BasicText(text = label, style = TextStyle(color = defaultForeground))
+                }
+                Box(
+                    modifier = Modifier
+                        .width(44.dp)
+                        .height(24.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (checked) accent else defaultForeground.copy(alpha = 0.2f))
+                        .padding(2.dp),
+                    contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(20.dp)
+                            .height(20.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.White),
+                    )
+                }
+            }
+        }
+
+        "checkbox" -> {
+            val label = stringValue(props["label"]) ?: ""
+            val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val checked = bound?.value == "true"
+            val accent = colorValue(props["accent"], isDark) ?: Color(0xFF2563EB)
+            val changeAction = actionValue(props["on-change"])
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .clickable {
+                        if (bound != null) {
+                            onSetState(bound.stateName, RuntimeValue.Bool(!checked))
+                        }
+                        if (changeAction != null) {
+                            onInvokeAction(changeAction.name, changeAction.args)
+                        }
+                    }
+                    .testTag(node.id),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(20.dp)
+                        .height(20.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(if (checked) accent else defaultForeground.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (checked) {
+                        BasicText(text = "✓", style = TextStyle(color = Color.White, fontSize = 13.sp))
+                    }
+                }
+                if (label.isNotEmpty()) {
+                    BasicText(text = label, style = TextStyle(color = defaultForeground))
+                }
+            }
+        }
+
+        "slider", "select", "date-picker", "text-area", "password-field", "spinner" -> {
+            val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val placeholder = stringValue(props["placeholder"]) ?: node.kind
+            val display = bound?.value?.ifEmpty { placeholder } ?: placeholder
+            Box(
+                modifier = Modifier
+                    .background(defaultForeground.copy(alpha = 0.08f))
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag(node.id),
+            ) {
+                BasicText(text = display, style = TextStyle(color = defaultForeground))
+            }
+        }
+
+        "divider" -> {
+            val vertical = keywordValue(props["orientation"]) == "vertical"
+            val thickness = numberValue(props["thickness"]) ?: 1.0
+            val color = colorValue(props["color"], isDark) ?: defaultForeground.copy(alpha = 0.2f)
+            Box(
+                modifier = (if (vertical) {
+                    Modifier.fillMaxHeight().width(thickness.dp)
+                } else {
+                    Modifier.fillMaxWidth().height(thickness.dp)
+                })
+                    .background(color)
+                    .testTag(node.id),
+            )
+        }
+
         "if" -> {
             val activeChild = node.children.firstOrNull()
             if (activeChild != null) {
@@ -847,6 +973,8 @@ private fun stringValue(value: ResolvedPropValue?): String? = when (value) {
     is ResolvedPropValue.Keyword -> value.value
     is ResolvedPropValue.StateBind -> value.value
     is ResolvedPropValue.Icon -> value.name
+    is ResolvedPropValue.Asset -> value.path
+    is ResolvedPropValue.StringList -> value.values.joinToString(", ")
     is ResolvedPropValue.Color, is ResolvedPropValue.Action, null -> null
 }
 

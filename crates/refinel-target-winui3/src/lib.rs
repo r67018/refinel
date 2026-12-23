@@ -2187,6 +2187,176 @@ fn emit_xaml_node(
             let _ = writeln!(xaml, "{pad}<TextBox {} />", attrs.join(" "));
             record_static_shadow(ctx, node, &x_name, &state_set)?;
         }
+        ViewKind::TextArea => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("text-area node missing :bind".to_string())
+            })?;
+            let state_field = match &bind_prop.value {
+                PropValue::StateBind { name } => csharp_state_field(name),
+                _ => return Err(CompileError::Internal("text-area :bind must be a state binding".to_string())),
+            };
+            let mut attrs = vec![
+                format!("x:Name=\"{x_name}\""),
+                "AcceptsReturn=\"True\"".to_string(),
+                "TextWrapping=\"Wrap\"".to_string(),
+            ];
+            if let Some(PropValue::Literal(LiteralValue::Str(s))) =
+                node.prop("placeholder").map(|p| &p.value)
+            {
+                attrs.push(format!("PlaceholderText=\"{}\"", xml_escape_attr(s)));
+            }
+            let handler_name = format!("On{}TextChanged", pascal_case(&x_name));
+            attrs.push(format!("TextChanged=\"{handler_name}\""));
+            ctx.text_handlers.push(TextChangedHandler {
+                handler_name,
+                element_name: x_name.clone(),
+                state_field: state_field.clone(),
+            });
+            ctx.ui_updates.push(format!(
+                "if ({x_name}.Text != {state_field}) {{ {x_name}.Text = {state_field}; }}"
+            ));
+            let _ = writeln!(xaml, "{pad}<TextBox {} />", attrs.join(" "));
+        }
+        ViewKind::PasswordField => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("password-field node missing :bind".to_string())
+            })?;
+            let state_field = match &bind_prop.value {
+                PropValue::StateBind { name } => csharp_state_field(name),
+                _ => return Err(CompileError::Internal("password-field :bind must be a state binding".to_string())),
+            };
+            let mut attrs = vec![format!("x:Name=\"{x_name}\"")];
+            if let Some(PropValue::Literal(LiteralValue::Str(s))) =
+                node.prop("placeholder").map(|p| &p.value)
+            {
+                attrs.push(format!("PlaceholderText=\"{}\"", xml_escape_attr(s)));
+            }
+            ctx.ui_updates.push(format!(
+                "if ({x_name}.Password != {state_field}) {{ {x_name}.Password = {state_field}; }}"
+            ));
+            let _ = writeln!(xaml, "{pad}<PasswordBox {} />", attrs.join(" "));
+        }
+        ViewKind::Image => {
+            let src = match node.prop("src").map(|p| &p.value) {
+                Some(PropValue::AssetRef { name, .. }) => ctx
+                    .app
+                    .find_asset(name)
+                    .map(|a| a.path.clone())
+                    .unwrap_or_default(),
+                Some(PropValue::Literal(LiteralValue::Str(s))) => s.clone(),
+                _ => String::new(),
+            };
+            let stretch = match prop_keyword(node, "fit") {
+                Some("contain") => "Uniform",
+                Some("fill") => "Fill",
+                _ => "UniformToFill",
+            };
+            let mut attrs = vec![
+                format!("x:Name=\"{x_name}\""),
+                format!("Source=\"{}\"", xml_escape_attr(&src)),
+                format!("Stretch=\"{stretch}\""),
+            ];
+            append_size_xaml_attrs(&mut attrs, ctx, node, &x_name, is_root, &state_set)?;
+            let _ = writeln!(xaml, "{pad}<Image {} />", attrs.join(" "));
+        }
+        ViewKind::Toggle => {
+            let mut attrs = vec![format!("x:Name=\"{x_name}\"")];
+            if let Some(PropValue::Literal(LiteralValue::Str(s))) =
+                node.prop("label").map(|p| &p.value)
+            {
+                attrs.push(format!("Header=\"{}\"", xml_escape_attr(s)));
+            }
+            if let Some(PropValue::StateBind { name }) = node.prop("bind").map(|p| &p.value) {
+                let sf = csharp_state_field(name);
+                ctx.ui_updates
+                    .push(format!("if ({x_name}.IsOn != {sf}) {{ {x_name}.IsOn = {sf}; }}"));
+            }
+            let _ = writeln!(xaml, "{pad}<ToggleSwitch {} />", attrs.join(" "));
+        }
+        ViewKind::Checkbox => {
+            let mut attrs = vec![format!("x:Name=\"{x_name}\"")];
+            if let Some(PropValue::Literal(LiteralValue::Str(s))) =
+                node.prop("label").map(|p| &p.value)
+            {
+                attrs.push(format!("Content=\"{}\"", xml_escape_attr(s)));
+            }
+            if let Some(PropValue::StateBind { name }) = node.prop("bind").map(|p| &p.value) {
+                let sf = csharp_state_field(name);
+                ctx.ui_updates.push(format!(
+                    "if ({x_name}.IsChecked != {sf}) {{ {x_name}.IsChecked = {sf}; }}"
+                ));
+            }
+            let _ = writeln!(xaml, "{pad}<CheckBox {} />", attrs.join(" "));
+        }
+        ViewKind::Slider => {
+            let min = match node.prop("min").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => i.to_string(),
+                Some(PropValue::Literal(LiteralValue::Float(f))) => f.to_string(),
+                _ => "0".to_string(),
+            };
+            let max = match node.prop("max").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => i.to_string(),
+                Some(PropValue::Literal(LiteralValue::Float(f))) => f.to_string(),
+                _ => "100".to_string(),
+            };
+            let mut attrs = vec![
+                format!("x:Name=\"{x_name}\""),
+                format!("Minimum=\"{min}\""),
+                format!("Maximum=\"{max}\""),
+            ];
+            if let Some(PropValue::StateBind { name }) = node.prop("bind").map(|p| &p.value) {
+                let sf = csharp_state_field(name);
+                ctx.ui_updates.push(format!(
+                    "if (Math.Abs({x_name}.Value - (double){sf}) > 1e-6) {{ {x_name}.Value = (double){sf}; }}"
+                ));
+            }
+            append_size_xaml_attrs(&mut attrs, ctx, node, &x_name, is_root, &state_set)?;
+            let _ = writeln!(xaml, "{pad}<Slider {} />", attrs.join(" "));
+        }
+        ViewKind::Select => {
+            let mut attrs = vec![format!("x:Name=\"{x_name}\"")];
+            if let Some(PropValue::Literal(LiteralValue::Str(s))) =
+                node.prop("placeholder").map(|p| &p.value)
+            {
+                attrs.push(format!("PlaceholderText=\"{}\"", xml_escape_attr(s)));
+            }
+            let _ = writeln!(xaml, "{pad}<ComboBox {} />", attrs.join(" "));
+        }
+        ViewKind::DatePicker => {
+            let mut attrs = vec![format!("x:Name=\"{x_name}\"")];
+            if let Some(PropValue::Literal(LiteralValue::Str(s))) =
+                node.prop("placeholder").map(|p| &p.value)
+            {
+                attrs.push(format!("PlaceholderText=\"{}\"", xml_escape_attr(s)));
+            }
+            let _ = writeln!(xaml, "{pad}<CalendarDatePicker {} />", attrs.join(" "));
+        }
+        ViewKind::Spinner => {
+            let size = resolve_static_dimension(ctx.app, node.prop("size"))?
+                .unwrap_or_else(|| "24".to_string());
+            let _ = writeln!(
+                xaml,
+                "{pad}<ProgressRing x:Name=\"{x_name}\" IsActive=\"True\" Width=\"{size}\" Height=\"{size}\" />"
+            );
+        }
+        ViewKind::Divider => {
+            let vertical = prop_keyword(node, "orientation") == Some("vertical");
+            let thickness = resolve_static_dimension(ctx.app, node.prop("thickness"))?
+                .unwrap_or_else(|| "1".to_string());
+            let mut attrs = vec![format!("x:Name=\"{x_name}\"")];
+            if vertical {
+                attrs.push(format!("Width=\"{thickness}\""));
+                attrs.push("VerticalAlignment=\"Stretch\"".to_string());
+            } else {
+                attrs.push(format!("Height=\"{thickness}\""));
+                attrs.push("HorizontalAlignment=\"Stretch\"".to_string());
+            }
+            if let Some(c) = node.prop("color") {
+                let brush = emit_xaml_brush(ctx.app, &c.value)?;
+                attrs.push(format!("Background=\"{brush}\""));
+            }
+            let _ = writeln!(xaml, "{pad}<Border {} />", attrs.join(" "));
+        }
         ViewKind::If => {
             let cond = node.condition.as_ref().ok_or_else(|| {
                 CompileError::Internal("if view node missing condition".to_string())
@@ -3946,6 +4116,26 @@ fn emit_dynamic_node_into(
             let _ = writeln!(out, "{pad}{parent_children_expr}.Add({tb_var});");
             emit_dynamic_shadow(out, dctx, node, &tb_var, scope, &emit_ctx, &pad)?;
             emit_dynamic_animation(out, dctx, node, &tb_var, &pad)?;
+        }
+        ViewKind::TextArea | ViewKind::PasswordField | ViewKind::Image | ViewKind::Toggle
+        | ViewKind::Checkbox | ViewKind::Slider | ViewKind::Select | ViewKind::DatePicker
+        | ViewKind::Spinner | ViewKind::Divider => {
+            let ctrl_var = dctx.next_var("ctrl");
+            let ctor = match node.kind {
+                ViewKind::TextArea => "new TextBox { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap }",
+                ViewKind::PasswordField => "new PasswordBox()",
+                ViewKind::Image => "new Image()",
+                ViewKind::Toggle => "new ToggleSwitch()",
+                ViewKind::Checkbox => "new CheckBox()",
+                ViewKind::Slider => "new Slider()",
+                ViewKind::Select => "new ComboBox()",
+                ViewKind::DatePicker => "new CalendarDatePicker()",
+                ViewKind::Spinner => "new ProgressRing { IsActive = true }",
+                ViewKind::Divider => "new Border { Height = 1 }",
+                _ => "new Border()",
+            };
+            let _ = writeln!(out, "{pad}var {ctrl_var} = {ctor};");
+            let _ = writeln!(out, "{pad}{parent_children_expr}.Add({ctrl_var});");
         }
         ViewKind::If => {
             let cond = node.condition.as_ref().ok_or_else(|| {

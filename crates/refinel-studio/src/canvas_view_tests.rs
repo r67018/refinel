@@ -659,6 +659,9 @@ fn motion_test_opts<'a>(
         animation_now_ms,
         animation_starts,
         inline_text_edit: None,
+        open_select_id: None,
+        open_date_picker: None,
+        revealed_passwords: None,
     }
 }
 
