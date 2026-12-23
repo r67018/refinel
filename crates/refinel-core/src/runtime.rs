@@ -1687,10 +1687,9 @@ impl Runtime {
             }
 
             let interval = tick.interval_ms.max(MIN_TICK_INTERVAL_MS);
-            let action = screen
-                .actions
-                .iter()
-                .find(|a| a.name == tick.action)
+            let (_, action) = self
+                .app
+                .resolve_action(Some(&screen), &tick.action)
                 .ok_or_else(|| RuntimeError::ActionNotFound(tick.action.clone()))?;
 
             if tick.args.len() != action.params.len() {
@@ -1842,10 +1841,9 @@ impl Runtime {
             .ok_or_else(|| RuntimeError::ScreenNotFound(active_name.clone()))?
             .clone();
 
-        let action = screen
-            .actions
-            .iter()
-            .find(|a| a.name == action_name)
+        let (_, action) = self
+            .app
+            .resolve_action(Some(&screen), action_name)
             .ok_or_else(|| RuntimeError::ActionNotFound(action_name.to_string()))?;
 
         if args.len() != action.params.len() {

@@ -1705,6 +1705,7 @@ impl Parser {
             enums,
             functions,
             states: Vec::new(),
+            actions: Vec::new(),
             screens,
         })
     }

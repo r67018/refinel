@@ -197,8 +197,8 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
             format!(
                 "Refinel StudioのUI編集AI。日本語で簡潔に、括弧や内部記法・ツール名を書かず見た目だけ伝える。\n\
                  画面情報は同梱済み。確認だけの get_document・verify・compile は呼ばず即編集。出力依頼のみ compile。\n\
-                 再利用UIは upsert_component。状態別は if 複製せず states / upsert_state で英語標準ID。\n\
-                 {screen_scope}単発は update_node の props、複数は apply_edits、比較依頼のみ propose_variants。1回で整えて即適用。\n\
+                 ナビバー・タブバー等の画面共通UIは複製せず必ず upsert_component で使い回す。共通遷移や共有データは upsert_action / upsert_state を shared:true にして直接呼ぶ。状態別は states で英語標準ID。\n\
+                 {screen_scope}単発は update_node、複数は apply_edits、比較のみ propose_variants。1回で整えて即適用。\n\
                  {language_summary}\n"
             )
         }
@@ -216,9 +216,9 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                 prompt.push_str(
                     "\nツール呼び出しは <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>。複数同時可。\n\
                      ツール: get_document {screen?,node_id?,summary?}, get_language_reference {topic?}, update_node {node_id,state?,when?,upsert_state?,remove_state?,props?|prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node,ops?}, apply_edits {edits:[{op,...}]}, propose_variants {variants:[{title,screen}]}, list_components {}, get_component {name}, upsert_component {name,file?,params?,view,import?}, remove_component {name,file?}, verify {target?}, compile {target?,output_dir?}\n\
-                     apply_edits の op: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state, remove_state, upsert_action, remove_action, upsert_tick, remove_tick, rename_app。各 edit は {\"op\":\"名前\",...引数}。複数プロパティは update_node の props で一括指定し、null で削除する。\n\
-                     コンポーネントは params の名前を view 内の props 値や式の変数として参照し、子要素の位置に kind \"slot\" を置く。画面から kind にコンポーネント名を指定して props を渡す。\n\
-                     値はリテラル、\":keyword/:token\"、{\"action\":\"名前\",\"args\":[...]}、{\"bind\":\"状態\"}、式オブジェクト。式は {\"kind\":\"var\",\"name\":\"x\"} などの kind 形式。ノードは {id,kind,props,states?,children?,condition?,for?}、状態上書きは {name,when,props?}、画面は {name,view,states?,functions?,actions?,ticks?}。既存の get_document の形に合わせ、仕様確認は必要な topic だけ get_language_reference で行い、早めに編集する。結果を見て必要なら続け、最後はツールタグなしで日本語の短い完了報告だけを返す。\n",
+                     apply_edits の op: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, upsert_component, remove_component, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state, remove_state, upsert_action, remove_action, upsert_tick, remove_tick, rename_app。各 edit は {\"op\":\"名前\",...引数}。props は一括指定、null で削除。\n\
+                     コンポーネントは params を view で参照し子要素位置に kind \"slot\"。共有 state と shared:true の action も直接参照・呼出可。画面は kind にコンポーネント名を指定。\n\
+                     値はリテラル、\":keyword/:token\"、{\"action\":\"名前\",\"args\":[...]}、{\"bind\":\"状態\"}、式 {\"kind\":...}。ノード {id,kind,props,states?,children?,condition?,for?}、状態 {name,when,props?}、画面 {name,view,states?,functions?,actions?,ticks?}。最後はツールタグなしで日本語の短い完了報告だけを返す。\n",
                 );
             }
             AiEditScope::Node { node_id } => {
@@ -3278,6 +3278,9 @@ mod tests {
             screen.chars().count()
         );
         assert!(screen.contains("get_document"));
+        assert!(screen.contains("upsert_component"));
+        assert!(screen.contains("upsert_action"));
+        assert!(screen.contains("shared:true"));
         assert!(screen.contains("画面は Home"));
         assert!(screen.contains("screen_name と screen.name に Home"));
         assert!(!screen.contains("ドキュメントの形式"));

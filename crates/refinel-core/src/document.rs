@@ -1938,6 +1938,30 @@ pub struct NodeSpec {
 
 impl NodeSpec {
     pub fn from_ast(node: &ViewNode) -> Self {
+        if let Some(instance) = node.instance.as_deref() {
+            let mut props = BTreeMap::new();
+            for arg in &instance.args {
+                if arg.explicit {
+                    props.insert(arg.name.clone(), PropValueSpec::from_ast(&arg.value));
+                }
+            }
+            for prop in &instance.overrides {
+                props.insert(prop.name.clone(), PropValueSpec::from_ast(&prop.value));
+            }
+            return NodeSpec {
+                id: node.id.clone(),
+                kind: instance.component.clone(),
+                props,
+                states: Vec::new(),
+                condition: None,
+                for_loop: None,
+                children: instance
+                    .slot_children
+                    .iter()
+                    .map(NodeSpec::from_ast)
+                    .collect(),
+            };
+        }
         NodeSpec {
             id: node.id.clone(),
             kind: if node.is_slot {
@@ -2175,6 +2199,8 @@ pub struct DocumentSpec {
     pub functions: Vec<FnSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<StateSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ActionSpec>,
     pub screens: Vec<ScreenSpec>,
 }
 
@@ -2183,7 +2209,11 @@ impl DocumentSpec {
         DocumentSpec {
             app_name: app.name.clone(),
             imports: Vec::new(),
-            components: Vec::new(),
+            components: app
+                .components
+                .iter()
+                .map(|decl| ComponentSpec::from_decl(decl, ""))
+                .collect(),
             capabilities: app.capabilities.iter().map(|c| c.name.clone()).collect(),
             assets: app.assets.iter().map(AssetSpec::from_ast).collect(),
             tokens: TokensSpec::from_ast(&app.tokens),
@@ -2202,6 +2232,7 @@ impl DocumentSpec {
                 .collect(),
             functions: app.functions.iter().map(FnSpec::from_ast).collect(),
             states: app.states.iter().map(StateSpec::from_ast).collect(),
+            actions: app.actions.iter().map(ActionSpec::from_ast).collect(),
             screens: app.screens.iter().map(ScreenSpec::from_ast).collect(),
         }
     }

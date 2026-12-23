@@ -621,6 +621,7 @@ pub const LANGUAGE_REFERENCE_TOPICS: &[&str] = &[
     "all",
     "views",
     "props",
+    "components",
     "assets",
     "animation",
     "ticks",
@@ -885,7 +886,7 @@ pub fn prop_description(prop: &str) -> &'static str {
 pub fn prompt_language_summary() -> String {
     let view_kinds = all_view_kind_tags().join(", ");
     format!(
-        "要素: {view_kinds}。画面: states/functions/actions/ticks/view。時間経過やゲームの動きは ticks と offset-x/offset-y、UI遷移は animate を使う。get_language_reference は必要な topic だけ呼び、確認したら早めに編集する。"
+        "要素: {view_kinds}。共有: states/actions/components。画面: states/functions/actions/ticks/view。時間経過や動きは ticks と offset-x/offset-y、UI遷移は animate。get_language_reference は必要な topic のみ。"
     )
 }
 
@@ -903,6 +904,7 @@ pub fn language_reference_json(topic: Option<&str>) -> Result<Value, String> {
             "topic": "all",
             "available_topics": LANGUAGE_REFERENCE_TOPICS,
             "views": views_reference(),
+            "components": components_reference(),
             "assets": assets_reference(),
             "screen": screen_reference(),
             "ticks": ticks_reference(),
@@ -916,6 +918,7 @@ pub fn language_reference_json(topic: Option<&str>) -> Result<Value, String> {
         })),
         "views" => Ok(json!({ "topic": "views", "views": views_reference() })),
         "props" => Ok(json!({ "topic": "props", "props": props_reference() })),
+        "components" => Ok(json!({ "topic": "components", "components": components_reference() })),
         "assets" => Ok(json!({ "topic": "assets", "assets": assets_reference() })),
         "animation" => Ok(json!({ "topic": "animation", "animation": animation_reference() })),
         "ticks" => Ok(json!({ "topic": "ticks", "ticks": ticks_reference() })),
@@ -930,6 +933,50 @@ pub fn language_reference_json(topic: Option<&str>) -> Result<Value, String> {
             LANGUAGE_REFERENCE_TOPICS.join(", ")
         )),
     }
+}
+
+fn components_reference() -> Value {
+    json!({
+        "purpose": "Define reusable UI components (navigation bars, tab bars, sidebars, headers, cards) once via upsert_component and instantiate them on screens by setting node 'kind' to the PascalCase component name.",
+        "shared_chrome_rule": "Never duplicate navigation bars, tab bars, sidebars, or shared headers per screen. Define shared navigation actions at app level (upsert_action with shared:true) and call them directly from a single shared component reused across all screens.",
+        "capabilities": [
+            "Components can directly read app-level shared states (upsert_state with shared:true) and call app-level shared actions (upsert_action with shared:true).",
+            "upsert_component can be called directly or batched inside apply_edits alongside upsert_action (shared:true), upsert_state (shared:true), and replace_screen in one atomic commit.",
+            "Use node states (when) inside the component to highlight the active tab or screen (e.g. comparing an 'active' :string param)."
+        ],
+        "tools": ["list_components", "get_component", "upsert_component", "remove_component", "apply_edits"],
+        "example_shared_navbar": {
+            "shared_actions": [
+                { "op": "upsert_action", "shared": true, "name": "go-home", "body": { "kind": "replace", "screen": "Home" } },
+                { "op": "upsert_action", "shared": true, "name": "go-settings", "body": { "kind": "replace", "screen": "Settings" } }
+            ],
+            "component": {
+                "op": "upsert_component",
+                "name": "AppNavBar",
+                "params": [{ "name": "active", "type": "string" }],
+                "view": {
+                    "id": "root",
+                    "kind": "hstack",
+                    "props": { "gap": ":space/sm", "padding": ":space/sm", "bg": ":color/surface", "radius": ":radius/md", "width": ":fill", "align": ":center" },
+                    "children": [
+                        {
+                            "id": "home_tab",
+                            "kind": "button",
+                            "props": { "label": "Home", "bg": ":color/field", "color": ":color/text", "radius": ":radius/md", "on-tap": { "action": "go-home", "args": [] } },
+                            "states": [{ "name": "active", "when": { "kind": "binary", "op": "=", "left": { "kind": "var", "name": "active" }, "right": "Home" }, "props": { "bg": ":color/primary", "color": ":color/on-accent" } }]
+                        },
+                        {
+                            "id": "settings_tab",
+                            "kind": "button",
+                            "props": { "label": "Settings", "bg": ":color/field", "color": ":color/text", "radius": ":radius/md", "on-tap": { "action": "go-settings", "args": [] } },
+                            "states": [{ "name": "active", "when": { "kind": "binary", "op": "=", "left": { "kind": "var", "name": "active" }, "right": "Settings" }, "props": { "bg": ":color/primary", "color": ":color/on-accent" } }]
+                        }
+                    ]
+                }
+            },
+            "screen_usage": { "id": "nav", "kind": "AppNavBar", "props": { "active": "Home" } }
+        }
+    })
 }
 
 fn assets_reference() -> Value {
@@ -981,7 +1028,9 @@ fn screen_reference() -> Value {
             "back": { "kind": "back" }
         },
         "notes": [
-            "App-level shared states can be declared with upsert_state (shared: true) and are readable/writable from every screen.",
+            "App-level shared states can be declared with upsert_state (shared: true) and are readable/writable from every screen and shared component.",
+            "App-level shared actions can be declared with upsert_action (shared: true) and called from every screen and shared component (ideal for shared navigation bars and tab bars).",
+            "Reusable app chrome (navigation bars, tab bars, sidebars, headers) must be defined once via upsert_component and reused across screens rather than duplicated per screen.",
             "Node IDs are unique per screen; pass screen or 'ScreenName::node_id' when editing nodes across multiple screens.",
             "Screens can declare time-based loops in 'ticks' (on-tick) without needing any capability.",
             "Use upsert_tick / remove_tick for incremental timer edits, or pass 'ticks' inside replace_screen.",

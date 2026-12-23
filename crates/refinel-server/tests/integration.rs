@@ -7585,3 +7585,205 @@ async fn navigation_shared_state_screen_switcher_and_scoped_node_edits_via_sessi
         Some(&RuntimeValue::Str("Jordan".to_string()))
     );
 }
+
+#[tokio::test]
+async fn apply_edits_atomically_creates_shared_navbar_component_shared_actions_and_reuses_across_screens()
+{
+    let source = r##"(app StarterApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :field :light "#F1F5F9" :dark "#334155")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :on-accent :light "#FFFFFF" :dark "#0F172A")
+    (space :sm 8)
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (view
+      (vstack :id "root" :gap :space/md :padding :space/md :bg :color/bg
+        (text :id "heading" :value "Home" :size 24 :color :color/text)))))
+"##
+    .to_string();
+
+    let session = DevSession::from_source(source, None).expect("load starter app");
+    let mcp = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+
+    // Deliberately put replace_screen BEFORE upsert_component in apply_edits to verify
+    // order-independent atomic batching of shared actions + component + multi-screen updates.
+    let batch_res = mcp
+        .backend()
+        .call_tool(
+            "apply_edits",
+            json!({
+                "edits": [
+                    {
+                        "op": "upsert_state",
+                        "shared": true,
+                        "name": "app-title",
+                        "type": "string",
+                        "initial": "MyApp"
+                    },
+                    {
+                        "op": "upsert_action",
+                        "shared": true,
+                        "name": "go-home",
+                        "body": { "kind": "replace", "screen": "Home" }
+                    },
+                    {
+                        "op": "upsert_action",
+                        "shared": true,
+                        "name": "go-settings",
+                        "body": { "kind": "replace", "screen": "Settings" }
+                    },
+                    {
+                        "op": "replace_screen",
+                        "screen_name": "Home",
+                        "screen": {
+                            "name": "Home",
+                            "view": {
+                                "id": "root",
+                                "kind": "vstack",
+                                "props": { "gap": ":space/md", "padding": ":space/md", "bg": ":color/bg" },
+                                "children": [
+                                    { "id": "nav", "kind": "AppNavBar", "props": { "active": "Home" } },
+                                    { "id": "heading", "kind": "text", "props": { "value": "Home", "size": 24, "color": ":color/text" } }
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "op": "replace_screen",
+                        "screen_name": "Settings",
+                        "screen": {
+                            "name": "Settings",
+                            "view": {
+                                "id": "root",
+                                "kind": "vstack",
+                                "props": { "gap": ":space/md", "padding": ":space/md", "bg": ":color/bg" },
+                                "children": [
+                                    { "id": "nav", "kind": "AppNavBar", "props": { "active": "Settings" } },
+                                    { "id": "heading", "kind": "text", "props": { "value": "Settings", "size": 24, "color": ":color/text" } }
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "op": "upsert_component",
+                        "name": "AppNavBar",
+                        "params": [{ "name": "active", "type": "string" }],
+                        "view": {
+                            "id": "root",
+                            "kind": "hstack",
+                            "props": { "gap": ":space/sm", "padding": ":space/sm", "bg": ":color/surface", "radius": ":radius/md" },
+                            "children": [
+                                {
+                                    "id": "brand",
+                                    "kind": "text",
+                                    "props": { "value": { "kind": "var", "name": "app-title" }, "color": ":color/text" }
+                                },
+                                {
+                                    "id": "home_tab",
+                                    "kind": "button",
+                                    "props": { "label": "Home", "bg": ":color/field", "color": ":color/text", "radius": ":radius/md", "on-tap": { "action": "go-home", "args": [] } },
+                                    "states": [{
+                                        "name": "active",
+                                        "when": { "kind": "binary", "op": "=", "left": { "kind": "var", "name": "active" }, "right": "Home" },
+                                        "props": { "bg": ":color/primary", "color": ":color/on-accent" }
+                                    }]
+                                },
+                                {
+                                    "id": "settings_tab",
+                                    "kind": "button",
+                                    "props": { "label": "Settings", "bg": ":color/field", "color": ":color/text", "radius": ":radius/md", "on-tap": { "action": "go-settings", "args": [] } },
+                                    "states": [{
+                                        "name": "active",
+                                        "when": { "kind": "binary", "op": "=", "left": { "kind": "var", "name": "active" }, "right": "Settings" },
+                                        "props": { "bg": ":color/primary", "color": ":color/on-accent" }
+                                    }]
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }),
+        )
+        .await
+        .expect("atomic apply_edits with shared navbar component");
+    assert_eq!(batch_res["ok"], json!(true));
+
+    // get_document preserves AppNavBar as component instances (not expanded hstacks) on both screens.
+    let doc = session.get_document().await;
+    assert_eq!(doc.document.actions.len(), 2);
+    assert_eq!(doc.document.components.len(), 1);
+    assert_eq!(doc.document.components[0].name, "AppNavBar");
+    assert_eq!(doc.document.screens[0].view.children[0].kind, "AppNavBar");
+    assert_eq!(doc.document.screens[1].view.children[0].kind, "AppNavBar");
+
+    // Shared navigation action switches screens from Home -> Settings.
+    let diff = session
+        .invoke_action("go-settings", vec![])
+        .await
+        .expect("go-settings");
+    assert_eq!(diff.screen.as_deref(), Some("Settings"));
+
+    // Updating AppNavBar once via upsert_component updates the rendered tree on every screen.
+    let update_comp = mcp
+        .backend()
+        .call_tool(
+            "upsert_component",
+            json!({
+                "name": "AppNavBar",
+                "params": [{ "name": "active", "type": "string" }],
+                "view": {
+                    "id": "root",
+                    "kind": "hstack",
+                    "props": { "gap": ":space/md", "padding": ":space/sm", "bg": ":color/surface", "radius": ":radius/md" },
+                    "children": [
+                        { "id": "brand", "kind": "text", "props": { "value": { "kind": "var", "name": "app-title" }, "color": ":color/text" } },
+                        { "id": "home_tab", "kind": "button", "props": { "label": "Start", "bg": ":color/field", "color": ":color/text", "radius": ":radius/md", "on-tap": { "action": "go-home", "args": [] } } },
+                        { "id": "settings_tab", "kind": "button", "props": { "label": "Prefs", "bg": ":color/field", "color": ":color/text", "radius": ":radius/md", "on-tap": { "action": "go-settings", "args": [] } } }
+                    ]
+                }
+            }),
+        )
+        .await
+        .expect("update AppNavBar");
+    assert_eq!(update_comp["ok"], json!(true));
+
+    let (settings_snap, _) = session.snapshot().await;
+    assert_eq!(
+        settings_snap
+            .tree
+            .find_by_id("nav/home_tab")
+            .unwrap()
+            .props
+            .iter()
+            .find(|p| p.name == "label")
+            .map(|p| &p.value),
+        Some(&refinel_core::ResolvedPropValue::String { value: "Start".to_string() })
+    );
+    session.invoke_action("go-home", vec![]).await.expect("go-home");
+    let (home_snap, _) = session.snapshot().await;
+    assert_eq!(
+        home_snap
+            .tree
+            .find_by_id("nav/settings_tab")
+            .unwrap()
+            .props
+            .iter()
+            .find(|p| p.name == "label")
+            .map(|p| &p.value),
+        Some(&refinel_core::ResolvedPropValue::String { value: "Prefs".to_string() })
+    );
+
+    // Language reference exposes the components topic with shared navbar guidance.
+    let lang_ref = mcp
+        .backend()
+        .call_tool("get_language_reference", json!({ "topic": "components" }))
+        .await
+        .expect("get_language_reference components");
+    assert_eq!(lang_ref["topic"], json!("components"));
+    assert!(lang_ref["components"]["example_shared_navbar"].is_object());
+}

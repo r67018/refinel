@@ -695,6 +695,7 @@ impl HybridDocumentSpec {
             enums: self.enums.clone(),
             functions,
             states: Vec::new(),
+            actions: Vec::new(),
             screens,
         })
     }

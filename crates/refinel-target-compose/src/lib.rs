@@ -573,11 +573,26 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
 
 fn app_uses_store(app: &App) -> bool {
     !app.states.is_empty()
+        || !app.actions.is_empty()
         || app.screens.len() > 1
         || app
             .screens
             .iter()
             .any(|s| s.actions.iter().any(|a| a.body.contains_navigation()))
+}
+
+fn app_actions_use_capabilities(app: &App) -> bool {
+    app.actions
+        .iter()
+        .any(|a| refinel_core::stmt_contains_any_capability(&a.body))
+}
+
+fn kotlin_action_call_target(app: &App, screen: Option<&Screen>, name: &str) -> String {
+    let fn_name = kotlin_ident(name);
+    match app.resolve_action(screen, name) {
+        Some((refinel_core::ast::ActionScope::App, _)) => format!("__refinelStore.{fn_name}"),
+        _ => fn_name,
+    }
 }
 
 fn route_variant_name(screen_name: &str) -> String {
@@ -586,7 +601,11 @@ fn route_variant_name(screen_name: &str) -> String {
 
 fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
     let emit_ctx = EmitCtx::new(app, None);
+    let needs_context = app_actions_use_capabilities(app);
     let mut out = String::new();
+    if needs_context {
+        out.push_str("import android.content.Context\n");
+    }
     out.push_str("import androidx.compose.runtime.mutableStateListOf\n");
     if !app.states.is_empty() {
         out.push_str("import androidx.compose.runtime.mutableStateOf\n");
@@ -619,7 +638,11 @@ fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
     out.push_str(")\n\n");
 
     let initial_variant = route_variant_name(&app.screens[0].name);
-    out.push_str("class RefinelAppStore {\n");
+    if needs_context {
+        out.push_str("class RefinelAppStore(private val context: Context) {\n");
+    } else {
+        out.push_str("class RefinelAppStore {\n");
+    }
     out.push_str("    private var nextEntryId: Long = 1L\n");
     let _ = writeln!(
         out,
@@ -633,6 +656,11 @@ fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
             out,
             "    val {ident}State = mutableStateOf<{ty}>({init_code})"
         );
+        if !app.actions.is_empty() {
+            let _ = writeln!(out, "    private var {ident}: {ty}");
+            let _ = writeln!(out, "        get() = {ident}State.value");
+            let _ = writeln!(out, "        set(value) {{ {ident}State.value = value }}");
+        }
     }
     out.push('\n');
     out.push_str("    val canGoBack: Boolean\n");
@@ -653,6 +681,17 @@ fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
     out.push_str("            routeStack.removeAt(routeStack.lastIndex)\n");
     out.push_str("        }\n");
     out.push_str("    }\n");
+    if !app.actions.is_empty() {
+        let state_types: HashMap<&str, ValueType> = app
+            .states
+            .iter()
+            .map(|st| (st.name.as_str(), st.ty.clone()))
+            .collect();
+        for action in &app.actions {
+            out.push('\n');
+            emit_action_fn(&mut out, action, &state_types, &emit_ctx)?;
+        }
+    }
     out.push_str("}\n");
 
     Ok(out)
@@ -670,6 +709,7 @@ fn emit_app_entry_file(
         ));
     }
 
+    let needs_context = app_actions_use_capabilities(app);
     let mut out = String::new();
     out.push_str("import androidx.compose.foundation.layout.Box\n");
     out.push_str("import androidx.compose.foundation.layout.fillMaxSize\n");
@@ -677,10 +717,19 @@ fn emit_app_entry_file(
     out.push_str("import androidx.compose.runtime.key\n");
     out.push_str("import androidx.compose.runtime.remember\n");
     out.push_str("import androidx.compose.ui.Modifier\n");
-    out.push_str("import androidx.compose.ui.layout.layout\n\n");
+    out.push_str("import androidx.compose.ui.layout.layout\n");
+    if needs_context {
+        out.push_str("import androidx.compose.ui.platform.LocalContext\n");
+    }
+    out.push('\n');
     out.push_str("@Composable\n");
     let _ = writeln!(out, "fun {app_name}() {{");
-    out.push_str("    val store = remember { RefinelAppStore() }\n");
+    if needs_context {
+        out.push_str("    val context = LocalContext.current\n");
+        out.push_str("    val store = remember(context) { RefinelAppStore(context) }\n");
+    } else {
+        out.push_str("    val store = remember { RefinelAppStore() }\n");
+    }
     out.push_str("    Box(modifier = Modifier.fillMaxSize()) {\n");
     out.push_str("        for ((index, entry) in store.routeStack.withIndex()) {\n");
     out.push_str("            key(entry.id) {\n");
@@ -1072,14 +1121,18 @@ fn emit_screen_file(
     for st in &screen.states {
         state_types.insert(st.name.as_str(), st.ty.clone());
     }
-    let actions: HashMap<&str, &ActionDecl> = screen
+    let mut actions: HashMap<&str, &ActionDecl> = app
         .actions
         .iter()
         .map(|a| (a.name.as_str(), a))
         .collect();
+    for a in &screen.actions {
+        actions.insert(a.name.as_str(), a);
+    }
 
     let mut usage = ScreenUsage {
-        has_async_action: screen.actions.iter().any(action_is_async),
+        has_async_action: screen.actions.iter().any(action_is_async)
+            || app.actions.iter().any(action_is_async),
         has_capabilities: !app.capabilities.is_empty(),
         has_animation_trigger: screen.actions.iter().any(|a| a.body.contains_animate())
             || refinel_core::view_has_animation_trigger(&screen.view),
@@ -1390,12 +1443,22 @@ fn emit_stmt(
                 }
                 format!("RefinelRoute.{variant}({})", rendered_args.join(", "))
             };
-            let _ = writeln!(out, "{pad}__refinelStore.{method}({route_expr})");
+            let store_receiver = if ctx.screen.is_some() {
+                "__refinelStore."
+            } else {
+                "this."
+            };
+            let _ = writeln!(out, "{pad}{store_receiver}{method}({route_expr})");
             let _ = writeln!(out, "{pad}return@{action_fn_name}");
             Ok(())
         }
         Stmt::Back { .. } => {
-            let _ = writeln!(out, "{pad}__refinelStore.back()");
+            let store_receiver = if ctx.screen.is_some() {
+                "__refinelStore."
+            } else {
+                "this."
+            };
+            let _ = writeln!(out, "{pad}{store_receiver}back()");
             let _ = writeln!(out, "{pad}return@{action_fn_name}");
             Ok(())
         }
@@ -1749,7 +1812,7 @@ fn emit_view_node(
             {
                 let action_decl = ctx.actions.get(name.as_str()).copied();
                 let is_async = action_decl.is_some_and(action_is_async);
-                let fn_name = kotlin_ident(name);
+                let fn_name = kotlin_action_call_target(ctx.app, ctx.emit.screen, name);
                 let mut call_args = Vec::with_capacity(args.len());
                 for (idx, arg) in args.iter().enumerate() {
                     let expected = action_decl
@@ -1945,7 +2008,7 @@ fn emit_view_node(
             {
                 let action_decl = ctx.actions.get(name.as_str()).copied();
                 let is_async = action_decl.is_some_and(action_is_async);
-                let fn_name = kotlin_ident(name);
+                let fn_name = kotlin_action_call_target(ctx.app, ctx.emit.screen, name);
                 let mut call_args = Vec::with_capacity(args.len());
                 for (idx, arg) in args.iter().enumerate() {
                     let expected = action_decl

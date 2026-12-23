@@ -696,6 +696,7 @@ pub(crate) fn parse_instance(
                 name: key.to_string(),
                 kind: param.kind.clone(),
                 value,
+                explicit: true,
                 key_span,
                 value_span: val.span,
             });
@@ -742,6 +743,7 @@ pub(crate) fn parse_instance(
                 name: param.name.clone(),
                 kind: param.kind.clone(),
                 value: default.clone(),
+                explicit: false,
                 key_span: param.name_span,
                 value_span: param.default_span.unwrap_or(param.span),
             });
@@ -828,16 +830,20 @@ fn expand(
     root.props_insert_offset = props_insert_offset;
     // Overrides are applied after substitution because they belong to the
     // call site scope, not the component body.
+    let instance_overrides = overrides.clone();
     for prop in overrides {
         match root.props.iter_mut().find(|p| p.name == prop.name) {
             Some(existing) => *existing = prop,
             None => root.props.push(prop),
         }
     }
+    let slot_children = children.clone();
     root.component = ctx.current.map(|(name, _)| name.to_string());
     root.instance = Some(Box::new(ComponentInstance {
         component: decl.name.clone(),
         args,
+        overrides: instance_overrides,
+        slot_children,
         call_span,
     }));
 
@@ -1804,6 +1810,12 @@ fn subst_view(node: &mut ViewNode, scope: &Scope, st: &mut SubstState) -> Result
     if let Some(instance) = node.instance.as_mut() {
         for arg in &mut instance.args {
             subst_prop_value(&mut arg.value, &mut arg.value_span, scope, st)?;
+        }
+        for prop in &mut instance.overrides {
+            subst_prop_value(&mut prop.value, &mut prop.value_span, scope, st)?;
+        }
+        for child in &mut instance.slot_children {
+            subst_view(child, scope, st)?;
         }
     }
     if let Some(cond) = node.condition.as_mut() {

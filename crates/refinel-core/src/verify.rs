@@ -284,6 +284,7 @@ pub fn verify_app_for_target(source: &str, app: &App, target: Option<TargetId>) 
         enums_by_name: HashMap::new(),
         app_fns: HashMap::new(),
         app_states: HashMap::new(),
+        app_actions: HashMap::new(),
         screens_by_name: HashMap::new(),
     };
     verifier.verify();
@@ -311,7 +312,36 @@ pub fn verify_app_for_target(source: &str, app: &App, target: Option<TargetId>) 
 fn component_check_app(app: &App, comp: &ComponentDecl) -> App {
     let mut synthetic = app.clone();
     synthetic.components = Vec::new();
-    synthetic.states = Vec::new();
+    let value_param_names: HashSet<&str> = comp
+        .params
+        .iter()
+        .filter(|p| matches!(p.kind, ComponentParamKind::Value(_)))
+        .map(|p| p.name.as_str())
+        .collect();
+    let action_param_names: HashSet<&str> = comp
+        .params
+        .iter()
+        .filter(|p| p.kind == ComponentParamKind::Action)
+        .map(|p| p.name.as_str())
+        .collect();
+    synthetic
+        .states
+        .retain(|st| !value_param_names.contains(st.name.as_str()));
+    synthetic.actions = app
+        .actions
+        .iter()
+        .filter(|a| !action_param_names.contains(a.name.as_str()))
+        .map(|a| ActionDecl {
+            name: a.name.clone(),
+            name_span: a.name_span,
+            params: a.params.clone(),
+            body: Stmt::Do {
+                stmts: Vec::new(),
+                span: a.span,
+            },
+            span: a.span,
+        })
+        .collect();
     let states = comp
         .params
         .iter()
@@ -431,6 +461,7 @@ pub fn infer_expr_type(
             .iter()
             .map(|s| (s.name.as_str(), s.ty.clone()))
             .collect(),
+        app_actions: app.actions.iter().map(|a| (a.name.as_str(), a)).collect(),
         screens_by_name: app.screens.iter().map(|s| (s.name.as_str(), s)).collect(),
     };
     let screen_fns: HashMap<&str, &FnDecl> = screen
@@ -721,6 +752,7 @@ struct Verifier<'a> {
     enums_by_name: HashMap<&'a str, &'a EnumDecl>,
     app_fns: HashMap<&'a str, &'a FnDecl>,
     app_states: HashMap<&'a str, ValueType>,
+    app_actions: HashMap<&'a str, &'a ActionDecl>,
     screens_by_name: HashMap<&'a str, &'a Screen>,
 }
 
@@ -769,6 +801,8 @@ impl<'a> Verifier<'a> {
         self.verify_types();
         self.verify_app_functions();
         self.verify_app_states();
+        self.register_screens();
+        self.verify_app_actions();
         self.verify_components();
         self.verify_screens();
     }
@@ -1812,7 +1846,7 @@ impl<'a> Verifier<'a> {
         );
     }
 
-    fn verify_screens(&mut self) {
+    fn register_screens(&mut self) {
         if self.app.screens.is_empty() {
             self.error(
                 "missing_screen",
@@ -1872,6 +1906,81 @@ impl<'a> Verifier<'a> {
                     &format!("parameter '{}' of screen '{}'", param.name, screen.name),
                 );
             }
+        }
+    }
+
+    fn verify_app_actions(&mut self) {
+        for action in &self.app.actions {
+            if self
+                .app_actions
+                .insert(action.name.as_str(), action)
+                .is_some()
+            {
+                self.error(
+                    "duplicate_action",
+                    format!("duplicate shared action '{}'", action.name),
+                    action.name_span,
+                );
+            }
+        }
+
+        let empty_screen_fns: HashMap<&'a str, &'a FnDecl> = HashMap::new();
+        let empty_param_names: HashSet<&'a str> = HashSet::new();
+        let empty_animation_targets: HashMap<&'a str, bool> = HashMap::new();
+        let state_types = self.app_states.clone();
+        let base_env: HashMap<&'a str, InferredType> = state_types
+            .iter()
+            .map(|(k, v)| (*k, InferredType::Known(v.clone())))
+            .collect();
+        let action_ctx = CheckCtx {
+            screen_fns: &empty_screen_fns,
+            allow_capabilities: true,
+            enclosing_fn: None,
+            forbidden_states: None,
+        };
+
+        for action in &self.app.actions {
+            let mut action_env = base_env.clone();
+            let mut seen_params = HashSet::new();
+            for param in &action.params {
+                if !seen_params.insert(param.name.as_str()) {
+                    self.error(
+                        "duplicate_param",
+                        format!(
+                            "duplicate parameter '{}' in shared action '{}'",
+                            param.name, action.name
+                        ),
+                        param.span,
+                    );
+                }
+                let param_ty = match &param.ty {
+                    Some(t) => {
+                        self.verify_value_type(
+                            t,
+                            param.span,
+                            false,
+                            &format!("parameter '{}' of shared action '{}'", param.name, action.name),
+                        );
+                        InferredType::Known(t.clone())
+                    }
+                    None => InferredType::Any,
+                };
+                action_env.insert(param.name.as_str(), param_ty);
+            }
+            self.check_stmt(
+                &action.body,
+                &state_types,
+                &empty_param_names,
+                &action_env,
+                &action_ctx,
+                &empty_animation_targets,
+            );
+        }
+    }
+
+    fn verify_screens(&mut self) {
+        if self.app.screens.is_empty() {
+            return;
         }
         for screen in &self.app.screens {
             self.verify_screen(screen);
@@ -1993,13 +2102,20 @@ impl<'a> Verifier<'a> {
             );
         }
 
-        // 4. Collect action declarations & check uniqueness
-        let mut actions_by_name: HashMap<&'a str, &'a ActionDecl> = HashMap::new();
+        // 4. Collect action declarations & check uniqueness (include app-level shared actions)
+        let mut actions_by_name: HashMap<&'a str, &'a ActionDecl> = self.app_actions.clone();
+        let mut screen_action_names: HashSet<&'a str> = HashSet::new();
         for action in &screen.actions {
-            if actions_by_name
-                .insert(action.name.as_str(), action)
-                .is_some()
-            {
+            if self.app_actions.contains_key(action.name.as_str()) {
+                self.error(
+                    "duplicate_action",
+                    format!(
+                        "action '{}' in screen '{}' duplicates an app-level shared action",
+                        action.name, screen.name
+                    ),
+                    action.name_span,
+                );
+            } else if !screen_action_names.insert(action.name.as_str()) {
                 self.error(
                     "duplicate_action",
                     format!(
@@ -2008,6 +2124,8 @@ impl<'a> Verifier<'a> {
                     ),
                     action.name_span,
                 );
+            } else {
+                actions_by_name.insert(action.name.as_str(), action);
             }
         }
 

@@ -1002,11 +1002,20 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
 
 fn app_uses_store(app: &App) -> bool {
     !app.states.is_empty()
+        || !app.actions.is_empty()
         || app.screens.len() > 1
         || app
             .screens
             .iter()
             .any(|s| s.actions.iter().any(|a| a.body.contains_navigation()))
+}
+
+fn swift_action_call_target(app: &App, screen: Option<&Screen>, name: &str) -> String {
+    let method = swift_ident(name);
+    match app.resolve_action(screen, name) {
+        Some((refinel_core::ast::ActionScope::App, _)) => format!("refinelStore.{method}"),
+        _ => method,
+    }
 }
 
 fn route_case_name(screen_name: &str) -> String {
@@ -1087,6 +1096,29 @@ fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
     out.push_str("            routeStack.removeLast()\n");
     out.push_str("        }\n");
     out.push_str("    }\n");
+    if !app.actions.is_empty() {
+        let state_types: HashMap<&str, ValueType> = app
+            .states
+            .iter()
+            .map(|st| (st.name.as_str(), st.ty.clone()))
+            .collect();
+        let action_ctx = EmitCtx {
+            app,
+            screen: None,
+            auto_await: true,
+            shared_store_prefix: None,
+        };
+        for action in &app.actions {
+            out.push('\n');
+            emit_action_method_with_visibility(
+                &mut out,
+                action,
+                &state_types,
+                &action_ctx,
+                "public",
+            )?;
+        }
+    }
     out.push_str("}\n");
 
     Ok(out)
@@ -1189,11 +1221,14 @@ fn emit_screen_file(
     for st in &screen.states {
         state_types.insert(st.name.as_str(), st.ty.clone());
     }
-    let actions_map: HashMap<&str, &ActionDecl> = screen
+    let mut actions_map: HashMap<&str, &ActionDecl> = app
         .actions
         .iter()
         .map(|a| (a.name.as_str(), a))
         .collect();
+    for a in &screen.actions {
+        actions_map.insert(a.name.as_str(), a);
+    }
     let pure_ctx = EmitCtx {
         app,
         screen: Some(screen),
@@ -1331,6 +1366,16 @@ fn emit_action_method(
     state_types: &HashMap<&str, ValueType>,
     ctx: &EmitCtx<'_>,
 ) -> Result<(), CompileError> {
+    emit_action_method_with_visibility(out, action, state_types, ctx, "private")
+}
+
+fn emit_action_method_with_visibility(
+    out: &mut String,
+    action: &ActionDecl,
+    state_types: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
+    visibility: &str,
+) -> Result<(), CompileError> {
     let is_async = action.is_async() || stmt_contains_async_capability(&action.body);
     let method_name = swift_ident(&action.name);
 
@@ -1347,13 +1392,13 @@ fn emit_action_method(
         out.push_str("    @MainActor\n");
         let _ = writeln!(
             out,
-            "    private func {method_name}({}) async {{",
+            "    {visibility} func {method_name}({}) async {{",
             params_swift.join(", ")
         );
     } else {
         let _ = writeln!(
             out,
-            "    private func {method_name}({}) {{",
+            "    {visibility} func {method_name}({}) {{",
             params_swift.join(", ")
         );
     }
@@ -1432,12 +1477,22 @@ fn emit_stmt(
                 }
                 format!(".{case_name}({})", rendered_args.join(", "))
             };
-            let _ = writeln!(out, "{pad}refinelStore.{method}({route_expr})");
+            let store_receiver = if ctx.screen.is_some() {
+                "refinelStore"
+            } else {
+                "self"
+            };
+            let _ = writeln!(out, "{pad}{store_receiver}.{method}({route_expr})");
             let _ = writeln!(out, "{pad}return");
             Ok(())
         }
         Stmt::Back { .. } => {
-            let _ = writeln!(out, "{pad}refinelStore.back()");
+            let store_receiver = if ctx.screen.is_some() {
+                "refinelStore"
+            } else {
+                "self"
+            };
+            let _ = writeln!(out, "{pad}{store_receiver}.back()");
             let _ = writeln!(out, "{pad}return");
             Ok(())
         }
@@ -1808,7 +1863,7 @@ fn emit_view_node(
                     let action_decl = actions.get(name).copied();
                     let is_async = action_decl
                         .is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
-                    let method = swift_ident(name);
+                    let method = swift_action_call_target(app, ctx.screen, name);
                     let mut call_args = Vec::with_capacity(args.len());
                     for (idx, arg) in args.iter().enumerate() {
                         let expected = action_decl
@@ -2009,7 +2064,7 @@ fn emit_view_node(
                     let action_decl = actions.get(name).copied();
                     let is_async = action_decl
                         .is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
-                    let method = swift_ident(name);
+                    let method = swift_action_call_target(app, ctx.screen, name);
                     let mut call_args = Vec::with_capacity(args.len());
                     for (idx, arg) in args.iter().enumerate() {
                         let expected = action_decl
@@ -2257,7 +2312,7 @@ fn emit_view_node(
             if let Some(change) = node.prop("on-change")
                 && let PropValue::ActionCall { name, args } = &change.value
             {
-                let method = swift_ident(name);
+                let method = swift_action_call_target(app, ctx.screen, name);
                 let mut call_args = Vec::with_capacity(args.len());
                 for arg in args {
                     call_args.push(emit_expr(arg, env, None, true, ctx)?);
@@ -2297,7 +2352,7 @@ fn emit_view_node(
             if let Some(change) = node.prop("on-change")
                 && let PropValue::ActionCall { name, args } = &change.value
             {
-                let method = swift_ident(name);
+                let method = swift_action_call_target(app, ctx.screen, name);
                 let mut call_args = Vec::with_capacity(args.len());
                 for arg in args {
                     call_args.push(emit_expr(arg, env, None, true, ctx)?);

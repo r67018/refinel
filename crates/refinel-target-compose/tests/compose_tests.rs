@@ -1092,11 +1092,14 @@ fn compile_compose_navigation_shared_state_and_typed_params() {
     assert!(store.contains("fun navigate(route: RefinelRoute)"));
     assert!(store.contains("fun replace(route: RefinelRoute)"));
     assert!(store.contains("fun back()"));
+    assert!(store.contains("fun goHome()"));
+    assert!(store.contains("fun openSettings()"));
 
     let detail = &bundle.files["DetailScreen.kt"];
     assert!(detail.contains("fun DetailScreen(__refinelStore: RefinelAppStore, noteId: Int)"));
     assert!(detail.contains("var notes by __refinelStore.notesState"));
     assert!(detail.contains("__refinelStore.back()"));
+    assert!(detail.contains("__refinelStore.goHome()"));
 
     let entry = &bundle.files["NotesApp.kt"];
     assert!(entry.contains("is RefinelRoute.Detail -> DetailScreen(store, route.noteId)"));
