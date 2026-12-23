@@ -1,0 +1,59 @@
+{
+  "model_label": "Gemini Helium Low",
+  "task_id": "sla_analytics",
+  "mode": "ts_dsl",
+  "transcript_path": "",
+  "attempts": [
+    {
+      "task_id": "sla_analytics",
+      "mode": "ts_dsl",
+      "passed": false,
+      "decode_ok": true,
+      "static_verified": false,
+      "aot_compiled_all_targets": false,
+      "runtime_checks_passed": 0,
+      "failure_stage": "static_verification",
+      "error_message": "[invalid_prop_value] line 74: property ':color' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :color ...) on the same node when the color depends on state\n[invalid_prop_value] line 75: property ':bg' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :bg ...) on the same node when the color depends on state\n[invalid_prop_value] line 75: property ':color' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :color ...) on the same node when the color depends on state",
+      "repair_prompt": "Verification failed at stage `StaticVerification` with the following error(s):\n\n[invalid_prop_value] line 74: property ':color' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :color ...) on the same node when the color depends on state\n[invalid_prop_value] line 75: property ':bg' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :bg ...) on the same node when the color depends on state\n[invalid_prop_value] line 75: property ':color' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :color ...) on the same node when the color depends on state\n\nFix all reported issues while preserving all task requirements. Output ONLY the complete corrected TS-DSL `app ... { ... }` definition with no extra commentary.",
+      "payload_metrics": {
+        "raw_lines": 161,
+        "raw_chars": 5886,
+        "canonical_lines": 132,
+        "canonical_chars": 5551
+      },
+      "compiled_rfl_lines": 78
+    },
+    {
+      "task_id": "sla_analytics",
+      "mode": "ts_dsl",
+      "passed": true,
+      "decode_ok": true,
+      "static_verified": true,
+      "aot_compiled_all_targets": true,
+      "runtime_checks_passed": 8,
+      "failure_stage": null,
+      "error_message": null,
+      "repair_prompt": null,
+      "payload_metrics": {
+        "raw_lines": 163,
+        "raw_chars": 5976,
+        "canonical_lines": 132,
+        "canonical_chars": 5607
+      },
+      "compiled_rfl_lines": 80
+    }
+  ],
+  "model_slug": "helium_low",
+  "stats": {
+    "first_turn_latency_sec": 9.0,
+    "first_turn_output_tokens": 2711,
+    "model_id": "gemini-helium-low",
+    "planner_steps": 4,
+    "pure_generation_sec": 16.0,
+    "total_cache_read_tokens": 24411,
+    "total_input_tokens": 30044,
+    "total_output_tokens": 4731,
+    "total_wall_sec": 56.0,
+    "unauthorized_tool_calls": []
+  }
+}

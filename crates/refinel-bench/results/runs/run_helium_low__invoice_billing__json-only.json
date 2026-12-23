@@ -1,0 +1,40 @@
+{
+  "model_label": "Gemini Helium Low",
+  "task_id": "invoice_billing",
+  "mode": "json_only",
+  "transcript_path": "",
+  "attempts": [
+    {
+      "task_id": "invoice_billing",
+      "mode": "json_only",
+      "passed": true,
+      "decode_ok": true,
+      "static_verified": true,
+      "aot_compiled_all_targets": true,
+      "runtime_checks_passed": 8,
+      "failure_stage": null,
+      "error_message": null,
+      "repair_prompt": null,
+      "payload_metrics": {
+        "raw_lines": 659,
+        "raw_chars": 22490,
+        "canonical_lines": 1164,
+        "canonical_chars": 31614
+      },
+      "compiled_rfl_lines": 70
+    }
+  ],
+  "model_slug": "helium_low",
+  "stats": {
+    "first_turn_latency_sec": 18.0,
+    "first_turn_output_tokens": 6596,
+    "model_id": "gemini-helium-low",
+    "planner_steps": 2,
+    "pure_generation_sec": 18.0,
+    "total_cache_read_tokens": 8782,
+    "total_input_tokens": 15432,
+    "total_output_tokens": 6606,
+    "total_wall_sec": 18.0,
+    "unauthorized_tool_calls": []
+  }
+}

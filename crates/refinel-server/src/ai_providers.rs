@@ -1,23 +1,35 @@
 use crate::ai_config::{AiBackendKind, AiConfig, AvailableModel, ResolvedCliInvocation};
-use crate::mcp::tool_definitions;
+use crate::mcp::{is_known_tool, tool_definitions};
 use crate::storage::{SecretStore, default_secret_store};
+use refinel_core::schema::prompt_language_summary;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Notify;
 
-const HTTP_STATUS_MARKER: &str = "__REFINEL_HTTP_STATUS__:";
 const TURN_TIMEOUT: Duration = Duration::from_secs(180);
 const MODEL_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_http_client() -> &'static reqwest::Client {
+    SHARED_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct CancelHandle {
@@ -113,18 +125,36 @@ pub enum AiEditScope {
 
 pub struct PromptContext<'a> {
     pub scope: &'a AiEditScope,
+    pub active_screen: Option<&'a str>,
 }
 
 pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> String {
+    let language_summary = prompt_language_summary();
     let mut prompt = match ctx.scope {
-        AiEditScope::Screen => "あなたは Refinel Studio のUI編集アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\
-             ソースコードは直接書かず、構造化ツールだけで編集する。編集前に get_document と必要なら get_state で現在の内容を確認し、検証エラーは自分で直す。出力確認を頼まれたら compile を使う。\n\
-             対象スコープ: 画面全体。単一の数値や色の指定は適用して完了する。方向性に選択肢があるデザイン依頼では propose_variants で2〜3案を出す。基本構成を置いた後は余白、文字サイズ、色、角丸、配置を見直して仕上げる。完了は日本語で簡潔に報告する。\n"
-            .to_string(),
+        AiEditScope::Screen => {
+            let screen_scope = match ctx
+                .active_screen
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                Some(name) => format!(
+                    "対象スコープ: 画面全体。画面は {name}。get_document は screen、replace_screen は screen_name と screen.name に {name}。新規画面は禁止。"
+                ),
+                None => "対象スコープ: 画面全体。".to_string(),
+            };
+            format!(
+                "Refinel StudioのUI編集AI。日本語で簡潔に、括弧や内部記法・ツール名を書かず見た目だけ伝える。\n\
+                 画面情報は同梱済み。確認だけの get_document や verify は呼ばず即編集しエラーは直す。出力確認は compile。\n\
+                 再利用UIは upsert_component。状態別は if 複製せず states / upsert_state で英語標準ID。\n\
+                 {screen_scope}単発は update_node の props、複数は apply_edits、比較依頼のみ propose_variants。1回で整えて即適用。\n\
+                 {language_summary}\n"
+            )
+        }
         AiEditScope::Node { node_id } => format!(
             "あなたは Refinel Studio のコンポーネント個別調整アシスタントです。日本語で簡潔に答え、括弧は使わない。回答に内部記法やツール名を書かず、見た目の変更だけを伝える。\n\
-             ソースコードは直接書かず、update_node だけで編集する。編集前に get_document と get_selection で対象を確認し、検証エラーは自分で直す。単一の数値や色の指定は適用して完了する。余白、文字サイズ、色、角丸、配置を見直して仕上げ、完了は日本語で簡潔に報告する。\n\
-             対象スコープ: 選択中コンポーネント {node_id} のみ。他のコンポーネントや共有トークン、共有スタイルは変更しない。\n"
+             ソースコードは直接書かず、update_node だけで編集する。node_id \"{node_id}\" の情報とトークンは指示と同梱されるため、確認だけの get_document や verify は呼ばず直ちに update_node を呼ぶ。複数プロパティは update_node の props でまとめて指定し、状態ごとの見た目変更は同じコンポーネント上の upsert_state や state 指定で行い、状態名は英語の標準IDにする。検証エラーは自分で直す。1回で余白、文字サイズ、色、角丸、配置を整えて即適用する。\n\
+             対象スコープ: 選択中コンポーネント {node_id} のみ。他のコンポーネントや共有トークン、共有スタイルは変更しない。\n\
+             使えるプロパティやアニメーション指定に迷ったら推測せず get_language_reference を呼ぶ。\n"
         ),
     };
 
@@ -133,14 +163,16 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
             AiEditScope::Screen => {
                 prompt.push_str(
                     "\nツール呼び出しは <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>。複数同時可。\n\
-                     ツール: get_document {screen?,node_id?}, get_state {}, get_selection {}, update_node {node_id,prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node}, insert_node {parent_id,index?,node}, replace_node {node_id,node}, remove_node {node_id}, apply_edits {edits:[{tool,arguments}]}, replace_screen {screen}, remove_screen {name}, propose_variants {variants:[{title,screen}]}, set_capabilities {capabilities}, upsert_token/remove_token {category,name,light?,dark?,value?}, upsert_style/remove_style {name,props?}, upsert_record/remove_record {name,fields?}, upsert_enum/remove_enum {name,variants?}, upsert_function/remove_function {screen?,name,...}, upsert_state/remove_state {screen?,name,...}, upsert_action/remove_action {screen?,name,...}, rename_app {name}, verify {target?}, compile {target?}\n\
-                     値はリテラル、\":keyword/:token\"、{\"action\":\"名前\",\"args\":[...]}、{\"bind\":\"状態\"}、式オブジェクト。式は {\"kind\":\"var\",\"name\":\"x\"} などの kind 形式。ノードは {id,kind,props,children?,condition?,for?}、画面は {name,view,states?,functions?,actions?}。既存の get_document の形に合わせる。結果を見て必要なら続け、最後はツールタグなしで日本語の短い完了報告だけを返す。\n",
+                     ツール: get_document {screen?,node_id?,summary?}, get_language_reference {topic?}, update_node {node_id,state?,when?,upsert_state?,remove_state?,props?|prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node,ops?}, apply_edits {edits:[{op,...}]}, propose_variants {variants:[{title,screen}]}, list_components {}, get_component {name}, upsert_component {name,file?,params?,view,import?}, remove_component {name,file?}, verify {target?}, compile {target?,output_dir?}\n\
+                     apply_edits の op: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state, remove_state, upsert_action, remove_action, upsert_tick, remove_tick, rename_app。各 edit は {\"op\":\"名前\",...引数}。複数プロパティは update_node の props で一括指定し、null で削除する。\n\
+                     コンポーネントは params の名前を view 内の props 値や式の変数として参照し、子要素の位置に kind \"slot\" を置く。画面から kind にコンポーネント名を指定して props を渡す。\n\
+                     値はリテラル、\":keyword/:token\"、{\"action\":\"名前\",\"args\":[...]}、{\"bind\":\"状態\"}、式オブジェクト。式は {\"kind\":\"var\",\"name\":\"x\"} などの kind 形式。ノードは {id,kind,props,states?,children?,condition?,for?}、状態上書きは {name,when,props?}、画面は {name,view,states?,functions?,actions?,ticks?}。既存の get_document の形に合わせ、仕様確認は必要な topic だけ get_language_reference で行い、早めに編集する。結果を見て必要なら続け、最後はツールタグなしで日本語の短い完了報告だけを返す。\n",
                 );
             }
             AiEditScope::Node { node_id } => {
                 prompt.push_str(&format!(
                     "\nツール呼び出しは <refinel_tool>{{\"name\":\"ツール名\",\"arguments\":{{...}}}}</refinel_tool>。複数同時可。\n\
-                     ツール: get_document {{node_id?}}, get_selection {{}}, get_state {{}}, update_node {{\"node_id\":\"{node_id}\",prop,value|token_ref|icon_ref|remove}}, verify {{target?}}\n\
+                     ツール: get_document {{node_id?,summary?}}, get_language_reference {{topic?}}, update_node {{\"node_id\":\"{node_id}\",state?,when?,upsert_state?,remove_state?,props?|prop,value|token_ref|icon_ref|remove}}, verify {{target?}}\n\
                      結果を見て必要なら修正し、最後はツールタグなしで日本語の短い完了報告だけを返す。\n"
                 ));
             }
@@ -195,12 +227,86 @@ pub(crate) fn sanitize_conversation_history(history: &mut Vec<ConversationItem>)
     *history = cleaned;
 }
 
+fn is_snapshot_tool_result(result: &ToolResultItem) -> bool {
+    !result.is_error && matches!(result.tool_name.as_str(), "get_document" | "get_source")
+}
+
+fn compact_tool_result_output(result: &mut ToolResultItem) {
+    let parsed = serde_json::from_str::<Value>(&result.output_json).ok();
+    if parsed
+        .as_ref()
+        .and_then(|value| value.get("omitted"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return;
+    }
+    let mut stub = serde_json::Map::new();
+    stub.insert("omitted".to_string(), Value::Bool(true));
+    stub.insert(
+        "reason".to_string(),
+        Value::String("superseded".to_string()),
+    );
+    if let Some(obj) = parsed.as_ref().and_then(Value::as_object) {
+        if let Some(revision) = obj.get("revision") {
+            stub.insert("revision".to_string(), revision.clone());
+        }
+        if let Some(active_screen) = obj.get("active_screen") {
+            stub.insert("active_screen".to_string(), active_screen.clone());
+        }
+    }
+    result.output_json = Value::Object(stub).to_string();
+}
+
+/// Replaces stale document/source snapshots with compact stubs.
+///
+/// A snapshot is stale when a later user turn started or a newer non-error
+/// `get_document`/`get_source` result superseded it. The latest snapshot in the
+/// active user turn stays intact so prompt prefix caching remains stable.
+pub(crate) fn compact_stale_document_results(history: &mut [ConversationItem]) {
+    let mut saw_later_user = false;
+    let mut saw_later_snapshot = false;
+    for item in history.iter_mut().rev() {
+        match item {
+            ConversationItem::User(_) => {
+                saw_later_user = true;
+            }
+            ConversationItem::ToolResults(results) => {
+                for result in results.iter_mut().rev() {
+                    if !is_snapshot_tool_result(result) {
+                        continue;
+                    }
+                    if saw_later_user || saw_later_snapshot {
+                        compact_tool_result_output(result);
+                    }
+                    saw_later_snapshot = true;
+                }
+            }
+            ConversationItem::Assistant { .. } => {}
+        }
+    }
+}
+
 /// Returns a bounded, structurally valid slice of conversation history.
 ///
 /// The latest user request is always retained, even when a long tool loop has
 /// pushed it outside the recent-items budget. A window never starts in the
-/// middle of an assistant tool call and its results.
+/// middle of an assistant tool call and its results. Tool payloads from
+/// earlier user requests are compacted so they do not keep inflating provider
+/// requests, while the current request keeps its accumulated read results.
 pub(crate) fn conversation_window(
+    history: &[ConversationItem],
+    max_items: usize,
+) -> Vec<ConversationItem> {
+    let mut window = window_conversation_items(history, max_items);
+    if !window.is_empty() {
+        compact_stale_document_results(&mut window);
+        compact_conversation_window(&mut window);
+    }
+    window
+}
+
+fn window_conversation_items(
     history: &[ConversationItem],
     max_items: usize,
 ) -> Vec<ConversationItem> {
@@ -236,8 +342,81 @@ pub(crate) fn conversation_window(
     window
 }
 
+const MAX_HISTORY_TOOL_OUTPUT_CHARS: usize = 8_000;
+const MAX_HISTORY_SINGLE_TOOL_OUTPUT_CHARS: usize = 1_500;
+const MAX_HISTORY_TOOL_ARGUMENT_CHARS: usize = 4_000;
+const MAX_HISTORY_SINGLE_TOOL_ARGUMENT_CHARS: usize = 400;
+const MAX_ACTIVE_TOOL_OUTPUT_CHARS: usize = 64_000;
+const MAX_ACTIVE_TOOL_ARGUMENT_CHARS: usize = 24_000;
+const COMPACTED_TOOL_OUTPUT: &str = "{\"truncated\":true}";
+
+fn compact_conversation_window(items: &mut [ConversationItem]) {
+    let latest_user = items
+        .iter()
+        .rposition(|item| matches!(item, ConversationItem::User(_)));
+    let latest_group = items.iter().rposition(|item| {
+        matches!(
+            item,
+            ConversationItem::Assistant { tool_calls, .. } if !tool_calls.is_empty()
+        )
+    });
+    let protect_from =
+        latest_group.filter(|index| latest_user.is_none_or(|user| *index > user));
+    let mut active_output_budget = MAX_ACTIVE_TOOL_OUTPUT_CHARS;
+    let mut active_argument_budget = MAX_ACTIVE_TOOL_ARGUMENT_CHARS;
+    let mut old_output_budget = MAX_HISTORY_TOOL_OUTPUT_CHARS;
+    let mut old_argument_budget = MAX_HISTORY_TOOL_ARGUMENT_CHARS;
+    for (index, item) in items.iter_mut().enumerate().rev() {
+        if protect_from.is_some_and(|protected| index >= protected) {
+            continue;
+        }
+        let active_turn = latest_user.is_some_and(|user| index > user);
+        match item {
+            ConversationItem::ToolResults(results) => {
+                for result in results.iter_mut().rev() {
+                    let chars = result.output_json.chars().count();
+                    if active_turn {
+                        if chars <= active_output_budget {
+                            active_output_budget -= chars;
+                        } else {
+                            result.output_json = COMPACTED_TOOL_OUTPUT.to_string();
+                        }
+                    } else if chars <= MAX_HISTORY_SINGLE_TOOL_OUTPUT_CHARS
+                        && chars <= old_output_budget
+                    {
+                        old_output_budget -= chars;
+                    } else {
+                        result.output_json = COMPACTED_TOOL_OUTPUT.to_string();
+                    }
+                }
+            }
+            ConversationItem::Assistant { tool_calls, .. } => {
+                for call in tool_calls.iter_mut().rev() {
+                    let chars = serde_json::to_string(&call.arguments)
+                        .map(|encoded| encoded.chars().count())
+                        .unwrap_or(usize::MAX);
+                    if active_turn {
+                        if chars <= active_argument_budget {
+                            active_argument_budget -= chars;
+                        } else {
+                            call.arguments = json!({ "truncated": true });
+                        }
+                    } else if chars <= MAX_HISTORY_SINGLE_TOOL_ARGUMENT_CHARS
+                        && chars <= old_argument_budget
+                    {
+                        old_argument_budget -= chars;
+                    } else {
+                        call.arguments = json!({ "truncated": true });
+                    }
+                }
+            }
+            ConversationItem::User(_) => {}
+        }
+    }
+}
+
 pub(crate) fn trim_conversation_history(history: &mut Vec<ConversationItem>, max_items: usize) {
-    *history = conversation_window(history, max_items);
+    *history = window_conversation_items(history, max_items);
 }
 
 pub fn build_cli_turn_input(
@@ -253,7 +432,11 @@ pub fn build_cli_turn_input(
         out.push_str(system_prompt);
         out.push_str("\n---\n");
         if let Some(last) = history.last() {
-            append_conversation_item_text(&mut out, last);
+            let mut last_items = vec![last.clone()];
+            compact_stale_document_results(&mut last_items);
+            if let Some(last) = last_items.first() {
+                append_conversation_item_text(&mut out, last);
+            }
         }
         return out;
     }
@@ -311,6 +494,7 @@ pub async fn run_provider_turn<F>(
     cli_session_id: Option<&str>,
     cancel: &CancelHandle,
     on_text_delta: &mut F,
+    on_tool_ready: Option<tokio::sync::mpsc::UnboundedSender<ProviderToolCall>>,
 ) -> Result<ProviderTurnOutput, ProviderError>
 where
     F: FnMut(&str) + Send,
@@ -328,6 +512,7 @@ where
                 cli_session_id,
                 cancel,
                 on_text_delta,
+                on_tool_ready,
             )
             .await
         }
@@ -340,6 +525,7 @@ where
                 conversation,
                 cancel,
                 on_text_delta,
+                on_tool_ready,
             )
             .await
         }
@@ -611,88 +797,34 @@ async fn fetch_openai_compatible_models(
     }
 
     let url = format!("{}/models", base.trim_end_matches('/'));
-    let mut headers = Vec::new();
+    let mut req = shared_http_client()
+        .get(&url)
+        .header("Accept", "application/json")
+        .timeout(MODEL_FETCH_TIMEOUT);
     if let Some(key) = api_key {
-        headers.push(format!("Authorization: Bearer {key}"));
+        req = req.header("Authorization", format!("Bearer {key}"));
     }
     if base.to_ascii_lowercase().contains("anthropic.com") {
-        headers.push("anthropic-version: 2026-10-21".to_string());
+        req = req.header("anthropic-version", "2026-10-21");
     }
 
-    let cfg_guard = TempPathGuard::file("curl-models-cfg").map_err(|e| match e {
-        ProviderError::Failed(m) => m,
-        ProviderError::Cancelled => "中断しました".to_string(),
-    })?;
-    let mut cfg_text = String::from("header = \"Accept: application/json\"\n");
-    for h in &headers {
-        let escaped = h.replace('\\', "\\\\").replace('"', "\\\"");
-        cfg_text.push_str(&format!("header = \"{escaped}\"\n"));
-    }
-    std::fs::write(cfg_guard.path(), cfg_text.as_bytes())
-        .map_err(|e| format!("一時設定の書き込みに失敗しました: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(cfg_guard.path(), std::fs::Permissions::from_mode(0o600));
-    }
-
-    let mut cmd = Command::new("curl");
-    cmd.arg("--silent")
-        .arg("--show-error")
-        .arg("--location")
-        .arg("--max-time")
-        .arg("15")
-        .arg("-X")
-        .arg("GET")
-        .arg("-K")
-        .arg(cfg_guard.path())
-        .arg("-w")
-        .arg(format!("\n{HTTP_STATUS_MARKER}%{{http_code}}\n"))
-        .arg(&url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("curl の起動に失敗しました: {e}"))?;
-    let output = tokio::time::timeout(MODEL_FETCH_TIMEOUT, child.wait_with_output())
+    let resp = tokio::time::timeout(MODEL_FETCH_TIMEOUT, req.send())
         .await
         .map_err(|_| "モデル一覧の取得がタイムアウトしました".to_string())?
-        .map_err(|e| format!("モデル一覧の通信に失敗しました: {e}"))?;
+        .map_err(|e| format!("モデル一覧の通信に失敗しました: {}", truncate_chars(&e.to_string(), 200)))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let http_code = resp.status().as_u16();
+    let body = tokio::time::timeout(MODEL_FETCH_TIMEOUT, resp.text())
+        .await
+        .map_err(|_| "モデル一覧の取得がタイムアウトしました".to_string())?
+        .map_err(|e| format!("モデル一覧の読み取りに失敗しました: {}", truncate_chars(&e.to_string(), 200)))?;
 
-    let (body, http_code) = split_curl_status_marker(&stdout);
     if http_code >= 400 {
-        let msg = extract_http_error_message(body, http_code);
+        let msg = extract_http_error_message(&body, http_code);
         return Err(format!("モデル一覧エラー: {msg}"));
     }
-    if !output.status.success() {
-        let detail = if !stderr.is_empty() {
-            truncate_chars(&stderr, 200)
-        } else {
-            format!("curl 終了コード {}", output.status.code().unwrap_or(-1))
-        };
-        return Err(format!("モデル一覧の通信に失敗しました: {detail}"));
-    }
 
-    parse_openai_models_json(body)
-}
-
-fn split_curl_status_marker(raw: &str) -> (&str, u16) {
-    if let Some(pos) = raw.rfind(HTTP_STATUS_MARKER) {
-        let body = raw[..pos].trim();
-        let code = raw[pos + HTTP_STATUS_MARKER.len()..]
-            .trim()
-            .parse::<u16>()
-            .unwrap_or(200);
-        (body, code)
-    } else {
-        (raw.trim(), 200)
-    }
+    parse_openai_models_json(&body)
 }
 
 pub fn parse_openai_models_json(body: &str) -> Result<Vec<AvailableModel>, String> {
@@ -1031,6 +1163,7 @@ async fn run_custom_cli_turn<F>(
     cli_session_id: Option<&str>,
     cancel: &CancelHandle,
     on_text_delta: &mut F,
+    on_tool_ready: Option<tokio::sync::mpsc::UnboundedSender<ProviderToolCall>>,
 ) -> Result<ProviderTurnOutput, ProviderError>
 where
     F: FnMut(&str) + Send,
@@ -1093,7 +1226,7 @@ where
     let mut lines = BufReader::new(stdout).lines();
 
     let mut parser = CliStreamParser::default();
-    let mut filter = CliTextFilter::default();
+    let mut filter = CliTextFilter::with_tool_sender(on_tool_ready);
     let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
 
     loop {
@@ -1155,7 +1288,14 @@ where
         return Err(ProviderError::Failed(format!("CLIエラー: {err_msg}")));
     }
 
-    let (clean_text, tool_calls) = extract_cli_tool_calls(&filter.raw_output);
+    let (clean_text, parsed_tool_calls) = extract_cli_tool_calls(&filter.raw_output);
+    let tool_calls = if !filter.emitted_calls.is_empty()
+        && filter.emitted_calls.len() == parsed_tool_calls.len()
+    {
+        filter.emitted_calls
+    } else {
+        parsed_tool_calls
+    };
 
     if !status.success() && clean_text.is_empty() && tool_calls.is_empty() {
         let detail = if !stderr_text.is_empty() {
@@ -1400,18 +1540,31 @@ impl CliStreamParser {
 }
 
 /// Filters `<refinel_tool>...</refinel_tool>` blocks out of streamed CLI prose so users only see
-/// clean natural-language text live while preserving the full raw text for tool parsing.
+/// clean natural-language text live while preserving the full raw text for tool parsing and
+/// emitting completed tool calls immediately as each closing tag arrives.
 #[derive(Default)]
 struct CliTextFilter {
     raw_output: String,
     pending: String,
+    tool_buf: String,
     in_tool_tag: bool,
+    emitted_calls: Vec<ProviderToolCall>,
+    on_tool_ready: Option<tokio::sync::mpsc::UnboundedSender<ProviderToolCall>>,
 }
 
 const OPEN_TOOL_TAG: &str = "<refinel_tool>";
 const CLOSE_TOOL_TAG: &str = "</refinel_tool>";
 
 impl CliTextFilter {
+    fn with_tool_sender(
+        on_tool_ready: Option<tokio::sync::mpsc::UnboundedSender<ProviderToolCall>>,
+    ) -> Self {
+        Self {
+            on_tool_ready,
+            ..Self::default()
+        }
+    }
+
     fn push_chunk<F: FnMut(&str)>(&mut self, chunk: &str, on_delta: &mut F) {
         self.raw_output.push_str(chunk);
         self.pending.push_str(chunk);
@@ -1419,6 +1572,14 @@ impl CliTextFilter {
         loop {
             if self.in_tool_tag {
                 if let Some(end_idx) = self.pending.find(CLOSE_TOOL_TAG) {
+                    self.tool_buf.push_str(&self.pending[..end_idx]);
+                    let payload = std::mem::take(&mut self.tool_buf);
+                    if let Some(call) = parse_tool_call_json(payload.trim()) {
+                        if let Some(tx) = &self.on_tool_ready {
+                            let _ = tx.send(call.clone());
+                        }
+                        self.emitted_calls.push(call);
+                    }
                     let after = end_idx + CLOSE_TOOL_TAG.len();
                     self.pending.drain(..after);
                     self.in_tool_tag = false;
@@ -1427,6 +1588,7 @@ impl CliTextFilter {
                     if self.pending.len() > keep {
                         let drain_to =
                             floor_char_boundary(&self.pending, self.pending.len() - keep);
+                        self.tool_buf.push_str(&self.pending[..drain_to]);
                         self.pending.drain(..drain_to);
                     }
                     break;
@@ -1437,6 +1599,7 @@ impl CliTextFilter {
                     on_delta(&visible);
                 }
                 self.pending.drain(..start_idx + OPEN_TOOL_TAG.len());
+                self.tool_buf.clear();
                 self.in_tool_tag = true;
             } else {
                 let safe_len = safe_prefix_without_tag(&self.pending, OPEN_TOOL_TAG);
@@ -1569,45 +1732,14 @@ fn parse_tool_call_json(raw: &str) -> Option<ProviderToolCall> {
 }
 
 pub fn is_known_refinel_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "get_source"
-            | "get_document"
-            | "get_selection"
-            | "get_state"
-            | "update_node"
-            | "insert_node"
-            | "replace_node"
-            | "remove_node"
-            | "apply_edits"
-            | "replace_screen"
-            | "remove_screen"
-            | "propose_variants"
-            | "set_capabilities"
-            | "upsert_token"
-            | "remove_token"
-            | "upsert_style"
-            | "remove_style"
-            | "upsert_record"
-            | "remove_record"
-            | "upsert_enum"
-            | "remove_enum"
-            | "upsert_function"
-            | "remove_function"
-            | "upsert_state"
-            | "remove_state"
-            | "upsert_action"
-            | "remove_action"
-            | "rename_app"
-            | "verify"
-            | "compile"
-    )
+    is_known_tool(name)
 }
 
 // ---------------------------------------------------------------------------
 // Unified OpenAI-Compatible API Streaming Client
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 async fn run_openai_compatible_api_turn<F>(
     config: &AiConfig,
     secret_store: &dyn SecretStore,
@@ -1616,6 +1748,7 @@ async fn run_openai_compatible_api_turn<F>(
     conversation: &[ConversationItem],
     cancel: &CancelHandle,
     on_text_delta: &mut F,
+    on_tool_ready: Option<tokio::sync::mpsc::UnboundedSender<ProviderToolCall>>,
 ) -> Result<ProviderTurnOutput, ProviderError>
 where
     F: FnMut(&str) + Send,
@@ -1658,17 +1791,49 @@ where
         obj.insert("reasoning_effort".to_string(), json!(effort));
     }
 
-    let mut headers = Vec::new();
+    let mut headers: Vec<(&'static str, String)> = Vec::new();
     if let Some(key) = api_key {
-        headers.push(format!("Authorization: Bearer {key}"));
+        headers.push(("Authorization", format!("Bearer {key}")));
     }
 
     let mut text = String::new();
-    let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut tool_acc: BTreeMap<usize, (String, String, String, bool)> = BTreeMap::new();
     let mut api_error: Option<String> = None;
 
-    let status = stream_curl_sse(&url, &headers, &body, cancel, |data| {
+    let emit_tool_entry = |idx: usize,
+                           entry: &mut (String, String, String, bool),
+                           tx: &Option<tokio::sync::mpsc::UnboundedSender<ProviderToolCall>>| {
+        if entry.3 || entry.1.is_empty() {
+            return;
+        }
+        let trimmed = entry.2.trim();
+        let parsed = if trimmed.is_empty() {
+            Some(json!({}))
+        } else {
+            serde_json::from_str::<Value>(trimmed).ok()
+        };
+        if let Some(arguments) = parsed {
+            let final_id = if entry.0.is_empty() {
+                format!("call-{idx}")
+            } else {
+                entry.0.clone()
+            };
+            if let Some(sender) = tx {
+                let _ = sender.send(ProviderToolCall {
+                    id: final_id,
+                    name: entry.1.clone(),
+                    arguments,
+                });
+            }
+            entry.3 = true;
+        }
+    };
+
+    let status = stream_openai_sse(&url, &headers, &body, cancel, |data| {
         if data == "[DONE]" {
+            for (&idx, entry) in &mut tool_acc {
+                emit_tool_entry(idx, entry, &on_tool_ready);
+            }
             return;
         }
         let Ok(val) = serde_json::from_str::<Value>(data) else {
@@ -1688,9 +1853,13 @@ where
             if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                 for tc in tcs {
                     let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    // When a subsequent tool index begins streaming, earlier tool calls are complete.
+                    for (&prev_idx, prev_entry) in tool_acc.range_mut(..idx) {
+                        emit_tool_entry(prev_idx, prev_entry, &on_tool_ready);
+                    }
                     let entry = tool_acc
                         .entry(idx)
-                        .or_insert_with(|| (String::new(), String::new(), String::new()));
+                        .or_insert_with(|| (String::new(), String::new(), String::new(), false));
                     if let Some(id) = tc.get("id").and_then(Value::as_str)
                         && !id.is_empty()
                     {
@@ -1709,6 +1878,14 @@ where
                 }
             }
         }
+        if val
+            .pointer("/choices/0/finish_reason")
+            .is_some_and(|v| !v.is_null())
+        {
+            for (&idx, entry) in &mut tool_acc {
+                emit_tool_entry(idx, entry, &on_tool_ready);
+            }
+        }
     })
     .await?;
 
@@ -1721,7 +1898,7 @@ where
     }
 
     let mut tool_calls = Vec::new();
-    for (idx, (id, name, raw_args)) in tool_acc {
+    for (idx, (id, name, raw_args, _emitted)) in tool_acc {
         if !name.is_empty() {
             let final_id = if id.is_empty() {
                 format!("call-{idx}")
@@ -1748,173 +1925,133 @@ where
     })
 }
 
-struct CurlStreamResult {
+struct HttpStreamResult {
     http_code: u16,
     non_sse_body: String,
 }
 
-async fn stream_curl_sse<F>(
+async fn stream_openai_sse<F>(
     url: &str,
-    headers: &[String],
+    headers: &[(&'static str, String)],
     body: &Value,
     cancel: &CancelHandle,
     mut on_sse_data: F,
-) -> Result<CurlStreamResult, ProviderError>
+) -> Result<HttpStreamResult, ProviderError>
 where
     F: FnMut(&str),
 {
     let encoded_body = serde_json::to_vec(body)
         .map_err(|e| ProviderError::Failed(format!("リクエスト作成に失敗しました: {e}")))?;
 
-    // Write headers into a 0600 curl config file so API keys never appear in process arguments.
-    let cfg_guard = TempPathGuard::file("curl-cfg")?;
-    let mut cfg_text = String::from("header = \"Content-Type: application/json\"\n");
-    for h in headers {
-        let escaped = h.replace('\\', "\\\\").replace('"', "\\\"");
-        cfg_text.push_str(&format!("header = \"{escaped}\"\n"));
-    }
-    std::fs::write(cfg_guard.path(), cfg_text.as_bytes())
-        .map_err(|e| ProviderError::Failed(format!("一時設定の書き込みに失敗しました: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(cfg_guard.path(), std::fs::Permissions::from_mode(0o600));
+    let mut req = shared_http_client()
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "text/event-stream")
+        .body(encoded_body);
+    for (name, value) in headers {
+        req = req.header(*name, value.as_str());
     }
 
-    let mut cmd = Command::new("curl");
-    cmd.arg("--silent")
-        .arg("--show-error")
-        .arg("--no-buffer")
-        .arg("--location")
-        .arg("--max-time")
-        .arg("180")
-        .arg("-X")
-        .arg("POST")
-        .arg("-K")
-        .arg(cfg_guard.path())
-        .arg("--data-binary")
-        .arg("@-")
-        .arg("-w")
-        .arg(format!("\n{HTTP_STATUS_MARKER}%{{http_code}}\n"))
-        .arg(url)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ProviderError::Failed(format!("curl の起動に失敗しました: {e}")))?;
+    let mut resp = tokio::select! {
+        biased;
+        _ = cancel.wait_cancelled() => return Err(ProviderError::Cancelled),
+        _ = tokio::time::sleep_until(deadline) => {
+            return Err(ProviderError::Failed("API応答がタイムアウトしました".to_string()));
+        }
+        res = req.send() => res.map_err(|e| {
+            ProviderError::Failed(format!("API通信に失敗しました: {}", truncate_chars(&e.to_string(), 240)))
+        })?,
+    };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        tokio::spawn(async move {
-            let _ = stdin.write_all(&encoded_body).await;
-            let _ = stdin.shutdown().await;
+    let http_code = resp.status().as_u16();
+    if http_code >= 400 {
+        let non_sse_body = tokio::select! {
+            biased;
+            _ = cancel.wait_cancelled() => return Err(ProviderError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(ProviderError::Failed("API応答がタイムアウトしました".to_string()));
+            }
+            text = resp.text() => text.unwrap_or_default(),
+        };
+        return Ok(HttpStreamResult {
+            http_code,
+            non_sse_body,
         });
     }
 
-    let stderr_task = child.stderr.take().map(|stderr| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = stderr.take(4096).read_to_end(&mut buf).await;
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| ProviderError::Failed("APIストリームを取得できませんでした".to_string()))?;
-    let mut lines = BufReader::new(stdout).lines();
-
-    let mut http_code: u16 = 200;
     let mut non_sse_body = String::new();
     let mut sse_data_buf = String::new();
-    let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
+    let mut line_bytes: Vec<u8> = Vec::with_capacity(4096);
+
+    let process_line = |raw_line: &str,
+                        sse_data_buf: &mut String,
+                        non_sse_body: &mut String,
+                        on_sse_data: &mut F| {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(data_part) = line.strip_prefix("data:") {
+            let piece = data_part.strip_prefix(' ').unwrap_or(data_part);
+            if !sse_data_buf.is_empty() {
+                sse_data_buf.push('\n');
+            }
+            sse_data_buf.push_str(piece);
+        } else if line.is_empty() {
+            if !sse_data_buf.is_empty() {
+                let payload = std::mem::take(sse_data_buf);
+                on_sse_data(payload.trim());
+            }
+        } else if line.starts_with("event:") || line.starts_with(':') {
+            // SSE event name / comment
+        } else if non_sse_body.len() < 8192 {
+            non_sse_body.push_str(line);
+            non_sse_body.push('\n');
+        }
+    };
 
     loop {
-        tokio::select! {
+        let chunk_res = tokio::select! {
             biased;
-            _ = cancel.wait_cancelled() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(ProviderError::Cancelled);
-            }
+            _ = cancel.wait_cancelled() => return Err(ProviderError::Cancelled),
             _ = tokio::time::sleep_until(deadline) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
                 return Err(ProviderError::Failed("API応答がタイムアウトしました".to_string()));
             }
-            line_res = lines.next_line() => {
-                match line_res {
-                    Ok(Some(raw_line)) => {
-                        let line = raw_line.trim_end_matches('\r');
-                        if let Some(code_str) = line.strip_prefix(HTTP_STATUS_MARKER) {
-                            if let Ok(parsed) = code_str.trim().parse::<u16>() {
-                                http_code = parsed;
-                            }
-                            continue;
-                        }
-                        if let Some(data_part) = line.strip_prefix("data:") {
-                            let piece = data_part.strip_prefix(' ').unwrap_or(data_part);
-                            if !sse_data_buf.is_empty() {
-                                sse_data_buf.push('\n');
-                            }
-                            sse_data_buf.push_str(piece);
-                        } else if line.is_empty() {
-                            if !sse_data_buf.is_empty() {
-                                let payload = std::mem::take(&mut sse_data_buf);
-                                on_sse_data(payload.trim());
-                            }
-                        } else if line.starts_with("event:") || line.starts_with(':') {
-                            // SSE event name / comment
-                        } else if non_sse_body.len() < 8192 {
-                            non_sse_body.push_str(line);
-                            non_sse_body.push('\n');
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        return Err(ProviderError::Failed(format!("APIストリーム読み取りに失敗しました: {err}")));
-                    }
+            chunk = resp.chunk() => chunk,
+        };
+
+        match chunk_res {
+            Ok(Some(bytes)) => {
+                line_bytes.extend_from_slice(&bytes);
+                let mut start = 0usize;
+                while let Some(rel_nl) = line_bytes[start..].iter().position(|&b| b == b'\n') {
+                    let end = start + rel_nl;
+                    let raw_line = String::from_utf8_lossy(&line_bytes[start..end]);
+                    process_line(&raw_line, &mut sse_data_buf, &mut non_sse_body, &mut on_sse_data);
+                    start = end + 1;
                 }
+                if start > 0 {
+                    line_bytes.drain(..start);
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                return Err(ProviderError::Failed(format!(
+                    "APIストリーム読み取りに失敗しました: {}",
+                    truncate_chars(&err.to_string(), 240)
+                )));
             }
         }
     }
 
+    if !line_bytes.is_empty() {
+        let raw_line = String::from_utf8_lossy(&line_bytes);
+        process_line(&raw_line, &mut sse_data_buf, &mut non_sse_body, &mut on_sse_data);
+    }
     if !sse_data_buf.is_empty() {
         on_sse_data(sse_data_buf.trim());
     }
 
-    let status = tokio::select! {
-        biased;
-        _ = cancel.wait_cancelled() => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(ProviderError::Cancelled);
-        }
-        st = child.wait() => st.map_err(|e| ProviderError::Failed(format!("API通信終了待機に失敗しました: {e}")))?,
-    };
-
-    let stderr_text = match stderr_task {
-        Some(handle) => handle.await.unwrap_or_default(),
-        None => String::new(),
-    };
-
-    if !status.success() && http_code < 400 {
-        let detail = if !stderr_text.is_empty() {
-            truncate_chars(&stderr_text, 240)
-        } else {
-            format!("curl 終了コード {}", status.code().unwrap_or(-1))
-        };
-        return Err(ProviderError::Failed(format!(
-            "API通信に失敗しました: {detail}"
-        )));
-    }
-
-    Ok(CurlStreamResult {
+    Ok(HttpStreamResult {
         http_code,
         non_sse_body,
     })
@@ -1939,8 +2076,10 @@ fn extract_http_error_message(body: &str, code: u16) -> String {
 }
 
 fn build_openai_messages(system_prompt: &str, conversation: &[ConversationItem]) -> Vec<Value> {
+    let mut compacted = conversation.to_vec();
+    compact_stale_document_results(&mut compacted);
     let mut out = vec![json!({ "role": "system", "content": system_prompt })];
-    for item in conversation {
+    for item in &compacted {
         match item {
             ConversationItem::User(text) => {
                 out.push(json!({ "role": "user", "content": text }));
@@ -1987,10 +2126,10 @@ fn build_openai_tools(scope: &AiEditScope) -> Vec<Value> {
     tool_definitions()
         .into_iter()
         .filter(|def| match scope {
-            AiEditScope::Screen => !matches!(def["name"].as_str(), Some("get_source")),
+            AiEditScope::Screen => true,
             AiEditScope::Node { .. } => matches!(
                 def["name"].as_str(),
-                Some("get_document" | "get_selection" | "get_state" | "update_node" | "verify")
+                Some("get_document" | "get_language_reference" | "update_node" | "verify")
             ),
         })
         .map(|def| {
@@ -1999,11 +2138,21 @@ fn build_openai_tools(scope: &AiEditScope) -> Vec<Value> {
                 "function": {
                     "name": def["name"],
                     "description": def["description"],
-                    "parameters": def["inputSchema"]
+                    "parameters": strip_ai_tool_schema_noise(def["inputSchema"].clone())
                 }
             })
         })
         .collect()
+}
+
+fn strip_ai_tool_schema_noise(mut schema: Value) -> Value {
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.remove("expected_revision");
+    }
+    if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+        required.retain(|value| value.as_str() != Some("expected_revision"));
+    }
+    schema
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -2020,7 +2169,6 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 struct TempPathGuard {
     path: PathBuf,
-    is_dir: bool,
 }
 
 impl TempPathGuard {
@@ -2031,17 +2179,7 @@ impl TempPathGuard {
         std::fs::create_dir_all(&path).map_err(|e| {
             ProviderError::Failed(format!("一時ディレクトリ作成に失敗しました: {e}"))
         })?;
-        Ok(Self { path, is_dir: true })
-    }
-
-    fn file(prefix: &str) -> Result<Self, ProviderError> {
-        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("refinel-{prefix}-{}-{seq}.tmp", std::process::id()));
-        Ok(Self {
-            path,
-            is_dir: false,
-        })
+        Ok(Self { path })
     }
 
     fn path(&self) -> &std::path::Path {
@@ -2051,11 +2189,7 @@ impl TempPathGuard {
 
 impl Drop for TempPathGuard {
     fn drop(&mut self) {
-        if self.is_dir {
-            let _ = std::fs::remove_dir_all(&self.path);
-        } else {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -2085,6 +2219,233 @@ mod tests {
             output_json: "{}".to_string(),
             is_error: false,
         }])
+    }
+
+    fn snapshot_result_item(
+        id: &str,
+        name: &str,
+        content: &str,
+        revision: u64,
+        active_screen: &str,
+    ) -> ConversationItem {
+        ConversationItem::ToolResults(vec![ToolResultItem {
+            tool_call_id: id.to_string(),
+            tool_name: name.to_string(),
+            output_json: json!({
+                "path": "counter.rfl",
+                "revision": revision,
+                "active_screen": active_screen,
+                "content": content,
+            })
+            .to_string(),
+            is_error: false,
+        }])
+    }
+
+    fn tool_output_json(history: &[ConversationItem], index: usize) -> Value {
+        let ConversationItem::ToolResults(results) = &history[index] else {
+            panic!("expected tool results at index {index}: {:?}", history[index]);
+        };
+        serde_json::from_str(&results[0].output_json).expect("valid tool output json")
+    }
+
+    #[test]
+    fn compact_stale_document_results_compacts_superseded_snapshots_in_same_turn() {
+        let mut history = vec![
+            user_item("画面を更新して"),
+            call_item("doc-1", "get_document"),
+            snapshot_result_item("doc-1", "get_document", "first-body", 1, "Home"),
+            call_item("src-1", "get_source"),
+            snapshot_result_item("src-1", "get_source", "source-body", 1, "Home"),
+            call_item("doc-2", "get_document"),
+            snapshot_result_item("doc-2", "get_document", "second-body", 2, "Settings"),
+        ];
+
+        compact_stale_document_results(&mut history);
+
+        let first = tool_output_json(&history, 2);
+        assert_eq!(first["omitted"], json!(true));
+        assert_eq!(first["reason"], json!("superseded"));
+        assert_eq!(first["revision"], json!(1));
+        assert_eq!(first["active_screen"], json!("Home"));
+        assert!(first.get("content").is_none());
+
+        let source = tool_output_json(&history, 4);
+        assert_eq!(source["omitted"], json!(true));
+        assert_eq!(source["reason"], json!("superseded"));
+        assert!(source.get("content").is_none());
+
+        let latest = tool_output_json(&history, 6);
+        assert!(latest.get("omitted").is_none());
+        assert_eq!(latest["content"], json!("second-body"));
+    }
+
+    #[test]
+    fn compact_stale_document_results_compacts_previous_turn_after_user_message() {
+        let mut history = vec![
+            user_item("最初の指示"),
+            call_item("doc-1", "get_document"),
+            ConversationItem::ToolResults(vec![ToolResultItem {
+                tool_call_id: "doc-1".to_string(),
+                tool_name: "get_document".to_string(),
+                output_json: json!({
+                    "revision": 4,
+                    "content": "old-turn-body",
+                })
+                .to_string(),
+                is_error: false,
+            }]),
+            user_item("次の指示"),
+        ];
+
+        compact_stale_document_results(&mut history);
+
+        let stale = tool_output_json(&history, 2);
+        assert_eq!(stale["omitted"], json!(true));
+        assert_eq!(stale["reason"], json!("superseded"));
+        assert_eq!(stale["revision"], json!(4));
+        assert!(stale.get("active_screen").is_none());
+        assert!(stale.get("content").is_none());
+    }
+
+    #[test]
+    fn compact_stale_document_results_leaves_existing_stub_untouched() {
+        let original = json!({
+            "omitted": true,
+            "reason": "superseded",
+            "revision": 2,
+        })
+        .to_string();
+        let mut history = vec![
+            user_item("最初の指示"),
+            call_item("doc-1", "get_document"),
+            ConversationItem::ToolResults(vec![ToolResultItem {
+                tool_call_id: "doc-1".to_string(),
+                tool_name: "get_document".to_string(),
+                output_json: original.clone(),
+                is_error: false,
+            }]),
+            user_item("次の指示"),
+        ];
+
+        compact_stale_document_results(&mut history);
+
+        let ConversationItem::ToolResults(results) = &history[2] else {
+            panic!("expected tool results at index 2");
+        };
+        assert_eq!(results[0].output_json, original);
+    }
+
+    #[test]
+    fn compact_stale_document_results_keeps_latest_snapshot_in_active_turn() {
+        let mut history = vec![
+            user_item("タイトルを大きくして"),
+            call_item("doc-1", "get_document"),
+            snapshot_result_item("doc-1", "get_document", "active-body", 5, "Home"),
+            call_item("edit-1", "update_node"),
+            result_item("edit-1", "update_node"),
+            call_item("verify-1", "verify"),
+            result_item("verify-1", "verify"),
+        ];
+        let expected = history[2].clone();
+
+        compact_stale_document_results(&mut history);
+
+        assert_eq!(history[2], expected);
+    }
+
+    #[test]
+    fn compact_stale_document_results_never_compacts_error_results() {
+        let error_result = ConversationItem::ToolResults(vec![ToolResultItem {
+            tool_call_id: "doc-err".to_string(),
+            tool_name: "get_document".to_string(),
+            output_json: json!({
+                "error": "boom",
+                "content": "error-body",
+            })
+            .to_string(),
+            is_error: true,
+        }]);
+        let mut history = vec![
+            user_item("画面を更新して"),
+            call_item("doc-ok", "get_document"),
+            snapshot_result_item("doc-ok", "get_document", "ok-body", 1, "Home"),
+            call_item("doc-err", "get_document"),
+            error_result.clone(),
+        ];
+        let ok_snapshot = history[2].clone();
+
+        compact_stale_document_results(&mut history);
+
+        assert_eq!(
+            history[2], ok_snapshot,
+            "error results must not supersede a successful snapshot"
+        );
+        assert_eq!(history[4], error_result);
+
+        let mut cross_turn = vec![
+            user_item("画面を更新して"),
+            call_item("doc-err", "get_document"),
+            error_result.clone(),
+            call_item("doc-ok", "get_document"),
+            snapshot_result_item("doc-ok", "get_document", "ok-body", 2, "Home"),
+            user_item("次の指示"),
+        ];
+
+        compact_stale_document_results(&mut cross_turn);
+
+        assert_eq!(
+            cross_turn[2], error_result,
+            "stale error results must never be compacted"
+        );
+    }
+
+    #[test]
+    fn build_openai_messages_and_cli_turn_input_emit_compacted_stale_snapshots() {
+        let history = vec![
+            user_item("最初の指示"),
+            call_item("doc-1", "get_document"),
+            snapshot_result_item("doc-1", "get_document", "old-body", 1, "Home"),
+            user_item("次の指示"),
+            call_item("doc-2", "get_document"),
+            snapshot_result_item("doc-2", "get_document", "latest-body", 2, "Home"),
+        ];
+        let original_first = history[2].clone();
+
+        let messages = build_openai_messages("system", &history);
+        let tool_messages: Vec<&Value> = messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .collect();
+        assert_eq!(tool_messages.len(), 2);
+        let stale: Value = serde_json::from_str(
+            tool_messages[0]["content"]
+                .as_str()
+                .expect("stale content"),
+        )
+        .expect("stale json");
+        assert_eq!(stale["omitted"], json!(true));
+        assert_eq!(stale["reason"], json!("superseded"));
+        assert_eq!(stale["revision"], json!(1));
+        assert_eq!(stale["active_screen"], json!("Home"));
+        assert!(stale.get("content").is_none());
+        let latest: Value = serde_json::from_str(
+            tool_messages[1]["content"]
+                .as_str()
+                .expect("latest content"),
+        )
+        .expect("latest json");
+        assert!(latest.get("omitted").is_none());
+        assert_eq!(latest["content"], json!("latest-body"));
+        assert_eq!(
+            history[2], original_first,
+            "compaction must not mutate the input slice"
+        );
+
+        let input = build_cli_turn_input("system", &history, false);
+        assert!(input.contains("\"omitted\":true"));
+        assert!(!input.contains("old-body"));
+        assert!(input.contains("latest-body"));
     }
 
     #[test]
@@ -2367,6 +2728,7 @@ mod tests {
         let screen = build_system_prompt(
             &PromptContext {
                 scope: &AiEditScope::Screen,
+                active_screen: Some("Home"),
             },
             false,
         );
@@ -2376,12 +2738,15 @@ mod tests {
             screen.chars().count()
         );
         assert!(screen.contains("get_document"));
+        assert!(screen.contains("画面は Home"));
+        assert!(screen.contains("screen_name と screen.name に Home"));
         assert!(!screen.contains("ドキュメントの形式"));
         assert!(!screen.contains("S式ルール"));
 
         let screen_cli = build_system_prompt(
             &PromptContext {
                 scope: &AiEditScope::Screen,
+                active_screen: Some("Home"),
             },
             true,
         );
@@ -2395,10 +2760,155 @@ mod tests {
         let node_scope = AiEditScope::Node {
             node_id: "title".to_string(),
         };
-        let node_cli = build_system_prompt(&PromptContext { scope: &node_scope }, true);
+        let node_cli = build_system_prompt(
+            &PromptContext {
+                scope: &node_scope,
+                active_screen: None,
+            },
+            true,
+        );
         assert!(node_cli.contains("対象スコープ: 選択中コンポーネント title のみ"));
+        assert!(node_cli.contains("node_id \"title\""));
         assert!(!node_cli.contains("replace_screen"));
         assert!(!node_cli.contains("propose_variants"));
         assert!(node_cli.chars().count() < 1200, "CLI node prompt too long");
+    }
+
+    #[test]
+    fn conversation_window_compacts_old_tool_payloads_and_keeps_latest_group() {
+        let big_arguments = json!({ "screen": { "blob": "x".repeat(5_000) } });
+        let big_output = format!("{{\"payload\":\"{}\"}}", "y".repeat(12_000));
+        let history = vec![
+            user_item("前の依頼"),
+            ConversationItem::Assistant {
+                text: String::new(),
+                tool_calls: vec![ProviderToolCall {
+                    id: "call-big".to_string(),
+                    name: "replace_screen".to_string(),
+                    arguments: big_arguments,
+                }],
+            },
+            ConversationItem::ToolResults(vec![ToolResultItem {
+                tool_call_id: "call-big".to_string(),
+                tool_name: "replace_screen".to_string(),
+                output_json: big_output,
+                is_error: false,
+            }]),
+            user_item("デモを作って"),
+            call_item("call-latest", "get_state"),
+            result_item("call-latest", "get_state"),
+        ];
+
+        let window = conversation_window(&history, 28);
+
+        assert_eq!(window.len(), history.len());
+        assert!(matches!(&window[0], ConversationItem::User(text) if text == "前の依頼"));
+        let ConversationItem::Assistant { tool_calls, .. } = &window[1] else {
+            panic!("expected assistant tool call");
+        };
+        assert_eq!(tool_calls[0].arguments, json!({ "truncated": true }));
+        let ConversationItem::ToolResults(results) = &window[2] else {
+            panic!("expected tool results");
+        };
+        assert_eq!(results[0].output_json, "{\"truncated\":true}");
+        assert!(matches!(&window[3], ConversationItem::User(text) if text == "デモを作って"));
+        let ConversationItem::ToolResults(latest) = &window[5] else {
+            panic!("expected latest tool results");
+        };
+        assert_eq!(latest[0].output_json, "{}");
+        let serialized = serde_json::to_string(&window).expect("serialize window");
+        assert!(
+            serialized.chars().count() < 2_000,
+            "compacted window too large: {} chars",
+            serialized.chars().count()
+        );
+    }
+
+    #[test]
+    fn conversation_window_keeps_current_request_read_results_across_turns() {
+        let big_output = format!("{{\"document\":\"{}\"}}", "z".repeat(20_000));
+        let history = vec![
+            user_item("デモを作って"),
+            ConversationItem::Assistant {
+                text: String::new(),
+                tool_calls: vec![ProviderToolCall {
+                    id: "call-doc".to_string(),
+                    name: "get_document".to_string(),
+                    arguments: json!({}),
+                }],
+            },
+            ConversationItem::ToolResults(vec![ToolResultItem {
+                tool_call_id: "call-doc".to_string(),
+                tool_name: "get_document".to_string(),
+                output_json: big_output.clone(),
+                is_error: false,
+            }]),
+            call_item("call-state", "get_state"),
+            result_item("call-state", "get_state"),
+        ];
+
+        let window = conversation_window(&history, 28);
+
+        let ConversationItem::ToolResults(document) = &window[2] else {
+            panic!("expected get_document results");
+        };
+        assert_eq!(document[0].output_json, big_output);
+        assert!(
+            build_cli_turn_input("system", &history, false).contains(&big_output),
+            "CLI prompt must keep accumulated read results for the current request"
+        );
+    }
+
+    #[test]
+    fn trim_conversation_history_bounds_items_without_compacting_payloads() {
+        let big_output = format!("{{\"payload\":\"{}\"}}", "y".repeat(12_000));
+        let mut history = vec![
+            user_item("前の依頼"),
+            call_item("call-big", "get_document"),
+            ConversationItem::ToolResults(vec![ToolResultItem {
+                tool_call_id: "call-big".to_string(),
+                tool_name: "get_document".to_string(),
+                output_json: big_output.clone(),
+                is_error: false,
+            }]),
+            user_item("次の依頼"),
+        ];
+
+        trim_conversation_history(&mut history, 28);
+
+        assert_eq!(history.len(), 4);
+        let ConversationItem::ToolResults(results) = &history[2] else {
+            panic!("expected tool results");
+        };
+        assert_eq!(results[0].output_json, big_output);
+    }
+
+    #[test]
+    fn openai_tool_schemas_omit_revision_guard_while_mcp_keeps_it() {
+        for scope in [
+            AiEditScope::Screen,
+            AiEditScope::Node {
+                node_id: "title".to_string(),
+            },
+        ] {
+            let tools = build_openai_tools(&scope);
+            assert!(!tools.is_empty());
+            for tool in &tools {
+                assert!(
+                    tool["function"]["parameters"]["properties"]
+                        .get("expected_revision")
+                        .is_none(),
+                    "AI tool schema must omit expected_revision: {tool}"
+                );
+            }
+        }
+        assert!(
+            tool_definitions()
+                .iter()
+                .any(|def| def["inputSchema"]["properties"]
+                    .get("expected_revision")
+                    .is_some()),
+            "MCP tool schemas must keep the revision guard"
+        );
     }
 }

@@ -1,5 +1,75 @@
 import SwiftUI
 
+private struct RefinelParentSizeKey: EnvironmentKey {
+    static let defaultValue: CGSize = .zero
+}
+
+extension EnvironmentValues {
+    var refinelParentSize: CGSize {
+        get { self[RefinelParentSizeKey.self] }
+        set { self[RefinelParentSizeKey.self] = newValue }
+    }
+}
+
+private struct RefinelProvideParentSizeModifier: ViewModifier {
+    let alignment: Alignment
+
+    func body(content: Content) -> some View {
+        GeometryReader { proxy in
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                .environment(\.refinelParentSize, proxy.size)
+        }
+    }
+}
+
+private struct RefinelPercentSizeModifier: ViewModifier {
+    let widthPercent: Double?
+    let heightPercent: Double?
+    let alignment: Alignment
+
+    @Environment(\.refinelParentSize) private var parentSize
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if widthPercent == nil && heightPercent == nil {
+            content
+        } else {
+            content.frame(
+                width: widthPercent.map { parentSize.width * CGFloat($0) / 100.0 },
+                height: heightPercent.map { parentSize.height * CGFloat($0) / 100.0 },
+                alignment: alignment
+            )
+        }
+    }
+}
+
+extension View {
+    fileprivate func refinelProvideParentSize(alignment: Alignment = .center) -> some View {
+        modifier(RefinelProvideParentSizeModifier(alignment: alignment))
+    }
+
+    fileprivate func refinelPercentSize(
+        widthPercent: Double?,
+        heightPercent: Double?,
+        alignment: Alignment = .center
+    ) -> some View {
+        modifier(
+            RefinelPercentSizeModifier(
+                widthPercent: widthPercent,
+                heightPercent: heightPercent,
+                alignment: alignment
+            )
+        )
+    }
+}
+
+private func subtreeHasPercentSize(_ node: RenderNode) -> Bool {
+    if case .percent = node.prop(named: "width")?.value { return true }
+    if case .percent = node.prop(named: "height")?.value { return true }
+    return node.children.contains(where: subtreeHasPercentSize)
+}
+
 /// Typography descriptor and SwiftUI `Font` resolver shared between renderer and tests.
 public enum RefinelFontDescriptor: Equatable, Sendable {
     case system(design: String, size: CGFloat, weight: String)
@@ -354,6 +424,8 @@ public struct RefinelNodeRenderer: View {
             let marginVal = numberValue(props["margin"])
             let widthVal = numberValue(props["width"])
             let heightVal = numberValue(props["height"])
+            let widthPercentVal = isRoot ? nil : percentValue(props["width"])
+            let heightPercentVal = isRoot ? nil : percentValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"])
             let borderVal = numberValue(props["border"])
@@ -400,6 +472,8 @@ public struct RefinelNodeRenderer: View {
                 margin: marginVal,
                 width: widthVal,
                 height: heightVal,
+                widthPercent: widthPercentVal,
+                heightPercent: heightPercentVal,
                 bg: bgColor,
                 radius: radiusVal,
                 borderWidth: borderVal,
@@ -425,6 +499,8 @@ public struct RefinelNodeRenderer: View {
             let marginVal = numberValue(props["margin"])
             let widthVal = numberValue(props["width"])
             let heightVal = numberValue(props["height"])
+            let widthPercentVal = isRoot ? nil : percentValue(props["width"])
+            let heightPercentVal = isRoot ? nil : percentValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"]) ?? 0
             let borderVal = numberValue(props["border"])
@@ -449,6 +525,8 @@ public struct RefinelNodeRenderer: View {
                     margin: marginVal,
                     width: widthVal,
                     height: heightVal,
+                    widthPercent: widthPercentVal,
+                    heightPercent: heightPercentVal,
                     bgColor: bgColor,
                     radius: radiusVal,
                     borderWidth: borderVal,
@@ -476,6 +554,8 @@ public struct RefinelNodeRenderer: View {
             let marginVal = numberValue(props["margin"])
             let widthVal = numberValue(props["width"])
             let heightVal = numberValue(props["height"])
+            let widthPercentVal = isRoot ? nil : percentValue(props["width"])
+            let heightPercentVal = isRoot ? nil : percentValue(props["height"])
             let bgColor = colorValue(props["bg"])
             let radiusVal = numberValue(props["radius"])
             let borderVal = numberValue(props["border"])
@@ -505,6 +585,8 @@ public struct RefinelNodeRenderer: View {
                 margin: marginVal,
                 width: widthVal,
                 height: heightVal,
+                widthPercent: widthPercentVal,
+                heightPercent: heightPercentVal,
                 bgColor: bgColor,
                 radius: radiusVal,
                 borderWidth: borderVal,
@@ -571,6 +653,18 @@ public struct RefinelNodeRenderer: View {
     }
 
     @ViewBuilder
+    private func provideParentSizeIfNeeded<Content: View>(
+        _ content: Content,
+        alignment: Alignment
+    ) -> some View {
+        if node.children.contains(where: subtreeHasPercentSize) {
+            content.refinelProvideParentSize(alignment: alignment)
+        } else {
+            content
+        }
+    }
+
+    @ViewBuilder
     private func containerStyled<Content: View>(
         _ content: Content,
         props: [String: ResolvedPropValue],
@@ -580,13 +674,15 @@ public struct RefinelNodeRenderer: View {
         let marginVal = numberValue(props["margin"]) ?? 0
         let widthVal = numberValue(props["width"])
         let heightVal = numberValue(props["height"])
+        let widthPercentVal = isRoot ? nil : percentValue(props["width"])
+        let heightPercentVal = isRoot ? nil : percentValue(props["height"])
         let bgColor = colorValue(props["bg"])
         let radiusVal = numberValue(props["radius"]) ?? 0
         let borderWidth = numberValue(props["border"]) ?? 0
         let borderColor = colorValue(props["border-color"]) ?? Color.primary
         let shadowVal = numberValue(props["shadow"])
 
-        let padded = content.padding(paddingVal)
+        let padded = provideParentSizeIfNeeded(content, alignment: alignment).padding(paddingVal)
         let framed = applyContainerFrame(
             padded,
             width: widthVal,
@@ -594,7 +690,12 @@ public struct RefinelNodeRenderer: View {
             alignment: alignment,
             isRoot: isRoot
         )
-        let backgrounded = framed.background(bgColor ?? Color.clear)
+        let percentFramed = framed.refinelPercentSize(
+            widthPercent: widthPercentVal,
+            heightPercent: heightPercentVal,
+            alignment: alignment
+        )
+        let backgrounded = percentFramed.background(bgColor ?? Color.clear)
         let decorated = Group {
             if radiusVal > 0 {
                 backgrounded.clipShape(RoundedRectangle(cornerRadius: radiusVal, style: .continuous))
@@ -661,6 +762,8 @@ public struct RefinelNodeRenderer: View {
         margin: CGFloat?,
         width: CGFloat?,
         height: CGFloat?,
+        widthPercent: Double?,
+        heightPercent: Double?,
         bg: Color?,
         radius: CGFloat?,
         borderWidth: CGFloat?,
@@ -675,7 +778,7 @@ public struct RefinelNodeRenderer: View {
                 content
             }
         }
-        let step2 = Group {
+        let step2Fixed = Group {
             if isRoot {
                 step1.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if width != nil || height != nil {
@@ -684,6 +787,10 @@ public struct RefinelNodeRenderer: View {
                 step1
             }
         }
+        let step2 = step2Fixed.refinelPercentSize(
+            widthPercent: widthPercent,
+            heightPercent: heightPercent
+        )
         let step3 = Group {
             if let bg {
                 step2.background(bg)
@@ -726,6 +833,8 @@ public struct RefinelNodeRenderer: View {
         margin: CGFloat?,
         width: CGFloat?,
         height: CGFloat?,
+        widthPercent: Double?,
+        heightPercent: Double?,
         bgColor: Color?,
         radius: CGFloat,
         borderWidth: CGFloat?,
@@ -768,7 +877,7 @@ public struct RefinelNodeRenderer: View {
             }
         }
 
-        let framed = Group {
+        let framedFixed = Group {
             if isRoot {
                 padded.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if width != nil || height != nil {
@@ -777,6 +886,10 @@ public struct RefinelNodeRenderer: View {
                 padded
             }
         }
+        let framed = framedFixed.refinelPercentSize(
+            widthPercent: widthPercent,
+            heightPercent: heightPercent
+        )
 
         let styled = framed
             .background(bgColor ?? Color.clear)
@@ -807,7 +920,7 @@ public struct RefinelNodeRenderer: View {
         case .keyword(let k): return k
         case .stateBind(_, let v): return v
         case .icon(let name): return name
-        case .color, .action: return nil
+        case .percent, .color, .action: return nil
         }
     }
 
@@ -829,6 +942,11 @@ public struct RefinelNodeRenderer: View {
     private func numberValue(_ value: ResolvedPropValue?) -> CGFloat? {
         guard case .number(let n) = value else { return nil }
         return CGFloat(n)
+    }
+
+    private func percentValue(_ value: ResolvedPropValue?) -> Double? {
+        guard case .percent(let n) = value else { return nil }
+        return n
     }
 
     private func keywordValue(_ value: ResolvedPropValue?) -> String? {
@@ -866,9 +984,9 @@ public struct RefinelNodeRenderer: View {
 
     private func horizontalAlignment(from keyword: String?) -> HorizontalAlignment {
         switch keyword?.lowercased() {
-        case "leading", "left": return .leading
+        case "center": return .center
         case "trailing", "right": return .trailing
-        default: return .center
+        default: return .leading
         }
     }
 
@@ -882,23 +1000,24 @@ public struct RefinelNodeRenderer: View {
 
     private func textAlignment(from keyword: String?) -> TextAlignment {
         switch keyword?.lowercased() {
-        case "leading", "left": return .leading
+        case "center": return .center
         case "trailing", "right": return .trailing
-        default: return .center
+        default: return .leading
         }
     }
 
     private func boxAlignment(from keyword: String?) -> Alignment {
         switch keyword?.lowercased() {
+        case "center": return .center
         case "leading", "left": return .leading
         case "trailing", "right": return .trailing
         case "top": return .top
         case "bottom": return .bottom
-        case "top-leading": return .topLeading
-        case "top-trailing": return .topTrailing
-        case "bottom-leading": return .bottomLeading
-        case "bottom-trailing": return .bottomTrailing
-        default: return .center
+        case "top-leading", "left-top": return .topLeading
+        case "top-trailing", "right-top": return .topTrailing
+        case "bottom-leading", "left-bottom": return .bottomLeading
+        case "bottom-trailing", "right-bottom": return .bottomTrailing
+        default: return .leading
         }
     }
 }
@@ -916,6 +1035,8 @@ private struct RefinelTextFieldView: View {
     let margin: CGFloat?
     let width: CGFloat?
     let height: CGFloat?
+    let widthPercent: Double?
+    let heightPercent: Double?
     let bgColor: Color?
     let radius: CGFloat?
     let borderWidth: CGFloat?
@@ -939,6 +1060,8 @@ private struct RefinelTextFieldView: View {
         margin: CGFloat?,
         width: CGFloat?,
         height: CGFloat?,
+        widthPercent: Double?,
+        heightPercent: Double?,
         bgColor: Color?,
         radius: CGFloat?,
         borderWidth: CGFloat?,
@@ -958,6 +1081,8 @@ private struct RefinelTextFieldView: View {
         self.margin = margin
         self.width = width
         self.height = height
+        self.widthPercent = widthPercent
+        self.heightPercent = heightPercent
         self.bgColor = bgColor
         self.radius = radius
         self.borderWidth = borderWidth
@@ -1011,7 +1136,7 @@ private struct RefinelTextFieldView: View {
             }
         }
 
-        let framed = Group {
+        let framedFixed = Group {
             if isRoot {
                 padded.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if width != nil || height != nil {
@@ -1020,6 +1145,10 @@ private struct RefinelTextFieldView: View {
                 padded
             }
         }
+        let framed = framedFixed.refinelPercentSize(
+            widthPercent: widthPercent,
+            heightPercent: heightPercent
+        )
 
         let backgrounded = framed.background(bgColor ?? Color.clear)
         let clipped = Group {

@@ -1,5 +1,6 @@
 pub mod ai_chat;
 pub mod ai_config;
+pub(crate) mod ai_offline;
 pub mod ai_providers;
 pub mod mcp;
 pub mod protocol;

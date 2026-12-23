@@ -1,0 +1,40 @@
+{
+  "model_label": "DeepSeek V4.1 Flash 1214 High",
+  "task_id": "subscription_proration",
+  "mode": "hybrid",
+  "transcript_path": "",
+  "stats": {
+    "model_id": "deepseek-flash-high",
+    "planner_steps": 1,
+    "total_input_tokens": 0,
+    "total_cache_read_tokens": 0,
+    "total_output_tokens": 0,
+    "first_turn_output_tokens": 0,
+    "first_turn_latency_sec": 83.239,
+    "pure_generation_sec": 83.239,
+    "total_wall_sec": 83.239,
+    "unauthorized_tool_calls": []
+  },
+  "attempts": [
+    {
+      "task_id": "subscription_proration",
+      "mode": "hybrid",
+      "passed": true,
+      "decode_ok": true,
+      "static_verified": true,
+      "aot_compiled_all_targets": true,
+      "runtime_checks_passed": 14,
+      "failure_stage": null,
+      "error_message": null,
+      "repair_prompt": null,
+      "payload_metrics": {
+        "raw_lines": 733,
+        "raw_chars": 27998,
+        "canonical_lines": 1099,
+        "canonical_chars": 32772
+      },
+      "compiled_rfl_lines": 143
+    }
+  ],
+  "model_slug": "dsflash_high"
+}
