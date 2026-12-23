@@ -12,6 +12,7 @@ pub struct HudCallbacks {
     pub on_undo: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_redo: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_cycle_theme: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_toggle_viewport_menu: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_mock: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_edit_panel: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
@@ -22,10 +23,11 @@ pub fn render_floating_hud(
     theme: &ResolvedTheme,
     motion: &mut MotionStore,
     available_width: f32,
+    viewport_menu_open: bool,
     callbacks: &HudCallbacks,
 ) -> AnyElement {
     let is_comparing = client.is_comparing_variants();
-    let compact = available_width < 332.0;
+    let compact = available_width < 368.0;
     let item_gap = if compact { 4.5 } else { 7.0 };
     let pad_x = if compact { 7.0 } else { 10.0 };
     let pad_y = if compact { 5.0 } else { 6.0 };
@@ -164,6 +166,18 @@ pub fn render_floating_hud(
         true,
         theme,
         move |window, cx| on_theme(window, cx),
+    ));
+
+    let viewport_active = !is_comparing && (client.viewport.is_active() || viewport_menu_open);
+    let on_viewport = Rc::clone(&callbacks.on_toggle_viewport_menu);
+    pill = pill.child(widgets::icon_circle_button(
+        "hud_viewport",
+        client.viewport.hud_icon(),
+        icon_btn_size,
+        viewport_active,
+        !is_comparing,
+        theme,
+        move |window, cx| on_viewport(window, cx),
     ));
 
     let on_mock = Rc::clone(&callbacks.on_toggle_mock);

@@ -25,6 +25,12 @@ use crate::text_input::{
 };
 use crate::theme::{self, ResolvedTheme};
 use crate::ui_test::{TestStep, UiTestDriver};
+use crate::viewport::{
+    self, DEFAULT_RESPONSIVE_HEIGHT, DEFAULT_RESPONSIVE_WIDTH, MAX_VIEWPORT_HEIGHT,
+    MAX_VIEWPORT_WIDTH, MIN_VIEWPORT_HEIGHT, MIN_VIEWPORT_WIDTH, ViewportConfig,
+    ViewportMenuCallbacks, ViewportResizeAxis, ViewportStageCallbacks, ViewportStageLayout,
+    ViewportToolbarCallbacks,
+};
 use crate::widgets;
 use refinel_core::ast::LiteralValue;
 use refinel_core::{
@@ -212,6 +218,13 @@ enum ActivePointerDrag {
         handle: usize,
         last_curve: CubicBezier,
     },
+    ViewportResize {
+        axis: ViewportResizeAxis,
+        start_pos: Point<Pixels>,
+        start_w: u32,
+        start_h: u32,
+        centered_x: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -238,6 +251,15 @@ pub struct StudioView {
     motion: MotionStore,
     inspector_ui: InspectorUiState,
     bounds_reg: Rc<RefCell<NodeBoundsRegistry>>,
+    workspace_origin: Rc<RefCell<(f32, f32)>>,
+    viewport_menu_open: bool,
+    viewport_last_responsive_size: (u32, u32),
+    viewport_stage_scroll: ScrollHandle,
+    viewport_menu_scroll: ScrollHandle,
+    viewport_width_input: Entity<StudioTextInput>,
+    _viewport_width_sub: Subscription,
+    viewport_height_input: Entity<StudioTextInput>,
+    _viewport_height_sub: Subscription,
     canvas_text_inputs: HashMap<String, Entity<StudioTextInput>>,
     canvas_input_subs: HashMap<String, Subscription>,
     canvas_input_meta: HashMap<String, CanvasTextInputMeta>,
@@ -341,6 +363,11 @@ impl StudioView {
             client.attach_model_cache_store(cache_store);
         }
         client.color_scheme_pref = studio_settings.color_scheme_pref;
+        client.viewport = studio_settings.viewport.clone().sanitized();
+        let initial_viewport_size = client
+            .viewport
+            .active_size()
+            .unwrap_or((DEFAULT_RESPONSIVE_WIDTH, DEFAULT_RESPONSIVE_HEIGHT));
         client.presentation = studio_settings.inspector_presentation;
         client.chat_presentation = studio_settings.chat_presentation;
         if client.chat_is_docked() {
@@ -581,6 +608,46 @@ impl StudioView {
 
         let ui_test = UiTestDriver::from_env();
 
+        let viewport_width_input = cx.new(|cx| {
+            StudioTextInput::new(
+                cx,
+                initial_viewport_size.0.to_string(),
+                "幅",
+                TextInputStyle::default(),
+            )
+        });
+        let viewport_width_sub = cx.subscribe(
+            &viewport_width_input,
+            |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed(val) => {
+                    this.apply_viewport_dimension_input(true, val, false, cx);
+                }
+                TextInputEvent::Submitted(val) | TextInputEvent::Blurred(val) => {
+                    this.apply_viewport_dimension_input(true, val, true, cx);
+                }
+            },
+        );
+
+        let viewport_height_input = cx.new(|cx| {
+            StudioTextInput::new(
+                cx,
+                initial_viewport_size.1.to_string(),
+                "高さ",
+                TextInputStyle::default(),
+            )
+        });
+        let viewport_height_sub = cx.subscribe(
+            &viewport_height_input,
+            |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed(val) => {
+                    this.apply_viewport_dimension_input(false, val, false, cx);
+                }
+                TextInputEvent::Submitted(val) | TextInputEvent::Blurred(val) => {
+                    this.apply_viewport_dimension_input(false, val, true, cx);
+                }
+            },
+        );
+
         // Restore root focus whenever a focused child input (e.g., canvas `text-field` on entering
         // Edit Mode, or an Inspector input on node/tab switch) unmounts from the render tree so
         // `on_modifiers_changed` and studio shortcuts never stop firing.
@@ -711,6 +778,15 @@ impl StudioView {
             motion: MotionStore::new(),
             inspector_ui: InspectorUiState::default(),
             bounds_reg: Rc::new(RefCell::new(NodeBoundsRegistry::default())),
+            workspace_origin: Rc::new(RefCell::new((0.0, 0.0))),
+            viewport_menu_open: false,
+            viewport_last_responsive_size: initial_viewport_size,
+            viewport_stage_scroll: ScrollHandle::new(),
+            viewport_menu_scroll: ScrollHandle::new(),
+            viewport_width_input,
+            _viewport_width_sub: viewport_width_sub,
+            viewport_height_input,
+            _viewport_height_sub: viewport_height_sub,
             canvas_text_inputs: HashMap::new(),
             canvas_input_subs: HashMap::new(),
             canvas_input_meta: HashMap::new(),
@@ -1033,6 +1109,7 @@ impl StudioView {
         let next = StudioSettings {
             schema_version: storage::STUDIO_SETTINGS_SCHEMA_VERSION,
             color_scheme_pref: self.client.color_scheme_pref,
+            viewport: self.client.viewport.clone().sanitized(),
             inspector_presentation: self.client.presentation,
             chat_presentation: self.client.chat_presentation,
             mock_mode: self.client.mock_mode,
@@ -1043,6 +1120,91 @@ impl StudioView {
             if let Err(err) = self.studio_storage.save_settings(&self.studio_settings) {
                 tracing::warn!("failed to save studio settings: {err}");
             }
+        }
+    }
+
+    fn set_viewport_config(&mut self, next: ViewportConfig, cx: &mut Context<Self>) {
+        let sanitized = next.sanitized();
+        let size_changed = self.client.viewport.active_size() != sanitized.active_size();
+        if let Some((w, h)) = sanitized.active_size() {
+            self.viewport_last_responsive_size = (w, h);
+            self.viewport_width_input
+                .update(cx, |inp, cx| inp.set_text(w.to_string(), cx));
+            self.viewport_height_input
+                .update(cx, |inp, cx| inp.set_text(h.to_string(), cx));
+        }
+        self.client.viewport = sanitized;
+        if size_changed {
+            self.viewport_stage_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+        }
+        self.persist_studio_settings_now();
+    }
+
+    fn apply_viewport_dimension_input(
+        &mut self,
+        is_width: bool,
+        raw: &str,
+        commit_clamp: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (cur_w, cur_h) = self
+            .client
+            .viewport
+            .active_size()
+            .unwrap_or(self.viewport_last_responsive_size);
+        let trimmed = raw.trim();
+        let parsed = trimmed.parse::<u32>().ok();
+        let (min_v, max_v) = if is_width {
+            (MIN_VIEWPORT_WIDTH, MAX_VIEWPORT_WIDTH)
+        } else {
+            (MIN_VIEWPORT_HEIGHT, MAX_VIEWPORT_HEIGHT)
+        };
+
+        if let Some(val) = parsed {
+            if (min_v..=max_v).contains(&val) {
+                let (next_w, next_h) = if is_width { (val, cur_h) } else { (cur_w, val) };
+                if next_w == cur_w && next_h == cur_h && self.client.viewport.is_active() {
+                    return;
+                }
+                self.viewport_last_responsive_size = (next_w, next_h);
+                self.client.viewport = self.client.viewport.with_dimensions(next_w, next_h);
+                self.persist_studio_settings_now();
+                cx.notify();
+                return;
+            }
+            if commit_clamp {
+                let clamped = val.clamp(min_v, max_v);
+                let (next_w, next_h) = if is_width {
+                    (clamped, cur_h)
+                } else {
+                    (cur_w, clamped)
+                };
+                if next_w == cur_w && next_h == cur_h && self.client.viewport.is_active() {
+                    let target = if is_width {
+                        &self.viewport_width_input
+                    } else {
+                        &self.viewport_height_input
+                    };
+                    target.update(cx, |inp, cx| inp.set_text(clamped.to_string(), cx));
+                    cx.notify();
+                    return;
+                }
+                self.set_viewport_config(ViewportConfig::Responsive {
+                    width: next_w,
+                    height: next_h,
+                }, cx);
+                cx.notify();
+            }
+        } else if commit_clamp {
+            let restore = if is_width { cur_w } else { cur_h };
+            let target = if is_width {
+                &self.viewport_width_input
+            } else {
+                &self.viewport_height_input
+            };
+            target.update(cx, |inp, cx| inp.set_text(restore.to_string(), cx));
+            cx.notify();
         }
     }
 
@@ -1756,6 +1918,50 @@ impl StudioView {
                 ai_mono_style,
                 url_focused,
             );
+        });
+
+        // 1b) Sync responsive viewport dimension inputs
+        let vp_dim_style = TextInputStyle {
+            font_family: self.fonts.mono(),
+            font_weight: FontWeight::MEDIUM,
+            font_size: 11.5,
+            text_color: theme.text_primary,
+            placeholder_color: theme.text_tertiary,
+            selection_bg: theme.accent.opacity(0.28),
+            caret_color: theme.accent,
+            bg_color: None,
+            radius: 7.0,
+            pad_x: 4.0,
+            pad_y: 3.5,
+            align: TextHorizontalAlign::Center,
+            masked: false,
+            multiline: false,
+            max_lines: 1,
+            line_height: None,
+            intrinsic_content_width: None,
+        };
+        let (vp_w, vp_h) = self
+            .client
+            .viewport
+            .active_size()
+            .unwrap_or(self.viewport_last_responsive_size);
+        let vp_w_focused = self
+            .viewport_width_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let vp_w_str = vp_w.to_string();
+        self.viewport_width_input.update(cx, |inp, _| {
+            inp.sync_external(&vp_w_str, "幅", vp_dim_style.clone(), vp_w_focused);
+        });
+        let vp_h_focused = self
+            .viewport_height_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let vp_h_str = vp_h.to_string();
+        self.viewport_height_input.update(cx, |inp, _| {
+            inp.sync_external(&vp_h_str, "高さ", vp_dim_style, vp_h_focused);
         });
 
         // 2) Sync canvas `text-field` inputs (main screen + active comparison variants)
@@ -2810,6 +3016,30 @@ impl StudioView {
                     cx.notify();
                     return;
                 }
+                ActivePointerDrag::ViewportResize {
+                    axis,
+                    start_pos,
+                    start_w,
+                    start_h,
+                    centered_x,
+                } => {
+                    let dx = f32::from(event.position.x) - f32::from(start_pos.x);
+                    let dy = f32::from(event.position.y) - f32::from(start_pos.y);
+                    let (next_w, next_h) = viewport::compute_resized_dimensions(
+                        axis, start_w, start_h, dx, dy, centered_x,
+                    );
+                    self.viewport_last_responsive_size = (next_w, next_h);
+                    self.client.viewport = ViewportConfig::Responsive {
+                        width: next_w,
+                        height: next_h,
+                    };
+                    self.viewport_width_input
+                        .update(cx, |inp, cx| inp.set_text(next_w.to_string(), cx));
+                    self.viewport_height_input
+                        .update(cx, |inp, cx| inp.set_text(next_h.to_string(), cx));
+                    cx.notify();
+                    return;
+                }
             }
         }
 
@@ -2920,6 +3150,9 @@ impl StudioView {
                 }]);
                 self.backend.send(ClientMessage::SetDragLock { active: false });
             }
+            ActivePointerDrag::ViewportResize { .. } => {
+                self.persist_studio_settings_now();
+            }
         }
         cx.notify();
     }
@@ -3021,6 +3254,9 @@ impl StudioView {
     fn action_escape(&mut self, _: &StudioEscape, window: &mut Window, cx: &mut Context<Self>) {
         if self.inline_text_edit.is_some() {
             self.finish_inline_text_edit(cx);
+            window.focus(&self.focus_handle);
+        } else if self.viewport_menu_open {
+            self.viewport_menu_open = false;
             window.focus(&self.focus_handle);
         } else if self.context_menu.is_some() {
             self.context_menu = None;
@@ -3359,6 +3595,10 @@ impl StudioView {
                     input_text,
                     window_width,
                     window_height,
+                    viewport_mode,
+                    viewport_width,
+                    viewport_height,
+                    viewport_menu_open,
                     toast,
                     animation_paused,
                     motion_keyframe_count,
@@ -3505,6 +3745,38 @@ impl StudioView {
                                 "window_height expected {expected_h:.1}, got {actual_h:.1}"
                             ));
                         }
+                    }
+                    if let Some(ref expected_mode) = viewport_mode {
+                        let actual_mode = self.client.viewport.mode_tag();
+                        if actual_mode != expected_mode.as_str() {
+                            failures.push(format!(
+                                "viewport_mode expected {expected_mode:?}, got {actual_mode:?}"
+                            ));
+                        }
+                    }
+                    if let Some(expected_vw) = viewport_width {
+                        let actual_vw = self.client.viewport.active_size().map(|(w, _)| w);
+                        if actual_vw != Some(expected_vw) {
+                            failures.push(format!(
+                                "viewport_width expected Some({expected_vw}), got {actual_vw:?}"
+                            ));
+                        }
+                    }
+                    if let Some(expected_vh) = viewport_height {
+                        let actual_vh = self.client.viewport.active_size().map(|(_, h)| h);
+                        if actual_vh != Some(expected_vh) {
+                            failures.push(format!(
+                                "viewport_height expected Some({expected_vh}), got {actual_vh:?}"
+                            ));
+                        }
+                    }
+                    if let Some(expected_open) = viewport_menu_open
+                        && self.viewport_menu_open != expected_open
+                    {
+                        failures.push(format!(
+                            "viewport_menu_open expected {expected_open}, got {}",
+                            self.viewport_menu_open
+                        ));
                     }
                     if let Some(ref expected_toast) = toast {
                         let actual_toast = self.client.toast.as_ref().map(|t| t.message.as_str());
@@ -3678,6 +3950,21 @@ impl StudioView {
                 }
                 TestStep::SetTheme { pref } => {
                     self.client.color_scheme_pref = pref;
+                    driver.advance();
+                }
+                TestStep::SetViewport { config } => {
+                    window.focus(&self.focus_handle);
+                    self.set_viewport_config(config, cx);
+                    self.viewport_menu_open = false;
+                    driver.advance();
+                }
+                TestStep::SetViewportMenuOpen { open } => {
+                    self.viewport_menu_open = open;
+                    driver.advance();
+                }
+                TestStep::RotateViewport => {
+                    let rotated = self.client.viewport.rotated();
+                    self.set_viewport_config(rotated, cx);
                     driver.advance();
                 }
                 TestStep::SetPresentation { presentation } => {
@@ -4048,6 +4335,8 @@ impl StudioView {
                         "trigger_target_search" => {
                             Some(self.trigger_target_search_input.clone())
                         }
+                        "viewport_width" => Some(self.viewport_width_input.clone()),
+                        "viewport_height" => Some(self.viewport_height_input.clone()),
                         "inline" => self.inline_text_edit.as_ref().map(|edit| edit.input.clone()),
                         other if other.starts_with("tf:") => {
                             self.canvas_text_inputs.get(other).cloned()
@@ -4503,6 +4792,12 @@ impl Render for StudioView {
         self.sync_text_inputs(&chrome_theme, &preview_theme, window, cx);
 
         let is_comparing = self.client.is_comparing_variants();
+        if is_comparing && self.viewport_menu_open {
+            self.viewport_menu_open = false;
+        }
+        let active_viewport_size = (!is_comparing)
+            .then(|| self.client.viewport.active_size())
+            .flatten();
         let inspector_visible = !is_comparing && self.client.selected_node_id.is_some();
         let popover_visible =
             inspector_visible && self.client.presentation == InspectorPresentation::Popover;
@@ -4664,7 +4959,11 @@ impl Render for StudioView {
                 scope_id: "main",
                 allow_editing: true,
                 apply_live_overrides: true,
-                root_corner_radius: 0.0,
+                root_corner_radius: if active_viewport_size.is_some() {
+                    viewport::VIEWPORT_FRAME_RADIUS
+                } else {
+                    0.0
+                },
                 hovered_node_id: self.hovered_canvas_node.as_deref(),
                 hovered_spacing_handle: self.hovered_spacing_handle,
                 active_spacing_drag: active_spacing,
@@ -4679,7 +4978,7 @@ impl Render for StudioView {
                 }),
             };
 
-            canvas_view::render_canvas_tree(
+            let canvas_tree = canvas_view::render_canvas_tree(
                 &snap.tree,
                 &self.client,
                 &preview_theme,
@@ -4689,7 +4988,49 @@ impl Render for StudioView {
                 Rc::clone(&self.bounds_reg),
                 &opts,
                 &cbs,
-            )
+            );
+            if let Some((vp_w, vp_h)) = active_viewport_size {
+                let stage_layout = ViewportStageLayout::compute(canvas_w, vp_w);
+                let active_resize_axis = match &self.active_drag {
+                    Some(ActivePointerDrag::ViewportResize { axis, .. }) => Some(*axis),
+                    _ => None,
+                };
+                let vh_resize = view_handle.clone();
+                let stage_cbs = ViewportStageCallbacks {
+                    on_start_resize: Rc::new(move |axis, pos, centered_x, window, cx| {
+                        vh_resize.update(cx, |this, cx| {
+                            window.focus(&this.focus_handle);
+                            this.viewport_menu_open = false;
+                            let (cur_w, cur_h) = this
+                                .client
+                                .viewport
+                                .active_size()
+                                .unwrap_or(this.viewport_last_responsive_size);
+                            this.active_drag = Some(ActivePointerDrag::ViewportResize {
+                                axis,
+                                start_pos: pos,
+                                start_w: cur_w,
+                                start_h: cur_h,
+                                centered_x,
+                            });
+                            cx.notify();
+                        });
+                    }),
+                };
+                viewport::render_viewport_stage(
+                    canvas_tree,
+                    vp_w,
+                    vp_h,
+                    stage_layout,
+                    active_resize_axis,
+                    &chrome_theme,
+                    &preview_theme,
+                    &self.viewport_stage_scroll,
+                    &stage_cbs,
+                )
+            } else {
+                canvas_tree
+            }
         } else {
             div()
                 .w_full()
@@ -4766,6 +5107,23 @@ impl Render for StudioView {
                     });
                 })
             },
+            on_toggle_viewport_menu: {
+                let vh = view_handle.clone();
+                Rc::new(move |window, cx| {
+                    vh.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
+                        if !this.client.is_comparing_variants() {
+                            this.viewport_menu_open = !this.viewport_menu_open;
+                            if this.viewport_menu_open {
+                                this.context_menu = None;
+                                this.viewport_menu_scroll
+                                    .set_offset(point(px(0.0), px(0.0)));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+            },
             on_toggle_mock: {
                 let vh = view_handle.clone();
                 Rc::new(move |_w, cx| {
@@ -4819,6 +5177,7 @@ impl Render for StudioView {
             &chrome_theme,
             &mut self.motion,
             canvas_w,
+            self.viewport_menu_open,
             &hud_cbs,
         );
 
@@ -5358,6 +5717,7 @@ impl Render for StudioView {
         };
 
         // Build Canvas Column (inset inside fixed window size alongside any docked side panels)
+        let ws_origin_track = Rc::clone(&self.workspace_origin);
         let mut canvas_col = div()
             .relative()
             .flex_1()
@@ -5369,6 +5729,7 @@ impl Render for StudioView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.context_menu = None;
+                    this.viewport_menu_open = false;
                     this.inspector_ui.font_menu_open_key = None;
                     this.inspector_ui.style_menu_open_key = None;
                     this.style_search_draft.clear();
@@ -5380,6 +5741,17 @@ impl Render for StudioView {
                     cx.notify();
                 }),
             )
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        *ws_origin_track.borrow_mut() =
+                            (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(main_workspace)
             // Floating HUD pinned cleanly at top-right of canvas
             .child(
@@ -5390,21 +5762,76 @@ impl Render for StudioView {
                     .child(hud_el),
             );
 
+        // Floating Responsive Viewport Control Bar (shown only while a device/custom size is active)
+        if let Some((vp_w, _)) = active_viewport_size {
+            let stage_layout = ViewportStageLayout::compute(canvas_w, vp_w);
+            let vh_menu = view_handle.clone();
+            let vh_rot = view_handle.clone();
+            let vh_reset = view_handle.clone();
+            let tb_cbs = ViewportToolbarCallbacks {
+                on_toggle_menu: Rc::new(move |window, cx| {
+                    vh_menu.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
+                        this.viewport_menu_open = !this.viewport_menu_open;
+                        if this.viewport_menu_open {
+                            this.context_menu = None;
+                            this.viewport_menu_scroll
+                                .set_offset(point(px(0.0), px(0.0)));
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_rotate: Rc::new(move |window, cx| {
+                    vh_rot.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
+                        let next = this.client.viewport.rotated();
+                        this.set_viewport_config(next, cx);
+                        cx.notify();
+                    });
+                }),
+                on_reset_full: Rc::new(move |window, cx| {
+                    vh_reset.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
+                        this.viewport_menu_open = false;
+                        this.set_viewport_config(ViewportConfig::Full, cx);
+                        cx.notify();
+                    });
+                }),
+            };
+            let toolbar_el = viewport::render_viewport_toolbar(
+                &self.client.viewport,
+                stage_layout,
+                self.viewport_menu_open,
+                &self.viewport_width_input,
+                &self.viewport_height_input,
+                &chrome_theme,
+                &tb_cbs,
+            );
+            let top_y = if stage_layout.toolbar_on_second_row {
+                54.0
+            } else {
+                12.0
+            };
+            canvas_col = canvas_col.child(
+                div()
+                    .absolute()
+                    .top(px(top_y))
+                    .left(px(12.0))
+                    .child(toolbar_el),
+            );
+        }
+
         // Floating Inspector Popover (default non-shrinking presentation)
         if popover_visible {
+            let (ws_ox, ws_oy) = *self.workspace_origin.borrow();
             let anchor_rect = self
                 .client
                 .selected_node_id
                 .as_deref()
                 .and_then(|id| {
                     let reg = self.bounds_reg.borrow();
-                    let cb = reg.canvas_bounds?;
                     let g = reg.nodes.get(id)?;
-                    Some(LayoutRect::from_gpui_bounds(
-                        g.bounds,
-                        f32::from(cb.origin.x),
-                        f32::from(cb.origin.y),
-                    ))
+                    Some(LayoutRect::from_gpui_bounds(g.bounds, ws_ox, ws_oy))
                 });
             let (pop_w, pop_h) = RefinelPopoverLayout::popover_size(
                 canvas_w,
@@ -5705,14 +6132,40 @@ impl Render for StudioView {
             }
         }
 
+        // Floating Device Size Switcher Menu anchored below top-right HUD (above popovers)
+        if self.viewport_menu_open && !is_comparing {
+            let vh_pick = view_handle.clone();
+            let menu_cbs = ViewportMenuCallbacks {
+                on_select_config: Rc::new(move |cfg, window, cx| {
+                    vh_pick.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
+                        this.viewport_menu_open = false;
+                        this.set_viewport_config(cfg, cx);
+                        cx.notify();
+                    });
+                }),
+            };
+            let menu_el = viewport::render_viewport_menu(
+                &self.client.viewport,
+                self.viewport_last_responsive_size,
+                (canvas_h - 68.0).max(200.0),
+                self.fonts.mono(),
+                &chrome_theme,
+                &self.viewport_menu_scroll,
+                &menu_cbs,
+            );
+            canvas_col = canvas_col.child(
+                div()
+                    .absolute()
+                    .top(px(54.0))
+                    .right(px(12.0))
+                    .child(menu_el),
+            );
+        }
+
         // Right-Click Context Menu (`この要素を編集`)
         if let Some(ref menu) = self.context_menu {
-            let canvas_origin_x = self
-                .bounds_reg
-                .borrow()
-                .canvas_bounds
-                .map(|b| f32::from(b.origin.x))
-                .unwrap_or(0.0);
+            let (canvas_origin_x, _) = *self.workspace_origin.borrow();
             canvas_col = canvas_col.child(self.render_context_menu(
                 menu,
                 &chrome_theme,

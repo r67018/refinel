@@ -17,6 +17,7 @@ pub mod studio_view;
 pub mod text_input;
 pub mod theme;
 pub mod ui_test;
+pub mod viewport;
 pub mod widgets;
 
 pub use backend::StudioLaunchMode;
