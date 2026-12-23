@@ -13,6 +13,7 @@ pub struct HudCallbacks {
     pub on_redo: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_cycle_theme: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_mock: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_toggle_workspace_picker: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_edit_panel: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
@@ -22,6 +23,7 @@ pub fn render_floating_hud(
     theme: &ResolvedTheme,
     motion: &mut MotionStore,
     available_width: f32,
+    workspace_picker_open: bool,
     callbacks: &HudCallbacks,
 ) -> AnyElement {
     let is_comparing = client.is_comparing_variants();
@@ -179,6 +181,17 @@ pub fn render_floating_hud(
         true,
         theme,
         move |window, cx| on_mock(window, cx),
+    ));
+
+    let on_workspace_picker = Rc::clone(&callbacks.on_toggle_workspace_picker);
+    pill = pill.child(widgets::icon_circle_button(
+        "hud_workspace_picker",
+        Icon::Columns,
+        icon_btn_size,
+        workspace_picker_open,
+        !is_comparing,
+        theme,
+        move |window, cx| on_workspace_picker(window, cx),
     ));
 
     // Edit panel toggle: opens the docked `要素 / スタイル / テーマ` editor even without a selection.

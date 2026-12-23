@@ -634,6 +634,7 @@ pub(super) fn render_style_editor(
     let style_node = RenderNode {
         id: style_target_node_id(&selected),
         source_id: None,
+        component_name: None,
         kind: "box".to_string(),
         props: Vec::new(),
         base_props: Vec::new(),

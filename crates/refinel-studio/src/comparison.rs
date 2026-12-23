@@ -81,6 +81,7 @@ pub fn render_comparison_workspace(
             open_select_id: None,
             open_date_picker: None,
             revealed_passwords: None,
+            is_component_preview: false,
         };
         let bounds_reg = Rc::new(RefCell::new(NodeBoundsRegistry::default()));
 

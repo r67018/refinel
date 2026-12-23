@@ -946,6 +946,36 @@ impl StudioView {
                     }
                     driver.advance();
                 }
+                TestStep::OpenComponentTab { name } => {
+                    self.open_workspace_tab(
+                        refinel_server::EditTarget::Component { name },
+                        cx,
+                    );
+                    driver.advance();
+                }
+                TestStep::OpenScreenTab { name } => {
+                    self.open_workspace_tab(
+                        refinel_server::EditTarget::Screen { name },
+                        cx,
+                    );
+                    driver.advance();
+                }
+                TestStep::SwitchTab { index } => {
+                    self.switch_workspace_tab(index, cx);
+                    driver.advance();
+                }
+                TestStep::CloseTab { index } => {
+                    self.close_workspace_tab(index, cx);
+                    driver.advance();
+                }
+                TestStep::ToggleWorkspacePicker { open } => {
+                    self.workspace_picker_open = open;
+                    driver.advance();
+                }
+                TestStep::CreateComponent { name } => {
+                    self.create_new_component_tab(name, cx);
+                    driver.advance();
+                }
                 TestStep::SetInputText {
                     target,
                     text,

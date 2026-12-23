@@ -576,3 +576,93 @@ fn editing_an_instance_root_writes_overrides_at_the_call_site() {
         assert!(matches!(err, RewriteError::InvalidOp(_)), "{prop}: {err:?}");
     }
 }
+
+#[test]
+fn component_preview_and_scoped_rewrites_edit_imported_and_inline_definitions() {
+    use refinel_core::{
+        RuntimeValue, apply_rewrite_to_project_scoped, build_component_preview_app,
+        resolve_app_from_path,
+    };
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/imported_components.rfl");
+    let source = std::fs::read_to_string(&example_path).expect("read imported_components.rfl");
+    let resolved =
+        resolve_app_from_path(&source, &example_path).expect("resolve imported_components.rfl");
+
+    // Screen runtime exposes components metadata and component_name on instance nodes.
+    let screen_rt = Runtime::new(resolved.app.clone()).expect("screen runtime");
+    let screen_snap = screen_rt.snapshot();
+    assert_eq!(screen_snap.tokens.screens, vec!["Home".to_string()]);
+    assert!(
+        screen_snap
+            .tokens
+            .components
+            .iter()
+            .any(|c| c.name == "StatCard")
+    );
+    let inst_root = screen_snap
+        .tree
+        .find_by_id("live_stat")
+        .expect("live_stat root");
+    assert_eq!(inst_root.component_name.as_deref(), Some("StatCard"));
+    let inst_child = screen_snap
+        .tree
+        .find_by_id("live_stat/label")
+        .expect("live_stat/label child");
+    assert_eq!(inst_child.component_name.as_deref(), Some("StatCard"));
+
+    // Standalone component preview preserves real internal IDs and accepts param overrides.
+    let mut overrides = BTreeMap::new();
+    overrides.insert("label".to_string(), RuntimeValue::Str("REVENUE".to_string()));
+    overrides.insert("value".to_string(), RuntimeValue::Str("$99".to_string()));
+    let preview_app =
+        build_component_preview_app(&resolved.app, "StatCard", &overrides).expect("preview app");
+    let preview_rt = Runtime::new(preview_app).expect("preview runtime");
+    let preview_snap = preview_rt.snapshot();
+    assert_eq!(preview_snap.screen, "StatCard");
+    assert_eq!(preview_snap.tree.id, "card");
+    assert!(preview_snap.tree.find_by_id("label").is_some());
+    assert!(preview_snap.tree.find_by_id("__slot_preview").is_some());
+
+    // Scoped property edit writes directly into components/stat_card.rfl.
+    let prop_res = apply_rewrite_to_project_scoped(
+        &resolved,
+        &resolved.main_source,
+        &resolved.component_files,
+        Some("StatCard"),
+        &RewriteOp::SetNodePropLiteral {
+            node_id: "card".to_string(),
+            prop: "width".to_string(),
+            value: LiteralValue::Int(320),
+        },
+    )
+    .expect("scoped property edit");
+    assert_eq!(prop_res.main_source, resolved.main_source);
+    let updated_comp = prop_res
+        .component_files
+        .get("components/stat_card.rfl")
+        .expect("stat_card.rfl");
+    assert!(updated_comp.contains(":width 320"), "{updated_comp}");
+
+    // Scoped structural edit inserts a new node directly inside components/stat_card.rfl.
+    let struct_res = apply_rewrite_to_project_scoped(
+        &resolved,
+        &resolved.main_source,
+        &resolved.component_files,
+        Some("StatCard"),
+        &RewriteOp::InsertNode {
+            target_parent_id: "card".to_string(),
+            index: 1,
+            new_sexpr: r#"(text :id "badge" :value "NEW" :size 11)"#.to_string(),
+        },
+    )
+    .expect("scoped structural insert");
+    let updated_comp = struct_res
+        .component_files
+        .get("components/stat_card.rfl")
+        .expect("stat_card.rfl");
+    assert!(updated_comp.contains(":id \"badge\""), "{updated_comp}");
+}

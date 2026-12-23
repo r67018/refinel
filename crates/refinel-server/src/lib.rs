@@ -25,7 +25,7 @@ pub use mcp::{
     McpBackend, McpServer, ToolRpcRequest, ToolRpcResponse, check_server_health, run_stdio_mcp,
 };
 pub use protocol::{
-    ClientMessage, PreviewOverlay, SelectionState, ServerMessage, VariantProposalInput,
+    ClientMessage, EditTarget, PreviewOverlay, SelectionState, ServerMessage, VariantProposalInput,
     VariantSnapshot,
 };
 pub use session::{

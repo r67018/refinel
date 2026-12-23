@@ -18,15 +18,16 @@
 //! root node takes the instance id.
 
 use crate::ast::{
-    ComponentArg, ComponentDecl, ComponentInstance, ComponentParam, ComponentParamKind, Expr,
-    LiteralValue, ParseError, Pattern, PayloadPattern, PropEntry, PropValue, TokenCategory,
-    ViewKind, ViewNode, parse_animation_trigger_keyword, parse_expr, parse_prop_value, parse_type,
-    parse_view_node,
+    ActionDecl, App, ComponentArg, ComponentDecl, ComponentInstance, ComponentParam,
+    ComponentParamKind, Expr, LiteralValue, ParseError, Pattern, PayloadPattern, PropEntry,
+    PropValue, Screen, TokenCategory, ValueType, ViewKind, ViewNode,
+    parse_animation_trigger_keyword, parse_expr, parse_prop_value, parse_type, parse_view_node,
 };
+use crate::runtime::RuntimeValue;
 use crate::sexpr::SExpr;
 use crate::span::Span;
 use crate::verify::is_prop_allowed;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 /// Placeholder color used when checking a component body on its own.
@@ -882,6 +883,376 @@ fn check_view_for(decl: &ComponentDecl) -> Result<ViewNode, SubstError> {
     let mut none = Some(Vec::new());
     fill_slot(&mut view, &mut none);
     Ok(view)
+}
+
+pub fn component_param_kind_label(kind: &ComponentParamKind) -> String {
+    match kind {
+        ComponentParamKind::Color => "color".to_string(),
+        ComponentParamKind::Space => "space".to_string(),
+        ComponentParamKind::Radius => "radius".to_string(),
+        ComponentParamKind::Action => "action".to_string(),
+        ComponentParamKind::Value(ValueType::Int) => "int".to_string(),
+        ComponentParamKind::Value(ValueType::Float) => "float".to_string(),
+        ComponentParamKind::Value(ValueType::Bool) => "bool".to_string(),
+        ComponentParamKind::Value(ValueType::String) => "string".to_string(),
+        ComponentParamKind::Value(ValueType::List(inner)) => match inner.as_ref() {
+            ValueType::String => "list<string>".to_string(),
+            _ => "list".to_string(),
+        },
+        ComponentParamKind::Value(ValueType::Named(name)) => name.clone(),
+        ComponentParamKind::Value(_) => "value".to_string(),
+    }
+}
+
+pub fn component_param_default_preview(param: &ComponentParam) -> Option<String> {
+    if let Some(default) = &param.default {
+        return match default {
+            PropValue::Literal(LiteralValue::Str(s)) => Some(s.clone()),
+            PropValue::Literal(LiteralValue::Int(i)) => Some(i.to_string()),
+            PropValue::Literal(LiteralValue::Float(f)) => Some(f.to_string()),
+            PropValue::Literal(LiteralValue::Bool(b)) => Some(b.to_string()),
+            PropValue::Literal(LiteralValue::Keyword(k)) => Some(k.clone()),
+            PropValue::Literal(LiteralValue::Percent(p)) => Some(format!("{p}%")),
+            PropValue::TokenRef {
+                category, name, ..
+            } => Some(format!(":{}/{}", category.as_str(), name)),
+            PropValue::IconRef { name, .. } => Some(format!(":icon/{name}")),
+            PropValue::AssetRef { name, .. } => Some(format!(":asset/{name}")),
+            PropValue::Expr { raw_source, .. } => Some(raw_source.clone()),
+            PropValue::ActionCall { name, .. } => Some(name.clone()),
+            PropValue::StyleRef { name, .. } => Some(format!(":style/{name}")),
+            PropValue::StateBind { name, .. } => Some(name.clone()),
+        };
+    }
+    match &param.kind {
+        ComponentParamKind::Value(ValueType::String) => Some(pretty_param_label(&param.name)),
+        ComponentParamKind::Value(ValueType::Int) => Some("42".to_string()),
+        ComponentParamKind::Value(ValueType::Float) => Some("0.5".to_string()),
+        ComponentParamKind::Value(ValueType::Bool) => Some("true".to_string()),
+        ComponentParamKind::Color => Some("#2563EB".to_string()),
+        ComponentParamKind::Space => Some("12".to_string()),
+        ComponentParamKind::Radius => Some("8".to_string()),
+        _ => None,
+    }
+}
+
+fn pretty_param_label(name: &str) -> String {
+    name.split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn runtime_value_to_prop_value(
+    kind: &ComponentParamKind,
+    val: &RuntimeValue,
+) -> Option<PropValue> {
+    match (kind, val) {
+        (ComponentParamKind::Value(ValueType::String), RuntimeValue::Str(s)) => {
+            Some(PropValue::Literal(LiteralValue::Str(s.clone())))
+        }
+        (ComponentParamKind::Value(ValueType::Int), RuntimeValue::Int(i)) => {
+            Some(PropValue::Literal(LiteralValue::Int(*i)))
+        }
+        (ComponentParamKind::Value(ValueType::Int), RuntimeValue::Float(f)) => {
+            Some(PropValue::Literal(LiteralValue::Int(f.round() as i64)))
+        }
+        (ComponentParamKind::Value(ValueType::Int), RuntimeValue::Str(s)) => s
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .map(|i| PropValue::Literal(LiteralValue::Int(i))),
+        (ComponentParamKind::Value(ValueType::Float), RuntimeValue::Float(f)) => {
+            Some(PropValue::Literal(LiteralValue::Float(*f)))
+        }
+        (ComponentParamKind::Value(ValueType::Float), RuntimeValue::Int(i)) => {
+            Some(PropValue::Literal(LiteralValue::Float(*i as f64)))
+        }
+        (ComponentParamKind::Value(ValueType::Float), RuntimeValue::Str(s)) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(|f| PropValue::Literal(LiteralValue::Float(f))),
+        (ComponentParamKind::Value(ValueType::Bool), RuntimeValue::Bool(b)) => {
+            Some(PropValue::Literal(LiteralValue::Bool(*b)))
+        }
+        (ComponentParamKind::Value(ValueType::Bool), RuntimeValue::Str(s)) => match s.trim() {
+            "true" | "1" | "on" => Some(PropValue::Literal(LiteralValue::Bool(true))),
+            "false" | "0" | "off" => Some(PropValue::Literal(LiteralValue::Bool(false))),
+            _ => None,
+        },
+        (ComponentParamKind::Color, RuntimeValue::Str(s)) => {
+            let trimmed = s.trim();
+            if let Some(tok) = trimmed.strip_prefix(":color/") {
+                Some(PropValue::TokenRef {
+                    category: TokenCategory::Color,
+                    name: tok.to_string(),
+                    raw: trimmed.to_string(),
+                })
+            } else if !trimmed.is_empty() {
+                Some(PropValue::Literal(LiteralValue::Str(trimmed.to_string())))
+            } else {
+                None
+            }
+        }
+        (ComponentParamKind::Space, RuntimeValue::Int(i)) => {
+            Some(PropValue::Literal(LiteralValue::Int(*i)))
+        }
+        (ComponentParamKind::Space, RuntimeValue::Float(f)) => {
+            Some(PropValue::Literal(LiteralValue::Float(*f)))
+        }
+        (ComponentParamKind::Space, RuntimeValue::Str(s)) => {
+            let trimmed = s.trim();
+            if let Some(tok) = trimmed.strip_prefix(":space/") {
+                Some(PropValue::TokenRef {
+                    category: TokenCategory::Space,
+                    name: tok.to_string(),
+                    raw: trimmed.to_string(),
+                })
+            } else {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .map(|f| PropValue::Literal(LiteralValue::Float(f)))
+            }
+        }
+        (ComponentParamKind::Radius, RuntimeValue::Int(i)) => {
+            Some(PropValue::Literal(LiteralValue::Int(*i)))
+        }
+        (ComponentParamKind::Radius, RuntimeValue::Float(f)) => {
+            Some(PropValue::Literal(LiteralValue::Float(*f)))
+        }
+        (ComponentParamKind::Radius, RuntimeValue::Str(s)) => {
+            let trimmed = s.trim();
+            if let Some(tok) = trimmed.strip_prefix(":radius/") {
+                Some(PropValue::TokenRef {
+                    category: TokenCategory::Radius,
+                    name: tok.to_string(),
+                    raw: trimmed.to_string(),
+                })
+            } else {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .map(|f| PropValue::Literal(LiteralValue::Float(f)))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn synthetic_param_value(app: &App, param: &ComponentParam) -> PropValue {
+    let span = param.span;
+    if let Some(default) = &param.default {
+        return default.clone();
+    }
+    match &param.kind {
+        ComponentParamKind::Value(ValueType::String) => {
+            PropValue::Literal(LiteralValue::Str(pretty_param_label(&param.name)))
+        }
+        ComponentParamKind::Value(ValueType::Int) => PropValue::Literal(LiteralValue::Int(42)),
+        ComponentParamKind::Value(ValueType::Float) => PropValue::Literal(LiteralValue::Float(0.5)),
+        ComponentParamKind::Value(ValueType::Bool) => PropValue::Literal(LiteralValue::Bool(true)),
+        ComponentParamKind::Value(ValueType::List(inner))
+            if matches!(inner.as_ref(), ValueType::String) =>
+        {
+            PropValue::Expr {
+                expr: Expr::ListLiteral {
+                    items: vec![
+                        Expr::Str("Option 1".to_string(), span),
+                        Expr::Str("Option 2".to_string(), span),
+                        Expr::Str("Option 3".to_string(), span),
+                    ],
+                    elem_ty: Some(ValueType::String),
+                    span,
+                },
+                raw_source: "[\"Option 1\" \"Option 2\" \"Option 3\"]".to_string(),
+            }
+        }
+        ComponentParamKind::Color => {
+            if let Some(tok) = app
+                .tokens
+                .colors
+                .iter()
+                .find(|c| matches!(c.name.as_str(), "primary" | "accent"))
+                .or_else(|| app.tokens.colors.first())
+            {
+                PropValue::TokenRef {
+                    category: TokenCategory::Color,
+                    name: tok.name.clone(),
+                    raw: format!(":color/{}", tok.name),
+                }
+            } else {
+                PropValue::Literal(LiteralValue::Str("#2563EB".to_string()))
+            }
+        }
+        ComponentParamKind::Space => {
+            if let Some(tok) = app.tokens.spaces.first() {
+                PropValue::TokenRef {
+                    category: TokenCategory::Space,
+                    name: tok.name.clone(),
+                    raw: format!(":space/{}", tok.name),
+                }
+            } else {
+                PropValue::Literal(LiteralValue::Int(12))
+            }
+        }
+        ComponentParamKind::Radius => {
+            if let Some(tok) = app.tokens.radii.first() {
+                PropValue::TokenRef {
+                    category: TokenCategory::Radius,
+                    name: tok.name.clone(),
+                    raw: format!(":radius/{}", tok.name),
+                }
+            } else {
+                PropValue::Literal(LiteralValue::Int(8))
+            }
+        }
+        ComponentParamKind::Action => PropValue::ActionCall {
+            name: "__preview_noop".to_string(),
+            args: Vec::new(),
+        },
+        ComponentParamKind::Value(_) => {
+            PropValue::Literal(LiteralValue::Str(pretty_param_label(&param.name)))
+        }
+    }
+}
+
+fn slot_placeholder_node() -> ViewNode {
+    let span = Span::new(0, 0);
+    let make_prop = |name: &str, value: PropValue| PropEntry {
+        name: name.to_string(),
+        value,
+        key_span: span,
+        value_span: span,
+        full_span: span,
+        style_origin: None,
+    };
+    let label = ViewNode {
+        kind: ViewKind::Text,
+        id: Some("__slot_preview_label".to_string()),
+        id_span: None,
+        props: vec![
+            make_prop(
+                "value",
+                PropValue::Literal(LiteralValue::Str("スロット".to_string())),
+            ),
+            make_prop("size", PropValue::Literal(LiteralValue::Int(11))),
+            make_prop(
+                "color",
+                PropValue::Literal(LiteralValue::Str("#64748B".to_string())),
+            ),
+        ],
+        states: Vec::new(),
+        condition: None,
+        for_loop: None,
+        children: Vec::new(),
+        span,
+        tag_span: span,
+        props_insert_offset: 0,
+        component: Some("__slot".to_string()),
+        instance: None,
+        is_slot: false,
+    };
+    ViewNode {
+        kind: ViewKind::Box,
+        id: Some("__slot_preview".to_string()),
+        id_span: None,
+        props: vec![
+            make_prop("padding", PropValue::Literal(LiteralValue::Int(10))),
+            make_prop("radius", PropValue::Literal(LiteralValue::Int(8))),
+            make_prop(
+                "bg",
+                PropValue::Literal(LiteralValue::Str("#64748B1F".to_string())),
+            ),
+            make_prop("align", PropValue::Literal(LiteralValue::Keyword("center".to_string()))),
+        ],
+        states: Vec::new(),
+        condition: None,
+        for_loop: None,
+        children: vec![label],
+        span,
+        tag_span: span,
+        props_insert_offset: 0,
+        component: Some("__slot".to_string()),
+        instance: None,
+        is_slot: false,
+    }
+}
+
+/// Builds a standalone preview `App` for editing a single component in isolation.
+///
+/// The component's own internal node IDs are preserved untouched so every Inspector
+/// and canvas edit targets the real nodes in the component definition.
+pub fn build_component_preview_app(
+    app: &App,
+    component_name: &str,
+    param_overrides: &BTreeMap<String, RuntimeValue>,
+) -> Result<App, String> {
+    let decl = app
+        .components
+        .iter()
+        .find(|c| c.name == component_name)
+        .ok_or_else(|| format!("component '{component_name}' not found"))?;
+
+    let bindings: Vec<ArgValue> = decl
+        .params
+        .iter()
+        .map(|param| {
+            let value = param_overrides
+                .get(&param.name)
+                .and_then(|v| runtime_value_to_prop_value(&param.kind, v))
+                .unwrap_or_else(|| synthetic_param_value(app, param));
+            ArgValue {
+                name: param.name.clone(),
+                kind: param.kind.clone(),
+                value,
+                span: None,
+            }
+        })
+        .collect();
+
+    let mut view = decl.view.clone();
+    substitute(&mut view, bindings).map_err(|e| e.message)?;
+    let mut slot_children = if decl.has_slot() {
+        Some(vec![slot_placeholder_node()])
+    } else {
+        Some(Vec::new())
+    };
+    fill_slot(&mut view, &mut slot_children);
+
+    let span = Span::new(0, 0);
+    let noop_action = ActionDecl {
+        name: "__preview_noop".to_string(),
+        name_span: span,
+        params: Vec::new(),
+        body: crate::ast::Stmt::Do {
+            stmts: Vec::new(),
+            span,
+        },
+        span,
+    };
+    let screen = Screen {
+        name: decl.name.clone(),
+        name_span: span,
+        states: Vec::new(),
+        functions: Vec::new(),
+        actions: vec![noop_action],
+        ticks: Vec::new(),
+        view,
+        span,
+    };
+
+    let mut preview_app = app.clone();
+    preview_app.screens = vec![screen];
+    Ok(preview_app)
 }
 
 fn collect_ids(node: &ViewNode, out: &mut HashSet<String>) {

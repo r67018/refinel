@@ -61,6 +61,7 @@ actions!(
         StudioUndo,
         StudioRedo,
         StudioEscape,
+        CloseActiveTab,
         StudioQuit,
         StudioRestart,
     ]
@@ -106,6 +107,8 @@ pub fn run_studio(mode: StudioLaunchMode) -> Result<(), String> {
             KeyBinding::new("cmd-shift-z", StudioRedo, Some("StudioRoot")),
             KeyBinding::new("ctrl-shift-z", StudioRedo, Some("StudioRoot")),
             KeyBinding::new("escape", StudioEscape, None),
+            KeyBinding::new("cmd-w", CloseActiveTab, Some("StudioRoot")),
+            KeyBinding::new("ctrl-w", CloseActiveTab, Some("StudioRoot")),
             KeyBinding::new("cmd-q", StudioQuit, None),
         ]);
         cx.on_action(|_: &StudioQuit, cx| {
@@ -314,6 +317,10 @@ pub struct StudioView {
     open_date_picker: Option<(String, i32, u32)>,
     revealed_passwords: std::collections::HashSet<String>,
     context_menu: Option<ContextMenuState>,
+    workspace_picker_open: bool,
+    new_component_input: Entity<StudioTextInput>,
+    new_component_draft: String,
+    _new_component_sub: Subscription,
     last_frame_instant: Instant,
     animation_clock_start: Instant,
     animation_now_ms: f64,
@@ -599,6 +606,23 @@ impl StudioView {
                 }
             });
 
+        let new_component_input = cx.new(|cx| {
+            StudioTextInput::new(cx, String::new(), "Card", TextInputStyle::default())
+        });
+        let new_component_sub = cx.subscribe(
+            &new_component_input,
+            |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed(val) => {
+                    this.new_component_draft = val.clone();
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(val) => {
+                    this.create_new_component_tab(val.clone(), cx);
+                }
+                TextInputEvent::Blurred(_) => {}
+            },
+        );
+
         let ui_test = UiTestDriver::from_env();
 
         // Restore root focus whenever a focused child input (e.g., canvas `text-field` on entering
@@ -789,6 +813,10 @@ impl StudioView {
             open_date_picker: None,
             revealed_passwords: std::collections::HashSet::new(),
             context_menu: None,
+            workspace_picker_open: false,
+            new_component_input,
+            new_component_draft: String::new(),
+            _new_component_sub: new_component_sub,
             last_frame_instant: Instant::now(),
             animation_clock_start: Instant::now(),
             animation_now_ms: 0.0,
@@ -1212,7 +1240,9 @@ impl StudioView {
             self.inspector_ui.edit_pane = EditPane::Element;
         }
         let msg = self.client.select_node(node_id, prop, note);
-        self.backend.send(msg);
+        if !self.client.is_component_tab_active() {
+            self.backend.send(msg);
+        }
     }
 
     fn begin_inline_text_edit(
@@ -1236,6 +1266,23 @@ impl StudioView {
         else {
             return;
         };
+        let can_inline_text = canvas_view::inline_editable_text_prop(&node)
+            .and_then(|prop| node.props.iter().find(|p| p.name == prop))
+            .is_some_and(|p| matches!(p.provenance, PropProvenance::Literal { .. }));
+        if !can_inline_text
+            && let Some(comp_name) = node
+                .component_name
+                .as_deref()
+                .filter(|name| *name != "__slot" && self.client.active_component_name() != Some(*name))
+        {
+            self.open_workspace_tab(
+                refinel_server::EditTarget::Component {
+                    name: comp_name.to_string(),
+                },
+                cx,
+            );
+            return;
+        }
         let Some(prop) = canvas_view::inline_editable_text_prop(&node).map(ToOwned::to_owned)
         else {
             return;
@@ -1473,9 +1520,79 @@ impl StudioView {
             self.animation_node_starts.remove(&nid);
         }
         if !normalized.is_empty() {
-            self.backend
-                .send(ClientMessage::CommitEdit { ops: normalized });
+            let msg = self.client.commit_message_for_active_target(normalized);
+            self.backend.send(msg);
         }
+    }
+
+    pub(super) fn flush_debounced_commits_now(&mut self) {
+        let pending = self.client.drain_all_debounced_commits();
+        for ops in pending {
+            self.send_commit_ops(ops);
+        }
+    }
+
+    pub(super) fn open_workspace_tab(
+        &mut self,
+        target: refinel_server::EditTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_debounced_commits_now();
+        self.finish_inline_text_edit(cx);
+        self.context_menu = None;
+        self.workspace_picker_open = false;
+        self.open_select_id = None;
+        self.open_date_picker = None;
+        self.inspector_ui.armed_state_overrides.clear();
+        self.inspector_ui.state_prop_menu_open = false;
+        self.inspector_ui.edit_pane = EditPane::Element;
+        let msg = self.client.open_or_focus_tab(target);
+        self.backend.send(msg);
+        cx.notify();
+    }
+
+    pub(super) fn switch_workspace_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.flush_debounced_commits_now();
+        self.finish_inline_text_edit(cx);
+        self.context_menu = None;
+        self.workspace_picker_open = false;
+        self.open_select_id = None;
+        self.open_date_picker = None;
+        self.inspector_ui.armed_state_overrides.clear();
+        self.inspector_ui.state_prop_menu_open = false;
+        if let Some(msg) = self.client.switch_to_tab(index) {
+            self.backend.send(msg);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_workspace_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.flush_debounced_commits_now();
+        self.finish_inline_text_edit(cx);
+        self.context_menu = None;
+        self.open_select_id = None;
+        self.open_date_picker = None;
+        self.inspector_ui.armed_state_overrides.clear();
+        self.inspector_ui.state_prop_menu_open = false;
+        if let Some(msg) = self.client.close_tab(index) {
+            self.backend.send(msg);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn create_new_component_tab(&mut self, raw_name: String, cx: &mut Context<Self>) {
+        let trimmed = raw_name.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.flush_debounced_commits_now();
+        self.workspace_picker_open = false;
+        self.new_component_draft.clear();
+        self.new_component_input
+            .update(cx, |inp, cx| inp.set_text("", cx));
+        self.backend
+            .send(ClientMessage::CreateComponent { name: trimmed });
+        cx.notify();
     }
 
     fn is_chat_scrolled_near_bottom(&self) -> bool {

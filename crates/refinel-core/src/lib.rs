@@ -28,6 +28,7 @@ pub use ast::{
     screen_has_animation_trigger, strip_state_branch_suffix, view_has_animation_trigger,
     view_has_animation_trigger_event,
 };
+pub use component::build_component_preview_app;
 pub use components::{
     LoadedComponent, ResolvedApp, SourceSegment, default_component_file_path, normalize_import_path,
     parse_component_param_kind, remove_component_source, render_component_spec, resolve_app,
@@ -40,14 +41,15 @@ pub use icons::{
 };
 pub use rewrite::{
     ProjectRewriteResult, RewriteError, RewriteOp, apply_and_verify, apply_rewrite_to_project,
-    apply_rewrite_with_app, apply_rewrites,
+    apply_rewrite_to_project_scoped, apply_rewrite_with_app, apply_rewrites,
 };
 pub use runtime::{
     AssetSnapshot, CapabilityCallRecord, CapabilityHost, ColorPair, ColorTokenSnapshot,
-    MockCapabilityHost, NodePatch, NumberTokenSnapshot, PropProvenance, RenderDiff, RenderNode,
-    RenderNodeState, ResolvedProp, ResolvedPropValue, Runtime, RuntimeError, RuntimeSnapshot,
-    RuntimeValue, TokensSnapshot, compute_token_usage_counts, eval_pure_function,
-    http_invalid_url_result, http_ok_result, http_request_failed_result,
+    ComponentParamSummary, ComponentSummary, MockCapabilityHost, NodePatch, NumberTokenSnapshot,
+    PropProvenance, RenderDiff, RenderNode, RenderNodeState, ResolvedProp, ResolvedPropValue,
+    Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue, TokensSnapshot,
+    compute_token_usage_counts, eval_pure_function, http_invalid_url_result, http_ok_result,
+    http_request_failed_result,
 };
 pub use sexpr::{SExpr, SExprKind, parse_sexpr};
 pub use shadow::{

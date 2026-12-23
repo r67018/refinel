@@ -367,6 +367,23 @@ pub struct AssetSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComponentParamSummary {
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComponentSummary {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ComponentParamSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokensSnapshot {
     pub colors: Vec<ColorTokenSnapshot>,
     pub spaces: Vec<NumberTokenSnapshot>,
@@ -377,6 +394,10 @@ pub struct TokensSnapshot {
     pub assets: Vec<AssetSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screens: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentSummary>,
     #[serde(default)]
     pub usage_counts: BTreeMap<String, usize>,
 }
@@ -412,6 +433,8 @@ impl TokensSnapshot {
             styles: Vec::new(),
             assets: Vec::new(),
             project_root: None,
+            screens: Vec::new(),
+            components: Vec::new(),
             usage_counts: BTreeMap::new(),
         }
     }
@@ -439,6 +462,29 @@ impl TokensSnapshot {
             })
             .collect();
         snap.usage_counts = compute_token_usage_counts(root);
+        snap
+    }
+
+    pub fn from_app(app: &App, root: &ViewNode) -> Self {
+        let mut snap = Self::from_app_for_view(&app.tokens, &app.styles, &app.assets, root);
+        snap.screens = app.screens.iter().map(|s| s.name.clone()).collect();
+        snap.components = app
+            .components
+            .iter()
+            .map(|c| ComponentSummary {
+                name: c.name.clone(),
+                file: String::new(),
+                params: c
+                    .params
+                    .iter()
+                    .map(|p| ComponentParamSummary {
+                        name: p.name.clone(),
+                        kind: crate::component::component_param_kind_label(&p.kind),
+                        default_preview: crate::component::component_param_default_preview(p),
+                    })
+                    .collect(),
+            })
+            .collect();
         snap
     }
 }
@@ -558,6 +604,8 @@ pub struct RenderNode {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component_name: Option<String>,
     pub kind: String,
     pub props: Vec<ResolvedProp>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -907,12 +955,7 @@ impl Runtime {
             .ok_or_else(|| RuntimeError::ScreenNotFound("<default>".to_string()))?;
         let active_screen = screen.name.clone();
         let state = init_screen_state(&app, screen)?;
-        let tokens = TokensSnapshot::from_app_for_view(
-            &app.tokens,
-            &app.styles,
-            &app.assets,
-            &screen.view,
-        );
+        let tokens = TokensSnapshot::from_app(&app, &screen.view);
         let tree = render_view(&app, screen, &state)?;
         let tick_states = vec![TickRuntimeState::default(); screen.ticks.len()];
 
@@ -931,6 +974,41 @@ impl Runtime {
 
     pub fn app(&self) -> &App {
         &self.app
+    }
+
+    pub fn switch_screen(&mut self, screen_name: &str) -> Result<RenderDiff, RuntimeError> {
+        let Some(screen) = self
+            .app
+            .screens
+            .iter()
+            .find(|screen| screen.name == screen_name)
+        else {
+            return Err(RuntimeError::ScreenNotFound(screen_name.to_string()));
+        };
+        let new_state = init_screen_state(&self.app, screen)?;
+        let new_tokens = TokensSnapshot::from_app(&self.app, &screen.view);
+        let new_tree = render_view(&self.app, screen, &new_state)?;
+        let state_changes = diff_state(&self.state, &new_state);
+        let tokens_changed = new_tokens != self.tokens;
+
+        self.active_screen = screen.name.clone();
+        self.state = new_state;
+        self.tokens = new_tokens;
+        self.tree = new_tree.clone();
+        self.tick_states = vec![TickRuntimeState::default(); screen.ticks.len()];
+        self.revision += 1;
+        self.sync_tick_states();
+
+        Ok(RenderDiff {
+            revision: self.revision,
+            state_changes,
+            tokens_changed,
+            tokens: tokens_changed.then(|| self.tokens.clone()),
+            node_patches: Vec::new(),
+            full_tree: Some(new_tree),
+            animations: Vec::new(),
+            component_prop_links: component_prop_links_for(&self.app, &self.active_screen),
+        })
     }
 
     pub fn active_screen(&self) -> &str {
@@ -1016,12 +1094,7 @@ impl Runtime {
             new_state.insert(decl.name.clone(), val);
         }
 
-        let new_tokens = TokensSnapshot::from_app_for_view(
-            &new_app.tokens,
-            &new_app.styles,
-            &new_app.assets,
-            &screen.view,
-        );
+        let new_tokens = TokensSnapshot::from_app(&new_app, &screen.view);
         let new_tree = render_view(&new_app, screen, &new_state)?;
 
         let state_changes = diff_state(&self.state, &new_state);
@@ -1639,6 +1712,7 @@ fn diff_state(
 fn diff_trees(old: &RenderNode, new: &RenderNode, patches: &mut Vec<NodePatch>) -> bool {
     if old.id != new.id
         || old.source_id != new.source_id
+        || old.component_name != new.component_name
         || old.kind != new.kind
         || old.active_branch != new.active_branch
         || old.children.len() != new.children.len()
@@ -1746,9 +1820,15 @@ fn render_node(
         }
         .ok_or_else(|| RuntimeError::TypeError("if view node must have 2 branches".to_string()))?;
         let rendered_branch = render_node(app, screen, branch, env, state, id_suffix)?;
+        let component_name = node
+            .instance
+            .as_ref()
+            .map(|inst| inst.component.clone())
+            .or_else(|| node.component.clone());
         return Ok(RenderNode {
             id,
             source_id,
+            component_name,
             kind: node.kind.as_str().to_string(),
             props: effective_props,
             base_props: stored_base_props,
@@ -1810,9 +1890,15 @@ fn render_node(
             )?);
         }
 
+        let component_name = node
+            .instance
+            .as_ref()
+            .map(|inst| inst.component.clone())
+            .or_else(|| node.component.clone());
         return Ok(RenderNode {
             id,
             source_id,
+            component_name,
             kind: node.kind.as_str().to_string(),
             props: effective_props,
             base_props: stored_base_props,
@@ -1827,9 +1913,15 @@ fn render_node(
         children.push(render_node(app, screen, child, env, state, id_suffix)?);
     }
 
+    let component_name = node
+        .instance
+        .as_ref()
+        .map(|inst| inst.component.clone())
+        .or_else(|| node.component.clone());
     Ok(RenderNode {
         id,
         source_id,
+        component_name,
         kind: node.kind.as_str().to_string(),
         props: effective_props,
         base_props: stored_base_props,

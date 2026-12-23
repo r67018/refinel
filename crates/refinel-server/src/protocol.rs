@@ -7,6 +7,32 @@ use refinel_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EditTarget {
+    Screen { name: String },
+    Component { name: String },
+}
+
+impl EditTarget {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Screen { name } | Self::Component { name } => name,
+        }
+    }
+
+    pub fn is_component(&self) -> bool {
+        matches!(self, Self::Component { .. })
+    }
+
+    pub fn component_name(&self) -> Option<&str> {
+        match self {
+            Self::Component { name } => Some(name.as_str()),
+            Self::Screen { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PreviewOverlay {
     #[serde(default)]
@@ -46,6 +72,15 @@ pub struct VariantSnapshot {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
     Snapshot {
+        snapshot: RuntimeSnapshot,
+        source: String,
+        #[serde(default)]
+        can_undo: bool,
+        #[serde(default)]
+        can_redo: bool,
+    },
+    TargetSnapshot {
+        target: EditTarget,
         snapshot: RuntimeSnapshot,
         source: String,
         #[serde(default)]
@@ -135,6 +170,18 @@ pub enum ClientMessage {
     },
     CommitEdit {
         ops: Vec<RewriteOp>,
+    },
+    CommitTargetEdit {
+        target: EditTarget,
+        ops: Vec<RewriteOp>,
+    },
+    SetEditTarget {
+        target: EditTarget,
+        #[serde(default)]
+        component_params: BTreeMap<String, RuntimeValue>,
+    },
+    CreateComponent {
+        name: String,
     },
     PreviewPatch {
         #[serde(flatten)]

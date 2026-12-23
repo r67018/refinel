@@ -8,7 +8,7 @@ use refinel_core::{
 use refinel_server::storage::{CachedModelList, ModelCacheStore, current_unix_ms};
 use refinel_server::{
     AiChatEngine, AiConfig, AvailableModel, ChatMessage, ChatSnapshot, ClientMessage, DevSession,
-    NodeAiSnapshot, PreviewOverlay, SecretUpdate, ServerMessage, ToolExecutionRecord,
+    EditTarget, NodeAiSnapshot, PreviewOverlay, SecretUpdate, ServerMessage, ToolExecutionRecord,
     VariantSnapshot,
 };
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,16 @@ impl InspectorPresentation {
     }
 }
 
+/// Per-tab persisted workspace state in Refinel Studio.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StudioTabState {
+    pub target: EditTarget,
+    pub selected_node_id: Option<String>,
+    pub selected_property: Option<String>,
+    pub is_pinned_edit_mode: bool,
+    pub component_params: BTreeMap<String, RuntimeValue>,
+}
+
 /// Panels that can share the right-hand dock behind a tab bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightDockTab {
@@ -132,6 +142,8 @@ pub struct StudioClientState {
     pub chat_presentation: InspectorPresentation,
     pub right_dock_tab: RightDockTab,
     pub edit_panel_open: bool,
+    pub open_tabs: Vec<StudioTabState>,
+    pub active_tab_index: usize,
     pub selected_node_id: Option<String>,
     pub selected_property: Option<String>,
     pub ai_request_note: String,
@@ -208,6 +220,8 @@ impl StudioClientState {
             selected_property: None,
             ai_request_note: String::new(),
             color_scheme_pref: ColorSchemePreference::System,
+            open_tabs: Vec::new(),
+            active_tab_index: 0,
             mock_mode: false,
             chat_busy: false,
             chat_messages: Vec::new(),
@@ -243,6 +257,157 @@ impl StudioClientState {
 
     pub fn is_edit_mode(&self) -> bool {
         self.is_pinned_edit_mode || self.is_option_held
+    }
+
+    pub fn active_target(&self) -> Option<&EditTarget> {
+        self.open_tabs
+            .get(self.active_tab_index)
+            .map(|tab| &tab.target)
+    }
+
+    pub fn is_component_tab_active(&self) -> bool {
+        self.active_target().is_some_and(EditTarget::is_component)
+    }
+
+    pub fn active_component_name(&self) -> Option<&str> {
+        self.active_target().and_then(EditTarget::component_name)
+    }
+
+    pub fn active_component_params(&self) -> BTreeMap<String, RuntimeValue> {
+        self.open_tabs
+            .get(self.active_tab_index)
+            .map(|tab| tab.component_params.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn ensure_primary_screen_tab(&mut self, screen_name: &str) {
+        if self.open_tabs.is_empty() && !screen_name.is_empty() {
+            self.open_tabs.push(StudioTabState {
+                target: EditTarget::Screen {
+                    name: screen_name.to_string(),
+                },
+                selected_node_id: self.selected_node_id.clone(),
+                selected_property: self.selected_property.clone(),
+                is_pinned_edit_mode: self.is_pinned_edit_mode,
+                component_params: BTreeMap::new(),
+            });
+            self.active_tab_index = 0;
+        }
+    }
+
+    fn save_active_tab_ui_state(&mut self) {
+        if let Some(tab) = self.open_tabs.get_mut(self.active_tab_index) {
+            tab.selected_node_id = self.selected_node_id.clone();
+            tab.selected_property = self.selected_property.clone();
+            tab.is_pinned_edit_mode = self.is_pinned_edit_mode;
+        }
+    }
+
+    fn restore_active_tab_ui_state(&mut self) {
+        if let Some(tab) = self.open_tabs.get(self.active_tab_index) {
+            self.selected_node_id = tab.selected_node_id.clone();
+            self.selected_property = tab.selected_property.clone();
+            self.is_pinned_edit_mode = tab.is_pinned_edit_mode;
+            self.preview_node_state = None;
+            self.clear_all_live_overrides();
+        }
+    }
+
+    pub fn open_or_focus_tab(&mut self, target: EditTarget) -> ClientMessage {
+        if self.open_tabs.is_empty()
+            && let Some(screen) = self.snapshot.as_ref().map(|s| s.screen.clone())
+        {
+            self.ensure_primary_screen_tab(&screen);
+        }
+        self.save_active_tab_ui_state();
+        if let Some(idx) = self.open_tabs.iter().position(|t| t.target == target) {
+            self.active_tab_index = idx;
+        } else {
+            let start_in_edit = target.is_component() || self.is_pinned_edit_mode;
+            self.open_tabs.push(StudioTabState {
+                target: target.clone(),
+                selected_node_id: None,
+                selected_property: None,
+                is_pinned_edit_mode: start_in_edit,
+                component_params: BTreeMap::new(),
+            });
+            self.active_tab_index = self.open_tabs.len() - 1;
+        }
+        self.restore_active_tab_ui_state();
+        if target.is_component() {
+            self.edit_panel_open = true;
+            self.right_dock_tab = RightDockTab::Edit;
+        }
+        ClientMessage::SetEditTarget {
+            target,
+            component_params: self.active_component_params(),
+        }
+    }
+
+    pub fn switch_to_tab(&mut self, index: usize) -> Option<ClientMessage> {
+        if index >= self.open_tabs.len() || index == self.active_tab_index {
+            return None;
+        }
+        self.save_active_tab_ui_state();
+        self.active_tab_index = index;
+        self.restore_active_tab_ui_state();
+        let tab = &self.open_tabs[index];
+        Some(ClientMessage::SetEditTarget {
+            target: tab.target.clone(),
+            component_params: tab.component_params.clone(),
+        })
+    }
+
+    pub fn close_tab(&mut self, index: usize) -> Option<ClientMessage> {
+        if index == 0 || index >= self.open_tabs.len() {
+            return None;
+        }
+        let closing_active = index == self.active_tab_index;
+        if closing_active {
+            self.save_active_tab_ui_state();
+        }
+        self.open_tabs.remove(index);
+        if self.active_tab_index > index {
+            self.active_tab_index -= 1;
+            return None;
+        }
+        if closing_active {
+            self.active_tab_index = index.saturating_sub(1).min(self.open_tabs.len() - 1);
+            self.restore_active_tab_ui_state();
+            let tab = &self.open_tabs[self.active_tab_index];
+            return Some(ClientMessage::SetEditTarget {
+                target: tab.target.clone(),
+                component_params: tab.component_params.clone(),
+            });
+        }
+        None
+    }
+
+    pub fn set_active_component_param(
+        &mut self,
+        param_name: String,
+        value: RuntimeValue,
+    ) -> Option<ClientMessage> {
+        let tab = self.open_tabs.get_mut(self.active_tab_index)?;
+        if !tab.target.is_component() {
+            return None;
+        }
+        tab.component_params.insert(param_name, value);
+        Some(ClientMessage::SetEditTarget {
+            target: tab.target.clone(),
+            component_params: tab.component_params.clone(),
+        })
+    }
+
+    pub fn commit_message_for_active_target(&self, ops: Vec<RewriteOp>) -> ClientMessage {
+        if let Some(target @ EditTarget::Component { .. }) = self.active_target() {
+            ClientMessage::CommitTargetEdit {
+                target: target.clone(),
+                ops,
+            }
+        } else {
+            ClientMessage::CommitEdit { ops }
+        }
     }
 
     pub fn is_comparing_variants(&self) -> bool {
@@ -1513,6 +1678,61 @@ impl StudioClientState {
                 self.can_redo = can_redo;
                 self.clear_all_live_overrides();
                 self.remote_preview = PreviewOverlay::default();
+                self.ensure_primary_screen_tab(&snapshot.screen);
+                if self.is_component_tab_active()
+                    && let Some(target) = self.active_target().cloned()
+                {
+                    return Some(ClientMessage::SetEditTarget {
+                        target,
+                        component_params: self.active_component_params(),
+                    });
+                }
+                if let Some(ref sel) = self.selected_node_id
+                    && snapshot.tree.find_by_id(sel).is_none()
+                {
+                    self.selected_node_id = None;
+                    self.selected_property = None;
+                }
+                self.snapshot = Some(snapshot);
+                None
+            }
+            ServerMessage::TargetSnapshot {
+                target,
+                snapshot,
+                source,
+                can_undo,
+                can_redo,
+            } => {
+                self.connection_state = ConnectionState::Connected;
+                self.source_code = source;
+                self.rebuild_style_token_refs();
+                self.can_undo = can_undo;
+                self.can_redo = can_redo;
+                self.clear_all_live_overrides();
+                self.remote_preview = PreviewOverlay::default();
+                if self.open_tabs.is_empty()
+                    && let Some(first_screen) = snapshot.tokens.screens.first()
+                {
+                    self.ensure_primary_screen_tab(first_screen);
+                }
+                if let Some(idx) = self.open_tabs.iter().position(|t| t.target == target) {
+                    if self.active_tab_index != idx {
+                        self.save_active_tab_ui_state();
+                        self.active_tab_index = idx;
+                        self.restore_active_tab_ui_state();
+                    }
+                } else {
+                    self.save_active_tab_ui_state();
+                    self.open_tabs.push(StudioTabState {
+                        target: target.clone(),
+                        selected_node_id: None,
+                        selected_property: None,
+                        is_pinned_edit_mode: target.is_component() || self.is_pinned_edit_mode,
+                        component_params: BTreeMap::new(),
+                    });
+                    self.active_tab_index = self.open_tabs.len() - 1;
+                    self.restore_active_tab_ui_state();
+                }
                 if let Some(ref sel) = self.selected_node_id
                     && snapshot.tree.find_by_id(sel).is_none()
                 {
@@ -1533,6 +1753,18 @@ impl StudioClientState {
                 if let Some(source) = source {
                     self.source_code = source;
                     self.rebuild_style_token_refs();
+                }
+                // When viewing a component tab, do not apply screen diffs onto the component tree;
+                // instead request a fresh component preview snapshot from the session.
+                if self.is_component_tab_active()
+                    && let Some(target) = self.active_target().cloned()
+                {
+                    self.clear_all_live_overrides();
+                    self.remote_preview = PreviewOverlay::default();
+                    return Some(ClientMessage::SetEditTarget {
+                        target,
+                        component_params: self.active_component_params(),
+                    });
                 }
                 let should_clear = !diff.node_patches.is_empty()
                     || diff.tokens_changed
@@ -1573,6 +1805,9 @@ impl StudioClientState {
                 None
             }
             ServerMessage::SelectionSync { selection } => {
+                if self.is_component_tab_active() {
+                    return None;
+                }
                 if let Some(sel) = selection {
                     self.selected_node_id = Some(sel.node_id);
                     self.selected_property = sel.property;
@@ -2790,6 +3025,83 @@ async fn dispatch_in_process_message(
                 )));
             }
         },
+        ClientMessage::CommitTargetEdit { target, ops } => {
+            match session.commit_ops_for_target(Some(&target), ops).await {
+                Ok(result) => {
+                    let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                        ServerMessage::EditAck {
+                            ok: true,
+                            revision: result.revision,
+                            error: None,
+                        },
+                    )));
+                }
+                Err(err) => {
+                    let rev = session.current_revision().await;
+                    let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                        ServerMessage::EditAck {
+                            ok: false,
+                            revision: rev,
+                            error: Some(err.to_string()),
+                        },
+                    )));
+                }
+            }
+        }
+        ClientMessage::SetEditTarget {
+            target,
+            component_params,
+        } => match session
+            .target_snapshot_with_history(&target, &component_params)
+            .await
+        {
+            Ok((snapshot, source, can_undo, can_redo)) => {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::TargetSnapshot {
+                        target,
+                        snapshot,
+                        source,
+                        can_undo,
+                        can_redo,
+                    },
+                )));
+            }
+            Err(err) => {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        },
+        ClientMessage::CreateComponent { name } => {
+            match session.create_starter_component(&name).await {
+                Ok(created_name) => {
+                    let target = EditTarget::Component { name: created_name };
+                    if let Ok((snapshot, source, can_undo, can_redo)) = session
+                        .target_snapshot_with_history(&target, &BTreeMap::new())
+                        .await
+                    {
+                        let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                            ServerMessage::TargetSnapshot {
+                                target,
+                                snapshot,
+                                source,
+                                can_undo,
+                                can_redo,
+                            },
+                        )));
+                    }
+                }
+                Err(err) => {
+                    let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                        ServerMessage::Error {
+                            message: err.to_string(),
+                        },
+                    )));
+                }
+            }
+        }
         ClientMessage::Undo => {
             if let Err(err) = session.undo().await {
                 let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(

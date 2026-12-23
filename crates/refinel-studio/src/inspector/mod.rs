@@ -707,6 +707,8 @@ pub struct InspectorCallbacks {
     pub on_cancel_node_ai: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_clear_node_ai: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_open_ai_settings: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_open_component_tab: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    pub on_set_component_param: Rc<dyn Fn(String, refinel_core::RuntimeValue, &mut Window, &mut gpui::App)>,
 }
 
 /// Keyed inspector `StudioTextInput` entities + current drafts so every text/numeric/hex field
@@ -859,6 +861,116 @@ pub fn render_inspector(
     }
 
     let Some(node) = client.selected_node() else {
+        if let Some(comp_name) = client.active_component_name()
+            && let Some(comp) = snapshot
+                .tokens
+                .components
+                .iter()
+                .find(|c| c.name == comp_name)
+        {
+            let editable_params: Vec<_> = comp
+                .params
+                .iter()
+                .filter(|p| p.kind != "action")
+                .collect();
+            if !editable_params.is_empty() {
+                let active_params = client.active_component_params();
+                let mut rows = div().flex().flex_col().gap(px(8.0)).w_full();
+                for param in editable_params {
+                    let pname = param.name.clone();
+                    if param.kind == "bool" {
+                        let current = match active_params.get(&param.name) {
+                            Some(refinel_core::RuntimeValue::Bool(b)) => *b,
+                            _ => param.default_preview.as_deref() != Some("false"),
+                        };
+                        let on_set = Rc::clone(&callbacks.on_set_component_param);
+                        let pn = pname.clone();
+                        let seg_key = format!("comp_param_bool:{comp_name}:{pname}");
+                        let seg = widgets::segmented_control(
+                            "comp_param_bool",
+                            &seg_key,
+                            &["オフ", "オン"],
+                            usize::from(current),
+                            card_inner_w,
+                            26.0,
+                            11.5,
+                            false,
+                            SegmentStyle::Accent,
+                            theme,
+                            motion,
+                            move |idx, window, cx| {
+                                on_set(
+                                    pn.clone(),
+                                    refinel_core::RuntimeValue::Bool(idx == 1),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )
+                        .into_any_element();
+                        rows = rows.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .child(pname),
+                                )
+                                .child(seg),
+                        );
+                    } else {
+                        let key = format!("comp_param:{comp_name}:{pname}");
+                        if let Some(entity) = inputs.entities.get(&key) {
+                            rows = rows.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .child(pname),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .rounded(px(7.0))
+                                            .bg(theme.recessed_fill)
+                                            .child(entity.clone()),
+                                    ),
+                            );
+                        }
+                    }
+                }
+                let card = inspector_card(theme, card_outer_w, false, |c| {
+                    c.child(editor_section_title("プレビュー値", theme))
+                        .child(rows)
+                });
+                let cards_col = div()
+                    .id("refinel_inspector_scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(scroll_handle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w(px(panel_width))
+                            .px(px(12.0))
+                            .pt(px(4.0))
+                            .pb(px(16.0))
+                            .gap(px(10.0))
+                            .child(card),
+                    );
+                return root.child(cards_col).into_any_element();
+            }
+        }
         return root
             .child(
                 div()
@@ -889,7 +1001,7 @@ pub fn render_inspector(
         (None, None)
     };
 
-    root = root.child(render_selected_node_header(node, theme));
+    root = root.child(render_selected_node_header(node, client, theme, callbacks));
 
     if !matches!(node.kind.as_str(), "if" | "for") && !node.states.is_empty() {
         root = root.child(render_node_state_bar(
@@ -939,7 +1051,7 @@ pub fn render_inspector(
             ));
         }
 
-        let is_root = client.is_root_node(&node.id);
+        let is_root = !client.is_component_tab_active() && client.is_root_node(&node.id);
         let active_slots = state_override_slots(
             snode,
             overridden_set,
@@ -1093,7 +1205,7 @@ pub fn render_inspector(
             callbacks,
         ));
     } else {
-        let is_root = client.is_root_node(&node.id);
+        let is_root = !client.is_component_tab_active() && client.is_root_node(&node.id);
         let slots = category_prop_slots_for_node(&base_edit_node, active_category, is_root);
         if slots.is_empty()
             && !(active_category == InspectorCategory::Layout
@@ -1294,14 +1406,25 @@ fn render_top_pane_header(
     .into_any_element()
 }
 
-fn render_selected_node_header(node: &RenderNode, theme: &ResolvedTheme) -> AnyElement {
+fn render_selected_node_header(
+    node: &RenderNode,
+    client: &StudioClientState,
+    theme: &ResolvedTheme,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
     let raw_label = display_node_label(&node.id, node.source_id.as_deref());
     let label = if raw_label.is_empty() {
         node_kind_display_name(&node.kind).to_string()
     } else {
         raw_label
     };
-    div()
+    let edit_component_name = node
+        .component_name
+        .as_deref()
+        .filter(|name| *name != "__slot" && client.active_component_name() != Some(*name))
+        .map(ToOwned::to_owned);
+
+    let mut row = div()
         .id("inspector_selected_node_title")
         .flex()
         .flex_row()
@@ -1327,8 +1450,40 @@ fn render_selected_node_header(node: &RenderNode, theme: &ResolvedTheme) -> AnyE
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text_primary)
                 .child(label),
-        )
-        .into_any_element()
+        );
+
+    if let Some(comp_name) = edit_component_name {
+        let on_open = Rc::clone(&callbacks.on_open_component_tab);
+        let cname = comp_name.clone();
+        row = row.child(
+            div()
+                .id("inspector_edit_component_btn")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(7.0))
+                .bg(theme.control_fill)
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_open(cname.clone(), window, cx);
+                })
+                .child(catalog_icon("component", 11.5, theme.accent))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_primary)
+                        .child(format!("{comp_name} を編集")),
+                ),
+        );
+    }
+
+    row.into_any_element()
 }
 
 fn render_node_ai_footer(
@@ -1728,6 +1883,7 @@ pub fn resolve_editing_node(
             RenderNode {
                 id: node.id.clone(),
                 source_id: node.source_id.clone(),
+                component_name: node.component_name.clone(),
                 kind: node.kind.clone(),
                 props: base_props.to_vec(),
                 base_props: Vec::new(),
@@ -1743,6 +1899,7 @@ pub fn resolve_editing_node(
             RenderNode {
                 id: node.id.clone(),
                 source_id: node.source_id.clone(),
+                component_name: node.component_name.clone(),
                 kind: node.kind.clone(),
                 props: base_props.to_vec(),
                 base_props: Vec::new(),
@@ -1771,6 +1928,7 @@ pub fn resolve_editing_node(
         RenderNode {
             id: state_target_node_id(editable_node_id(node), state_name),
             source_id: None,
+            component_name: node.component_name.clone(),
             kind: node.kind.clone(),
             props: merged,
             base_props: Vec::new(),

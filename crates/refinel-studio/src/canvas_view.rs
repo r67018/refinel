@@ -319,6 +319,7 @@ pub struct CanvasRenderOptions<'a> {
     pub open_select_id: Option<&'a str>,
     pub open_date_picker: Option<(&'a str, i32, u32)>,
     pub revealed_passwords: Option<&'a std::collections::HashSet<String>>,
+    pub is_component_preview: bool,
 }
 
 impl<'a> CanvasRenderOptions<'a> {
@@ -414,7 +415,7 @@ pub fn render_canvas_tree(
     let tree_el = render_node(
         root,
         None,
-        true,
+        !opts.is_component_preview,
         false,
         client,
         theme,
@@ -426,6 +427,31 @@ pub fn render_canvas_tree(
         is_edit_mode,
     );
 
+    let scroll_content = if opts.is_component_preview {
+        let preview_bg = client
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.tokens.colors.iter().find(|c| c.name == "bg"))
+            .and_then(|tok| {
+                let hex = if theme.is_dark { &tok.dark } else { &tok.light };
+                crate::theme::parse_hex_hsla(hex)
+            })
+            .unwrap_or(theme.canvas_bg);
+        div()
+            .w_full()
+            .min_h_full()
+            .bg(preview_bg)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .p(px(48.0))
+            .child(tree_el)
+            .into_any_element()
+    } else {
+        tree_el
+    };
+
     let scroll_wrap = div()
         .id(SharedString::from(format!(
             "canvas_scroll:{}",
@@ -436,7 +462,7 @@ pub fn render_canvas_tree(
         .flex()
         .flex_col()
         .overflow_y_scroll()
-        .child(tree_el);
+        .child(scroll_content);
 
     let mut container = div()
         .relative()

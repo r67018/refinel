@@ -180,6 +180,24 @@ pub enum TestStep {
     SetAiSettingsOpen {
         open: bool,
     },
+    OpenComponentTab {
+        name: String,
+    },
+    OpenScreenTab {
+        name: String,
+    },
+    SwitchTab {
+        index: usize,
+    },
+    CloseTab {
+        index: usize,
+    },
+    ToggleWorkspacePicker {
+        open: bool,
+    },
+    CreateComponent {
+        name: String,
+    },
     SetInputText {
         target: String,
         text: String,
@@ -743,6 +761,36 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     as usize,
             },
             "add_motion_keyframe" => TestStep::MotionAddKeyframe,
+            "open_component_tab" => TestStep::OpenComponentTab {
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "open_component_tab missing 'name'".to_string())?
+                    .to_string(),
+            },
+            "open_screen_tab" => TestStep::OpenScreenTab {
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "open_screen_tab missing 'name'".to_string())?
+                    .to_string(),
+            },
+            "switch_tab" => TestStep::SwitchTab {
+                index: item.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
+            },
+            "close_tab" => TestStep::CloseTab {
+                index: item.get("index").and_then(Value::as_u64).unwrap_or(1) as usize,
+            },
+            "toggle_workspace_picker" => TestStep::ToggleWorkspacePicker {
+                open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
+            },
+            "create_component" => TestStep::CreateComponent {
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "create_component missing 'name'".to_string())?
+                    .to_string(),
+            },
             "remove_motion_keyframe" => TestStep::MotionRemoveKeyframe,
             "convert_motion_to_custom" => TestStep::MotionConvertCustom,
             "set_motion_curve" => TestStep::MotionSetCurve {

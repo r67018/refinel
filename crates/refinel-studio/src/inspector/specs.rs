@@ -39,6 +39,44 @@ pub fn collect_inspector_input_specs(
         EditPane::Element => {}
     }
     let Some(raw_node) = client.selected_node() else {
+        if let Some(comp_name) = client.active_component_name()
+            && let Some(comp) = snapshot
+                .tokens
+                .components
+                .iter()
+                .find(|c| c.name == comp_name)
+        {
+            let active_params = client.active_component_params();
+            for param in &comp.params {
+                if matches!(param.kind.as_str(), "action" | "bool") {
+                    continue;
+                }
+                let raw_initial = active_params
+                    .get(&param.name)
+                    .map(|v| v.to_display_string())
+                    .or_else(|| param.default_preview.clone())
+                    .unwrap_or_default();
+                let initial_value = raw_initial
+                    .strip_prefix(":color/")
+                    .or_else(|| raw_initial.strip_prefix(":space/"))
+                    .or_else(|| raw_initial.strip_prefix(":radius/"))
+                    .unwrap_or(&raw_initial)
+                    .to_string();
+                specs.push(InspectorInputSpec {
+                    key: format!("comp_param:{comp_name}:{}", param.name),
+                    initial_value,
+                    placeholder: param.name.clone(),
+                    monospace: matches!(
+                        param.kind.as_str(),
+                        "int" | "float" | "color" | "space" | "radius"
+                    ),
+                    align_right: false,
+                    sync_from_external: false,
+                    multiline: false,
+                    max_lines: 1,
+                });
+            }
+        }
         return specs;
     };
     let selected_state = ui_state.active_node_state(raw_node);
@@ -50,7 +88,7 @@ pub fn collect_inspector_input_specs(
     } else {
         (None, None)
     };
-    let is_root = client.is_root_node(&raw_node.id);
+    let is_root = !client.is_component_tab_active() && client.is_root_node(&raw_node.id);
 
     let (node, slots) = if let (Some(sname), Some(snode)) =
         (selected_state.as_deref(), state_edit_node.as_ref())

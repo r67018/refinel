@@ -575,6 +575,7 @@ impl Render for StudioView {
                     .as_ref()
                     .map(|(id, y, m)| (id.as_str(), *y, *m)),
                 revealed_passwords: Some(&self.revealed_passwords),
+                is_component_preview: self.client.is_component_tab_active(),
             };
 
             canvas_view::render_canvas_tree(
@@ -681,6 +682,16 @@ impl Render for StudioView {
                     });
                 })
             },
+            on_toggle_workspace_picker: {
+                let vh = view_handle.clone();
+                Rc::new(move |_w, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.context_menu = None;
+                        this.workspace_picker_open = !this.workspace_picker_open;
+                        cx.notify();
+                    });
+                })
+            },
             on_toggle_edit_panel: {
                 let vh = view_handle.clone();
                 Rc::new(move |window, cx| {
@@ -721,6 +732,7 @@ impl Render for StudioView {
             &chrome_theme,
             &mut self.motion,
             canvas_w,
+            self.workspace_picker_open,
             &hud_cbs,
         );
 
@@ -1289,6 +1301,30 @@ impl Render for StudioView {
                     });
                 })
             },
+            on_open_component_tab: {
+                let vh = view_handle.clone();
+                Rc::new(move |comp_name, _w, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.open_workspace_tab(
+                            refinel_server::EditTarget::Component { name: comp_name },
+                            cx,
+                        );
+                    });
+                })
+            },
+            on_set_component_param: {
+                let vh = view_handle.clone();
+                Rc::new(move |param_name, value, _w, cx| {
+                    vh.update(cx, |this, cx| {
+                        if let Some(msg) =
+                            this.client.set_active_component_param(param_name, value)
+                        {
+                            this.backend.send(msg);
+                        }
+                        cx.notify();
+                    });
+                })
+            },
         };
 
         let insp_inputs = InspectorInputs {
@@ -1305,8 +1341,36 @@ impl Render for StudioView {
         };
 
         // Build Canvas Column (inset inside fixed window size alongside any docked side panels)
+        let show_tab_bar = self.client.open_tabs.len() >= 2;
+        let mut canvas_viewport = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(main_workspace)
+            // Floating HUD pinned cleanly at top-right of canvas
+            .child(
+                div()
+                    .absolute()
+                    .top(px(12.0))
+                    .right(px(12.0))
+                    .child(hud_el),
+            );
+        if self.workspace_picker_open {
+            canvas_viewport = canvas_viewport.child(
+                div()
+                    .absolute()
+                    .top(px(52.0))
+                    .right(px(12.0))
+                    .child(self.render_workspace_picker_popover(&chrome_theme, cx)),
+            );
+        }
+
         let mut canvas_col = div()
             .relative()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -1316,6 +1380,7 @@ impl Render for StudioView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.context_menu = None;
+                    this.workspace_picker_open = false;
                     this.inspector_ui.font_menu_open_key = None;
                     this.inspector_ui.style_menu_open_key = None;
                     this.style_search_draft.clear();
@@ -1327,15 +1392,10 @@ impl Render for StudioView {
                     cx.notify();
                 }),
             )
-            .child(main_workspace)
-            // Floating HUD pinned cleanly at top-right of canvas
-            .child(
-                div()
-                    .absolute()
-                    .top(px(12.0))
-                    .right(px(12.0))
-                    .child(hud_el),
-            );
+            .when(show_tab_bar, |el| {
+                el.child(self.render_workspace_tab_bar(&chrome_theme, cx))
+            })
+            .child(canvas_viewport);
 
         // Floating Inspector Popover (default non-shrinking presentation)
         if popover_visible {
@@ -1714,6 +1774,7 @@ impl Render for StudioView {
             .on_action(cx.listener(Self::action_undo))
             .on_action(cx.listener(Self::action_redo))
             .on_action(cx.listener(Self::action_escape))
+            .on_action(cx.listener(Self::action_close_active_tab))
             .on_action(cx.listener(Self::action_quit))
             .on_action(cx.listener(Self::action_restart));
 

@@ -160,6 +160,14 @@ enum WorkItem {
     },
     CommitEdit {
         ops: Vec<RewriteOp>,
+        target: Option<crate::protocol::EditTarget>,
+    },
+    SetEditTarget {
+        target: crate::protocol::EditTarget,
+        component_params: std::collections::BTreeMap<String, RuntimeValue>,
+    },
+    CreateComponent {
+        name: String,
     },
     Undo,
     Redo,
@@ -319,29 +327,97 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                         );
                     }
                 }
-                WorkItem::CommitEdit { ops } => match worker_session.commit_ops(ops).await {
-                    Ok(res) => {
+                WorkItem::CommitEdit { ops, target } => {
+                    match worker_session
+                        .commit_ops_for_target(target.as_ref(), ops)
+                        .await
+                    {
+                        Ok(res) => {
+                            send_direct(
+                                &worker_direct_tx,
+                                &ServerMessage::EditAck {
+                                    ok: true,
+                                    revision: res.revision,
+                                    error: None,
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            let rev = worker_session.current_revision().await;
+                            send_direct(
+                                &worker_direct_tx,
+                                &ServerMessage::EditAck {
+                                    ok: false,
+                                    revision: rev,
+                                    error: Some(err.to_string()),
+                                },
+                            );
+                        }
+                    }
+                }
+                WorkItem::SetEditTarget {
+                    target,
+                    component_params,
+                } => match worker_session
+                    .target_snapshot_with_history(&target, &component_params)
+                    .await
+                {
+                    Ok((snapshot, source, can_undo, can_redo)) => {
                         send_direct(
                             &worker_direct_tx,
-                            &ServerMessage::EditAck {
-                                ok: true,
-                                revision: res.revision,
-                                error: None,
+                            &ServerMessage::TargetSnapshot {
+                                target,
+                                snapshot,
+                                source,
+                                can_undo,
+                                can_redo,
                             },
                         );
                     }
                     Err(err) => {
-                        let rev = worker_session.current_revision().await;
                         send_direct(
                             &worker_direct_tx,
-                            &ServerMessage::EditAck {
-                                ok: false,
-                                revision: rev,
-                                error: Some(err.to_string()),
+                            &ServerMessage::Error {
+                                message: err.to_string(),
                             },
                         );
                     }
                 },
+                WorkItem::CreateComponent { name } => {
+                    match worker_session.create_starter_component(&name).await {
+                        Ok(created_name) => {
+                            let target = crate::protocol::EditTarget::Component {
+                                name: created_name,
+                            };
+                            if let Ok((snapshot, source, can_undo, can_redo)) = worker_session
+                                .target_snapshot_with_history(
+                                    &target,
+                                    &std::collections::BTreeMap::new(),
+                                )
+                                .await
+                            {
+                                send_direct(
+                                    &worker_direct_tx,
+                                    &ServerMessage::TargetSnapshot {
+                                        target,
+                                        snapshot,
+                                        source,
+                                        can_undo,
+                                        can_redo,
+                                    },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            send_direct(
+                                &worker_direct_tx,
+                                &ServerMessage::Error {
+                                    message: err.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
                 WorkItem::Undo => {
                     if let Err(err) = worker_session.undo().await {
                         send_direct(
@@ -555,7 +631,25 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                     let _ = work_tx.send(WorkItem::SetState { name, value });
                 }
                 Ok(ClientMessage::CommitEdit { ops }) => {
-                    let _ = work_tx.send(WorkItem::CommitEdit { ops });
+                    let _ = work_tx.send(WorkItem::CommitEdit { ops, target: None });
+                }
+                Ok(ClientMessage::CommitTargetEdit { target, ops }) => {
+                    let _ = work_tx.send(WorkItem::CommitEdit {
+                        ops,
+                        target: Some(target),
+                    });
+                }
+                Ok(ClientMessage::SetEditTarget {
+                    target,
+                    component_params,
+                }) => {
+                    let _ = work_tx.send(WorkItem::SetEditTarget {
+                        target,
+                        component_params,
+                    });
+                }
+                Ok(ClientMessage::CreateComponent { name }) => {
+                    let _ = work_tx.send(WorkItem::CreateComponent { name });
                 }
                 Ok(ClientMessage::PreviewPatch { overlay }) => {
                     session.broadcast_preview_patch(overlay);

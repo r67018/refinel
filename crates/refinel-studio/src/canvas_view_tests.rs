@@ -662,6 +662,7 @@ fn motion_test_opts<'a>(
         open_select_id: None,
         open_date_picker: None,
         revealed_passwords: None,
+        is_component_preview: false,
     }
 }
 
@@ -669,6 +670,7 @@ fn motion_test_node(id: &str) -> RenderNode {
     RenderNode {
         id: id.to_string(),
         source_id: None,
+        component_name: None,
         kind: "text".to_string(),
         props: Vec::new(),
         base_props: Vec::new(),
@@ -807,6 +809,7 @@ fn inline_test_node(
     RenderNode {
         id: "sample".to_string(),
         source_id: None,
+        component_name: None,
         kind: kind.to_string(),
         props: props
             .into_iter()

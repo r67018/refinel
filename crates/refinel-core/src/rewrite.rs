@@ -1063,6 +1063,22 @@ pub fn apply_rewrite_to_project(
     component_files: &BTreeMap<String, String>,
     op: &RewriteOp,
 ) -> Result<ProjectRewriteResult, RewriteError> {
+    apply_rewrite_to_project_scoped(resolved, main_source, component_files, None, op)
+}
+
+/// Applies one rewrite op to a project, optionally scoped to a specific component definition.
+///
+/// When `component_scope` is `Some(name)`, node-level property, state, and structural edits
+/// target the nodes inside `(component <name> ...)` directly (whether defined inline in the
+/// main file or in an imported component file). App-level edits (tokens, styles, assets)
+/// still apply to the main app file.
+pub fn apply_rewrite_to_project_scoped(
+    resolved: &ResolvedApp,
+    main_source: &str,
+    component_files: &BTreeMap<String, String>,
+    component_scope: Option<&str>,
+    op: &RewriteOp,
+) -> Result<ProjectRewriteResult, RewriteError> {
     let mut patcher = ProjectPatcher {
         resolved,
         main_len: main_source.len(),
@@ -1070,6 +1086,9 @@ pub fn apply_rewrite_to_project(
         component_files: component_files.clone(),
     };
     let app = &resolved.app;
+    let find_target_node = |node_id: &str| -> Option<&ViewNode> {
+        find_node_scoped(app, component_scope, node_id)
+    };
     match op {
         RewriteOp::SetNodePropLiteral {
             node_id,
@@ -1077,7 +1096,7 @@ pub fn apply_rewrite_to_project(
             value,
         } => {
             let prop_name = normalize_prop_name(prop)?;
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             let formatted = value.to_sexpr_string();
             if prop_name == "id" {
@@ -1113,7 +1132,7 @@ pub fn apply_rewrite_to_project(
                 ));
             }
             let normalized_ref = normalize_token_ref(token_ref)?;
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             if let Some(entry) = editable_node_prop(node, prop_name) {
                 patcher.replace_span(entry.value_span, &normalized_ref)?;
@@ -1136,7 +1155,7 @@ pub fn apply_rewrite_to_project(
                 ));
             }
             let normalized_ref = normalize_icon_ref(icon_ref)?;
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             if let Some(entry) = editable_node_prop(node, prop_name) {
                 patcher.replace_span(entry.value_span, &normalized_ref)?;
@@ -1159,7 +1178,7 @@ pub fn apply_rewrite_to_project(
                 ));
             }
             let normalized_ref = normalize_asset_ref(asset_ref)?;
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             if let Some(entry) = editable_node_prop(node, prop_name) {
                 patcher.replace_span(entry.value_span, &normalized_ref)?;
@@ -1176,7 +1195,7 @@ pub fn apply_rewrite_to_project(
             value,
         } => {
             let prop_name = normalize_prop_name(prop)?.to_string();
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
             if prop_name == "key" && node.kind == ViewKind::For {
                 let rendered = match value {
@@ -1229,7 +1248,7 @@ pub fn apply_rewrite_to_project(
                     "cannot remove mandatory :id property".to_string(),
                 ));
             }
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             let entry = node
                 .prop(prop_name)
@@ -1253,7 +1272,7 @@ pub fn apply_rewrite_to_project(
             patcher.remove_span_cleanly(entry.full_span)?;
         }
         RewriteOp::ToggleStackAxis { node_id } => {
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             let new_tag = match node.kind {
                 ViewKind::VStack => "hstack",
@@ -1290,7 +1309,7 @@ pub fn apply_rewrite_to_project(
                 )));
             }
             let clean_state = normalize_state_override_name(state_name);
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
@@ -1321,7 +1340,7 @@ pub fn apply_rewrite_to_project(
             }
             let clean_state = normalize_state_override_name(state_name);
             let normalized_ref = normalize_token_ref(token_ref)?;
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
@@ -1351,7 +1370,7 @@ pub fn apply_rewrite_to_project(
             }
             let clean_state = normalize_state_override_name(state_name);
             let normalized_ref = normalize_icon_ref(icon_ref)?;
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
@@ -1381,7 +1400,7 @@ pub fn apply_rewrite_to_project(
             }
             let clean_state = normalize_state_override_name(state_name);
             let normalized_ref = normalize_asset_ref(asset_ref)?;
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
@@ -1411,7 +1430,7 @@ pub fn apply_rewrite_to_project(
             }
             let clean_state = normalize_state_override_name(state_name);
             let formatted = render_prop_value(prop_name, value).map_err(RewriteError::InvalidOp)?;
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
@@ -1434,7 +1453,7 @@ pub fn apply_rewrite_to_project(
         } => {
             let prop_name = normalize_prop_name(prop)?;
             let clean_state = normalize_state_override_name(state_name);
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
@@ -1456,7 +1475,7 @@ pub fn apply_rewrite_to_project(
         } => {
             let clean_state = normalize_state_override_name(state_name);
             let formatted = render_expr(when).map_err(RewriteError::InvalidOp)?;
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
@@ -1466,7 +1485,7 @@ pub fn apply_rewrite_to_project(
             patcher.replace_span(state.condition.span(), &formatted)?;
         }
         RewriteOp::UpsertNodeState { node_id, state } => {
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             if matches!(node.kind, ViewKind::If | ViewKind::For) {
                 return Err(RewriteError::InvalidOp(format!(
@@ -1496,7 +1515,7 @@ pub fn apply_rewrite_to_project(
             state_name,
         } => {
             let clean_state = normalize_state_override_name(state_name);
-            let node = find_node(app, node_id)
+            let node = find_target_node(node_id)
                 .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
             let existing = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
@@ -1506,6 +1525,17 @@ pub fn apply_rewrite_to_project(
             patcher.delete_node_span(existing.span)?;
         }
         other => {
+            if let Some(comp_name) = component_scope
+                && is_node_structural_op(other)
+            {
+                return apply_structural_op_in_component(
+                    resolved,
+                    main_source,
+                    component_files,
+                    comp_name,
+                    other,
+                );
+            }
             guard_structural_imported(resolved, main_source, other)?;
             let new_main = apply_rewrite_with_app(main_source, app, other)?;
             return Ok(ProjectRewriteResult {
@@ -1515,6 +1545,150 @@ pub fn apply_rewrite_to_project(
         }
     }
     Ok(patcher.finish())
+}
+
+fn is_node_structural_op(op: &RewriteOp) -> bool {
+    matches!(
+        op,
+        RewriteOp::MoveNode { .. }
+            | RewriteOp::InsertNode { .. }
+            | RewriteOp::InsertNodeTree { .. }
+            | RewriteOp::ReplaceNodeTree { .. }
+            | RewriteOp::RemoveNode { .. }
+    )
+}
+
+fn find_node_scoped<'a>(
+    app: &'a App,
+    component_scope: Option<&str>,
+    node_id: &str,
+) -> Option<&'a ViewNode> {
+    if let Some(comp_name) = component_scope {
+        let comp = app.components.iter().find(|c| c.name == comp_name)?;
+        if let Some(found) = comp.view.find_by_id(node_id) {
+            return Some(found);
+        }
+        if let Some(prefix) = template_node_id(node_id) {
+            return comp.view.find_by_id(prefix);
+        }
+        return None;
+    }
+    find_node(app, node_id)
+}
+
+fn shift_span(span: Span, delta: usize) -> Span {
+    Span::new(
+        span.start.saturating_sub(delta),
+        span.end.saturating_sub(delta),
+    )
+}
+
+fn shift_view_node_spans(node: &mut ViewNode, delta: usize) {
+    node.span = shift_span(node.span, delta);
+    node.tag_span = shift_span(node.tag_span, delta);
+    if let Some(id_span) = node.id_span.as_mut() {
+        *id_span = shift_span(*id_span, delta);
+    }
+    node.props_insert_offset = node.props_insert_offset.saturating_sub(delta);
+    for prop in &mut node.props {
+        prop.key_span = shift_span(prop.key_span, delta);
+        prop.value_span = shift_span(prop.value_span, delta);
+        prop.full_span = shift_span(prop.full_span, delta);
+    }
+    for state in &mut node.states {
+        state.span = shift_span(state.span, delta);
+        state.name_span = shift_span(state.name_span, delta);
+        state.props_insert_offset = state.props_insert_offset.saturating_sub(delta);
+        for prop in &mut state.props {
+            prop.key_span = shift_span(prop.key_span, delta);
+            prop.value_span = shift_span(prop.value_span, delta);
+            prop.full_span = shift_span(prop.full_span, delta);
+        }
+    }
+    for child in &mut node.children {
+        shift_view_node_spans(child, delta);
+    }
+}
+
+fn apply_structural_op_in_component(
+    resolved: &ResolvedApp,
+    main_source: &str,
+    component_files: &BTreeMap<String, String>,
+    component_name: &str,
+    op: &RewriteOp,
+) -> Result<ProjectRewriteResult, RewriteError> {
+    let comp = resolved
+        .app
+        .components
+        .iter()
+        .find(|c| c.name == component_name)
+        .ok_or_else(|| {
+            RewriteError::InvalidOp(format!("component '{component_name}' not found"))
+        })?;
+
+    let main_len = main_source.len();
+    let (file_key, seg_offset) = if comp.span.end <= main_len {
+        (None, 0usize)
+    } else {
+        resolved
+            .segments
+            .iter()
+            .rev()
+            .find_map(|seg| {
+                seg.file
+                    .as_ref()
+                    .filter(|_| comp.span.start >= seg.offset && comp.span.end <= seg.end)
+                    .map(|f| (Some(f.clone()), seg.offset))
+            })
+            .ok_or_else(|| {
+                RewriteError::InvalidOp(format!(
+                    "component '{component_name}' lies outside loaded sources"
+                ))
+            })?
+    };
+
+    let target_src = match file_key.as_deref() {
+        None => main_source,
+        Some(key) => component_files
+            .get(key)
+            .map(String::as_str)
+            .ok_or_else(|| {
+                RewriteError::InvalidOp(format!("component file '{key}' is not loaded"))
+            })?,
+    };
+
+    let mut local_view = comp.view.clone();
+    if seg_offset > 0 {
+        shift_view_node_spans(&mut local_view, seg_offset);
+    }
+    let zero_span = Span::new(0, 0);
+    let mut temp_app = resolved.app.clone();
+    temp_app.screens = vec![crate::ast::Screen {
+        name: comp.name.clone(),
+        name_span: zero_span,
+        states: Vec::new(),
+        functions: Vec::new(),
+        actions: Vec::new(),
+        ticks: Vec::new(),
+        view: local_view,
+        span: zero_span,
+    }];
+
+    let updated_src = apply_rewrite_with_app(target_src, &temp_app, op)?;
+    match file_key {
+        None => Ok(ProjectRewriteResult {
+            main_source: updated_src,
+            component_files: component_files.clone(),
+        }),
+        Some(key) => {
+            let mut next_files = component_files.clone();
+            next_files.insert(key, updated_src);
+            Ok(ProjectRewriteResult {
+                main_source: main_source.to_string(),
+                component_files: next_files,
+            })
+        }
+    }
 }
 
 fn guard_structural_imported(

@@ -1,5 +1,6 @@
 use crate::protocol::{
-    PreviewOverlay, SelectionState, ServerMessage, VariantProposalInput, VariantSnapshot,
+    EditTarget, PreviewOverlay, SelectionState, ServerMessage, VariantProposalInput,
+    VariantSnapshot,
 };
 use crate::storage::{
     PersistedUndoHistory, StoragePaths, UNDO_HISTORY_SCHEMA_VERSION, UndoHistoryStore,
@@ -11,7 +12,7 @@ use refinel_core::{
     CapabilityCallRecord, CapabilityHost, CompileError, CompilerRegistry, MockCapabilityHost,
     ParseError, RenderDiff, ResolvedApp, RewriteError, RewriteOp, Runtime, RuntimeError,
     RuntimeSnapshot, RuntimeValue, TargetId, TokensSnapshot, VerifyReport,
-    apply_rewrite_to_project, apply_rewrite_with_app,
+    apply_rewrite_to_project_scoped, apply_rewrite_with_app, build_component_preview_app,
     default_component_file_path, http_invalid_url_result, http_ok_result,
     http_request_failed_result, normalize_import_path, remove_component_source, resolve_app,
     resolve_app_from_path, upsert_component_source,
@@ -732,6 +733,188 @@ impl DevSession {
         )
     }
 
+    pub async fn target_snapshot_with_history(
+        &self,
+        target: &EditTarget,
+        param_overrides: &BTreeMap<String, RuntimeValue>,
+    ) -> Result<(RuntimeSnapshot, String, bool, bool), SessionError> {
+        let mut doc = self.doc.lock().await;
+        match target {
+            EditTarget::Screen { name } => {
+                if doc.runtime.active_screen() != name {
+                    doc.runtime.switch_screen(name)?;
+                    self.refresh_cached_view(&doc.runtime);
+                }
+                let snap = enrich_snapshot(doc.runtime.snapshot(), doc.source_path.as_deref());
+                Ok((snap, doc.source.clone(), doc.can_undo(), doc.can_redo()))
+            }
+            EditTarget::Component { name } => {
+                let preview_app =
+                    build_component_preview_app(&doc.resolved.app, name, param_overrides)
+                        .map_err(SessionError::InvalidComponent)?;
+                let rt = Runtime::new(preview_app)?;
+                let mut snap = enrich_snapshot(rt.snapshot(), doc.source_path.as_deref());
+                snap.tokens.screens = doc
+                    .resolved
+                    .app
+                    .screens
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect();
+                for comp in &mut snap.tokens.components {
+                    if let Some(loaded) =
+                        doc.resolved.components.iter().find(|c| c.name == comp.name)
+                    {
+                        comp.file = loaded.file.clone();
+                    }
+                }
+                Ok((snap, doc.source.clone(), doc.can_undo(), doc.can_redo()))
+            }
+        }
+    }
+
+    pub async fn create_starter_component(&self, raw_name: &str) -> Result<String, SessionError> {
+        let name = raw_name.trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_uppercase())
+            || !name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            return Err(SessionError::InvalidComponent(
+                "コンポーネント名は大文字の英字で始めてください".to_string(),
+            ));
+        }
+        {
+            let doc = self.doc.lock().await;
+            if doc.resolved.app.components.iter().any(|c| c.name == name) {
+                return Err(SessionError::InvalidComponent(format!(
+                    "'{name}' はすでに存在します"
+                )));
+            }
+        }
+
+        let (has_surface, has_text, has_space_md, has_radius_md) = {
+            let doc = self.doc.lock().await;
+            let t = &doc.resolved.app.tokens;
+            (
+                t.colors.iter().any(|c| c.name == "surface"),
+                t.colors.iter().any(|c| c.name == "text"),
+                t.spaces.iter().any(|s| s.name == "md"),
+                t.radii.iter().any(|r| r.name == "md"),
+            )
+        };
+
+        let mut root_props = BTreeMap::new();
+        root_props.insert(
+            "padding".to_string(),
+            if has_space_md {
+                refinel_core::document::PropValueSpec::TokenRef {
+                    category: refinel_core::ast::TokenCategory::Space,
+                    name: "md".to_string(),
+                }
+            } else {
+                refinel_core::document::PropValueSpec::Literal(
+                    refinel_core::ast::LiteralValue::Int(16),
+                )
+            },
+        );
+        root_props.insert(
+            "radius".to_string(),
+            if has_radius_md {
+                refinel_core::document::PropValueSpec::TokenRef {
+                    category: refinel_core::ast::TokenCategory::Radius,
+                    name: "md".to_string(),
+                }
+            } else {
+                refinel_core::document::PropValueSpec::Literal(
+                    refinel_core::ast::LiteralValue::Int(12),
+                )
+            },
+        );
+        root_props.insert(
+            "bg".to_string(),
+            if has_surface {
+                refinel_core::document::PropValueSpec::TokenRef {
+                    category: refinel_core::ast::TokenCategory::Color,
+                    name: "surface".to_string(),
+                }
+            } else {
+                refinel_core::document::PropValueSpec::Literal(
+                    refinel_core::ast::LiteralValue::Str("#FFFFFF".to_string()),
+                )
+            },
+        );
+        root_props.insert(
+            "gap".to_string(),
+            refinel_core::document::PropValueSpec::Literal(refinel_core::ast::LiteralValue::Int(8)),
+        );
+
+        let mut title_props = BTreeMap::new();
+        title_props.insert(
+            "value".to_string(),
+            refinel_core::document::PropValueSpec::Expr(refinel_core::document::ExprSpec::Var(
+                "title".to_string(),
+            )),
+        );
+        title_props.insert(
+            "size".to_string(),
+            refinel_core::document::PropValueSpec::Literal(refinel_core::ast::LiteralValue::Int(16)),
+        );
+        title_props.insert(
+            "weight".to_string(),
+            refinel_core::document::PropValueSpec::Literal(
+                refinel_core::ast::LiteralValue::Keyword("semibold".to_string()),
+            ),
+        );
+        if has_text {
+            title_props.insert(
+                "color".to_string(),
+                refinel_core::document::PropValueSpec::TokenRef {
+                    category: refinel_core::ast::TokenCategory::Color,
+                    name: "text".to_string(),
+                },
+            );
+        }
+
+        let spec = ComponentSpec {
+            name: name.to_string(),
+            file: default_component_file_path(name),
+            params: vec![refinel_core::document::ComponentParamSpec {
+                name: "title".to_string(),
+                kind: refinel_core::ComponentParamKind::Value(
+                    refinel_core::ast::ValueType::String,
+                ),
+                default: Some(refinel_core::document::PropValueSpec::Literal(
+                    refinel_core::ast::LiteralValue::Str(name.to_string()),
+                )),
+            }],
+            view: refinel_core::document::NodeSpec {
+                id: Some("root".to_string()),
+                kind: "vstack".to_string(),
+                props: root_props,
+                states: Vec::new(),
+                condition: None,
+                for_loop: None,
+                children: vec![refinel_core::document::NodeSpec {
+                    id: Some("title".to_string()),
+                    kind: "text".to_string(),
+                    props: title_props,
+                    states: Vec::new(),
+                    condition: None,
+                    for_loop: None,
+                    children: Vec::new(),
+                }],
+            },
+        };
+
+        self.upsert_component(spec, None, true, None, None).await?;
+        Ok(name.to_string())
+    }
+
     pub async fn resolve_asset_file(&self, rel_path: &str) -> Option<(PathBuf, &'static str)> {
         let trimmed = rel_path.trim().trim_start_matches('/');
         if trimmed.is_empty() {
@@ -1050,6 +1233,15 @@ impl DevSession {
         self.commit_ops_checked(ops, None).await
     }
 
+    pub async fn commit_ops_for_target(
+        &self,
+        target: Option<&EditTarget>,
+        ops: Vec<RewriteOp>,
+    ) -> Result<CommitResult, SessionError> {
+        self.commit_ops_checked_with_group_and_target(ops, None, None, target)
+            .await
+    }
+
     pub async fn commit_ops_checked(
         &self,
         ops: Vec<RewriteOp>,
@@ -1065,6 +1257,18 @@ impl DevSession {
         expected_revision: Option<u64>,
         undo_group_id: Option<u64>,
     ) -> Result<CommitResult, SessionError> {
+        self.commit_ops_checked_with_group_and_target(ops, expected_revision, undo_group_id, None)
+            .await
+    }
+
+    pub async fn commit_ops_checked_with_group_and_target(
+        &self,
+        ops: Vec<RewriteOp>,
+        expected_revision: Option<u64>,
+        undo_group_id: Option<u64>,
+        target: Option<&EditTarget>,
+    ) -> Result<CommitResult, SessionError> {
+        let component_scope = target.and_then(EditTarget::component_name);
         let mut doc = self.doc.lock().await;
         if let Some(expected) = expected_revision {
             let current = doc.runtime.revision();
@@ -1081,8 +1285,13 @@ impl DevSession {
                 &working_files,
             )
             .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
-            let result =
-                apply_rewrite_to_project(&resolved, &new_source, &working_files, op)?;
+            let result = apply_rewrite_to_project_scoped(
+                &resolved,
+                &new_source,
+                &working_files,
+                component_scope,
+                op,
+            )?;
             new_source = result.main_source;
             working_files = result.component_files;
         }

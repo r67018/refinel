@@ -4,6 +4,7 @@ fn sample_node(kind: &str, props: Vec<ResolvedProp>) -> RenderNode {
     RenderNode {
         id: format!("sample_{kind}"),
         source_id: None,
+        component_name: None,
         kind: kind.to_string(),
         props,
         base_props: Vec::new(),
@@ -126,6 +127,8 @@ fn border_properties_expose_numeric_and_color_editors() {
             styles: Vec::new(),
             assets: Vec::new(),
             project_root: None,
+            screens: Vec::new(),
+            components: Vec::new(),
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
@@ -458,6 +461,8 @@ fn unset_numeric_shows_auto_while_explicit_zero_shows_zero() {
             styles: Vec::new(),
             assets: Vec::new(),
             project_root: None,
+            screens: Vec::new(),
+            components: Vec::new(),
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
@@ -513,6 +518,7 @@ fn for_node_is_skipped_from_static_prop_editing_and_labeled_in_japanese() {
     let row = RenderNode {
         id: "task_row#1".to_string(),
         source_id: Some("task_row".to_string()),
+        component_name: None,
         kind: "hstack".to_string(),
         props: Vec::new(),
         base_props: Vec::new(),
@@ -523,6 +529,7 @@ fn for_node_is_skipped_from_static_prop_editing_and_labeled_in_japanese() {
     let for_node = RenderNode {
         id: "task_list".to_string(),
         source_id: None,
+        component_name: None,
         kind: "for".to_string(),
         props: Vec::new(),
         base_props: Vec::new(),
@@ -547,6 +554,7 @@ fn inspector_specs_reflect_template_live_overrides_for_loop_items() {
     let row1 = RenderNode {
         id: "task_row#1".to_string(),
         source_id: Some("task_row".to_string()),
+        component_name: None,
         kind: "hstack".to_string(),
         props: Vec::new(),
         base_props: Vec::new(),
@@ -557,6 +565,7 @@ fn inspector_specs_reflect_template_live_overrides_for_loop_items() {
     let row2 = RenderNode {
         id: "task_row#2".to_string(),
         source_id: Some("task_row".to_string()),
+        component_name: None,
         kind: "hstack".to_string(),
         props: Vec::new(),
         base_props: Vec::new(),
@@ -567,6 +576,7 @@ fn inspector_specs_reflect_template_live_overrides_for_loop_items() {
     let root = RenderNode {
         id: "home".to_string(),
         source_id: None,
+        component_name: None,
         kind: "vstack".to_string(),
         props: Vec::new(),
         base_props: Vec::new(),
@@ -575,6 +585,7 @@ fn inspector_specs_reflect_template_live_overrides_for_loop_items() {
         children: vec![RenderNode {
             id: "task_list".to_string(),
             source_id: None,
+        component_name: None,
             kind: "for".to_string(),
             props: Vec::new(),
             base_props: Vec::new(),
@@ -593,6 +604,8 @@ fn inspector_specs_reflect_template_live_overrides_for_loop_items() {
             styles: Vec::new(),
             assets: Vec::new(),
             project_root: None,
+            screens: Vec::new(),
+            components: Vec::new(),
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
@@ -627,6 +640,7 @@ fn root_node_hides_width_and_height_even_when_present_while_children_keep_them()
     let child_box = RenderNode {
         id: "card".to_string(),
         source_id: None,
+        component_name: None,
         kind: "box".to_string(),
         props: vec![ResolvedProp {
             name: "width".to_string(),
@@ -643,6 +657,7 @@ fn root_node_hides_width_and_height_even_when_present_while_children_keep_them()
     let root = RenderNode {
         id: "home".to_string(),
         source_id: None,
+        component_name: None,
         kind: "vstack".to_string(),
         props: vec![
             ResolvedProp {
@@ -675,6 +690,8 @@ fn root_node_hides_width_and_height_even_when_present_while_children_keep_them()
             styles: Vec::new(),
             assets: Vec::new(),
             project_root: None,
+            screens: Vec::new(),
+            components: Vec::new(),
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
@@ -788,6 +805,8 @@ fn element_color_token_slot_uses_detach_picker_input() {
             styles: Vec::new(),
             assets: Vec::new(),
             project_root: None,
+            screens: Vec::new(),
+            components: Vec::new(),
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
@@ -1046,6 +1065,8 @@ fn motion_input_specs_include_timing_and_selected_keyframe_fields() {
             styles: Vec::new(),
             assets: Vec::new(),
             project_root: None,
+            screens: Vec::new(),
+            components: Vec::new(),
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
@@ -1312,6 +1333,8 @@ fn width_height_mode_switch_handles_content_fill_and_fixed() {
             styles: Vec::new(),
             assets: Vec::new(),
             project_root: None,
+            screens: Vec::new(),
+            components: Vec::new(),
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
@@ -1366,6 +1389,7 @@ fn trigger_test_node(
     RenderNode {
         id: id.to_string(),
         source_id: None,
+        component_name: None,
         kind: kind.to_string(),
         props: props
             .into_iter()
@@ -1415,6 +1439,8 @@ fn animation_trigger_sources_collect_target_ids_for_events() {
             styles: Vec::new(),
             assets: Vec::new(),
             project_root: None,
+            screens: Vec::new(),
+            components: Vec::new(),
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
