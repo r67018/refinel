@@ -575,67 +575,7 @@ pub(crate) async fn execute_local_tool_with_undo_group(
                 .get("edits")
                 .and_then(Value::as_array)
                 .ok_or_else(|| "apply_edits requires an 'edits' array".to_string())?;
-            if edits.is_empty() {
-                return Err("apply_edits requires at least one edit".to_string());
-            }
-            if edits.len() > 50 {
-                return Err("apply_edits accepts at most 50 edits".to_string());
-            }
-            let mut ops = Vec::new();
-            for (idx, edit) in edits.iter().enumerate() {
-                let edit_obj = edit
-                    .as_object()
-                    .ok_or_else(|| format!("edits[{idx}] must be an object"))?;
-                let (tool, edit_args) = if let Some(op) = edit_obj
-                    .get("op")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|op| !op.is_empty())
-                {
-                    if is_component_edit_tool(op) {
-                        return Err(format!(
-                            "edits[{idx}].op '{op}' updates separate component files and cannot be batched; call it directly"
-                        ));
-                    }
-                    if !is_edit_tool(op) {
-                        return Err(format!("edits[{idx}].op '{op}' is not an edit tool"));
-                    }
-                    let mut flat = edit_obj.clone();
-                    flat.remove("op");
-                    (op.to_string(), Value::Object(flat))
-                } else {
-                    let tool = edit_obj
-                        .get("tool")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|tool| !tool.is_empty())
-                        .ok_or_else(|| format!("edits[{idx}] requires a string 'tool' or 'op'"))?
-                        .to_string();
-                    if is_component_edit_tool(&tool) {
-                        return Err(format!(
-                            "edits[{idx}].tool '{tool}' updates separate component files and cannot be batched; call it directly"
-                        ));
-                    }
-                    if !is_edit_tool(&tool) {
-                        return Err(format!("edits[{idx}].tool '{tool}' is not an edit tool"));
-                    }
-                    let edit_args = edit_obj
-                        .get("arguments")
-                        .filter(|value| value.is_object())
-                        .cloned()
-                        .ok_or_else(|| format!("edits[{idx}].arguments must be an object"))?;
-                    (tool, edit_args)
-                };
-                if edit_args
-                    .get("expected_revision")
-                    .is_some_and(|value| !value.is_null())
-                {
-                    return Err(format!(
-                        "edits[{idx}] must not set expected_revision; use top-level expected_revision"
-                    ));
-                }
-                ops.extend(parse_edit_tool_ops(session, &tool, &edit_args).await?);
-            }
+            let ops = parse_apply_edits_ops(session, edits).await?;
             commit_tool_ops(session, ops, &arguments, undo_group_id).await
         }
         name if is_edit_tool(name) => {
@@ -713,6 +653,128 @@ pub(crate) async fn execute_local_tool_with_undo_group(
             serde_json::to_value(result).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown MCP tool '{other}'")),
+    }
+}
+
+pub(crate) async fn parse_apply_edits_ops(
+    session: &Arc<DevSession>,
+    edits: &[Value],
+) -> Result<Vec<RewriteOp>, String> {
+    if edits.is_empty() {
+        return Err("apply_edits requires at least one edit".to_string());
+    }
+    if edits.len() > 50 {
+        return Err("apply_edits accepts at most 50 edits".to_string());
+    }
+    let mut ops = Vec::new();
+    for (idx, edit) in edits.iter().enumerate() {
+        ops.extend(parse_single_batched_edit_ops(session, idx, edit).await?);
+    }
+    Ok(ops)
+}
+
+pub(crate) async fn parse_single_batched_edit_ops(
+    session: &Arc<DevSession>,
+    idx: usize,
+    edit: &Value,
+) -> Result<Vec<RewriteOp>, String> {
+    let edit_obj = edit
+        .as_object()
+        .ok_or_else(|| format!("edits[{idx}] must be an object"))?;
+    let (tool, edit_args) = if let Some(op) = edit_obj
+        .get("op")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|op| !op.is_empty())
+    {
+        if is_component_edit_tool(op) {
+            return Err(format!(
+                "edits[{idx}].op '{op}' updates separate component files and cannot be batched; call it directly"
+            ));
+        }
+        if !is_edit_tool(op) {
+            return Err(format!("edits[{idx}].op '{op}' is not an edit tool"));
+        }
+        let mut flat = edit_obj.clone();
+        flat.remove("op");
+        (op.to_string(), Value::Object(flat))
+    } else {
+        let tool = edit_obj
+            .get("tool")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|tool| !tool.is_empty())
+            .ok_or_else(|| format!("edits[{idx}] requires a string 'tool' or 'op'"))?
+            .to_string();
+        if is_component_edit_tool(&tool) {
+            return Err(format!(
+                "edits[{idx}].tool '{tool}' updates separate component files and cannot be batched; call it directly"
+            ));
+        }
+        if !is_edit_tool(&tool) {
+            return Err(format!("edits[{idx}].tool '{tool}' is not an edit tool"));
+        }
+        let edit_args = edit_obj
+            .get("arguments")
+            .filter(|value| value.is_object())
+            .cloned()
+            .ok_or_else(|| format!("edits[{idx}].arguments must be an object"))?;
+        (tool, edit_args)
+    };
+    if edit_args
+        .get("expected_revision")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(format!(
+            "edits[{idx}] must not set expected_revision; use top-level expected_revision"
+        ));
+    }
+    parse_edit_tool_ops(session, &tool, &edit_args).await
+}
+
+/// Applies diff-patch edits in-memory against the session's current source without mutating
+/// the live document, returning verified `.rfl` source for a comparison variant.
+pub(crate) async fn apply_variant_patch_edits(
+    session: &Arc<DevSession>,
+    base_source: &str,
+    edits: &[Value],
+) -> Result<String, String> {
+    if edits.is_empty() {
+        return Err("variant patch requires at least one edit".to_string());
+    }
+    if edits.len() > 50 {
+        return Err("variant patch accepts at most 50 edits".to_string());
+    }
+
+    // Fast path: parse and apply all edits atomically.
+    if let Ok(all_ops) = parse_apply_edits_ops(session, edits).await
+        && let Ok(candidate) = refinel_core::apply_rewrites(base_source, &all_ops)
+        && candidate != base_source
+        && refinel_core::verify_source(&candidate).valid
+    {
+        return Ok(candidate);
+    }
+
+    // Resilient fallback: apply valid edits sequentially in-memory, skipping any individual
+    // broken edit while preserving all verified valid changes.
+    let mut current = base_source.to_string();
+    let mut applied_any = false;
+    for (idx, edit) in edits.iter().enumerate() {
+        let Ok(ops) = parse_single_batched_edit_ops(session, idx, edit).await else {
+            continue;
+        };
+        let Ok(next) = refinel_core::apply_rewrites(&current, &ops) else {
+            continue;
+        };
+        if next != current && refinel_core::verify_source(&next).valid {
+            current = next;
+            applied_any = true;
+        }
+    }
+    if applied_any && current != base_source {
+        Ok(current)
+    } else {
+        Err("no valid variant patch edits could be applied".to_string())
     }
 }
 
@@ -2193,4 +2255,79 @@ fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, String> {
         data = &data[chunk_len + 2..];
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_APP: &str = r##"(app Sample
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (space :md 16)
+    (radius :md 10))
+  (screen Home
+    (state count :int 0)
+    (action inc [] (set! count (+ count 1)))
+    (view
+      (vstack :id "home" :padding :space/md :bg :color/bg
+        (text :id "title" :value (str count) :size 48 :color :color/primary)
+        (button :id "inc_btn" :label "+1" :radius :radius/md :on-tap (call inc))))))"##;
+
+    #[tokio::test]
+    async fn apply_variant_patch_edits_applies_in_memory_without_mutating_session() {
+        let session = DevSession::from_source(SAMPLE_APP.to_string(), None).expect("session");
+        let base = session.get_source().await.source;
+        let edits = vec![
+            json!({
+                "op": "upsert_token",
+                "category": "color",
+                "name": "primary",
+                "light": "#0F766E",
+                "dark": "#2DD4BF"
+            }),
+            json!({
+                "op": "update_node",
+                "node_id": "title",
+                "props": { "size": 64 }
+            }),
+        ];
+
+        let patched = apply_variant_patch_edits(&session, &base, &edits)
+            .await
+            .expect("variant patch succeeds");
+        assert!(refinel_core::verify_source(&patched).valid);
+        assert!(patched.contains("#0F766E"));
+        assert!(patched.contains(":size 64"));
+        assert_eq!(
+            session.get_source().await.source,
+            base,
+            "live session source must stay untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_variant_patch_edits_skips_broken_edit_and_keeps_valid_ones() {
+        let session = DevSession::from_source(SAMPLE_APP.to_string(), None).expect("session");
+        let base = session.get_source().await.source;
+        let edits = vec![
+            json!({
+                "op": "update_node",
+                "node_id": "nonexistent_node",
+                "props": { "size": 99 }
+            }),
+            json!({
+                "op": "update_node",
+                "node_id": "title",
+                "props": { "size": 72 }
+            }),
+        ];
+
+        let patched = apply_variant_patch_edits(&session, &base, &edits)
+            .await
+            .expect("resilient fallback keeps valid edits");
+        assert!(refinel_core::verify_source(&patched).valid);
+        assert!(patched.contains(":size 72"));
+    }
 }

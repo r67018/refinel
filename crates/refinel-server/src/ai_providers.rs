@@ -16,8 +16,11 @@ use tokio::sync::Notify;
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(180);
 const MODEL_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+const WARMUP_MIN_INTERVAL_MS: u64 = 45_000;
+const WARMUP_TIMEOUT: Duration = Duration::from_secs(4);
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+static LAST_API_WARMUP_MS: AtomicU64 = AtomicU64::new(0);
 static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 fn shared_http_client() -> &'static reqwest::Client {
@@ -29,6 +32,43 @@ fn shared_http_client() -> &'static reqwest::Client {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
+}
+
+/// Non-blocking, throttled TLS/HTTP connection pre-warm for OpenAI-compatible API backends.
+/// Sends a lightweight `HEAD` request via the shared pooled client so the first chat prompt
+/// avoids cold DNS + TCP + TLS handshake latency.
+pub fn spawn_api_connection_warmup(config: &AiConfig) {
+    if config.backend != AiBackendKind::OpenAiCompatibleApi {
+        return;
+    }
+    let base = config.api_base_url.trim();
+    if !(base.starts_with("https://") || base.starts_with("http://")) {
+        return;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_API_WARMUP_MS.load(Ordering::Relaxed);
+    if prev != 0 && now_ms.saturating_sub(prev) < WARMUP_MIN_INTERVAL_MS {
+        return;
+    }
+    if LAST_API_WARMUP_MS
+        .compare_exchange(prev, now_ms.max(1), Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let url = format!("{}/models", base.trim_end_matches('/'));
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = shared_http_client()
+                .head(&url)
+                .timeout(WARMUP_TIMEOUT)
+                .send()
+                .await;
+        });
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +119,16 @@ pub struct ProviderToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProviderStreamEvent {
+    ToolCallReady(ProviderToolCall),
+    ApplyEditElement {
+        call_id: String,
+        edit_index: usize,
+        edit: Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,7 +194,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
             };
             format!(
                 "Refinel StudioのUI編集AI。日本語で簡潔に、括弧や内部記法・ツール名を書かず見た目だけ伝える。\n\
-                 画面情報は同梱済み。確認だけの get_document や verify は呼ばず即編集しエラーは直す。出力確認は compile。\n\
+                 画面情報は同梱済み。確認だけの get_document・verify・compile は呼ばず即編集。出力依頼のみ compile。\n\
                  再利用UIは upsert_component。状態別は if 複製せず states / upsert_state で英語標準ID。\n\
                  {screen_scope}単発は update_node の props、複数は apply_edits、比較依頼のみ propose_variants。1回で整えて即適用。\n\
                  {language_summary}\n"
@@ -494,7 +544,7 @@ pub async fn run_provider_turn<F>(
     cli_session_id: Option<&str>,
     cancel: &CancelHandle,
     on_text_delta: &mut F,
-    on_tool_ready: Option<tokio::sync::mpsc::UnboundedSender<ProviderToolCall>>,
+    on_stream_event: Option<tokio::sync::mpsc::UnboundedSender<ProviderStreamEvent>>,
 ) -> Result<ProviderTurnOutput, ProviderError>
 where
     F: FnMut(&str) + Send,
@@ -512,7 +562,7 @@ where
                 cli_session_id,
                 cancel,
                 on_text_delta,
-                on_tool_ready,
+                on_stream_event,
             )
             .await
         }
@@ -525,7 +575,7 @@ where
                 conversation,
                 cancel,
                 on_text_delta,
-                on_tool_ready,
+                on_stream_event,
             )
             .await
         }
@@ -1163,7 +1213,7 @@ async fn run_custom_cli_turn<F>(
     cli_session_id: Option<&str>,
     cancel: &CancelHandle,
     on_text_delta: &mut F,
-    on_tool_ready: Option<tokio::sync::mpsc::UnboundedSender<ProviderToolCall>>,
+    on_stream_event: Option<tokio::sync::mpsc::UnboundedSender<ProviderStreamEvent>>,
 ) -> Result<ProviderTurnOutput, ProviderError>
 where
     F: FnMut(&str) + Send,
@@ -1226,7 +1276,7 @@ where
     let mut lines = BufReader::new(stdout).lines();
 
     let mut parser = CliStreamParser::default();
-    let mut filter = CliTextFilter::with_tool_sender(on_tool_ready);
+    let mut filter = CliTextFilter::with_stream_sender(on_stream_event);
     let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
 
     loop {
@@ -1549,18 +1599,18 @@ struct CliTextFilter {
     tool_buf: String,
     in_tool_tag: bool,
     emitted_calls: Vec<ProviderToolCall>,
-    on_tool_ready: Option<tokio::sync::mpsc::UnboundedSender<ProviderToolCall>>,
+    on_stream_event: Option<tokio::sync::mpsc::UnboundedSender<ProviderStreamEvent>>,
 }
 
 const OPEN_TOOL_TAG: &str = "<refinel_tool>";
 const CLOSE_TOOL_TAG: &str = "</refinel_tool>";
 
 impl CliTextFilter {
-    fn with_tool_sender(
-        on_tool_ready: Option<tokio::sync::mpsc::UnboundedSender<ProviderToolCall>>,
+    fn with_stream_sender(
+        on_stream_event: Option<tokio::sync::mpsc::UnboundedSender<ProviderStreamEvent>>,
     ) -> Self {
         Self {
-            on_tool_ready,
+            on_stream_event,
             ..Self::default()
         }
     }
@@ -1575,8 +1625,8 @@ impl CliTextFilter {
                     self.tool_buf.push_str(&self.pending[..end_idx]);
                     let payload = std::mem::take(&mut self.tool_buf);
                     if let Some(call) = parse_tool_call_json(payload.trim()) {
-                        if let Some(tx) = &self.on_tool_ready {
-                            let _ = tx.send(call.clone());
+                        if let Some(tx) = &self.on_stream_event {
+                            let _ = tx.send(ProviderStreamEvent::ToolCallReady(call.clone()));
                         }
                         self.emitted_calls.push(call);
                     }
@@ -1735,9 +1785,264 @@ pub fn is_known_refinel_tool(name: &str) -> bool {
     is_known_tool(name)
 }
 
+/// Incrementally scans streamed JSON arguments of `apply_edits` and extracts each
+/// completed element object from the top-level `"edits": [...]` array as chunks arrive.
+#[derive(Default)]
+struct ApplyEditsStreamScanner {
+    phase: ApplyEditsScanPhase,
+}
+
+enum ApplyEditsScanPhase {
+    SeekingEditsKey {
+        depth: usize,
+        in_str: bool,
+        escape: bool,
+        expect_key: bool,
+        capturing_key: bool,
+        key_buf: String,
+    },
+    ExpectingColon,
+    ExpectingArrayOpen,
+    InEditsArray {
+        in_elem: bool,
+        elem_depth: usize,
+        in_str: bool,
+        escape: bool,
+        elem_buf: String,
+        next_index: usize,
+    },
+    Done,
+}
+
+impl Default for ApplyEditsScanPhase {
+    fn default() -> Self {
+        Self::SeekingEditsKey {
+            depth: 0,
+            in_str: false,
+            escape: false,
+            expect_key: false,
+            capturing_key: false,
+            key_buf: String::new(),
+        }
+    }
+}
+
+impl ApplyEditsStreamScanner {
+    fn feed(&mut self, chunk: &str) -> Vec<(usize, Value)> {
+        let mut completed = Vec::new();
+        for ch in chunk.chars() {
+            match &mut self.phase {
+                ApplyEditsScanPhase::SeekingEditsKey {
+                    depth,
+                    in_str,
+                    escape,
+                    expect_key,
+                    capturing_key,
+                    key_buf,
+                } => {
+                    if *in_str {
+                        if *escape {
+                            *escape = false;
+                            if *capturing_key {
+                                key_buf.push(ch);
+                            }
+                        } else if ch == '\\' {
+                            *escape = true;
+                        } else if ch == '"' {
+                            *in_str = false;
+                            if *capturing_key {
+                                *capturing_key = false;
+                                *expect_key = false;
+                                if key_buf == "edits" {
+                                    self.phase = ApplyEditsScanPhase::ExpectingColon;
+                                    continue;
+                                }
+                                key_buf.clear();
+                            }
+                        } else if *capturing_key {
+                            key_buf.push(ch);
+                        }
+                    } else {
+                        match ch {
+                            '"' => {
+                                *in_str = true;
+                                if *depth == 1 && *expect_key {
+                                    *capturing_key = true;
+                                    key_buf.clear();
+                                }
+                            }
+                            '{' => {
+                                *depth += 1;
+                                if *depth == 1 {
+                                    *expect_key = true;
+                                }
+                            }
+                            '[' => {
+                                *depth += 1;
+                            }
+                            '}' | ']' => {
+                                *depth = depth.saturating_sub(1);
+                                if *depth == 0 {
+                                    self.phase = ApplyEditsScanPhase::Done;
+                                }
+                            }
+                            ',' if *depth == 1 => {
+                                *expect_key = true;
+                            }
+                            ':' if *depth == 1 => {
+                                *expect_key = false;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ApplyEditsScanPhase::ExpectingColon => {
+                    if ch == ':' {
+                        self.phase = ApplyEditsScanPhase::ExpectingArrayOpen;
+                    } else if !ch.is_whitespace() {
+                        self.phase = ApplyEditsScanPhase::Done;
+                    }
+                }
+                ApplyEditsScanPhase::ExpectingArrayOpen => {
+                    if ch == '[' {
+                        self.phase = ApplyEditsScanPhase::InEditsArray {
+                            in_elem: false,
+                            elem_depth: 0,
+                            in_str: false,
+                            escape: false,
+                            elem_buf: String::new(),
+                            next_index: 0,
+                        };
+                    } else if !ch.is_whitespace() {
+                        self.phase = ApplyEditsScanPhase::Done;
+                    }
+                }
+                ApplyEditsScanPhase::InEditsArray {
+                    in_elem,
+                    elem_depth,
+                    in_str,
+                    escape,
+                    elem_buf,
+                    next_index,
+                } => {
+                    if !*in_elem {
+                        if ch == '{' {
+                            *in_elem = true;
+                            *elem_depth = 1;
+                            *in_str = false;
+                            *escape = false;
+                            elem_buf.clear();
+                            elem_buf.push('{');
+                        } else if ch == ']' || (!ch.is_whitespace() && ch != ',') {
+                            self.phase = ApplyEditsScanPhase::Done;
+                        }
+                    } else {
+                        elem_buf.push(ch);
+                        if *in_str {
+                            if *escape {
+                                *escape = false;
+                            } else if ch == '\\' {
+                                *escape = true;
+                            } else if ch == '"' {
+                                *in_str = false;
+                            }
+                        } else {
+                            match ch {
+                                '"' => *in_str = true,
+                                '{' => *elem_depth += 1,
+                                '}' => {
+                                    *elem_depth = elem_depth.saturating_sub(1);
+                                    if *elem_depth == 0 {
+                                        if let Ok(val) = serde_json::from_str::<Value>(elem_buf)
+                                            && val.is_object()
+                                        {
+                                            completed.push((*next_index, val));
+                                        }
+                                        *next_index += 1;
+                                        *in_elem = false;
+                                        elem_buf.clear();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                ApplyEditsScanPhase::Done => {}
+            }
+        }
+        completed
+    }
+}
+
+struct OpenAiToolAccEntry {
+    id: String,
+    name: String,
+    raw_args: String,
+    emitted: bool,
+    edits_scanner: Option<ApplyEditsStreamScanner>,
+}
+
 // ---------------------------------------------------------------------------
 // Unified OpenAI-Compatible API Streaming Client
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub(crate) struct VariantPatchDraft {
+    pub(crate) title: String,
+    pub(crate) edits: Vec<Value>,
+}
+
+/// Runs a focused single-turn API call exposing a compact diff-patch tool so two
+/// candidate screen variants can be generated concurrently as small edit patches
+/// instead of serializing full screen definitions twice.
+pub(crate) async fn run_single_variant_patch_api_turn(
+    config: &AiConfig,
+    secret_store: &dyn SecretStore,
+    system_prompt: &str,
+    user_prompt: &str,
+    cancel: &CancelHandle,
+) -> Result<Option<VariantPatchDraft>, ProviderError> {
+    if cancel.is_cancelled() {
+        return Err(ProviderError::Cancelled);
+    }
+    let conversation = [ConversationItem::User(user_prompt.to_string())];
+    let mut noop_delta = |_: &str| {};
+    let out = run_openai_compatible_api_turn_with_tools(
+        config,
+        secret_store,
+        build_single_variant_patch_openai_tools(),
+        system_prompt,
+        &conversation,
+        cancel,
+        &mut noop_delta,
+        None,
+    )
+    .await?;
+    for call in out.tool_calls {
+        if call.name == "propose_variant_patch"
+            && let Some(edits) = call
+                .arguments
+                .get("edits")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+        {
+            let title = call
+                .arguments
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("比較案")
+                .to_string();
+            return Ok(Some(VariantPatchDraft {
+                title,
+                edits: edits.clone(),
+            }));
+        }
+    }
+    Ok(None)
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn run_openai_compatible_api_turn<F>(
@@ -1748,7 +2053,35 @@ async fn run_openai_compatible_api_turn<F>(
     conversation: &[ConversationItem],
     cancel: &CancelHandle,
     on_text_delta: &mut F,
-    on_tool_ready: Option<tokio::sync::mpsc::UnboundedSender<ProviderToolCall>>,
+    on_stream_event: Option<tokio::sync::mpsc::UnboundedSender<ProviderStreamEvent>>,
+) -> Result<ProviderTurnOutput, ProviderError>
+where
+    F: FnMut(&str) + Send,
+{
+    let tools = build_openai_tools(scope);
+    run_openai_compatible_api_turn_with_tools(
+        config,
+        secret_store,
+        tools,
+        system_prompt,
+        conversation,
+        cancel,
+        on_text_delta,
+        on_stream_event,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_openai_compatible_api_turn_with_tools<F>(
+    config: &AiConfig,
+    secret_store: &dyn SecretStore,
+    tools: Vec<Value>,
+    system_prompt: &str,
+    conversation: &[ConversationItem],
+    cancel: &CancelHandle,
+    on_text_delta: &mut F,
+    on_stream_event: Option<tokio::sync::mpsc::UnboundedSender<ProviderStreamEvent>>,
 ) -> Result<ProviderTurnOutput, ProviderError>
 where
     F: FnMut(&str) + Send,
@@ -1775,8 +2108,14 @@ where
     }
 
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
-    let messages = build_openai_messages(system_prompt, conversation);
-    let tools = build_openai_tools(scope);
+    let use_prompt_cache = should_use_anthropic_prompt_cache(base, model);
+    let messages = build_openai_messages_with_cache(system_prompt, conversation, use_prompt_cache);
+    let mut tools = tools;
+    if use_prompt_cache
+        && let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut)
+    {
+        last_tool.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+    }
     let mut body = json!({
         "model": model,
         "stream": true,
@@ -1797,42 +2136,42 @@ where
     }
 
     let mut text = String::new();
-    let mut tool_acc: BTreeMap<usize, (String, String, String, bool)> = BTreeMap::new();
+    let mut tool_acc: BTreeMap<usize, OpenAiToolAccEntry> = BTreeMap::new();
     let mut api_error: Option<String> = None;
 
     let emit_tool_entry = |idx: usize,
-                           entry: &mut (String, String, String, bool),
-                           tx: &Option<tokio::sync::mpsc::UnboundedSender<ProviderToolCall>>| {
-        if entry.3 || entry.1.is_empty() {
+                           entry: &mut OpenAiToolAccEntry,
+                           tx: &Option<tokio::sync::mpsc::UnboundedSender<ProviderStreamEvent>>| {
+        if entry.emitted || entry.name.is_empty() {
             return;
         }
-        let trimmed = entry.2.trim();
+        let trimmed = entry.raw_args.trim();
         let parsed = if trimmed.is_empty() {
             Some(json!({}))
         } else {
             serde_json::from_str::<Value>(trimmed).ok()
         };
         if let Some(arguments) = parsed {
-            let final_id = if entry.0.is_empty() {
+            let final_id = if entry.id.is_empty() {
                 format!("call-{idx}")
             } else {
-                entry.0.clone()
+                entry.id.clone()
             };
             if let Some(sender) = tx {
-                let _ = sender.send(ProviderToolCall {
+                let _ = sender.send(ProviderStreamEvent::ToolCallReady(ProviderToolCall {
                     id: final_id,
-                    name: entry.1.clone(),
+                    name: entry.name.clone(),
                     arguments,
-                });
+                }));
             }
-            entry.3 = true;
+            entry.emitted = true;
         }
     };
 
     let status = stream_openai_sse(&url, &headers, &body, cancel, |data| {
         if data == "[DONE]" {
             for (&idx, entry) in &mut tool_acc {
-                emit_tool_entry(idx, entry, &on_tool_ready);
+                emit_tool_entry(idx, entry, &on_stream_event);
             }
             return;
         }
@@ -1855,25 +2194,51 @@ where
                     let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                     // When a subsequent tool index begins streaming, earlier tool calls are complete.
                     for (&prev_idx, prev_entry) in tool_acc.range_mut(..idx) {
-                        emit_tool_entry(prev_idx, prev_entry, &on_tool_ready);
+                        emit_tool_entry(prev_idx, prev_entry, &on_stream_event);
                     }
-                    let entry = tool_acc
-                        .entry(idx)
-                        .or_insert_with(|| (String::new(), String::new(), String::new(), false));
+                    let entry = tool_acc.entry(idx).or_insert_with(|| OpenAiToolAccEntry {
+                        id: String::new(),
+                        name: String::new(),
+                        raw_args: String::new(),
+                        emitted: false,
+                        edits_scanner: None,
+                    });
                     if let Some(id) = tc.get("id").and_then(Value::as_str)
                         && !id.is_empty()
                     {
-                        entry.0 = id.to_string();
+                        entry.id = id.to_string();
                     }
                     if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str)
                         && !name.is_empty()
                     {
-                        entry.1.push_str(name);
+                        entry.name.push_str(name);
                     }
                     if let Some(arg_part) =
                         tc.pointer("/function/arguments").and_then(Value::as_str)
                     {
-                        entry.2.push_str(arg_part);
+                        entry.raw_args.push_str(arg_part);
+                        if entry.name == "apply_edits" && on_stream_event.is_some() {
+                            let scanner = entry
+                                .edits_scanner
+                                .get_or_insert_with(ApplyEditsStreamScanner::default);
+                            let completed = scanner.feed(arg_part);
+                            if !completed.is_empty()
+                                && let Some(sender) = &on_stream_event
+                            {
+                                let call_id = if entry.id.is_empty() {
+                                    format!("call-{idx}")
+                                } else {
+                                    entry.id.clone()
+                                };
+                                for (edit_index, edit) in completed {
+                                    let _ = sender.send(ProviderStreamEvent::ApplyEditElement {
+                                        call_id: call_id.clone(),
+                                        edit_index,
+                                        edit,
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1883,7 +2248,7 @@ where
             .is_some_and(|v| !v.is_null())
         {
             for (&idx, entry) in &mut tool_acc {
-                emit_tool_entry(idx, entry, &on_tool_ready);
+                emit_tool_entry(idx, entry, &on_stream_event);
             }
         }
     })
@@ -1898,21 +2263,21 @@ where
     }
 
     let mut tool_calls = Vec::new();
-    for (idx, (id, name, raw_args, _emitted)) in tool_acc {
-        if !name.is_empty() {
-            let final_id = if id.is_empty() {
+    for (idx, entry) in tool_acc {
+        if !entry.name.is_empty() {
+            let final_id = if entry.id.is_empty() {
                 format!("call-{idx}")
             } else {
-                id
+                entry.id
             };
-            let arguments = if raw_args.trim().is_empty() {
+            let arguments = if entry.raw_args.trim().is_empty() {
                 json!({})
             } else {
-                serde_json::from_str::<Value>(&raw_args).unwrap_or_else(|_| json!({}))
+                serde_json::from_str::<Value>(&entry.raw_args).unwrap_or_else(|_| json!({}))
             };
             tool_calls.push(ProviderToolCall {
                 id: final_id,
-                name,
+                name: entry.name,
                 arguments,
             });
         }
@@ -2075,10 +2440,44 @@ fn extract_http_error_message(body: &str, code: u16) -> String {
     }
 }
 
+fn should_use_anthropic_prompt_cache(base_url: &str, model: &str) -> bool {
+    if std::env::var("REFINEL_AI_DISABLE_PROMPT_CACHE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return false;
+    }
+    let b = base_url.to_ascii_lowercase();
+    let m = model.to_ascii_lowercase();
+    (b.contains("openrouter.ai") || b.contains("anthropic.com"))
+        && (m.contains("claude") || m.contains("anthropic/"))
+}
+
+#[cfg(test)]
 fn build_openai_messages(system_prompt: &str, conversation: &[ConversationItem]) -> Vec<Value> {
+    build_openai_messages_with_cache(system_prompt, conversation, false)
+}
+
+fn build_openai_messages_with_cache(
+    system_prompt: &str,
+    conversation: &[ConversationItem],
+    use_prompt_cache: bool,
+) -> Vec<Value> {
     let mut compacted = conversation.to_vec();
     compact_stale_document_results(&mut compacted);
-    let mut out = vec![json!({ "role": "system", "content": system_prompt })];
+    let sys_msg = if use_prompt_cache {
+        json!({
+            "role": "system",
+            "content": [{
+                "type": "text",
+                "text": system_prompt,
+                "cache_control": { "type": "ephemeral" }
+            }]
+        })
+    } else {
+        json!({ "role": "system", "content": system_prompt })
+    };
+    let mut out = vec![sys_msg];
     for item in &compacted {
         match item {
             ConversationItem::User(text) => {
@@ -2119,7 +2518,61 @@ fn build_openai_messages(system_prompt: &str, conversation: &[ConversationItem])
             }
         }
     }
+    // Cache the conversation prefix right before the latest user message in multi-turn chats.
+    if use_prompt_cache && out.len() >= 3 {
+        let idx = out.len() - 2;
+        if let Some(msg) = out.get_mut(idx).and_then(Value::as_object_mut)
+            && matches!(
+                msg.get("role").and_then(Value::as_str),
+                Some("user" | "assistant" | "tool")
+            )
+            && let Some(text) = msg.get("content").and_then(Value::as_str).map(str::to_owned)
+        {
+            msg.insert(
+                "content".to_string(),
+                json!([{
+                    "type": "text",
+                    "text": text,
+                    "cache_control": { "type": "ephemeral" }
+                }]),
+            );
+        }
+    }
     out
+}
+
+fn build_single_variant_patch_openai_tools() -> Vec<Value> {
+    vec![json!({
+        "type": "function",
+        "function": {
+            "name": "propose_variant_patch",
+            "description": "Propose 1 design variant as a compact list of diff edits against the current document. Each edit is flat {\"op\":\"<edit>\",...fields}. Supported ops: update_node (with node_id + props map), upsert_token ({op:\"upsert_token\",category:\"color\"|\"space\"|\"radius\",name,light?,dark?,value?}), upsert_style, insert_node, replace_node, remove_node.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Short Japanese title for this design variant."
+                    },
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 30,
+                        "items": {
+                            "type": "object",
+                            "description": "Flat {\"op\":\"<edit>\",...fields}.",
+                            "properties": {
+                                "op": { "type": "string" }
+                            },
+                            "required": ["op"],
+                            "additionalProperties": true
+                        }
+                    }
+                },
+                "required": ["title", "edits"]
+            }
+        }
+    })]
 }
 
 fn build_openai_tools(scope: &AiEditScope) -> Vec<Value> {
@@ -2910,5 +3363,60 @@ mod tests {
                     .is_some()),
             "MCP tool schemas must keep the revision guard"
         );
+    }
+
+    #[test]
+    fn apply_edits_stream_scanner_extracts_elements_incrementally() {
+        let mut scanner = ApplyEditsStreamScanner::default();
+        let chunks = [
+            r##"{"edits":[{"op":"update_node","node_id":"title","props":{"color":"#DC26"##,
+            r##"26","value":"テスト \"引用\" } 入り"}},"##,
+            r##"{"op":"insert_node","parent_id":"buttons","node":{"id":"reset_btn","kind":"button","props":{"label":"Reset"}}}]}"##,
+        ];
+
+        assert!(scanner.feed(chunks[0]).is_empty());
+
+        let first = scanner.feed(chunks[1]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, 0);
+        assert_eq!(first[0].1["op"], json!("update_node"));
+        assert_eq!(first[0].1["props"]["color"], json!("#DC2626"));
+
+        let second = scanner.feed(chunks[2]);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0, 1);
+        assert_eq!(second[0].1["op"], json!("insert_node"));
+        assert_eq!(second[0].1["node"]["id"], json!("reset_btn"));
+    }
+
+    #[test]
+    fn prompt_cache_markers_apply_for_openrouter_claude_and_multiturn_prefix() {
+        assert!(should_use_anthropic_prompt_cache(
+            "https://openrouter.ai/api/v1/",
+            "anthropic/claude-haiku-5.5"
+        ));
+        assert!(!should_use_anthropic_prompt_cache(
+            "https://api.openai.com/v1",
+            "gpt-5-mini"
+        ));
+
+        let history = vec![
+            user_item("最初の変更"),
+            ConversationItem::Assistant {
+                text: "変更を適用しました。".to_string(),
+                tool_calls: Vec::new(),
+            },
+            user_item("次の変更"),
+        ];
+        let msgs = build_openai_messages_with_cache("sys", &history, true);
+        assert_eq!(
+            msgs[0]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        assert_eq!(
+            msgs[2]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        assert_eq!(msgs[3]["content"], json!("次の変更"));
     }
 }

@@ -2030,6 +2030,7 @@ enum BackendCommand {
     },
     CancelNodeAi,
     ClearNodeAi,
+    WarmupAiConnection,
     SaveAiConfig {
         config: AiConfig,
         secret_update: SecretUpdate,
@@ -2118,6 +2119,7 @@ impl StudioBackend {
                     if let Some(warning) = chat_engine.startup_warning() {
                         let _ = event_tx.send(BackendEvent::Toast(warning.to_string()));
                     }
+                    chat_engine.warmup_connection();
 
                     // Stream live AI config updates (including updates from external WS clients).
                     let mut cfg_rx = chat_engine.subscribe_config();
@@ -2309,6 +2311,9 @@ impl StudioBackend {
                             }
                             BackendCommand::ClearNodeAi => {
                                 chat_engine.clear_node_ai_status();
+                            }
+                            BackendCommand::WarmupAiConnection => {
+                                chat_engine.warmup_connection();
                             }
                             BackendCommand::SaveAiConfig {
                                 config,
@@ -2535,6 +2540,7 @@ impl StudioBackend {
                                                         break;
                                                     }
                                                 }
+                                                Some(BackendCommand::WarmupAiConnection) => {}
                                                 Some(BackendCommand::FlushEdits { ack }) => {
                                                     let _ = write.flush().await;
                                                     if let Some(tx) = ack {
@@ -2650,6 +2656,10 @@ impl StudioBackend {
 
     pub fn clear_node_ai(&self) {
         let _ = self.cmd_tx.send(BackendCommand::ClearNodeAi);
+    }
+
+    pub fn warmup_ai_connection(&self) {
+        let _ = self.cmd_tx.send(BackendCommand::WarmupAiConnection);
     }
 
     pub fn save_ai_config(&self, config: AiConfig, secret_update: SecretUpdate) {
