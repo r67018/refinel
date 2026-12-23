@@ -13,7 +13,7 @@ use prop_editors::*;
 pub use specs::{
     InspectorInputSpec, PropertySlot, category_prop_slots, category_prop_slots_for_node,
     collect_inspector_input_specs, flatten_nodes, format_number, next_new_color_token,
-    next_new_number_token, node_kind_display_name, sanitize_token_name_input, token_display_name,
+    next_new_number_token, node_kind_display_name, sanitize_token_name_input,
 };
 use specs::*;
 use style_theme::*;

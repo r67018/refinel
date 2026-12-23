@@ -7,12 +7,12 @@
     (on-press :action))
   (view
     (vstack :id "card"
-      :gap :space/sm
-      :padding :space/lg
+      :gap :space/compact
+      :padding :space/relaxed
       :bg :color/surface
-      :radius :radius/lg
+      :radius :radius/large
       :width 280
-      (box :id "accent_line" :width 36 :height 4 :bg accent :radius :radius/sm)
+      (box :id "accent_line" :width 36 :height 4 :bg accent :radius :radius/small)
       (text :id "label"
         :value label
         :size 13
@@ -27,6 +27,6 @@
         :label action_label
         :bg accent
         :color :color/on-accent
-        :radius :radius/md
+        :radius :radius/medium
         :on-tap (call on-press))
       (slot))))
