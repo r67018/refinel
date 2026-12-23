@@ -61,6 +61,28 @@ pub struct ChatPanelCallbacks {
     pub on_toggle_tool_log: Rc<dyn Fn(u64, &mut Window, &mut gpui::App)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatHeaderAction {
+    Clear,
+    Settings,
+    TogglePresentation,
+}
+
+fn chat_header_actions(has_clear: bool) -> &'static [ChatHeaderAction] {
+    if has_clear {
+        &[
+            ChatHeaderAction::Clear,
+            ChatHeaderAction::Settings,
+            ChatHeaderAction::TogglePresentation,
+        ]
+    } else {
+        &[
+            ChatHeaderAction::Settings,
+            ChatHeaderAction::TogglePresentation,
+        ]
+    }
+}
+
 /// Returns a concise, designer-friendly placeholder for the API key field without exposing
 /// raw secrets or internal storage/environment variable names.
 pub fn api_key_placeholder(draft: &AiConfig) -> &'static str {
@@ -182,42 +204,52 @@ pub fn render_chat_panel(
         .gap(px(5.0))
         .flex_shrink_0();
 
-    header_actions = header_actions.child(widgets::icon_circle_button(
-        "chat_settings_toggle",
-        Icon::Settings,
-        26.0,
-        client.ai_settings_open,
-        true,
-        theme,
-        move |window, cx| on_toggle_settings_btn(window, cx),
-    ));
-
-    if has_clear {
-        header_actions = header_actions.child(widgets::icon_circle_button(
-            "chat_clear",
-            Icon::Trash,
-            26.0,
-            false,
-            true,
-            theme,
-            move |window, cx| on_clear(window, cx),
-        ));
-    }
-
     let toggle_icon = if is_popover {
         Icon::SidebarRight
     } else {
         Icon::FloatPanel
     };
-    header_actions = header_actions.child(widgets::icon_circle_button(
-        "chat_toggle_presentation",
-        toggle_icon,
-        26.0,
-        false,
-        true,
-        theme,
-        move |window, cx| on_toggle_presentation(window, cx),
-    ));
+
+    for action in chat_header_actions(has_clear) {
+        header_actions = match action {
+            ChatHeaderAction::Clear => {
+                let on_clear = Rc::clone(&on_clear);
+                header_actions.child(widgets::icon_circle_button(
+                    "chat_clear",
+                    Icon::Trash,
+                    26.0,
+                    false,
+                    true,
+                    theme,
+                    move |window, cx| on_clear(window, cx),
+                ))
+            }
+            ChatHeaderAction::Settings => {
+                let on_toggle_settings_btn = Rc::clone(&on_toggle_settings_btn);
+                header_actions.child(widgets::icon_circle_button(
+                    "chat_settings_toggle",
+                    Icon::Settings,
+                    26.0,
+                    client.ai_settings_open,
+                    true,
+                    theme,
+                    move |window, cx| on_toggle_settings_btn(window, cx),
+                ))
+            }
+            ChatHeaderAction::TogglePresentation => {
+                let on_toggle_presentation = Rc::clone(&on_toggle_presentation);
+                header_actions.child(widgets::icon_circle_button(
+                    "chat_toggle_presentation",
+                    toggle_icon,
+                    26.0,
+                    false,
+                    true,
+                    theme,
+                    move |window, cx| on_toggle_presentation(window, cx),
+                ))
+            }
+        };
+    }
 
     let header = header_col.child(
         div()
@@ -2015,6 +2047,25 @@ mod tests {
         assert_eq!(
             resolve_wrapped_message_width(px(80.0), px(282.0), true),
             px(282.0)
+        );
+    }
+
+    #[test]
+    fn chat_header_places_trash_button_leftmost_when_visible() {
+        assert_eq!(
+            chat_header_actions(true),
+            &[
+                ChatHeaderAction::Clear,
+                ChatHeaderAction::Settings,
+                ChatHeaderAction::TogglePresentation,
+            ]
+        );
+        assert_eq!(
+            chat_header_actions(false),
+            &[
+                ChatHeaderAction::Settings,
+                ChatHeaderAction::TogglePresentation,
+            ]
         );
     }
 
