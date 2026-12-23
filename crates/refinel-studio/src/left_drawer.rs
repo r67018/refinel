@@ -1,6 +1,9 @@
 use crate::backend::{LeftDrawerKind, StudioClientState};
+use crate::fonts::FontCatalog;
 use crate::icons::{Icon, catalog_icon, lucide_icon};
+use crate::inspector::{self, InspectorCallbacks, InspectorInputs, InspectorUiState};
 use crate::left_rail::build_studio_tooltip;
+use crate::motion::MotionStore;
 use crate::text_input::StudioTextInput;
 use crate::theme::ResolvedTheme;
 use gpui::{
@@ -12,8 +15,23 @@ use refinel_server::EditTarget;
 use std::rc::Rc;
 
 pub const LEFT_DRAWER_WIDTH: f32 = 248.0;
+pub const LEFT_EDITOR_DRAWER_WIDTH: f32 = 312.0;
 pub const LEFT_DRAWER_PIN_MIN_CANVAS_AND_DRAWER_WIDTH: f32 = 620.0;
+const MIN_CANVAS_WIDTH_FOR_DOCKED_DRAWER: f32 =
+    LEFT_DRAWER_PIN_MIN_CANVAS_AND_DRAWER_WIDTH - LEFT_DRAWER_WIDTH;
 pub const HOVER_PREVIEW_DWELL_MS: u64 = 180;
+
+pub fn drawer_width_for(kind: LeftDrawerKind) -> f32 {
+    if kind.is_editor() {
+        LEFT_EDITOR_DRAWER_WIDTH
+    } else {
+        LEFT_DRAWER_WIDTH
+    }
+}
+
+pub fn min_workspace_width_for_dock(kind: LeftDrawerKind) -> f32 {
+    drawer_width_for(kind) + MIN_CANVAS_WIDTH_FOR_DOCKED_DRAWER
+}
 
 #[derive(Debug, Default)]
 pub struct HoverPreviewDwell {
@@ -249,7 +267,10 @@ pub fn ordered_drawer_rows(
 ) -> Vec<DrawerRowKey> {
     let mut out = Vec::new();
     match kind {
-        LeftDrawerKind::None => {}
+        LeftDrawerKind::None
+        | LeftDrawerKind::Styles
+        | LeftDrawerKind::Theme
+        | LeftDrawerKind::Assets => {}
         LeftDrawerKind::Screens => {
             let secs = build_screen_drawer_sections(tokens, active_app_screen, query);
             for item in &secs.previous {
@@ -341,11 +362,7 @@ pub fn render_left_drawer(
     };
     surface.a = 1.0;
 
-    let title = match kind {
-        LeftDrawerKind::Screens => "画面",
-        LeftDrawerKind::Components => "部品",
-        LeftDrawerKind::None => "",
-    };
+    let title = kind.title();
 
     let mut header = div()
         .w_full()
@@ -706,7 +723,10 @@ pub fn render_left_drawer(
                 }
                 list = list.child(all_sec);
             }
-            LeftDrawerKind::None => {}
+            LeftDrawerKind::None
+            | LeftDrawerKind::Styles
+            | LeftDrawerKind::Theme
+            | LeftDrawerKind::Assets => {}
         }
     }
 
@@ -749,6 +769,117 @@ pub fn render_left_drawer(
         .child(header)
         .child(search_bar)
         .child(list);
+
+    if !is_docked {
+        drawer = drawer.rounded(px(14.0)).shadow(theme.popover_shadows());
+    } else {
+        drawer = drawer.shadow(theme.side_panel_shadows());
+    }
+
+    drawer.into_any_element()
+}
+
+/// Renders a project-level resource editor drawer (`Styles` / `Theme` / `Assets`) anchored beside
+/// the left tool rail.
+#[allow(clippy::too_many_arguments)]
+pub fn render_left_editor_drawer(
+    kind: LeftDrawerKind,
+    client: &StudioClientState,
+    ui_state: &mut InspectorUiState,
+    theme: &ResolvedTheme,
+    preview_is_dark: bool,
+    fonts: &FontCatalog,
+    motion: &mut MotionStore,
+    is_docked: bool,
+    scroll_handle: &ScrollHandle,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+    on_close: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+) -> AnyElement {
+    let mut surface = if is_docked {
+        theme.side_panel_surface
+    } else {
+        theme.popover_surface
+    };
+    surface.a = 1.0;
+
+    let drawer_w = drawer_width_for(kind);
+    let header = div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(12.0))
+        .pt(px(10.0))
+        .pb(px(6.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child(kind.title()),
+        )
+        .child(small_icon_btn(
+            "drawer_close_btn",
+            "閉じる",
+            lucide_icon(Icon::CloseX, 12.5, theme.text_secondary).into_any_element(),
+            false,
+            theme,
+            move |w, cx| on_close(w, cx),
+        ));
+
+    let content = inspector::render_resource_editor(
+        kind,
+        client,
+        ui_state,
+        theme,
+        preview_is_dark,
+        fonts,
+        motion,
+        drawer_w,
+        inputs,
+        callbacks,
+    );
+
+    let body: AnyElement = if client.snapshot.is_some() {
+        let cards_inner = div()
+            .flex()
+            .flex_col()
+            .w(px(drawer_w))
+            .px(px(12.0))
+            .pt(px(4.0))
+            .pb(px(16.0))
+            .gap(px(10.0))
+            .child(content);
+        div()
+            .id("refinel_left_drawer_editor_scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(scroll_handle)
+            .child(cards_inner)
+            .into_any_element()
+    } else {
+        content
+    };
+
+    let mut drawer = div()
+        .id("refinel_left_drawer")
+        .w(px(drawer_w))
+        .h_full()
+        .flex_shrink_0()
+        .bg(surface)
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .child(header)
+        .child(body);
 
     if !is_docked {
         drawer = drawer.rounded(px(14.0)).shadow(theme.popover_shadows());

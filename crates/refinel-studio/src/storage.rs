@@ -1,5 +1,6 @@
 use crate::backend::InspectorPresentation;
 use crate::theme::ColorSchemePreference;
+use crate::viewport::ViewportConfig;
 use refinel_server::storage::{JsonFileStore, ModelCacheStore, StoragePaths};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -35,6 +36,8 @@ pub struct StudioSettings {
     #[serde(default)]
     pub color_scheme_pref: ColorSchemePreference,
     #[serde(default)]
+    pub viewport: ViewportConfig,
+    #[serde(default)]
     pub inspector_presentation: InspectorPresentation,
     #[serde(default)]
     pub chat_presentation: InspectorPresentation,
@@ -51,6 +54,7 @@ impl Default for StudioSettings {
         Self {
             schema_version: STUDIO_SETTINGS_SCHEMA_VERSION,
             color_scheme_pref: ColorSchemePreference::System,
+            viewport: ViewportConfig::Full,
             inspector_presentation: InspectorPresentation::Popover,
             chat_presentation: InspectorPresentation::SidePanel,
             mock_mode: false,
@@ -281,6 +285,7 @@ impl StudioStorage {
         };
         let mut loaded: StudioSettings = JsonFileStore::load_or_default(&path);
         loaded.schema_version = STUDIO_SETTINGS_SCHEMA_VERSION;
+        loaded.viewport = loaded.viewport.sanitized();
         loaded
     }
 
@@ -290,6 +295,7 @@ impl StudioStorage {
         };
         let mut normalized = settings.clone();
         normalized.schema_version = STUDIO_SETTINGS_SCHEMA_VERSION;
+        normalized.viewport = normalized.viewport.sanitized();
         JsonFileStore::write_atomic(&path, &normalized)
     }
 
@@ -340,6 +346,10 @@ mod tests {
         let settings = StudioSettings {
             schema_version: STUDIO_SETTINGS_SCHEMA_VERSION,
             color_scheme_pref: ColorSchemePreference::Dark,
+            viewport: ViewportConfig::Preset {
+                id: "iphone_16".to_string(),
+                landscape: true,
+            },
             inspector_presentation: InspectorPresentation::SidePanel,
             chat_presentation: InspectorPresentation::SidePanel,
             mock_mode: true,

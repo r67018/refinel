@@ -300,6 +300,13 @@ impl Render for StudioView {
         self.sync_text_inputs(&chrome_theme, &preview_theme, window, cx);
 
         let is_comparing = self.client.is_comparing_variants();
+        let is_component_preview = self.client.canvas_is_component_preview();
+        if (is_comparing || is_component_preview) && self.viewport_menu_open {
+            self.viewport_menu_open = false;
+        }
+        let active_viewport_size = (!is_comparing && !is_component_preview)
+            .then(|| self.client.viewport.active_size())
+            .flatten();
         let hover_previewing = !is_comparing && self.client.is_hover_preview_active();
         let inspector_visible =
             !is_comparing && !hover_previewing && self.client.selected_node_id.is_some();
@@ -327,13 +334,13 @@ impl Render for StudioView {
         };
         let left_rail_w = left_rail::LEFT_RAIL_WIDTH;
         let drawer_open = !is_comparing && self.client.left_drawer != LeftDrawerKind::None;
+        let drawer_w = left_drawer::drawer_width_for(self.client.left_drawer);
         let can_pin_drawer = (total_w - left_rail_w - requested_right_w)
-            >= left_drawer::LEFT_DRAWER_PIN_MIN_CANVAS_AND_DRAWER_WIDTH;
-        // On wide viewports, dock the drawer beside the canvas so hover previews are never occluded;
-        // on narrow viewports, float as an overlay and auto-close on selection.
+            >= left_drawer::min_workspace_width_for_dock(self.client.left_drawer);
+        // On wide viewports, dock the drawer beside the canvas so hover previews and live edits
+        // are never occluded; on narrow viewports, float as an overlay.
         let drawer_docked = drawer_open && can_pin_drawer;
-        let left_reserved_w =
-            left_rail_w + if drawer_docked { left_drawer::LEFT_DRAWER_WIDTH } else { 0.0 };
+        let left_reserved_w = left_rail_w + if drawer_docked { drawer_w } else { 0.0 };
         let layout = InsetWorkspaceLayout::compute(total_w, left_reserved_w, requested_right_w);
         let right_side_w = layout.right_width;
         let canvas_w = layout.canvas_width;
@@ -564,7 +571,11 @@ impl Render for StudioView {
                 scope_id: "main",
                 allow_editing: !hover_previewing,
                 apply_live_overrides: !hover_previewing,
-                root_corner_radius: 0.0,
+                root_corner_radius: if active_viewport_size.is_some() {
+                    viewport::VIEWPORT_FRAME_RADIUS
+                } else {
+                    0.0
+                },
                 hovered_node_id: if hover_previewing {
                     None
                 } else {
@@ -606,10 +617,10 @@ impl Render for StudioView {
                         .map(|(id, y, m)| (id.as_str(), *y, *m))
                 },
                 revealed_passwords: Some(&self.revealed_passwords),
-                is_component_preview: self.client.canvas_is_component_preview(),
+                is_component_preview,
             };
 
-            canvas_view::render_canvas_tree(
+            let canvas_tree = canvas_view::render_canvas_tree(
                 &snap.tree,
                 &self.client,
                 &preview_theme,
@@ -619,7 +630,49 @@ impl Render for StudioView {
                 Rc::clone(&self.bounds_reg),
                 &opts,
                 &cbs,
-            )
+            );
+            if let Some((vp_w, vp_h)) = active_viewport_size {
+                let stage_layout = ViewportStageLayout::compute(canvas_w, vp_w);
+                let active_resize_axis = match &self.active_drag {
+                    Some(ActivePointerDrag::ViewportResize { axis, .. }) => Some(*axis),
+                    _ => None,
+                };
+                let vh_resize = view_handle.clone();
+                let stage_cbs = ViewportStageCallbacks {
+                    on_start_resize: Rc::new(move |axis, pos, centered_x, window, cx| {
+                        vh_resize.update(cx, |this, cx| {
+                            window.focus(&this.focus_handle);
+                            this.viewport_menu_open = false;
+                            let (cur_w, cur_h) = this
+                                .client
+                                .viewport
+                                .active_size()
+                                .unwrap_or(this.viewport_last_responsive_size);
+                            this.active_drag = Some(ActivePointerDrag::ViewportResize {
+                                axis,
+                                start_pos: pos,
+                                start_w: cur_w,
+                                start_h: cur_h,
+                                centered_x,
+                            });
+                            cx.notify();
+                        });
+                    }),
+                };
+                viewport::render_viewport_stage(
+                    canvas_tree,
+                    vp_w,
+                    vp_h,
+                    stage_layout,
+                    active_resize_axis,
+                    &chrome_theme,
+                    &preview_theme,
+                    &self.viewport_stage_scroll,
+                    &stage_cbs,
+                )
+            } else {
+                canvas_tree
+            }
         } else {
             div()
                 .w_full()
@@ -640,29 +693,16 @@ impl Render for StudioView {
                 .into_any_element()
         };
 
-        // Left tool rail callbacks (Screens & Components drawers)
+        // Left tool rail callbacks (Screens, Components, Styles, Theme, Assets)
         let left_rail_cbs = LeftRailCallbacks {
-            on_toggle_screens: {
+            on_toggle_drawer: {
                 let vh = view_handle.clone();
-                Rc::new(move |window, cx| {
+                Rc::new(move |kind, window, cx| {
                     vh.update(cx, |this, cx| {
-                        let next = if this.client.left_drawer == LeftDrawerKind::Screens {
+                        let next = if this.client.left_drawer == kind {
                             LeftDrawerKind::None
                         } else {
-                            LeftDrawerKind::Screens
-                        };
-                        this.set_left_drawer(next, Some(window), cx);
-                    });
-                })
-            },
-            on_toggle_components: {
-                let vh = view_handle.clone();
-                Rc::new(move |window, cx| {
-                    vh.update(cx, |this, cx| {
-                        let next = if this.client.left_drawer == LeftDrawerKind::Components {
-                            LeftDrawerKind::None
-                        } else {
-                            LeftDrawerKind::Components
+                            kind
                         };
                         this.set_left_drawer(next, Some(window), cx);
                     });
@@ -674,111 +714,6 @@ impl Render for StudioView {
             &chrome_theme,
             &left_rail_cbs,
         );
-
-        let left_drawer_el = if drawer_open {
-            let drawer_cbs = LeftDrawerCallbacks {
-                on_hover_row: {
-                    let vh = view_handle.clone();
-                    Rc::new(move |row, _w, cx| {
-                        vh.update(cx, |this, cx| {
-                            this.schedule_hover_left_drawer_row(row, cx);
-                        });
-                    })
-                },
-                on_leave_drawer: {
-                    let vh = view_handle.clone();
-                    Rc::new(move |_w, cx| {
-                        vh.update(cx, |this, cx| {
-                            this.clear_left_drawer_hover();
-                            cx.notify();
-                        });
-                    })
-                },
-                on_confirm_row: {
-                    let vh = view_handle.clone();
-                    Rc::new(move |row, window, cx| {
-                        vh.update(cx, |this, cx| {
-                            this.confirm_left_drawer_row(row, Some(window), cx);
-                        });
-                    })
-                },
-                on_toggle_pin: {
-                    let vh = view_handle.clone();
-                    Rc::new(move |_w, cx| {
-                        vh.update(cx, |this, cx| {
-                            this.client.left_drawer_pinned = !this.client.left_drawer_pinned;
-                            this.persist_studio_settings_now();
-                            cx.notify();
-                        });
-                    })
-                },
-                on_close: {
-                    let vh = view_handle.clone();
-                    Rc::new(move |window, cx| {
-                        vh.update(cx, |this, cx| {
-                            this.set_left_drawer(LeftDrawerKind::None, Some(window), cx);
-                        });
-                    })
-                },
-                on_clear_search: {
-                    let vh = view_handle.clone();
-                    Rc::new(move |_w, cx| {
-                        vh.update(cx, |this, cx| {
-                            this.clear_left_drawer_search(cx);
-                        });
-                    })
-                },
-                on_toggle_new_component: {
-                    let vh = view_handle.clone();
-                    Rc::new(move |window, cx| {
-                        vh.update(cx, |this, cx| {
-                            this.left_drawer_new_component_open =
-                                !this.left_drawer_new_component_open;
-                            if this.left_drawer_new_component_open {
-                                let handle = this.new_component_input.read(cx).focus_handle(cx);
-                                window.focus(&handle);
-                            }
-                            cx.notify();
-                        });
-                    })
-                },
-                on_submit_new_component: {
-                    let vh = view_handle.clone();
-                    Rc::new(move |_w, cx| {
-                        vh.update(cx, |this, cx| {
-                            let name = this.new_component_draft.clone();
-                            this.create_new_component_tab(name, cx);
-                        });
-                    })
-                },
-                on_key_nav: {
-                    let vh = view_handle.clone();
-                    Rc::new(move |delta, _w, cx| {
-                        vh.update(cx, |this, cx| {
-                            this.step_left_drawer_selection(delta, cx);
-                        });
-                    })
-                },
-            };
-            Some(left_drawer::render_left_drawer(
-                self.client.left_drawer,
-                &self.client,
-                &chrome_theme,
-                drawer_docked,
-                can_pin_drawer,
-                self.hovered_drawer_row.as_ref(),
-                self.last_confirmed_drawer_row.as_ref(),
-                &self.left_drawer_search_input,
-                &self.left_drawer_search_query,
-                self.left_drawer_new_component_open,
-                &self.new_component_input,
-                &self.new_component_draft,
-                &self.left_drawer_scroll,
-                &drawer_cbs,
-            ))
-        } else {
-            None
-        };
 
         // Floating HUD callbacks
         let hud_cbs = HudCallbacks {
@@ -842,6 +777,25 @@ impl Render for StudioView {
                     });
                 })
             },
+            on_toggle_viewport_menu: {
+                let vh = view_handle.clone();
+                Rc::new(move |window, cx| {
+                    vh.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
+                        if !this.client.is_comparing_variants()
+                            && !this.client.canvas_is_component_preview()
+                        {
+                            this.viewport_menu_open = !this.viewport_menu_open;
+                            if this.viewport_menu_open {
+                                this.context_menu = None;
+                                this.viewport_menu_scroll
+                                    .set_offset(point(px(0.0), px(0.0)));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+            },
             on_toggle_mock: {
                 let vh = view_handle.clone();
                 Rc::new(move |_w, cx| {
@@ -862,6 +816,7 @@ impl Render for StudioView {
             &chrome_theme,
             &mut self.motion,
             canvas_w,
+            self.viewport_menu_open,
             &hud_cbs,
         );
 
@@ -917,56 +872,17 @@ impl Render for StudioView {
                     });
                 })
             },
-            on_select_edit_pane: {
-                let vh = view_handle.clone();
-                Rc::new(move |pane, window, cx| {
-                    vh.update(cx, |this, cx| {
-                        window.focus(&this.focus_handle);
-                        this.inspector_ui.edit_pane = pane;
-                        this.inspector_ui.font_menu_open_key = None;
-                        this.inspector_ui.weight_menu_open_key = None;
-                        this.inspector_ui.icon_menu_open_key = None;
-                        this.inspector_ui.style_menu_open_key = None;
-                        this.close_trigger_target_menu(cx);
-                        if pane != EditPane::Element {
-                            this.client.edit_panel_open = true;
-                            if this.client.presentation != InspectorPresentation::SidePanel {
-                                this.client.presentation = InspectorPresentation::SidePanel;
-                                this.popover_offset = (0.0, 0.0);
-                                this.studio_state.popover_offset = (0.0, 0.0);
-                            }
-                            this.client.right_dock_tab = RightDockTab::Edit;
-                            this.persist_studio_settings_now();
-                            this.schedule_studio_state_save(200);
-                        }
-                        this.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
-                        cx.notify();
-                    });
-                })
-            },
             on_edit_style: {
                 let vh = view_handle.clone();
                 Rc::new(move |style_name, window, cx| {
                     vh.update(cx, |this, cx| {
-                        window.focus(&this.focus_handle);
-                        this.inspector_ui.edit_pane = EditPane::Style;
                         this.inspector_ui.selected_style = Some(style_name);
                         this.inspector_ui.style_menu_open_key = None;
                         this.style_search_draft.clear();
                         this.style_search_query.clear();
                         this.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
                         this.close_trigger_target_menu(cx);
-                        this.client.edit_panel_open = true;
-                        if this.client.presentation != InspectorPresentation::SidePanel {
-                            this.client.presentation = InspectorPresentation::SidePanel;
-                            this.popover_offset = (0.0, 0.0);
-                            this.studio_state.popover_offset = (0.0, 0.0);
-                        }
-                        this.client.right_dock_tab = RightDockTab::Edit;
-                        this.persist_studio_settings_now();
-                        this.schedule_studio_state_save(200);
-                        this.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
-                        cx.notify();
+                        this.set_left_drawer(LeftDrawerKind::Styles, Some(window), cx);
                     });
                 })
             },
@@ -1538,6 +1454,134 @@ impl Render for StudioView {
             trigger_target_search_query: &self.trigger_target_search_query,
         };
 
+        let left_drawer_el = if drawer_open {
+            if self.client.left_drawer.is_editor() {
+                let vh_close = view_handle.clone();
+                Some(left_drawer::render_left_editor_drawer(
+                    self.client.left_drawer,
+                    &self.client,
+                    &mut self.inspector_ui,
+                    &chrome_theme,
+                    preview_theme.is_dark,
+                    &self.fonts,
+                    &mut self.motion,
+                    drawer_docked,
+                    &self.left_drawer_scroll,
+                    &insp_inputs,
+                    &insp_cbs,
+                    Rc::new(move |window, cx| {
+                        vh_close.update(cx, |this, cx| {
+                            this.set_left_drawer(LeftDrawerKind::None, Some(window), cx);
+                        });
+                    }),
+                ))
+            } else {
+                let drawer_cbs = LeftDrawerCallbacks {
+                    on_hover_row: {
+                        let vh = view_handle.clone();
+                        Rc::new(move |row, _w, cx| {
+                            vh.update(cx, |this, cx| {
+                                this.schedule_hover_left_drawer_row(row, cx);
+                            });
+                        })
+                    },
+                    on_leave_drawer: {
+                        let vh = view_handle.clone();
+                        Rc::new(move |_w, cx| {
+                            vh.update(cx, |this, cx| {
+                                this.clear_left_drawer_hover();
+                                cx.notify();
+                            });
+                        })
+                    },
+                    on_confirm_row: {
+                        let vh = view_handle.clone();
+                        Rc::new(move |row, window, cx| {
+                            vh.update(cx, |this, cx| {
+                                this.confirm_left_drawer_row(row, Some(window), cx);
+                            });
+                        })
+                    },
+                    on_toggle_pin: {
+                        let vh = view_handle.clone();
+                        Rc::new(move |_w, cx| {
+                            vh.update(cx, |this, cx| {
+                                this.client.left_drawer_pinned = !this.client.left_drawer_pinned;
+                                this.persist_studio_settings_now();
+                                cx.notify();
+                            });
+                        })
+                    },
+                    on_close: {
+                        let vh = view_handle.clone();
+                        Rc::new(move |window, cx| {
+                            vh.update(cx, |this, cx| {
+                                this.set_left_drawer(LeftDrawerKind::None, Some(window), cx);
+                            });
+                        })
+                    },
+                    on_clear_search: {
+                        let vh = view_handle.clone();
+                        Rc::new(move |_w, cx| {
+                            vh.update(cx, |this, cx| {
+                                this.clear_left_drawer_search(cx);
+                            });
+                        })
+                    },
+                    on_toggle_new_component: {
+                        let vh = view_handle.clone();
+                        Rc::new(move |window, cx| {
+                            vh.update(cx, |this, cx| {
+                                this.left_drawer_new_component_open =
+                                    !this.left_drawer_new_component_open;
+                                if this.left_drawer_new_component_open {
+                                    let handle =
+                                        this.new_component_input.read(cx).focus_handle(cx);
+                                    window.focus(&handle);
+                                }
+                                cx.notify();
+                            });
+                        })
+                    },
+                    on_submit_new_component: {
+                        let vh = view_handle.clone();
+                        Rc::new(move |_w, cx| {
+                            vh.update(cx, |this, cx| {
+                                let name = this.new_component_draft.clone();
+                                this.create_new_component_tab(name, cx);
+                            });
+                        })
+                    },
+                    on_key_nav: {
+                        let vh = view_handle.clone();
+                        Rc::new(move |delta, _w, cx| {
+                            vh.update(cx, |this, cx| {
+                                this.step_left_drawer_selection(delta, cx);
+                            });
+                        })
+                    },
+                };
+                Some(left_drawer::render_left_drawer(
+                    self.client.left_drawer,
+                    &self.client,
+                    &chrome_theme,
+                    drawer_docked,
+                    can_pin_drawer,
+                    self.hovered_drawer_row.as_ref(),
+                    self.last_confirmed_drawer_row.as_ref(),
+                    &self.left_drawer_search_input,
+                    &self.left_drawer_search_query,
+                    self.left_drawer_new_component_open,
+                    &self.new_component_input,
+                    &self.new_component_draft,
+                    &self.left_drawer_scroll,
+                    &drawer_cbs,
+                ))
+            }
+        } else {
+            None
+        };
+
         // Build Canvas Column (inset inside fixed window size alongside left rail + any docked side panels)
         let show_tab_bar = self.client.open_tabs.len() >= 2;
         let mut canvas_viewport = div()
@@ -1556,9 +1600,10 @@ impl Render for StudioView {
                     .child(hud_el),
             );
 
+        let has_top_left_pill = hover_preview_badge_el.is_some() || back_pill_el.is_some();
         if let Some(badge_el) = hover_preview_badge_el {
             let badge_left = if drawer_open && !drawer_docked {
-                left_drawer::LEFT_DRAWER_WIDTH + 20.0
+                drawer_w + 20.0
             } else {
                 12.0
             };
@@ -1571,7 +1616,7 @@ impl Render for StudioView {
             );
         } else if let Some(back_el) = back_pill_el {
             let back_left = if drawer_open && !drawer_docked {
-                left_drawer::LEFT_DRAWER_WIDTH + 20.0
+                drawer_w + 20.0
             } else {
                 12.0
             };
@@ -1581,6 +1626,70 @@ impl Render for StudioView {
                     .top(px(12.0))
                     .left(px(back_left))
                     .child(back_el),
+            );
+        }
+
+        // Floating Responsive Viewport Control Bar (shown only while a device/custom size is active)
+        if let Some((vp_w, _)) = active_viewport_size {
+            let stage_layout = ViewportStageLayout::compute(canvas_w, vp_w);
+            let vh_menu = view_handle.clone();
+            let vh_rot = view_handle.clone();
+            let vh_reset = view_handle.clone();
+            let tb_cbs = ViewportToolbarCallbacks {
+                on_toggle_menu: Rc::new(move |window, cx| {
+                    vh_menu.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
+                        this.viewport_menu_open = !this.viewport_menu_open;
+                        if this.viewport_menu_open {
+                            this.context_menu = None;
+                            this.viewport_menu_scroll
+                                .set_offset(point(px(0.0), px(0.0)));
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_rotate: Rc::new(move |window, cx| {
+                    vh_rot.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
+                        let next = this.client.viewport.rotated();
+                        this.set_viewport_config(next, cx);
+                        cx.notify();
+                    });
+                }),
+                on_reset_full: Rc::new(move |window, cx| {
+                    vh_reset.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
+                        this.viewport_menu_open = false;
+                        this.set_viewport_config(ViewportConfig::Full, cx);
+                        cx.notify();
+                    });
+                }),
+            };
+            let toolbar_el = viewport::render_viewport_toolbar(
+                &self.client.viewport,
+                stage_layout,
+                self.viewport_menu_open,
+                &self.viewport_width_input,
+                &self.viewport_height_input,
+                &chrome_theme,
+                &tb_cbs,
+            );
+            let tb_left = if drawer_open && !drawer_docked {
+                left_drawer::LEFT_DRAWER_WIDTH + 20.0
+            } else {
+                12.0
+            };
+            let tb_top = if stage_layout.toolbar_on_second_row || has_top_left_pill {
+                54.0
+            } else {
+                12.0
+            };
+            canvas_viewport = canvas_viewport.child(
+                div()
+                    .absolute()
+                    .top(px(tb_top))
+                    .left(px(tb_left))
+                    .child(toolbar_el),
             );
         }
 
@@ -1600,6 +1709,7 @@ impl Render for StudioView {
             }
         }
 
+        let ws_origin_track = Rc::clone(&self.workspace_origin);
         let mut canvas_col = div()
             .relative()
             .flex()
@@ -1611,16 +1721,21 @@ impl Render for StudioView {
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(move |this, _, window, cx| {
                     this.context_menu = None;
+                    this.viewport_menu_open = false;
                     this.clear_left_drawer_hover();
-                    if this.client.left_drawer != LeftDrawerKind::None
-                        && !this.client.left_drawer_pinned
-                    {
+                    let should_close_drawer = match this.client.left_drawer {
+                        LeftDrawerKind::None => false,
+                        kind if kind.is_navigation() => !this.client.left_drawer_pinned,
+                        _ => !drawer_docked,
+                    };
+                    if should_close_drawer {
                         this.set_left_drawer(LeftDrawerKind::None, Some(window), cx);
                     }
                     this.inspector_ui.font_menu_open_key = None;
                     this.inspector_ui.style_menu_open_key = None;
+                    this.inspector_ui.theme_token_menu_open = None;
                     this.style_search_draft.clear();
                     this.style_search_query.clear();
                     this.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
@@ -1630,6 +1745,17 @@ impl Render for StudioView {
                     cx.notify();
                 }),
             )
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        *ws_origin_track.borrow_mut() =
+                            (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .when(show_tab_bar, |el| {
                 el.child(self.render_workspace_tab_bar(&chrome_theme, cx))
             })
@@ -1637,19 +1763,15 @@ impl Render for StudioView {
 
         // Floating Inspector Popover (default non-shrinking presentation)
         if popover_visible {
+            let (ws_ox, ws_oy) = *self.workspace_origin.borrow();
             let anchor_rect = self
                 .client
                 .selected_node_id
                 .as_deref()
                 .and_then(|id| {
                     let reg = self.bounds_reg.borrow();
-                    let cb = reg.canvas_bounds?;
                     let g = reg.nodes.get(id)?;
-                    Some(LayoutRect::from_gpui_bounds(
-                        g.bounds,
-                        f32::from(cb.origin.x),
-                        f32::from(cb.origin.y),
-                    ))
+                    Some(LayoutRect::from_gpui_bounds(g.bounds, ws_ox, ws_oy))
                 });
             let (pop_w, pop_h) = RefinelPopoverLayout::popover_size(
                 canvas_w,
@@ -1950,14 +2072,41 @@ impl Render for StudioView {
             }
         }
 
+        // Floating Device Size Switcher Menu anchored below top-right HUD (above popovers)
+        if self.viewport_menu_open && !is_comparing && !is_component_preview {
+            let vh_pick = view_handle.clone();
+            let menu_cbs = ViewportMenuCallbacks {
+                on_select_config: Rc::new(move |cfg, window, cx| {
+                    vh_pick.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
+                        this.viewport_menu_open = false;
+                        this.set_viewport_config(cfg, cx);
+                        cx.notify();
+                    });
+                }),
+            };
+            let menu_top = if show_tab_bar { 88.0 } else { 54.0 };
+            let menu_el = viewport::render_viewport_menu(
+                &self.client.viewport,
+                self.viewport_last_responsive_size,
+                (canvas_h - menu_top - 14.0).max(200.0),
+                self.fonts.mono(),
+                &chrome_theme,
+                &self.viewport_menu_scroll,
+                &menu_cbs,
+            );
+            canvas_col = canvas_col.child(
+                div()
+                    .absolute()
+                    .top(px(menu_top))
+                    .right(px(12.0))
+                    .child(menu_el),
+            );
+        }
+
         // Right-Click Context Menu (`この要素を編集`)
         if let Some(ref menu) = self.context_menu {
-            let canvas_origin_x = self
-                .bounds_reg
-                .borrow()
-                .canvas_bounds
-                .map(|b| f32::from(b.origin.x))
-                .unwrap_or(0.0);
+            let (canvas_origin_x, _) = *self.workspace_origin.borrow();
             canvas_col = canvas_col.child(self.render_context_menu(
                 menu,
                 &chrome_theme,

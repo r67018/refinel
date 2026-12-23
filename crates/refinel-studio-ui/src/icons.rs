@@ -34,6 +34,14 @@ pub enum Icon {
     Sun,
     Moon,
     AutoTheme,
+    Devices,
+    Smartphone,
+    Tablet,
+    Laptop,
+    Monitor,
+    Proportions,
+    Maximize,
+    RotateDevice,
     SidebarLeft,
     SidebarRight,
     FloatPanel,
@@ -203,6 +211,14 @@ impl Icon {
             Self::Heart => Some("heart"),
             Self::Star => Some("star"),
             Self::Info => Some("info"),
+            Self::Devices => Some("tablet-smartphone"),
+            Self::Smartphone => Some("smartphone"),
+            Self::Tablet => Some("tablet"),
+            Self::Laptop => Some("laptop"),
+            Self::Monitor => Some("monitor"),
+            Self::Proportions => Some("proportions"),
+            Self::Maximize => Some("maximize-2"),
+            Self::RotateDevice => Some("rotate-cw-square"),
             _ => None,
         }
     }
@@ -861,7 +877,17 @@ fn paint_builtin_chrome_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: 
             paint_stroke(window, &[p(12.0, 11.2), p(12.0, 16.5)], false);
             paint_circle_fill(window, 12.0, 8.0, 1.0);
         }
-        Icon::Play | Icon::Pause | Icon::Appearance => {}
+        Icon::Play
+        | Icon::Pause
+        | Icon::Appearance
+        | Icon::Devices
+        | Icon::Smartphone
+        | Icon::Tablet
+        | Icon::Laptop
+        | Icon::Monitor
+        | Icon::Proportions
+        | Icon::Maximize
+        | Icon::RotateDevice => {}
     }
 }
 

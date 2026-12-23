@@ -249,6 +249,10 @@ impl StudioView {
                     input_text,
                     window_width,
                     window_height,
+                    viewport_mode,
+                    viewport_width,
+                    viewport_height,
+                    viewport_menu_open,
                     toast,
                     animation_paused,
                     motion_keyframe_count,
@@ -397,6 +401,38 @@ impl StudioView {
                                 "window_height expected {expected_h:.1}, got {actual_h:.1}"
                             ));
                         }
+                    }
+                    if let Some(ref expected_mode) = viewport_mode {
+                        let actual_mode = self.client.viewport.mode_tag();
+                        if actual_mode != expected_mode.as_str() {
+                            failures.push(format!(
+                                "viewport_mode expected {expected_mode:?}, got {actual_mode:?}"
+                            ));
+                        }
+                    }
+                    if let Some(expected_vw) = viewport_width {
+                        let actual_vw = self.client.viewport.active_size().map(|(w, _)| w);
+                        if actual_vw != Some(expected_vw) {
+                            failures.push(format!(
+                                "viewport_width expected Some({expected_vw}), got {actual_vw:?}"
+                            ));
+                        }
+                    }
+                    if let Some(expected_vh) = viewport_height {
+                        let actual_vh = self.client.viewport.active_size().map(|(_, h)| h);
+                        if actual_vh != Some(expected_vh) {
+                            failures.push(format!(
+                                "viewport_height expected Some({expected_vh}), got {actual_vh:?}"
+                            ));
+                        }
+                    }
+                    if let Some(expected_open) = viewport_menu_open
+                        && self.viewport_menu_open != expected_open
+                    {
+                        failures.push(format!(
+                            "viewport_menu_open expected {expected_open}, got {}",
+                            self.viewport_menu_open
+                        ));
                     }
                     if let Some(ref expected_toast) = toast {
                         let actual_toast = self.client.toast.as_ref().map(|t| t.message.as_str());
@@ -595,6 +631,21 @@ impl StudioView {
                     self.client.color_scheme_pref = pref;
                     driver.advance();
                 }
+                TestStep::SetViewport { config } => {
+                    window.focus(&self.focus_handle);
+                    self.set_viewport_config(config, cx);
+                    self.viewport_menu_open = false;
+                    driver.advance();
+                }
+                TestStep::SetViewportMenuOpen { open } => {
+                    self.viewport_menu_open = open;
+                    driver.advance();
+                }
+                TestStep::RotateViewport => {
+                    let rotated = self.client.viewport.rotated();
+                    self.set_viewport_config(rotated, cx);
+                    driver.advance();
+                }
                 TestStep::SetPresentation { presentation } => {
                     if self.client.presentation != presentation {
                         self.client.presentation = presentation;
@@ -623,31 +674,25 @@ impl StudioView {
                     driver.advance();
                 }
                 TestStep::SelectEditPane { pane } => {
-                    if let Some(pane) = EditPane::parse(&pane) {
-                        self.inspector_ui.edit_pane = pane;
-                        if pane != EditPane::Element {
-                            self.client.edit_panel_open = true;
-                            if self.client.presentation != InspectorPresentation::SidePanel {
-                                self.client.presentation = InspectorPresentation::SidePanel;
-                                self.popover_offset = (0.0, 0.0);
+                    match pane.trim().to_ascii_lowercase().as_str() {
+                        "element" | "node" | "要素" | "個別編集" => {
+                            if self.client.left_drawer.is_editor() {
+                                self.set_left_drawer(LeftDrawerKind::None, Some(window), cx);
                             }
                             self.client.right_dock_tab = RightDockTab::Edit;
+                            self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
                         }
-                        self.close_trigger_target_menu(cx);
-                        self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
+                        other => {
+                            if let Some(drawer) = LeftDrawerKind::parse(other) {
+                                self.set_left_drawer(drawer, Some(window), cx);
+                            }
+                        }
                     }
                     driver.advance();
                 }
                 TestStep::SelectStyle { style } => {
-                    self.inspector_ui.edit_pane = EditPane::Style;
                     self.inspector_ui.selected_style = Some(style);
-                    self.client.edit_panel_open = true;
-                    if self.client.presentation != InspectorPresentation::SidePanel {
-                        self.client.presentation = InspectorPresentation::SidePanel;
-                        self.popover_offset = (0.0, 0.0);
-                    }
-                    self.client.right_dock_tab = RightDockTab::Edit;
-                    self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
+                    self.set_left_drawer(LeftDrawerKind::Styles, Some(window), cx);
                     driver.advance();
                 }
                 TestStep::SelectNodeState { state } => {
@@ -1088,6 +1133,8 @@ impl StudioView {
                         "trigger_target_search" => {
                             Some(self.trigger_target_search_input.clone())
                         }
+                        "viewport_width" => Some(self.viewport_width_input.clone()),
+                        "viewport_height" => Some(self.viewport_height_input.clone()),
                         "inline" => self.inline_text_edit.as_ref().map(|edit| edit.input.clone()),
                         other if other.starts_with("tf:") => {
                             self.canvas_text_inputs.get(other).cloned()

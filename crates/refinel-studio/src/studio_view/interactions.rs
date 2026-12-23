@@ -129,6 +129,51 @@ impl StudioView {
             );
         });
 
+        // 1b) Sync responsive viewport dimension inputs
+        let vp_dim_style = TextInputStyle {
+            font_family: self.fonts.mono(),
+            font_weight: FontWeight::MEDIUM,
+            font_size: 11.5,
+            text_color: theme.text_primary,
+            placeholder_color: theme.text_tertiary,
+            selection_bg: theme.accent.opacity(0.28),
+            caret_color: theme.accent,
+            bg_color: None,
+            radius: 7.0,
+            pad_x: 4.0,
+            pad_y: 3.5,
+            align: TextHorizontalAlign::Center,
+            masked: false,
+            multiline: false,
+            enter_inserts_newline: false,
+            max_lines: 1,
+            line_height: None,
+            intrinsic_content_width: None,
+        };
+        let (vp_w, vp_h) = self
+            .client
+            .viewport
+            .active_size()
+            .unwrap_or(self.viewport_last_responsive_size);
+        let vp_w_focused = self
+            .viewport_width_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let vp_w_str = vp_w.to_string();
+        self.viewport_width_input.update(cx, |inp, _| {
+            inp.sync_external(&vp_w_str, "幅", vp_dim_style.clone(), vp_w_focused);
+        });
+        let vp_h_focused = self
+            .viewport_height_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let vp_h_str = vp_h.to_string();
+        self.viewport_height_input.update(cx, |inp, _| {
+            inp.sync_external(&vp_h_str, "高さ", vp_dim_style, vp_h_focused);
+        });
+
         // 2) Sync canvas `text-field` inputs (main screen + active comparison variants)
         let mut specs = Vec::new();
         if let Some(ref snap) = self.client.snapshot {
@@ -1629,6 +1674,30 @@ impl StudioView {
                     cx.notify();
                     return;
                 }
+                ActivePointerDrag::ViewportResize {
+                    axis,
+                    start_pos,
+                    start_w,
+                    start_h,
+                    centered_x,
+                } => {
+                    let dx = f32::from(event.position.x) - f32::from(start_pos.x);
+                    let dy = f32::from(event.position.y) - f32::from(start_pos.y);
+                    let (next_w, next_h) = viewport::compute_resized_dimensions(
+                        axis, start_w, start_h, dx, dy, centered_x,
+                    );
+                    self.viewport_last_responsive_size = (next_w, next_h);
+                    self.client.viewport = ViewportConfig::Responsive {
+                        width: next_w,
+                        height: next_h,
+                    };
+                    self.viewport_width_input
+                        .update(cx, |inp, cx| inp.set_text(next_w.to_string(), cx));
+                    self.viewport_height_input
+                        .update(cx, |inp, cx| inp.set_text(next_h.to_string(), cx));
+                    cx.notify();
+                    return;
+                }
             }
         }
 
@@ -1740,6 +1809,9 @@ impl StudioView {
                 self.backend.send(ClientMessage::SetDragLock { active: false });
             }
             ActivePointerDrag::CanvasSlider { .. } => {}
+            ActivePointerDrag::ViewportResize { .. } => {
+                self.persist_studio_settings_now();
+            }
         }
         cx.notify();
     }
@@ -1972,10 +2044,11 @@ impl StudioView {
         if self.inline_text_edit.is_some() {
             self.finish_inline_text_edit(cx);
             window.focus(&self.focus_handle);
+        } else if self.viewport_menu_open {
+            self.viewport_menu_open = false;
+            window.focus(&self.focus_handle);
         } else if self.client.hover_preview_target.is_some() || self.hovered_drawer_row.is_some() {
             self.clear_left_drawer_hover();
-        } else if self.client.left_drawer != LeftDrawerKind::None {
-            self.set_left_drawer(LeftDrawerKind::None, Some(window), cx);
         } else if self.context_menu.is_some() {
             self.context_menu = None;
         } else if self.inspector_ui.font_menu_open_key.is_some() {
@@ -2002,9 +2075,17 @@ impl StudioView {
             self.style_search_query.clear();
             self.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
             window.focus(&self.focus_handle);
+        } else if self.inspector_ui.theme_token_menu_open.is_some() {
+            self.inspector_ui.theme_token_menu_open = None;
+            self.inspector_ui
+                .theme_token_drawer_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+            window.focus(&self.focus_handle);
         } else if self.inspector_ui.trigger_target_menu_open_key.is_some() {
             self.close_trigger_target_menu(cx);
             window.focus(&self.focus_handle);
+        } else if self.client.left_drawer != LeftDrawerKind::None {
+            self.set_left_drawer(LeftDrawerKind::None, Some(window), cx);
         } else if self.client.ai_settings_open {
             self.flush_pending_ai_settings_save(cx);
             self.clear_api_key_draft_input(cx);

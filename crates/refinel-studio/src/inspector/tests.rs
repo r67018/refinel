@@ -783,20 +783,27 @@ fn root_node_hides_width_and_height_even_when_present_while_children_keep_them()
 }
 
 #[test]
-fn edit_pane_labels_and_parse_roundtrip() {
-    assert_eq!(
-        EditPane::ALL.map(EditPane::label),
-        ["要素", "スタイル", "テーマ", "アセット"]
-    );
-    for pane in EditPane::ALL {
-        assert_eq!(EditPane::from_index(pane.index()), pane);
-        assert_eq!(EditPane::parse(pane.label()), Some(pane));
-    }
-    assert_eq!(EditPane::parse("element"), Some(EditPane::Element));
-    assert_eq!(EditPane::parse("style"), Some(EditPane::Style));
-    assert_eq!(EditPane::parse("theme"), Some(EditPane::Theme));
-    assert_eq!(EditPane::parse("assets"), Some(EditPane::Assets));
-    assert_eq!(EditPane::parse("unknown"), None);
+fn left_drawer_kind_titles_and_parse_roundtrip() {
+    assert_eq!(LeftDrawerKind::Screens.title(), "画面");
+    assert_eq!(LeftDrawerKind::Components.title(), "部品");
+    assert_eq!(LeftDrawerKind::Styles.title(), "スタイル");
+    assert_eq!(LeftDrawerKind::Theme.title(), "テーマ");
+    assert_eq!(LeftDrawerKind::Assets.title(), "アセット");
+    assert_eq!(LeftDrawerKind::parse("screens"), Some(LeftDrawerKind::Screens));
+    assert_eq!(LeftDrawerKind::parse("components"), Some(LeftDrawerKind::Components));
+    assert_eq!(LeftDrawerKind::parse("style"), Some(LeftDrawerKind::Styles));
+    assert_eq!(LeftDrawerKind::parse("styles"), Some(LeftDrawerKind::Styles));
+    assert_eq!(LeftDrawerKind::parse("theme"), Some(LeftDrawerKind::Theme));
+    assert_eq!(LeftDrawerKind::parse("assets"), Some(LeftDrawerKind::Assets));
+    assert_eq!(LeftDrawerKind::parse("スタイル"), Some(LeftDrawerKind::Styles));
+    assert_eq!(LeftDrawerKind::parse("テーマ"), Some(LeftDrawerKind::Theme));
+    assert_eq!(LeftDrawerKind::parse("アセット"), Some(LeftDrawerKind::Assets));
+    assert_eq!(LeftDrawerKind::parse("unknown"), None);
+    assert!(LeftDrawerKind::Screens.is_navigation());
+    assert!(LeftDrawerKind::Components.is_navigation());
+    assert!(LeftDrawerKind::Styles.is_editor());
+    assert!(LeftDrawerKind::Theme.is_editor());
+    assert!(LeftDrawerKind::Assets.is_editor());
 }
 
 #[test]
@@ -1197,7 +1204,7 @@ fn named_style_editor_has_dedicated_input_keys() {
     let mut ui = InspectorUiState::default();
     ui.set_category(InspectorCategory::Text);
 
-    // Element pane always edits the selected element, using its own input keys.
+    // With no editor drawer open, only the selected element's input keys are collected.
     let specs = collect_inspector_input_specs(&client, &ui, true);
     assert!(specs.iter().any(|s| {
         s.key == "num:sub1:size" && s.initial_value == "12"
@@ -1207,8 +1214,8 @@ fn named_style_editor_has_dedicated_input_keys() {
     }));
     assert!(!specs.iter().any(|s| s.key.contains("@style/")));
 
-    // Style pane edits the selected shared style definition directly.
-    ui.edit_pane = EditPane::Style;
+    // Left Styles drawer exposes the selected shared style's inputs alongside the selected element.
+    client.left_drawer = LeftDrawerKind::Styles;
     ui.selected_style = Some("subtitle".to_string());
     let specs = collect_inspector_input_specs(&client, &ui, true);
     assert!(specs.iter().any(|s| {
@@ -1217,10 +1224,10 @@ fn named_style_editor_has_dedicated_input_keys() {
     assert!(specs.iter().any(|s| {
         s.key == "font_custom:@style/subtitle:font" && s.initial_value == "Georgia"
     }));
-    assert!(!specs.iter().any(|s| s.key.contains(":sub1:size")));
+    assert!(specs.iter().any(|s| s.key == "num:sub1:size"));
 
-    // Theme pane exposes explicit Light / Dark color inputs for the active mode only.
-    ui.edit_pane = EditPane::Theme;
+    // Left Theme drawer exposes explicit Light / Dark color inputs for the active mode only.
+    client.left_drawer = LeftDrawerKind::Theme;
     ui.theme_color_is_dark = Some(false);
     ui.expand_color_picker("tok_color:theme:light:ink");
     let specs = collect_inspector_input_specs(&client, &ui, true);

@@ -603,8 +603,7 @@ pub(super) fn render_style_editor(
         );
     }
     column = column.child(inspector_card(theme, card_outer_w, false, |card| {
-        card.child(editor_section_title("スタイル", theme))
-            .child(picker)
+        card.child(picker)
     }));
 
     let defs = parse_style_defs(client);
@@ -1699,7 +1698,7 @@ pub(super) fn render_assets_editor(
     }
 
     column = column.child(inspector_card(theme, card_outer_w, false, |card| {
-        card.child(editor_section_title("アセット", theme))
+        card.child(editor_section_title("登録済み", theme))
             .child(list_body)
     }));
 

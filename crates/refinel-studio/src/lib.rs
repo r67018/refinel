@@ -14,6 +14,7 @@ pub mod left_rail;
 pub mod storage;
 pub mod studio_view;
 pub mod ui_test;
+pub mod viewport;
 
 pub use refinel_studio_ui::{fonts, icons, layout, motion, text_input, theme, widgets};
 

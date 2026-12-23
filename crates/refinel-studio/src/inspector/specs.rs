@@ -23,20 +23,17 @@ pub fn collect_inspector_input_specs(
     let Some(snapshot) = client.snapshot.as_ref() else {
         return specs;
     };
-    match ui_state.edit_pane {
-        EditPane::Style => {
+    match client.left_drawer {
+        LeftDrawerKind::Styles => {
             collect_style_input_specs(client, &snapshot.tokens, ui_state, is_dark, &mut specs);
-            return specs;
         }
-        EditPane::Theme => {
+        LeftDrawerKind::Theme => {
             collect_theme_input_specs(client, &snapshot.tokens, ui_state, is_dark, &mut specs);
-            return specs;
         }
-        EditPane::Assets => {
+        LeftDrawerKind::Assets => {
             collect_assets_input_specs(&snapshot.tokens, &mut specs);
-            return specs;
         }
-        EditPane::Element => {}
+        LeftDrawerKind::None | LeftDrawerKind::Screens | LeftDrawerKind::Components => {}
     }
     let Some(raw_node) = client.selected_node() else {
         if let Some(comp_name) = client.active_component_name()

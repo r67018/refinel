@@ -1,4 +1,5 @@
 use crate::theme::ColorSchemePreference;
+use crate::viewport::ViewportConfig;
 use futures_util::{SinkExt, StreamExt};
 use refinel_core::ast::{PropValue, TokenCategory};
 use refinel_core::{
@@ -94,7 +95,7 @@ pub enum RightDockTab {
     Chat,
 }
 
-/// Active drawer panel toggled from the left-hand 4-icon tool rail.
+/// Active drawer panel toggled from the left-hand vertical tool rail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeftDrawerKind {
@@ -102,6 +103,42 @@ pub enum LeftDrawerKind {
     None,
     Screens,
     Components,
+    Styles,
+    Theme,
+    Assets,
+}
+
+impl LeftDrawerKind {
+    pub fn is_navigation(self) -> bool {
+        matches!(self, Self::Screens | Self::Components)
+    }
+
+    pub fn is_editor(self) -> bool {
+        matches!(self, Self::Styles | Self::Theme | Self::Assets)
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Screens => "画面",
+            Self::Components => "部品",
+            Self::Styles => "スタイル",
+            Self::Theme => "テーマ",
+            Self::Assets => "アセット",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "" => Some(Self::None),
+            "screen" | "screens" | "画面" => Some(Self::Screens),
+            "component" | "components" | "部品" => Some(Self::Components),
+            "style" | "styles" | "スタイル" => Some(Self::Styles),
+            "theme" | "tokens" | "テーマ" => Some(Self::Theme),
+            "asset" | "assets" | "アセット" => Some(Self::Assets),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +199,7 @@ pub struct StudioClientState {
     pub selected_property: Option<String>,
     pub ai_request_note: String,
     pub color_scheme_pref: ColorSchemePreference,
+    pub viewport: ViewportConfig,
     pub mock_mode: bool,
     pub chat_busy: bool,
     pub chat_messages: Vec<ChatMessage>,
@@ -238,6 +276,7 @@ impl StudioClientState {
             selected_property: None,
             ai_request_note: String::new(),
             color_scheme_pref: ColorSchemePreference::System,
+            viewport: ViewportConfig::Full,
             open_tabs: Vec::new(),
             active_tab_index: 0,
             mock_mode: false,
