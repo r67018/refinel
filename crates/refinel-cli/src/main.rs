@@ -68,18 +68,18 @@ enum Command {
     Verify {
         /// Path to the .rfl application file
         file: PathBuf,
-        /// Optional compilation target (swiftui, web, compose, winui3, gtk4)
+        /// Optional compilation target (swiftui, compose)
         #[arg(short, long)]
         target: Option<String>,
         /// Output machine-readable JSON diagnostics
         #[arg(long)]
         json: bool,
     },
-    /// Compile a .rfl file to zero-dependency native or Web source files
+    /// Compile a .rfl file to zero-dependency native source files
     Compile {
         /// Path to the .rfl application file
         file: PathBuf,
-        /// Target platform (swiftui, web, compose, winui3, gtk4)
+        /// Target platform (swiftui, compose)
         #[arg(short, long, default_value = "swiftui")]
         target: String,
         /// Output directory for generated source files
@@ -271,7 +271,7 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
             let target_id = match target {
                 Some(ref raw) => Some(TargetId::parse(raw).ok_or_else(|| {
                     format!(
-                        "unsupported target '{raw}' (supported: swiftui, web, compose, winui3, gtk4)"
+                        "unsupported target '{raw}' (supported: swiftui, compose)"
                     )
                 })?),
                 None => None,
@@ -322,7 +322,7 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
         Command::Compile { file, target, out } => {
             let target_id = TargetId::parse(&target).ok_or_else(|| {
                 format!(
-                    "unsupported compile target '{target}' (supported: swiftui, web, compose, winui3, gtk4)"
+                    "unsupported compile target '{target}' (supported: swiftui, compose)"
                 )
             })?;
             let source = std::fs::read_to_string(&file)

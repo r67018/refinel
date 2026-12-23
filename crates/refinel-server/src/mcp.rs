@@ -435,7 +435,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "target": {
                         "type": "string",
-                        "enum": ["swiftui", "web", "compose", "winui3", "gtk4"],
+                        "enum": ["swiftui", "compose"],
                         "description": "Optional target to validate capability support."
                     }
                 }
@@ -449,7 +449,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "target": {
                         "type": "string",
-                        "enum": ["swiftui", "web", "compose", "winui3", "gtk4"],
+                        "enum": ["swiftui", "compose"],
                         "default": "swiftui"
                     },
                     "output_dir": { "type": "string" }

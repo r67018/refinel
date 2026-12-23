@@ -11,10 +11,7 @@ use clap::{Parser, Subcommand};
 use refinel_core::ast::parse_app;
 use refinel_core::{CompilerRegistry, Runtime, Severity, TargetId, verify_source};
 use refinel_target_compose::ComposeCompiler;
-use refinel_target_gtk4::Gtk4Compiler;
 use refinel_target_swiftui::SwiftUiCompiler;
-use refinel_target_web::WebCompiler;
-use refinel_target_winui3::WinUi3Compiler;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -91,10 +88,7 @@ pub struct GradeReport {
 fn compiler_registry() -> CompilerRegistry {
     let mut registry = CompilerRegistry::new();
     registry.register(SwiftUiCompiler);
-    registry.register(WebCompiler);
     registry.register(ComposeCompiler);
-    registry.register(WinUi3Compiler);
-    registry.register(Gtk4Compiler);
     registry
 }
 
@@ -172,14 +166,7 @@ pub async fn grade_candidate(task: &BenchTask, mode: BenchMode, raw_response: &s
     };
 
     let registry = compiler_registry();
-    let targets = [
-        TargetId::SwiftUi,
-        TargetId::Web,
-        TargetId::Compose,
-        TargetId::WinUi3,
-        TargetId::Gtk4,
-    ];
-    for target in targets {
+    for &target in TargetId::all() {
         if let Err(err) = registry.compile(target, &app) {
             let message = format!("AOT compile error on target '{}': {err}", target.as_str());
             let repair = build_repair_prompt(mode, FailureStage::AotCompilation, &message);

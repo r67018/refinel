@@ -18,14 +18,8 @@ use refinel_core::{
 };
 #[cfg(feature = "target-compose")]
 use refinel_target_compose::ComposeCompiler;
-#[cfg(feature = "target-gtk4")]
-use refinel_target_gtk4::Gtk4Compiler;
 #[cfg(feature = "target-swiftui")]
 use refinel_target_swiftui::SwiftUiCompiler;
-#[cfg(feature = "target-web")]
-use refinel_target_web::WebCompiler;
-#[cfg(feature = "target-winui3")]
-use refinel_target_winui3::WinUi3Compiler;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -62,7 +56,7 @@ pub enum SessionError {
     Runtime(#[from] RuntimeError),
     #[error("compile error: {0}")]
     Compile(#[from] CompileError),
-    #[error("unsupported target '{0}' (supported: swiftui, web, compose, winui3, gtk4)")]
+    #[error("unsupported target '{0}' (supported: swiftui, compose)")]
     UnsupportedTarget(String),
     #[error("unsafe output file path '{0}'")]
     UnsafeOutputPath(String),
@@ -281,14 +275,8 @@ pub fn default_compiler_registry() -> CompilerRegistry {
     let mut registry = CompilerRegistry::new();
     #[cfg(feature = "target-swiftui")]
     registry.register(SwiftUiCompiler);
-    #[cfg(feature = "target-web")]
-    registry.register(WebCompiler);
     #[cfg(feature = "target-compose")]
     registry.register(ComposeCompiler);
-    #[cfg(feature = "target-winui3")]
-    registry.register(WinUi3Compiler);
-    #[cfg(feature = "target-gtk4")]
-    registry.register(Gtk4Compiler);
     registry
 }
 
