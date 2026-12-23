@@ -395,6 +395,141 @@ pub(crate) fn apply_motion_and_offset(
     d
 }
 
+const COMPONENT_GRID_MINOR_STEP: f32 = 24.0;
+const COMPONENT_GRID_MAJOR_INTERVAL: usize = 4;
+const COMPONENT_GRID_LINE_THICKNESS: f32 = 1.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ComponentGridColors {
+    pub background: Hsla,
+    pub minor_line: Hsla,
+    pub major_line: Hsla,
+}
+
+pub(crate) fn resolve_component_preview_background(
+    client: &StudioClientState,
+    theme: &ResolvedTheme,
+) -> Hsla {
+    client
+        .canvas_snapshot()
+        .and_then(|s| {
+            s.tokens
+                .colors
+                .iter()
+                .find(|c| c.name == "background")
+                .or_else(|| s.tokens.colors.iter().find(|c| c.name == "bg"))
+        })
+        .and_then(|tok| {
+            let hex = if theme.is_dark { &tok.dark } else { &tok.light };
+            crate::theme::parse_hex_hsla(hex)
+        })
+        .unwrap_or(theme.canvas_bg)
+}
+
+pub(crate) fn component_grid_colors(background: Hsla) -> ComponentGridColors {
+    let rgba: gpui::Rgba = background.into();
+    let luminance = 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
+    let (minor_line, major_line) = if luminance < 0.5 {
+        (
+            theme::rgba_u8(226, 232, 240, 15),
+            theme::rgba_u8(226, 232, 240, 30),
+        )
+    } else {
+        (
+            theme::rgba_u8(15, 23, 42, 14),
+            theme::rgba_u8(15, 23, 42, 28),
+        )
+    };
+    ComponentGridColors {
+        background,
+        minor_line,
+        major_line,
+    }
+}
+
+pub(crate) fn component_grid_lines(
+    origin: f32,
+    extent: f32,
+    step: f32,
+    major_interval: usize,
+) -> Vec<(f32, bool)> {
+    if extent <= 0.0 || step <= 0.0 {
+        return Vec::new();
+    }
+    let min_pos = origin + 0.5;
+    let max_pos = origin + extent - 0.5;
+    let mut lines = Vec::new();
+    let mut index = 1usize;
+    loop {
+        let pos = (origin + (index as f32) * step).round();
+        if pos >= max_pos {
+            break;
+        }
+        if pos > min_pos {
+            let is_major = major_interval > 0 && index.is_multiple_of(major_interval);
+            lines.push((pos, is_major));
+        }
+        index += 1;
+    }
+    lines
+}
+
+fn paint_component_grid_background(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    colors: ComponentGridColors,
+) {
+    let x0 = f32::from(bounds.origin.x);
+    let y0 = f32::from(bounds.origin.y);
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+
+    window.paint_quad(fill(bounds, colors.background));
+
+    for (x, is_major) in component_grid_lines(
+        x0,
+        width,
+        COMPONENT_GRID_MINOR_STEP,
+        COMPONENT_GRID_MAJOR_INTERVAL,
+    ) {
+        let color = if is_major {
+            colors.major_line
+        } else {
+            colors.minor_line
+        };
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(x), px(y0)),
+                size(px(COMPONENT_GRID_LINE_THICKNESS), px(height)),
+            ),
+            color,
+        ));
+    }
+
+    for (y, is_major) in component_grid_lines(
+        y0,
+        height,
+        COMPONENT_GRID_MINOR_STEP,
+        COMPONENT_GRID_MAJOR_INTERVAL,
+    ) {
+        let color = if is_major {
+            colors.major_line
+        } else {
+            colors.minor_line
+        };
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(x0), px(y)),
+                size(px(width), px(COMPONENT_GRID_LINE_THICKNESS)),
+            ),
+            color,
+        ));
+    }
+}
+
 /// Renders a Refinel `RenderNode` tree inside GPUI with SwiftUI parity, live bounds tracking,
 /// Edit Mode borderless elevation wash, spacing handles, and drag-reorder drop line.
 #[allow(clippy::too_many_arguments)]
@@ -427,20 +562,14 @@ pub fn render_canvas_tree(
         is_edit_mode,
     );
 
+    let component_grid_colors = opts
+        .is_component_preview
+        .then(|| component_grid_colors(resolve_component_preview_background(client, theme)));
+
     let scroll_content = if opts.is_component_preview {
-        let preview_bg = client
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.tokens.colors.iter().find(|c| c.name == "bg"))
-            .and_then(|tok| {
-                let hex = if theme.is_dark { &tok.dark } else { &tok.light };
-                crate::theme::parse_hex_hsla(hex)
-            })
-            .unwrap_or(theme.canvas_bg);
         div()
             .w_full()
             .min_h_full()
-            .bg(preview_bg)
             .flex()
             .flex_col()
             .items_center()
@@ -480,7 +609,11 @@ pub fn render_canvas_tree(
                     reg.paint_order.clear();
                     reg.spacing_handles.clear();
                 },
-                |_, _, _, _| {},
+                move |bounds, _, window, _| {
+                    if let Some(colors) = component_grid_colors {
+                        paint_component_grid_background(window, bounds, colors);
+                    }
+                },
             )
             .absolute()
             .inset_0(),
