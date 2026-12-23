@@ -68,18 +68,18 @@ enum Command {
     Verify {
         /// Path to the .rfl application file
         file: PathBuf,
-        /// Optional compilation target (swiftui, web, compose, winui3, gtk4)
+        /// Optional compilation target (swiftui, compose)
         #[arg(short, long)]
         target: Option<String>,
         /// Output machine-readable JSON diagnostics
         #[arg(long)]
         json: bool,
     },
-    /// Compile a .rfl file to zero-dependency native or Web source files
+    /// Compile a .rfl file to zero-dependency native source files
     Compile {
         /// Path to the .rfl application file
         file: PathBuf,
-        /// Target platform (swiftui, web, compose, winui3, gtk4)
+        /// Target platform (swiftui, compose)
         #[arg(short, long, default_value = "swiftui")]
         target: String,
         /// Output directory for generated source files
@@ -271,7 +271,7 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
             let target_id = match target {
                 Some(ref raw) => Some(TargetId::parse(raw).ok_or_else(|| {
                     format!(
-                        "unsupported target '{raw}' (supported: swiftui, web, compose, winui3, gtk4)"
+                        "unsupported target '{raw}' (supported: swiftui, compose)"
                     )
                 })?),
                 None => None,
@@ -322,7 +322,7 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
         Command::Compile { file, target, out } => {
             let target_id = TargetId::parse(&target).ok_or_else(|| {
                 format!(
-                    "unsupported compile target '{target}' (supported: swiftui, web, compose, winui3, gtk4)"
+                    "unsupported compile target '{target}' (supported: swiftui, compose)"
                 )
             })?;
             let source = std::fs::read_to_string(&file)
@@ -399,6 +399,35 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
                 std::fs::write(&full_path, contents)
                     .map_err(|e| format!("failed to write '{}': {e}", full_path.display()))?;
                 println!("wrote {}", full_path.display());
+            }
+
+            if let Some(root) = file.parent() {
+                for asset in &resolved.app.assets {
+                    if asset.path.starts_with("http://") || asset.path.starts_with("https://") {
+                        continue;
+                    }
+                    let rel_path = Path::new(&asset.path);
+                    if rel_path.is_absolute()
+                        || rel_path
+                            .components()
+                            .any(|c| matches!(c, Component::ParentDir))
+                    {
+                        continue;
+                    }
+                    let src = root.join(rel_path);
+                    if src.is_file() {
+                        let dst = out.join(rel_path);
+                        if let Some(parent) = dst.parent() {
+                            std::fs::create_dir_all(parent).map_err(|e| {
+                                format!("failed to create '{}': {e}", parent.display())
+                            })?;
+                        }
+                        std::fs::copy(&src, &dst).map_err(|e| {
+                            format!("failed to copy asset '{}': {e}", src.display())
+                        })?;
+                        println!("copied {}", dst.display());
+                    }
+                }
             }
 
             if !bundle.permissions.is_empty() {

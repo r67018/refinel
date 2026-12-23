@@ -96,6 +96,10 @@ if [[ -d "$(dirname "$RFL_SRC")/components" ]]; then
   rm -rf "$OUT_DIR/components"
   cp -R "$(dirname "$RFL_SRC")/components" "$OUT_DIR/components"
 fi
+if [[ -d "$(dirname "$RFL_SRC")/assets" ]]; then
+  rm -rf "$OUT_DIR/assets"
+  cp -R "$(dirname "$RFL_SRC")/assets" "$OUT_DIR/assets"
+fi
 
 CAPTURE_SWIFT="$REPO_ROOT/scripts/ui_test_capture.swift"
 CAPTURE_BIN="$BASE_TMP/refinel-ui-test-capture-bin"

@@ -32,6 +32,10 @@ pub fn collect_inspector_input_specs(
             collect_theme_input_specs(client, &snapshot.tokens, ui_state, is_dark, &mut specs);
             return specs;
         }
+        EditPane::Assets => {
+            collect_assets_input_specs(&snapshot.tokens, &mut specs);
+            return specs;
+        }
         EditPane::Element => {}
     }
     let Some(raw_node) = client.selected_node() else {
@@ -83,7 +87,9 @@ pub fn collect_inspector_input_specs(
         let spec_node_id = node.id.clone();
         let is_literal_like = match slot.prop.as_ref().map(|p| &p.provenance) {
             None | Some(PropProvenance::Literal { .. }) => true,
-            Some(PropProvenance::Token { category, .. }) => category == "style",
+            Some(PropProvenance::Token { category, .. }) => {
+                matches!(category.as_str(), "style" | "asset")
+            }
             _ => false,
         };
 
@@ -166,7 +172,8 @@ pub fn collect_inspector_input_specs(
                         }
                     }
                 }
-                "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" => {
+                "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border"
+                | "thickness" | "rows" | "step" => {
                     let val_str = match &effective {
                         ResolvedPropValue::Number { value } => format_number(*value),
                         _ => "0".to_string(),
@@ -189,7 +196,23 @@ pub fn collect_inspector_input_specs(
                         max_lines: 1,
                     });
                 }
-                "bg" | "color" | "border-color" => {
+                "min" | "max" if node.kind == "slider" => {
+                    let val_str = match &effective {
+                        ResolvedPropValue::Number { value } => format_number(*value),
+                        _ => if slot.name == "min" { "0" } else { "100" }.to_string(),
+                    };
+                    specs.push(InspectorInputSpec {
+                        key: format!("num:{}:{}", spec_node_id, slot.name),
+                        initial_value: if is_set_or_live { val_str } else { String::new() },
+                        placeholder: if slot.name == "min" { "0" } else { "100" }.to_string(),
+                        monospace: true,
+                        align_right: true,
+                        sync_from_external: true,
+                        multiline: false,
+                        max_lines: 1,
+                    });
+                }
+                "bg" | "color" | "border-color" | "accent" => {
                     let pk = format!("lit_color:{}:{}", spec_node_id, slot.name);
                     if ui_state.expanded_color_pickers.contains(&pk) {
                         let hex = extract_hex(&effective, is_dark)
@@ -211,6 +234,23 @@ pub fn collect_inspector_input_specs(
                             max_lines: 1,
                         });
                     }
+                }
+                "src" => {
+                    let initial_value = match &effective {
+                        ResolvedPropValue::Asset { path, .. } => path.clone(),
+                        ResolvedPropValue::String { value } => value.clone(),
+                        _ => String::new(),
+                    };
+                    specs.push(InspectorInputSpec {
+                        key: format!("str:{}:src", spec_node_id),
+                        initial_value: if is_set_or_live { initial_value } else { String::new() },
+                        placeholder: "assets/photo.png".to_string(),
+                        monospace: true,
+                        align_right: false,
+                        sync_from_external: true,
+                        multiline: false,
+                        max_lines: 1,
+                    });
                 }
                 _ => {
                     if let ResolvedPropValue::String { value } = &effective {
@@ -482,6 +522,22 @@ pub(super) fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) ->
             light: "#0F172A".to_string(),
             dark: "#F8FAFC".to_string(),
         },
+        "accent" => ResolvedPropValue::Color {
+            light: "#2563EB".to_string(),
+            dark: "#60A5FA".to_string(),
+        },
+        "fit" => ResolvedPropValue::Keyword {
+            value: "cover".to_string(),
+        },
+        "orientation" => ResolvedPropValue::Keyword {
+            value: "horizontal".to_string(),
+        },
+        "thickness" => ResolvedPropValue::Number { value: 1.0 },
+        "rows" => ResolvedPropValue::Number { value: 4.0 },
+        "min" if kind == "slider" => ResolvedPropValue::Number { value: 0.0 },
+        "max" if kind == "slider" => ResolvedPropValue::Number { value: 100.0 },
+        "step" => ResolvedPropValue::Number { value: 1.0 },
+        "disabled" => ResolvedPropValue::Bool { value: false },
         "bg" => ResolvedPropValue::Color {
             light: "#F1F5F9".to_string(),
             dark: "#1E293B".to_string(),
@@ -496,32 +552,101 @@ pub(super) fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) ->
     }
 }
 
+pub(super) fn collect_assets_input_specs(
+    tokens: &TokensSnapshot,
+    specs: &mut Vec<InspectorInputSpec>,
+) {
+    for asset in &tokens.assets {
+        specs.push(InspectorInputSpec {
+            key: format!("asset_path:{}", asset.name),
+            initial_value: asset.path.clone(),
+            placeholder: "assets/image.png".to_string(),
+            monospace: true,
+            align_right: false,
+            sync_from_external: true,
+            multiline: false,
+            max_lines: 1,
+        });
+    }
+    specs.push(InspectorInputSpec {
+        key: "asset_new_name".to_string(),
+        initial_value: String::new(),
+        placeholder: "hero".to_string(),
+        monospace: true,
+        align_right: false,
+        sync_from_external: false,
+        multiline: false,
+        max_lines: 1,
+    });
+    specs.push(InspectorInputSpec {
+        key: "asset_new_path".to_string(),
+        initial_value: String::new(),
+        placeholder: "assets/hero.png".to_string(),
+        monospace: true,
+        align_right: false,
+        sync_from_external: false,
+        multiline: false,
+        max_lines: 1,
+    });
+}
+
 pub(super) fn standard_category_props(kind: &str, category: InspectorCategory) -> &'static [&'static str] {
     match (kind, category) {
         ("text", InspectorCategory::Text) => {
             &["value", "font", "weight", "size", "align", "wrap", "icon"]
         }
         ("button", InspectorCategory::Text) => &["label", "font", "weight", "size", "icon"],
-        ("text-field", InspectorCategory::Text) => {
+        ("text-field" | "text-area" | "password-field", InspectorCategory::Text) => {
             &["placeholder", "font", "weight", "size", "align"]
         }
+        ("toggle" | "checkbox", InspectorCategory::Text) => &["label", "font", "weight", "size"],
+        ("select", InspectorCategory::Text) => &["placeholder", "font", "weight", "size", "align"],
+        ("date-picker", InspectorCategory::Text) => &["placeholder", "font", "weight", "size"],
         ("vstack" | "hstack", InspectorCategory::Layout) => {
             &["gap", "padding", "margin", "align", "width", "height"]
         }
         ("box" | "zstack", InspectorCategory::Layout) => {
             &["padding", "margin", "align", "width", "height"]
         }
-        ("text" | "button" | "text-field", InspectorCategory::Layout) => {
-            &["padding", "margin", "width", "height"]
+        ("text-area", InspectorCategory::Layout) => {
+            &["rows", "padding", "margin", "width", "height"]
         }
-        ("text" | "button" | "text-field", InspectorCategory::Appearance) => {
+        ("divider", InspectorCategory::Layout) => &["margin", "width", "height"],
+        (
+            "text" | "button" | "text-field" | "password-field" | "image" | "toggle"
+            | "checkbox" | "slider" | "select" | "date-picker" | "spinner",
+            InspectorCategory::Layout,
+        ) => &["padding", "margin", "width", "height"],
+        ("image", InspectorCategory::Appearance) => {
+            &["src", "fit", "alt", "bg", "border-color", "radius", "shadow", "border"]
+        }
+        ("toggle" | "checkbox", InspectorCategory::Appearance) => {
+            &["accent", "color", "bg", "disabled", "radius", "shadow"]
+        }
+        ("slider", InspectorCategory::Appearance) => {
+            &["accent", "min", "max", "step", "disabled", "bg", "radius"]
+        }
+        ("select", InspectorCategory::Appearance) => {
+            &["accent", "color", "bg", "disabled", "border-color", "radius", "shadow", "border"]
+        }
+        ("date-picker", InspectorCategory::Appearance) => {
+            &["accent", "min", "max", "color", "bg", "disabled", "radius", "shadow"]
+        }
+        ("spinner", InspectorCategory::Appearance) => &["color", "size", "bg", "radius"],
+        ("divider", InspectorCategory::Appearance) => &["orientation", "thickness", "color"],
+        ("text" | "button", InspectorCategory::Appearance) => {
             &["color", "bg", "border-color", "radius", "shadow", "border"]
+        }
+        ("text-field" | "text-area" | "password-field", InspectorCategory::Appearance) => {
+            &["color", "bg", "disabled", "border-color", "radius", "shadow", "border"]
         }
         ("vstack" | "hstack" | "zstack" | "box", InspectorCategory::Appearance) => {
             &["bg", "border-color", "radius", "shadow", "border"]
         }
         (
-            "vstack" | "hstack" | "zstack" | "box" | "text" | "button" | "text-field",
+            "vstack" | "hstack" | "zstack" | "box" | "text" | "button" | "text-field"
+            | "text-area" | "password-field" | "image" | "toggle" | "checkbox" | "slider"
+            | "select" | "date-picker" | "spinner" | "divider",
             InspectorCategory::Motion,
         ) => &["animate", "duration", "delay", "easing", "loop"],
         _ => &[],
@@ -570,7 +695,7 @@ pub fn category_prop_slots_for_node(
     for p in &node.props {
         if matches!(
             p.name.as_str(),
-            "bind" | "on-tap" | "on-submit" | "style" | "animate-on"
+            "bind" | "on-tap" | "on-submit" | "on-change" | "options" | "style" | "animate-on"
         ) {
             continue;
         }
@@ -603,6 +728,16 @@ pub fn node_kind_display_name(kind: &str) -> &'static str {
         "text" => "テキスト",
         "button" => "ボタン",
         "text-field" => "入力欄",
+        "text-area" => "複数行入力",
+        "password-field" => "パスワード入力",
+        "image" => "画像",
+        "toggle" => "トグル",
+        "checkbox" => "チェックボックス",
+        "slider" => "スライダー",
+        "select" => "セレクト",
+        "date-picker" => "日付ピッカー",
+        "spinner" => "ローディング",
+        "divider" => "区切り線",
         "if" => "条件分岐",
         "for" => "リスト",
         _ => "要素",
@@ -619,7 +754,7 @@ pub fn flatten_nodes<'a>(node: &'a RenderNode, out: &mut Vec<&'a RenderNode>) {
 }
 
 pub(super) fn can_remove_prop(kind: &str, prop: &str) -> bool {
-    if matches!(prop, "on-tap" | "on-submit") {
+    if matches!(prop, "on-tap" | "on-submit" | "on-change" | "bind") {
         return false;
     }
     if kind == "text" && prop == "value" {
@@ -628,7 +763,10 @@ pub(super) fn can_remove_prop(kind: &str, prop: &str) -> bool {
     if kind == "button" && prop == "label" {
         return false;
     }
-    if kind == "text-field" && prop == "bind" {
+    if kind == "image" && prop == "src" {
+        return false;
+    }
+    if kind == "select" && prop == "options" {
         return false;
     }
     true
@@ -641,10 +779,22 @@ pub(super) fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "weight" => "ウェイト",
         "size" => "文字サイズ",
         "color" => "文字色",
+        "accent" => "アクセント色",
         "bg" => "背景色",
         "border" => "外枠",
         "border-color" => "外枠の色",
         "icon" => "アイコン",
+        "src" => "画像",
+        "alt" => "代替テキスト",
+        "fit" => "表示方法",
+        "disabled" => "無効",
+        "min" => "最小値",
+        "max" => "最大値",
+        "step" => "刻み幅",
+        "options" => "選択肢",
+        "rows" => "行数",
+        "orientation" => "向き",
+        "thickness" => "太さ",
         "padding" => "パディング",
         "margin" => "マージン",
         "gap" => "要素間隔",
@@ -656,7 +806,10 @@ pub(super) fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "offset-y" => "縦オフセット",
         "clip" => "はみ出しを切り抜く",
         "align" => {
-            if matches!(kind, "text" | "text-field") {
+            if matches!(
+                kind,
+                "text" | "text-field" | "text-area" | "password-field" | "select"
+            ) {
                 "テキスト揃え"
             } else {
                 "整列"
@@ -669,6 +822,7 @@ pub(super) fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "value" => "テキスト",
         "on-tap" => "タップ時の動作",
         "on-submit" => "送信時の動作",
+        "on-change" => "変更時の動作",
         "animate" => "アニメーション",
         "duration" => "時間",
         "delay" => "開始まで",
@@ -711,6 +865,11 @@ pub(super) fn keyword_display_label(keyword: &str) -> &str {
         "wrap" => "折り返す",
         "nowrap" => "折り返さない",
         "ellipsis" => "省略",
+        "cover" => "切り抜き",
+        "contain" => "全体表示",
+        "fill" => "引き伸ばし",
+        "horizontal" => "横",
+        "vertical" => "縦",
         _ => keyword,
     }
 }
@@ -721,6 +880,9 @@ pub(super) fn slider_range(prop_name: &str) -> (f64, f64) {
         "padding" | "margin" | "gap" => (0.0, 64.0),
         "radius" => (0.0, 40.0),
         "border" => (0.0, 24.0),
+        "thickness" => (1.0, 16.0),
+        "rows" => (1.0, 12.0),
+        "step" => (0.1, 50.0),
         "shadow" => (0.0, 100.0),
         "width" | "height" => (0.0, 400.0),
         "duration" => (50.0, 5000.0),
@@ -731,8 +893,10 @@ pub(super) fn slider_range(prop_name: &str) -> (f64, f64) {
 
 pub(super) fn suggested_token_category(prop_name: &str, tokens: &TokensSnapshot) -> Option<TokenCategory> {
     match prop_name {
-        "bg" | "color" | "border-color" if !tokens.colors.is_empty() => Some(TokenCategory::Color),
-        "padding" | "margin" | "gap" | "border" if !tokens.spaces.is_empty() => {
+        "bg" | "color" | "border-color" | "accent" if !tokens.colors.is_empty() => {
+            Some(TokenCategory::Color)
+        }
+        "padding" | "margin" | "gap" | "border" | "thickness" if !tokens.spaces.is_empty() => {
             Some(TokenCategory::Space)
         }
         "radius" if !tokens.radii.is_empty() => Some(TokenCategory::Radius),

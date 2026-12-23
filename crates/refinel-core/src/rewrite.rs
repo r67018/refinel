@@ -4,14 +4,14 @@ use crate::ast::{
 };
 use crate::components::{ResolvedApp, normalize_import_path};
 use crate::document::{
-    ActionSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec, NodeStateSpec, PropValueSpec, RecordSpec,
-    ScreenSpec, StateSpec, StyleSpec, TickSpec,
+    ActionSpec, AssetSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec, NodeStateSpec, PropValueSpec,
+    RecordSpec, ScreenSpec, StateSpec, StyleSpec, TickSpec,
 };
 use crate::printer::{
-    render_action, render_capabilities, render_color_token, render_enum, render_expr,
-    render_function, render_node, render_node_state, render_number_token, render_prop_value,
-    render_record, render_screen, render_state, render_style, render_styles_section, render_tick,
-    render_tokens_section,
+    render_action, render_asset, render_assets_section, render_capabilities, render_color_token,
+    render_enum, render_expr, render_function, render_node, render_node_state, render_number_token,
+    render_prop_value, render_record, render_screen, render_state, render_style,
+    render_styles_section, render_tick, render_tokens_section,
 };
 use crate::sexpr::{SExpr, SExprKind, escape_string, format_number, parse_sexpr};
 use crate::span::Span;
@@ -49,6 +49,11 @@ pub enum RewriteError {
     Parse(#[from] ParseError),
     #[error("node '{0}' not found")]
     NodeNotFound(String),
+    #[error("node '{node_id}' exists in multiple screens ({}); qualify with '<Screen>::{node_id}' or pass screen", screens.join(", "))]
+    AmbiguousNodeId {
+        node_id: String,
+        screens: Vec<String>,
+    },
     #[error("property ':{prop}' not found on node '{node_id}'")]
     PropNotFound { node_id: String, prop: String },
     #[error("token '{0}' not found")]
@@ -82,6 +87,11 @@ pub enum RewriteOp {
         node_id: String,
         prop: String,
         icon_ref: String,
+    },
+    SetNodePropAsset {
+        node_id: String,
+        prop: String,
+        asset_ref: String,
     },
     SetStylePropLiteral {
         style_name: String,
@@ -123,6 +133,12 @@ pub enum RewriteOp {
         state_name: String,
         prop: String,
         icon_ref: String,
+    },
+    SetNodeStatePropAsset {
+        node_id: String,
+        state_name: String,
+        prop: String,
+        asset_ref: String,
     },
     SetNodeStatePropValue {
         node_id: String,
@@ -228,6 +244,13 @@ pub enum RewriteOp {
     RemoveStyle {
         name: String,
     },
+    UpsertAsset {
+        name: String,
+        path: String,
+    },
+    RemoveAsset {
+        name: String,
+    },
     UpsertRecord {
         record: RecordSpec,
     },
@@ -253,11 +276,15 @@ pub enum RewriteOp {
     UpsertState {
         #[serde(default)]
         screen_name: Option<String>,
+        #[serde(default)]
+        shared: bool,
         state: StateSpec,
     },
     RemoveState {
         #[serde(default)]
         screen_name: Option<String>,
+        #[serde(default)]
+        shared: bool,
         name: String,
     },
     UpsertAction {
@@ -314,11 +341,89 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
     apply_rewrite_with_app(source, &app, op)
 }
 
+pub fn parse_scoped_node_id(raw: &str) -> (Option<&str>, &str) {
+    if let Some((screen, id)) = raw.split_once("::")
+        && !screen.is_empty()
+        && !id.is_empty()
+    {
+        (Some(screen), id)
+    } else {
+        (None, raw)
+    }
+}
+
+fn scope_node_id(screen: &str, node_id: &str) -> String {
+    if parse_scoped_node_id(node_id).0.is_some() {
+        node_id.to_string()
+    } else {
+        format!("{screen}::{node_id}")
+    }
+}
+
+impl RewriteOp {
+    /// Qualifies unscoped node IDs in this operation with `<screen>::<node_id>` so edits
+    /// target only the active screen when multiple screens share the same node ID.
+    pub fn with_default_screen(&self, screen: &str) -> Self {
+        let mut cloned = self.clone();
+        match &mut cloned {
+            RewriteOp::SetNodePropLiteral { node_id, .. }
+            | RewriteOp::SetNodePropToken { node_id, .. }
+            | RewriteOp::SetNodePropIcon { node_id, .. }
+            | RewriteOp::SetNodePropAsset { node_id, .. }
+            | RewriteOp::RemoveNodeProp { node_id, .. }
+            | RewriteOp::SetNodeStatePropLiteral { node_id, .. }
+            | RewriteOp::SetNodeStatePropToken { node_id, .. }
+            | RewriteOp::SetNodeStatePropIcon { node_id, .. }
+            | RewriteOp::SetNodeStatePropAsset { node_id, .. }
+            | RewriteOp::SetNodeStatePropValue { node_id, .. }
+            | RewriteOp::RemoveNodeStateProp { node_id, .. }
+            | RewriteOp::SetNodeStateCondition { node_id, .. }
+            | RewriteOp::UpsertNodeState { node_id, .. }
+            | RewriteOp::RemoveNodeState { node_id, .. }
+            | RewriteOp::ToggleStackAxis { node_id }
+            | RewriteOp::SetNodePropValue { node_id, .. }
+            | RewriteOp::ReplaceNodeTree { node_id, .. }
+            | RewriteOp::RemoveNode { node_id } => {
+                *node_id = scope_node_id(screen, node_id);
+            }
+            RewriteOp::MoveNode {
+                node_id,
+                target_parent_id,
+                ..
+            } => {
+                *node_id = scope_node_id(screen, node_id);
+                *target_parent_id = scope_node_id(screen, target_parent_id);
+            }
+            RewriteOp::InsertNode {
+                target_parent_id, ..
+            }
+            | RewriteOp::InsertNodeTree {
+                target_parent_id, ..
+            } => {
+                *target_parent_id = scope_node_id(screen, target_parent_id);
+            }
+            _ => {}
+        }
+        cloned
+    }
+}
+
 pub fn apply_rewrite_with_app(
     source: &str,
     app: &App,
     op: &RewriteOp,
 ) -> Result<String, RewriteError> {
+    apply_rewrite_with_app_in_screen(source, app, op, None)
+}
+
+pub fn apply_rewrite_with_app_in_screen(
+    source: &str,
+    app: &App,
+    op: &RewriteOp,
+    screen: Option<&str>,
+) -> Result<String, RewriteError> {
+    let scoped = screen.map(|s| op.with_default_screen(s));
+    let op = scoped.as_ref().unwrap_or(op);
     if let RewriteOp::MoveNode {
         node_id,
         target_parent_id,
@@ -335,8 +440,7 @@ pub fn apply_rewrite_with_app(
             value,
         } => {
             let prop_name = normalize_prop_name(prop)?;
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             ensure_not_imported_internal(source, node, node_id)?;
             let formatted = value.to_sexpr_string();
 
@@ -379,8 +483,7 @@ pub fn apply_rewrite_with_app(
                 ));
             }
             let normalized_ref = normalize_token_ref(token_ref)?;
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             ensure_not_imported_internal(source, node, node_id)?;
 
             if let Some(entry) = editable_node_prop(node, prop_name) {
@@ -405,8 +508,32 @@ pub fn apply_rewrite_with_app(
                 ));
             }
             let normalized_ref = normalize_icon_ref(icon_ref)?;
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
+            ensure_not_imported_internal(source, node, node_id)?;
+
+            if let Some(entry) = editable_node_prop(node, prop_name) {
+                Ok(replace_span(source, entry.value_span, &normalized_ref))
+            } else {
+                Ok(insert_at(
+                    source,
+                    node.props_insert_offset,
+                    &format!(" :{prop_name} {normalized_ref}"),
+                ))
+            }
+        }
+        RewriteOp::SetNodePropAsset {
+            node_id,
+            prop,
+            asset_ref,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            if prop_name == "id" {
+                return Err(RewriteError::InvalidOp(
+                    ":id cannot reference an asset".to_string(),
+                ));
+            }
+            let normalized_ref = normalize_asset_ref(asset_ref)?;
+            let node = find_node(app, node_id)?;
             ensure_not_imported_internal(source, node, node_id)?;
 
             if let Some(entry) = editable_node_prop(node, prop_name) {
@@ -506,8 +633,7 @@ pub fn apply_rewrite_with_app(
                     "cannot remove mandatory :id property".to_string(),
                 ));
             }
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             ensure_not_imported_internal(source, node, node_id)?;
             let entry = node
                 .prop(prop_name)
@@ -543,8 +669,7 @@ pub fn apply_rewrite_with_app(
                 )));
             }
             let clean_state = normalize_state_override_name(state_name);
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             ensure_not_imported_internal(source, node, node_id)?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
@@ -576,8 +701,7 @@ pub fn apply_rewrite_with_app(
             }
             let clean_state = normalize_state_override_name(state_name);
             let normalized_ref = normalize_token_ref(token_ref)?;
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             ensure_not_imported_internal(source, node, node_id)?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
@@ -608,8 +732,38 @@ pub fn apply_rewrite_with_app(
             }
             let clean_state = normalize_state_override_name(state_name);
             let normalized_ref = normalize_icon_ref(icon_ref)?;
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
+            ensure_not_imported_internal(source, node, node_id)?;
+            let state = node.find_state(clean_state).ok_or_else(|| {
+                RewriteError::InvalidOp(format!(
+                    "state ':{clean_state}' not found on node '{node_id}'"
+                ))
+            })?;
+            if let Some(entry) = state.prop(prop_name) {
+                Ok(replace_span(source, entry.value_span, &normalized_ref))
+            } else {
+                Ok(insert_at(
+                    source,
+                    state.props_insert_offset,
+                    &format!(" :{prop_name} {normalized_ref}"),
+                ))
+            }
+        }
+        RewriteOp::SetNodeStatePropAsset {
+            node_id,
+            state_name,
+            prop,
+            asset_ref,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            if matches!(prop_name, "id" | "bind") {
+                return Err(RewriteError::InvalidOp(format!(
+                    ":{prop_name} cannot be overridden inside a component state"
+                )));
+            }
+            let clean_state = normalize_state_override_name(state_name);
+            let normalized_ref = normalize_asset_ref(asset_ref)?;
+            let node = find_node(app, node_id)?;
             ensure_not_imported_internal(source, node, node_id)?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
@@ -640,8 +794,7 @@ pub fn apply_rewrite_with_app(
             }
             let clean_state = normalize_state_override_name(state_name);
             let formatted = render_prop_value(prop_name, value).map_err(RewriteError::InvalidOp)?;
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             ensure_not_imported_internal(source, node, node_id)?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
@@ -665,8 +818,7 @@ pub fn apply_rewrite_with_app(
         } => {
             let prop_name = normalize_prop_name(prop)?;
             let clean_state = normalize_state_override_name(state_name);
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             ensure_not_imported_internal(source, node, node_id)?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
@@ -688,8 +840,7 @@ pub fn apply_rewrite_with_app(
         } => {
             let clean_state = normalize_state_override_name(state_name);
             let formatted = render_expr(when).map_err(RewriteError::InvalidOp)?;
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             ensure_not_imported_internal(source, node, node_id)?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
@@ -699,8 +850,7 @@ pub fn apply_rewrite_with_app(
             Ok(replace_span(source, state.condition.span(), &formatted))
         }
         RewriteOp::UpsertNodeState { node_id, state } => {
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             ensure_not_imported_internal(source, node, node_id)?;
             if matches!(node.kind, ViewKind::If | ViewKind::For) {
                 return Err(RewriteError::InvalidOp(format!(
@@ -732,8 +882,7 @@ pub fn apply_rewrite_with_app(
             state_name,
         } => {
             let clean_state = normalize_state_override_name(state_name);
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             ensure_not_imported_internal(source, node, node_id)?;
             let existing = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
@@ -811,8 +960,7 @@ pub fn apply_rewrite_with_app(
             Ok(replace_span(source, tok.value_span, &format_number(*value)))
         }
         RewriteOp::ToggleStackAxis { node_id } => {
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             ensure_not_imported_internal(source, node, node_id)?;
             let new_tag = match node.kind {
                 ViewKind::VStack => "hstack",
@@ -929,6 +1077,8 @@ pub fn apply_rewrite_with_app(
         }
         RewriteOp::UpsertStyle { style } => apply_upsert_style(source, app, style),
         RewriteOp::RemoveStyle { name } => apply_remove_style(source, app, name),
+        RewriteOp::UpsertAsset { name, path } => apply_upsert_asset(source, app, name, path),
+        RewriteOp::RemoveAsset { name } => apply_remove_asset(source, app, name),
         RewriteOp::UpsertRecord { record } => apply_upsert_record(source, app, record),
         RewriteOp::RemoveRecord { name } => apply_remove_record(source, app, name),
         RewriteOp::UpsertEnum { enumeration } => apply_upsert_enum(source, app, enumeration),
@@ -940,12 +1090,16 @@ pub fn apply_rewrite_with_app(
         RewriteOp::RemoveFunction { screen_name, name } => {
             apply_remove_function(source, app, screen_name.as_deref(), name)
         }
-        RewriteOp::UpsertState { screen_name, state } => {
-            apply_upsert_state(source, app, screen_name.as_deref(), state)
-        }
-        RewriteOp::RemoveState { screen_name, name } => {
-            apply_remove_state(source, app, screen_name.as_deref(), name)
-        }
+        RewriteOp::UpsertState {
+            screen_name,
+            shared,
+            state,
+        } => apply_upsert_state(source, app, screen_name.as_deref(), *shared, state),
+        RewriteOp::RemoveState {
+            screen_name,
+            shared,
+            name,
+        } => apply_remove_state(source, app, screen_name.as_deref(), *shared, name),
         RewriteOp::UpsertAction {
             screen_name,
             action,
@@ -985,6 +1139,18 @@ pub fn apply_rewrite_to_project(
     component_files: &BTreeMap<String, String>,
     op: &RewriteOp,
 ) -> Result<ProjectRewriteResult, RewriteError> {
+    apply_rewrite_to_project_in_screen(resolved, main_source, component_files, op, None)
+}
+
+pub fn apply_rewrite_to_project_in_screen(
+    resolved: &ResolvedApp,
+    main_source: &str,
+    component_files: &BTreeMap<String, String>,
+    op: &RewriteOp,
+    screen: Option<&str>,
+) -> Result<ProjectRewriteResult, RewriteError> {
+    let scoped = screen.map(|s| op.with_default_screen(s));
+    let op = scoped.as_ref().unwrap_or(op);
     let mut patcher = ProjectPatcher {
         resolved,
         main_len: main_source.len(),
@@ -999,8 +1165,7 @@ pub fn apply_rewrite_to_project(
             value,
         } => {
             let prop_name = normalize_prop_name(prop)?;
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             let formatted = value.to_sexpr_string();
             if prop_name == "id" {
                 if !matches!(value, LiteralValue::Str(_)) {
@@ -1035,8 +1200,7 @@ pub fn apply_rewrite_to_project(
                 ));
             }
             let normalized_ref = normalize_token_ref(token_ref)?;
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             if let Some(entry) = editable_node_prop(node, prop_name) {
                 patcher.replace_span(entry.value_span, &normalized_ref)?;
             } else {
@@ -1058,8 +1222,29 @@ pub fn apply_rewrite_to_project(
                 ));
             }
             let normalized_ref = normalize_icon_ref(icon_ref)?;
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
+            if let Some(entry) = editable_node_prop(node, prop_name) {
+                patcher.replace_span(entry.value_span, &normalized_ref)?;
+            } else {
+                patcher.insert_at(
+                    node.props_insert_offset,
+                    &format!(" :{prop_name} {normalized_ref}"),
+                )?;
+            }
+        }
+        RewriteOp::SetNodePropAsset {
+            node_id,
+            prop,
+            asset_ref,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            if prop_name == "id" {
+                return Err(RewriteError::InvalidOp(
+                    ":id cannot reference an asset".to_string(),
+                ));
+            }
+            let normalized_ref = normalize_asset_ref(asset_ref)?;
+            let node = find_node(app, node_id)?;
             if let Some(entry) = editable_node_prop(node, prop_name) {
                 patcher.replace_span(entry.value_span, &normalized_ref)?;
             } else {
@@ -1075,8 +1260,7 @@ pub fn apply_rewrite_to_project(
             value,
         } => {
             let prop_name = normalize_prop_name(prop)?.to_string();
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+            let node = find_node(app, node_id)?;
             if prop_name == "key" && node.kind == ViewKind::For {
                 let rendered = match value {
                     PropValueSpec::Expr(expr) => render_expr(expr).map_err(invalid_op)?,
@@ -1128,8 +1312,7 @@ pub fn apply_rewrite_to_project(
                     "cannot remove mandatory :id property".to_string(),
                 ));
             }
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             let entry = node
                 .prop(prop_name)
                 .ok_or_else(|| RewriteError::PropNotFound {
@@ -1152,8 +1335,7 @@ pub fn apply_rewrite_to_project(
             patcher.remove_span_cleanly(entry.full_span)?;
         }
         RewriteOp::ToggleStackAxis { node_id } => {
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             let new_tag = match node.kind {
                 ViewKind::VStack => "hstack",
                 ViewKind::HStack => "vstack",
@@ -1189,8 +1371,7 @@ pub fn apply_rewrite_to_project(
                 )));
             }
             let clean_state = normalize_state_override_name(state_name);
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
                     "state ':{clean_state}' not found on node '{node_id}'"
@@ -1220,8 +1401,7 @@ pub fn apply_rewrite_to_project(
             }
             let clean_state = normalize_state_override_name(state_name);
             let normalized_ref = normalize_token_ref(token_ref)?;
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
                     "state ':{clean_state}' not found on node '{node_id}'"
@@ -1250,8 +1430,36 @@ pub fn apply_rewrite_to_project(
             }
             let clean_state = normalize_state_override_name(state_name);
             let normalized_ref = normalize_icon_ref(icon_ref)?;
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
+            let state = node.find_state(clean_state).ok_or_else(|| {
+                RewriteError::InvalidOp(format!(
+                    "state ':{clean_state}' not found on node '{node_id}'"
+                ))
+            })?;
+            if let Some(entry) = state.prop(prop_name) {
+                patcher.replace_span(entry.value_span, &normalized_ref)?;
+            } else {
+                patcher.insert_at(
+                    state.props_insert_offset,
+                    &format!(" :{prop_name} {normalized_ref}"),
+                )?;
+            }
+        }
+        RewriteOp::SetNodeStatePropAsset {
+            node_id,
+            state_name,
+            prop,
+            asset_ref,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            if matches!(prop_name, "id" | "bind") {
+                return Err(RewriteError::InvalidOp(format!(
+                    ":{prop_name} cannot be overridden inside a component state"
+                )));
+            }
+            let clean_state = normalize_state_override_name(state_name);
+            let normalized_ref = normalize_asset_ref(asset_ref)?;
+            let node = find_node(app, node_id)?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
                     "state ':{clean_state}' not found on node '{node_id}'"
@@ -1280,8 +1488,7 @@ pub fn apply_rewrite_to_project(
             }
             let clean_state = normalize_state_override_name(state_name);
             let formatted = render_prop_value(prop_name, value).map_err(RewriteError::InvalidOp)?;
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
                     "state ':{clean_state}' not found on node '{node_id}'"
@@ -1303,8 +1510,7 @@ pub fn apply_rewrite_to_project(
         } => {
             let prop_name = normalize_prop_name(prop)?;
             let clean_state = normalize_state_override_name(state_name);
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
                     "state ':{clean_state}' not found on node '{node_id}'"
@@ -1325,8 +1531,7 @@ pub fn apply_rewrite_to_project(
         } => {
             let clean_state = normalize_state_override_name(state_name);
             let formatted = render_expr(when).map_err(RewriteError::InvalidOp)?;
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             let state = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
                     "state ':{clean_state}' not found on node '{node_id}'"
@@ -1335,8 +1540,7 @@ pub fn apply_rewrite_to_project(
             patcher.replace_span(state.condition.span(), &formatted)?;
         }
         RewriteOp::UpsertNodeState { node_id, state } => {
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             if matches!(node.kind, ViewKind::If | ViewKind::For) {
                 return Err(RewriteError::InvalidOp(format!(
                     "'{}' node cannot define component state overrides",
@@ -1365,8 +1569,7 @@ pub fn apply_rewrite_to_project(
             state_name,
         } => {
             let clean_state = normalize_state_override_name(state_name);
-            let node = find_node(app, node_id)
-                .ok_or_else(|| RewriteError::NodeNotFound(node_id.clone()))?;
+            let node = find_node(app, node_id)?;
             let existing = node.find_state(clean_state).ok_or_else(|| {
                 RewriteError::InvalidOp(format!(
                     "state ':{clean_state}' not found on node '{node_id}'"
@@ -1393,8 +1596,7 @@ fn guard_structural_imported(
 ) -> Result<(), RewriteError> {
     let main_len = main_source.len();
     let check_node = |node_id: &str| -> Result<(), RewriteError> {
-        let node = find_node(&resolved.app, node_id)
-            .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+        let node = find_node(&resolved.app, node_id)?;
         if node.span.end > main_len || node.props_insert_offset > main_len {
             return Err(component_locked_error(node, node_id));
         }
@@ -1573,21 +1775,56 @@ fn template_node_id(node_id: &str) -> Option<&str> {
     }
 }
 
-fn find_node_location<'a>(app: &'a App, node_id: &str) -> Option<NodeLocation<'a>> {
+fn find_node_location<'a>(app: &'a App, node_id: &str) -> Result<NodeLocation<'a>, RewriteError> {
+    let (explicit_screen, bare_id) = parse_scoped_node_id(node_id);
+
+    if let Some(screen_name) = explicit_screen {
+        let Some((screen_idx, screen)) = app
+            .screens
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.name == screen_name)
+        else {
+            return Err(RewriteError::ScreenNotFound(screen_name.to_string()));
+        };
+        if let Some(loc) = find_node_location_in_tree(screen_idx, None, 0, &screen.view, bare_id) {
+            return Ok(loc);
+        }
+        if let Some(prefix) = template_node_id(bare_id)
+            && let Some(loc) = find_node_location_in_tree(screen_idx, None, 0, &screen.view, prefix)
+        {
+            return Ok(loc);
+        }
+        return Err(RewriteError::NodeNotFound(node_id.to_string()));
+    }
+
+    let mut matches: Vec<NodeLocation<'a>> = Vec::new();
     for (screen_idx, screen) in app.screens.iter().enumerate() {
-        if let Some(loc) = find_node_location_in_tree(screen_idx, None, 0, &screen.view, node_id) {
-            return Some(loc);
+        if let Some(loc) = find_node_location_in_tree(screen_idx, None, 0, &screen.view, bare_id) {
+            matches.push(loc);
         }
     }
-    if let Some(prefix) = template_node_id(node_id) {
+    if matches.is_empty()
+        && let Some(prefix) = template_node_id(bare_id)
+    {
         for (screen_idx, screen) in app.screens.iter().enumerate() {
             if let Some(loc) = find_node_location_in_tree(screen_idx, None, 0, &screen.view, prefix)
             {
-                return Some(loc);
+                matches.push(loc);
             }
         }
     }
-    None
+    match matches.len() {
+        0 => Err(RewriteError::NodeNotFound(node_id.to_string())),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => Err(RewriteError::AmbiguousNodeId {
+            node_id: bare_id.to_string(),
+            screens: matches
+                .iter()
+                .map(|loc| app.screens[loc.screen_idx].name.clone())
+                .collect(),
+        }),
+    }
 }
 
 fn find_node_location_in_tree<'a>(
@@ -1648,16 +1885,34 @@ fn check_for_loop_boundary(
     Ok(())
 }
 
+fn find_screen_sexpr<'a>(root: &'a SExpr, screen_name: &str) -> Option<&'a SExpr> {
+    let items = root.as_list()?;
+    for item in items.iter().skip(2) {
+        if let Some(sub) = item.as_list()
+            && sub.first().and_then(SExpr::as_symbol) == Some("screen")
+            && sub.get(1).and_then(SExpr::as_symbol) == Some(screen_name)
+        {
+            return Some(item);
+        }
+    }
+    None
+}
+
 fn find_sexpr_for_info(root: &SExpr, node_id: &str) -> Option<SExprForInfo> {
+    let (explicit_screen, bare_id) = parse_scoped_node_id(node_id);
+    let search_root = match explicit_screen {
+        Some(screen_name) => find_screen_sexpr(root, screen_name)?,
+        None => root,
+    };
     let mut stack = Vec::new();
     let mut info = None;
-    scan_sexpr_for_ancestors(root, &mut stack, node_id, &mut info);
+    scan_sexpr_for_ancestors(search_root, &mut stack, bare_id, &mut info);
     if info.is_some() {
         return info;
     }
-    if let Some(prefix) = template_node_id(node_id) {
+    if let Some(prefix) = template_node_id(bare_id) {
         let mut stack = Vec::new();
-        scan_sexpr_for_ancestors(root, &mut stack, prefix, &mut info);
+        scan_sexpr_for_ancestors(search_root, &mut stack, prefix, &mut info);
     }
     info
 }
@@ -1731,8 +1986,7 @@ fn apply_insert_node(
             "new_sexpr cannot be empty".to_string(),
         ));
     }
-    let dst_loc = find_node_location(app, target_parent_id)
-        .ok_or_else(|| RewriteError::NodeNotFound(target_parent_id.to_string()))?;
+    let dst_loc = find_node_location(app, target_parent_id)?;
     let parent = dst_loc.node;
     ensure_children_editable(parent, target_parent_id)?;
     if !matches!(
@@ -1786,10 +2040,8 @@ fn apply_move_node(
     target_parent_id: &str,
     index: usize,
 ) -> Result<String, RewriteError> {
-    let src_loc = find_node_location(app, node_id)
-        .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
-    let dst_loc = find_node_location(app, target_parent_id)
-        .ok_or_else(|| RewriteError::NodeNotFound(target_parent_id.to_string()))?;
+    let src_loc = find_node_location(app, node_id)?;
+    let dst_loc = find_node_location(app, target_parent_id)?;
 
     if src_loc.screen_idx != dst_loc.screen_idx {
         return Err(RewriteError::InvalidMove(
@@ -2074,21 +2326,8 @@ fn ensure_not_imported_internal(
     Ok(())
 }
 
-fn find_node<'a>(app: &'a App, node_id: &str) -> Option<&'a ViewNode> {
-    if let Some(found) = app
-        .screens
-        .iter()
-        .find_map(|screen| screen.view.find_by_id(node_id))
-    {
-        return Some(found);
-    }
-    if let Some(prefix) = template_node_id(node_id) {
-        return app
-            .screens
-            .iter()
-            .find_map(|screen| screen.view.find_by_id(prefix));
-    }
-    None
+fn find_node<'a>(app: &'a App, node_id: &str) -> Result<&'a ViewNode, RewriteError> {
+    find_node_location(app, node_id).map(|loc| loc.node)
 }
 
 fn normalize_prop_name(raw: &str) -> Result<&str, RewriteError> {
@@ -2154,6 +2393,30 @@ fn normalize_icon_ref(raw: &str) -> Result<String, RewriteError> {
             "icon_ref cannot be empty".to_string(),
         ))
     }
+}
+
+fn normalize_asset_ref(raw: &str) -> Result<String, RewriteError> {
+    let trimmed = raw.trim();
+    let without_colon = trimmed.trim_start_matches(':');
+    if let Some((prefix, name)) = without_colon.split_once('/') {
+        if prefix != "asset" || name.is_empty() {
+            return Err(RewriteError::InvalidOp(format!(
+                "asset_ref '{raw}' must have form :asset/<name>"
+            )));
+        }
+        Ok(format!(":asset/{name}"))
+    } else if !without_colon.is_empty() {
+        Ok(format!(":asset/{without_colon}"))
+    } else {
+        Err(RewriteError::InvalidOp(
+            "asset_ref cannot be empty".to_string(),
+        ))
+    }
+}
+
+fn normalize_asset_name(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_start_matches(':');
+    trimmed.strip_prefix("asset/").unwrap_or(trimmed)
 }
 
 fn is_full_app_sexpr(trimmed: &str) -> bool {
@@ -2311,7 +2574,7 @@ fn apply_set_node_prop_value(
 ) -> Result<String, RewriteError> {
     let prop_name = normalize_prop_name(prop)?.to_string();
     let node =
-        find_node(app, node_id).ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+        find_node(app, node_id)?;
     ensure_not_imported_internal(source, node, node_id)?;
 
     if prop_name == "key" && node.kind == ViewKind::For {
@@ -2371,8 +2634,7 @@ fn apply_replace_node_tree(
     node_id: &str,
     node: &NodeSpec,
 ) -> Result<String, RewriteError> {
-    let location = find_node_location(app, node_id)
-        .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+    let location = find_node_location(app, node_id)?;
     ensure_structure_editable(location.node, node_id)?;
     let rendered = render_node(node, 0).map_err(invalid_op)?;
     let base = continuation_indent_for_span(source, location.node.span);
@@ -2381,8 +2643,7 @@ fn apply_replace_node_tree(
 }
 
 fn apply_remove_node(source: &str, app: &App, node_id: &str) -> Result<String, RewriteError> {
-    let location = find_node_location(app, node_id)
-        .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+    let location = find_node_location(app, node_id)?;
     ensure_structure_editable(location.node, node_id)?;
     let Some(parent) = location.parent else {
         return Err(RewriteError::InvalidMove(
@@ -2572,6 +2833,47 @@ fn apply_remove_style(source: &str, app: &App, name: &str) -> Result<String, Rew
     Ok(remove_prop_span_cleanly(source, style.span))
 }
 
+fn apply_upsert_asset(
+    source: &str,
+    app: &App,
+    name: &str,
+    path: &str,
+) -> Result<String, RewriteError> {
+    let clean = normalize_asset_name(name).to_string();
+    let spec = AssetSpec {
+        name: clean.clone(),
+        path: path.to_string(),
+    };
+    let rendered = render_asset(&spec).map_err(invalid_op)?;
+    if let Some(existing) = app.assets.iter().find(|item| item.name == clean) {
+        return Ok(replace_existing_form(source, existing.span, &rendered));
+    }
+    let root = parse_root(source)?;
+    if let Some(section_span) = find_root_section_span(&root, "assets") {
+        let spans: Vec<Span> = app.assets.iter().map(|asset| asset.span).collect();
+        let indent = child_indent_for(source, section_span, &spans);
+        let close = section_span
+            .end
+            .checked_sub(1)
+            .ok_or_else(|| invalid_op("invalid assets section span"))?;
+        return Ok(insert_form_into_container(
+            source, close, &indent, &rendered,
+        ));
+    }
+    let section = render_assets_section(std::slice::from_ref(&spec)).map_err(invalid_op)?;
+    append_app_form(source, app, &section)
+}
+
+fn apply_remove_asset(source: &str, app: &App, name: &str) -> Result<String, RewriteError> {
+    let clean = normalize_asset_name(name);
+    let asset = app
+        .assets
+        .iter()
+        .find(|asset| asset.name == clean)
+        .ok_or_else(|| RewriteError::TokenNotFound(format!(":asset/{clean}")))?;
+    Ok(remove_prop_span_cleanly(source, asset.span))
+}
+
 fn apply_upsert_record(
     source: &str,
     app: &App,
@@ -2694,9 +2996,16 @@ fn apply_upsert_state(
     source: &str,
     app: &App,
     screen_name: Option<&str>,
+    shared: bool,
     state: &StateSpec,
 ) -> Result<String, RewriteError> {
     let rendered = render_state(state).map_err(invalid_op)?;
+    if shared {
+        if let Some(existing) = app.states.iter().find(|item| item.name == state.name) {
+            return Ok(replace_existing_form(source, existing.span, &rendered));
+        }
+        return append_app_form(source, app, &rendered);
+    }
     let screen = find_screen(app, screen_name)?;
     if let Some(existing) = screen.states.iter().find(|item| item.name == state.name) {
         return Ok(replace_existing_form(source, existing.span, &rendered));
@@ -2708,8 +3017,17 @@ fn apply_remove_state(
     source: &str,
     app: &App,
     screen_name: Option<&str>,
+    shared: bool,
     name: &str,
 ) -> Result<String, RewriteError> {
+    if shared {
+        let existing = app
+            .states
+            .iter()
+            .find(|item| item.name == name)
+            .ok_or_else(|| invalid_op(format!("shared state '{name}' not found")))?;
+        return Ok(remove_prop_span_cleanly(source, existing.span));
+    }
     let screen = find_screen(app, screen_name)?;
     let existing = screen
         .states

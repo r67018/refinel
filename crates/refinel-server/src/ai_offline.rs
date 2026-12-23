@@ -1235,12 +1235,6 @@ fn detect_target_name(lower: &str) -> Option<&'static str> {
         || contains_ascii_word(lower, "kotlin")
     {
         Some("compose")
-    } else if lower.contains("winui") || contains_ascii_word(lower, "windows") {
-        Some("winui3")
-    } else if lower.contains("gtk") || contains_ascii_word(lower, "linux") {
-        Some("gtk4")
-    } else if contains_ascii_word(lower, "web") || contains_ascii_word(lower, "html") {
-        Some("web")
     } else {
         None
     }

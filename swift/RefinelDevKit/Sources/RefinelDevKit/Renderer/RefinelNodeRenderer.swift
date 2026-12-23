@@ -70,19 +70,7 @@ private func subtreeHasPercentSize(_ node: RenderNode) -> Bool {
     return node.children.contains(where: subtreeHasPercentSize)
 }
 
-public enum RefinelCanvasCoordinateSpace {
-    public static let name = "refinel-canvas"
-}
-
-public struct RefinelNodeFramePreferenceKey: PreferenceKey {
-    public static let defaultValue: [String: CGRect] = [:]
-
-    public static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
-    }
-}
-
-/// Typography descriptor and SwiftUI `Font` resolver shared between renderer, inspector, and tests.
+/// Typography descriptor and SwiftUI `Font` resolver shared between renderer and tests.
 public enum RefinelFontDescriptor: Equatable, Sendable {
     case system(design: String, size: CGFloat, weight: String)
     case custom(name: String, size: CGFloat, weight: String)
@@ -318,12 +306,11 @@ public enum RefinelIcons {
 }
 
 /// Recursively renders a Refinel `RenderNode` tree with visual parity to compiled SwiftUI,
-/// merging 60fps in-memory preview overrides and supporting Run, Edit, and Comparison modes.
+/// merging 60fps remote preview overrides from GPUI Studio.
 public struct RefinelNodeRenderer: View {
     public let node: RenderNode
     public let client: RefinelDevClient
     public let isRoot: Bool
-    public let allowEditing: Bool
     public let applyPreviewOverrides: Bool
     public let onInvokeAction: ((String, [RuntimeValue]) -> Void)?
     public let onSetState: ((String, RuntimeValue) -> Void)?
@@ -334,7 +321,6 @@ public struct RefinelNodeRenderer: View {
         node: RenderNode,
         client: RefinelDevClient,
         isRoot: Bool = false,
-        allowEditing: Bool = true,
         applyPreviewOverrides: Bool = true,
         onInvokeAction: ((String, [RuntimeValue]) -> Void)? = nil,
         onSetState: ((String, RuntimeValue) -> Void)? = nil
@@ -342,11 +328,6 @@ public struct RefinelNodeRenderer: View {
         self.node = node
         self.client = client
         self.isRoot = isRoot
-        #if os(iOS)
-        self.allowEditing = false
-        #else
-        self.allowEditing = allowEditing
-        #endif
         self.applyPreviewOverrides = applyPreviewOverrides
         self.onInvokeAction = onInvokeAction
         self.onSetState = onSetState
@@ -357,22 +338,6 @@ public struct RefinelNodeRenderer: View {
         return environmentColorScheme
         #else
         return client.colorSchemeOverride.preferredColorScheme ?? environmentColorScheme
-        #endif
-    }
-
-    private var isEditModeActive: Bool {
-        #if os(iOS)
-        return false
-        #else
-        return allowEditing && client.isEditMode
-        #endif
-    }
-
-    private var isSelected: Bool {
-        #if os(iOS)
-        return false
-        #else
-        return isEditModeActive && client.selectedNodeID == node.id
         #endif
     }
 
@@ -393,31 +358,12 @@ public struct RefinelNodeRenderer: View {
                 childRenderer(for: child, isRoot: false)
             }
         } else {
-            #if os(iOS)
             renderedBody(props: resolvedProps).modifier(
                 RefinelNodeMotion(
                     props: resolvedProps,
                     replayToken: client.animationReplayToken(for: node)
                 )
             )
-            #else
-            renderedBody(props: resolvedProps).modifier(
-                RefinelNodeMotion(
-                    props: resolvedProps,
-                    replayToken: client.animationReplayToken(for: node)
-                )
-            )
-                .background {
-                    if allowEditing {
-                        GeometryReader { proxy in
-                            Color.clear.preference(
-                                key: RefinelNodeFramePreferenceKey.self,
-                                value: [node.id: proxy.frame(in: .named(RefinelCanvasCoordinateSpace.name))]
-                            )
-                        }
-                    }
-                }
-            #endif
         }
     }
 
@@ -535,15 +481,6 @@ public struct RefinelNodeRenderer: View {
                 shadow: shadowVal,
                 isRoot: isRoot
             )
-            .refinelEditSelection(
-                nodeID: node.id,
-                cornerRadius: radiusVal ?? 6,
-                isEditMode: isEditModeActive,
-                isSelected: isSelected,
-                isRoot: isRoot,
-                interceptTapWithGesture: true,
-                onSelect: { client.selectNode(node.id) }
-            )
             .id(node.id)
 
         case "button":
@@ -572,12 +509,6 @@ public struct RefinelNodeRenderer: View {
             let action = actionValue(props["on-tap"])
 
             Button {
-                #if !os(iOS)
-                if isEditModeActive {
-                    client.selectNode(node.id)
-                    return
-                }
-                #endif
                 if let action {
                     triggerAction(action.name, args: action.args)
                 }
@@ -644,7 +575,6 @@ public struct RefinelNodeRenderer: View {
                 : nil
 
             RefinelTextFieldView(
-                nodeID: node.id,
                 placeholder: placeholder,
                 stateName: bound?.stateName,
                 externalValue: bound?.value ?? "",
@@ -663,15 +593,264 @@ public struct RefinelNodeRenderer: View {
                 borderColor: borderColor,
                 shadow: shadowVal,
                 isRoot: isRoot,
-                isEditMode: isEditModeActive,
-                isSelected: isSelected,
-                onSelect: { client.selectNode(node.id) },
                 onSetState: { name, value in
                     triggerSetState(name: name, value: value)
                 },
                 onSubmit: submitHandler
             )
             .id(node.id)
+
+        case "image":
+            let srcStr: String = {
+                switch props["src"] {
+                case .asset(_, let path): return path
+                case .string(let s): return s
+                default: return ""
+                }
+            }()
+            let widthVal = numberValue(props["width"]) ?? 200
+            let heightVal = numberValue(props["height"]) ?? 140
+            let radiusVal = numberValue(props["radius"]) ?? 0
+            let fitKw = keywordValue(props["fit"]) ?? "cover"
+            let imageURL: URL? = {
+                if srcStr.hasPrefix("http://") || srcStr.hasPrefix("https://") {
+                    return URL(string: srcStr)
+                }
+                let base = client.wsURL.absoluteString
+                    .replacingOccurrences(of: "ws://", with: "http://")
+                    .replacingOccurrences(of: "wss://", with: "https://")
+                    .replacingOccurrences(of: "/ws", with: "")
+                return URL(string: "\(base)/assets/\(srcStr)")
+            }()
+            AsyncImage(url: imageURL) { phase in
+                if let img = phase.image {
+                    switch fitKw {
+                    case "contain":
+                        img.resizable().scaledToFit()
+                    case "fill":
+                        img.resizable()
+                    default:
+                        img.resizable().scaledToFill()
+                    }
+                } else {
+                    ZStack {
+                        Color.secondary.opacity(0.12)
+                        Image(systemName: "photo")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(width: widthVal, height: heightVal)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: radiusVal, style: .continuous))
+            .id(node.id)
+
+        case "toggle":
+            let label = stringValue(props["label"]) ?? ""
+            let bound = stateBindValue(props["bind"])
+            let checked = bound?.value == "true"
+            let accent = colorValue(props["accent"]) ?? .accentColor
+            let changeAction = actionValue(props["on-change"])
+            Toggle(label, isOn: Binding(
+                get: { checked },
+                set: { next in
+                    if let name = bound?.stateName {
+                        triggerSetState(name: name, value: .bool(next))
+                    }
+                    if let action = changeAction {
+                        triggerAction(action.name, args: action.args)
+                    }
+                }
+            ))
+            .tint(accent)
+            .id(node.id)
+
+        case "checkbox":
+            let label = stringValue(props["label"]) ?? ""
+            let bound = stateBindValue(props["bind"])
+            let checked = bound?.value == "true"
+            let accent = colorValue(props["accent"]) ?? .accentColor
+            let fg = colorValue(props["color"]) ?? .primary
+            let changeAction = actionValue(props["on-change"])
+            Button {
+                if let name = bound?.stateName {
+                    triggerSetState(name: name, value: .bool(!checked))
+                }
+                if let action = changeAction {
+                    triggerAction(action.name, args: action.args)
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: checked ? "checkmark.square.fill" : "square")
+                        .foregroundStyle(checked ? accent : .secondary)
+                    if !label.isEmpty {
+                        Text(label).foregroundStyle(fg)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .id(node.id)
+
+        case "slider":
+            let bound = stateBindValue(props["bind"])
+            let minVal = Double(numberValue(props["min"]) ?? 0)
+            let maxVal = Double(numberValue(props["max"]) ?? 100)
+            let curVal = Double(bound?.value ?? "") ?? minVal
+            let accent = colorValue(props["accent"]) ?? .accentColor
+            let changeAction = actionValue(props["on-change"])
+            let isInt: Bool = {
+                guard let name = bound?.stateName,
+                      case .int = client.snapshot?.state[name] else { return false }
+                return true
+            }()
+            Slider(
+                value: Binding(
+                    get: { curVal },
+                    set: { next in
+                        if let name = bound?.stateName {
+                            triggerSetState(
+                                name: name,
+                                value: isInt ? .int(Int64(next.rounded())) : .float(next)
+                            )
+                        }
+                        if let action = changeAction {
+                            triggerAction(action.name, args: action.args)
+                        }
+                    }
+                ),
+                in: minVal...max(minVal + 0.001, maxVal)
+            )
+            .tint(accent)
+            .id(node.id)
+
+        case "select":
+            let bound = stateBindValue(props["bind"])
+            let options: [String] = {
+                if case .stringList(let list) = props["options"] { return list }
+                return []
+            }()
+            let changeAction = actionValue(props["on-change"])
+            Picker("", selection: Binding(
+                get: { bound?.value ?? "" },
+                set: { next in
+                    if let name = bound?.stateName {
+                        triggerSetState(name: name, value: .string(next))
+                    }
+                    if let action = changeAction {
+                        triggerAction(action.name, args: action.args)
+                    }
+                }
+            )) {
+                ForEach(options, id: \.self) { opt in
+                    Text(opt).tag(opt)
+                }
+            }
+            .pickerStyle(.menu)
+            .id(node.id)
+
+        case "date-picker":
+            let bound = stateBindValue(props["bind"])
+            let changeAction = actionValue(props["on-change"])
+            DatePicker(
+                "",
+                selection: Binding(
+                    get: {
+                        let fmt = DateFormatter()
+                        fmt.dateFormat = "yyyy-MM-dd"
+                        return fmt.date(from: bound?.value ?? "") ?? Date()
+                    },
+                    set: { next in
+                        let fmt = DateFormatter()
+                        fmt.dateFormat = "yyyy-MM-dd"
+                        if let name = bound?.stateName {
+                            triggerSetState(name: name, value: .string(fmt.string(from: next)))
+                        }
+                        if let action = changeAction {
+                            triggerAction(action.name, args: action.args)
+                        }
+                    }
+                ),
+                displayedComponents: .date
+            )
+            .labelsHidden()
+            .id(node.id)
+
+        case "text-area":
+            let bound = stateBindValue(props["bind"])
+            let placeholder = stringValue(props["placeholder"]) ?? ""
+            let rows = Double(numberValue(props["rows"]) ?? 4)
+            let bg = colorValue(props["bg"]) ?? Color.secondary.opacity(0.08)
+            let radiusVal = numberValue(props["radius"]) ?? 8
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: Binding(
+                    get: { bound?.value ?? "" },
+                    set: { next in
+                        if let name = bound?.stateName {
+                            triggerSetState(name: name, value: .string(next))
+                        }
+                    }
+                ))
+                .scrollContentBackground(.hidden)
+                .frame(minHeight: max(60, rows * 22))
+                if (bound?.value ?? "").isEmpty && !placeholder.isEmpty {
+                    Text(placeholder)
+                        .foregroundStyle(.secondary.opacity(0.6))
+                        .padding(.top, 8)
+                        .padding(.leading, 5)
+                        .allowsHitTesting(false)
+                }
+            }
+            .padding(8)
+            .background(bg)
+            .clipShape(RoundedRectangle(cornerRadius: radiusVal, style: .continuous))
+            .id(node.id)
+
+        case "password-field":
+            let bound = stateBindValue(props["bind"])
+            let placeholder = stringValue(props["placeholder"]) ?? ""
+            let bg = colorValue(props["bg"]) ?? Color.secondary.opacity(0.08)
+            let radiusVal = numberValue(props["radius"]) ?? 8
+            let submitAction = actionValue(props["on-submit"])
+            SecureField(placeholder, text: Binding(
+                get: { bound?.value ?? "" },
+                set: { next in
+                    if let name = bound?.stateName {
+                        triggerSetState(name: name, value: .string(next))
+                    }
+                }
+            ))
+            .textFieldStyle(.plain)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(bg)
+            .clipShape(RoundedRectangle(cornerRadius: radiusVal, style: .continuous))
+            .onSubmit {
+                if let action = submitAction {
+                    triggerAction(action.name, args: action.args)
+                }
+            }
+            .id(node.id)
+
+        case "spinner":
+            let size = numberValue(props["size"]) ?? 24
+            let tint = colorValue(props["color"]) ?? .accentColor
+            ProgressView()
+                .progressViewStyle(.circular)
+                .tint(tint)
+                .frame(width: size, height: size)
+                .id(node.id)
+
+        case "divider":
+            let vertical = keywordValue(props["orientation"]) == "vertical"
+            let thickness = numberValue(props["thickness"]) ?? 1
+            let color = colorValue(props["color"]) ?? Color.secondary.opacity(0.25)
+            Rectangle()
+                .fill(color)
+                .frame(
+                    width: vertical ? thickness : nil,
+                    height: vertical ? nil : thickness
+                )
+                .id(node.id)
 
         case "if":
             Group {
@@ -699,7 +878,6 @@ public struct RefinelNodeRenderer: View {
             node: child,
             client: client,
             isRoot: isRoot,
-            allowEditing: allowEditing,
             applyPreviewOverrides: applyPreviewOverrides,
             onInvokeAction: onInvokeAction,
             onSetState: onSetState
@@ -809,15 +987,6 @@ public struct RefinelNodeRenderer: View {
         }
 
         spaced
-            .refinelEditSelection(
-                nodeID: node.id,
-                cornerRadius: radiusVal,
-                isEditMode: isEditModeActive,
-                isSelected: isSelected,
-                isRoot: isRoot,
-                interceptTapWithGesture: true,
-                onSelect: { client.selectNode(node.id) }
-            )
             .id(node.id)
     }
 
@@ -990,15 +1159,6 @@ public struct RefinelNodeRenderer: View {
         }
         bordered
             .padding(margin ?? 0)
-            .refinelEditSelection(
-                nodeID: node.id,
-                cornerRadius: radius,
-                isEditMode: isEditModeActive,
-                isSelected: isSelected,
-                isRoot: false,
-                interceptTapWithGesture: false,
-                onSelect: {}
-            )
     }
 
     // MARK: - Prop Value Converters
@@ -1012,6 +1172,8 @@ public struct RefinelNodeRenderer: View {
         case .keyword(let k): return k
         case .stateBind(_, let v): return v
         case .icon(let name): return name
+        case .asset(_, let path): return path
+        case .stringList(let values): return values.joined(separator: ", ")
         case .percent, .color, .action: return nil
         }
     }
@@ -1117,7 +1279,6 @@ public struct RefinelNodeRenderer: View {
 // MARK: - Live TextField View
 
 private struct RefinelTextFieldView: View {
-    let nodeID: String
     let placeholder: String
     let stateName: String?
     let externalValue: String
@@ -1136,18 +1297,13 @@ private struct RefinelTextFieldView: View {
     let borderColor: Color?
     let shadow: CGFloat?
     let isRoot: Bool
-    let isEditMode: Bool
-    let isSelected: Bool
-    let onSelect: () -> Void
     let onSetState: (String, RuntimeValue) -> Void
     let onSubmit: (() -> Void)?
 
     @State private var localText: String
     @State private var pendingEchoValues: [String] = []
-    @FocusState private var isFocused: Bool
 
     init(
-        nodeID: String,
         placeholder: String,
         stateName: String?,
         externalValue: String,
@@ -1166,13 +1322,9 @@ private struct RefinelTextFieldView: View {
         borderColor: Color?,
         shadow: CGFloat?,
         isRoot: Bool,
-        isEditMode: Bool,
-        isSelected: Bool,
-        onSelect: @escaping () -> Void,
         onSetState: @escaping (String, RuntimeValue) -> Void,
         onSubmit: (() -> Void)?
     ) {
-        self.nodeID = nodeID
         self.placeholder = placeholder
         self.stateName = stateName
         self.externalValue = externalValue
@@ -1191,9 +1343,6 @@ private struct RefinelTextFieldView: View {
         self.borderColor = borderColor
         self.shadow = shadow
         self.isRoot = isRoot
-        self.isEditMode = isEditMode
-        self.isSelected = isSelected
-        self.onSelect = onSelect
         self.onSetState = onSetState
         self.onSubmit = onSubmit
         _localText = State(initialValue: externalValue)
@@ -1215,32 +1364,23 @@ private struct RefinelTextFieldView: View {
             }
         )
 
-        let baseField = Group {
+        let effectiveField = Group {
             if let align {
                 TextField(placeholder, text: binding)
                     .textFieldStyle(.plain)
                     .font(font)
                     .foregroundStyle(fgColor ?? Color.primary)
                     .multilineTextAlignment(align)
-                    .focused($isFocused)
             } else {
                 TextField(placeholder, text: binding)
                     .textFieldStyle(.plain)
                     .font(font)
                     .foregroundStyle(fgColor ?? Color.primary)
-                    .focused($isFocused)
             }
         }
         .onSubmit {
-            if !isEditMode {
-                onSubmit?()
-            }
+            onSubmit?()
         }
-        #if !os(iOS)
-        let effectiveField = baseField.allowsHitTesting(!isEditMode)
-        #else
-        let effectiveField = baseField
-        #endif
 
         let padded = Group {
             if let padding {
@@ -1292,26 +1432,6 @@ private struct RefinelTextFieldView: View {
         }
 
         spaced
-            #if !os(iOS)
-            .overlay {
-                if isEditMode {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            onSelect()
-                        }
-                }
-            }
-            #endif
-            .refinelEditSelection(
-                nodeID: nodeID,
-                cornerRadius: radius ?? 6,
-                isEditMode: isEditMode,
-                isSelected: isSelected,
-                isRoot: isRoot,
-                interceptTapWithGesture: false,
-                onSelect: onSelect
-            )
             .onChange(of: externalValue) { _, incoming in
                 if let echoIndex = pendingEchoValues.firstIndex(of: incoming) {
                     pendingEchoValues.removeSubrange(0...echoIndex)
@@ -1326,13 +1446,6 @@ private struct RefinelTextFieldView: View {
                 pendingEchoValues.removeAll()
                 localText = externalValue
             }
-            #if !os(iOS)
-            .onChange(of: isEditMode) { _, editing in
-                if editing {
-                    isFocused = false
-                }
-            }
-            #endif
     }
 }
 
@@ -1349,133 +1462,6 @@ private extension View {
         }
     }
 }
-
-// MARK: - Dashed Edit Selection Outline
-
-private extension View {
-    @ViewBuilder
-    func refinelEditSelection(
-        nodeID: String,
-        cornerRadius: CGFloat,
-        isEditMode: Bool,
-        isSelected: Bool,
-        isRoot: Bool,
-        interceptTapWithGesture: Bool,
-        onSelect: @escaping () -> Void
-    ) -> some View {
-        #if os(iOS)
-        self
-        #else
-        self.modifier(EditSelectionModifier(
-            nodeID: nodeID,
-            cornerRadius: cornerRadius,
-            isEditMode: isEditMode,
-            isSelected: isSelected,
-            isRoot: isRoot,
-            interceptTapWithGesture: interceptTapWithGesture,
-            onSelect: onSelect
-        ))
-        #endif
-    }
-}
-
-#if !os(iOS)
-private struct EditSelectionModifier: ViewModifier {
-    let nodeID: String
-    let cornerRadius: CGFloat
-    let isEditMode: Bool
-    let isSelected: Bool
-    let isRoot: Bool
-    let interceptTapWithGesture: Bool
-    let onSelect: () -> Void
-
-    @State private var isHovered: Bool = false
-
-    private var showSelectionOutline: Bool {
-        isEditMode && isSelected
-    }
-
-    private var showHoverOutline: Bool {
-        isEditMode && !isSelected && isHovered && !isRoot
-    }
-
-    private var outlinePadding: CGFloat {
-        isRoot ? 4 : -3.5
-    }
-
-    private var outlineCornerRadius: CGFloat {
-        if isRoot {
-            return cornerRadius > 0.5 ? max(cornerRadius - 4, 6) : 8
-        }
-        return cornerRadius > 0.5 ? cornerRadius + 3.5 : 6
-    }
-
-    func body(content: Content) -> some View {
-        let decorated = content
-            .overlay {
-                if showSelectionOutline || showHoverOutline {
-                    RoundedRectangle(cornerRadius: outlineCornerRadius, style: .continuous)
-                        .stroke(
-                            showSelectionOutline
-                                ? Color.accentColor
-                                : Color.accentColor.opacity(0.48),
-                            style: StrokeStyle(
-                                lineWidth: showSelectionOutline ? 1.5 : 1.25,
-                                lineCap: .round,
-                                dash: showSelectionOutline ? [5.5, 4.0] : [5.0, 4.0]
-                            )
-                        )
-                        .padding(outlinePadding)
-                        .allowsHitTesting(false)
-                }
-            }
-            .animation(RefinelMotion.selectionSnappy, value: showSelectionOutline)
-            .animation(RefinelMotion.selectionSnappy, value: showHoverOutline)
-            .overlay(alignment: .topLeading) {
-                ZStack(alignment: .topLeading) {
-                    if showSelectionOutline {
-                        Text(nodeID)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .lineLimit(1)
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.accentColor, in: Capsule())
-                            .fixedSize()
-                            .shadow(color: Color.black.opacity(0.08), radius: 1.5, y: 0.5)
-                            .shadow(color: Color.black.opacity(0.18), radius: 5, y: 2)
-                            .padding(isRoot ? 12 : 0)
-                            .offset(y: isRoot ? 0 : -26)
-                            .allowsHitTesting(false)
-                            .transition(RefinelMotion.selectionPillTransition)
-                    }
-                }
-                .animation(RefinelMotion.selectionSnappy, value: showSelectionOutline)
-            }
-            .onHover { hovering in
-                isHovered = isEditMode ? hovering : false
-            }
-            .onChange(of: isEditMode) { _, editing in
-                if !editing {
-                    isHovered = false
-                }
-            }
-
-        if interceptTapWithGesture {
-            decorated
-                .contentShape(Rectangle())
-                .gesture(
-                    TapGesture().onEnded {
-                        onSelect()
-                    },
-                    including: isEditMode ? .all : .subviews
-                )
-        } else {
-            decorated
-        }
-    }
-}
-#endif
 
 
 /// Drives live preview motion with the same keyframe timeline, per-segment cubic-bezier easing,

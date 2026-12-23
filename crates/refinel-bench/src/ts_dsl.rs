@@ -779,6 +779,23 @@ fn fmt_stmt(stmt: &StmtSpec, indent: usize) -> String {
         StmtSpec::Animate { node_id } => {
             format!("{ind}animate({});\n", escape_double_quoted(node_id))
         }
+        StmtSpec::Navigate { screen, args } => {
+            let rendered: Vec<String> = args.iter().map(|a| fmt_expr(a, indent)).collect();
+            if rendered.is_empty() {
+                format!("{ind}navigate({screen});\n")
+            } else {
+                format!("{ind}navigate({screen}, {});\n", rendered.join(", "))
+            }
+        }
+        StmtSpec::Replace { screen, args } => {
+            let rendered: Vec<String> = args.iter().map(|a| fmt_expr(a, indent)).collect();
+            if rendered.is_empty() {
+                format!("{ind}replace({screen});\n")
+            } else {
+                format!("{ind}replace({screen}, {});\n", rendered.join(", "))
+            }
+        }
+        StmtSpec::Back => format!("{ind}back();\n"),
         StmtSpec::If {
             cond,
             then_branch,
@@ -860,6 +877,10 @@ fn fmt_prop_expr_value(prop_kebab: &str, prop: &PropValueSpec) -> String {
         PropValueSpec::IconRef(name) => {
             let clean = name.trim_start_matches(':').trim_start_matches("icon/");
             format!("icon.{}", to_camel_case(clean))
+        }
+        PropValueSpec::AssetRef(name) => {
+            let clean = name.trim_start_matches(':').trim_start_matches("asset/");
+            format!("asset.{}", to_camel_case(clean))
         }
         PropValueSpec::StateBind(name) => to_camel_case(name),
         PropValueSpec::ActionCall { name, args } => {
@@ -1677,11 +1698,13 @@ impl Parser {
             imports: Vec::new(),
             components: Vec::new(),
             capabilities,
+            assets: Vec::new(),
             tokens,
             styles,
             records,
             enums,
             functions,
+            states: Vec::new(),
             screens,
         })
     }
@@ -1997,6 +2020,7 @@ impl Parser {
             view.ok_or_else(|| format!("screen '{name}' is missing a view {{ ... }} block"))?;
         Ok(ScreenSpec {
             name,
+            params: Vec::new(),
             states,
             functions,
             actions,

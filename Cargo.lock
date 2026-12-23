@@ -4616,10 +4616,7 @@ dependencies = [
  "clap",
  "refinel-core",
  "refinel-target-compose",
- "refinel-target-gtk4",
  "refinel-target-swiftui",
- "refinel-target-web",
- "refinel-target-winui3",
  "serde",
  "serde_json",
  "tokio",
@@ -4666,10 +4663,7 @@ dependencies = [
  "keyring",
  "refinel-core",
  "refinel-target-compose",
- "refinel-target-gtk4",
  "refinel-target-swiftui",
- "refinel-target-web",
- "refinel-target-winui3",
  "reqwest",
  "serde",
  "serde_json",
@@ -4717,28 +4711,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "refinel-target-gtk4"
-version = "0.1.0"
-dependencies = [
- "refinel-core",
-]
-
-[[package]]
 name = "refinel-target-swiftui"
-version = "0.1.0"
-dependencies = [
- "refinel-core",
-]
-
-[[package]]
-name = "refinel-target-web"
-version = "0.1.0"
-dependencies = [
- "refinel-core",
-]
-
-[[package]]
-name = "refinel-target-winui3"
 version = "0.1.0"
 dependencies = [
  "refinel-core",

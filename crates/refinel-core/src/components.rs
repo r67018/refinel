@@ -550,6 +550,10 @@ fn prop_value_spec_to_ast(value: &PropValueSpec) -> Result<PropValue, String> {
             name: name.clone(),
             raw: format!(":icon/{name}"),
         }),
+        PropValueSpec::AssetRef(name) => Ok(PropValue::AssetRef {
+            name: name.clone(),
+            raw: format!(":asset/{name}"),
+        }),
         PropValueSpec::ActionCall { .. } => {
             Err("action parameters cannot have default values".to_string())
         }

@@ -62,10 +62,19 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
         files.insert("RefinelLogic.swift".to_string(), emit_logic_file(app)?);
     }
 
+    // 3b. RefinelAppStore.swift (when app uses shared states, multiple screens, or navigation)
+    let use_app_store = app_uses_store(app);
+    if use_app_store {
+        files.insert(
+            "RefinelAppStore.swift".to_string(),
+            emit_app_store_file(app)?,
+        );
+    }
+
     // 4. <ScreenName>View.swift for every screen
     for screen in &app.screens {
         let view_name = screen_view_name(&screen.name)?;
-        let source = emit_screen_file(app, screen, &view_name)?;
+        let source = emit_screen_file(app, screen, &view_name, use_app_store)?;
         files.insert(format!("{view_name}.swift"), source);
     }
 
@@ -80,7 +89,7 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
     let first_screen_view = screen_view_name(&app.screens[0].name)?;
     files.insert(
         format!("{app_type_name}.swift"),
-        emit_app_entry_file(&app_type_name, &first_screen_view),
+        emit_app_entry_file(app, &app_type_name, &first_screen_view, use_app_store)?,
     );
 
     Ok(CompiledBundle {
@@ -593,6 +602,7 @@ fn emit_logic_file(app: &App) -> Result<String, CompileError> {
             app,
             screen: None,
             auto_await: false,
+            shared_store_prefix: None,
         };
         for f in &app.functions {
             emit_pure_fn(&mut out, f, &ctx, "public static ", 1)?;
@@ -990,10 +1000,169 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
     Ok((out, permissions))
 }
 
-fn emit_app_entry_file(app_type_name: &str, first_screen_view: &str) -> String {
-    format!(
-        "import SwiftUI\n\n@main\nstruct {app_type_name}: App {{\n    var body: some Scene {{\n        WindowGroup {{\n            {first_screen_view}()\n        }}\n    }}\n}}\n"
-    )
+fn app_uses_store(app: &App) -> bool {
+    !app.states.is_empty()
+        || app.screens.len() > 1
+        || app
+            .screens
+            .iter()
+            .any(|s| s.actions.iter().any(|a| a.body.contains_navigation()))
+}
+
+fn route_case_name(screen_name: &str) -> String {
+    swift_ident(screen_name)
+}
+
+fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
+    let pure_ctx = EmitCtx {
+        app,
+        screen: None,
+        auto_await: false,
+        shared_store_prefix: None,
+    };
+    let mut out = String::new();
+    out.push_str("import SwiftUI\nimport Combine\n\n");
+
+    out.push_str("public enum RefinelRoute {\n");
+    for screen in &app.screens {
+        let case_name = route_case_name(&screen.name);
+        if screen.params.is_empty() {
+            let _ = writeln!(out, "    case {case_name}");
+        } else {
+            let fields: Vec<String> = screen
+                .params
+                .iter()
+                .map(|p| format!("{}: {}", swift_ident(&p.name), swift_type(&p.ty)))
+                .collect();
+            let _ = writeln!(out, "    case {case_name}({})", fields.join(", "));
+        }
+    }
+    out.push_str("}\n\n");
+
+    out.push_str("public struct RefinelStackEntry: Identifiable {\n");
+    out.push_str("    public let id: UUID\n");
+    out.push_str("    public let route: RefinelRoute\n\n");
+    out.push_str("    public init(route: RefinelRoute) {\n");
+    out.push_str("        self.id = UUID()\n");
+    out.push_str("        self.route = route\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    let initial_case = route_case_name(&app.screens[0].name);
+    out.push_str("@MainActor\n");
+    out.push_str("public final class RefinelAppStore: ObservableObject {\n");
+    out.push_str("    @Published public var routeStack: [RefinelStackEntry]\n");
+    for st in &app.states {
+        let ident = swift_ident(&st.name);
+        let ty = swift_type(&st.ty);
+        let _ = writeln!(out, "    @Published public var {ident}: {ty}");
+    }
+    out.push_str("\n    public init() {\n");
+    let _ = writeln!(
+        out,
+        "        self.routeStack = [RefinelStackEntry(route: .{initial_case})]"
+    );
+    for st in &app.states {
+        let ident = swift_ident(&st.name);
+        let init_code = emit_expr_coerced(&st.init, &HashMap::new(), Some(&st.ty), &pure_ctx)?;
+        let _ = writeln!(out, "        self.{ident} = {init_code}");
+    }
+    out.push_str("    }\n\n");
+    out.push_str("    public var canGoBack: Bool {\n");
+    out.push_str("        routeStack.count > 1\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public func navigate(_ route: RefinelRoute) {\n");
+    out.push_str("        routeStack.append(RefinelStackEntry(route: route))\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public func replace(_ route: RefinelRoute) {\n");
+    out.push_str("        let entry = RefinelStackEntry(route: route)\n");
+    out.push_str("        if routeStack.isEmpty {\n");
+    out.push_str("            routeStack = [entry]\n");
+    out.push_str("        } else {\n");
+    out.push_str("            routeStack[routeStack.count - 1] = entry\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public func back() {\n");
+    out.push_str("        if routeStack.count > 1 {\n");
+    out.push_str("            routeStack.removeLast()\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
+
+    Ok(out)
+}
+
+fn emit_app_entry_file(
+    app: &App,
+    app_type_name: &str,
+    first_screen_view: &str,
+    use_app_store: bool,
+) -> Result<String, CompileError> {
+    if !use_app_store {
+        return Ok(format!(
+            "import SwiftUI\n\n@main\nstruct {app_type_name}: App {{\n    var body: some Scene {{\n        WindowGroup {{\n            {first_screen_view}()\n        }}\n    }}\n}}\n"
+        ));
+    }
+
+    let mut out = String::new();
+    out.push_str("import SwiftUI\n\n");
+    out.push_str("public struct RefinelRootView: View {\n");
+    out.push_str("    @StateObject private var store = RefinelAppStore()\n\n");
+    out.push_str("    public init() {}\n\n");
+    out.push_str("    public var body: some View {\n");
+    out.push_str("        ZStack {\n");
+    out.push_str("            ForEach(Array(store.routeStack.enumerated()), id: \\.element.id) { index, entry in\n");
+    out.push_str("                let isTop = index == store.routeStack.count - 1\n");
+    out.push_str("                routeView(for: entry.route)\n");
+    out.push_str("                    .opacity(isTop ? 1 : 0)\n");
+    out.push_str("                    .allowsHitTesting(isTop)\n");
+    out.push_str("                    .accessibilityHidden(!isTop)\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    @ViewBuilder\n");
+    out.push_str("    private func routeView(for route: RefinelRoute) -> some View {\n");
+    out.push_str("        switch route {\n");
+    for screen in &app.screens {
+        let case_name = route_case_name(&screen.name);
+        let view_name = screen_view_name(&screen.name)?;
+        if screen.params.is_empty() {
+            let _ = writeln!(out, "        case .{case_name}:");
+            let _ = writeln!(out, "            {view_name}(store: store)");
+        } else {
+            let bindings: Vec<String> = screen
+                .params
+                .iter()
+                .map(|p| format!("let {}", swift_ident(&p.name)))
+                .collect();
+            let args: Vec<String> = screen
+                .params
+                .iter()
+                .map(|p| {
+                    let ident = swift_ident(&p.name);
+                    format!("{ident}: {ident}")
+                })
+                .collect();
+            let _ = writeln!(out, "        case .{case_name}({}):", bindings.join(", "));
+            let _ = writeln!(
+                out,
+                "            {view_name}(store: store, {})",
+                args.join(", ")
+            );
+        }
+    }
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+    out.push_str("@main\n");
+    let _ = writeln!(out, "struct {app_type_name}: App {{");
+    out.push_str("    var body: some Scene {\n");
+    out.push_str("        WindowGroup {\n");
+    out.push_str("            RefinelRootView()\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
+    Ok(out)
 }
 
 #[derive(Clone, Copy)]
@@ -1001,10 +1170,22 @@ struct EmitCtx<'a> {
     app: &'a App,
     screen: Option<&'a Screen>,
     auto_await: bool,
+    shared_store_prefix: Option<&'static str>,
 }
 
-fn emit_screen_file(app: &App, screen: &Screen, view_name: &str) -> Result<String, CompileError> {
+fn emit_screen_file(
+    app: &App,
+    screen: &Screen,
+    view_name: &str,
+    use_app_store: bool,
+) -> Result<String, CompileError> {
     let mut state_types: HashMap<&str, ValueType> = HashMap::new();
+    for st in &app.states {
+        state_types.insert(st.name.as_str(), st.ty.clone());
+    }
+    for param in &screen.params {
+        state_types.insert(param.name.as_str(), param.ty.clone());
+    }
     for st in &screen.states {
         state_types.insert(st.name.as_str(), st.ty.clone());
     }
@@ -1017,6 +1198,7 @@ fn emit_screen_file(app: &App, screen: &Screen, view_name: &str) -> Result<Strin
         app,
         screen: Some(screen),
         auto_await: false,
+        shared_store_prefix: None,
     };
 
     let mut out = String::new();
@@ -1025,22 +1207,89 @@ fn emit_screen_file(app: &App, screen: &Screen, view_name: &str) -> Result<Strin
     let uses_animation_triggers = screen.actions.iter().any(|a| a.body.contains_animate())
         || refinel_core::view_has_animation_trigger(&screen.view);
 
-    for st in &screen.states {
-        let ident = swift_ident(&st.name);
-        let ty = swift_type(&st.ty);
-        let init_code = emit_expr_coerced(&st.init, &HashMap::new(), Some(&st.ty), &pure_ctx)?;
-        let _ = writeln!(out, "    @State private var {ident}: {ty} = {init_code}");
+    if use_app_store {
+        out.push_str("    @ObservedObject private var refinelStore: RefinelAppStore\n");
+    }
+
+    for param in &screen.params {
+        let ident = swift_ident(&param.name);
+        let ty = swift_type(&param.ty);
+        let _ = writeln!(out, "    private let {ident}: {ty}");
+    }
+
+    if use_app_store {
+        for st in &screen.states {
+            let ident = swift_ident(&st.name);
+            let ty = swift_type(&st.ty);
+            let _ = writeln!(out, "    @State private var {ident}: {ty}");
+        }
+    } else {
+        for st in &screen.states {
+            let ident = swift_ident(&st.name);
+            let ty = swift_type(&st.ty);
+            let init_code = emit_expr_coerced(&st.init, &HashMap::new(), Some(&st.ty), &pure_ctx)?;
+            let _ = writeln!(out, "    @State private var {ident}: {ty} = {init_code}");
+        }
     }
 
     if uses_animation_triggers {
         out.push_str("    @State private var __refinelMotionReplay: [String: Int] = [:]\n");
     }
 
-    if !screen.states.is_empty() || uses_animation_triggers {
+    if use_app_store && !app.states.is_empty() {
+        out.push('\n');
+        for st in &app.states {
+            let ident = swift_ident(&st.name);
+            let ty = swift_type(&st.ty);
+            let _ = writeln!(out, "    private var {ident}: {ty} {{");
+            let _ = writeln!(out, "        get {{ refinelStore.{ident} }}");
+            let _ = writeln!(out, "        nonmutating set {{ refinelStore.{ident} = newValue }}");
+            out.push_str("    }\n");
+        }
+    }
+
+    if use_app_store || !screen.states.is_empty() || uses_animation_triggers {
         out.push('\n');
     }
 
-    out.push_str("    public init() {}\n\n");
+    if use_app_store {
+        let mut init_params = vec!["store: RefinelAppStore".to_string()];
+        for param in &screen.params {
+            init_params.push(format!(
+                "{}: {}",
+                swift_ident(&param.name),
+                swift_type(&param.ty)
+            ));
+        }
+        let _ = writeln!(out, "    public init({}) {{", init_params.join(", "));
+        out.push_str("        self._refinelStore = ObservedObject(wrappedValue: store)\n");
+        for param in &screen.params {
+            let ident = swift_ident(&param.name);
+            let _ = writeln!(out, "        self.{ident} = {ident}");
+        }
+        let mut init_env: HashMap<&str, ValueType> = HashMap::new();
+        for st in &app.states {
+            init_env.insert(st.name.as_str(), st.ty.clone());
+        }
+        for param in &screen.params {
+            init_env.insert(param.name.as_str(), param.ty.clone());
+        }
+        let init_ctx = EmitCtx {
+            app,
+            screen: Some(screen),
+            auto_await: false,
+            shared_store_prefix: Some("store."),
+        };
+        for st in &screen.states {
+            let ident = swift_ident(&st.name);
+            let init_code = emit_expr_coerced(&st.init, &init_env, Some(&st.ty), &init_ctx)?;
+            let _ = writeln!(out, "        self._{ident} = State(initialValue: {init_code})");
+        }
+        out.push_str("    }\n\n");
+    } else {
+        out.push_str("    public init() {}\n\n");
+    }
+
     out.push_str("    public var body: some View {\n");
     let mut loop_counter = 0usize;
     emit_view_node(
@@ -1065,6 +1314,7 @@ fn emit_screen_file(app: &App, screen: &Screen, view_name: &str) -> Result<Strin
         app,
         screen: Some(screen),
         auto_await: true,
+        shared_store_prefix: None,
     };
     for action in &screen.actions {
         out.push('\n');
@@ -1159,6 +1409,36 @@ fn emit_stmt(
                 "{pad}__refinelMotionReplay[{}, default: 0] += 1",
                 swift_string_literal(node_id)
             );
+            Ok(())
+        }
+        Stmt::Navigate { screen, args, .. } | Stmt::Replace { screen, args, .. } => {
+            let method = if matches!(stmt, Stmt::Navigate { .. }) {
+                "navigate"
+            } else {
+                "replace"
+            };
+            let target_screen = ctx
+                .app
+                .find_screen(screen)
+                .ok_or_else(|| CompileError::Internal(format!("unknown screen '{screen}'")))?;
+            let case_name = route_case_name(screen);
+            let route_expr = if args.is_empty() {
+                format!(".{case_name}")
+            } else {
+                let mut rendered_args = Vec::with_capacity(args.len());
+                for (param, arg) in target_screen.params.iter().zip(args.iter()) {
+                    let arg_code = emit_expr_coerced(arg, env, Some(&param.ty), ctx)?;
+                    rendered_args.push(format!("{}: {arg_code}", swift_ident(&param.name)));
+                }
+                format!(".{case_name}({})", rendered_args.join(", "))
+            };
+            let _ = writeln!(out, "{pad}refinelStore.{method}({route_expr})");
+            let _ = writeln!(out, "{pad}return");
+            Ok(())
+        }
+        Stmt::Back { .. } => {
+            let _ = writeln!(out, "{pad}refinelStore.back()");
+            let _ = writeln!(out, "{pad}return");
             Ok(())
         }
         Stmt::If {
@@ -1640,8 +1920,15 @@ fn emit_view_node(
             let bind_prop = node.prop("bind").ok_or_else(|| {
                 CompileError::Internal("text-field node missing :bind".to_string())
             })?;
-            let state_ident = match &bind_prop.value {
-                PropValue::StateBind { name } => swift_ident(name),
+            let binding_expr = match &bind_prop.value {
+                PropValue::StateBind { name } => {
+                    let ident = swift_ident(name);
+                    if app.find_state(name).is_some() {
+                        format!("$refinelStore.{ident}")
+                    } else {
+                        format!("${ident}")
+                    }
+                }
                 _ => {
                     return Err(CompileError::Internal(
                         "text-field :bind must be a state binding".to_string(),
@@ -1660,7 +1947,7 @@ fn emit_view_node(
 
             let _ = writeln!(
                 out,
-                "{pad}TextField({placeholder_expr}, text: ${state_ident})"
+                "{pad}TextField({placeholder_expr}, text: {binding_expr})"
             );
             let _ = writeln!(out, "{pad}    .textFieldStyle(.plain)");
             let _ = writeln!(out, "{pad}    .font({font_expr})");
@@ -1752,6 +2039,425 @@ fn emit_view_node(
                     );
                 }
                 let _ = writeln!(out, "{pad}    }}");
+            }
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::TextArea => {
+            let placeholder_expr = match node.prop("placeholder") {
+                Some(p) => emit_string_prop(ctx, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("text-area node missing :bind".to_string())
+            })?;
+            let (state_ident, binding_expr) = match &bind_prop.value {
+                PropValue::StateBind { name } => {
+                    let ident = swift_ident(name);
+                    let binding = if app.find_state(name).is_some() {
+                        format!("$refinelStore.{ident}")
+                    } else {
+                        format!("${ident}")
+                    };
+                    (ident, binding)
+                }
+                _ => {
+                    return Err(CompileError::Internal(
+                        "text-area :bind must be a state binding".to_string(),
+                    ));
+                }
+            };
+            let rows = match node.prop("rows").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(i))) => *i,
+                _ => 4,
+            };
+            let size = match node.prop("size") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "15".to_string(),
+            };
+            let font_expr = emit_font_expr(node, &size, "regular");
+            let fg = match node.prop("color") {
+                Some(p) => emit_color_prop(app, &p.value)?,
+                None => ".primary".to_string(),
+            };
+            let rad_val = match node.prop("radius") {
+                Some(r) => emit_dimension_prop(ctx, &r.value, env)?,
+                None => "8".to_string(),
+            };
+            let min_h = rows.max(1) * 22 + 16;
+            let _ = writeln!(out, "{pad}ZStack(alignment: .topLeading) {{");
+            let _ = writeln!(out, "{pad}    TextEditor(text: {binding_expr})");
+            let _ = writeln!(out, "{pad}        .scrollContentBackground(.hidden)");
+            let _ = writeln!(out, "{pad}        .font({font_expr})");
+            let _ = writeln!(out, "{pad}        .foregroundStyle({fg})");
+            let _ = writeln!(out, "{pad}        .frame(minHeight: {min_h})");
+            let _ = writeln!(out, "{pad}    if {state_ident}.isEmpty {{");
+            let _ = writeln!(out, "{pad}        Text({placeholder_expr})");
+            let _ = writeln!(out, "{pad}            .font({font_expr})");
+            let _ = writeln!(out, "{pad}            .foregroundStyle({fg}.opacity(0.45))");
+            let _ = writeln!(out, "{pad}            .padding(.top, 8)");
+            let _ = writeln!(out, "{pad}            .padding(.leading, 5)");
+            let _ = writeln!(out, "{pad}            .allowsHitTesting(false)");
+            let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{pad}}}");
+            let _ = writeln!(out, "{pad}    .padding(8)");
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
+            if let Some(bg) = node.prop("bg") {
+                let bg_val = emit_color_prop(app, &bg.value)?;
+                let _ = writeln!(out, "{pad}    .background({bg_val})");
+            }
+            let _ = writeln!(
+                out,
+                "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
+            );
+            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
+            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), &rad_val)?;
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::PasswordField => {
+            let placeholder_expr = match node.prop("placeholder") {
+                Some(p) => emit_string_prop(ctx, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("password-field node missing :bind".to_string())
+            })?;
+            let binding_expr = match &bind_prop.value {
+                PropValue::StateBind { name } => {
+                    let ident = swift_ident(name);
+                    if app.find_state(name).is_some() {
+                        format!("$refinelStore.{ident}")
+                    } else {
+                        format!("${ident}")
+                    }
+                }
+                _ => {
+                    return Err(CompileError::Internal(
+                        "password-field :bind must be a state binding".to_string(),
+                    ));
+                }
+            };
+            let size = match node.prop("size") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "16".to_string(),
+            };
+            let font_expr = emit_font_expr(node, &size, "regular");
+            let fg = match node.prop("color") {
+                Some(p) => emit_color_prop(app, &p.value)?,
+                None => ".primary".to_string(),
+            };
+            let rad_val = match node.prop("radius") {
+                Some(r) => emit_dimension_prop(ctx, &r.value, env)?,
+                None => "8".to_string(),
+            };
+            let _ = writeln!(
+                out,
+                "{pad}SecureField({placeholder_expr}, text: {binding_expr})"
+            );
+            let _ = writeln!(out, "{pad}    .textFieldStyle(.plain)");
+            let _ = writeln!(out, "{pad}    .font({font_expr})");
+            let _ = writeln!(out, "{pad}    .foregroundStyle({fg})");
+            let _ = writeln!(
+                out,
+                "{pad}    .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))"
+            );
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
+            if let Some(bg) = node.prop("bg") {
+                let bg_val = emit_color_prop(app, &bg.value)?;
+                let _ = writeln!(out, "{pad}    .background({bg_val})");
+            }
+            let _ = writeln!(
+                out,
+                "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
+            );
+            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
+            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), &rad_val)?;
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::Image => {
+            let src_val = match node.prop("src").map(|p| &p.value) {
+                Some(PropValue::AssetRef { name, .. }) => app
+                    .find_asset(name)
+                    .map(|a| a.path.clone())
+                    .unwrap_or_else(|| name.clone()),
+                Some(PropValue::Literal(LiteralValue::Str(s))) => s.clone(),
+                _ => String::new(),
+            };
+            let fit_mod = match prop_keyword(node, "fit") {
+                Some("contain") => ".scaledToFit()",
+                Some("fill") => "",
+                _ => ".scaledToFill()",
+            };
+            let rad_val = match node.prop("radius") {
+                Some(r) => emit_dimension_prop(ctx, &r.value, env)?,
+                None => "0".to_string(),
+            };
+            if src_val.starts_with("http://") || src_val.starts_with("https://") {
+                let _ = writeln!(
+                    out,
+                    "{pad}AsyncImage(url: URL(string: {})) {{ phase in",
+                    swift_string_literal(&src_val)
+                );
+                let _ = writeln!(out, "{pad}    if let image = phase.image {{");
+                let _ = writeln!(out, "{pad}        image.resizable(){fit_mod}");
+                let _ = writeln!(out, "{pad}    }} else {{ Color.secondary.opacity(0.12) }}");
+                let _ = writeln!(out, "{pad}}}");
+            } else {
+                let asset_name = std::path::Path::new(&src_val)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&src_val);
+                let _ = writeln!(
+                    out,
+                    "{pad}Image({})",
+                    swift_string_literal(asset_name)
+                );
+                let _ = writeln!(out, "{pad}    .resizable()");
+                if !fit_mod.is_empty() {
+                    let _ = writeln!(out, "{pad}    {fit_mod}");
+                }
+            }
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
+            let _ = writeln!(out, "{pad}    .clipped()");
+            let _ = writeln!(
+                out,
+                "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
+            );
+            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::Toggle => {
+            let label_expr = match node.prop("label") {
+                Some(p) => emit_string_prop(ctx, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("toggle node missing :bind".to_string())
+            })?;
+            let (state_ident, binding_expr) = match &bind_prop.value {
+                PropValue::StateBind { name } => {
+                    let ident = swift_ident(name);
+                    let binding = if app.find_state(name).is_some() {
+                        format!("$refinelStore.{ident}")
+                    } else {
+                        format!("${ident}")
+                    };
+                    (ident, binding)
+                }
+                _ => return Err(CompileError::Internal("toggle :bind must be a state binding".to_string())),
+            };
+            let _ = writeln!(out, "{pad}Toggle({label_expr}, isOn: {binding_expr})");
+            if let Some(accent) = node.prop("accent") {
+                let accent_val = emit_color_prop(app, &accent.value)?;
+                let _ = writeln!(out, "{pad}    .tint({accent_val})");
+            }
+            if let Some(change) = node.prop("on-change")
+                && let PropValue::ActionCall { name, args } = &change.value
+            {
+                let method = swift_ident(name);
+                let mut call_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    call_args.push(emit_expr(arg, env, None, true, ctx)?);
+                }
+                let _ = writeln!(
+                    out,
+                    "{pad}    .onChange(of: {state_ident}) {{ _, _ in {method}({}) }}",
+                    call_args.join(", ")
+                );
+            }
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::Checkbox => {
+            let label_expr = match node.prop("label") {
+                Some(p) => emit_string_prop(ctx, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("checkbox node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => swift_ident(name),
+                _ => return Err(CompileError::Internal("checkbox :bind must be a state binding".to_string())),
+            };
+            let accent = match node.prop("accent") {
+                Some(p) => emit_color_prop(app, &p.value)?,
+                None => "Color.accentColor".to_string(),
+            };
+            let fg = match node.prop("color") {
+                Some(p) => emit_color_prop(app, &p.value)?,
+                None => ".primary".to_string(),
+            };
+            let _ = writeln!(out, "{pad}Button(action: {{");
+            let _ = writeln!(out, "{pad}    {state_ident}.toggle()");
+            if let Some(change) = node.prop("on-change")
+                && let PropValue::ActionCall { name, args } = &change.value
+            {
+                let method = swift_ident(name);
+                let mut call_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    call_args.push(emit_expr(arg, env, None, true, ctx)?);
+                }
+                let _ = writeln!(out, "{pad}    {method}({})", call_args.join(", "));
+            }
+            let _ = writeln!(out, "{pad}}}) {{");
+            let _ = writeln!(out, "{pad}    HStack(spacing: 8) {{");
+            let _ = writeln!(
+                out,
+                "{pad}        Image(systemName: {state_ident} ? \"checkmark.square.fill\" : \"square\")"
+            );
+            let _ = writeln!(
+                out,
+                "{pad}            .foregroundStyle({state_ident} ? {accent} : Color.secondary)"
+            );
+            let _ = writeln!(out, "{pad}        Text({label_expr}).foregroundStyle({fg})");
+            let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{pad}}}");
+            let _ = writeln!(out, "{pad}    .buttonStyle(.plain)");
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::Slider => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("slider node missing :bind".to_string())
+            })?;
+            let (raw_state_name, state_ident) = match &bind_prop.value {
+                PropValue::StateBind { name } => (name.as_str(), swift_ident(name)),
+                _ => return Err(CompileError::Internal("slider :bind must be a state binding".to_string())),
+            };
+            let is_int = matches!(env.get(raw_state_name), Some(ValueType::Int));
+            let min_expr = match node.prop("min") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "0".to_string(),
+            };
+            let max_expr = match node.prop("max") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "100".to_string(),
+            };
+            let binding_expr = if is_int {
+                format!(
+                    "Binding(get: {{ Double({state_ident}) }}, set: {{ {state_ident} = Int($0.rounded()) }})"
+                )
+            } else if app.find_state(raw_state_name).is_some() {
+                format!("$refinelStore.{state_ident}")
+            } else {
+                format!("${state_ident}")
+            };
+            if let Some(step) = node.prop("step") {
+                let step_expr = emit_dimension_prop(ctx, &step.value, env)?;
+                let _ = writeln!(
+                    out,
+                    "{pad}Slider(value: {binding_expr}, in: Double({min_expr})...Double({max_expr}), step: Double({step_expr}))"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{pad}Slider(value: {binding_expr}, in: Double({min_expr})...Double({max_expr}))"
+                );
+            }
+            if let Some(accent) = node.prop("accent") {
+                let accent_val = emit_color_prop(app, &accent.value)?;
+                let _ = writeln!(out, "{pad}    .tint({accent_val})");
+            }
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::Select => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("select node missing :bind".to_string())
+            })?;
+            let binding_expr = match &bind_prop.value {
+                PropValue::StateBind { name } => {
+                    let ident = swift_ident(name);
+                    if app.find_state(name).is_some() {
+                        format!("$refinelStore.{ident}")
+                    } else {
+                        format!("${ident}")
+                    }
+                }
+                _ => return Err(CompileError::Internal("select :bind must be a state binding".to_string())),
+            };
+            let options_expr = match node.prop("options").map(|p| &p.value) {
+                Some(PropValue::Expr { expr, .. }) => emit_expr(
+                    expr,
+                    env,
+                    Some(&ValueType::List(Box::new(ValueType::String))),
+                    true,
+                    ctx,
+                )?,
+                _ => "[]".to_string(),
+            };
+            let _ = writeln!(out, "{pad}Picker(\"\", selection: {binding_expr}) {{");
+            let _ = writeln!(out, "{pad}    ForEach({options_expr}, id: \\.self) {{ option in");
+            let _ = writeln!(out, "{pad}        Text(option).tag(option)");
+            let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{pad}}}");
+            let _ = writeln!(out, "{pad}    .pickerStyle(.menu)");
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::DatePicker => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("date-picker node missing :bind".to_string())
+            })?;
+            let state_ident = match &bind_prop.value {
+                PropValue::StateBind { name } => swift_ident(name),
+                _ => return Err(CompileError::Internal("date-picker :bind must be a state binding".to_string())),
+            };
+            let _ = writeln!(out, "{pad}DatePicker(\"\", selection: Binding(");
+            let _ = writeln!(out, "{pad}    get: {{");
+            let _ = writeln!(out, "{pad}        let fmt = DateFormatter()");
+            let _ = writeln!(out, "{pad}        fmt.dateFormat = \"yyyy-MM-dd\"");
+            let _ = writeln!(out, "{pad}        return fmt.date(from: {state_ident}) ?? Date()");
+            let _ = writeln!(out, "{pad}    }},");
+            let _ = writeln!(out, "{pad}    set: {{ newDate in");
+            let _ = writeln!(out, "{pad}        let fmt = DateFormatter()");
+            let _ = writeln!(out, "{pad}        fmt.dateFormat = \"yyyy-MM-dd\"");
+            let _ = writeln!(out, "{pad}        {state_ident} = fmt.string(from: newDate)");
+            let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{pad}), displayedComponents: .date)");
+            let _ = writeln!(out, "{pad}    .labelsHidden()");
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::Spinner => {
+            let size = match node.prop("size") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "24".to_string(),
+            };
+            let _ = writeln!(out, "{pad}ProgressView()");
+            let _ = writeln!(out, "{pad}    .progressViewStyle(.circular)");
+            if let Some(color) = node.prop("color") {
+                let c_val = emit_color_prop(app, &color.value)?;
+                let _ = writeln!(out, "{pad}    .tint({c_val})");
+            }
+            let _ = writeln!(out, "{pad}    .frame(width: {size}, height: {size})");
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            emit_anim(out, &format!("{pad}    "));
+        }
+        ViewKind::Divider => {
+            let vertical = prop_keyword(node, "orientation") == Some("vertical");
+            let thickness = match node.prop("thickness") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "1".to_string(),
+            };
+            let color = match node.prop("color") {
+                Some(p) => emit_color_prop(app, &p.value)?,
+                None => "Color.secondary.opacity(0.25)".to_string(),
+            };
+            let _ = writeln!(out, "{pad}Rectangle()");
+            let _ = writeln!(out, "{pad}    .fill({color})");
+            if vertical {
+                let _ = writeln!(out, "{pad}    .frame(width: {thickness})");
+            } else {
+                let _ = writeln!(out, "{pad}    .frame(height: {thickness})");
             }
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
             emit_anim(out, &format!("{pad}    "));
@@ -2300,7 +3006,16 @@ fn emit_expr(
         Expr::Float(f, _) => Ok(format_swift_float(*f)),
         Expr::Bool(b, _) => Ok(b.to_string()),
         Expr::Str(s, _) => Ok(swift_string_literal(s)),
-        Expr::Var(name, _) => Ok(swift_ident(name)),
+        Expr::Var(name, _) => {
+            let ident = swift_ident(name);
+            if let Some(prefix) = ctx.shared_store_prefix
+                && ctx.app.find_state(name).is_some()
+            {
+                Ok(format!("{prefix}{ident}"))
+            } else {
+                Ok(ident)
+            }
+        }
         Expr::ListLiteral { items, elem_ty, .. } => {
             let resolved_elem = elem_ty.as_ref().or_else(|| match expected {
                 Some(ValueType::List(inner)) => Some(inner.as_ref()),

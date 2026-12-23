@@ -711,39 +711,22 @@ fn shared_json_protocol_wire_format_matches_contract() {
 
 #[test]
 fn target_id_parsing_formatting_and_enumeration() {
-    assert_eq!(TargetId::all().len(), 5);
-    assert_eq!(
-        TargetId::all(),
-        &[
-            TargetId::SwiftUi,
-            TargetId::Web,
-            TargetId::Compose,
-            TargetId::WinUi3,
-            TargetId::Gtk4,
-        ]
-    );
+    assert_eq!(TargetId::all().len(), 2);
+    assert_eq!(TargetId::all(), &[TargetId::SwiftUi, TargetId::Compose]);
 
     assert_eq!(TargetId::parse("swiftui"), Some(TargetId::SwiftUi));
     assert_eq!(TargetId::parse("SwiftUI"), Some(TargetId::SwiftUi));
-    assert_eq!(TargetId::parse("web"), Some(TargetId::Web));
-    assert_eq!(TargetId::parse(" web "), Some(TargetId::Web));
     assert_eq!(TargetId::parse("compose"), Some(TargetId::Compose));
     assert_eq!(TargetId::parse("jetpack-compose"), Some(TargetId::Compose));
     assert_eq!(TargetId::parse("jetpack_compose"), Some(TargetId::Compose));
-    assert_eq!(TargetId::parse("winui3"), Some(TargetId::WinUi3));
-    assert_eq!(TargetId::parse("winui"), Some(TargetId::WinUi3));
-    assert_eq!(TargetId::parse("winui-3"), Some(TargetId::WinUi3));
-    assert_eq!(TargetId::parse("gtk4"), Some(TargetId::Gtk4));
-    assert_eq!(TargetId::parse("gtk"), Some(TargetId::Gtk4));
-    assert_eq!(TargetId::parse("gtk-4"), Some(TargetId::Gtk4));
+    assert_eq!(TargetId::parse("web"), None);
+    assert_eq!(TargetId::parse("winui3"), None);
+    assert_eq!(TargetId::parse("gtk4"), None);
     assert_eq!(TargetId::parse("flutter"), None);
     assert_eq!(TargetId::parse(""), None);
 
     assert_eq!(TargetId::SwiftUi.as_str(), "swiftui");
-    assert_eq!(TargetId::Web.as_str(), "web");
     assert_eq!(TargetId::Compose.as_str(), "compose");
-    assert_eq!(TargetId::WinUi3.as_str(), "winui3");
-    assert_eq!(TargetId::Gtk4.as_str(), "gtk4");
 
     for &target in TargetId::all() {
         assert_eq!(TargetId::parse(target.as_str()), Some(target));
@@ -783,35 +766,40 @@ fn compiler_registry_registers_and_dispatches_targets() {
     assert!(registry.supported_targets().is_empty());
 
     registry.register(StubCompiler {
-        target: TargetId::Web,
-        file_name: "index.html",
-    });
-    registry.register(StubCompiler {
         target: TargetId::Compose,
         file_name: "HomeScreen.kt",
     });
 
-    assert_eq!(
-        registry.supported_targets(),
-        vec!["compose".to_string(), "web".to_string()]
-    );
-
-    let web_bundle = registry.compile(TargetId::Web, &app).unwrap();
-    assert_eq!(web_bundle.target, "web");
-    assert_eq!(
-        web_bundle.files.get("index.html").map(String::as_str),
-        Some("app=CounterApp")
-    );
-    assert_eq!(web_bundle.permissions, vec!["clipboard/copy".to_string()]);
+    assert_eq!(registry.supported_targets(), vec!["compose".to_string()]);
 
     // Alias lookup via compile_by_name
     let compose_bundle = registry.compile_by_name("jetpack-compose", &app).unwrap();
     assert_eq!(compose_bundle.target, "compose");
-    assert!(compose_bundle.files.contains_key("HomeScreen.kt"));
+    assert_eq!(
+        compose_bundle.files.get("HomeScreen.kt").map(String::as_str),
+        Some("app=CounterApp")
+    );
+    assert_eq!(
+        compose_bundle.permissions,
+        vec!["clipboard/copy".to_string()]
+    );
 
     // Known TargetId that is not registered -> UnsupportedTarget
-    let unregistered = registry.compile(TargetId::Gtk4, &app).unwrap_err();
-    assert!(matches!(unregistered, CompileError::UnsupportedTarget(ref t) if t == "gtk4"));
+    let unregistered = registry.compile(TargetId::SwiftUi, &app).unwrap_err();
+    assert!(matches!(unregistered, CompileError::UnsupportedTarget(ref t) if t == "swiftui"));
+
+    // Register SwiftUi and compile directly
+    registry.register(StubCompiler {
+        target: TargetId::SwiftUi,
+        file_name: "HomeView.swift",
+    });
+    assert_eq!(
+        registry.supported_targets(),
+        vec!["compose".to_string(), "swiftui".to_string()]
+    );
+    let swift_bundle = registry.compile(TargetId::SwiftUi, &app).unwrap();
+    assert_eq!(swift_bundle.target, "swiftui");
+    assert!(swift_bundle.files.contains_key("HomeView.swift"));
 
     // Completely unknown target name -> UnsupportedTarget
     let unknown = registry.compile_by_name("flutter", &app).unwrap_err();
@@ -834,24 +822,12 @@ fn verify_for_target_enforces_capability_support_matrix() {
 
     for &target in TargetId::all() {
         assert!(capability_supported_on("clipboard/copy", target));
-        assert!(!capability_supported_on("foo/bar", target));
-    }
-    assert!(!capability_supported_on("haptics/impact", TargetId::Web));
-    assert!(!capability_supported_on(
-        "biometrics/authenticate",
-        TargetId::Web
-    ));
-    for target in [
-        TargetId::SwiftUi,
-        TargetId::Compose,
-        TargetId::WinUi3,
-        TargetId::Gtk4,
-    ] {
         assert!(capability_supported_on("haptics/impact", target));
         assert!(capability_supported_on("biometrics/authenticate", target));
+        assert!(!capability_supported_on("foo/bar", target));
     }
 
-    // 1. clipboard/copy passes on Web, SwiftUi, and all other targets
+    // 1. clipboard/copy passes on all targets
     for &target in TargetId::all() {
         let rep = verify_source_for_target(COUNTER_RFL, Some(target));
         assert!(
@@ -861,7 +837,7 @@ fn verify_for_target_enforces_capability_support_matrix() {
         );
     }
 
-    // 2. haptics/impact passes on native targets, fails with E014 on Web
+    // 2. haptics/impact passes on all native targets
     let haptics_app = r#"
 (app HapticsApp
   (capabilities
@@ -873,12 +849,7 @@ fn verify_for_target_enforces_capability_support_matrix() {
       (button :id "btn" :label "Buzz" :on-tap (call buzz)))))
 "#;
     assert!(verify_source(haptics_app).valid);
-    for target in [
-        TargetId::SwiftUi,
-        TargetId::Compose,
-        TargetId::WinUi3,
-        TargetId::Gtk4,
-    ] {
+    for &target in TargetId::all() {
         let rep = verify_source_for_target(haptics_app, Some(target));
         assert!(
             rep.valid,
@@ -886,31 +857,8 @@ fn verify_for_target_enforces_capability_support_matrix() {
             target, rep.diagnostics
         );
     }
-    let haptics_web = verify_source_for_target(haptics_app, Some(TargetId::Web));
-    assert!(!haptics_web.valid);
-    let e014_diags: Vec<_> = haptics_web
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error && d.code == "E014")
-        .collect();
-    assert!(
-        e014_diags.len() >= 2,
-        "expected E014 on both (use ...) and call site, got: {:?}",
-        haptics_web.diagnostics
-    );
-    assert!(
-        e014_diags
-            .iter()
-            .all(|d| { d.message.contains("haptics/impact") && d.message.contains("web") })
-    );
 
-    // StubCompiler using verify_app_for_target("", app, Some(Web)) rejects haptics/impact
-    let haptics_ast = parse_app(haptics_app).unwrap();
-    let app_web_rep = verify_app_for_target("", &haptics_ast, Some(TargetId::Web));
-    assert!(!app_web_rep.valid);
-    assert!(app_web_rep.diagnostics.iter().any(|d| d.code == "E014"));
-
-    // 3. biometrics/authenticate passes on SwiftUi/native, fails with E014 on Web
+    // 3. biometrics/authenticate passes on all native targets
     let bio_app = r#"
 (app BioApp
   (capabilities
@@ -925,12 +873,9 @@ fn verify_for_target_enforces_capability_support_matrix() {
         (button :id "btn" :label "Unlock" :on-tap (call unlock))))))
 "#;
     assert!(verify_source(bio_app).valid);
-    assert!(verify_source_for_target(bio_app, Some(TargetId::SwiftUi)).valid);
-    let bio_web = verify_source_for_target(bio_app, Some(TargetId::Web));
-    assert!(!bio_web.valid);
-    assert!(bio_web.diagnostics.iter().any(|d| d.code == "E014"
-        && d.message.contains("biometrics/authenticate")
-        && d.message.contains("web")));
+    for &target in TargetId::all() {
+        assert!(verify_source_for_target(bio_app, Some(target)).valid);
+    }
 
     // 4. Unknown capability foo/bar still fails with unknown_capability
     let unknown_cap_app = r#"
@@ -943,36 +888,32 @@ fn verify_for_target_enforces_capability_support_matrix() {
     (view
       (button :id "btn" :label "Run" :on-tap (call run)))))
 "#;
-    let unknown_web = verify_source_for_target(unknown_cap_app, Some(TargetId::Web));
-    assert!(!unknown_web.valid);
+    let unknown_swift = verify_source_for_target(unknown_cap_app, Some(TargetId::SwiftUi));
+    assert!(!unknown_swift.valid);
     assert!(
-        unknown_web
+        unknown_swift
             .diagnostics
             .iter()
             .any(|d| d.code == "unknown_capability")
     );
     assert!(
-        !unknown_web.diagnostics.iter().any(|d| d.code == "E014"),
+        !unknown_swift.diagnostics.iter().any(|d| d.code == "E014"),
         "unknown capability should not emit E014"
     );
 
     for &target in TargetId::all() {
-        let expected = target != TargetId::Gtk4;
-        assert_eq!(
+        assert!(
             capability_supported_on("http/get", target),
-            expected,
             "http/get support for {}",
             target.as_str()
         );
-        assert_eq!(
+        assert!(
             capability_supported_on("http/post", target),
-            expected,
             "http/post support for {}",
             target.as_str()
         );
-        assert_eq!(
+        assert!(
             capability_supported_on("http/post-json", target),
-            expected,
             "http/post-json support for {}",
             target.as_str()
         );
@@ -1052,12 +993,7 @@ fn http_capabilities_support_builtin_response_types() {
         report.diagnostics
     );
 
-    for target in [
-        TargetId::SwiftUi,
-        TargetId::Web,
-        TargetId::Compose,
-        TargetId::WinUi3,
-    ] {
+    for &target in TargetId::all() {
         let target_report = verify_source_for_target(source, Some(target));
         assert!(
             target_report.valid,
@@ -1066,14 +1002,6 @@ fn http_capabilities_support_builtin_response_types() {
             target_report.diagnostics
         );
     }
-    let gtk4_report = verify_source_for_target(source, Some(TargetId::Gtk4));
-    assert!(!gtk4_report.valid);
-    assert!(
-        gtk4_report
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E014" && d.message.contains("http/get"))
-    );
 
     let bad_arity = r#"
 (app NetApp
@@ -4928,6 +4856,7 @@ mod structured_editing_tests {
                 },
                 RewriteOp::UpsertState {
                     screen_name: Some("Home".to_string()),
+                    shared: false,
                     state: StateSpec {
                         name: "total".to_string(),
                         ty: TypeSpec::Int,
@@ -5010,6 +4939,7 @@ mod structured_editing_tests {
                 },
                 RewriteOp::RemoveState {
                     screen_name: Some("Home".to_string()),
+                    shared: false,
                     name: "total".to_string(),
                 },
                 RewriteOp::RemoveFunction {
@@ -5038,6 +4968,7 @@ mod structured_editing_tests {
         // New screen creation and removal.
         let second_screen = ScreenSpec {
             name: "Second".to_string(),
+            params: Vec::new(),
             states: vec![StateSpec {
                 name: "flag".to_string(),
                 ty: TypeSpec::Bool,
@@ -7094,4 +7025,366 @@ fn project_rewrite_edits_component_state_in_imported_component_file() {
     // 4. Re-resolve & verify succeeds cleanly
     let final_resolved = resolve(main_src, &files);
     assert!(refinel_core::verify::verify_app(main_src, &final_resolved.app).valid);
+}
+
+#[tokio::test]
+async fn navigation_shared_state_and_typed_screen_params_end_to_end() {
+    let source = r##"
+(app NotesApp
+  (state total-edits :int 0)
+  (state accent-label :string "Home")
+
+  (screen Home
+    (state draft :string "draft-1")
+
+    (action open-detail [note-id :int]
+      (do
+        (set! total-edits (+ total-edits 1))
+        (navigate Detail note-id draft)))
+
+    (action replace-settings []
+      (replace Settings))
+
+    (view
+      (vstack :id "root"
+        (text :id "header" :value (str accent-label ":" total-edits ":" draft))
+        (button :id "open_btn" :label "Open" :on-tap (call open-detail 42))
+        (button :id "settings_btn" :label "Settings" :on-tap (call replace-settings)))))
+
+  (screen Detail [note-id :int initial-title :string]
+    (state local-title :string initial-title)
+
+    (action save-and-back []
+      (do
+        (set! total-edits (+ total-edits 10))
+        (set! accent-label local-title)
+        (back)))
+
+    (view
+      (vstack :id "root"
+        (text :id "header" :value (str "Detail #" note-id " " local-title " (" total-edits ")"))
+        (button :id "back_btn" :label "Back" :on-tap (call save-and-back)))))
+
+  (screen Settings
+    (action go-home []
+      (replace Home))
+
+    (view
+      (vstack :id "root"
+        (text :id "header" :value (str "Settings " total-edits))
+        (button :id "home_btn" :label "Home" :on-tap (call go-home))))))
+"##;
+
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    let app = parse_app(source).expect("parse multi-screen app");
+    let mut rt = Runtime::new(app).expect("init runtime");
+    let host = MockCapabilityHost::new();
+
+    assert_eq!(rt.active_screen(), "Home");
+    assert!(!rt.can_go_back());
+    assert_eq!(rt.screens(), vec!["Home", "Detail", "Settings"]);
+
+    // Navigate Home -> Detail with typed params; shared state updates and local state is preserved on stack.
+    let diff = rt
+        .dispatch_action("open-detail", &[RuntimeValue::Int(42)], &host)
+        .await
+        .expect("navigate to Detail");
+    assert_eq!(diff.screen.as_deref(), Some("Detail"));
+    assert_eq!(diff.can_go_back, Some(true));
+    assert!(diff.replace_state);
+    assert!(diff.full_tree.is_some());
+    assert_eq!(rt.active_screen(), "Detail");
+    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(
+        rt.state().get("local-title"),
+        Some(&RuntimeValue::Str("draft-1".to_string()))
+    );
+
+    // Update Detail local state, then save and go back.
+    rt.set_state("local-title", RuntimeValue::Str("Updated".to_string()))
+        .expect("set local-title");
+    let back_diff = rt
+        .dispatch_action("save-and-back", &[], &host)
+        .await
+        .expect("back to Home");
+    assert_eq!(back_diff.screen.as_deref(), Some("Home"));
+    assert_eq!(back_diff.can_go_back, Some(false));
+    assert_eq!(rt.active_screen(), "Home");
+    // Shared state persisted from Detail, and Home's local draft was preserved on the stack.
+    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(11)));
+    assert_eq!(
+        rt.shared_state().get("accent-label"),
+        Some(&RuntimeValue::Str("Updated".to_string()))
+    );
+    assert_eq!(
+        rt.state().get("draft"),
+        Some(&RuntimeValue::Str("draft-1".to_string()))
+    );
+
+    // Replace Home -> Settings does not push onto the stack.
+    let rep_diff = rt
+        .dispatch_action("replace-settings", &[], &host)
+        .await
+        .expect("replace Settings");
+    assert_eq!(rep_diff.screen.as_deref(), Some("Settings"));
+    assert!(!rt.can_go_back());
+    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(11)));
+
+    // Direct screen switching to parameterized screen produces valid typed defaults while keeping shared state.
+    let sel_diff = rt.select_screen("Detail").expect("select Detail");
+    assert_eq!(sel_diff.screen.as_deref(), Some("Detail"));
+    assert_eq!(rt.state().get("note-id"), Some(&RuntimeValue::Int(0)));
+    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(11)));
+
+    // Screen-scoped node IDs: unscoped "header" is ambiguous across Home/Detail/Settings,
+    // while "Detail::header" or passing default screen edits only Detail's node.
+    let ambiguous = apply_rewrites(
+        source,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "header".to_string(),
+            prop: "size".to_string(),
+            value: LiteralValue::Int(24),
+        }],
+    );
+    assert!(matches!(
+        ambiguous,
+        Err(refinel_core::RewriteError::AmbiguousNodeId { .. })
+    ));
+
+    let scoped = apply_rewrites(
+        source,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "Detail::header".to_string(),
+            prop: "size".to_string(),
+            value: LiteralValue::Int(24),
+        }],
+    )
+    .expect("scoped rewrite");
+    let reparsed = parse_app(&scoped).expect("reparse scoped");
+    assert!(reparsed.screens[0].view.find_by_id("header").unwrap().prop("size").is_none());
+    assert!(reparsed.screens[1].view.find_by_id("header").unwrap().prop("size").is_some());
+
+    // App-level shared state upsert and remove via RewriteOp.
+    let (with_shared, app2) = apply_and_verify(
+        source,
+        &[RewriteOp::UpsertState {
+            screen_name: None,
+            shared: true,
+            state: refinel_core::document::StateSpec {
+                name: "theme-accent".to_string(),
+                ty: refinel_core::document::TypeSpec::String,
+                initial: refinel_core::document::ExprSpec::Str("blue".to_string()),
+            },
+        }],
+    )
+    .expect("upsert shared state");
+    assert!(app2.find_state("theme-accent").is_some());
+
+    let (_, app3) = apply_and_verify(
+        &with_shared,
+        &[RewriteOp::RemoveState {
+            screen_name: None,
+            shared: true,
+            name: "theme-accent".to_string(),
+        }],
+    )
+    .expect("remove shared state");
+    assert!(app3.find_state("theme-accent").is_none());
+}
+
+#[test]
+fn verify_rejects_invalid_navigation_and_shared_state_conflicts() {
+    // 1. Entry screen with params is rejected
+    let entry_params = r##"
+(app BadEntry
+  (screen Home [id :int]
+    (view (vstack :id "root" (text :id "t" :value (str id))))))
+"##;
+    let rep = verify_source(entry_params);
+    assert!(!rep.valid);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "entry_screen_params"));
+
+    // 2. Unknown target screen and wrong arg type/arity are rejected
+    let bad_nav = r##"
+(app BadNav
+  (screen Home
+    (action go [] (navigate Missing))
+    (action go2 [] (navigate Detail "not-an-int"))
+    (view (vstack :id "root" (text :id "t" :value "hi"))))
+  (screen Detail [id :int]
+    (action mutate [] (set! id 2))
+    (view (vstack :id "root" (text :id "t" :value (str id))))))
+"##;
+    let rep = verify_source(bad_nav);
+    assert!(!rep.valid);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "unknown_screen"));
+    assert!(rep.diagnostics.iter().any(|d| d.code == "type_mismatch"));
+    assert!(rep.diagnostics.iter().any(|d| d.code == "immutable_screen_param"));
+
+    // 3. Screen state colliding with shared state is rejected
+    let dup = r##"
+(app DupState
+  (state count :int 0)
+  (screen Home
+    (state count :int 1)
+    (view (vstack :id "root" (text :id "t" :value (str count))))))
+"##;
+    let rep = verify_source(dup);
+    assert!(!rep.valid);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "duplicate_state"));
+}
+
+#[tokio::test]
+async fn new_ui_components_and_assets_parse_verify_run_rewrite_and_roundtrip() {
+    let source = r##"
+(app FormShowcase
+  (assets
+    (image :hero "assets/hero.png")
+    (image :avatar "assets/avatar.webp"))
+
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#0F172A")
+    (color :surface :light "#F8FAFC" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :muted :light "#94A3B8" :dark "#64748B")
+    (space :md 16)
+    (radius :md 10))
+
+  (screen Home
+    (state enabled :bool true)
+    (state agreed :bool false)
+    (state volume :float 45.0)
+    (state role :string "Designer")
+    (state due :string "2026-12-23")
+    (state bio :string "Hello\nRefinel")
+    (state secret :string "s3cr3t")
+    (state changed_count :int 0)
+
+    (action mark-changed []
+      (set! changed_count (+ changed_count 1)))
+
+    (view
+      (vstack :id "root" :gap :space/md :padding :space/md :bg :color/bg
+        (image :id "hero_img" :src :asset/hero :alt "Hero banner" :fit :cover :width 320 :height 160 :radius :radius/md)
+        (toggle :id "enable_toggle" :label "Notifications" :bind enabled :accent :color/accent :on-change (call mark-changed))
+        (checkbox :id "agree_cb" :label "Accept terms" :bind agreed :accent :color/accent :on-change (call mark-changed))
+        (slider :id "vol_slider" :bind volume :min 0 :max 100 :step 5 :accent :color/accent :on-change (call mark-changed))
+        (select :id "role_select" :bind role :options ["Designer" "Engineer" "PM"] :placeholder "Select role" :on-change (call mark-changed))
+        (date-picker :id "due_picker" :bind due :min "2026-01-01" :max "2026-12-31" :placeholder "Pick a date" :on-change (call mark-changed))
+        (text-area :id "bio_area" :bind bio :placeholder "Write a bio" :rows 4 :bg :color/surface :radius :radius/md)
+        (password-field :id "pass_input" :bind secret :placeholder "Password" :on-submit (call mark-changed) :bg :color/surface :radius :radius/md)
+        (spinner :id "busy_spinner" :size 24 :color :color/accent)
+        (divider :id "sep_line" :orientation :horizontal :thickness 1 :color :color/muted)))))
+"##;
+
+    let report = verify_source(source);
+    assert!(
+        report.valid,
+        "expected valid app, diagnostics: {:?}",
+        report.diagnostics
+    );
+
+    let app = parse_app(source).expect("parse app");
+    assert_eq!(app.assets.len(), 2);
+    assert_eq!(app.assets[0].name, "hero");
+    assert_eq!(app.assets[0].path, "assets/hero.png");
+
+    // Roundtrip through structured DocumentSpec and printer
+    let doc = refinel_core::document::DocumentSpec::from_app(&app);
+    assert_eq!(doc.assets.len(), 2);
+    let printed = refinel_core::printer::render_document(&doc).expect("render document");
+    let rep_printed = verify_source(&printed);
+    assert!(
+        rep_printed.valid,
+        "printed document should verify cleanly: {:?}\n{}",
+        rep_printed.diagnostics, printed
+    );
+
+    // Runtime evaluation and typed state bindings
+    let mut rt = Runtime::new(app).expect("runtime init");
+    let snap = rt.snapshot();
+    assert_eq!(snap.tokens.assets.len(), 2);
+    assert_eq!(snap.tokens.usage_counts.get(":asset/hero"), Some(&1));
+
+    let hero = snap.tree.find_by_id("hero_img").expect("hero_img");
+    assert!(hero.props.iter().any(|p| p.name == "src"
+        && matches!(
+            &p.value,
+            ResolvedPropValue::Asset { name, path } if name == "hero" && path == "assets/hero.png"
+        )));
+
+    let sel = snap.tree.find_by_id("role_select").expect("role_select");
+    assert!(sel.props.iter().any(|p| p.name == "options"
+        && matches!(
+            &p.value,
+            ResolvedPropValue::StringList { values } if values == &vec!["Designer", "Engineer", "PM"]
+        )));
+
+    let toggle = snap.tree.find_by_id("enable_toggle").expect("enable_toggle");
+    assert!(toggle.props.iter().any(|p| p.name == "bind"
+        && matches!(
+            &p.value,
+            ResolvedPropValue::StateBind { state_name, value } if state_name == "enabled" && value == "true"
+        )));
+
+    let diff = rt
+        .set_state("enabled", RuntimeValue::Bool(false))
+        .expect("set bool state");
+    assert_eq!(diff.state_changes.get("enabled"), Some(&RuntimeValue::Bool(false)));
+
+    let diff = rt
+        .set_state("volume", RuntimeValue::Float(75.0))
+        .expect("set float state");
+    assert_eq!(diff.state_changes.get("volume"), Some(&RuntimeValue::Float(75.0)));
+
+    // Asset rewrite ops: upsert, switch node src, remove unused asset
+    let (after_upsert, app2) = apply_and_verify(
+        source,
+        &[
+            RewriteOp::UpsertAsset {
+                name: "banner".to_string(),
+                path: "assets/banner.jpg".to_string(),
+            },
+            RewriteOp::SetNodePropAsset {
+                node_id: "hero_img".to_string(),
+                prop: "src".to_string(),
+                asset_ref: ":asset/banner".to_string(),
+            },
+            RewriteOp::RemoveAsset {
+                name: "avatar".to_string(),
+            },
+        ],
+    )
+    .expect("asset rewrites");
+    assert!(after_upsert.contains("(image :banner \"assets/banner.jpg\")"));
+    assert!(after_upsert.contains(":src :asset/banner"));
+    assert!(!after_upsert.contains(":avatar"));
+    assert_eq!(app2.assets.len(), 2);
+
+    // Negative checks: wrong bind types, unknown asset, bad date, slider min >= max
+    let invalid_source = r#"
+(app BadApp
+  (assets
+    (image :bad "../escape.png"))
+  (screen Home
+    (state flag :bool false)
+    (state count :int 0)
+    (state name :string "")
+    (view
+      (vstack :id "root"
+        (image :id "img1" :src :asset/missing)
+        (toggle :id "t1" :bind name)
+        (slider :id "s1" :bind flag :min 100 :max 10)
+        (date-picker :id "d1" :bind name :min "2026-02-30")))))
+"#;
+    let bad = verify_source(invalid_source);
+    assert!(!bad.valid);
+    let codes: Vec<&str> = bad.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"invalid_asset_path"), "codes: {codes:?}");
+    assert!(codes.contains(&"unknown_asset_ref"), "codes: {codes:?}");
+    assert!(codes.contains(&"type_mismatch"), "codes: {codes:?}");
+    assert!(codes.contains(&"invalid_prop_value"), "codes: {codes:?}");
 }

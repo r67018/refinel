@@ -664,13 +664,14 @@ async fn mock_mode_and_http_mcp_endpoint_work() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     for tool in [
         "get_document",
         "get_language_reference",
         "update_node",
         "apply_edits",
         "propose_variants",
+        "list_assets",
         "list_components",
         "get_component",
         "upsert_component",
@@ -1791,7 +1792,7 @@ async fn target_aware_verify_and_five_target_compile_via_mcp() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    let expected_targets = json!(["swiftui", "web", "compose", "winui3", "gtk4"]);
+    let expected_targets = json!(["swiftui", "compose"]);
     let verify_tool = tools
         .iter()
         .find(|t| t["name"] == "verify")
@@ -1809,7 +1810,7 @@ async fn target_aware_verify_and_five_target_compile_via_mcp() {
         expected_targets
     );
 
-    // 1. Native-only capability (`haptics/impact`) fails verify on `web` with E014, passes on `swiftui`
+    // 1. Native capability (`haptics/impact`) passes verify on both `swiftui` and `compose`
     let haptics_source = r##"
 (app HapticDemo
   (capabilities
@@ -1827,32 +1828,9 @@ async fn target_aware_verify_and_five_target_compile_via_mcp() {
         (button :id "buzz_btn" :label "Buzz" :on-tap (call buzz))))))
 "##;
 
-    let (is_err, verify_web) = call_mcp_tool(
-        &remote_mcp,
-        101,
-        "verify",
-        json!({
-            "source": haptics_source,
-            "target": "web"
-        }),
-    )
-    .await;
-    assert!(
-        !is_err,
-        "verify should return structured diagnostics: {verify_web}"
-    );
-    assert_eq!(verify_web["valid"], json!(false));
-    let diags = verify_web["diagnostics"]
-        .as_array()
-        .expect("diagnostics array");
-    assert!(
-        diags.iter().any(|d| d["code"] == json!("E014")),
-        "expected E014 for haptics/impact on web, got: {diags:?}"
-    );
-
     let (is_err, verify_swiftui) = call_mcp_tool(
         &remote_mcp,
-        102,
+        101,
         "verify",
         json!({
             "source": haptics_source,
@@ -1863,36 +1841,39 @@ async fn target_aware_verify_and_five_target_compile_via_mcp() {
     assert!(!is_err, "verify swiftui failed: {verify_swiftui}");
     assert_eq!(verify_swiftui["valid"], json!(true));
 
-    // Unknown target returns a clear error
-    let (is_err, unknown_verify) =
-        call_mcp_tool(&remote_mcp, 103, "verify", json!({ "target": "flutter" })).await;
-    assert!(is_err);
-    assert!(
-        unknown_verify
-            .as_str()
-            .unwrap_or("")
-            .contains("unsupported"),
-        "expected unsupported target error, got: {unknown_verify}"
-    );
-
-    // Compiling haptics app for web must also fail cleanly with E014
-    let (is_err, compile_haptics_web) = call_mcp_tool(
+    let (is_err, verify_compose) = call_mcp_tool(
         &remote_mcp,
-        104,
-        "compile",
+        102,
+        "verify",
         json!({
-            "target": "web",
-            "source": haptics_source
+            "source": haptics_source,
+            "target": "compose"
         }),
     )
     .await;
-    assert!(is_err);
-    assert!(
-        compile_haptics_web.as_str().unwrap_or("").contains("E014"),
-        "expected E014 in compile error, got: {compile_haptics_web}"
-    );
+    assert!(!is_err, "verify compose failed: {verify_compose}");
+    assert_eq!(verify_compose["valid"], json!(true));
 
-    // 2. Compile counter.rfl across ALL 5 independent targets via MCP
+    // Removed or unknown target returns a clear error
+    for unsupported in ["web", "winui3", "gtk4", "flutter"] {
+        let (is_err, unknown_verify) = call_mcp_tool(
+            &remote_mcp,
+            103,
+            "verify",
+            json!({ "target": unsupported }),
+        )
+        .await;
+        assert!(is_err, "expected unsupported error for {unsupported}");
+        assert!(
+            unknown_verify
+                .as_str()
+                .unwrap_or("")
+                .contains("unsupported"),
+            "expected unsupported target error for {unsupported}, got: {unknown_verify}"
+        );
+    }
+
+    // 2. Compile counter.rfl across both native targets via MCP
     let target_specs: &[(&str, &[&str], &[&str])] = &[
         (
             "swiftui",
@@ -1905,18 +1886,6 @@ async fn target_aware_verify_and_five_target_compile_via_mcp() {
             &["refineldevkit", "interpreter", "runtime"],
         ),
         (
-            "web",
-            &["index.html", "styles.css", "app.js"],
-            &[
-                "react",
-                "reactdom",
-                "preact",
-                "vdom",
-                "virtualdom",
-                "refineldevkit",
-            ],
-        ),
-        (
             "compose",
             &[
                 "RefinelTokens.kt",
@@ -1925,21 +1894,6 @@ async fn target_aware_verify_and_five_target_compile_via_mcp() {
                 "CounterApp.kt",
             ],
             &["androidx.compose.material", "refineldevkit", "interpreter"],
-        ),
-        (
-            "winui3",
-            &[
-                "RefinelTokens.cs",
-                "RefinelCapabilities.cs",
-                "HomePage.xaml",
-                "HomePage.xaml.cs",
-            ],
-            &["refineldevkit", "interpreter", "react"],
-        ),
-        (
-            "gtk4",
-            &["style.css", "capabilities.rs", "home.rs"],
-            &["refineldevkit", "interpreter", "react"],
         ),
     ];
 
@@ -3026,7 +2980,7 @@ async fn openai_verify_probes_are_allowed_and_collapsed_in_work_log() {
             let response_body = if turn < 2 {
                 let arguments = json!({
                     "source": format!("(app Candidate{turn} (screen Home (view (text :id \"candidate\" :value \"x\"))))"),
-                    "target": "web"
+                    "target": "swiftui"
                 })
                 .to_string();
                 sse_tool_call(&format!("call_verify_{turn}"), "verify", &arguments)
@@ -3129,7 +3083,7 @@ async fn openai_repeated_verify_turns_are_stopped_with_guidance() {
             } else {
                 let arguments = json!({
                     "source": format!("(app Probe{turn} (screen Home (view (text :id \"p{turn}\" :value \"x\"))))"),
-                    "target": "web"
+                    "target": "swiftui"
                 })
                 .to_string();
                 sse_tool_call(&format!("call_verify_{turn}"), "verify", &arguments)
@@ -6175,7 +6129,7 @@ async fn apply_edits_accepts_flat_op_and_legacy_tool_entries() {
 #[test]
 fn mcp_tool_definitions_stay_compact() {
     let definitions = refinel_server::mcp::tool_definitions();
-    assert_eq!(definitions.len(), 11);
+    assert_eq!(definitions.len(), 12);
     let json = serde_json::to_string(&definitions).expect("serialize tool definitions");
     assert!(
         json.len() < 11000,
@@ -6188,6 +6142,7 @@ fn mcp_tool_definitions_stay_compact() {
         "update_node",
         "apply_edits",
         "propose_variants",
+        "list_assets",
         "list_components",
         "get_component",
         "upsert_component",
@@ -7506,5 +7461,127 @@ async fn dev_session_edits_imported_component_state_and_undoes_cleanly() {
         std::fs::read_to_string(&chip_path)
             .expect("read chip after undo")
             .contains(":bg \"#F1F1F1\"")
+    );
+}
+
+#[tokio::test]
+async fn navigation_shared_state_screen_switcher_and_scoped_node_edits_via_session_and_mcp() {
+    let source = include_str!("../../../examples/notes.rfl").to_string();
+    let session = DevSession::from_source(source, None).expect("load notes.rfl");
+
+    let initial = session.get_state().await;
+    assert_eq!(initial.screen, "Home");
+    assert_eq!(initial.screens, vec!["Home", "Detail", "Settings"]);
+    assert!(!initial.can_go_back);
+    assert_eq!(
+        initial.shared_state.get("author-name"),
+        Some(&RuntimeValue::Str("Alex".to_string()))
+    );
+
+    // Navigate via action to Detail(1)
+    let diff = session
+        .invoke_action("open-detail", vec![RuntimeValue::Int(1)])
+        .await
+        .expect("open detail");
+    assert_eq!(diff.screen.as_deref(), Some("Detail"));
+    assert_eq!(diff.can_go_back, Some(true));
+    assert!(diff.replace_state);
+
+    // Edit 'title' on active screen Detail (same node_id 'title' also exists on Home & Settings)
+    let mcp = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+    let update_res = mcp
+        .backend()
+        .call_tool(
+            "update_node",
+            json!({
+                "node_id": "title",
+                "prop": "size",
+                "value": 28
+            }),
+        )
+        .await
+        .expect("update Detail::title");
+    assert_eq!(update_res["ok"], json!(true));
+
+    // Also update 'title' on Settings explicitly via screen parameter without switching away from Detail
+    let settings_res = mcp
+        .backend()
+        .call_tool(
+            "update_node",
+            json!({
+                "screen": "Settings",
+                "node_id": "title",
+                "prop": "size",
+                "value": 26
+            }),
+        )
+        .await
+        .expect("update Settings::title");
+    assert_eq!(settings_res["ok"], json!(true));
+
+    // Verify Home::title stayed 24, Detail::title became 28, Settings::title became 26
+    let doc = session.get_document().await;
+    assert_eq!(doc.active_screen, "Detail");
+    let src = session.get_source().await.source;
+    let parsed = refinel_core::parse_app(&src).expect("reparse");
+    let size_of = |screen_idx: usize| {
+        parsed.screens[screen_idx]
+            .view
+            .find_by_id("title")
+            .unwrap()
+            .prop("size")
+            .unwrap()
+            .value
+            .clone()
+    };
+    assert_eq!(size_of(0), refinel_core::ast::PropValue::Literal(refinel_core::ast::LiteralValue::Int(24)));
+    assert_eq!(size_of(1), refinel_core::ast::PropValue::Literal(refinel_core::ast::LiteralValue::Int(28)));
+    assert_eq!(size_of(2), refinel_core::ast::PropValue::Literal(refinel_core::ast::LiteralValue::Int(26)));
+
+    // Upsert an app-wide shared state via MCP
+    let shared_res = mcp
+        .backend()
+        .call_tool(
+            "apply_edits",
+            json!({
+                "edits": [{
+                    "op": "upsert_state",
+                    "shared": true,
+                    "name": "show-archived",
+                    "type": "bool",
+                    "initial": false
+                }]
+            }),
+        )
+        .await
+        .expect("upsert shared state");
+    assert_eq!(shared_res["ok"], json!(true));
+    assert_eq!(
+        session.get_state().await.shared_state.get("show-archived"),
+        Some(&RuntimeValue::Bool(false))
+    );
+
+    // Navigate back restores Home and keeps shared state updates
+    let back_diff = session
+        .navigate_back()
+        .await
+        .expect("navigate back")
+        .expect("back diff");
+    assert_eq!(back_diff.screen.as_deref(), Some("Home"));
+    assert_eq!(back_diff.can_go_back, Some(false));
+
+    // Direct select_screen jumps to Settings and mutating shared author-name carries back to Home
+    let sel = session.select_screen("Settings").await.expect("select Settings");
+    assert_eq!(sel.screen.as_deref(), Some("Settings"));
+    session
+        .set_state("author-name", RuntimeValue::Str("Jordan".to_string()))
+        .await
+        .expect("set shared author-name");
+    session.select_screen("Home").await.expect("select Home");
+    let final_state = session.get_state().await;
+    assert_eq!(final_state.screen, "Home");
+    assert_eq!(
+        final_state.shared_state.get("author-name"),
+        Some(&RuntimeValue::Str("Jordan".to_string()))
     );
 }

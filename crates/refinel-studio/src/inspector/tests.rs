@@ -119,15 +119,20 @@ fn border_properties_expose_numeric_and_color_editors() {
     client.snapshot = Some(refinel_core::RuntimeSnapshot {
         app_name: "Test".to_string(),
         screen: "Home".to_string(),
+        screens: vec!["Home".to_string()],
+        can_go_back: false,
         tokens: TokensSnapshot {
             colors: Vec::new(),
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
+        shared_state: std::collections::BTreeMap::new(),
         tree: node,
         revision: 1,
         component_prop_links: Default::default(),
@@ -449,15 +454,20 @@ fn unset_numeric_shows_auto_while_explicit_zero_shows_zero() {
     client.snapshot = Some(refinel_core::RuntimeSnapshot {
         app_name: "Test".to_string(),
         screen: "Home".to_string(),
+        screens: vec!["Home".to_string()],
+        can_go_back: false,
         tokens: TokensSnapshot {
             colors: Vec::new(),
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
+        shared_state: std::collections::BTreeMap::new(),
         tree: root_node,
         revision: 1,
         component_prop_links: Default::default(),
@@ -582,15 +592,20 @@ fn inspector_specs_reflect_template_live_overrides_for_loop_items() {
     client.snapshot = Some(refinel_core::RuntimeSnapshot {
         app_name: "Test".to_string(),
         screen: "Home".to_string(),
+        screens: vec!["Home".to_string()],
+        can_go_back: false,
         tokens: TokensSnapshot {
             colors: Vec::new(),
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
+        shared_state: std::collections::BTreeMap::new(),
         tree: root,
         revision: 1,
         component_prop_links: Default::default(),
@@ -662,15 +677,20 @@ fn root_node_hides_width_and_height_even_when_present_while_children_keep_them()
     client.snapshot = Some(refinel_core::RuntimeSnapshot {
         app_name: "Test".to_string(),
         screen: "Home".to_string(),
+        screens: vec!["Home".to_string()],
+        can_go_back: false,
         tokens: TokensSnapshot {
             colors: Vec::new(),
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
+        shared_state: std::collections::BTreeMap::new(),
         tree: root,
         revision: 1,
         component_prop_links: Default::default(),
@@ -735,7 +755,7 @@ fn root_node_hides_width_and_height_even_when_present_while_children_keep_them()
 fn edit_pane_labels_and_parse_roundtrip() {
     assert_eq!(
         EditPane::ALL.map(EditPane::label),
-        ["要素", "スタイル", "テーマ"]
+        ["要素", "スタイル", "テーマ", "アセット"]
     );
     for pane in EditPane::ALL {
         assert_eq!(EditPane::from_index(pane.index()), pane);
@@ -744,6 +764,7 @@ fn edit_pane_labels_and_parse_roundtrip() {
     assert_eq!(EditPane::parse("element"), Some(EditPane::Element));
     assert_eq!(EditPane::parse("style"), Some(EditPane::Style));
     assert_eq!(EditPane::parse("theme"), Some(EditPane::Theme));
+    assert_eq!(EditPane::parse("assets"), Some(EditPane::Assets));
     assert_eq!(EditPane::parse("unknown"), None);
 }
 
@@ -768,6 +789,8 @@ fn element_color_token_slot_uses_detach_picker_input() {
     client.snapshot = Some(refinel_core::RuntimeSnapshot {
         app_name: "Test".to_string(),
         screen: "Home".to_string(),
+        screens: vec!["Home".to_string()],
+        can_go_back: false,
         tokens: TokensSnapshot {
             colors: vec![refinel_core::ColorTokenSnapshot {
                 name: "primary".to_string(),
@@ -777,10 +800,13 @@ fn element_color_token_slot_uses_detach_picker_input() {
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
+        shared_state: std::collections::BTreeMap::new(),
         tree: btn,
         revision: 1,
         component_prop_links: Default::default(),
@@ -1028,15 +1054,20 @@ fn motion_input_specs_include_timing_and_selected_keyframe_fields() {
     client.snapshot = Some(refinel_core::RuntimeSnapshot {
         app_name: "Motion".to_string(),
         screen: "Home".to_string(),
+        screens: vec!["Home".to_string()],
+        can_go_back: false,
         tokens: TokensSnapshot {
             colors: Vec::new(),
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
+        shared_state: std::collections::BTreeMap::new(),
         tree: root_node,
         revision: 1,
         component_prop_links: Default::default(),
@@ -1292,15 +1323,20 @@ fn width_height_mode_switch_handles_content_fill_and_fixed() {
     client.snapshot = Some(refinel_core::RuntimeSnapshot {
         app_name: "Test".to_string(),
         screen: "Home".to_string(),
+        screens: vec!["Home".to_string()],
+        can_go_back: false,
         tokens: TokensSnapshot {
             colors: Vec::new(),
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
+        shared_state: std::collections::BTreeMap::new(),
         tree: root_node,
         revision: 1,
         component_prop_links: Default::default(),
@@ -1393,15 +1429,20 @@ fn animation_trigger_sources_collect_target_ids_for_events() {
     client.snapshot = Some(refinel_core::RuntimeSnapshot {
         app_name: "Test".to_string(),
         screen: "Home".to_string(),
+        screens: vec!["Home".to_string()],
+        can_go_back: false,
         tokens: TokensSnapshot {
             colors: Vec::new(),
             spaces: Vec::new(),
             radii: Vec::new(),
             styles: Vec::new(),
+            assets: Vec::new(),
+            project_root: None,
             usage_counts: std::collections::BTreeMap::new(),
         },
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
+        shared_state: std::collections::BTreeMap::new(),
         tree,
         revision: 1,
         component_prop_links: Default::default(),

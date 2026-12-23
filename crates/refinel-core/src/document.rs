@@ -5,9 +5,9 @@
 //! rendered to canonical S-expressions by the printer module.
 
 use crate::ast::{
-    ActionDecl, App, ComponentDecl, ComponentParamKind, EnumDecl, Expr, FnDecl, Pattern,
-    PayloadPattern, PropValue, RecordDecl, Screen, StateDecl, Stmt, StyleDef, TickDecl, Tokens,
-    ValueType, ViewNode, ViewStateOverride,
+    ActionDecl, App, AssetDecl, ComponentDecl, ComponentParamKind, EnumDecl, Expr, FnDecl,
+    Pattern, PayloadPattern, PropValue, RecordDecl, Screen, StateDecl, Stmt, StyleDef, TickDecl,
+    Tokens, ValueType, ViewNode, ViewStateOverride,
 };
 use crate::sexpr::format_number;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1105,6 +1105,15 @@ pub enum StmtSpec {
     Animate {
         node_id: String,
     },
+    Navigate {
+        screen: String,
+        args: Vec<ExprSpec>,
+    },
+    Replace {
+        screen: String,
+        args: Vec<ExprSpec>,
+    },
+    Back,
     If {
         cond: ExprSpec,
         then_branch: Box<StmtSpec>,
@@ -1137,6 +1146,15 @@ impl StmtSpec {
             Stmt::Animate { node_id, .. } => StmtSpec::Animate {
                 node_id: node_id.clone(),
             },
+            Stmt::Navigate { screen, args, .. } => StmtSpec::Navigate {
+                screen: screen.clone(),
+                args: args.iter().map(ExprSpec::from_ast).collect(),
+            },
+            Stmt::Replace { screen, args, .. } => StmtSpec::Replace {
+                screen: screen.clone(),
+                args: args.iter().map(ExprSpec::from_ast).collect(),
+            },
+            Stmt::Back { .. } => StmtSpec::Back,
             Stmt::If {
                 cond,
                 then_branch,
@@ -1203,6 +1221,35 @@ impl StmtSpec {
                 let mut map = Map::new();
                 map.insert("kind".to_string(), Value::String("animate".to_string()));
                 map.insert("node".to_string(), Value::String(node_id.clone()));
+                Value::Object(map)
+            }
+            StmtSpec::Navigate { screen, args } => {
+                let mut map = Map::new();
+                map.insert("kind".to_string(), Value::String("navigate".to_string()));
+                map.insert("screen".to_string(), Value::String(screen.clone()));
+                if !args.is_empty() {
+                    map.insert(
+                        "args".to_string(),
+                        Value::Array(args.iter().map(ExprSpec::to_json_value).collect()),
+                    );
+                }
+                Value::Object(map)
+            }
+            StmtSpec::Replace { screen, args } => {
+                let mut map = Map::new();
+                map.insert("kind".to_string(), Value::String("replace".to_string()));
+                map.insert("screen".to_string(), Value::String(screen.clone()));
+                if !args.is_empty() {
+                    map.insert(
+                        "args".to_string(),
+                        Value::Array(args.iter().map(ExprSpec::to_json_value).collect()),
+                    );
+                }
+                Value::Object(map)
+            }
+            StmtSpec::Back => {
+                let mut map = Map::new();
+                map.insert("kind".to_string(), Value::String("back".to_string()));
                 Value::Object(map)
             }
             StmtSpec::If {
@@ -1313,6 +1360,34 @@ impl StmtSpec {
                         node_id: node_id.to_string(),
                     });
                 }
+                "navigate" | "replace" => {
+                    let screen = map
+                        .get("screen")
+                        .or_else(|| map.get("target"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("'{kind}' statement requires string 'screen'"))?
+                        .to_string();
+                    let args = match map.get("args") {
+                        Some(Value::Array(items)) => items
+                            .iter()
+                            .map(ExprSpec::from_json_value)
+                            .collect::<Result<Vec<_>, _>>()?,
+                        Some(Value::Null) | None => Vec::new(),
+                        Some(_) => {
+                            return Err(format!(
+                                "'{kind}' statement 'args' must be an array of expressions"
+                            ));
+                        }
+                    };
+                    return Ok(if kind == "navigate" {
+                        StmtSpec::Navigate { screen, args }
+                    } else {
+                        StmtSpec::Replace { screen, args }
+                    });
+                }
+                "back" => {
+                    return Ok(StmtSpec::Back);
+                }
                 "if" => {
                     let cond = ExprSpec::from_json_value(
                         map.get("cond")
@@ -1394,6 +1469,7 @@ pub enum PropValueSpec {
     },
     StyleRef(String),
     IconRef(String),
+    AssetRef(String),
     ActionCall {
         name: String,
         args: Vec<ExprSpec>,
@@ -1420,6 +1496,7 @@ impl PropValueSpec {
             },
             PropValue::StyleRef { name, .. } => PropValueSpec::StyleRef(name.clone()),
             PropValue::IconRef { name, .. } => PropValueSpec::IconRef(name.clone()),
+            PropValue::AssetRef { name, .. } => PropValueSpec::AssetRef(name.clone()),
             PropValue::ActionCall { name, args } => PropValueSpec::ActionCall {
                 name: name.clone(),
                 args: args.iter().map(ExprSpec::from_ast).collect(),
@@ -1468,6 +1545,10 @@ impl PropValueSpec {
             PropValueSpec::IconRef(name) => {
                 let name = name.trim_start_matches(':').trim_start_matches("icon/");
                 Value::String(format!(":icon/{name}"))
+            }
+            PropValueSpec::AssetRef(name) => {
+                let name = name.trim_start_matches(':').trim_start_matches("asset/");
+                Value::String(format!(":asset/{name}"))
             }
             PropValueSpec::ActionCall { name, args } => {
                 let mut map = Map::new();
@@ -1518,6 +1599,9 @@ impl PropValueSpec {
                             }
                             "icon" if !name.is_empty() => {
                                 return Ok(PropValueSpec::IconRef(name.to_string()));
+                            }
+                            "asset" if !name.is_empty() => {
+                                return Ok(PropValueSpec::AssetRef(name.to_string()));
                             }
                             "style" if !name.is_empty() => {
                                 return Ok(PropValueSpec::StyleRef(
@@ -1914,6 +1998,8 @@ impl TickSpec {
 pub struct ScreenSpec {
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ParamSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<StateSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<FnSpec>,
@@ -1928,6 +2014,14 @@ impl ScreenSpec {
     pub fn from_ast(screen: &Screen) -> Self {
         ScreenSpec {
             name: screen.name.clone(),
+            params: screen
+                .params
+                .iter()
+                .map(|p| ParamSpec {
+                    name: p.name.clone(),
+                    ty: Some(TypeSpec::from_ast(&p.ty)),
+                })
+                .collect(),
             states: screen.states.iter().map(StateSpec::from_ast).collect(),
             functions: screen.functions.iter().map(FnSpec::from_ast).collect(),
             actions: screen.actions.iter().map(ActionSpec::from_ast).collect(),
@@ -2042,6 +2136,21 @@ impl ComponentSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetSpec {
+    pub name: String,
+    pub path: String,
+}
+
+impl AssetSpec {
+    pub fn from_ast(decl: &AssetDecl) -> Self {
+        AssetSpec {
+            name: decl.name.clone(),
+            path: decl.path.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DocumentSpec {
     #[serde(rename = "app")]
@@ -2052,6 +2161,8 @@ pub struct DocumentSpec {
     pub components: Vec<ComponentSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<AssetSpec>,
     #[serde(default, skip_serializing_if = "TokensSpec::is_empty")]
     pub tokens: TokensSpec,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2062,6 +2173,8 @@ pub struct DocumentSpec {
     pub enums: Vec<EnumSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<FnSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<StateSpec>,
     pub screens: Vec<ScreenSpec>,
 }
 
@@ -2072,6 +2185,7 @@ impl DocumentSpec {
             imports: Vec::new(),
             components: Vec::new(),
             capabilities: app.capabilities.iter().map(|c| c.name.clone()).collect(),
+            assets: app.assets.iter().map(AssetSpec::from_ast).collect(),
             tokens: TokensSpec::from_ast(&app.tokens),
             styles: app.styles.iter().map(StyleSpec::from_ast).collect(),
             records: app
@@ -2087,6 +2201,7 @@ impl DocumentSpec {
                 .map(EnumSpec::from_ast)
                 .collect(),
             functions: app.functions.iter().map(FnSpec::from_ast).collect(),
+            states: app.states.iter().map(StateSpec::from_ast).collect(),
             screens: app.screens.iter().map(ScreenSpec::from_ast).collect(),
         }
     }

@@ -107,20 +107,7 @@ pub struct CapabilitySignature {
     pub supported_targets: &'static [TargetId],
 }
 
-const ALL_TARGETS: &[TargetId] = &[
-    TargetId::SwiftUi,
-    TargetId::Web,
-    TargetId::Compose,
-    TargetId::WinUi3,
-    TargetId::Gtk4,
-];
-
-const NATIVE_TARGETS: &[TargetId] = &[
-    TargetId::SwiftUi,
-    TargetId::Compose,
-    TargetId::WinUi3,
-    TargetId::Gtk4,
-];
+const ALL_TARGETS: &[TargetId] = &[TargetId::SwiftUi, TargetId::Compose];
 
 static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|| {
     let http_headers = || ValueType::List(Box::new(ValueType::Named("HttpHeader".to_string())));
@@ -139,7 +126,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
             optional_params: Vec::new(),
             ret: ValueType::Unit,
             is_async: false,
-            supported_targets: NATIVE_TARGETS,
+            supported_targets: ALL_TARGETS,
         },
         CapabilitySignature {
             name: "biometrics/authenticate",
@@ -147,7 +134,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
             optional_params: Vec::new(),
             ret: ValueType::Bool,
             is_async: true,
-            supported_targets: NATIVE_TARGETS,
+            supported_targets: ALL_TARGETS,
         },
         CapabilitySignature {
             name: "http/get",
@@ -158,12 +145,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
                 err: Box::new(ValueType::Named("HttpError".to_string())),
             },
             is_async: true,
-            supported_targets: &[
-                TargetId::SwiftUi,
-                TargetId::Web,
-                TargetId::Compose,
-                TargetId::WinUi3,
-            ],
+            supported_targets: ALL_TARGETS,
         },
         CapabilitySignature {
             name: "http/post",
@@ -174,12 +156,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
                 err: Box::new(ValueType::Named("HttpError".to_string())),
             },
             is_async: true,
-            supported_targets: &[
-                TargetId::SwiftUi,
-                TargetId::Web,
-                TargetId::Compose,
-                TargetId::WinUi3,
-            ],
+            supported_targets: ALL_TARGETS,
         },
         CapabilitySignature {
             name: "http/post-json",
@@ -190,12 +167,7 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
                 err: Box::new(ValueType::Named("HttpError".to_string())),
             },
             is_async: true,
-            supported_targets: &[
-                TargetId::SwiftUi,
-                TargetId::Web,
-                TargetId::Compose,
-                TargetId::WinUi3,
-            ],
+            supported_targets: ALL_TARGETS,
         },
     ]
 });
@@ -213,6 +185,7 @@ const RESERVED_FORMS: &[&str] = &[
     "app",
     "capabilities",
     "use",
+    "assets",
     "tokens",
     "record",
     "enum",
@@ -242,9 +215,11 @@ const RESERVED_FORMS: &[&str] = &[
     "or",
     "mod",
     "call",
+    "navigate",
+    "back",
 ];
 
-const IMPURE_FORMS: &[&str] = &["set!", "await", "do"];
+const IMPURE_FORMS: &[&str] = &["set!", "await", "do", "navigate", "back"];
 
 pub fn lookup_capability(name: &str) -> Option<&'static CapabilitySignature> {
     CAPABILITY_REGISTRY.iter().find(|sig| sig.name == name)
@@ -308,6 +283,8 @@ pub fn verify_app_for_target(source: &str, app: &App, target: Option<TargetId>) 
         records_by_name: HashMap::new(),
         enums_by_name: HashMap::new(),
         app_fns: HashMap::new(),
+        app_states: HashMap::new(),
+        screens_by_name: HashMap::new(),
     };
     verifier.verify();
     let mut seen = HashSet::new();
@@ -334,6 +311,7 @@ pub fn verify_app_for_target(source: &str, app: &App, target: Option<TargetId>) 
 fn component_check_app(app: &App, comp: &ComponentDecl) -> App {
     let mut synthetic = app.clone();
     synthetic.components = Vec::new();
+    synthetic.states = Vec::new();
     let states = comp
         .params
         .iter()
@@ -366,6 +344,7 @@ fn component_check_app(app: &App, comp: &ComponentDecl) -> App {
     synthetic.screens = vec![Screen {
         name: comp.name.clone(),
         name_span: comp.name_span,
+        params: Vec::new(),
         states,
         functions: Vec::new(),
         actions,
@@ -447,6 +426,12 @@ pub fn infer_expr_type(
         records_by_name: app.records.iter().map(|r| (r.name.as_str(), r)).collect(),
         enums_by_name: app.enums.iter().map(|e| (e.name.as_str(), e)).collect(),
         app_fns: app.functions.iter().map(|f| (f.name.as_str(), f)).collect(),
+        app_states: app
+            .states
+            .iter()
+            .map(|s| (s.name.as_str(), s.ty.clone()))
+            .collect(),
+        screens_by_name: app.screens.iter().map(|s| (s.name.as_str(), s)).collect(),
     };
     let screen_fns: HashMap<&str, &FnDecl> = screen
         .map(|s| s.functions.iter().map(|f| (f.name.as_str(), f)).collect())
@@ -536,7 +521,10 @@ pub fn stmt_contains_async_capability(stmt: &Stmt) -> bool {
         Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
             expr_contains_async_capability(value)
         }
-        Stmt::Animate { .. } => false,
+        Stmt::Animate { .. } | Stmt::Back { .. } => false,
+        Stmt::Navigate { args, .. } | Stmt::Replace { args, .. } => {
+            args.iter().any(expr_contains_async_capability)
+        }
         Stmt::If {
             cond,
             then_branch,
@@ -629,7 +617,10 @@ pub fn stmt_contains_any_capability(stmt: &Stmt) -> bool {
         Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
             expr_contains_any_capability(value)
         }
-        Stmt::Animate { .. } => false,
+        Stmt::Animate { .. } | Stmt::Back { .. } => false,
+        Stmt::Navigate { args, .. } | Stmt::Replace { args, .. } => {
+            args.iter().any(expr_contains_any_capability)
+        }
         Stmt::If {
             cond,
             then_branch,
@@ -729,6 +720,8 @@ struct Verifier<'a> {
     records_by_name: HashMap<&'a str, &'a RecordDecl>,
     enums_by_name: HashMap<&'a str, &'a EnumDecl>,
     app_fns: HashMap<&'a str, &'a FnDecl>,
+    app_states: HashMap<&'a str, ValueType>,
+    screens_by_name: HashMap<&'a str, &'a Screen>,
 }
 
 impl<'a> Verifier<'a> {
@@ -770,10 +763,12 @@ impl<'a> Verifier<'a> {
         }
 
         self.verify_capabilities();
+        self.verify_assets();
         self.verify_tokens();
         self.verify_styles();
         self.verify_types();
         self.verify_app_functions();
+        self.verify_app_states();
         self.verify_components();
         self.verify_screens();
     }
@@ -1013,6 +1008,28 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    fn verify_assets(&mut self) {
+        let mut seen_assets = HashSet::new();
+        for asset in &self.app.assets {
+            if asset.name.trim().is_empty() {
+                self.error(
+                    "invalid_asset_name",
+                    "asset name cannot be empty",
+                    asset.name_span,
+                );
+            } else if !seen_assets.insert(asset.name.as_str()) {
+                self.error(
+                    "duplicate_asset",
+                    format!("duplicate asset ':asset/{}'", asset.name),
+                    asset.span,
+                );
+            }
+            if let Err(msg) = validate_asset_path(&asset.path) {
+                self.error("invalid_asset_path", msg, asset.path_span);
+            }
+        }
+    }
+
     fn verify_tokens(&mut self) {
         let mut seen_colors = HashSet::new();
         for color in &self.app.tokens.colors {
@@ -1152,7 +1169,7 @@ impl<'a> Verifier<'a> {
             return;
         }
         match prop.name.as_str() {
-            "color" | "bg" | "border-color" => match &prop.value {
+            "color" | "bg" | "border-color" | "accent" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
                         self.error(
@@ -1605,8 +1622,56 @@ impl<'a> Verifier<'a> {
         let empty_screen_fns: HashMap<&'a str, &'a FnDecl> = HashMap::new();
         self.check_fn_call_graph(&self.app.functions, &empty_screen_fns);
 
+        let app_state_names: HashSet<&'a str> =
+            self.app.states.iter().map(|st| st.name.as_str()).collect();
+        let forbidden = (!app_state_names.is_empty()).then_some(&app_state_names);
         for f in &self.app.functions {
-            self.verify_fn_body(f, &empty_screen_fns, None);
+            self.verify_fn_body(f, &empty_screen_fns, forbidden);
+        }
+    }
+
+    fn verify_app_states(&mut self) {
+        let empty_screen_fns: HashMap<&'a str, &'a FnDecl> = HashMap::new();
+        let empty_env: HashMap<&'a str, InferredType> = HashMap::new();
+        let pure_ctx = CheckCtx {
+            screen_fns: &empty_screen_fns,
+            allow_capabilities: false,
+            enclosing_fn: None,
+            forbidden_states: None,
+        };
+        for st in &self.app.states {
+            if st.ty == ValueType::Unit {
+                self.error(
+                    "invalid_state_type",
+                    format!("shared state '{}' cannot have type :unit", st.name),
+                    st.span,
+                );
+            } else {
+                self.verify_value_type(
+                    &st.ty,
+                    st.span,
+                    false,
+                    &format!("shared state '{}'", st.name),
+                );
+            }
+            if self
+                .app_states
+                .insert(st.name.as_str(), st.ty.clone())
+                .is_some()
+            {
+                self.error(
+                    "duplicate_state",
+                    format!("duplicate shared state '{}'", st.name),
+                    st.name_span,
+                );
+            }
+            let init_ty = self.check_expr(&st.init, &empty_env, &pure_ctx, Some(&st.ty));
+            self.expect_assignable(
+                &init_ty,
+                &st.ty,
+                st.init.span(),
+                &format!("shared state '{}' initializer", st.name),
+            );
         }
     }
 
@@ -1756,15 +1821,59 @@ impl<'a> Verifier<'a> {
             );
             return;
         }
-        let mut seen_screens = HashSet::new();
-        for screen in &self.app.screens {
-            if !seen_screens.insert(screen.name.as_str()) {
+        for (idx, screen) in self.app.screens.iter().enumerate() {
+            if self
+                .screens_by_name
+                .insert(screen.name.as_str(), screen)
+                .is_some()
+            {
                 self.error(
                     "duplicate_screen",
                     format!("duplicate screen '{}'", screen.name),
                     screen.name_span,
                 );
             }
+            if idx == 0 && !screen.params.is_empty() {
+                self.error(
+                    "entry_screen_params",
+                    format!(
+                        "entry screen '{}' cannot declare parameters; pass parameters only to screens reached via navigate/replace",
+                        screen.name
+                    ),
+                    screen.params[0].span,
+                );
+            }
+            let mut seen_params = HashSet::new();
+            for param in &screen.params {
+                if !seen_params.insert(param.name.as_str()) {
+                    self.error(
+                        "duplicate_param",
+                        format!(
+                            "duplicate parameter '{}' in screen '{}'",
+                            param.name, screen.name
+                        ),
+                        param.name_span,
+                    );
+                }
+                if self.app_states.contains_key(param.name.as_str()) {
+                    self.error(
+                        "duplicate_state",
+                        format!(
+                            "parameter '{}' in screen '{}' duplicates an app shared state",
+                            param.name, screen.name
+                        ),
+                        param.name_span,
+                    );
+                }
+                self.verify_value_type(
+                    &param.ty,
+                    param.ty_span,
+                    false,
+                    &format!("parameter '{}' of screen '{}'", param.name, screen.name),
+                );
+            }
+        }
+        for screen in &self.app.screens {
             self.verify_screen(screen);
         }
     }
@@ -1796,8 +1905,14 @@ impl<'a> Verifier<'a> {
         }
         self.check_fn_call_graph(&screen.functions, &screen_fns);
 
-        // 2. Collect screen state names (so pure functions give helpful error if referencing state)
+        // 2. Collect state & screen param names (so pure functions give helpful error if referencing state)
         let mut state_names_set: HashSet<&'a str> = HashSet::new();
+        for st in &self.app.states {
+            state_names_set.insert(st.name.as_str());
+        }
+        for param in &screen.params {
+            state_names_set.insert(param.name.as_str());
+        }
         for st in &screen.states {
             state_names_set.insert(st.name.as_str());
         }
@@ -1807,9 +1922,19 @@ impl<'a> Verifier<'a> {
             self.verify_fn_body(f, &screen_fns, Some(&state_names_set));
         }
 
-        // 3. Validate states
-        let mut state_types: HashMap<&'a str, ValueType> = HashMap::new();
-        let empty_env: HashMap<&'a str, InferredType> = HashMap::new();
+        // 3. Validate states (mutable = app shared states + screen local states;
+        //    readable = mutable + screen params)
+        let mut state_types: HashMap<&'a str, ValueType> = self.app_states.clone();
+        let mut screen_param_names: HashSet<&'a str> = HashSet::new();
+        let mut init_env: HashMap<&'a str, InferredType> = self
+            .app_states
+            .iter()
+            .map(|(k, v)| (*k, InferredType::Known(v.clone())))
+            .collect();
+        for param in &screen.params {
+            screen_param_names.insert(param.name.as_str());
+            init_env.insert(param.name.as_str(), InferredType::Known(param.ty.clone()));
+        }
         let pure_ctx = CheckCtx {
             screen_fns: &screen_fns,
             allow_capabilities: false,
@@ -1831,7 +1956,25 @@ impl<'a> Verifier<'a> {
                     &format!("state '{}' in screen '{}'", st.name, screen.name),
                 );
             }
-            if state_types
+            if self.app_states.contains_key(st.name.as_str()) {
+                self.error(
+                    "duplicate_state",
+                    format!(
+                        "state '{}' in screen '{}' duplicates an app shared state",
+                        st.name, screen.name
+                    ),
+                    st.name_span,
+                );
+            } else if screen_param_names.contains(st.name.as_str()) {
+                self.error(
+                    "duplicate_state",
+                    format!(
+                        "state '{}' in screen '{}' duplicates a screen parameter",
+                        st.name, screen.name
+                    ),
+                    st.name_span,
+                );
+            } else if state_types
                 .insert(st.name.as_str(), st.ty.clone())
                 .is_some()
             {
@@ -1841,7 +1984,7 @@ impl<'a> Verifier<'a> {
                     st.name_span,
                 );
             }
-            let init_ty = self.check_expr(&st.init, &empty_env, &pure_ctx, Some(&st.ty));
+            let init_ty = self.check_expr(&st.init, &init_env, &pure_ctx, Some(&st.ty));
             self.expect_assignable(
                 &init_ty,
                 &st.ty,
@@ -1869,10 +2012,13 @@ impl<'a> Verifier<'a> {
         }
 
         // 5. Validate action bodies
-        let base_env: HashMap<&'a str, InferredType> = state_types
+        let mut base_env: HashMap<&'a str, InferredType> = state_types
             .iter()
             .map(|(k, v)| (*k, InferredType::Known(v.clone())))
             .collect();
+        for param in &screen.params {
+            base_env.insert(param.name.as_str(), InferredType::Known(param.ty.clone()));
+        }
         let mut animation_targets: HashMap<&'a str, bool> = HashMap::new();
         collect_view_animation_targets(&screen.view, &mut animation_targets);
         let action_ctx = CheckCtx {
@@ -1913,6 +2059,7 @@ impl<'a> Verifier<'a> {
             self.check_stmt(
                 &action.body,
                 &state_types,
+                &screen_param_names,
                 &action_env,
                 &action_ctx,
                 &animation_targets,
@@ -2035,11 +2182,11 @@ impl<'a> Verifier<'a> {
                     if let Some((event, source_id)) =
                         crate::ast::parse_animation_trigger_keyword(raw)
                     {
-                        if !matches!(event, "tap" | "submit") {
+                        if !matches!(event, "tap" | "submit" | "change") {
                             self.error(
                                 "invalid_prop_value",
                                 format!(
-                                    "unknown animation trigger event '{event}' in ':animate-on' (use :tap/<button-id> or :submit/<text-field-id>)"
+                                    "unknown animation trigger event '{event}' in ':animate-on' (use :tap/<button-id>, :submit/<text-field-id>, or :change/<control-id>)"
                                 ),
                                 prop.value_span,
                             );
@@ -2047,13 +2194,21 @@ impl<'a> Verifier<'a> {
                             let valid_source = matches!(
                                 (event, source.kind),
                                 ("tap", ViewKind::Button)
-                                    | ("submit", ViewKind::TextField)
+                                    | ("submit", ViewKind::TextField | ViewKind::PasswordField)
+                                    | (
+                                        "change",
+                                        ViewKind::Toggle
+                                            | ViewKind::Checkbox
+                                            | ViewKind::Slider
+                                            | ViewKind::Select
+                                            | ViewKind::DatePicker
+                                    )
                             );
                             if !valid_source {
-                                let expected = if event == "tap" {
-                                    "a button node"
-                                } else {
-                                    "a text-field node"
+                                let expected = match event {
+                                    "tap" => "a button node",
+                                    "submit" => "a text-field or password-field node",
+                                    _ => "a toggle, checkbox, slider, select, or date-picker node",
                                 };
                                 self.error(
                                     "invalid_animation_trigger_source",
@@ -2105,6 +2260,7 @@ impl<'a> Verifier<'a> {
         &mut self,
         stmt: &'a Stmt,
         state_types: &HashMap<&'a str, ValueType>,
+        screen_params: &HashSet<&'a str>,
         env: &HashMap<&'a str, InferredType>,
         ctx: &CheckCtx<'_, 'a>,
         animation_targets: &HashMap<&'a str, bool>,
@@ -2112,7 +2268,7 @@ impl<'a> Verifier<'a> {
         match stmt {
             Stmt::Do { stmts, .. } => {
                 for s in stmts {
-                    self.check_stmt(s, state_types, env, ctx, animation_targets);
+                    self.check_stmt(s, state_types, screen_params, env, ctx, animation_targets);
                 }
             }
             Stmt::Set {
@@ -2132,11 +2288,19 @@ impl<'a> Verifier<'a> {
                 }
                 None => {
                     let _ = self.check_expr(value, env, ctx, None);
-                    self.error(
-                        "unknown_state",
-                        format!("set! references undeclared state '{target}'"),
-                        *target_span,
-                    );
+                    if screen_params.contains(target.as_str()) {
+                        self.error(
+                            "immutable_screen_param",
+                            format!("cannot mutate read-only screen parameter '{target}' with set!"),
+                            *target_span,
+                        );
+                    } else {
+                        self.error(
+                            "unknown_state",
+                            format!("set! references undeclared state '{target}'"),
+                            *target_span,
+                        );
+                    }
                 }
             },
             Stmt::Await { expr, span } => {
@@ -2172,6 +2336,62 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
+            Stmt::Navigate {
+                screen,
+                screen_span,
+                args,
+                span,
+            }
+            | Stmt::Replace {
+                screen,
+                screen_span,
+                args,
+                span,
+            } => {
+                let op = if matches!(stmt, Stmt::Navigate { .. }) {
+                    "navigate"
+                } else {
+                    "replace"
+                };
+                match self.screens_by_name.get(screen.as_str()).copied() {
+                    Some(target_screen) => {
+                        if args.len() != target_screen.params.len() {
+                            self.error(
+                                "screen_arity_mismatch",
+                                format!(
+                                    "{op} to screen '{screen}' expects {} argument(s), got {}",
+                                    target_screen.params.len(),
+                                    args.len()
+                                ),
+                                *span,
+                            );
+                        }
+                        for (idx, arg) in args.iter().enumerate() {
+                            let expected = target_screen.params.get(idx).map(|p| &p.ty);
+                            let actual = self.check_expr(arg, env, ctx, expected);
+                            if let Some(exp) = expected {
+                                self.expect_assignable(
+                                    &actual,
+                                    exp,
+                                    arg.span(),
+                                    &format!("argument {} of {op} to screen '{screen}'", idx + 1),
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        for arg in args {
+                            self.check_expr(arg, env, ctx, None);
+                        }
+                        self.error(
+                            "unknown_screen",
+                            format!("{op} references undeclared screen '{screen}'"),
+                            *screen_span,
+                        );
+                    }
+                }
+            }
+            Stmt::Back { .. } => {}
             Stmt::If {
                 cond,
                 then_branch,
@@ -2180,9 +2400,16 @@ impl<'a> Verifier<'a> {
             } => {
                 let cond_ty = self.check_expr(cond, env, ctx, Some(&ValueType::Bool));
                 self.expect_assignable(&cond_ty, &ValueType::Bool, cond.span(), "if condition");
-                self.check_stmt(then_branch, state_types, env, ctx, animation_targets);
+                self.check_stmt(
+                    then_branch,
+                    state_types,
+                    screen_params,
+                    env,
+                    ctx,
+                    animation_targets,
+                );
                 if let Some(eb) = else_branch {
-                    self.check_stmt(eb, state_types, env, ctx, animation_targets);
+                    self.check_stmt(eb, state_types, screen_params, env, ctx, animation_targets);
                 }
             }
             Stmt::Let { bindings, body, .. } => {
@@ -2191,7 +2418,14 @@ impl<'a> Verifier<'a> {
                     let val_ty = self.check_expr(&binding.value, &local_env, ctx, None);
                     local_env.insert(binding.name.as_str(), val_ty);
                 }
-                self.check_stmt(body, state_types, &local_env, ctx, animation_targets);
+                self.check_stmt(
+                    body,
+                    state_types,
+                    screen_params,
+                    &local_env,
+                    ctx,
+                    animation_targets,
+                );
             }
             Stmt::Match {
                 scrutinee,
@@ -2203,7 +2437,14 @@ impl<'a> Verifier<'a> {
                 for arm in arms {
                     let mut arm_env = env.clone();
                     self.check_pattern(&arm.pattern, &scrut_ty, &mut arm_env, &mut tracker);
-                    self.check_stmt(&arm.body, state_types, &arm_env, ctx, animation_targets);
+                    self.check_stmt(
+                        &arm.body,
+                        state_types,
+                        screen_params,
+                        &arm_env,
+                        ctx,
+                        animation_targets,
+                    );
                 }
                 self.finish_exhaustiveness(&scrut_ty, &tracker, *span);
             }
@@ -4742,19 +4983,80 @@ impl<'a> Verifier<'a> {
                     node.span,
                 );
             }
-            ViewKind::TextField if node.prop("bind").is_none() => {
+            ViewKind::Image if node.prop("src").is_none() => {
                 self.error(
                     "missing_required_prop",
-                    "text-field node requires ':bind' property",
+                    "image node requires ':src' property",
                     node.span,
                 );
+            }
+            ViewKind::TextField
+            | ViewKind::TextArea
+            | ViewKind::PasswordField
+            | ViewKind::Toggle
+            | ViewKind::Checkbox
+            | ViewKind::Slider
+            | ViewKind::DatePicker
+                if node.prop("bind").is_none() =>
+            {
+                self.error(
+                    "missing_required_prop",
+                    format!("{} node requires ':bind' property", node.kind.as_str()),
+                    node.span,
+                );
+            }
+            ViewKind::Select => {
+                if node.prop("bind").is_none() {
+                    self.error(
+                        "missing_required_prop",
+                        "select node requires ':bind' property",
+                        node.span,
+                    );
+                }
+                if node.prop("options").is_none() {
+                    self.error(
+                        "missing_required_prop",
+                        "select node requires ':options' property",
+                        node.span,
+                    );
+                }
             }
             _ => {}
         }
 
+        // Cross-property range validation for slider
+        if node.kind == ViewKind::Slider {
+            let min_val = node.prop("min").and_then(|p| static_number(&p.value));
+            let max_val = node.prop("max").and_then(|p| static_number(&p.value));
+            if let (Some(min), Some(max)) = (min_val, max_val)
+                && min >= max
+            {
+                let span = node
+                    .prop("max")
+                    .map_or(node.span, |p| p.value_span);
+                self.error(
+                    "invalid_prop_value",
+                    format!("slider ':min' ({min}) must be less than ':max' ({max})"),
+                    span,
+                );
+            }
+        }
+
         // 4. Children & condition validation
         match node.kind {
-            ViewKind::Text | ViewKind::Button | ViewKind::TextField => {
+            ViewKind::Text
+            | ViewKind::Button
+            | ViewKind::TextField
+            | ViewKind::TextArea
+            | ViewKind::PasswordField
+            | ViewKind::Image
+            | ViewKind::Toggle
+            | ViewKind::Checkbox
+            | ViewKind::Slider
+            | ViewKind::Select
+            | ViewKind::DatePicker
+            | ViewKind::Spinner
+            | ViewKind::Divider => {
                 if !node.children.is_empty() {
                     self.error(
                         "unexpected_children",
@@ -4909,7 +5211,9 @@ impl<'a> Verifier<'a> {
             let allowed = crate::schema::allowed_props_for_view(kind);
             let hint = match prop.name.as_str() {
                 "on-tap" => " (only button nodes support :on-tap)".to_string(),
-                "on-submit" | "bind" => " (only text-field nodes support this property)".to_string(),
+                "on-submit" => " (only text-field and password-field nodes support :on-submit)".to_string(),
+                "on-change" => " (only toggle, checkbox, slider, select, and date-picker nodes support :on-change)".to_string(),
+                "bind" => " (only interactive input nodes support :bind)".to_string(),
                 name if name.contains("animate") || name.contains("tick") => format!(
                     " (for UI transitions use :animate, :animate-on, :duration, :delay, :loop, :easing, :keyframes, or (animate \"<node-id>\"); for continuous motion/loops use screen on-tick with :offset-x/:offset-y; allowed on '{}': {})",
                     kind.as_str(),
@@ -4965,7 +5269,7 @@ impl<'a> Verifier<'a> {
                     prop.value_span,
                 ),
             },
-            "value" | "label" | "placeholder" => match &prop.value {
+            "value" | "label" | "placeholder" | "alt" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(_)) => {}
                 PropValue::Expr { expr, .. } => {
                     let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::String));
@@ -4987,18 +5291,247 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "bind" => match &prop.value {
-                PropValue::StateBind { name } => match state_types.get(name.as_str()) {
-                    Some(ValueType::String) => {}
-                    Some(other) => {
+            "src" => match &prop.value {
+                PropValue::AssetRef { name, raw } => {
+                    if self.app.find_asset(name).is_none() {
                         self.error(
-                            "type_mismatch",
-                            format!(
-                                "property ':bind' requires a :string state, but state '{name}' has type {}",
-                                other.display_name()
-                            ),
+                            "unknown_asset_ref",
+                            format!("undefined asset '{raw}'"),
                             prop.value_span,
                         );
+                    }
+                }
+                PropValue::Literal(LiteralValue::Str(s)) => {
+                    if s.trim().is_empty() {
+                        self.error(
+                            "invalid_prop_value",
+                            "property ':src' cannot be empty",
+                            prop.value_span,
+                        );
+                    }
+                }
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::String));
+                    self.expect_assignable(
+                        &ty,
+                        &ValueType::String,
+                        prop.value_span,
+                        "property ':src'",
+                    );
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':src' must be an ':asset/<name>' reference, path/URL string, or string expression",
+                        prop.value_span,
+                    );
+                }
+            },
+            "fit" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::IMAGE_FIT_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':fit' must be :cover, :contain, or :fill",
+                        prop.value_span,
+                    );
+                }
+            },
+            "orientation" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::ORIENTATION_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':orientation' must be :horizontal or :vertical",
+                        prop.value_span,
+                    );
+                }
+            },
+            "thickness" => {
+                self.verify_dimension_prop(
+                    prop,
+                    TokenCategory::Space,
+                    true,
+                    false,
+                    env,
+                    pure_ctx,
+                );
+            }
+            "disabled" => match &prop.value {
+                PropValue::Literal(LiteralValue::Bool(_)) => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::Bool));
+                    self.expect_assignable(
+                        &ty,
+                        &ValueType::Bool,
+                        prop.value_span,
+                        "property ':disabled'",
+                    );
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':disabled' must be a boolean literal or boolean expression",
+                        prop.value_span,
+                    );
+                }
+            },
+            "options" => match &prop.value {
+                PropValue::Expr { expr, .. } => {
+                    let expected = ValueType::List(Box::new(ValueType::String));
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&expected));
+                    self.expect_assignable(
+                        &ty,
+                        &expected,
+                        prop.value_span,
+                        "property ':options'",
+                    );
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':options' must be a (list :string) expression such as [\"Option A\" \"Option B\"]",
+                        prop.value_span,
+                    );
+                }
+            },
+            "min" | "max" => {
+                if kind == ViewKind::DatePicker {
+                    match &prop.value {
+                        PropValue::Literal(LiteralValue::Str(s)) => {
+                            if !is_valid_iso_date(s) {
+                                self.error(
+                                    "invalid_prop_value",
+                                    format!(
+                                        "property ':{}' on date-picker must be an ISO date 'YYYY-MM-DD', got '{s}'",
+                                        prop.name
+                                    ),
+                                    prop.value_span,
+                                );
+                            }
+                        }
+                        PropValue::Expr { expr, .. } => {
+                            let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::String));
+                            self.expect_assignable(
+                                &ty,
+                                &ValueType::String,
+                                prop.value_span,
+                                &format!("property ':{}'", prop.name),
+                            );
+                        }
+                        _ => {
+                            self.error(
+                                "invalid_prop_value",
+                                format!(
+                                    "property ':{}' on date-picker must be a 'YYYY-MM-DD' string or string expression",
+                                    prop.name
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                } else {
+                    match &prop.value {
+                        PropValue::Literal(LiteralValue::Int(_)) => {}
+                        PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() => {}
+                        PropValue::Expr { expr, .. } => {
+                            let ty = self.check_expr(expr, env, pure_ctx, None);
+                            match ty {
+                                InferredType::Known(ValueType::Int | ValueType::Float)
+                                | InferredType::Any
+                                | InferredType::Error => {}
+                                other => {
+                                    self.error(
+                                        "type_mismatch",
+                                        format!(
+                                            "property ':{}' expects a numeric value, got {}",
+                                            prop.name,
+                                            other.display()
+                                        ),
+                                        prop.value_span,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            self.error(
+                                "invalid_prop_value",
+                                format!("property ':{}' must be a finite number", prop.name),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                }
+            }
+            "step" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i > 0 => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() && *f > 0.0 => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, None);
+                    match ty {
+                        InferredType::Known(ValueType::Int | ValueType::Float)
+                        | InferredType::Any
+                        | InferredType::Error => {}
+                        other => {
+                            self.error(
+                                "type_mismatch",
+                                format!(
+                                    "property ':step' expects a positive number, got {}",
+                                    other.display()
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':step' must be a positive number",
+                        prop.value_span,
+                    );
+                }
+            },
+            "rows" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i > 0 => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::Int));
+                    self.expect_assignable(&ty, &ValueType::Int, prop.value_span, "property ':rows'");
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':rows' must be a positive integer",
+                        prop.value_span,
+                    );
+                }
+            },
+            "bind" => match &prop.value {
+                PropValue::StateBind { name } => match state_types.get(name.as_str()) {
+                    Some(ty) => {
+                        let valid = match kind {
+                            ViewKind::Toggle | ViewKind::Checkbox => *ty == ValueType::Bool,
+                            ViewKind::Slider => matches!(ty, ValueType::Int | ValueType::Float),
+                            _ => *ty == ValueType::String,
+                        };
+                        if !valid {
+                            let expected = match kind {
+                                ViewKind::Toggle | ViewKind::Checkbox => ":bool",
+                                ViewKind::Slider => ":int or :float",
+                                _ => ":string",
+                            };
+                            self.error(
+                                "type_mismatch",
+                                format!(
+                                    "property ':bind' on '{}' requires a {expected} state, but state '{name}' has type {}",
+                                    kind.as_str(),
+                                    ty.display_name()
+                                ),
+                                prop.value_span,
+                            );
+                        }
                     }
                     None => {
                         self.error(
@@ -5011,7 +5544,7 @@ impl<'a> Verifier<'a> {
                 _ => {
                     self.error(
                         "invalid_prop_value",
-                        "property ':bind' must reference a :string state symbol",
+                        "property ':bind' must reference a state symbol",
                         prop.value_span,
                     );
                 }
@@ -5117,7 +5650,7 @@ impl<'a> Verifier<'a> {
             "duration" | "delay" => {
                 self.verify_animation_number_prop(prop, env, pure_ctx);
             }
-            "color" | "bg" | "border-color" => match &prop.value {
+            "color" | "bg" | "border-color" | "accent" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
                         self.error(
@@ -5293,7 +5826,7 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "on-tap" | "on-submit" => match &prop.value {
+            "on-tap" | "on-submit" | "on-change" => match &prop.value {
                 PropValue::ActionCall { name, args } => {
                     self.verify_action_call(name, args, prop.value_span, env, actions, pure_ctx);
                 }
@@ -5984,12 +6517,110 @@ fn is_valid_align(kind: ViewKind, kw: &str) -> bool {
     crate::schema::valid_align_keywords(kind).contains(&kw)
 }
 
+fn static_number(value: &PropValue) -> Option<f64> {
+    match value {
+        PropValue::Literal(LiteralValue::Int(i)) => Some(*i as f64),
+        PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() => Some(*f),
+        _ => None,
+    }
+}
+
+pub fn is_valid_iso_date(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Ok(year) = raw[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = raw[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = raw[8..10].parse::<u32>() else {
+        return false;
+    };
+    if year == 0 || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= max_day
+}
+
+pub fn validate_asset_path(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("asset path cannot be empty".to_string());
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(());
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/')
+        || normalized
+            .chars()
+            .nth(1)
+            .is_some_and(|ch| ch == ':')
+    {
+        return Err(format!(
+            "asset path '{raw}' must be relative to the project or an http(s) URL"
+        ));
+    }
+    let mut depth: usize = 0;
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    return Err(format!("asset path '{raw}' escapes the project root"));
+                }
+                depth -= 1;
+            }
+            s if s.contains('\0') => {
+                return Err(format!("asset path '{raw}' contains an invalid character"));
+            }
+            _ => depth += 1,
+        }
+    }
+    let lower = normalized.to_ascii_lowercase();
+    let valid_ext = [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".ico", ".avif",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext));
+    if !valid_ext {
+        return Err(format!(
+            "asset path '{raw}' must have a supported image extension (.png, .jpg, .jpeg, .webp, .gif, .svg, .bmp, .ico, .avif)"
+        ));
+    }
+    Ok(())
+}
+
 fn align_choices(kind: ViewKind) -> &'static str {
     match kind {
         ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
             ":center, :leading, :left, :trailing, :right, :top, :bottom, :top-leading, :left-top, :top-trailing, :right-top, :bottom-leading, :left-bottom, :bottom-trailing, :right-bottom"
         }
-        ViewKind::Text | ViewKind::TextField => ":leading, :left, :center, :trailing, :right",
-        ViewKind::Button | ViewKind::If | ViewKind::For => "",
+        ViewKind::Text
+        | ViewKind::TextField
+        | ViewKind::TextArea
+        | ViewKind::PasswordField
+        | ViewKind::Select => ":leading, :left, :center, :trailing, :right",
+        ViewKind::Button
+        | ViewKind::Image
+        | ViewKind::Toggle
+        | ViewKind::Checkbox
+        | ViewKind::Slider
+        | ViewKind::DatePicker
+        | ViewKind::Spinner
+        | ViewKind::Divider
+        | ViewKind::If
+        | ViewKind::For => "",
     }
 }

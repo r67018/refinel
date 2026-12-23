@@ -1261,3 +1261,33 @@ fn compile_swiftui_emits_percent_size_modifier_and_helper() {
     assert!(layout.contains("struct RefinelProvideParentSizeModifier"));
     swiftc_typecheck_bundle(&bundle.files, "percent_sizes");
 }
+
+#[test]
+fn compile_swiftui_navigation_shared_state_and_typed_params_typecheck() {
+    let source = include_str!("../../../examples/notes.rfl");
+    let app = parse_app(source).expect("parse notes.rfl");
+    let bundle = compile_swiftui(&app).expect("compile notes.rfl for swiftui");
+
+    assert!(bundle.files.contains_key("RefinelAppStore.swift"));
+    assert!(bundle.files.contains_key("HomeView.swift"));
+    assert!(bundle.files.contains_key("DetailView.swift"));
+    assert!(bundle.files.contains_key("SettingsView.swift"));
+    assert!(bundle.files.contains_key("NotesApp.swift"));
+
+    let store = &bundle.files["RefinelAppStore.swift"];
+    assert!(store.contains("case detail(noteId: Int)"));
+    assert!(store.contains("@Published public var notes: [Note]"));
+    assert!(store.contains("public func navigate(_ route: RefinelRoute)"));
+    assert!(store.contains("public func replace(_ route: RefinelRoute)"));
+    assert!(store.contains("public func back()"));
+
+    let detail = &bundle.files["DetailView.swift"];
+    assert!(detail.contains("public init(store: RefinelAppStore, noteId: Int)"));
+    assert!(detail.contains("refinelStore.back()"));
+
+    let settings = &bundle.files["SettingsView.swift"];
+    assert!(settings.contains("$refinelStore.authorName"));
+    assert!(settings.contains("refinelStore.replace(.home)"));
+
+    swiftc_typecheck_bundle(&bundle.files, "notes_navigation_shared_state");
+}

@@ -294,6 +294,10 @@ fn prop_spec_to_hybrid_json(prop: &PropValueSpec) -> Result<Value, String> {
             let clean = name.trim_start_matches(':').trim_start_matches("icon/");
             Ok(Value::String(format!(":icon/{clean}")))
         }
+        PropValueSpec::AssetRef(name) => {
+            let clean = name.trim_start_matches(':').trim_start_matches("asset/");
+            Ok(Value::String(format!(":asset/{clean}")))
+        }
         PropValueSpec::ActionCall { name, args } => {
             let mut map = Map::new();
             map.insert("action".to_string(), Value::String(name.clone()));
@@ -670,6 +674,7 @@ impl HybridDocumentSpec {
                 .collect::<Result<Vec<_>, String>>()?;
             screens.push(ScreenSpec {
                 name: s.name.clone(),
+                params: Vec::new(),
                 states,
                 functions: s_fns,
                 actions,
@@ -683,11 +688,13 @@ impl HybridDocumentSpec {
             imports: Vec::new(),
             components: Vec::new(),
             capabilities: self.capabilities.clone(),
+            assets: Vec::new(),
             tokens: self.tokens.clone(),
             styles: self.styles.clone(),
             records: self.records.clone(),
             enums: self.enums.clone(),
             functions,
+            states: Vec::new(),
             screens,
         })
     }

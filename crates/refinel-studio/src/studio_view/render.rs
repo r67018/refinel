@@ -407,6 +407,100 @@ impl Render for StudioView {
                         });
                     })
                 },
+                on_set_state: {
+                    let vh_state = view_handle.clone();
+                    Rc::new(move |name, value, _w, cx| {
+                        vh_state.update(cx, |this, cx| {
+                            this.backend.send(ClientMessage::SetState { name, value });
+                            cx.notify();
+                        });
+                    })
+                },
+                on_start_canvas_slider_drag: {
+                    let vh_csl = view_handle.clone();
+                    Rc::new(move |start, _w, cx| {
+                        vh_csl.update(cx, |this, cx| {
+                            this.open_select_id = None;
+                            this.open_date_picker = None;
+                            this.apply_canvas_slider_value(
+                                &start.state_name,
+                                start.is_int,
+                                start.min,
+                                start.max,
+                                start.step,
+                                start.bounds,
+                                start.pointer_x,
+                                &start.on_change,
+                                start.change_event_source.as_deref(),
+                            );
+                            this.active_drag = Some(ActivePointerDrag::CanvasSlider {
+                                state_name: start.state_name,
+                                is_int: start.is_int,
+                                min: start.min,
+                                max: start.max,
+                                step: start.step,
+                                bounds: start.bounds,
+                                on_change: start.on_change,
+                                change_event_source: start.change_event_source,
+                            });
+                            cx.notify();
+                        });
+                    })
+                },
+                on_toggle_select: {
+                    let vh_sel_dd = view_handle.clone();
+                    Rc::new(move |nid, _w, cx| {
+                        vh_sel_dd.update(cx, |this, cx| {
+                            this.open_date_picker = None;
+                            if this.open_select_id.as_deref() == Some(nid.as_str()) {
+                                this.open_select_id = None;
+                            } else {
+                                this.open_select_id = Some(nid);
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_toggle_date_picker: {
+                    let vh_dp = view_handle.clone();
+                    Rc::new(move |nid, year, month, _w, cx| {
+                        vh_dp.update(cx, |this, cx| {
+                            this.open_select_id = None;
+                            if this
+                                .open_date_picker
+                                .as_ref()
+                                .is_some_and(|(id, _, _)| id == &nid)
+                            {
+                                this.open_date_picker = None;
+                            } else {
+                                this.open_date_picker = Some((nid, year, month));
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_navigate_date_picker: {
+                    let vh_dp_nav = view_handle.clone();
+                    Rc::new(move |year, month, _w, cx| {
+                        vh_dp_nav.update(cx, |this, cx| {
+                            if let Some((id, _, _)) = &this.open_date_picker {
+                                this.open_date_picker = Some((id.clone(), year, month));
+                                cx.notify();
+                            }
+                        });
+                    })
+                },
+                on_toggle_password_visibility: {
+                    let vh_pw = view_handle.clone();
+                    Rc::new(move |nid, _w, cx| {
+                        vh_pw.update(cx, |this, cx| {
+                            if !this.revealed_passwords.remove(&nid) {
+                                this.revealed_passwords.insert(nid);
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
                 on_select_node: Rc::new(move |nid, window, cx| {
                     vh_sel.update(cx, |this, cx| {
                         this.context_menu = None;
@@ -475,6 +569,12 @@ impl Render for StudioView {
                         input: &edit.input,
                     }
                 }),
+                open_select_id: self.open_select_id.as_deref(),
+                open_date_picker: self
+                    .open_date_picker
+                    .as_ref()
+                    .map(|(id, y, m)| (id.as_str(), *y, *m)),
+                revealed_passwords: Some(&self.revealed_passwords),
             };
 
             canvas_view::render_canvas_tree(
@@ -622,6 +722,41 @@ impl Render for StudioView {
             &mut self.motion,
             canvas_w,
             &hud_cbs,
+        );
+
+        let screen_switcher_cbs = hud::ScreenSwitcherCallbacks {
+            on_select_screen: {
+                let vh = view_handle.clone();
+                Rc::new(move |screen, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.finish_inline_text_edit(cx);
+                        window.focus(&this.focus_handle);
+                        this.hovered_canvas_node = None;
+                        this.hovered_spacing_handle = None;
+                        this.backend.send(ClientMessage::SelectScreen { screen });
+                        cx.notify();
+                    });
+                })
+            },
+            on_navigate_back: {
+                let vh = view_handle.clone();
+                Rc::new(move |window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.finish_inline_text_edit(cx);
+                        window.focus(&this.focus_handle);
+                        this.hovered_canvas_node = None;
+                        this.hovered_spacing_handle = None;
+                        this.backend.send(ClientMessage::NavigateBack);
+                        cx.notify();
+                    });
+                })
+            },
+        };
+        let screen_switcher_el = hud::render_screen_switcher(
+            &self.client,
+            &chrome_theme,
+            canvas_w,
+            &screen_switcher_cbs,
         );
 
         // Inspector callbacks (shared between Floating Popover and Outward Side Panel)
@@ -1237,6 +1372,23 @@ impl Render for StudioView {
                     .child(hud_el),
             );
 
+        if let Some(switcher_el) = screen_switcher_el {
+            let switcher_top = if canvas_w < 560.0 { 52.0 } else { 12.0 };
+            let switcher_max_w = if canvas_w < 560.0 {
+                (canvas_w - 24.0).max(120.0)
+            } else {
+                (canvas_w - 300.0).max(140.0)
+            };
+            canvas_col = canvas_col.child(
+                div()
+                    .absolute()
+                    .top(px(switcher_top))
+                    .left(px(12.0))
+                    .max_w(px(switcher_max_w))
+                    .child(switcher_el),
+            );
+        }
+
         // Floating Inspector Popover (default non-shrinking presentation)
         if popover_visible {
             let anchor_rect = self
@@ -1705,6 +1857,10 @@ impl Render for StudioView {
                     let mut stack = vec![&snap.tree];
                     let mut active = false;
                     while let Some(node) = stack.pop() {
+                        if node.kind == "spinner" {
+                            active = true;
+                            break;
+                        }
                         let props = self.client.effective_props(node);
                         if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
                             let triggered = props.contains_key("animate-on");

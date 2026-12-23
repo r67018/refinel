@@ -20,11 +20,11 @@ pub use animation::{
     format_decimal, format_keyframes, parse_keyframes,
 };
 pub use ast::{
-    AlignAnchor, App, AxisAlign, BUILTIN_PURE_FUNCTIONS, ComponentArg, ComponentDecl,
-    ComponentInstance, ComponentParam, ComponentParamKind, EnumDecl, EnumVariant, FnDecl, FnParam,
-    ForLoop, FunctionScope, ImportDecl, ParseError, RecordDecl, RecordField, TextWrap, TickDecl,
-    TickMode, ViewStateOverride, collect_animation_trigger_targets, is_builtin_pure_fn,
-    parse_animation_trigger_keyword, parse_app, parse_styles_from_source,
+    AlignAnchor, App, AssetDecl, AssetKind, AxisAlign, BUILTIN_PURE_FUNCTIONS, ComponentArg,
+    ComponentDecl, ComponentInstance, ComponentParam, ComponentParamKind, EnumDecl, EnumVariant,
+    FnDecl, FnParam, ForLoop, FunctionScope, ImportDecl, ParseError, RecordDecl, RecordField,
+    TextWrap, TickDecl, TickMode, ViewStateOverride, collect_animation_trigger_targets,
+    is_builtin_pure_fn, parse_animation_trigger_keyword, parse_app, parse_styles_from_source,
     screen_has_animation_trigger, strip_state_branch_suffix, view_has_animation_trigger,
     view_has_animation_trigger_event,
 };
@@ -33,21 +33,22 @@ pub use components::{
     parse_component_param_kind, remove_component_source, render_component_spec, resolve_app,
     resolve_app_from_path, upsert_component_source, validate_component_spec,
 };
-pub use document::NodeStateSpec;
+pub use document::{AssetSpec, NodeStateSpec};
 pub use icons::{
     IconEntry, IconShape, canonical_icon_name, expand_icon_path, is_known_icon, known_icons,
     lookup_icon, normalize_icon_name, search_icons,
 };
 pub use rewrite::{
     ProjectRewriteResult, RewriteError, RewriteOp, apply_and_verify, apply_rewrite_to_project,
-    apply_rewrite_with_app, apply_rewrites,
+    apply_rewrite_to_project_in_screen, apply_rewrite_with_app, apply_rewrite_with_app_in_screen,
+    apply_rewrites, parse_scoped_node_id,
 };
 pub use runtime::{
-    CapabilityCallRecord, CapabilityHost, ColorPair, ColorTokenSnapshot, MockCapabilityHost,
-    NodePatch, NumberTokenSnapshot, PropProvenance, RenderDiff, RenderNode, RenderNodeState,
-    ResolvedProp, ResolvedPropValue, Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue,
-    TokensSnapshot, compute_token_usage_counts, eval_pure_function, http_invalid_url_result,
-    http_ok_result, http_request_failed_result,
+    AssetSnapshot, CapabilityCallRecord, CapabilityHost, ColorPair, ColorTokenSnapshot,
+    MockCapabilityHost, NodePatch, NumberTokenSnapshot, PropProvenance, RenderDiff, RenderNode,
+    RenderNodeState, ResolvedProp, ResolvedPropValue, Runtime, RuntimeError, RuntimeSnapshot,
+    RuntimeValue, TokensSnapshot, compute_token_usage_counts, eval_pure_function,
+    http_invalid_url_result, http_ok_result, http_request_failed_result,
 };
 pub use sexpr::{SExpr, SExprKind, parse_sexpr};
 pub use shadow::{
@@ -58,7 +59,7 @@ pub use target::{CompileError, CompiledBundle, CompilerRegistry, TargetCompiler,
 pub use verify::{
     CapabilitySignature, Diagnostic, Severity, VerifyReport, capability_supported_on,
     expr_contains_any_capability, expr_contains_async_capability, infer_expr_type,
-    known_capabilities, lookup_capability, stmt_contains_any_capability,
-    stmt_contains_async_capability, verify_app, verify_app_for_target, verify_source,
-    verify_source_for_target,
+    is_valid_iso_date, known_capabilities, lookup_capability, stmt_contains_any_capability,
+    stmt_contains_async_capability, validate_asset_path, verify_app, verify_app_for_target,
+    verify_source, verify_source_for_target,
 };

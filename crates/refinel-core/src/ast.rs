@@ -110,17 +110,44 @@ pub struct ImportDecl {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetKind {
+    Image,
+}
+
+impl AssetKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AssetKind::Image => "image",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssetDecl {
+    pub kind: AssetKind,
+    pub name: String,
+    pub name_span: Span,
+    pub path: String,
+    pub path_span: Span,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct App {
     pub name: String,
     pub name_span: Span,
     pub imports: Vec<ImportDecl>,
     pub capabilities: Vec<CapabilityDecl>,
+    pub assets: Vec<AssetDecl>,
+    pub assets_span: Option<Span>,
     pub tokens: Tokens,
     pub styles: Vec<StyleDef>,
     pub records: Vec<RecordDecl>,
     pub enums: Vec<EnumDecl>,
     pub functions: Vec<FnDecl>,
+    pub states: Vec<StateDecl>,
     /// User-defined components. Every instance in `screens` is already expanded
     /// into plain view nodes, so consumers that only render can ignore this.
     pub components: Vec<ComponentDecl>,
@@ -131,6 +158,18 @@ pub struct App {
 impl App {
     pub fn find_component(&self, name: &str) -> Option<&ComponentDecl> {
         self.components.iter().find(|c| c.name == name)
+    }
+
+    pub fn find_state(&self, name: &str) -> Option<&StateDecl> {
+        self.states.iter().find(|s| s.name == name)
+    }
+
+    pub fn find_screen(&self, name: &str) -> Option<&Screen> {
+        self.screens.iter().find(|s| s.name == name)
+    }
+
+    pub fn find_asset(&self, name: &str) -> Option<&AssetDecl> {
+        self.assets.iter().find(|a| a.name == name)
     }
 
     /// Returns a clone of the app where every node (and each of its component state
@@ -201,9 +240,19 @@ impl App {
         if !self.records.is_empty() || !self.enums.is_empty() || !self.functions.is_empty() {
             return true;
         }
+        for st in &self.states {
+            if !st.ty.is_primitive() || expr_needs_logic_support(&st.init) {
+                return true;
+            }
+        }
         for screen in &self.screens {
             if !screen.functions.is_empty() {
                 return true;
+            }
+            for param in &screen.params {
+                if !param.ty.is_primitive() {
+                    return true;
+                }
             }
             for st in &screen.states {
                 if !st.ty.is_primitive() || expr_needs_logic_support(&st.init) {
@@ -242,7 +291,10 @@ fn stmt_needs_logic_support(stmt: &Stmt) -> bool {
         Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
             expr_needs_logic_support(value)
         }
-        Stmt::Animate { .. } => false,
+        Stmt::Animate { .. } | Stmt::Back { .. } => false,
+        Stmt::Navigate { args, .. } | Stmt::Replace { args, .. } => {
+            args.iter().any(expr_needs_logic_support)
+        }
         Stmt::If {
             cond,
             then_branch,
@@ -581,6 +633,7 @@ pub struct TickDecl {
 pub struct Screen {
     pub name: String,
     pub name_span: Span,
+    pub params: Vec<FnParam>,
     pub states: Vec<StateDecl>,
     pub functions: Vec<FnDecl>,
     pub actions: Vec<ActionDecl>,
@@ -592,6 +645,14 @@ pub struct Screen {
 impl Screen {
     pub fn find_function(&self, name: &str) -> Option<&FnDecl> {
         self.functions.iter().find(|f| f.name == name)
+    }
+
+    pub fn find_state(&self, name: &str) -> Option<&StateDecl> {
+        self.states.iter().find(|s| s.name == name)
+    }
+
+    pub fn find_param(&self, name: &str) -> Option<&FnParam> {
+        self.params.iter().find(|p| p.name == name)
     }
 }
 
@@ -821,6 +882,21 @@ pub enum Stmt {
         node_id_span: Span,
         span: Span,
     },
+    Navigate {
+        screen: String,
+        screen_span: Span,
+        args: Vec<Expr>,
+        span: Span,
+    },
+    Replace {
+        screen: String,
+        screen_span: Span,
+        args: Vec<Expr>,
+        span: Span,
+    },
+    Back {
+        span: Span,
+    },
     If {
         cond: Expr,
         then_branch: Box<Stmt>,
@@ -847,6 +923,9 @@ impl Stmt {
             | Stmt::Set { span, .. }
             | Stmt::Await { span, .. }
             | Stmt::Animate { span, .. }
+            | Stmt::Navigate { span, .. }
+            | Stmt::Replace { span, .. }
+            | Stmt::Back { span }
             | Stmt::If { span, .. }
             | Stmt::Let { span, .. }
             | Stmt::Match { span, .. } => *span,
@@ -868,7 +947,12 @@ impl Stmt {
             }
             Stmt::Let { body, .. } => body.contains_await(),
             Stmt::Match { arms, .. } => arms.iter().any(|arm| arm.body.contains_await()),
-            Stmt::Set { .. } | Stmt::Animate { .. } | Stmt::Expr(_) => false,
+            Stmt::Set { .. }
+            | Stmt::Animate { .. }
+            | Stmt::Navigate { .. }
+            | Stmt::Replace { .. }
+            | Stmt::Back { .. }
+            | Stmt::Expr(_) => false,
         }
     }
 
@@ -886,7 +970,32 @@ impl Stmt {
             }
             Stmt::Let { body, .. } => body.contains_animate(),
             Stmt::Match { arms, .. } => arms.iter().any(|arm| arm.body.contains_animate()),
-            Stmt::Set { .. } | Stmt::Await { .. } | Stmt::Expr(_) => false,
+            Stmt::Set { .. }
+            | Stmt::Await { .. }
+            | Stmt::Navigate { .. }
+            | Stmt::Replace { .. }
+            | Stmt::Back { .. }
+            | Stmt::Expr(_) => false,
+        }
+    }
+
+    pub fn contains_navigation(&self) -> bool {
+        match self {
+            Stmt::Navigate { .. } | Stmt::Replace { .. } | Stmt::Back { .. } => true,
+            Stmt::Do { stmts, .. } => stmts.iter().any(Stmt::contains_navigation),
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                then_branch.contains_navigation()
+                    || else_branch
+                        .as_deref()
+                        .is_some_and(Stmt::contains_navigation)
+            }
+            Stmt::Let { body, .. } => body.contains_navigation(),
+            Stmt::Match { arms, .. } => arms.iter().any(|arm| arm.body.contains_navigation()),
+            Stmt::Set { .. } | Stmt::Await { .. } | Stmt::Animate { .. } | Stmt::Expr(_) => false,
         }
     }
 }
@@ -1043,6 +1152,16 @@ pub enum ViewKind {
     Text,
     Button,
     TextField,
+    TextArea,
+    PasswordField,
+    Image,
+    Toggle,
+    Checkbox,
+    Slider,
+    Select,
+    DatePicker,
+    Spinner,
+    Divider,
     If,
     For,
 }
@@ -1182,7 +1301,7 @@ impl TextWrap {
 }
 
 impl ViewKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 19] = [
         Self::VStack,
         Self::HStack,
         Self::ZStack,
@@ -1190,6 +1309,16 @@ impl ViewKind {
         Self::Text,
         Self::Button,
         Self::TextField,
+        Self::TextArea,
+        Self::PasswordField,
+        Self::Image,
+        Self::Toggle,
+        Self::Checkbox,
+        Self::Slider,
+        Self::Select,
+        Self::DatePicker,
+        Self::Spinner,
+        Self::Divider,
         Self::If,
         Self::For,
     ];
@@ -1203,6 +1332,16 @@ impl ViewKind {
             ViewKind::Text => "text",
             ViewKind::Button => "button",
             ViewKind::TextField => "text-field",
+            ViewKind::TextArea => "text-area",
+            ViewKind::PasswordField => "password-field",
+            ViewKind::Image => "image",
+            ViewKind::Toggle => "toggle",
+            ViewKind::Checkbox => "checkbox",
+            ViewKind::Slider => "slider",
+            ViewKind::Select => "select",
+            ViewKind::DatePicker => "date-picker",
+            ViewKind::Spinner => "spinner",
+            ViewKind::Divider => "divider",
             ViewKind::If => "if",
             ViewKind::For => "for",
         }
@@ -1217,6 +1356,16 @@ impl ViewKind {
             "text" => Some(ViewKind::Text),
             "button" => Some(ViewKind::Button),
             "text-field" => Some(ViewKind::TextField),
+            "text-area" => Some(ViewKind::TextArea),
+            "password-field" => Some(ViewKind::PasswordField),
+            "image" => Some(ViewKind::Image),
+            "toggle" => Some(ViewKind::Toggle),
+            "checkbox" => Some(ViewKind::Checkbox),
+            "slider" => Some(ViewKind::Slider),
+            "select" => Some(ViewKind::Select),
+            "date-picker" => Some(ViewKind::DatePicker),
+            "spinner" => Some(ViewKind::Spinner),
+            "divider" => Some(ViewKind::Divider),
             "if" => Some(ViewKind::If),
             "for" => Some(ViewKind::For),
             _ => None,
@@ -1285,6 +1434,10 @@ pub enum PropValue {
         raw: String,
     },
     IconRef {
+        name: String,
+        raw: String,
+    },
+    AssetRef {
         name: String,
         raw: String,
     },
@@ -1588,11 +1741,14 @@ pub(crate) fn parse_app_from_sexpr_with_components(
     let name_span = items[1].span;
 
     let mut capabilities = Vec::new();
+    let mut assets = Vec::new();
+    let mut assets_span = None;
     let mut tokens = Tokens::default();
     let mut styles = Vec::new();
     let mut records = Vec::new();
     let mut enums = Vec::new();
     let mut functions = Vec::new();
+    let mut states = Vec::new();
     let mut screen_exprs: Vec<&SExpr> = Vec::new();
     let mut component_exprs: Vec<&SExpr> = Vec::new();
     let mut imports = Vec::new();
@@ -1614,6 +1770,10 @@ pub(crate) fn parse_app_from_sexpr_with_components(
                     capabilities.push(parse_capability(source, cap_expr)?);
                 }
             }
+            "assets" => {
+                assets_span = Some(section.span);
+                assets.extend(parse_assets(source, section)?);
+            }
             "tokens" => {
                 tokens = parse_tokens(source, section)?;
             }
@@ -1628,6 +1788,9 @@ pub(crate) fn parse_app_from_sexpr_with_components(
             }
             "fn" => {
                 functions.push(parse_fn_decl(source, section)?);
+            }
+            "state" => {
+                states.push(parse_state(source, section)?);
             }
             "screen" => {
                 screen_exprs.push(section);
@@ -1678,11 +1841,14 @@ pub(crate) fn parse_app_from_sexpr_with_components(
         name_span,
         imports,
         capabilities,
+        assets,
+        assets_span,
         tokens,
         styles,
         records,
         enums,
         functions,
+        states,
         components,
         screens,
         span: expr.span,
@@ -1930,6 +2096,71 @@ fn parse_tokens(source: &str, expr: &SExpr) -> Result<Tokens, ParseError> {
     }
 
     Ok(tokens)
+}
+
+fn parse_assets(source: &str, expr: &SExpr) -> Result<Vec<AssetDecl>, ParseError> {
+    let items = expr.as_list().unwrap();
+    let mut assets = Vec::new();
+    for entry in &items[1..] {
+        let e_items = entry.as_list().ok_or_else(|| {
+            ParseError::ast(
+                source,
+                "asset definition must be (image :<name> \"<path>\")",
+                entry.span,
+            )
+        })?;
+        let head = e_items
+            .first()
+            .and_then(SExpr::as_symbol)
+            .ok_or_else(|| ParseError::ast(source, "expected asset kind (image)", entry.span))?;
+        let kind = match head {
+            "image" => AssetKind::Image,
+            other => {
+                return Err(ParseError::ast(
+                    source,
+                    format!("unknown asset kind '{other}' (expected 'image')"),
+                    e_items[0].span,
+                ));
+            }
+        };
+        if e_items.len() != 3 {
+            return Err(ParseError::ast(
+                source,
+                "image asset definition must be (image :<name> \"<path>\")",
+                entry.span,
+            ));
+        }
+        let name = e_items[1]
+            .as_keyword()
+            .ok_or_else(|| {
+                ParseError::ast(
+                    source,
+                    "asset name must be a keyword like :hero",
+                    e_items[1].span,
+                )
+            })?
+            .trim_start_matches("asset/")
+            .to_string();
+        let path = e_items[2]
+            .as_str()
+            .ok_or_else(|| {
+                ParseError::ast(
+                    source,
+                    "asset path must be a string literal",
+                    e_items[2].span,
+                )
+            })?
+            .to_string();
+        assets.push(AssetDecl {
+            kind,
+            name,
+            name_span: e_items[1].span,
+            path,
+            path_span: e_items[2].span,
+            span: entry.span,
+        });
+    }
+    Ok(assets)
 }
 
 fn parse_styles(source: &str, expr: &SExpr) -> Result<Vec<StyleDef>, ParseError> {
@@ -2339,7 +2570,12 @@ fn expand_animate_stmt(stmt: &Stmt, expansions: &HashMap<String, Vec<String>>) -
                 .collect(),
             span: *span,
         },
-        Stmt::Set { .. } | Stmt::Await { .. } | Stmt::Expr(_) => stmt.clone(),
+        Stmt::Set { .. }
+        | Stmt::Await { .. }
+        | Stmt::Navigate { .. }
+        | Stmt::Replace { .. }
+        | Stmt::Back { .. }
+        | Stmt::Expr(_) => stmt.clone(),
     }
 }
 
@@ -2687,6 +2923,50 @@ fn parse_fn_decl(source: &str, expr: &SExpr) -> Result<FnDecl, ParseError> {
     })
 }
 
+fn parse_typed_params(
+    source: &str,
+    expr: &SExpr,
+    context: &str,
+) -> Result<Vec<FnParam>, ParseError> {
+    let param_vec = expr.as_vector().ok_or_else(|| {
+        ParseError::ast(
+            source,
+            format!("{context} parameters must be a vector [<name> <Type> ...]"),
+            expr.span,
+        )
+    })?;
+    if !param_vec.len().is_multiple_of(2) {
+        return Err(ParseError::ast(
+            source,
+            format!(
+                "every {context} parameter must have an explicit type annotation: [<name> <Type> ...]"
+            ),
+            expr.span,
+        ));
+    }
+
+    let mut params = Vec::with_capacity(param_vec.len() / 2);
+    let mut i = 0;
+    while i < param_vec.len() {
+        let p_name = param_vec[i]
+            .as_symbol()
+            .ok_or_else(|| {
+                ParseError::ast(source, "parameter name must be a symbol", param_vec[i].span)
+            })?
+            .to_string();
+        let p_ty = parse_type(source, &param_vec[i + 1])?;
+        params.push(FnParam {
+            name: p_name,
+            name_span: param_vec[i].span,
+            ty: p_ty,
+            ty_span: param_vec[i + 1].span,
+            span: Span::new(param_vec[i].span.start, param_vec[i + 1].span.end),
+        });
+        i += 2;
+    }
+    Ok(params)
+}
+
 fn parse_screen(source: &str, expr: &SExpr, ctx: &ViewCtx) -> Result<Screen, ParseError> {
     let items = expr
         .as_list()
@@ -2694,7 +2974,7 @@ fn parse_screen(source: &str, expr: &SExpr, ctx: &ViewCtx) -> Result<Screen, Par
     if items.len() < 3 || items[0].as_symbol() != Some("screen") {
         return Err(ParseError::ast(
             source,
-            "screen must have form (screen <Name> ... (view ...))",
+            "screen must have form (screen <Name> [<param> <Type> ...] ... (view ...))",
             expr.span,
         ));
     }
@@ -2704,13 +2984,19 @@ fn parse_screen(source: &str, expr: &SExpr, ctx: &ViewCtx) -> Result<Screen, Par
         .to_string();
     let name_span = items[1].span;
 
+    let (params, body_items) = if items[2].as_vector().is_some() {
+        (parse_typed_params(source, &items[2], "screen")?, &items[3..])
+    } else {
+        (Vec::new(), &items[2..])
+    };
+
     let mut states = Vec::new();
     let mut functions = Vec::new();
     let mut actions = Vec::new();
     let mut ticks = Vec::new();
     let mut view: Option<ViewNode> = None;
 
-    for item in &items[2..] {
+    for item in body_items {
         let sub = item
             .as_list()
             .ok_or_else(|| ParseError::ast(source, "screen body entry must be a list", item.span))?;
@@ -2757,6 +3043,7 @@ fn parse_screen(source: &str, expr: &SExpr, ctx: &ViewCtx) -> Result<Screen, Par
     Ok(Screen {
         name,
         name_span,
+        params,
         states,
         functions,
         actions,
@@ -3421,6 +3708,54 @@ fn parse_stmt(source: &str, expr: &SExpr) -> Result<Stmt, ParseError> {
                     span: expr.span,
                 });
             }
+            "navigate" | "replace" => {
+                if items.len() < 2 {
+                    return Err(ParseError::ast(
+                        source,
+                        format!("{head} must have form ({head} <ScreenName> <arg> ...)"),
+                        expr.span,
+                    ));
+                }
+                let screen = items[1]
+                    .as_symbol()
+                    .ok_or_else(|| {
+                        ParseError::ast(
+                            source,
+                            format!("{head} target screen must be a symbol"),
+                            items[1].span,
+                        )
+                    })?
+                    .to_string();
+                let mut args = Vec::with_capacity(items.len() - 2);
+                for arg_expr in &items[2..] {
+                    args.push(parse_expr(source, arg_expr)?);
+                }
+                return Ok(if head == "navigate" {
+                    Stmt::Navigate {
+                        screen,
+                        screen_span: items[1].span,
+                        args,
+                        span: expr.span,
+                    }
+                } else {
+                    Stmt::Replace {
+                        screen,
+                        screen_span: items[1].span,
+                        args,
+                        span: expr.span,
+                    }
+                });
+            }
+            "back" => {
+                if items.len() != 1 {
+                    return Err(ParseError::ast(
+                        source,
+                        "back takes no arguments: (back)",
+                        expr.span,
+                    ));
+                }
+                return Ok(Stmt::Back { span: expr.span });
+            }
             "if" => {
                 if items.len() != 3 && items.len() != 4 {
                     return Err(ParseError::ast(
@@ -3921,7 +4256,10 @@ pub(crate) fn parse_view_node(
         }
         return Err(ParseError::ast(
             source,
-            format!("unknown UI component '{tag}' (allowed: vstack, hstack, zstack, box, text, button, text-field, if, for, or a component defined with (component ...))"),
+            format!(
+                "unknown UI component '{tag}' (allowed: {}, or a component defined with (component ...))",
+                crate::schema::all_view_kind_tags().join(", ")
+            ),
             items[0].span,
         ));
     };
@@ -4310,7 +4648,7 @@ pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Re
         });
     }
 
-    if prop_name == "on-tap" || prop_name == "on-submit" {
+    if prop_name == "on-tap" || prop_name == "on-submit" || prop_name == "on-change" {
         let items = val.as_list().ok_or_else(|| {
             ParseError::ast(
                 source,
@@ -4372,6 +4710,12 @@ pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Re
                         raw: format!(":{kw}"),
                     });
                 }
+                if cat_str == "asset" {
+                    return Ok(PropValue::AssetRef {
+                        name: name.to_string(),
+                        raw: format!(":{kw}"),
+                    });
+                }
                 let category = match cat_str {
                     "color" => Some(TokenCategory::Color),
                     "space" => Some(TokenCategory::Space),
@@ -4388,17 +4732,12 @@ pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Re
             }
             Ok(PropValue::Literal(LiteralValue::Keyword(kw.clone())))
         }
-        SExprKind::Symbol(_) | SExprKind::List(_) => {
+        SExprKind::Symbol(_) | SExprKind::List(_) | SExprKind::Vector(_) => {
             let expr = parse_expr(source, val)?;
             Ok(PropValue::Expr {
                 expr,
                 raw_source: val.span.slice(source).to_string(),
             })
         }
-        SExprKind::Vector(_) => Err(ParseError::ast(
-            source,
-            "unexpected vector as property value",
-            val.span,
-        )),
     }
 }

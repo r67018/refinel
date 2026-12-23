@@ -3689,11 +3689,13 @@ pub(crate) fn validate_node_scoped_tool_call(
                     RewriteOp::SetNodePropLiteral { node_id, .. }
                     | RewriteOp::SetNodePropToken { node_id, .. }
                     | RewriteOp::SetNodePropIcon { node_id, .. }
+                    | RewriteOp::SetNodePropAsset { node_id, .. }
                     | RewriteOp::SetNodePropValue { node_id, .. }
                     | RewriteOp::RemoveNodeProp { node_id, .. }
                     | RewriteOp::SetNodeStatePropLiteral { node_id, .. }
                     | RewriteOp::SetNodeStatePropToken { node_id, .. }
                     | RewriteOp::SetNodeStatePropIcon { node_id, .. }
+                    | RewriteOp::SetNodeStatePropAsset { node_id, .. }
                     | RewriteOp::SetNodeStatePropValue { node_id, .. }
                     | RewriteOp::RemoveNodeStateProp { node_id, .. }
                     | RewriteOp::SetNodeStateCondition { node_id, .. }
@@ -3729,7 +3731,9 @@ pub(crate) fn validate_node_scoped_tool_call(
                     | RewriteOp::SetStylePropIcon { .. }
                     | RewriteOp::RemoveStyleProp { .. }
                     | RewriteOp::UpsertStyle { .. }
-                    | RewriteOp::RemoveStyle { .. } => {
+                    | RewriteOp::RemoveStyle { .. }
+                    | RewriteOp::UpsertAsset { .. }
+                    | RewriteOp::RemoveAsset { .. } => {
                         return Err(format!(
                             "個別調整モードのため共有スタイルは変更できません。対象コンポーネント {target_node_id} へ直接プロパティを設定してください"
                         ));
@@ -4012,11 +4016,11 @@ mod tests {
     fn verify_probe_guard_allows_changed_candidates_but_blocks_duplicates() {
         let first = json!({
             "source": "(app A (screen Home (view (text :id \"t\" :value \"a\"))))",
-            "target": "web"
+            "target": "swiftui"
         });
         let second = json!({
             "source": "(app B (screen Home (view (text :id \"t\" :value \"b\"))))",
-            "target": "web"
+            "target": "swiftui"
         });
         let first_signature = verify_call_signature(&first);
 
@@ -4043,7 +4047,7 @@ mod tests {
 
     #[test]
     fn explicit_verify_request_is_never_blocked() {
-        let probe = json!({ "source": "(app A)", "target": "web" });
+        let probe = json!({ "source": "(app A)", "target": "swiftui" });
         let signature = verify_call_signature(&probe);
 
         assert!(!verify_probe_blocked(

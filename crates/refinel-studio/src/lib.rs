@@ -3,6 +3,7 @@
 #![allow(clippy::type_complexity)]
 
 pub mod backend;
+pub(crate) mod canvas_controls;
 pub mod canvas_view;
 pub mod chat_panel;
 pub mod comparison;
