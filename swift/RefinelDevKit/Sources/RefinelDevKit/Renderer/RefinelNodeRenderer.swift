@@ -373,40 +373,70 @@ public struct RefinelNodeRenderer: View {
         case "vstack":
             let alignment = horizontalAlignment(from: keywordValue(props["align"]))
             let spacing = numberValue(props["gap"]) ?? 0
+            let justify = keywordValue(props["justify"])?.lowercased()
+            let scrollAxis = scrollAxes(from: props["scroll"])
             containerStyled(
-                VStack(alignment: alignment, spacing: spacing) {
-                    ForEach(node.children) { child in
-                        childRenderer(for: child, isRoot: false)
-                    }
-                },
+                wrapInScrollViewIfNeeded(
+                    VStack(alignment: alignment, spacing: spacing) {
+                        stackChildren(justify: justify)
+                    },
+                    axes: scrollAxis
+                ),
                 props: props,
                 alignment: boxAlignment(from: keywordValue(props["align"]))
             )
 
         case "hstack":
-            let alignment = verticalAlignment(from: keywordValue(props["align"]))
+            let alignKeyword = keywordValue(props["align"])
+            let alignment = alignKeyword == nil ? VerticalAlignment.center : verticalAlignment(from: alignKeyword)
             let spacing = numberValue(props["gap"]) ?? 0
+            let justify = keywordValue(props["justify"])?.lowercased()
+            let scrollAxis = scrollAxes(from: props["scroll"])
+            let wraps = containerWrapEnabled(props["wrap"])
+            let boxAlign = alignKeyword == nil ? Alignment.leading : boxAlignment(from: alignKeyword)
             containerStyled(
-                HStack(alignment: alignment, spacing: spacing) {
-                    ForEach(node.children) { child in
-                        childRenderer(for: child, isRoot: false)
-                    }
-                },
+                wrapInScrollViewIfNeeded(
+                    Group {
+                        if wraps {
+                            RefinelDevFlowLayout(spacing: spacing) {
+                                ForEach(node.children) { child in
+                                    childRenderer(for: child, isRoot: false)
+                                }
+                            }
+                        } else {
+                            HStack(alignment: alignment, spacing: spacing) {
+                                stackChildren(justify: justify)
+                            }
+                        }
+                    },
+                    axes: scrollAxis
+                ),
                 props: props,
-                alignment: boxAlignment(from: keywordValue(props["align"]))
+                alignment: boxAlign
             )
 
-        case "box":
+        case "box", "zstack":
             let alignment = boxAlignment(from: keywordValue(props["align"]))
+            let scrollAxis = scrollAxes(from: props["scroll"])
             containerStyled(
-                ZStack(alignment: alignment) {
-                    ForEach(node.children) { child in
-                        childRenderer(for: child, isRoot: false)
-                    }
-                },
+                wrapInScrollViewIfNeeded(
+                    ZStack(alignment: alignment) {
+                        ForEach(node.children) { child in
+                            childRenderer(for: child, isRoot: false)
+                        }
+                    },
+                    axes: scrollAxis
+                ),
                 props: props,
                 alignment: alignment
             )
+
+        case "spacer":
+            let widthVal = numberValue(props["width"])
+            let heightVal = numberValue(props["height"])
+            Spacer(minLength: 0)
+                .frame(width: widthVal, height: heightVal)
+                .id(node.id)
 
         case "text":
             let textValue = stringValue(props["value"]) ?? ""
@@ -516,23 +546,35 @@ public struct RefinelNodeRenderer: View {
                     triggerAnimationEvent(event: "tap", sourceId: sourceID)
                 }
             } label: {
-                buttonLabelView(
-                    labelText: labelText,
-                    iconName: iconName,
-                    font: font,
-                    fgColor: fgColor,
-                    padding: paddingVal,
-                    margin: marginVal,
-                    width: widthVal,
-                    height: heightVal,
-                    widthPercent: widthPercentVal,
-                    heightPercent: heightPercentVal,
-                    bgColor: bgColor,
-                    radius: radiusVal,
-                    borderWidth: borderVal,
-                    borderColor: borderColor,
-                    shadow: shadowVal
-                )
+                if !node.children.isEmpty {
+                    containerStyled(
+                        HStack(spacing: 0) {
+                            ForEach(node.children) { child in
+                                childRenderer(for: child, isRoot: false)
+                            }
+                        },
+                        props: props,
+                        alignment: .center
+                    )
+                } else {
+                    buttonLabelView(
+                        labelText: labelText,
+                        iconName: iconName,
+                        font: font,
+                        fgColor: fgColor,
+                        padding: paddingVal,
+                        margin: marginVal,
+                        width: widthVal,
+                        height: heightVal,
+                        widthPercent: widthPercentVal,
+                        heightPercent: heightPercentVal,
+                        bgColor: bgColor,
+                        radius: radiusVal,
+                        borderWidth: borderVal,
+                        borderColor: borderColor,
+                        shadow: shadowVal
+                    )
+                }
             }
             .buttonStyle(.plain)
             .id(node.id)
@@ -917,13 +959,68 @@ public struct RefinelNodeRenderer: View {
     }
 
     @ViewBuilder
+    private func stackChildren(justify: String?) -> some View {
+        let outerSpacers = justify == "space-around" || justify == "around" || justify == "space-evenly" || justify == "evenly"
+        let innerSpacers = outerSpacers || justify == "space-between" || justify == "between"
+        if outerSpacers {
+            Spacer(minLength: 0)
+        }
+        ForEach(Array(node.children.enumerated()), id: \.element.id) { index, child in
+            if innerSpacers && index > 0 {
+                Spacer(minLength: 0)
+            }
+            childRenderer(for: child, isRoot: false)
+        }
+        if outerSpacers {
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func scrollAxes(from value: ResolvedPropValue?) -> Axis.Set? {
+        if case .bool(let enabled) = value {
+            return enabled ? .vertical : nil
+        }
+        switch keywordValue(value)?.lowercased() {
+        case "vertical", "y": return .vertical
+        case "horizontal", "x": return .horizontal
+        case "both", "xy": return [.horizontal, .vertical]
+        default: return nil
+        }
+    }
+
+    private func containerWrapEnabled(_ value: ResolvedPropValue?) -> Bool {
+        if case .bool(let enabled) = value {
+            return enabled
+        }
+        return keywordValue(value)?.lowercased() == "wrap"
+    }
+
+    @ViewBuilder
+    private func wrapInScrollViewIfNeeded<Content: View>(
+        _ content: Content,
+        axes: Axis.Set?
+    ) -> some View {
+        if let axes {
+            ScrollView(axes) {
+                content
+            }
+        } else {
+            content
+        }
+    }
+
+    @ViewBuilder
     private func containerStyled<Content: View>(
         _ content: Content,
         props: [String: ResolvedPropValue],
         alignment: Alignment
     ) -> some View {
-        let paddingVal = numberValue(props["padding"]) ?? 0
-        let marginVal = numberValue(props["margin"]) ?? 0
+        let basePadding = numberValue(props["padding"]) ?? 0
+        let padX = numberValue(props["padding-x"]) ?? basePadding
+        let padY = numberValue(props["padding-y"]) ?? basePadding
+        let baseMargin = numberValue(props["margin"]) ?? 0
+        let marginX = numberValue(props["margin-x"]) ?? baseMargin
+        let marginY = numberValue(props["margin-y"]) ?? baseMargin
         let widthVal = numberValue(props["width"])
         let heightVal = numberValue(props["height"])
         let widthPercentVal = isRoot ? nil : percentValue(props["width"])
@@ -933,8 +1030,13 @@ public struct RefinelNodeRenderer: View {
         let borderWidth = numberValue(props["border"]) ?? 0
         let borderColor = colorValue(props["border-color"]) ?? Color.primary
         let shadowVal = numberValue(props["shadow"])
+        let tapAction = actionValue(props["on-tap"])
+        let sourceID = node.sourceId ?? node.id
+        let hasTapTrigger = client.hasAnimationTrigger(event: "tap", sourceId: sourceID)
 
-        let padded = provideParentSizeIfNeeded(content, alignment: alignment).padding(paddingVal)
+        let padded = provideParentSizeIfNeeded(content, alignment: alignment)
+            .padding(.horizontal, padX)
+            .padding(.vertical, padY)
         let framed = applyContainerFrame(
             padded,
             width: widthVal,
@@ -978,13 +1080,25 @@ public struct RefinelNodeRenderer: View {
                 shadowed
             }
         }
-        let spaced = Group {
-            if marginVal > 0 {
-                bordered.padding(marginVal)
+        let tappable = Group {
+            if tapAction != nil || hasTapTrigger {
+                bordered
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if let tapAction {
+                            triggerAction(tapAction.name, args: tapAction.args)
+                        }
+                        if hasTapTrigger {
+                            triggerAnimationEvent(event: "tap", sourceId: sourceID)
+                        }
+                    }
             } else {
                 bordered
             }
         }
+        let spaced = tappable
+            .padding(.horizontal, marginX)
+            .padding(.vertical, marginY)
 
         spaced
             .id(node.id)
@@ -1546,6 +1660,51 @@ struct RefinelNodeMotion: ViewModifier {
             try? await Task.sleep(nanoseconds: nanoseconds)
             guard !Task.isCancelled else { return }
             isFinished = true
+        }
+    }
+}
+
+private struct RefinelDevFlowLayout: Layout {
+    var spacing: CGFloat = 0
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var lineWidth: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+        var totalHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            let needed = lineWidth == 0 ? size.width : lineWidth + spacing + size.width
+            if needed > maxWidth && lineWidth > 0 {
+                totalWidth = max(totalWidth, lineWidth)
+                totalHeight += lineHeight + spacing
+                lineWidth = size.width
+                lineHeight = size.height
+            } else {
+                lineWidth = needed
+                lineHeight = max(lineHeight, size.height)
+            }
+        }
+        totalWidth = max(totalWidth, lineWidth)
+        totalHeight += lineHeight
+        return CGSize(width: totalWidth, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var lineHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += lineHeight + spacing
+                lineHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
         }
     }
 }

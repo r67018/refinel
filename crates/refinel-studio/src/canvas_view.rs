@@ -10,8 +10,10 @@ use gpui::{
     PathBuilder, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, Window,
     WrappedLine, canvas, div, fill, font, hsla, point, prelude::*, px, relative, size,
 };
+use refinel_core::ast::ViewKind;
 use refinel_core::{
-    AlignAnchor, AxisAlign, PropProvenance, RenderNode, ResolvedPropValue, RuntimeValue, TextWrap,
+    AlignAnchor, AxisAlign, MainAxisJustify, PropProvenance, RenderNode, ResolvedPropValue,
+    RuntimeValue, ScrollAxis, TextWrap,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1901,12 +1903,47 @@ fn render_node(
     };
 
     let elem_id = SharedString::from(format!("node:{}:{}", opts.scope_id, node.id));
+    let is_container_tappable = !is_edit_mode && matches!(node.kind.as_str(), "vstack" | "hstack" | "zstack" | "box");
+    let wrap_container_tap = |mut el: gpui::Stateful<gpui::Div>| -> gpui::Stateful<gpui::Div> {
+        if !is_container_tappable {
+            return el;
+        }
+        let action_call = action_val(props.get("on-tap"))
+            .map(|(name, args)| (name.to_string(), args.to_vec()));
+        let source_id = node
+            .source_id
+            .clone()
+            .unwrap_or_else(|| node.id.clone());
+        let has_tap_trigger = client.has_animation_trigger("tap", &source_id);
+        if action_call.is_none() && !has_tap_trigger {
+            return el;
+        }
+        let on_act = Rc::clone(&callbacks.on_invoke_action);
+        let on_event = Rc::clone(&callbacks.on_invoke_event);
+        el = el.cursor_pointer().on_mouse_down(
+            MouseButton::Left,
+            move |_, window, cx| {
+                cx.stop_propagation();
+                if let Some((action, action_args)) = &action_call {
+                    on_act(action.clone(), action_args.clone(), window, cx);
+                }
+                if has_tap_trigger {
+                    on_event("tap".to_string(), source_id.clone(), window, cx);
+                }
+            },
+        );
+        el
+    };
 
     match node.kind.as_str() {
         "vstack" => {
-            let padding = number_val(props.get("padding")).unwrap_or(0.0);
+            let (pad_x, pad_y) = resolved_padding(&props, 0.0, 0.0);
             let gap = number_val(props.get("gap")).unwrap_or(0.0);
-            let anchor = AlignAnchor::from_keyword(keyword_val(props.get("align")));
+            let anchor =
+                AlignAnchor::from_keyword_for_kind(ViewKind::VStack, keyword_val(props.get("align")));
+            let justify = resolved_justify(&props);
+            let scroll = resolved_scroll(&props);
+            let wrap = resolved_container_wrap(&props);
             let clip = bool_val(props.get("clip")).unwrap_or(false);
 
             let mut d = div()
@@ -1914,16 +1951,13 @@ fn render_node(
                 .relative()
                 .flex()
                 .flex_col()
-                .p(px(padding))
+                .px(px(pad_x))
+                .py(px(pad_y))
                 .gap(px(gap))
                 .rounded(px(radius))
-                .when(clip, |el| el.overflow_hidden());
-
-            d = match anchor.vertical {
-                AxisAlign::Start => d.justify_start(),
-                AxisAlign::End => d.justify_end(),
-                AxisAlign::Center => d.justify_center(),
-            };
+                .when(wrap, |el| el.flex_wrap());
+            d = apply_container_scroll(d, scroll, clip);
+            d = apply_main_axis_justify(d, justify, anchor.vertical);
             d = match anchor.horizontal {
                 AxisAlign::Start => d.items_start(),
                 AxisAlign::End => d.items_end(),
@@ -1933,6 +1967,7 @@ fn render_node(
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
             d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
+            d = wrap_container_tap(d);
             d = d.child(bounds_tracker);
 
             for child in &visible_children {
@@ -1955,9 +1990,13 @@ fn render_node(
             d.into_any_element()
         }
         "hstack" => {
-            let padding = number_val(props.get("padding")).unwrap_or(0.0);
+            let (pad_x, pad_y) = resolved_padding(&props, 0.0, 0.0);
             let gap = number_val(props.get("gap")).unwrap_or(0.0);
-            let anchor = AlignAnchor::from_keyword(keyword_val(props.get("align")));
+            let anchor =
+                AlignAnchor::from_keyword_for_kind(ViewKind::HStack, keyword_val(props.get("align")));
+            let justify = resolved_justify(&props);
+            let scroll = resolved_scroll(&props);
+            let wrap = resolved_container_wrap(&props);
             let clip = bool_val(props.get("clip")).unwrap_or(false);
 
             let mut d = div()
@@ -1965,16 +2004,13 @@ fn render_node(
                 .relative()
                 .flex()
                 .flex_row()
-                .p(px(padding))
+                .px(px(pad_x))
+                .py(px(pad_y))
                 .gap(px(gap))
                 .rounded(px(radius))
-                .when(clip, |el| el.overflow_hidden());
-
-            d = match anchor.horizontal {
-                AxisAlign::Start => d.justify_start(),
-                AxisAlign::End => d.justify_end(),
-                AxisAlign::Center => d.justify_center(),
-            };
+                .when(wrap, |el| el.flex_wrap());
+            d = apply_container_scroll(d, scroll, clip);
+            d = apply_main_axis_justify(d, justify, anchor.horizontal);
             d = match anchor.vertical {
                 AxisAlign::Start => d.items_start(),
                 AxisAlign::End => d.items_end(),
@@ -1984,6 +2020,7 @@ fn render_node(
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
             d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
+            d = wrap_container_tap(d);
             d = d.child(bounds_tracker);
 
             for child in &visible_children {
@@ -2006,17 +2043,20 @@ fn render_node(
             d.into_any_element()
         }
         "box" => {
-            let padding = number_val(props.get("padding")).unwrap_or(0.0);
-            let anchor = AlignAnchor::from_keyword(keyword_val(props.get("align")));
+            let (pad_x, pad_y) = resolved_padding(&props, 0.0, 0.0);
+            let anchor =
+                AlignAnchor::from_keyword_for_kind(ViewKind::Box, keyword_val(props.get("align")));
+            let scroll = resolved_scroll(&props);
             let clip = bool_val(props.get("clip")).unwrap_or(false);
             let mut d = div()
                 .id(elem_id)
                 .relative()
                 .flex()
                 .flex_col()
-                .p(px(padding))
-                .rounded(px(radius))
-                .when(clip, |el| el.overflow_hidden());
+                .px(px(pad_x))
+                .py(px(pad_y))
+                .rounded(px(radius));
+            d = apply_container_scroll(d, scroll, clip);
 
             d = match anchor.vertical {
                 AxisAlign::Start => d.justify_start(),
@@ -2032,6 +2072,7 @@ fn render_node(
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
             d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
+            d = wrap_container_tap(d);
             d = d.child(bounds_tracker);
 
             for child in &visible_children {
@@ -2054,39 +2095,38 @@ fn render_node(
             d.into_any_element()
         }
         "zstack" => {
-            let padding = number_val(props.get("padding")).unwrap_or(0.0);
-            let anchor = AlignAnchor::from_keyword(keyword_val(props.get("align")));
+            let (pad_x, pad_y) = resolved_padding(&props, 0.0, 0.0);
+            let anchor =
+                AlignAnchor::from_keyword_for_kind(ViewKind::ZStack, keyword_val(props.get("align")));
             let clip = bool_val(props.get("clip")).unwrap_or(false);
             let mut d = div()
                 .id(elem_id)
                 .relative()
                 .flex()
                 .flex_col()
+                .px(px(pad_x))
+                .py(px(pad_y))
                 .rounded(px(radius))
                 .when(clip, |el| el.overflow_hidden());
+            d = match anchor.vertical {
+                AxisAlign::Start => d.justify_start(),
+                AxisAlign::End => d.justify_end(),
+                AxisAlign::Center => d.justify_center(),
+            };
+            d = match anchor.horizontal {
+                AxisAlign::Start => d.items_start(),
+                AxisAlign::End => d.items_end(),
+                AxisAlign::Center => d.items_center(),
+            };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
+            d = wrap_container_tap(d);
             d = d.child(bounds_tracker);
 
-            for child in &visible_children {
-                let mut layer = div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .p(px(padding));
-                layer = match anchor.vertical {
-                    AxisAlign::Start => layer.justify_start(),
-                    AxisAlign::End => layer.justify_end(),
-                    AxisAlign::Center => layer.justify_center(),
-                };
-                layer = match anchor.horizontal {
-                    AxisAlign::Start => layer.items_start(),
-                    AxisAlign::End => layer.items_end(),
-                    AxisAlign::Center => layer.items_center(),
-                };
-                layer = layer.child(render_node(
+            for (idx, child) in visible_children.iter().enumerate() {
+                let rendered = render_node(
                     child,
                     Some(&node.id),
                     false,
@@ -2099,10 +2139,61 @@ fn render_node(
                     opts,
                     callbacks,
                     is_edit_mode,
-                ));
-                d = d.child(layer);
+                );
+                if idx == 0 {
+                    d = d.child(rendered);
+                } else {
+                    let mut layer = div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .px(px(pad_x))
+                        .py(px(pad_y));
+                    layer = match anchor.vertical {
+                        AxisAlign::Start => layer.justify_start(),
+                        AxisAlign::End => layer.justify_end(),
+                        AxisAlign::Center => layer.justify_center(),
+                    };
+                    layer = match anchor.horizontal {
+                        AxisAlign::Start => layer.items_start(),
+                        AxisAlign::End => layer.items_end(),
+                        AxisAlign::Center => layer.items_center(),
+                    };
+                    layer = layer.child(rendered);
+                    d = d.child(layer);
+                }
             }
             d = apply_motion_and_offset(d, node, &props, opts);
+            d.into_any_element()
+        }
+        "spacer" => {
+            let mut d = div().id(elem_id).relative();
+            let explicit_w = number_val(props.get("width"));
+            let explicit_h = number_val(props.get("height"));
+            let width_percent = percent_val(props.get("width"));
+            let height_percent = percent_val(props.get("height"));
+            let has_explicit_w = explicit_w.is_some() || width_percent.is_some();
+            let has_explicit_h = explicit_h.is_some() || height_percent.is_some();
+            if let Some(pct) = width_percent {
+                d = d.w(relative(pct / 100.0)).flex_shrink_0();
+            } else if let Some(w) = explicit_w {
+                d = d.w(px(w)).flex_shrink_0();
+            }
+            if let Some(pct) = height_percent {
+                d = d.h(relative(pct / 100.0)).flex_shrink_0();
+            } else if let Some(h) = explicit_h {
+                d = d.h(px(h)).flex_shrink_0();
+            }
+            if !has_explicit_w && !has_explicit_h {
+                if parent_is_hstack {
+                    d = d.flex_1().min_w_0();
+                } else {
+                    d = d.flex_1().min_h_0();
+                }
+            }
+            d = wrap_interactive(d);
+            d = d.child(bounds_tracker);
             d.into_any_element()
         }
         "text" => {
@@ -2116,7 +2207,7 @@ fn render_node(
             );
             let family = fonts.resolve(props.get("font"));
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
-            let padding = number_val(props.get("padding")).unwrap_or(0.0);
+            let (pad_x, pad_y) = resolved_padding(&props, 0.0, 0.0);
             let icon_name = icon_name_val(props.get("icon"));
             let wrap_mode = TextWrap::from_resolved(props.get("wrap"));
             let text_align = keyword_val(props.get("align"))
@@ -2137,7 +2228,8 @@ fn render_node(
                 .flex_row()
                 .items_center()
                 .when(icon_name.is_some() && has_text, |el| el.gap(px(6.0)))
-                .p(px(padding))
+                .px(px(pad_x))
+                .py(px(pad_y))
                 .rounded(px(radius))
                 .font_family(family)
                 .font_weight(weight.to_gpui())
@@ -2261,13 +2353,16 @@ fn render_node(
                         || percent_val(Some(v)).is_some()
                         || is_fill_val(Some(v))
                 }));
-            let (pad_x, pad_y) = match number_val(props.get("padding")) {
-                Some(p) => (p, p),
-                None if is_icon_only && has_explicit_size => (0.0, 0.0),
-                None if is_icon_only => (10.0, 10.0),
-                None => (16.0, 10.0),
-            };
-            let margin = number_val(props.get("margin")).unwrap_or(0.0);
+            let (default_pad_x, default_pad_y) =
+                if !visible_children.is_empty() || (is_icon_only && has_explicit_size) {
+                    (0.0, 0.0)
+                } else if is_icon_only {
+                    (10.0, 10.0)
+                } else {
+                    (16.0, 10.0)
+                };
+            let (pad_x, pad_y) = resolved_padding(&props, default_pad_x, default_pad_y);
+            let (margin_x, margin_y) = resolved_margin(&props);
 
             let mut d = div()
                 .id(elem_id)
@@ -2276,10 +2371,14 @@ fn render_node(
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .when(icon_name.is_some() && has_label, |el| el.gap(px(6.0)))
+                .when(
+                    visible_children.is_empty() && icon_name.is_some() && has_label,
+                    |el| el.gap(px(6.0)),
+                )
                 .px(px(pad_x))
                 .py(px(pad_y))
-                .when(margin > 0.0, |el| el.m(px(margin)))
+                .when(margin_x > 0.0, |el| el.mx(px(margin_x)))
+                .when(margin_y > 0.0, |el| el.my(px(margin_y)))
                 .rounded(px(radius))
                 .font_family(family)
                 .font_weight(weight.to_gpui())
@@ -2375,26 +2474,45 @@ fn render_node(
             }
 
             d = d.child(bounds_tracker);
-            if let Some(ref name) = icon_name {
-                d = d.child(catalog_icon(name, (size_pt * 0.92).clamp(12.0, 28.0), fg));
-            }
-            if has_label || icon_name.is_none() {
-                d = d.child(
-                    div()
-                        .when(inline_edit.is_some(), |el| el.opacity(0.0))
-                        .whitespace_nowrap()
-                        .child(label),
-                );
-            }
-            if let Some(edit) = inline_edit {
-                d = d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .child(edit.input.clone()),
-                );
+            if !visible_children.is_empty() {
+                for child in &visible_children {
+                    d = d.child(render_node(
+                        child,
+                        Some(&node.id),
+                        false,
+                        true,
+                        client,
+                        theme,
+                        fonts,
+                        text_inputs,
+                        bounds_reg,
+                        opts,
+                        callbacks,
+                        is_edit_mode,
+                    ));
+                }
+            } else {
+                if let Some(ref name) = icon_name {
+                    d = d.child(catalog_icon(name, (size_pt * 0.92).clamp(12.0, 28.0), fg));
+                }
+                if has_label || icon_name.is_none() {
+                    d = d.child(
+                        div()
+                            .when(inline_edit.is_some(), |el| el.opacity(0.0))
+                            .whitespace_nowrap()
+                            .child(label),
+                    );
+                }
+                if let Some(edit) = inline_edit {
+                    d = d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .child(edit.input.clone()),
+                    );
+                }
             }
             d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
@@ -2413,11 +2531,8 @@ fn render_node(
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
             let bg = color_val(props.get("bg"), theme);
             let align_kw = keyword_val(props.get("align"));
-            let (pad_x, pad_y) = match number_val(props.get("padding")) {
-                Some(p) => (p, p),
-                None => (12.0, 10.0),
-            };
-            let margin = number_val(props.get("margin")).unwrap_or(0.0);
+            let (pad_x, pad_y) = resolved_padding(&props, 12.0, 10.0);
+            let (margin_x, margin_y) = resolved_margin(&props);
             let ext_value = bound.as_ref().map(|(_, v)| v.as_str()).unwrap_or("");
             let input_key = format!("tf:{}:{}", opts.scope_id, node.id);
 
@@ -2435,7 +2550,8 @@ fn render_node(
                 .flex_col()
                 .justify_center()
                 .min_w_0()
-                .when(margin > 0.0, |el| el.m(px(margin)))
+                .when(margin_x > 0.0, |el| el.mx(px(margin_x)))
+                .when(margin_y > 0.0, |el| el.my(px(margin_y)))
                 .rounded(px(radius));
 
             // Screen root always fills the viewport; otherwise SwiftUI TextField spans full
@@ -2661,10 +2777,7 @@ pub fn collect_text_field_specs(
             RefinelWeight::from_keyword(keyword_val(props.get("weight")), RefinelWeight::Regular);
         let family = fonts.resolve(props.get("font"));
         let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
-        let (pad_x, pad_y) = match number_val(props.get("padding")) {
-            Some(p) => (p, p),
-            None => (12.0, 10.0),
-        };
+        let (pad_x, pad_y) = resolved_padding(&props, 12.0, 10.0);
         let align = match keyword_val(props.get("align"))
             .map(|s| s.to_ascii_lowercase())
             .as_deref()
@@ -2863,6 +2976,87 @@ pub(crate) fn should_prevent_flex_shrink(
     }
 }
 
+fn resolved_padding(
+    props: &HashMap<String, ResolvedPropValue>,
+    default_x: f32,
+    default_y: f32,
+) -> (f32, f32) {
+    let base = number_val(props.get("padding"));
+    let px_val = number_val(props.get("padding-x")).or(base).unwrap_or(default_x);
+    let py_val = number_val(props.get("padding-y")).or(base).unwrap_or(default_y);
+    (px_val, py_val)
+}
+
+fn resolved_margin(props: &HashMap<String, ResolvedPropValue>) -> (f32, f32) {
+    let base = number_val(props.get("margin"));
+    let mx_val = number_val(props.get("margin-x")).or(base).unwrap_or(0.0);
+    let my_val = number_val(props.get("margin-y")).or(base).unwrap_or(0.0);
+    (mx_val, my_val)
+}
+
+fn resolved_justify(props: &HashMap<String, ResolvedPropValue>) -> Option<MainAxisJustify> {
+    keyword_val(props.get("justify")).and_then(MainAxisJustify::from_keyword)
+}
+
+fn resolved_scroll(props: &HashMap<String, ResolvedPropValue>) -> ScrollAxis {
+    match props.get("scroll") {
+        Some(ResolvedPropValue::Keyword { value }) | Some(ResolvedPropValue::String { value }) => {
+            ScrollAxis::from_keyword(value).unwrap_or(ScrollAxis::None)
+        }
+        Some(ResolvedPropValue::Bool { value: true }) => ScrollAxis::Vertical,
+        _ => ScrollAxis::None,
+    }
+}
+
+fn resolved_container_wrap(props: &HashMap<String, ResolvedPropValue>) -> bool {
+    match props.get("wrap") {
+        Some(ResolvedPropValue::Bool { value }) => *value,
+        Some(ResolvedPropValue::Keyword { value }) | Some(ResolvedPropValue::String { value }) => {
+            matches!(
+                value.trim().trim_start_matches(':').to_ascii_lowercase().as_str(),
+                "wrap"
+            )
+        }
+        _ => false,
+    }
+}
+
+fn apply_main_axis_justify(
+    mut d: gpui::Stateful<gpui::Div>,
+    justify: Option<MainAxisJustify>,
+    fallback: AxisAlign,
+) -> gpui::Stateful<gpui::Div> {
+    match justify {
+        Some(MainAxisJustify::Start) => d.justify_start(),
+        Some(MainAxisJustify::Center) => d.justify_center(),
+        Some(MainAxisJustify::End) => d.justify_end(),
+        Some(MainAxisJustify::SpaceBetween) => d.justify_between(),
+        Some(MainAxisJustify::SpaceAround) => d.justify_around(),
+        Some(MainAxisJustify::SpaceEvenly) => {
+            d.style().justify_content = Some(gpui::JustifyContent::SpaceEvenly);
+            d
+        }
+        None => match fallback {
+            AxisAlign::Start => d.justify_start(),
+            AxisAlign::End => d.justify_end(),
+            AxisAlign::Center => d.justify_center(),
+        },
+    }
+}
+
+fn apply_container_scroll(
+    d: gpui::Stateful<gpui::Div>,
+    scroll: ScrollAxis,
+    clip: bool,
+) -> gpui::Stateful<gpui::Div> {
+    match scroll {
+        ScrollAxis::Vertical => d.overflow_y_scroll().min_h_0(),
+        ScrollAxis::Horizontal => d.overflow_x_scroll().min_w_0(),
+        ScrollAxis::Both => d.overflow_scroll().min_w_0().min_h_0(),
+        ScrollAxis::None => d.when(clip, |el| el.overflow_hidden()),
+    }
+}
+
 fn apply_size_and_bg(
     mut d: gpui::Stateful<gpui::Div>,
     kind: &str,
@@ -2871,9 +3065,12 @@ fn apply_size_and_bg(
     parent_is_hstack: bool,
     theme: &ResolvedTheme,
 ) -> gpui::Stateful<gpui::Div> {
-    let margin = number_val(props.get("margin")).unwrap_or(0.0);
-    if margin > 0.0 {
-        d = d.m(px(margin));
+    let (margin_x, margin_y) = resolved_margin(props);
+    if margin_x > 0.0 {
+        d = d.mx(px(margin_x));
+    }
+    if margin_y > 0.0 {
+        d = d.my(px(margin_y));
     }
     if is_root {
         d = d.w_full().min_h_full().flex_shrink_0();
@@ -3236,6 +3433,9 @@ pub fn state_bind_val(val: Option<&ResolvedPropValue>) -> Option<(String, String
 /// Returns the literal text property that can be edited directly on the canvas for a node.
 /// Dynamic expressions and icon-bearing nodes stay inspector-editable only.
 pub fn inline_editable_text_prop(node: &RenderNode) -> Option<&'static str> {
+    if node.kind == "button" && !node.children.is_empty() {
+        return None;
+    }
     let prop = match node.kind.as_str() {
         "text" => "value",
         "button" => "label",

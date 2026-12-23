@@ -2660,12 +2660,16 @@ fn render_node(
                 RuntimeError::TypeError("if condition must evaluate to :bool".to_string())
             })?;
         let branch = if cond_val {
-            node.children.first()
+            Some(node.children.first().ok_or_else(|| {
+                RuntimeError::TypeError("if view node must have at least 1 branch".to_string())
+            })?)
         } else {
             node.children.get(1)
-        }
-        .ok_or_else(|| RuntimeError::TypeError("if view node must have 2 branches".to_string()))?;
-        let rendered_branch = render_node(app, screen, branch, env, state, id_suffix)?;
+        };
+        let children = match branch {
+            Some(b) => vec![render_node(app, screen, b, env, state, id_suffix)?],
+            None => Vec::new(),
+        };
         let component_name = node
             .instance
             .as_ref()
@@ -2680,7 +2684,7 @@ fn render_node(
             base_props: stored_base_props,
             states: rendered_states,
             active_branch: Some(cond_val),
-            children: vec![rendered_branch],
+            children,
         });
     }
 

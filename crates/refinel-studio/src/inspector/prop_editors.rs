@@ -1688,6 +1688,7 @@ pub(super) fn render_align_editor(
 ) -> AnyElement {
     let current = match effective {
         ResolvedPropValue::Keyword { value } => fonts::normalize_keyword(value).to_string(),
+        _ if node.kind == "hstack" => "leading".to_string(),
         _ => "top-leading".to_string(),
     };
     let anchor = AlignAnchor::from_keyword(Some(current.as_str()));

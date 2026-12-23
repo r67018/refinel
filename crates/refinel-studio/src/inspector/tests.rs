@@ -336,7 +336,7 @@ fn button_and_text_field_hide_non_manual_action_and_bind_props() {
 
 #[test]
 fn align_defaults_to_leading_for_containers_and_text() {
-    for kind in ["vstack", "hstack", "zstack", "box"] {
+    for kind in ["vstack", "zstack", "box"] {
         assert_eq!(
             default_prop_value(kind, "align", false),
             ResolvedPropValue::Keyword {
@@ -345,7 +345,7 @@ fn align_defaults_to_leading_for_containers_and_text() {
             "align default for {kind}"
         );
     }
-    for kind in ["text", "text-field"] {
+    for kind in ["hstack", "text", "text-field"] {
         assert_eq!(
             default_prop_value(kind, "align", false),
             ResolvedPropValue::Keyword {

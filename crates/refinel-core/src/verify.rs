@@ -4,9 +4,9 @@ use crate::animation::{
 };
 use crate::ast::{
     ActionDecl, App, BinaryOp, ComponentDecl, ComponentInstance, ComponentParamKind, EnumDecl,
-    Expr, FieldInit, FnDecl, LiteralValue, Pattern, PropEntry, PropValue, RecordDecl, Screen,
-    StateDecl, Stmt, StyleDef, TextWrap, TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode,
-    is_builtin_pure_fn, parse_app,
+    Expr, FieldInit, FnDecl, LiteralValue, MainAxisJustify, Pattern, PropEntry, PropValue,
+    RecordDecl, Screen, ScrollAxis, StateDecl, Stmt, StyleDef, TextWrap, TokenCategory, UnaryOp,
+    ValueType, ViewKind, ViewNode, is_builtin_pure_fn, parse_app,
 };
 use crate::component::component_check_view;
 use crate::icons::is_known_icon;
@@ -1247,7 +1247,18 @@ impl<'a> Verifier<'a> {
                     prop.value_span,
                 ),
             },
-            "gap" | "padding" | "margin" | "width" | "height" | "radius" | "border" | "size" => {
+            "gap"
+            | "padding"
+            | "padding-x"
+            | "padding-y"
+            | "margin"
+            | "margin-x"
+            | "margin-y"
+            | "width"
+            | "height"
+            | "radius"
+            | "border"
+            | "size" => {
                 let is_radius = prop.name == "radius";
                 let strictly_positive = prop.name == "size";
                 let expected_name = if is_radius { "radius" } else { "space" };
@@ -1400,6 +1411,31 @@ impl<'a> Verifier<'a> {
                     "invalid_style_value",
                     format!(
                         "property ':align' in style ':style/{}' must be an alignment keyword",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "justify" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if MainAxisJustify::from_keyword(kw).is_some() => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':justify' in style ':style/{}' must be :start, :center, :end, :space-between, :space-around, or :space-evenly",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "scroll" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if ScrollAxis::from_keyword(kw).is_some() => {}
+                PropValue::Literal(LiteralValue::Bool(_)) => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':scroll' in style ':style/{}' must be :none, :vertical, :horizontal, :both, or bool",
                         style.name
                     ),
                     prop.value_span,
@@ -2311,7 +2347,14 @@ impl<'a> Verifier<'a> {
                         } else if let Some(source) = nodes.get(source_id) {
                             let valid_source = matches!(
                                 (event, source.kind),
-                                ("tap", ViewKind::Button)
+                                (
+                                    "tap",
+                                    ViewKind::Button
+                                        | ViewKind::VStack
+                                        | ViewKind::HStack
+                                        | ViewKind::ZStack
+                                        | ViewKind::Box
+                                )
                                     | ("submit", ViewKind::TextField | ViewKind::PasswordField)
                                     | (
                                         "change",
@@ -5094,10 +5137,10 @@ impl<'a> Verifier<'a> {
                     node.span,
                 );
             }
-            ViewKind::Button if node.prop("label").is_none() => {
+            ViewKind::Button if node.prop("label").is_none() && node.children.is_empty() => {
                 self.error(
                     "missing_required_prop",
-                    "button node requires ':label' property",
+                    "button node requires ':label' property or child view nodes",
                     node.span,
                 );
             }
@@ -5163,7 +5206,6 @@ impl<'a> Verifier<'a> {
         // 4. Children & condition validation
         match node.kind {
             ViewKind::Text
-            | ViewKind::Button
             | ViewKind::TextField
             | ViewKind::TextArea
             | ViewKind::PasswordField
@@ -5174,7 +5216,8 @@ impl<'a> Verifier<'a> {
             | ViewKind::Select
             | ViewKind::DatePicker
             | ViewKind::Spinner
-            | ViewKind::Divider => {
+            | ViewKind::Divider
+            | ViewKind::Spacer => {
                 if !node.children.is_empty() {
                     self.error(
                         "unexpected_children",
@@ -5199,10 +5242,10 @@ impl<'a> Verifier<'a> {
                         node.span,
                     );
                 }
-                if node.children.len() != 2 {
+                if !(1..=2).contains(&node.children.len()) {
                     self.error(
                         "invalid_if_branches",
-                        "view if node must have exactly 2 branch children (then and else)",
+                        "view if node must have 1 or 2 branch children (then, and optional else)",
                         node.span,
                     );
                 }
@@ -5277,7 +5320,11 @@ impl<'a> Verifier<'a> {
                 }
                 return;
             }
-            ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {}
+            ViewKind::VStack
+            | ViewKind::HStack
+            | ViewKind::ZStack
+            | ViewKind::Box
+            | ViewKind::Button => {}
         }
 
         for child in &node.children {
@@ -5328,7 +5375,10 @@ impl<'a> Verifier<'a> {
         if !is_prop_allowed(kind, &prop.name) {
             let allowed = crate::schema::allowed_props_for_view(kind);
             let hint = match prop.name.as_str() {
-                "on-tap" => " (only button nodes support :on-tap)".to_string(),
+                "on-tap" => {
+                    " (only button and container nodes vstack/hstack/zstack/box support :on-tap)"
+                        .to_string()
+                }
                 "on-submit" => " (only text-field and password-field nodes support :on-submit)".to_string(),
                 "on-change" => " (only toggle, checkbox, slider, select, and date-picker nodes support :on-change)".to_string(),
                 "bind" => " (only interactive input nodes support :bind)".to_string(),
@@ -5814,7 +5864,14 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "gap" | "padding" | "margin" | "border" => {
+            "gap"
+            | "padding"
+            | "padding-x"
+            | "padding-y"
+            | "margin"
+            | "margin-x"
+            | "margin-y"
+            | "border" => {
                 self.verify_dimension_prop(
                     prop,
                     TokenCategory::Space,
@@ -5908,6 +5965,29 @@ impl<'a> Verifier<'a> {
                             kind.as_str(),
                             align_choices(kind)
                         ),
+                        prop.value_span,
+                    );
+                }
+            },
+            "justify" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if MainAxisJustify::from_keyword(kw).is_some() => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':justify' must be :start, :center, :end, :space-between, :space-around, or :space-evenly",
+                        prop.value_span,
+                    );
+                }
+            },
+            "scroll" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if ScrollAxis::from_keyword(kw).is_some() => {}
+                PropValue::Literal(LiteralValue::Bool(_)) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':scroll' must be :none, :vertical, :horizontal, :both, or bool",
                         prop.value_span,
                     );
                 }
@@ -6738,6 +6818,7 @@ fn align_choices(kind: ViewKind) -> &'static str {
         | ViewKind::DatePicker
         | ViewKind::Spinner
         | ViewKind::Divider
+        | ViewKind::Spacer
         | ViewKind::If
         | ViewKind::For => "",
     }

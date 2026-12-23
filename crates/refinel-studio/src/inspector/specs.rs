@@ -580,15 +580,29 @@ pub(super) fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) ->
                 0.0
             },
         },
-        "margin" | "gap" | "radius" | "shadow" | "border" | "width" | "height" => {
-            ResolvedPropValue::Number { value: 0.0 }
-        }
+        "margin"
+        | "margin-x"
+        | "margin-y"
+        | "padding-x"
+        | "padding-y"
+        | "gap"
+        | "radius"
+        | "shadow"
+        | "border"
+        | "width"
+        | "height" => ResolvedPropValue::Number { value: 0.0 },
         "align" => ResolvedPropValue::Keyword {
-            value: if matches!(kind, "vstack" | "hstack" | "zstack" | "box") {
+            value: if matches!(kind, "vstack" | "zstack" | "box") {
                 "top-leading".to_string()
             } else {
                 "leading".to_string()
             },
+        },
+        "justify" => ResolvedPropValue::Keyword {
+            value: "start".to_string(),
+        },
+        "scroll" => ResolvedPropValue::Keyword {
+            value: "none".to_string(),
         },
         "wrap" => ResolvedPropValue::Keyword {
             value: "wrap".to_string(),
@@ -885,8 +899,14 @@ pub(super) fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "orientation" => "向き",
         "thickness" => "太さ",
         "padding" => "パディング",
+        "padding-x" => "左右パディング",
+        "padding-y" => "上下パディング",
         "margin" => "マージン",
+        "margin-x" => "左右マージン",
+        "margin-y" => "上下マージン",
         "gap" => "要素間隔",
+        "justify" => "間隔配分",
+        "scroll" => "スクロール",
         "radius" => "角丸",
         "shadow" => "影の濃さ",
         "width" => "幅",
@@ -930,6 +950,12 @@ pub(super) fn keyword_display_label(keyword: &str) -> &str {
         "right" => "右揃え",
         "top" => "上揃え",
         "bottom" => "下揃え",
+        "start" => "先頭",
+        "end" => "末尾",
+        "space-between" => "両端揃え",
+        "space-around" => "均等余白",
+        "space-evenly" => "等間隔",
+        "both" => "縦横",
         "once" => "1回",
         "infinite" => "繰り返す",
         "alternate" => "往復",

@@ -117,7 +117,7 @@ fn compile_swiftui_generates_pure_self_contained_bundle() {
     assert!(home.contains("@State private var count: Int = 0"));
     assert!(home.contains("@State private var memo: String = \"\""));
     assert!(home.contains("VStack(alignment: .leading, spacing: RefinelTokens.spaceMd)"));
-    assert!(home.contains("HStack(alignment: .top, spacing: RefinelTokens.spaceSm)"));
+    assert!(home.contains("HStack(alignment: .center, spacing: RefinelTokens.spaceSm)"));
     assert!(home.contains("TextField(\"Type here\", text: $memo)"));
     assert!(home.contains(".textFieldStyle(.plain)"));
     assert!(home.contains(".font(.system(size: 16, weight: .medium, design: .rounded))"));
@@ -1285,4 +1285,50 @@ fn compile_swiftui_navigation_shared_state_and_typed_params_typecheck() {
     assert!(settings.contains("refinelStore.goHome()"));
 
     swiftc_typecheck_bundle(&bundle.files, "notes_navigation_shared_state");
+}
+
+#[test]
+fn compile_swiftui_supports_platform_standard_layout_primitives_and_typecheck() {
+    let source = r##"
+(app LayoutStdSwift
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8)
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (state visible :bool true)
+    (state count :int 0)
+    (action inc [] (set! count (+ count 1)))
+    (view
+      (vstack :id "root" :bg :color/bg :padding-x :space/md :padding-y :space/sm :gap :space/sm
+        (hstack :id "bar" :width :fill :justify :space-between
+          (text :id "title" :value "Header" :color :color/text)
+          (spacer :id "sp")
+          (button :id "rich_btn" :padding-x 12 :padding-y 8 :bg :color/surface :radius :radius/md :on-tap (call inc)
+            (text :id "btn_child" :value (str count) :color :color/text)))
+        (if :id "opt" visible
+          (box :id "card" :width :fill :padding-x 14 :padding-y 10 :bg :color/surface :radius :radius/md :on-tap (call inc)
+            (text :id "msg" :value "Tap me" :color :color/text)))
+        (hstack :id "tags" :width :fill :gap :space/sm :wrap true
+          (text :id "t1" :value "One" :color :color/text)
+          (text :id "t2" :value "Two" :color :color/text))
+        (vstack :id "scroller" :width :fill :height 140 :scroll :vertical :gap :space/sm
+          (text :id "item1" :value "Row 1" :color :color/text))))))
+"##;
+    let app = parse_app(source).expect("parse");
+    let bundle = compile_swiftui(&app).expect("compile_swiftui");
+    let home = &bundle.files["HomeView.swift"];
+
+    assert!(home.contains("Spacer(minLength: 0)"));
+    assert!(home.contains("RefinelFlowLayout(spacing: RefinelTokens.spaceSm)"));
+    assert!(home.contains("ScrollView(.vertical)"));
+    assert!(home.contains(".onTapGesture {"));
+    assert!(home.contains(".padding(.horizontal, 14)"));
+    assert!(home.contains(".padding(.vertical, 10)"));
+    assert!(!home.contains("} else {"));
+
+    swiftc_typecheck_bundle(&bundle.files, "platform_standard_layout");
 }

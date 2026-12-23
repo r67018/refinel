@@ -22,11 +22,11 @@ pub use animation::{
 pub use ast::{
     AlignAnchor, App, AssetDecl, AssetKind, AxisAlign, BUILTIN_PURE_FUNCTIONS, ComponentArg,
     ComponentDecl, ComponentInstance, ComponentParam, ComponentParamKind, EnumDecl, EnumVariant,
-    FnDecl, FnParam, ForLoop, FunctionScope, ImportDecl, ParseError, RecordDecl, RecordField,
-    TextWrap, TickDecl, TickMode, ViewStateOverride, collect_animation_trigger_targets,
-    is_builtin_pure_fn, parse_animation_trigger_keyword, parse_app, parse_styles_from_source,
-    screen_has_animation_trigger, strip_state_branch_suffix, view_has_animation_trigger,
-    view_has_animation_trigger_event,
+    FnDecl, FnParam, ForLoop, FunctionScope, ImportDecl, MainAxisJustify, ParseError, RecordDecl,
+    RecordField, ScrollAxis, TextWrap, TickDecl, TickMode, ViewStateOverride,
+    collect_animation_trigger_targets, is_builtin_pure_fn, parse_animation_trigger_keyword,
+    parse_app, parse_styles_from_source, screen_has_animation_trigger, strip_state_branch_suffix,
+    view_has_animation_trigger, view_has_animation_trigger_event,
 };
 pub use component::build_component_preview_app;
 pub use components::{

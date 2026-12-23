@@ -726,9 +726,10 @@ pub fn render_node(node: &NodeSpec, indent: usize) -> Result<String, String> {
                 .condition
                 .as_ref()
                 .ok_or_else(|| "'if' node requires a 'condition' expression".to_string())?;
-            if node.children.len() != 2 {
+            if !(1..=2).contains(&node.children.len()) {
                 return Err(
-                    "'if' node requires exactly 2 children: [then-node, else-node]".to_string(),
+                    "'if' node requires 1 or 2 children: [then-node] or [then-node, else-node]"
+                        .to_string(),
                 );
             }
             out.push(' ');

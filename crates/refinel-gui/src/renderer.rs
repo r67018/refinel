@@ -6,6 +6,7 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Rect, Sense, Shape, Shadow, Ui, Vec2,
     pos2, vec2,
 };
+use refinel_core::ast::ViewKind;
 use refinel_core::{AlignAnchor, AxisAlign, RenderNode, ResolvedPropValue, RuntimeValue};
 use std::collections::{HashMap, VecDeque};
 
@@ -597,7 +598,8 @@ fn paint_node(
             paint_container_bg(ui, rect, &props, radius, ctx.theme);
             let padding = number_val(props.get("padding")).unwrap_or(0.0);
             let gap = number_val(props.get("gap")).unwrap_or(0.0);
-            let anchor = AlignAnchor::from_keyword(keyword_val(props.get("align")));
+            let anchor =
+                AlignAnchor::from_keyword_for_kind(ViewKind::HStack, keyword_val(props.get("align")));
             let inner = rect.shrink(padding);
 
             let total_children_w: f32 = measured.children.iter().map(|c| c.size.x).sum::<f32>()

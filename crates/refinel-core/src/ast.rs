@@ -1220,6 +1220,7 @@ pub enum ViewKind {
     DatePicker,
     Spinner,
     Divider,
+    Spacer,
     If,
     For,
 }
@@ -1262,9 +1263,24 @@ impl AlignAnchor {
         }
     }
 
+    pub const fn default_for_kind(kind: ViewKind) -> Self {
+        match kind {
+            ViewKind::HStack => Self::LEADING,
+            _ => Self::DEFAULT,
+        }
+    }
+
     pub fn from_keyword(keyword: Option<&str>) -> Self {
+        Self::from_keyword_with_default(keyword, Self::DEFAULT)
+    }
+
+    pub fn from_keyword_for_kind(kind: ViewKind, keyword: Option<&str>) -> Self {
+        Self::from_keyword_with_default(keyword, Self::default_for_kind(kind))
+    }
+
+    pub fn from_keyword_with_default(keyword: Option<&str>, default: Self) -> Self {
         let Some(raw) = keyword else {
-            return Self::DEFAULT;
+            return default;
         };
         match raw.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
             "center" => Self::CENTER,
@@ -1276,7 +1292,7 @@ impl AlignAnchor {
             "top-trailing" | "right-top" => Self::new(AxisAlign::End, AxisAlign::Start),
             "bottom-leading" | "left-bottom" => Self::new(AxisAlign::Start, AxisAlign::End),
             "bottom-trailing" | "right-bottom" => Self::new(AxisAlign::End, AxisAlign::End),
-            _ => Self::DEFAULT,
+            _ => default,
         }
     }
 
@@ -1363,8 +1379,114 @@ impl TextWrap {
     }
 }
 
+/// Main-axis distribution mode for `vstack` and `hstack` containers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MainAxisJustify {
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+impl MainAxisJustify {
+    pub const KEYWORDS: [&'static str; 6] = [
+        "start",
+        "center",
+        "end",
+        "space-between",
+        "space-around",
+        "space-evenly",
+    ];
+
+    pub fn from_keyword(raw: &str) -> Option<Self> {
+        match raw
+            .trim()
+            .trim_start_matches(':')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "start" | "leading" | "top" | "left" => Some(Self::Start),
+            "center" => Some(Self::Center),
+            "end" | "trailing" | "bottom" | "right" => Some(Self::End),
+            "space-between" | "between" => Some(Self::SpaceBetween),
+            "space-around" | "around" => Some(Self::SpaceAround),
+            "space-evenly" | "evenly" => Some(Self::SpaceEvenly),
+            _ => None,
+        }
+    }
+
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Center => "center",
+            Self::End => "end",
+            Self::SpaceBetween => "space-between",
+            Self::SpaceAround => "space-around",
+            Self::SpaceEvenly => "space-evenly",
+        }
+    }
+}
+
+/// Scroll axis configuration for container nodes (`vstack`, `hstack`, `box`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollAxis {
+    None,
+    Vertical,
+    Horizontal,
+    Both,
+}
+
+impl ScrollAxis {
+    pub const KEYWORDS: [&'static str; 4] = ["none", "vertical", "horizontal", "both"];
+
+    pub fn from_keyword(raw: &str) -> Option<Self> {
+        match raw
+            .trim()
+            .trim_start_matches(':')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "none" | "off" => Some(Self::None),
+            "vertical" | "y" => Some(Self::Vertical),
+            "horizontal" | "x" => Some(Self::Horizontal),
+            "both" | "xy" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    pub fn from_prop_value(value: &PropValue) -> Self {
+        match value {
+            PropValue::Literal(LiteralValue::Keyword(kw)) => {
+                Self::from_keyword(kw).unwrap_or(Self::None)
+            }
+            PropValue::Literal(LiteralValue::Bool(true)) => Self::Vertical,
+            PropValue::Literal(LiteralValue::Bool(false)) => Self::None,
+            _ => Self::None,
+        }
+    }
+
+    pub fn from_node(node: &ViewNode) -> Self {
+        node.prop("scroll")
+            .map(|prop| Self::from_prop_value(&prop.value))
+            .unwrap_or(Self::None)
+    }
+
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Vertical => "vertical",
+            Self::Horizontal => "horizontal",
+            Self::Both => "both",
+        }
+    }
+}
+
 impl ViewKind {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::VStack,
         Self::HStack,
         Self::ZStack,
@@ -1382,6 +1504,7 @@ impl ViewKind {
         Self::DatePicker,
         Self::Spinner,
         Self::Divider,
+        Self::Spacer,
         Self::If,
         Self::For,
     ];
@@ -1405,6 +1528,7 @@ impl ViewKind {
             ViewKind::DatePicker => "date-picker",
             ViewKind::Spinner => "spinner",
             ViewKind::Divider => "divider",
+            ViewKind::Spacer => "spacer",
             ViewKind::If => "if",
             ViewKind::For => "for",
         }
@@ -1429,6 +1553,7 @@ impl ViewKind {
             "date-picker" => Some(ViewKind::DatePicker),
             "spinner" => Some(ViewKind::Spinner),
             "divider" => Some(ViewKind::Divider),
+            "spacer" => Some(ViewKind::Spacer),
             "if" => Some(ViewKind::If),
             "for" => Some(ViewKind::For),
             _ => None,
@@ -4391,17 +4516,20 @@ pub(crate) fn parse_view_node(
 
     if kind == ViewKind::If {
         let remaining = &items[idx..];
-        if remaining.len() != 3 {
+        if remaining.len() != 2 && remaining.len() != 3 {
             return Err(ParseError::ast(
                 source,
-                "view (if ...) must have form (if :id \"...\" <cond> <then-node> <else-node>)",
+                "view (if ...) must have form (if :id \"...\" <cond> <then-node> [<else-node>])",
                 expr.span,
             ));
         }
         let cond = parse_expr(source, &remaining[0])?;
         let then_node = parse_view_node(source, &remaining[1], ctx)?;
-        let else_node = parse_view_node(source, &remaining[2], ctx)?;
-        for branch in [&then_node, &else_node] {
+        let mut children = vec![then_node];
+        if remaining.len() == 3 {
+            children.push(parse_view_node(source, &remaining[2], ctx)?);
+        }
+        for branch in &children {
             if branch.is_slot {
                 return Err(ParseError::ast(
                     source,
@@ -4419,7 +4547,7 @@ pub(crate) fn parse_view_node(
             states: Vec::new(),
             condition: Some(cond),
             for_loop: None,
-            children: vec![then_node, else_node],
+            children,
             span: expr.span,
             props_insert_offset,
             component: None,

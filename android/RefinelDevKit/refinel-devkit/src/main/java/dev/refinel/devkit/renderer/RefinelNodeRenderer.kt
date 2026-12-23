@@ -4,18 +4,24 @@ import android.graphics.Typeface
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -283,16 +289,26 @@ fun RefinelNodeRenderer(
                 else -> Alignment.CenterVertically
             }
             val spacing = (numberValue(props["gap"]) ?: 0.0).dp
+            val verticalArrangement = when (keywordValue(props["justify"])?.lowercase()) {
+                "space-between", "between" -> Arrangement.SpaceBetween
+                "space-around", "around" -> Arrangement.SpaceAround
+                "space-evenly", "evenly" -> Arrangement.SpaceEvenly
+                "start", "top" -> Arrangement.spacedBy(spacing, alignment = Alignment.Top)
+                "center" -> Arrangement.spacedBy(spacing, alignment = Alignment.CenterVertically)
+                "end", "bottom" -> Arrangement.spacedBy(spacing, alignment = Alignment.Bottom)
+                else -> Arrangement.spacedBy(spacing, alignment = arrangementAlignment)
+            }
             val modifier = buildContainerModifier(
                 props = props,
                 isRoot = isRoot,
                 isDark = isDark,
                 nodeId = node.id,
                 replayKey = uiState.animationReplayToken(node),
+                onInvokeAction = onInvokeAction,
             )
             Column(
                 modifier = modifier,
-                verticalArrangement = Arrangement.spacedBy(spacing, alignment = arrangementAlignment),
+                verticalArrangement = verticalArrangement,
                 horizontalAlignment = alignment,
             ) {
                 node.children.forEach { child ->
@@ -311,7 +327,8 @@ fun RefinelNodeRenderer(
         }
 
         "hstack" -> {
-            val anchor = alignAnchor(keywordValue(props["align"]))
+            val alignKw = keywordValue(props["align"])
+            val anchor = if (alignKw == null) AlignAnchor(0, 1) else alignAnchor(alignKw)
             val alignment = when (anchor.vertical) {
                 0 -> Alignment.Top
                 2 -> Alignment.Bottom
@@ -323,34 +340,71 @@ fun RefinelNodeRenderer(
                 else -> Alignment.CenterHorizontally
             }
             val spacing = (numberValue(props["gap"]) ?: 0.0).dp
+            val horizontalArrangement = when (keywordValue(props["justify"])?.lowercase()) {
+                "space-between", "between" -> Arrangement.SpaceBetween
+                "space-around", "around" -> Arrangement.SpaceAround
+                "space-evenly", "evenly" -> Arrangement.SpaceEvenly
+                "start", "leading", "left" -> Arrangement.spacedBy(spacing, alignment = Alignment.Start)
+                "center" -> Arrangement.spacedBy(spacing, alignment = Alignment.CenterHorizontally)
+                "end", "trailing", "right" -> Arrangement.spacedBy(spacing, alignment = Alignment.End)
+                else -> Arrangement.spacedBy(spacing, alignment = arrangementAlignment)
+            }
+            val wraps = when (val w = props["wrap"]) {
+                is ResolvedPropValue.Bool -> w.value
+                is ResolvedPropValue.Keyword -> w.value.trimStart(':').equals("wrap", ignoreCase = true)
+                else -> false
+            }
             val modifier = buildContainerModifier(
                 props = props,
                 isRoot = isRoot,
                 isDark = isDark,
                 nodeId = node.id,
                 replayKey = uiState.animationReplayToken(node),
+                onInvokeAction = onInvokeAction,
             )
-            Row(
-                modifier = modifier,
-                horizontalArrangement = Arrangement.spacedBy(spacing, alignment = arrangementAlignment),
-                verticalAlignment = alignment,
-            ) {
-                node.children.forEach { child ->
-                    key(child.id) {
-                        RefinelNodeRenderer(
-                            node = child,
-                            uiState = uiState,
-                            isRoot = false,
-                            onInvokeAction = onInvokeAction,
-                            onInvokeEvent = onInvokeEvent,
-                            onSetState = onSetState,
-                        )
+            if (wraps) {
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(
+                    modifier = modifier,
+                    horizontalArrangement = horizontalArrangement,
+                    verticalArrangement = Arrangement.spacedBy(spacing),
+                ) {
+                    node.children.forEach { child ->
+                        key(child.id) {
+                            RefinelNodeRenderer(
+                                node = child,
+                                uiState = uiState,
+                                isRoot = false,
+                                onInvokeAction = onInvokeAction,
+                                onInvokeEvent = onInvokeEvent,
+                                onSetState = onSetState,
+                            )
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = modifier,
+                    horizontalArrangement = horizontalArrangement,
+                    verticalAlignment = alignment,
+                ) {
+                    node.children.forEach { child ->
+                        key(child.id) {
+                            RefinelNodeRenderer(
+                                node = child,
+                                uiState = uiState,
+                                isRoot = false,
+                                onInvokeAction = onInvokeAction,
+                                onInvokeEvent = onInvokeEvent,
+                                onSetState = onSetState,
+                            )
+                        }
                     }
                 }
             }
         }
 
-        "box" -> {
+        "box", "zstack" -> {
             val anchor = alignAnchor(keywordValue(props["align"]))
             val alignment = when (anchor.horizontal to anchor.vertical) {
                 0 to 1 -> Alignment.CenterStart
@@ -369,6 +423,7 @@ fun RefinelNodeRenderer(
                 isDark = isDark,
                 nodeId = node.id,
                 replayKey = uiState.animationReplayToken(node),
+                onInvokeAction = onInvokeAction,
             )
             Box(
                 modifier = modifier,
@@ -387,6 +442,10 @@ fun RefinelNodeRenderer(
                     }
                 }
             }
+        }
+
+        "spacer" -> {
+            Spacer(modifier = Modifier.applySizeModifiers(props, false).testTag(node.id))
         }
 
         "text" -> {
@@ -895,6 +954,7 @@ private fun buildContainerModifier(
     isDark: Boolean,
     nodeId: String,
     replayKey: Int,
+    onInvokeAction: (String, List<RuntimeValue>) -> Unit = { _, _ -> },
 ): Modifier {
     val radius = numberValue(props["radius"])
     val shapeRadius = (radius ?: 0.0).dp
@@ -910,14 +970,32 @@ private fun buildContainerModifier(
         modifier = modifier.background(bg)
     }
     modifier = modifier.refinelBorder(props, isDark, shapeRadius)
+    val tapAction = actionValue(props["on-tap"])
+    if (tapAction != null) {
+        modifier = modifier.clickable { onInvokeAction(tapAction.first, tapAction.second) }
+    }
+    val scrollAxis = when (val s = props["scroll"]) {
+        is ResolvedPropValue.Bool -> if (s.value) "vertical" else "none"
+        is ResolvedPropValue.Keyword -> s.value.trimStart(':').lowercase()
+        else -> "none"
+    }
+    when (scrollAxis) {
+        "vertical", "y" -> modifier = modifier.verticalScroll(rememberScrollState())
+        "horizontal", "x" -> modifier = modifier.horizontalScroll(rememberScrollState())
+        "both", "xy" -> modifier = modifier.verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState())
+    }
     if (isRoot) {
         modifier = modifier.safeDrawingPadding()
     }
-    val padding = (numberValue(props["padding"]) ?: 0.0).dp
-    modifier = modifier.padding(padding)
-    val marginVal = numberValue(props["margin"])
-    if (marginVal != null && marginVal > 0.0) {
-        modifier = modifier.padding(marginVal.dp)
+    val basePad = numberValue(props["padding"]) ?: 0.0
+    val padX = (numberValue(props["padding-x"]) ?: basePad).dp
+    val padY = (numberValue(props["padding-y"]) ?: basePad).dp
+    modifier = modifier.padding(horizontal = padX, vertical = padY)
+    val baseMargin = numberValue(props["margin"]) ?: 0.0
+    val marginX = numberValue(props["margin-x"]) ?: baseMargin
+    val marginY = numberValue(props["margin-y"]) ?: baseMargin
+    if (marginX > 0.0 || marginY > 0.0) {
+        modifier = modifier.padding(horizontal = marginX.dp, vertical = marginY.dp)
     }
     return modifier.testTag(nodeId)
 }

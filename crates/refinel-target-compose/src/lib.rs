@@ -6,9 +6,9 @@ use refinel_core::ast::{
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
-    AlignAnchor, AxisAlign, CompileError, CompiledBundle, TargetCompiler, TargetId,
-    TextWrap, capability_supported_on, format_decimal, infer_expr_type, is_builtin_pure_fn,
-    stmt_contains_async_capability, verify_app_for_target,
+    AlignAnchor, AxisAlign, CompileError, CompiledBundle, MainAxisJustify, ScrollAxis,
+    TargetCompiler, TargetId, TextWrap, capability_supported_on, format_decimal, infer_expr_type,
+    is_builtin_pure_fn, stmt_contains_async_capability, verify_app_for_target,
 };
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -999,15 +999,38 @@ struct ScreenUsage {
     has_async_action: bool,
     has_capabilities: bool,
     has_shadow: bool,
+    has_spacer: bool,
+    has_flow_row: bool,
+    has_v_scroll: bool,
+    has_h_scroll: bool,
     used_icons: BTreeSet<&'static str>,
     used_vector_icons: BTreeSet<String>,
 }
 
 fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
     match node.kind {
-        ViewKind::VStack => usage.has_column = true,
-        ViewKind::HStack => usage.has_row = true,
-        ViewKind::Box | ViewKind::ZStack => usage.has_box = true,
+        ViewKind::VStack => {
+            usage.has_column = true;
+            if node.prop("on-tap").is_some() {
+                usage.has_clickable = true;
+            }
+        }
+        ViewKind::HStack => {
+            if compose_container_wrap(node) {
+                usage.has_flow_row = true;
+            } else {
+                usage.has_row = true;
+            }
+            if node.prop("on-tap").is_some() {
+                usage.has_clickable = true;
+            }
+        }
+        ViewKind::Box | ViewKind::ZStack => {
+            usage.has_box = true;
+            if node.prop("on-tap").is_some() {
+                usage.has_clickable = true;
+            }
+        }
         ViewKind::Text => {
             usage.has_basic_text = true;
             if node.prop("align").is_some() {
@@ -1082,8 +1105,20 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
         ViewKind::Divider => {
             usage.has_box = true;
         }
+        ViewKind::Spacer => {
+            usage.has_spacer = true;
+        }
         ViewKind::If => usage.has_if = true,
         ViewKind::For => usage.has_for = true,
+    }
+    match ScrollAxis::from_node(node) {
+        ScrollAxis::Vertical => usage.has_v_scroll = true,
+        ScrollAxis::Horizontal => usage.has_h_scroll = true,
+        ScrollAxis::Both => {
+            usage.has_v_scroll = true;
+            usage.has_h_scroll = true;
+        }
+        ScrollAxis::None => {}
     }
     if let Some(font_prop) = node.prop("font")
         && matches!(font_prop.value, PropValue::Literal(LiteralValue::Str(_)))
@@ -1255,7 +1290,16 @@ fn emit_screen_imports(
     if usage.has_clickable {
         out.push_str("import androidx.compose.foundation.clickable\n");
     }
-    if usage.has_column || usage.has_row {
+    if usage.has_v_scroll || usage.has_h_scroll {
+        out.push_str("import androidx.compose.foundation.rememberScrollState\n");
+    }
+    if usage.has_v_scroll {
+        out.push_str("import androidx.compose.foundation.verticalScroll\n");
+    }
+    if usage.has_h_scroll {
+        out.push_str("import androidx.compose.foundation.horizontalScroll\n");
+    }
+    if usage.has_column || usage.has_row || usage.has_flow_row {
         out.push_str("import androidx.compose.foundation.layout.Arrangement\n");
     }
     if usage.has_box {
@@ -1264,8 +1308,15 @@ fn emit_screen_imports(
     if usage.has_column {
         out.push_str("import androidx.compose.foundation.layout.Column\n");
     }
+    if usage.has_flow_row {
+        out.push_str("import androidx.compose.foundation.layout.ExperimentalLayoutApi\n");
+        out.push_str("import androidx.compose.foundation.layout.FlowRow\n");
+    }
     if usage.has_row {
         out.push_str("import androidx.compose.foundation.layout.Row\n");
+    }
+    if usage.has_spacer {
+        out.push_str("import androidx.compose.foundation.layout.Spacer\n");
     }
     out.push_str("import androidx.compose.foundation.layout.fillMaxHeight\n");
     out.push_str("import androidx.compose.foundation.layout.fillMaxSize\n");
@@ -1582,21 +1633,32 @@ fn emit_view_node(
 
     match node.kind {
         ViewKind::VStack => {
-            let anchor = AlignAnchor::from_keyword(prop_keyword(node, "align"));
+            let anchor = AlignAnchor::from_keyword_for_kind(
+                ViewKind::VStack,
+                prop_keyword(node, "align"),
+            );
             let align = compose_horizontal_alignment(anchor.horizontal);
-            let arrangement = compose_vertical_arrangement(anchor.vertical);
             let spacing = match node.prop("gap") {
                 Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
                 None => "0.dp".to_string(),
             };
-            let modifier =
-                build_container_modifier(&ctx.emit, node, env, is_root, &test_tag, parent_stack)?;
+            let vertical_arrangement = compose_vertical_justify_expr(
+                prop_keyword(node, "justify").and_then(MainAxisJustify::from_keyword),
+                anchor.vertical,
+                &spacing,
+            );
+            let modifier = build_container_modifier(
+                ctx,
+                node,
+                env,
+                is_root,
+                &test_tag,
+                node_id,
+                parent_stack,
+            )?;
             let _ = writeln!(out, "{pad}Column(");
             let _ = writeln!(out, "{pad}    modifier = {modifier},");
-            let _ = writeln!(
-                out,
-                "{pad}    verticalArrangement = Arrangement.spacedBy({spacing}, alignment = {arrangement}),"
-            );
+            let _ = writeln!(out, "{pad}    verticalArrangement = {vertical_arrangement},");
             let _ = writeln!(out, "{pad}    horizontalAlignment = {align},");
             let _ = writeln!(out, "{pad}) {{");
             for child in &node.children {
@@ -1614,23 +1676,46 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}}}");
         }
         ViewKind::HStack => {
-            let anchor = AlignAnchor::from_keyword(prop_keyword(node, "align"));
+            let anchor = AlignAnchor::from_keyword_for_kind(
+                ViewKind::HStack,
+                prop_keyword(node, "align"),
+            );
             let align = compose_vertical_alignment(anchor.vertical);
-            let arrangement = compose_horizontal_arrangement(anchor.horizontal);
             let spacing = match node.prop("gap") {
                 Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
                 None => "0.dp".to_string(),
             };
-            let modifier =
-                build_container_modifier(&ctx.emit, node, env, is_root, &test_tag, parent_stack)?;
-            let _ = writeln!(out, "{pad}Row(");
-            let _ = writeln!(out, "{pad}    modifier = {modifier},");
-            let _ = writeln!(
-                out,
-                "{pad}    horizontalArrangement = Arrangement.spacedBy({spacing}, alignment = {arrangement}),"
+            let horizontal_arrangement = compose_horizontal_justify_expr(
+                prop_keyword(node, "justify").and_then(MainAxisJustify::from_keyword),
+                anchor.horizontal,
+                &spacing,
             );
-            let _ = writeln!(out, "{pad}    verticalAlignment = {align},");
-            let _ = writeln!(out, "{pad}) {{");
+            let modifier = build_container_modifier(
+                ctx,
+                node,
+                env,
+                is_root,
+                &test_tag,
+                node_id,
+                parent_stack,
+            )?;
+            if compose_container_wrap(node) {
+                let _ = writeln!(out, "{pad}@OptIn(ExperimentalLayoutApi::class)");
+                let _ = writeln!(out, "{pad}FlowRow(");
+                let _ = writeln!(out, "{pad}    modifier = {modifier},");
+                let _ = writeln!(out, "{pad}    horizontalArrangement = {horizontal_arrangement},");
+                let _ = writeln!(
+                    out,
+                    "{pad}    verticalArrangement = Arrangement.spacedBy({spacing}),"
+                );
+                let _ = writeln!(out, "{pad}) {{");
+            } else {
+                let _ = writeln!(out, "{pad}Row(");
+                let _ = writeln!(out, "{pad}    modifier = {modifier},");
+                let _ = writeln!(out, "{pad}    horizontalArrangement = {horizontal_arrangement},");
+                let _ = writeln!(out, "{pad}    verticalAlignment = {align},");
+                let _ = writeln!(out, "{pad}) {{");
+            }
             for child in &node.children {
                 emit_view_node(
                     out,
@@ -1646,11 +1731,19 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}}}");
         }
         ViewKind::Box | ViewKind::ZStack => {
-            let align = compose_box_alignment(AlignAnchor::from_keyword(prop_keyword(
-                node, "align",
-            )));
-            let modifier =
-                build_container_modifier(&ctx.emit, node, env, is_root, &test_tag, parent_stack)?;
+            let align = compose_box_alignment(AlignAnchor::from_keyword_for_kind(
+                node.kind,
+                prop_keyword(node, "align"),
+            ));
+            let modifier = build_container_modifier(
+                ctx,
+                node,
+                env,
+                is_root,
+                &test_tag,
+                node_id,
+                parent_stack,
+            )?;
             let _ = writeln!(out, "{pad}Box(");
             let _ = writeln!(out, "{pad}    modifier = {modifier},");
             let _ = writeln!(out, "{pad}    contentAlignment = {align},");
@@ -1791,10 +1884,17 @@ fn emit_view_node(
             }
         }
         ViewKind::Button => {
-            let label_prop = node
-                .prop("label")
-                .ok_or_else(|| CompileError::Internal("button node missing :label".to_string()))?;
-            let label_expr = emit_string_prop(&ctx.emit, &label_prop.value, env)?;
+            let has_children = !node.children.is_empty();
+            let label_prop = node.prop("label");
+            let label_expr = match label_prop {
+                Some(lp) => emit_string_prop(&ctx.emit, &lp.value, env)?,
+                None if has_children => "\"\"".to_string(),
+                None => {
+                    return Err(CompileError::Internal(
+                        "button node missing :label".to_string(),
+                    ));
+                }
+            };
             let size = match node.prop("size") {
                 Some(p) => emit_sp_prop(&ctx.emit, &p.value, env)?,
                 None => "16.sp".to_string(),
@@ -1806,38 +1906,7 @@ fn emit_view_node(
                 None => "RefinelTokens.defaultForeground".to_string(),
             };
 
-            let mut click_parts = Vec::new();
-            if let Some(tap) = node.prop("on-tap")
-                && let PropValue::ActionCall { name, args } = &tap.value
-            {
-                let action_decl = ctx.actions.get(name.as_str()).copied();
-                let is_async = action_decl.is_some_and(action_is_async);
-                let fn_name = kotlin_action_call_target(ctx.app, ctx.emit.screen, name);
-                let mut call_args = Vec::with_capacity(args.len());
-                for (idx, arg) in args.iter().enumerate() {
-                    let expected = action_decl
-                        .and_then(|a| a.params.get(idx))
-                        .and_then(|p| p.ty.as_ref());
-                    call_args.push(emit_expr_coerced(arg, env, expected, &ctx.emit)?);
-                }
-                let call = format!("{fn_name}({})", call_args.join(", "));
-                if is_async {
-                    click_parts.push(format!("coroutineScope.launch {{ {call} }}"));
-                } else {
-                    click_parts.push(call);
-                }
-            }
-            let tap_targets = ctx
-                .emit
-                .screen
-                .map(|screen| {
-                    refinel_core::collect_animation_trigger_targets(&screen.view, "tap", node_id)
-                })
-                .unwrap_or_default();
-            for target in tap_targets {
-                click_parts.push(compose_animation_trigger_tick(&target));
-            }
-            let click_body = click_parts.join("; ");
+            let click_body = build_compose_tap_body(ctx, node, env, node_id)?;
 
             let mut modifier = String::from("Modifier");
             append_size_modifiers(
@@ -1864,24 +1933,20 @@ fn emit_view_node(
             } else {
                 let _ = write!(modifier, ".clickable {{ {click_body} }}");
             }
-            let is_icon_only = prop_icon(node).is_some()
-                && matches!(&label_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty());
+            let is_icon_only = !has_children
+                && prop_icon(node).is_some()
+                && matches!(label_prop.map(|p| &p.value), Some(PropValue::Literal(LiteralValue::Str(s))) if s.is_empty());
             let has_explicit_size =
                 !is_root && (node.prop("width").is_some() || node.prop("height").is_some());
-            if let Some(p) = node.prop("padding") {
-                let p_val = emit_dp_prop(&ctx.emit, &p.value, env)?;
-                let _ = write!(modifier, ".padding({p_val})");
-            } else if is_icon_only && has_explicit_size {
-                // Sized icon-only buttons avoid default text-button padding that would crush inner width.
+            let default_btn_pad = if has_children || (is_icon_only && has_explicit_size) {
+                None
             } else if is_icon_only {
-                modifier.push_str(".padding(10.dp)");
+                Some("10.dp")
             } else {
-                modifier.push_str(".padding(horizontal = 16.dp, vertical = 10.dp)");
-            }
-            if let Some(margin) = node.prop("margin") {
-                let m_val = emit_dp_prop(&ctx.emit, &margin.value, env)?;
-                let _ = write!(modifier, ".padding({m_val})");
-            }
+                Some("horizontal = 16.dp, vertical = 10.dp")
+            };
+            append_compose_padding(&mut modifier, &ctx.emit, node, env, default_btn_pad)?;
+            append_compose_margin(&mut modifier, &ctx.emit, node, env)?;
             if let Some(anim) = compose_animation_modifier(node, &ctx.emit) {
                 modifier.push_str(&anim);
             }
@@ -1891,7 +1956,20 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    modifier = {modifier},");
             let _ = writeln!(out, "{pad}    contentAlignment = Alignment.Center,");
             let _ = writeln!(out, "{pad}) {{");
-            if let Some(icon_name) = prop_icon(node) {
+            if has_children {
+                for child in &node.children {
+                    emit_view_node(
+                        out,
+                        ctx,
+                        child,
+                        env,
+                        key_suffix,
+                        indent + 1,
+                        false,
+                        Some(ViewKind::Box),
+                    )?;
+                }
+            } else if let Some(icon_name) = prop_icon(node) {
                 let icon_dp = match node.prop("size") {
                     Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
                     None => "16.dp".to_string(),
@@ -1910,11 +1988,11 @@ fn emit_view_node(
                         )
                     }
                 };
-                if matches!(&label_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty())
+                if matches!(label_prop.map(|p| &p.value), Some(PropValue::Literal(LiteralValue::Str(s))) if s.is_empty())
                 {
                     let _ = writeln!(out, "{pad}    {icon_call}");
                 } else {
-                    let is_dynamic = !matches!(&label_prop.value, PropValue::Literal(_));
+                    let is_dynamic = !matches!(label_prop.map(|p| &p.value), Some(PropValue::Literal(_)));
                     let _ = writeln!(out, "{pad}    Row(");
                     let _ = writeln!(
                         out,
@@ -2356,6 +2434,16 @@ fn emit_view_node(
                 );
             }
         }
+        ViewKind::Spacer => {
+            let mut modifier = String::from("Modifier");
+            let has_explicit_size = node.prop("width").is_some() || node.prop("height").is_some();
+            if has_explicit_size {
+                append_size_modifiers(&mut modifier, &ctx.emit, node, env, false, parent_stack)?;
+            } else if matches!(parent_stack, Some(ViewKind::HStack | ViewKind::VStack)) {
+                modifier.push_str(".weight(1f)");
+            }
+            let _ = writeln!(out, "{pad}Spacer(modifier = {modifier})");
+        }
         ViewKind::If => {
             let cond = node.condition.as_ref().ok_or_else(|| {
                 CompileError::Internal("if view node missing condition".to_string())
@@ -2373,17 +2461,19 @@ fn emit_view_node(
                 is_root,
                 parent_stack,
             )?;
-            let _ = writeln!(out, "{pad}    }} else {{");
-            emit_view_node(
-                out,
-                ctx,
-                &node.children[1],
-                env,
-                key_suffix,
-                indent + 2,
-                is_root,
-                parent_stack,
-            )?;
+            if let Some(else_node) = node.children.get(1) {
+                let _ = writeln!(out, "{pad}    }} else {{");
+                emit_view_node(
+                    out,
+                    ctx,
+                    else_node,
+                    env,
+                    key_suffix,
+                    indent + 2,
+                    is_root,
+                    parent_stack,
+                )?;
+            }
             let _ = writeln!(out, "{pad}    }}");
             let _ = writeln!(out, "{pad}}}");
         }
@@ -2506,19 +2596,173 @@ fn compose_animation_trigger_tick(target: &str) -> String {
     format!("__refinelAnimTicks[{key}] = (__refinelAnimTicks[{key}] ?: 0) + 1")
 }
 
-fn build_container_modifier(
+fn compose_container_wrap(node: &ViewNode) -> bool {
+    match node.prop("wrap").map(|p| &p.value) {
+        Some(PropValue::Literal(LiteralValue::Bool(b))) => *b,
+        Some(PropValue::Literal(LiteralValue::Keyword(kw))) => {
+            kw.trim().trim_start_matches(':').eq_ignore_ascii_case("wrap")
+        }
+        _ => false,
+    }
+}
+
+fn compose_vertical_justify_expr(
+    justify: Option<MainAxisJustify>,
+    fallback: AxisAlign,
+    spacing: &str,
+) -> String {
+    match justify {
+        Some(MainAxisJustify::SpaceBetween) => "Arrangement.SpaceBetween".to_string(),
+        Some(MainAxisJustify::SpaceAround) => "Arrangement.SpaceAround".to_string(),
+        Some(MainAxisJustify::SpaceEvenly) => "Arrangement.SpaceEvenly".to_string(),
+        Some(MainAxisJustify::Start) => {
+            format!("Arrangement.spacedBy({spacing}, alignment = Alignment.Top)")
+        }
+        Some(MainAxisJustify::Center) => {
+            format!("Arrangement.spacedBy({spacing}, alignment = Alignment.CenterVertically)")
+        }
+        Some(MainAxisJustify::End) => {
+            format!("Arrangement.spacedBy({spacing}, alignment = Alignment.Bottom)")
+        }
+        None => {
+            let arrangement = compose_vertical_arrangement(fallback);
+            format!("Arrangement.spacedBy({spacing}, alignment = {arrangement})")
+        }
+    }
+}
+
+fn compose_horizontal_justify_expr(
+    justify: Option<MainAxisJustify>,
+    fallback: AxisAlign,
+    spacing: &str,
+) -> String {
+    match justify {
+        Some(MainAxisJustify::SpaceBetween) => "Arrangement.SpaceBetween".to_string(),
+        Some(MainAxisJustify::SpaceAround) => "Arrangement.SpaceAround".to_string(),
+        Some(MainAxisJustify::SpaceEvenly) => "Arrangement.SpaceEvenly".to_string(),
+        Some(MainAxisJustify::Start) => {
+            format!("Arrangement.spacedBy({spacing}, alignment = Alignment.Start)")
+        }
+        Some(MainAxisJustify::Center) => {
+            format!("Arrangement.spacedBy({spacing}, alignment = Alignment.CenterHorizontally)")
+        }
+        Some(MainAxisJustify::End) => {
+            format!("Arrangement.spacedBy({spacing}, alignment = Alignment.End)")
+        }
+        None => {
+            let arrangement = compose_horizontal_arrangement(fallback);
+            format!("Arrangement.spacedBy({spacing}, alignment = {arrangement})")
+        }
+    }
+}
+
+fn build_compose_tap_body(
+    ctx: &ScreenCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    node_id: &str,
+) -> Result<String, CompileError> {
+    let mut click_parts = Vec::new();
+    if let Some(tap) = node.prop("on-tap")
+        && let PropValue::ActionCall { name, args } = &tap.value
+    {
+        let action_decl = ctx.actions.get(name.as_str()).copied();
+        let is_async = action_decl.is_some_and(action_is_async);
+        let fn_name = kotlin_action_call_target(ctx.app, ctx.emit.screen, name);
+        let mut call_args = Vec::with_capacity(args.len());
+        for (idx, arg) in args.iter().enumerate() {
+            let expected = action_decl
+                .and_then(|a| a.params.get(idx))
+                .and_then(|p| p.ty.as_ref());
+            call_args.push(emit_expr_coerced(arg, env, expected, &ctx.emit)?);
+        }
+        let call = format!("{fn_name}({})", call_args.join(", "));
+        if is_async {
+            click_parts.push(format!("coroutineScope.launch {{ {call} }}"));
+        } else {
+            click_parts.push(call);
+        }
+    }
+    let tap_targets = ctx
+        .emit
+        .screen
+        .map(|screen| refinel_core::collect_animation_trigger_targets(&screen.view, "tap", node_id))
+        .unwrap_or_default();
+    for target in tap_targets {
+        click_parts.push(compose_animation_trigger_tick(&target));
+    }
+    Ok(click_parts.join("; "))
+}
+
+fn append_compose_padding(
+    modifier: &mut String,
     ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    default_padding: Option<&str>,
+) -> Result<(), CompileError> {
+    let px = node.prop("padding-x");
+    let py = node.prop("padding-y");
+    let base = node.prop("padding");
+    if px.is_some() || py.is_some() {
+        let x_val = match px.or(base) {
+            Some(p) => emit_dp_prop(ctx, &p.value, env)?,
+            None => "0.dp".to_string(),
+        };
+        let y_val = match py.or(base) {
+            Some(p) => emit_dp_prop(ctx, &p.value, env)?,
+            None => "0.dp".to_string(),
+        };
+        let _ = write!(modifier, ".padding(horizontal = {x_val}, vertical = {y_val})");
+    } else if let Some(p) = base {
+        let p_val = emit_dp_prop(ctx, &p.value, env)?;
+        let _ = write!(modifier, ".padding({p_val})");
+    } else if let Some(default_pad) = default_padding {
+        let _ = write!(modifier, ".padding({default_pad})");
+    }
+    Ok(())
+}
+
+fn append_compose_margin(
+    modifier: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+) -> Result<(), CompileError> {
+    let mx = node.prop("margin-x");
+    let my = node.prop("margin-y");
+    let base = node.prop("margin");
+    if mx.is_some() || my.is_some() {
+        let x_val = match mx.or(base) {
+            Some(p) => emit_dp_prop(ctx, &p.value, env)?,
+            None => "0.dp".to_string(),
+        };
+        let y_val = match my.or(base) {
+            Some(p) => emit_dp_prop(ctx, &p.value, env)?,
+            None => "0.dp".to_string(),
+        };
+        let _ = write!(modifier, ".padding(horizontal = {x_val}, vertical = {y_val})");
+    } else if let Some(m) = base {
+        let m_val = emit_dp_prop(ctx, &m.value, env)?;
+        let _ = write!(modifier, ".padding({m_val})");
+    }
+    Ok(())
+}
+
+fn build_container_modifier(
+    ctx: &ScreenCtx<'_>,
     node: &ViewNode,
     env: &HashMap<&str, ValueType>,
     is_root: bool,
     test_tag: &str,
+    node_id: &str,
     parent_stack: Option<ViewKind>,
 ) -> Result<String, CompileError> {
     let mut modifier = String::from("Modifier");
-    append_size_modifiers(&mut modifier, ctx, node, env, is_root, parent_stack)?;
-    append_shadow_modifier(&mut modifier, ctx, node, env)?;
+    append_size_modifiers(&mut modifier, &ctx.emit, node, env, is_root, parent_stack)?;
+    append_shadow_modifier(&mut modifier, &ctx.emit, node, env)?;
     let rad_val = match node.prop("radius") {
-        Some(rad) => emit_dp_prop(ctx, &rad.value, env)?,
+        Some(rad) => emit_dp_prop(&ctx.emit, &rad.value, env)?,
         None => "0.dp".to_string(),
     };
     if node.prop("radius").is_some() {
@@ -2528,17 +2772,22 @@ fn build_container_modifier(
         let bg_val = emit_color_prop(ctx.app, &bg.value)?;
         let _ = write!(modifier, ".background({bg_val})");
     }
-    append_border_modifier(&mut modifier, ctx, node, env, &rad_val)?;
-    let padding = match node.prop("padding") {
-        Some(p) => emit_dp_prop(ctx, &p.value, env)?,
-        None => "0.dp".to_string(),
-    };
-    let _ = write!(modifier, ".padding({padding})");
-    if let Some(margin) = node.prop("margin") {
-        let m_val = emit_dp_prop(ctx, &margin.value, env)?;
-        let _ = write!(modifier, ".padding({m_val})");
+    append_border_modifier(&mut modifier, &ctx.emit, node, env, &rad_val)?;
+    let click_body = build_compose_tap_body(ctx, node, env, node_id)?;
+    if !click_body.is_empty() {
+        let _ = write!(modifier, ".clickable {{ {click_body} }}");
     }
-    if let Some(anim) = compose_animation_modifier(node, ctx) {
+    match ScrollAxis::from_node(node) {
+        ScrollAxis::Vertical => modifier.push_str(".verticalScroll(rememberScrollState())"),
+        ScrollAxis::Horizontal => modifier.push_str(".horizontalScroll(rememberScrollState())"),
+        ScrollAxis::Both => {
+            modifier.push_str(".verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState())");
+        }
+        ScrollAxis::None => {}
+    }
+    append_compose_padding(&mut modifier, &ctx.emit, node, env, Some("0.dp"))?;
+    append_compose_margin(&mut modifier, &ctx.emit, node, env)?;
+    if let Some(anim) = compose_animation_modifier(node, &ctx.emit) {
         modifier.push_str(&anim);
     }
     let _ = write!(modifier, ".testTag({test_tag})");
@@ -2573,16 +2822,8 @@ fn build_leaf_modifier(
         let _ = write!(modifier, ".background({bg_val})");
     }
     append_border_modifier(&mut modifier, ctx, node, env, &rad_val)?;
-    if let Some(p) = node.prop("padding") {
-        let p_val = emit_dp_prop(ctx, &p.value, env)?;
-        let _ = write!(modifier, ".padding({p_val})");
-    } else if let Some(default_pad) = default_padding {
-        let _ = write!(modifier, ".padding({default_pad})");
-    }
-    if let Some(margin) = node.prop("margin") {
-        let m_val = emit_dp_prop(ctx, &margin.value, env)?;
-        let _ = write!(modifier, ".padding({m_val})");
-    }
+    append_compose_padding(&mut modifier, ctx, node, env, default_padding)?;
+    append_compose_margin(&mut modifier, ctx, node, env)?;
     if let Some(anim) = compose_animation_modifier(node, ctx) {
         modifier.push_str(&anim);
     }

@@ -5,9 +5,9 @@ use refinel_core::ast::{
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
-    AlignAnchor, AxisAlign, CompileError, CompiledBundle, TargetCompiler, TargetId, TextWrap,
-    capability_supported_on, format_decimal, infer_expr_type, stmt_contains_async_capability,
-    verify_app_for_target,
+    AlignAnchor, AxisAlign, CompileError, CompiledBundle, MainAxisJustify, ScrollAxis,
+    TargetCompiler, TargetId, TextWrap, capability_supported_on, format_decimal, infer_expr_type,
+    stmt_contains_async_capability, verify_app_for_target,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -163,6 +163,51 @@ extension View {
                 alignment: alignment
             )
         )
+    }
+}
+
+struct RefinelFlowLayout: Layout {
+    var spacing: CGFloat = 0
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var lineWidth: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+        var totalHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            let needed = lineWidth == 0 ? size.width : lineWidth + spacing + size.width
+            if needed > maxWidth && lineWidth > 0 {
+                totalWidth = max(totalWidth, lineWidth)
+                totalHeight += lineHeight + spacing
+                lineWidth = size.width
+                lineHeight = size.height
+            } else {
+                lineWidth = needed
+                lineHeight = max(lineHeight, size.height)
+            }
+        }
+        totalWidth = max(totalWidth, lineWidth)
+        totalHeight += lineHeight
+        return CGSize(width: totalWidth, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var lineHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += lineHeight + spacing
+                lineHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
     }
 }
 "#
@@ -1652,76 +1697,113 @@ fn emit_view_node(
 
     match node.kind {
         ViewKind::VStack => {
-            let anchor = AlignAnchor::from_keyword(prop_keyword(node, "align"));
+            let anchor = AlignAnchor::from_keyword_for_kind(
+                ViewKind::VStack,
+                prop_keyword(node, "align"),
+            );
             let align = swift_horizontal_alignment(anchor.horizontal);
+            let justify = prop_keyword(node, "justify").and_then(MainAxisJustify::from_keyword);
+            let scroll = ScrollAxis::from_node(node);
             let spacing = match node.prop("gap") {
                 Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "0".to_string(),
             };
+            let stack_indent = if scroll != ScrollAxis::None {
+                let axes = swift_scroll_axes(scroll);
+                let _ = writeln!(out, "{pad}ScrollView({axes}) {{");
+                indent + 1
+            } else {
+                indent
+            };
+            let stack_pad = "    ".repeat(stack_indent);
             let _ = writeln!(
                 out,
-                "{pad}VStack(alignment: {align}, spacing: {spacing}) {{"
+                "{stack_pad}VStack(alignment: {align}, spacing: {spacing}) {{"
             );
-            if node.children.is_empty() {
-                let _ = writeln!(out, "{pad}    EmptyView()");
-            } else {
-                for child in &node.children {
-                    emit_view_node(
-                        out,
-                        ctx,
-                        child,
-                        env,
-                        actions,
-                        indent + 1,
-                        false,
-                        loop_counter,
-                        loop_entries,
-                    )?;
-                }
+            emit_swift_stack_children(
+                out,
+                ctx,
+                &node.children,
+                justify,
+                env,
+                actions,
+                stack_indent + 1,
+                loop_counter,
+                loop_entries,
+            )?;
+            let _ = writeln!(out, "{stack_pad}}}");
+            if scroll != ScrollAxis::None {
+                let _ = writeln!(out, "{pad}}}");
             }
-            let _ = writeln!(out, "{pad}}}");
-            emit_container_modifiers(out, ctx, node, env, &pad, is_root)?;
+            emit_container_modifiers(out, ctx, node, env, actions, node_id, &pad, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
             emit_anim(out, &pad);
         }
         ViewKind::HStack => {
-            let anchor = AlignAnchor::from_keyword(prop_keyword(node, "align"));
+            let anchor = AlignAnchor::from_keyword_for_kind(
+                ViewKind::HStack,
+                prop_keyword(node, "align"),
+            );
             let align = swift_vertical_alignment(anchor.vertical);
+            let justify = prop_keyword(node, "justify").and_then(MainAxisJustify::from_keyword);
+            let scroll = ScrollAxis::from_node(node);
+            let wrap = swift_container_wrap(node);
             let spacing = match node.prop("gap") {
                 Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "0".to_string(),
             };
-            let _ = writeln!(
-                out,
-                "{pad}HStack(alignment: {align}, spacing: {spacing}) {{"
-            );
-            if node.children.is_empty() {
-                let _ = writeln!(out, "{pad}    EmptyView()");
+            let stack_indent = if scroll != ScrollAxis::None {
+                let axes = swift_scroll_axes(scroll);
+                let _ = writeln!(out, "{pad}ScrollView({axes}) {{");
+                indent + 1
             } else {
-                for child in &node.children {
-                    emit_view_node(
-                        out,
-                        ctx,
-                        child,
-                        env,
-                        actions,
-                        indent + 1,
-                        false,
-                        loop_counter,
-                        loop_entries,
-                    )?;
-                }
+                indent
+            };
+            let stack_pad = "    ".repeat(stack_indent);
+            if wrap {
+                let _ = writeln!(out, "{stack_pad}RefinelFlowLayout(spacing: {spacing}) {{");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{stack_pad}HStack(alignment: {align}, spacing: {spacing}) {{"
+                );
             }
-            let _ = writeln!(out, "{pad}}}");
-            emit_container_modifiers(out, ctx, node, env, &pad, is_root)?;
+            emit_swift_stack_children(
+                out,
+                ctx,
+                &node.children,
+                if wrap { None } else { justify },
+                env,
+                actions,
+                stack_indent + 1,
+                loop_counter,
+                loop_entries,
+            )?;
+            let _ = writeln!(out, "{stack_pad}}}");
+            if scroll != ScrollAxis::None {
+                let _ = writeln!(out, "{pad}}}");
+            }
+            emit_container_modifiers(out, ctx, node, env, actions, node_id, &pad, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
             emit_anim(out, &pad);
         }
         ViewKind::Box | ViewKind::ZStack => {
-            let align = swift_alignment(AlignAnchor::from_keyword(prop_keyword(node, "align")));
-            let _ = writeln!(out, "{pad}ZStack(alignment: {align}) {{");
+            let align = swift_alignment(AlignAnchor::from_keyword_for_kind(
+                node.kind,
+                prop_keyword(node, "align"),
+            ));
+            let scroll = ScrollAxis::from_node(node);
+            let stack_indent = if scroll != ScrollAxis::None {
+                let axes = swift_scroll_axes(scroll);
+                let _ = writeln!(out, "{pad}ScrollView({axes}) {{");
+                indent + 1
+            } else {
+                indent
+            };
+            let stack_pad = "    ".repeat(stack_indent);
+            let _ = writeln!(out, "{stack_pad}ZStack(alignment: {align}) {{");
             if node.children.is_empty() {
-                let _ = writeln!(out, "{pad}    EmptyView()");
+                let _ = writeln!(out, "{stack_pad}    EmptyView()");
             } else {
                 for child in &node.children {
                     emit_view_node(
@@ -1730,15 +1812,18 @@ fn emit_view_node(
                         child,
                         env,
                         actions,
-                        indent + 1,
+                        stack_indent + 1,
                         false,
                         loop_counter,
                         loop_entries,
                     )?;
                 }
             }
-            let _ = writeln!(out, "{pad}}}");
-            emit_container_modifiers(out, ctx, node, env, &pad, is_root)?;
+            let _ = writeln!(out, "{stack_pad}}}");
+            if scroll != ScrollAxis::None {
+                let _ = writeln!(out, "{pad}}}");
+            }
+            emit_container_modifiers(out, ctx, node, env, actions, node_id, &pad, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
             emit_anim(out, &pad);
         }
@@ -1804,10 +1889,7 @@ fn emit_view_node(
                     let _ = writeln!(out, "{pad}    .truncationMode(.tail)");
                 }
             }
-            if let Some(p) = node.prop("padding") {
-                let p_val = emit_dimension_prop(ctx, &p.value, env)?;
-                let _ = writeln!(out, "{pad}    .padding({p_val})");
-            }
+            emit_swift_padding_modifiers(out, ctx, node, env, &format!("{pad}    "), None)?;
             emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
             if let Some(bg) = node.prop("bg") {
                 let bg_val = emit_color_prop(app, &bg.value)?;
@@ -1825,18 +1907,22 @@ fn emit_view_node(
             }
             emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
             emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), &rad_val)?;
-            if let Some(m) = node.prop("margin") {
-                let m_val = emit_dimension_prop(ctx, &m.value, env)?;
-                let _ = writeln!(out, "{pad}    .padding({m_val})");
-            }
+            emit_swift_margin_modifiers(out, ctx, node, env, &format!("{pad}    "))?;
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
             emit_anim(out, &format!("{pad}    "));
         }
         ViewKind::Button => {
-            let label_prop = node
-                .prop("label")
-                .ok_or_else(|| CompileError::Internal("button node missing :label".to_string()))?;
-            let label_expr = emit_string_prop(ctx, &label_prop.value, env)?;
+            let has_children = !node.children.is_empty();
+            let label_prop = node.prop("label");
+            let label_expr = match label_prop {
+                Some(lp) => emit_string_prop(ctx, &lp.value, env)?,
+                None if has_children => "\"\"".to_string(),
+                None => {
+                    return Err(CompileError::Internal(
+                        "button node missing :label".to_string(),
+                    ));
+                }
+            };
             let size = match node.prop("size") {
                 Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "16".to_string(),
@@ -1899,13 +1985,29 @@ fn emit_view_node(
 
             let inner_pad = format!("{pad}    ");
             let mod_pad = format!("{pad}        ");
-            if let Some(icon_name) = prop_icon(node) {
+            if has_children {
+                let _ = writeln!(out, "{inner_pad}HStack(spacing: 0) {{");
+                for child in &node.children {
+                    emit_view_node(
+                        out,
+                        ctx,
+                        child,
+                        env,
+                        actions,
+                        indent + 2,
+                        false,
+                        loop_counter,
+                        loop_entries,
+                    )?;
+                }
+                let _ = writeln!(out, "{inner_pad}}}");
+            } else if let Some(icon_name) = prop_icon(node) {
                 let icon_expr = swift_icon_expr(icon_name, &size);
-                match &label_prop.value {
-                    PropValue::Literal(LiteralValue::Str(s)) if s.is_empty() => {
+                match label_prop.map(|p| &p.value) {
+                    Some(PropValue::Literal(LiteralValue::Str(s))) if s.is_empty() => {
                         let _ = writeln!(out, "{inner_pad}{icon_expr}");
                     }
-                    PropValue::Literal(_) => {
+                    Some(PropValue::Literal(_)) => {
                         let _ = writeln!(out, "{inner_pad}HStack(spacing: 6) {{");
                         let _ = writeln!(out, "{mod_pad}{icon_expr}");
                         let _ = writeln!(out, "{mod_pad}Text({label_expr})");
@@ -1924,25 +2026,23 @@ fn emit_view_node(
             } else {
                 let _ = writeln!(out, "{inner_pad}Text({label_expr})");
             }
-            let _ = writeln!(out, "{mod_pad}.font({font_expr})");
-            let _ = writeln!(out, "{mod_pad}.foregroundStyle({fg})");
-            let is_icon_only = prop_icon(node).is_some()
-                && matches!(&label_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty());
+            if !has_children {
+                let _ = writeln!(out, "{mod_pad}.font({font_expr})");
+                let _ = writeln!(out, "{mod_pad}.foregroundStyle({fg})");
+            }
+            let is_icon_only = !has_children
+                && prop_icon(node).is_some()
+                && matches!(label_prop.map(|p| &p.value), Some(PropValue::Literal(LiteralValue::Str(s))) if s.is_empty());
             let has_explicit_size =
                 !is_root && (node.prop("width").is_some() || node.prop("height").is_some());
-            if let Some(p) = node.prop("padding") {
-                let p_val = emit_dimension_prop(ctx, &p.value, env)?;
-                let _ = writeln!(out, "{mod_pad}.padding({p_val})");
-            } else if is_icon_only && has_explicit_size {
-                // Sized icon-only buttons center the icon inside their frame without default text-button insets.
+            let default_btn_pad = if has_children || (is_icon_only && has_explicit_size) {
+                None
             } else if is_icon_only {
-                let _ = writeln!(out, "{mod_pad}.padding(10)");
+                Some("10")
             } else {
-                let _ = writeln!(
-                    out,
-                    "{mod_pad}.padding(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))"
-                );
-            }
+                Some("EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)")
+            };
+            emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, default_btn_pad)?;
             emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
             if let Some(bg) = node.prop("bg") {
                 let bg_val = emit_color_prop(app, &bg.value)?;
@@ -1958,10 +2058,7 @@ fn emit_view_node(
             );
             emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, &rad_val)?;
-            if let Some(m) = node.prop("margin") {
-                let m_val = emit_dimension_prop(ctx, &m.value, env)?;
-                let _ = writeln!(out, "{mod_pad}.padding({m_val})");
-            }
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             let _ = writeln!(out, "{pad}}}");
             let _ = writeln!(out, "{pad}.buttonStyle(.plain)");
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
@@ -2517,6 +2614,11 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
             emit_anim(out, &format!("{pad}    "));
         }
+        ViewKind::Spacer => {
+            let _ = writeln!(out, "{pad}Spacer(minLength: 0)");
+            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), false)?;
+            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+        }
         ViewKind::If => {
             let cond = node.condition.as_ref().ok_or_else(|| {
                 CompileError::Internal("if view node missing condition".to_string())
@@ -2540,18 +2642,20 @@ fn emit_view_node(
                 loop_counter,
                 loop_entries,
             )?;
-            let _ = writeln!(out, "{pad}    }} else {{");
-            emit_view_node(
-                out,
-                ctx,
-                &node.children[1],
-                env,
-                actions,
-                indent + 2,
-                is_root,
-                loop_counter,
-                loop_entries,
-            )?;
+            if let Some(else_node) = node.children.get(1) {
+                let _ = writeln!(out, "{pad}    }} else {{");
+                emit_view_node(
+                    out,
+                    ctx,
+                    else_node,
+                    env,
+                    actions,
+                    indent + 2,
+                    is_root,
+                    loop_counter,
+                    loop_entries,
+                )?;
+            }
             let _ = writeln!(out, "{pad}    }}");
             let _ = writeln!(out, "{pad}}}");
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
@@ -2633,18 +2737,154 @@ fn emit_swift_view_id(node_id: &str, loop_entries: &[String]) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_swift_stack_children(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    children: &[ViewNode],
+    justify: Option<MainAxisJustify>,
+    env: &HashMap<&str, ValueType>,
+    actions: &HashMap<&str, &ActionDecl>,
+    indent: usize,
+    loop_counter: &mut usize,
+    loop_entries: &[String],
+) -> Result<(), CompileError> {
+    let pad = "    ".repeat(indent);
+    if children.is_empty() {
+        let _ = writeln!(out, "{pad}EmptyView()");
+        return Ok(());
+    }
+    let outer_spacers = matches!(
+        justify,
+        Some(MainAxisJustify::SpaceAround | MainAxisJustify::SpaceEvenly)
+    );
+    let inner_spacers = matches!(
+        justify,
+        Some(
+            MainAxisJustify::SpaceBetween
+                | MainAxisJustify::SpaceAround
+                | MainAxisJustify::SpaceEvenly
+        )
+    );
+    if outer_spacers {
+        let _ = writeln!(out, "{pad}Spacer(minLength: 0)");
+    }
+    for (idx, child) in children.iter().enumerate() {
+        if inner_spacers && idx > 0 {
+            let _ = writeln!(out, "{pad}Spacer(minLength: 0)");
+        }
+        emit_view_node(
+            out,
+            ctx,
+            child,
+            env,
+            actions,
+            indent,
+            false,
+            loop_counter,
+            loop_entries,
+        )?;
+    }
+    if outer_spacers {
+        let _ = writeln!(out, "{pad}Spacer(minLength: 0)");
+    }
+    Ok(())
+}
+
+fn swift_scroll_axes(scroll: ScrollAxis) -> &'static str {
+    match scroll {
+        ScrollAxis::Vertical => ".vertical",
+        ScrollAxis::Horizontal => ".horizontal",
+        ScrollAxis::Both => "[.horizontal, .vertical]",
+        ScrollAxis::None => ".vertical",
+    }
+}
+
+fn swift_container_wrap(node: &ViewNode) -> bool {
+    match node.prop("wrap").map(|p| &p.value) {
+        Some(PropValue::Literal(LiteralValue::Bool(b))) => *b,
+        Some(PropValue::Literal(LiteralValue::Keyword(kw))) => {
+            kw.trim().trim_start_matches(':').eq_ignore_ascii_case("wrap")
+        }
+        _ => false,
+    }
+}
+
+fn emit_swift_padding_modifiers(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+    default_padding: Option<&str>,
+) -> Result<(), CompileError> {
+    let px = node.prop("padding-x");
+    let py = node.prop("padding-y");
+    let base = node.prop("padding");
+    if px.is_some() || py.is_some() {
+        let x_val = match px.or(base) {
+            Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+            None => "0".to_string(),
+        };
+        let y_val = match py.or(base) {
+            Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+            None => "0".to_string(),
+        };
+        let _ = writeln!(out, "{pad}.padding(.horizontal, {x_val})");
+        let _ = writeln!(out, "{pad}.padding(.vertical, {y_val})");
+    } else if let Some(p) = base {
+        let p_val = emit_dimension_prop(ctx, &p.value, env)?;
+        let _ = writeln!(out, "{pad}.padding({p_val})");
+    } else if let Some(default_pad) = default_padding {
+        let _ = writeln!(out, "{pad}.padding({default_pad})");
+    }
+    Ok(())
+}
+
+fn emit_swift_margin_modifiers(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    let mx = node.prop("margin-x");
+    let my = node.prop("margin-y");
+    let base = node.prop("margin");
+    if mx.is_some() || my.is_some() {
+        if let Some(p) = mx.or(base) {
+            let v = emit_dimension_prop(ctx, &p.value, env)?;
+            let _ = writeln!(out, "{pad}.padding(.horizontal, {v})");
+        }
+        if let Some(p) = my.or(base) {
+            let v = emit_dimension_prop(ctx, &p.value, env)?;
+            let _ = writeln!(out, "{pad}.padding(.vertical, {v})");
+        }
+    } else if let Some(m) = base {
+        let m_val = emit_dimension_prop(ctx, &m.value, env)?;
+        let _ = writeln!(out, "{pad}.padding({m_val})");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_container_modifiers(
     out: &mut String,
     ctx: &EmitCtx<'_>,
     node: &ViewNode,
     env: &HashMap<&str, ValueType>,
+    actions: &HashMap<&str, &ActionDecl>,
+    node_id: &str,
     pad: &str,
     is_root: bool,
 ) -> Result<(), CompileError> {
     if container_needs_parent_size(node) {
         let frame_alignment = match node.kind {
             ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
-                Some(AlignAnchor::from_keyword(prop_keyword(node, "align")))
+                Some(AlignAnchor::from_keyword_for_kind(
+                    node.kind,
+                    prop_keyword(node, "align"),
+                ))
             }
             _ => None,
         };
@@ -2657,11 +2897,7 @@ fn emit_container_modifiers(
             let _ = writeln!(out, "{pad}.refinelProvideParentSize({alignment})");
         }
     }
-    let padding = match node.prop("padding") {
-        Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
-        None => "0".to_string(),
-    };
-    let _ = writeln!(out, "{pad}.padding({padding})");
+    emit_swift_padding_modifiers(out, ctx, node, env, pad, Some("0"))?;
 
     emit_frame_modifier(out, ctx, node, env, pad, is_root)?;
 
@@ -2682,10 +2918,53 @@ fn emit_container_modifiers(
     }
     emit_shadow_modifier(out, ctx, node, env, pad)?;
     emit_border_overlay(out, ctx, node, env, pad, &rad_val)?;
-    if let Some(m) = node.prop("margin") {
-        let m_val = emit_dimension_prop(ctx, &m.value, env)?;
-        let _ = writeln!(out, "{pad}.padding({m_val})");
+    let tap_targets = ctx
+        .screen
+        .map(|screen| refinel_core::collect_animation_trigger_targets(&screen.view, "tap", node_id))
+        .unwrap_or_default();
+    let tap_action = node.prop("on-tap").and_then(|tap| match &tap.value {
+        PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+        _ => None,
+    });
+    if tap_action.is_some() || !tap_targets.is_empty() {
+        let _ = writeln!(out, "{pad}.contentShape(Rectangle())");
+        let _ = writeln!(out, "{pad}.onTapGesture {{");
+        if let Some((name, args)) = tap_action {
+            let action_decl = actions.get(name).copied();
+            let is_async = action_decl
+                .is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
+            let method = swift_action_call_target(ctx.app, ctx.screen, name);
+            let mut call_args = Vec::with_capacity(args.len());
+            for (idx, arg) in args.iter().enumerate() {
+                let expected = action_decl
+                    .and_then(|a| a.params.get(idx))
+                    .and_then(|p| p.ty.as_ref());
+                call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
+            }
+            let call = format!("{method}({})", call_args.join(", "));
+            if is_async {
+                let task_ctor = if swift_shadows_concurrency_task(ctx.app) {
+                    "_Concurrency.Task"
+                } else {
+                    "Task"
+                };
+                let _ = writeln!(out, "{pad}    {task_ctor} {{");
+                let _ = writeln!(out, "{pad}        await {call}");
+                let _ = writeln!(out, "{pad}    }}");
+            } else {
+                let _ = writeln!(out, "{pad}    {call}");
+            }
+        }
+        for target in &tap_targets {
+            let _ = writeln!(
+                out,
+                "{pad}    __refinelMotionReplay[{}, default: 0] += 1",
+                swift_string_literal(target)
+            );
+        }
+        let _ = writeln!(out, "{pad}}}");
     }
+    emit_swift_margin_modifiers(out, ctx, node, env, pad)?;
 
     Ok(())
 }
@@ -2767,7 +3046,10 @@ fn emit_frame_modifier(
 ) -> Result<(), CompileError> {
     let frame_alignment = match node.kind {
         ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
-            Some(AlignAnchor::from_keyword(prop_keyword(node, "align")))
+            Some(AlignAnchor::from_keyword_for_kind(
+                node.kind,
+                prop_keyword(node, "align"),
+            ))
         }
         _ => None,
     };

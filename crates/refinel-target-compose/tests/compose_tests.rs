@@ -1105,3 +1105,47 @@ fn compile_compose_navigation_shared_state_and_typed_params() {
     assert!(entry.contains("is RefinelRoute.Detail -> DetailScreen(store, route.noteId)"));
     assert!(entry.contains("Modifier.layout { _, _ -> layout(0, 0) {} }"));
 }
+
+#[test]
+fn compile_compose_supports_platform_standard_layout_primitives() {
+    let source = r##"
+(app LayoutStdCompose
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8)
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (state visible :bool true)
+    (state count :int 0)
+    (action inc [] (set! count (+ count 1)))
+    (view
+      (vstack :id "root" :bg :color/bg :padding-x :space/md :padding-y :space/sm :gap :space/sm
+        (hstack :id "bar" :width :fill :justify :space-between
+          (text :id "title" :value "Header" :color :color/text)
+          (spacer :id "sp")
+          (button :id "rich_btn" :padding-x 12 :padding-y 8 :bg :color/surface :radius :radius/md :on-tap (call inc)
+            (text :id "btn_child" :value (str count) :color :color/text)))
+        (if :id "opt" visible
+          (box :id "card" :width :fill :padding-x 14 :padding-y 10 :bg :color/surface :radius :radius/md :on-tap (call inc)
+            (text :id "msg" :value "Tap me" :color :color/text)))
+        (hstack :id "tags" :width :fill :gap :space/sm :wrap true
+          (text :id "t1" :value "One" :color :color/text)
+          (text :id "t2" :value "Two" :color :color/text))
+        (vstack :id "scroller" :width :fill :height 140 :scroll :vertical :gap :space/sm
+          (text :id "item1" :value "Row 1" :color :color/text))))))
+"##;
+    let app = parse_app(source).expect("parse");
+    let bundle = compile_compose(&app).expect("compile_compose");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(screen.contains("Arrangement.SpaceBetween"));
+    assert!(screen.contains("Spacer(modifier = Modifier.weight(1f))"));
+    assert!(screen.contains("FlowRow("));
+    assert!(screen.contains(".verticalScroll(rememberScrollState())"));
+    assert!(screen.contains(".clickable { inc() }"));
+    assert!(screen.contains(".padding(horizontal = 14.dp, vertical = 10.dp)"));
+    assert!(!screen.contains("} else {"));
+}

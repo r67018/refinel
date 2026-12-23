@@ -4226,14 +4226,14 @@ fn parse_and_prop_errors_point_at_the_source_line() {
 
     let on_tap_source = r#"(app OnTap
   (screen Home
-    (view (box :id "box" :width 10 :height 10 :on-tap (call noop)))))
+    (view (text :id "txt" :value "Hi" :on-tap (call noop)))))
 "#;
     let report = verify_source(on_tap_source);
     assert!(
         report
             .diagnostics
             .iter()
-            .any(|d| d.code == "invalid_prop" && d.message.contains("only button nodes")),
+            .any(|d| d.code == "invalid_prop" && d.message.contains("only button and container nodes")),
         "got: {:?}",
         report.diagnostics
     );
@@ -7997,4 +7997,85 @@ async fn new_ui_components_and_assets_parse_verify_run_rewrite_and_roundtrip() {
     assert!(codes.contains(&"unknown_asset_ref"), "codes: {codes:?}");
     assert!(codes.contains(&"type_mismatch"), "codes: {codes:?}");
     assert!(codes.contains(&"invalid_prop_value"), "codes: {codes:?}");
+}
+
+#[test]
+fn platform_standard_layout_primitives_parse_verify_print_and_run() {
+    use refinel_core::ast::ViewKind;
+    use refinel_core::{AlignAnchor, MainAxisJustify, ScrollAxis};
+
+    assert_eq!(
+        AlignAnchor::default_for_kind(ViewKind::HStack),
+        AlignAnchor::LEADING
+    );
+    assert_eq!(
+        AlignAnchor::default_for_kind(ViewKind::VStack),
+        AlignAnchor::TOP_LEADING
+    );
+    assert_eq!(
+        MainAxisJustify::from_keyword(":space-between"),
+        Some(MainAxisJustify::SpaceBetween)
+    );
+    assert_eq!(
+        ScrollAxis::from_keyword(":horizontal"),
+        Some(ScrollAxis::Horizontal)
+    );
+
+    let source = r##"
+(app LayoutStdApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8)
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (state show-banner :bool false)
+    (state taps :int 0)
+    (action ping [] (set! taps (+ taps 1)))
+    (action toggle-banner [] (set! show-banner (not show-banner)))
+    (view
+      (vstack :id "root" :bg :color/bg :padding-x :space/md :padding-y :space/sm :gap :space/sm
+        (hstack :id "header" :width :fill :justify :space-between
+          (text :id "title" :value "Home" :size 20 :weight :bold :color :color/text)
+          (spacer :id "hdr_spacer")
+          (button :id "custom_btn" :padding-x 14 :padding-y 8 :radius :radius/md :bg :color/surface :on-tap (call toggle-banner)
+            (hstack :id "btn_inner" :gap :space/sm
+              (text :id "btn_txt" :value "Toggle" :color :color/text))))
+        (if :id "optional_banner" show-banner
+          (box :id "banner" :padding-x 12 :padding-y 8 :bg :color/surface :radius :radius/md
+            (text :id "banner_txt" :value "Visible" :color :color/text)))
+        (vstack :id "clickable_card" :width :fill :padding 16 :bg :color/surface :radius :radius/md :on-tap (call ping)
+          (text :id "tap_count" :value (str taps) :color :color/text))
+        (hstack :id "tag_cloud" :width :fill :gap :space/sm :wrap true
+          (text :id "tag1" :value "Alpha" :color :color/text)
+          (text :id "tag2" :value "Beta" :color :color/text))
+        (vstack :id "scroll_list" :width :fill :height 120 :scroll :vertical :gap :space/sm
+          (text :id "row1" :value "Item 1" :color :color/text))))))
+"##;
+
+    let report = verify_source(source);
+    assert!(
+        report.valid,
+        "diagnostics: {:?}",
+        report.diagnostics
+    );
+
+    let app = parse_app(source).expect("parse");
+    let doc = refinel_core::document::DocumentSpec::from_app(&app);
+    let printed = refinel_core::printer::render_screen_document(&doc.screens[0]).expect("print");
+    assert!(printed.contains("(if :id \"optional_banner\" show-banner"));
+    assert!(printed.contains("(spacer :id \"hdr_spacer\")"));
+
+    let mut runtime = Runtime::new(app).expect("runtime");
+    let if_node = runtime.tree().find_by_id("optional_banner").expect("if node");
+    assert!(if_node.children.is_empty());
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let host = MockCapabilityHost::new();
+    rt.block_on(runtime.dispatch_action("toggle-banner", &[], &host))
+        .expect("toggle-banner");
+    let if_node_on = runtime.tree().find_by_id("optional_banner").expect("if node");
+    assert_eq!(if_node_on.children.len(), 1);
 }
