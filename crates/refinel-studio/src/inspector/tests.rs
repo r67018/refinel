@@ -1921,6 +1921,7 @@ fn token_display_names_hide_shorthand_and_preserve_custom_names() {
     assert_eq!(token_display_name(TokenCategory::Radius, "full"), "pill");
     assert_eq!(token_display_name(TokenCategory::Radius, "sheet"), "sheet");
 
+    assert_eq!(token_display_name(TokenCategory::Color, "bg"), "background");
     assert_eq!(token_display_name(TokenCategory::Color, "primary"), "primary");
 
     assert_eq!(
@@ -1937,11 +1938,18 @@ fn token_display_names_hide_shorthand_and_preserve_custom_names() {
 #[test]
 fn next_new_tokens_avoid_both_raw_and_display_collisions() {
     let tokens = TokensSnapshot {
-        colors: vec![refinel_core::ColorTokenSnapshot {
-            name: "accent".to_string(),
-            light: "#2563EB".to_string(),
-            dark: "#60A5FA".to_string(),
-        }],
+        colors: vec![
+            refinel_core::ColorTokenSnapshot {
+                name: "bg".to_string(),
+                light: "#F8FAFC".to_string(),
+                dark: "#0F172A".to_string(),
+            },
+            refinel_core::ColorTokenSnapshot {
+                name: "surface".to_string(),
+                light: "#FFFFFF".to_string(),
+                dark: "#1E293B".to_string(),
+            },
+        ],
         spaces: vec![
             refinel_core::NumberTokenSnapshot {
                 name: "sm".to_string(),
@@ -1969,8 +1977,24 @@ fn next_new_tokens_avoid_both_raw_and_display_collisions() {
         usage_counts: std::collections::BTreeMap::new(),
     };
 
+    // bg occupies background, surface is present -> next preset is text.
     let (color_name, _, _) = next_new_color_token(&tokens);
-    assert_eq!(color_name, "secondary");
+    assert_eq!(color_name, "text");
+
+    // When all 4 defaults exist, fall back to color-1.
+    let mut full_colors = tokens.clone();
+    full_colors.colors.push(refinel_core::ColorTokenSnapshot {
+        name: "text".to_string(),
+        light: "#0F172A".to_string(),
+        dark: "#F8FAFC".to_string(),
+    });
+    full_colors.colors.push(refinel_core::ColorTokenSnapshot {
+        name: "primary".to_string(),
+        light: "#2563EB".to_string(),
+        dark: "#60A5FA".to_string(),
+    });
+    let (fallback_color, _, _) = next_new_color_token(&full_colors);
+    assert_eq!(fallback_color, "color-1");
 
     let (space_name, space_val) = next_new_number_token(TokenCategory::Space, &tokens);
     assert_eq!(space_name, "tight");
