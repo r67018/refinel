@@ -319,6 +319,7 @@ impl Tokens {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColorToken {
     pub name: String,
+    pub name_span: Span,
     pub light: String,
     pub dark: String,
     pub light_span: Span,
@@ -329,6 +330,7 @@ pub struct ColorToken {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NumberToken {
     pub name: String,
+    pub name_span: Span,
     pub value: f64,
     pub value_span: Span,
     pub span: Span,
@@ -1488,6 +1490,7 @@ fn parse_tokens(source: &str, expr: &SExpr) -> Result<Tokens, ParseError> {
                         .to_string();
                     tokens.colors.push(ColorToken {
                         name,
+                        name_span: e_items[1].span,
                         light: hex.clone(),
                         dark: hex,
                         light_span: e_items[2].span,
@@ -1531,6 +1534,7 @@ fn parse_tokens(source: &str, expr: &SExpr) -> Result<Tokens, ParseError> {
                     let (dark_val, dark_span) = dark.unwrap_or((light_val.clone(), light_span));
                     tokens.colors.push(ColorToken {
                         name,
+                        name_span: e_items[1].span,
                         light: light_val,
                         dark: dark_val,
                         light_span,
@@ -1560,6 +1564,7 @@ fn parse_tokens(source: &str, expr: &SExpr) -> Result<Tokens, ParseError> {
                     })?;
                 let tok = NumberToken {
                     name,
+                    name_span: e_items[1].span,
                     value: val,
                     value_span: e_items[2].span,
                     span: entry.span,

@@ -177,6 +177,11 @@ pub enum RewriteOp {
         category: TokenCategory,
         name: String,
     },
+    RenameToken {
+        category: TokenCategory,
+        old_name: String,
+        new_name: String,
+    },
     UpsertStyle {
         style: StyleSpec,
     },
@@ -627,6 +632,11 @@ fn apply_single_rewrite(source: &str, op: &RewriteOp) -> Result<String, RewriteE
         RewriteOp::RemoveToken { category, name } => {
             apply_remove_token(source, &app, *category, name)
         }
+        RewriteOp::RenameToken {
+            category,
+            old_name,
+            new_name,
+        } => apply_rename_token(source, &app, *category, old_name, new_name),
         RewriteOp::UpsertStyle { style } => apply_upsert_style(source, &app, style),
         RewriteOp::RemoveStyle { name } => apply_remove_style(source, &app, name),
         RewriteOp::UpsertRecord { record } => apply_upsert_record(source, &app, record),
@@ -1513,20 +1523,152 @@ fn apply_upsert_number_token(
     insert_token_entry(source, app, &rendered)
 }
 
+fn collect_token_ref_spans_in_node(
+    node: &ViewNode,
+    category: TokenCategory,
+    name: &str,
+    out: &mut Vec<Span>,
+) {
+    for prop in &node.props {
+        if let PropValue::TokenRef {
+            category: c,
+            name: ref_name,
+            ..
+        } = &prop.value
+            && *c == category
+            && ref_name == name
+        {
+            out.push(prop.value_span);
+        }
+    }
+    for child in &node.children {
+        collect_token_ref_spans_in_node(child, category, name, out);
+    }
+}
+
+fn collect_token_ref_spans(app: &App, category: TokenCategory, name: &str) -> Vec<Span> {
+    let mut spans = Vec::new();
+    for style in &app.styles {
+        for prop in &style.props {
+            if let PropValue::TokenRef {
+                category: c,
+                name: ref_name,
+                ..
+            } = &prop.value
+                && *c == category
+                && ref_name == name
+            {
+                spans.push(prop.value_span);
+            }
+        }
+    }
+    for screen in &app.screens {
+        collect_token_ref_spans_in_node(&screen.view, category, name, &mut spans);
+    }
+    spans
+}
+
+fn validate_token_name_for_rewrite(raw: &str) -> Result<String, RewriteError> {
+    let trimmed = raw.trim().trim_start_matches(':');
+    if trimmed.is_empty() {
+        return Err(invalid_op("token name cannot be empty"));
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '"' | ';' | ',' | '/' | ':')
+    }) {
+        return Err(invalid_op(format!(
+            "token name '{raw}' contains invalid characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn apply_rename_token(
+    source: &str,
+    app: &App,
+    category: TokenCategory,
+    old_name: &str,
+    new_name: &str,
+) -> Result<String, RewriteError> {
+    let cat_str = category.as_str();
+    let old_clean = normalize_token_name(old_name, cat_str);
+    let new_clean = validate_token_name_for_rewrite(normalize_token_name(new_name, cat_str))?;
+
+    let name_span = match category {
+        TokenCategory::Color => {
+            let tok = app
+                .tokens
+                .find_color(old_clean)
+                .ok_or_else(|| RewriteError::TokenNotFound(format!(":color/{old_clean}")))?;
+            if old_clean == new_clean {
+                return Ok(source.to_string());
+            }
+            if app.tokens.find_color(&new_clean).is_some() {
+                return Err(invalid_op(format!(
+                    "color token ':color/{new_clean}' already exists"
+                )));
+            }
+            tok.name_span
+        }
+        TokenCategory::Space => {
+            let tok = app
+                .tokens
+                .find_space(old_clean)
+                .ok_or_else(|| RewriteError::TokenNotFound(format!(":space/{old_clean}")))?;
+            if old_clean == new_clean {
+                return Ok(source.to_string());
+            }
+            if app.tokens.find_space(&new_clean).is_some() {
+                return Err(invalid_op(format!(
+                    "space token ':space/{new_clean}' already exists"
+                )));
+            }
+            tok.name_span
+        }
+        TokenCategory::Radius => {
+            let tok = app
+                .tokens
+                .find_radius(old_clean)
+                .ok_or_else(|| RewriteError::TokenNotFound(format!(":radius/{old_clean}")))?;
+            if old_clean == new_clean {
+                return Ok(source.to_string());
+            }
+            if app.tokens.find_radius(&new_clean).is_some() {
+                return Err(invalid_op(format!(
+                    "radius token ':radius/{new_clean}' already exists"
+                )));
+            }
+            tok.name_span
+        }
+    };
+
+    let mut edits: Vec<(Span, String)> = vec![(name_span, format!(":{new_clean}"))];
+    let new_ref = format!(":{cat_str}/{new_clean}");
+    for ref_span in collect_token_ref_spans(app, category, old_clean) {
+        edits.push((ref_span, new_ref.clone()));
+    }
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
+    let mut out = source.to_string();
+    for (span, repl) in edits {
+        out = replace_span(&out, span, &repl);
+    }
+    Ok(out)
+}
+
 fn apply_remove_token(
     source: &str,
     app: &App,
     category: TokenCategory,
     name: &str,
 ) -> Result<String, RewriteError> {
-    let span = match category {
+    let (clean, fallback_literal) = match category {
         TokenCategory::Color => {
             let clean = normalize_token_name(name, "color");
             let token = app
                 .tokens
                 .find_color(clean)
                 .ok_or_else(|| RewriteError::TokenNotFound(format!(":color/{clean}")))?;
-            token.span
+            (clean.to_string(), escape_string(&token.light))
         }
         TokenCategory::Space => {
             let clean = normalize_token_name(name, "space");
@@ -1534,7 +1676,7 @@ fn apply_remove_token(
                 .tokens
                 .find_space(clean)
                 .ok_or_else(|| RewriteError::TokenNotFound(format!(":space/{clean}")))?;
-            token.span
+            (clean.to_string(), format_number(token.value))
         }
         TokenCategory::Radius => {
             let clean = normalize_token_name(name, "radius");
@@ -1542,10 +1684,38 @@ fn apply_remove_token(
                 .tokens
                 .find_radius(clean)
                 .ok_or_else(|| RewriteError::TokenNotFound(format!(":radius/{clean}")))?;
-            token.span
+            (clean.to_string(), format_number(token.value))
         }
     };
-    Ok(remove_prop_span_cleanly(source, span))
+
+    // First detach any references in styles and screens so removing the token
+    // preserves the visual appearance and leaves valid source code.
+    let mut ref_spans = collect_token_ref_spans(app, category, &clean);
+    ref_spans.sort_by_key(|s| std::cmp::Reverse(s.start));
+    let mut out = source.to_string();
+    for span in ref_spans {
+        out = replace_span(&out, span, &fallback_literal);
+    }
+
+    let updated_app = parse_app(&out)?;
+    let span = match category {
+        TokenCategory::Color => updated_app
+            .tokens
+            .find_color(&clean)
+            .ok_or_else(|| RewriteError::TokenNotFound(format!(":color/{clean}")))?
+            .span,
+        TokenCategory::Space => updated_app
+            .tokens
+            .find_space(&clean)
+            .ok_or_else(|| RewriteError::TokenNotFound(format!(":space/{clean}")))?
+            .span,
+        TokenCategory::Radius => updated_app
+            .tokens
+            .find_radius(&clean)
+            .ok_or_else(|| RewriteError::TokenNotFound(format!(":radius/{clean}")))?
+            .span,
+    };
+    Ok(remove_prop_span_cleanly(&out, span))
 }
 
 fn apply_upsert_style(source: &str, app: &App, style: &StyleSpec) -> Result<String, RewriteError> {

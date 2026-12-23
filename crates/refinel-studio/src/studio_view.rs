@@ -26,7 +26,7 @@ use crate::text_input::{
 use crate::theme::{self, ResolvedTheme};
 use crate::ui_test::{TestStep, UiTestDriver};
 use crate::widgets;
-use refinel_core::ast::LiteralValue;
+use refinel_core::ast::{LiteralValue, TokenCategory};
 use refinel_core::{
     AnimationEasing, AnimationKeyframe, AnimationSpec, CubicBezier, PropProvenance,
     ResolvedPropValue, RewriteOp, RuntimeValue, format_keyframes, parse_keyframes,
@@ -1429,6 +1429,22 @@ impl StudioView {
             {
                 trigger_nodes.push(node_id.clone());
             }
+            if let RewriteOp::RenameToken {
+                category,
+                old_name,
+                new_name,
+            } = op
+            {
+                let cur = self.inspector_ui.selected_theme_token(*category);
+                let matches_selected = cur == Some(old_name.as_str())
+                    || (cur.is_none()
+                        && self.active_theme_token_name(*category).as_deref()
+                            == Some(old_name.as_str()));
+                if matches_selected {
+                    self.inspector_ui
+                        .set_selected_theme_token(*category, Some(new_name.clone()));
+                }
+            }
         }
         for nid in motion_nodes {
             self.reset_node_animation(&nid);
@@ -2169,6 +2185,196 @@ impl StudioView {
         }
     }
 
+    fn parse_theme_token_name_input_key(key: &str) -> Option<TokenCategory> {
+        match key {
+            "tok_name:color" => Some(TokenCategory::Color),
+            "tok_name:space" => Some(TokenCategory::Space),
+            "tok_name:radius" => Some(TokenCategory::Radius),
+            _ => None,
+        }
+    }
+
+    fn active_theme_token_name(&self, category: TokenCategory) -> Option<String> {
+        let tokens = &self.client.snapshot.as_ref()?.tokens;
+        let selected = self.inspector_ui.selected_theme_token(category);
+        match category {
+            TokenCategory::Color => {
+                if let Some(sel) = selected {
+                    tokens
+                        .colors
+                        .iter()
+                        .find(|t| t.name == sel)
+                        .map(|t| t.name.clone())
+                } else {
+                    tokens.colors.first().map(|t| t.name.clone())
+                }
+            }
+            TokenCategory::Space => {
+                if let Some(sel) = selected {
+                    tokens
+                        .spaces
+                        .iter()
+                        .find(|t| t.name == sel)
+                        .map(|t| t.name.clone())
+                } else {
+                    tokens.spaces.first().map(|t| t.name.clone())
+                }
+            }
+            TokenCategory::Radius => {
+                if let Some(sel) = selected {
+                    tokens
+                        .radii
+                        .iter()
+                        .find(|t| t.name == sel)
+                        .map(|t| t.name.clone())
+                } else {
+                    tokens.radii.first().map(|t| t.name.clone())
+                }
+            }
+        }
+    }
+
+    fn prepare_theme_token_rename(
+        &self,
+        category: TokenCategory,
+        raw_input: &str,
+    ) -> Result<Option<(String, String)>, &'static str> {
+        let Some(tokens) = self.client.snapshot.as_ref().map(|s| &s.tokens) else {
+            return Ok(None);
+        };
+        let Some(old_name) = self.active_theme_token_name(category) else {
+            return Ok(None);
+        };
+        let Some(candidate) = inspector::sanitize_token_name_input(raw_input) else {
+            return Ok(None);
+        };
+        if candidate == old_name
+            || candidate == inspector::token_display_name(category, &old_name)
+        {
+            return Ok(None);
+        }
+        let collides = match category {
+            TokenCategory::Color => tokens
+                .colors
+                .iter()
+                .any(|t| t.name != old_name && t.name.eq_ignore_ascii_case(&candidate)),
+            TokenCategory::Space => tokens.spaces.iter().any(|t| {
+                t.name != old_name
+                    && (t.name.eq_ignore_ascii_case(&candidate)
+                        || inspector::token_display_name(category, &t.name)
+                            .eq_ignore_ascii_case(&candidate))
+            }),
+            TokenCategory::Radius => tokens.radii.iter().any(|t| {
+                t.name != old_name
+                    && (t.name.eq_ignore_ascii_case(&candidate)
+                        || inspector::token_display_name(category, &t.name)
+                            .eq_ignore_ascii_case(&candidate))
+            }),
+        };
+        if collides {
+            return Err("同じ名前の項目がすでにあります");
+        }
+        Ok(Some((old_name, candidate)))
+    }
+
+    fn sync_theme_token_name_input(
+        &mut self,
+        category: TokenCategory,
+        raw_name: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("tok_name:{}", category.as_str());
+        let display = raw_name
+            .map(|n| inspector::token_display_name(category, n))
+            .unwrap_or_default();
+        self.inspector_drafts.insert(key.clone(), display.clone());
+        if let Some(entity) = self.inspector_inputs.get(&key).cloned() {
+            entity.update(cx, |inp, cx| inp.set_text(display, cx));
+        }
+    }
+
+    fn add_theme_token(
+        &mut self,
+        category: TokenCategory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tokens) = self.client.snapshot.as_ref().map(|s| s.tokens.clone()) else {
+            return;
+        };
+        let input_key = format!("tok_name:{}", category.as_str());
+        self.client.cancel_debounced_commit(&input_key);
+        let (new_name, op) = match category {
+            TokenCategory::Color => {
+                let (name, light, dark) = inspector::next_new_color_token(&tokens);
+                (
+                    name.clone(),
+                    RewriteOp::UpsertColorToken {
+                        name,
+                        light: Some(light),
+                        dark: Some(dark),
+                    },
+                )
+            }
+            TokenCategory::Space | TokenCategory::Radius => {
+                let (name, value) = inspector::next_new_number_token(category, &tokens);
+                (
+                    name.clone(),
+                    RewriteOp::UpsertNumberToken {
+                        category,
+                        name,
+                        value,
+                    },
+                )
+            }
+        };
+        self.inspector_ui
+            .set_selected_theme_token(category, Some(new_name.clone()));
+        self.inspector_ui.theme_token_menu_open = None;
+        self.sync_theme_token_name_input(category, Some(&new_name), cx);
+        window.focus(&self.focus_handle);
+        self.send_commit_ops(vec![op]);
+        cx.notify();
+    }
+
+    fn delete_theme_token(
+        &mut self,
+        category: TokenCategory,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input_key = format!("tok_name:{}", category.as_str());
+        self.client.cancel_debounced_commit(&input_key);
+        let next_selected = self.client.snapshot.as_ref().and_then(|snap| {
+            let names: Vec<&str> = match category {
+                TokenCategory::Color => snap.tokens.colors.iter().map(|t| t.name.as_str()).collect(),
+                TokenCategory::Space => snap.tokens.spaces.iter().map(|t| t.name.as_str()).collect(),
+                TokenCategory::Radius => snap.tokens.radii.iter().map(|t| t.name.as_str()).collect(),
+            };
+            let idx = names.iter().position(|n| *n == name)?;
+            let remaining: Vec<&str> = names
+                .into_iter()
+                .filter(|n| *n != name)
+                .collect();
+            if remaining.is_empty() {
+                None
+            } else {
+                Some(remaining[idx.min(remaining.len() - 1)].to_string())
+            }
+        });
+        if self.inspector_ui.selected_theme_token(category) == Some(name.as_str())
+            || self.active_theme_token_name(category).as_deref() == Some(name.as_str())
+        {
+            self.inspector_ui
+                .set_selected_theme_token(category, next_selected.clone());
+            self.sync_theme_token_name_input(category, next_selected.as_deref(), cx);
+        }
+        window.focus(&self.focus_handle);
+        self.send_commit_ops(vec![RewriteOp::RemoveToken { category, name }]);
+        cx.notify();
+    }
+
     fn handle_inspector_input_event(
         &mut self,
         key: &str,
@@ -2298,6 +2504,22 @@ impl StudioView {
                     } else {
                         self.client.cancel_debounced_commit(key);
                     }
+                } else if let Some(category) = Self::parse_theme_token_name_input_key(key) {
+                    if let Ok(Some((old_name, new_name))) =
+                        self.prepare_theme_token_rename(category, val)
+                    {
+                        self.client.schedule_debounced_commit(
+                            key,
+                            500,
+                            vec![RewriteOp::RenameToken {
+                                category,
+                                old_name,
+                                new_name,
+                            }],
+                        );
+                    } else {
+                        self.client.cancel_debounced_commit(key);
+                    }
                 } else if let Some(pk) = key.strip_prefix("hex:") {
                     let trimmed = val.trim();
                     if let Some(parsed) = theme::parse_hex_rgba(trimmed) {
@@ -2413,6 +2635,28 @@ impl StudioView {
                         prop: prop.to_string(),
                         value: LiteralValue::Str(val.clone()),
                     }]);
+                } else if let Some(category) = Self::parse_theme_token_name_input_key(key) {
+                    match self.prepare_theme_token_rename(category, val) {
+                        Ok(Some((old_name, new_name))) => {
+                            self.sync_theme_token_name_input(category, Some(&new_name), cx);
+                            self.send_commit_ops(vec![RewriteOp::RenameToken {
+                                category,
+                                old_name,
+                                new_name,
+                            }]);
+                        }
+                        Ok(None) => {
+                            if trimmed.is_empty() {
+                                let cur = self.active_theme_token_name(category);
+                                self.sync_theme_token_name_input(category, cur.as_deref(), cx);
+                            }
+                        }
+                        Err(msg) => {
+                            self.client.show_toast(msg);
+                            let cur = self.active_theme_token_name(category);
+                            self.sync_theme_token_name_input(category, cur.as_deref(), cx);
+                        }
+                    }
                 } else if let Some(pk) = key.strip_prefix("hex:")
                     && let Some(parsed) = theme::parse_hex_rgba(&trimmed)
                 {
@@ -3758,9 +4002,34 @@ impl StudioView {
                     driver.advance();
                 }
                 TestStep::ExpandThemeColor { token, mode } => {
-                    let mode_key = if mode == "dark" { "dark" } else { "light" };
+                    let is_dark = mode == "dark";
+                    let mode_key = if is_dark { "dark" } else { "light" };
+                    self.inspector_ui.selected_theme_color = Some(token.clone());
+                    self.inspector_ui.theme_color_is_dark = Some(is_dark);
                     self.inspector_ui
                         .expand_color_picker(format!("tok_color:theme:{mode_key}:{token}"));
+                    driver.advance();
+                }
+                TestStep::ExpandThemeMenu { category, open } => {
+                    self.inspector_ui.theme_token_menu_open = if open { Some(category) } else { None };
+                    self.inspector_ui
+                        .theme_token_drawer_scroll
+                        .set_offset(point(px(0.0), px(0.0)));
+                    driver.advance();
+                }
+                TestStep::SelectThemeToken { category, token } => {
+                    self.inspector_ui
+                        .set_selected_theme_token(category, Some(token.clone()));
+                    self.inspector_ui.theme_token_menu_open = None;
+                    self.sync_theme_token_name_input(category, Some(&token), cx);
+                    driver.advance();
+                }
+                TestStep::AddThemeToken { category } => {
+                    self.add_theme_token(category, window, cx);
+                    driver.advance();
+                }
+                TestStep::DeleteThemeToken { category, token } => {
+                    self.delete_theme_token(category, token, window, cx);
                     driver.advance();
                 }
                 TestStep::ExpandIconMenu { open } => {
@@ -4920,6 +5189,48 @@ impl Render for StudioView {
                     vh.update(cx, |this, cx| {
                         this.inspector_ui.theme_color_is_dark = Some(is_dark);
                         cx.notify();
+                    });
+                })
+            },
+            on_toggle_theme_token_menu: {
+                let vh = view_handle.clone();
+                Rc::new(move |category, _window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.inspector_ui.toggle_theme_token_menu(category);
+                        cx.notify();
+                    });
+                })
+            },
+            on_select_theme_token: {
+                let vh = view_handle.clone();
+                Rc::new(move |category, name, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        let input_key = format!("tok_name:{}", category.as_str());
+                        if let Some(pending) = this.client.flush_debounced_commit(&input_key) {
+                            this.send_commit_ops(pending);
+                        }
+                        this.inspector_ui
+                            .set_selected_theme_token(category, Some(name.clone()));
+                        this.inspector_ui.theme_token_menu_open = None;
+                        this.sync_theme_token_name_input(category, Some(&name), cx);
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    });
+                })
+            },
+            on_add_theme_token: {
+                let vh = view_handle.clone();
+                Rc::new(move |category, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.add_theme_token(category, window, cx);
+                    });
+                })
+            },
+            on_delete_theme_token: {
+                let vh = view_handle.clone();
+                Rc::new(move |category, name, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.delete_theme_token(category, name, window, cx);
                     });
                 })
             },

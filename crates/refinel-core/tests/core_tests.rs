@@ -5780,3 +5780,96 @@ fn structured_document_supports_animate_statement_and_new_props() {
     let reparsed = parse_app(&updated).expect("parse updated animation app");
     assert_eq!(DocumentSpec::from_app(&reparsed), document);
 }
+
+#[test]
+fn rename_and_safe_remove_tokens_update_styles_and_nodes() {
+    let source = r##"(app Tokens
+  (tokens
+    (color :bg :light "#FFFFFF" :dark "#111111")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (space :sm 8)
+    (space :md 16)
+    (radius :md 12))
+  (styles
+    (style :card :padding :space/sm :bg :color/bg :radius :radius/md))
+  (screen Home
+    (view
+      (vstack :id "root" :gap :space/md :bg :color/bg
+        (box :id "panel" :style :style/card :padding :space/sm :radius :radius/md
+          (text :id "title" :value "Hi" :color :color/primary))))))
+"##;
+
+    // Rename color, space, and radius tokens; all node and style references follow.
+    let (renamed, app) = apply_and_verify(
+        source,
+        &[
+            RewriteOp::RenameToken {
+                category: TokenCategory::Color,
+                old_name: "primary".to_string(),
+                new_name: "accent".to_string(),
+            },
+            RewriteOp::RenameToken {
+                category: TokenCategory::Space,
+                old_name: "sm".to_string(),
+                new_name: "compact".to_string(),
+            },
+            RewriteOp::RenameToken {
+                category: TokenCategory::Radius,
+                old_name: "md".to_string(),
+                new_name: "medium".to_string(),
+            },
+        ],
+    )
+    .expect("rename tokens");
+
+    assert!(app.tokens.find_color("accent").is_some());
+    assert!(app.tokens.find_color("primary").is_none());
+    assert!(app.tokens.find_space("compact").is_some());
+    assert!(app.tokens.find_space("sm").is_none());
+    assert!(app.tokens.find_radius("medium").is_some());
+    assert!(app.tokens.find_radius("md").is_none());
+    assert!(renamed.contains(":color/accent"));
+    assert!(renamed.contains(":space/compact"));
+    assert!(renamed.contains(":radius/medium"));
+    assert!(!renamed.contains(":color/primary"));
+    assert!(!renamed.contains(":space/sm"));
+    assert!(!renamed.contains(":radius/md"));
+
+    // Duplicate rename must fail cleanly.
+    let dup_err = apply_rewrites(
+        &renamed,
+        &[RewriteOp::RenameToken {
+            category: TokenCategory::Space,
+            old_name: "compact".to_string(),
+            new_name: "md".to_string(),
+        }],
+    );
+    assert!(dup_err.is_err());
+
+    // Removing referenced tokens detaches their values to literals so verification still passes.
+    let (removed, app_after) = apply_and_verify(
+        &renamed,
+        &[
+            RewriteOp::RemoveToken {
+                category: TokenCategory::Color,
+                name: "accent".to_string(),
+            },
+            RewriteOp::RemoveToken {
+                category: TokenCategory::Space,
+                name: "compact".to_string(),
+            },
+            RewriteOp::RemoveToken {
+                category: TokenCategory::Radius,
+                name: "medium".to_string(),
+            },
+        ],
+    )
+    .expect("remove referenced tokens cleanly");
+
+    assert!(app_after.tokens.find_color("accent").is_none());
+    assert!(app_after.tokens.find_space("compact").is_none());
+    assert!(app_after.tokens.find_radius("medium").is_none());
+    assert!(removed.contains(":color \"#2563EB\""));
+    assert!(removed.contains(":padding 8"));
+    assert!(removed.contains(":radius 12"));
+}
