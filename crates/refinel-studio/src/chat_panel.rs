@@ -170,7 +170,7 @@ pub fn render_chat_panel(
         .gap(px(7.0))
         .flex_1()
         .min_w_0()
-        .h(px(26.0))
+        .h(px(30.0))
         .overflow_hidden()
         .child(lucide_icon(Icon::Sparkles, 14.0, theme.accent))
         .child(
@@ -259,9 +259,9 @@ pub fn render_chat_panel(
             .justify_between()
             .gap(px(8.0))
             .w_full()
-            .px(px(14.0))
-            .pt(px(if is_popover { 2.0 } else { 12.0 }))
-            .pb(px(6.0))
+            .px(px(12.0))
+            .pt(px(if is_popover { 2.0 } else { 10.0 }))
+            .pb(px(8.0))
             .child(title_area)
             .child(header_actions),
     );

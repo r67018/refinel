@@ -1196,9 +1196,10 @@ fn render_disconnected_header(
             .items_center()
             .justify_end()
             .w_full()
+            .h(px(30.0 + if is_popover { 2.0 } else { 10.0 } + 8.0))
             .px(px(12.0))
             .pt(px(if is_popover { 2.0 } else { 10.0 }))
-            .pb(px(6.0))
+            .pb(px(8.0))
             .child(render_presentation_toggle_button(
                 is_popover, theme, callbacks,
             )),
