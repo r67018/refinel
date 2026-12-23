@@ -1,10 +1,11 @@
 use crate::icons::{Icon, lucide_icon};
 use crate::text_input::StudioTextInput;
-use crate::theme::ResolvedTheme;
+use crate::theme::{self, ResolvedTheme};
 use crate::widgets;
 use gpui::{
-    AnyElement, Entity, FontWeight, MouseButton, MouseDownEvent, Pixels, Point, ScrollHandle,
-    SharedString, Window, div, prelude::*, px,
+    AnyElement, Bounds, BoxShadow, Entity, FontWeight, Hsla, MouseButton, MouseDownEvent, Pixels,
+    Point, ScrollHandle, SharedString, Window, canvas, div, fill, hsla, point, prelude::*, px,
+    size,
 };
 use serde::{Deserialize, Serialize};
 use std::rc::Rc;
@@ -21,8 +22,103 @@ pub const VIEWPORT_MENU_WIDTH: f32 = 248.0;
 const STAGE_PAD_X: f32 = 28.0;
 const STAGE_PAD_BOTTOM: f32 = 28.0;
 const STAGE_HANDLE_GUTTER: f32 = 18.0;
+const STAGE_DOT_STEP: f32 = 20.0;
+const STAGE_DOT_SIZE: f32 = 1.5;
 const TOOLBAR_SINGLE_ROW_MIN_CANVAS_W: f32 = 540.0;
 const TOOLBAR_LABEL_MIN_CANVAS_W: f32 = 670.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ViewportStagePalette {
+    pub backdrop: Hsla,
+    pub dot: Hsla,
+    pub handle: Hsla,
+    pub handle_hover: Hsla,
+}
+
+/// Dedicated studio mat palette for the responsive viewport stage.
+/// Separates the surrounding workspace clearly from both light and dark app backgrounds
+/// without drawing borders around the preview frame.
+pub(crate) fn viewport_stage_palette(chrome_is_dark: bool) -> ViewportStagePalette {
+    if chrome_is_dark {
+        ViewportStagePalette {
+            backdrop: theme::rgb_u8(50, 56, 70),        // #323846
+            dot: theme::rgba_u8(226, 232, 240, 30),
+            handle: theme::rgb_u8(122, 130, 148),
+            handle_hover: theme::rgba_u8(255, 255, 255, 22),
+        }
+    } else {
+        ViewportStagePalette {
+            backdrop: theme::rgb_u8(216, 222, 233),     // #D8DEE9
+            dot: theme::rgba_u8(15, 23, 42, 34),
+            handle: theme::rgb_u8(136, 146, 164),
+            handle_hover: theme::rgba_u8(15, 23, 42, 16),
+        }
+    }
+}
+
+fn viewport_frame_shadows(chrome_is_dark: bool) -> Vec<BoxShadow> {
+    if chrome_is_dark {
+        vec![
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.56),
+                offset: point(px(0.0), px(14.0)),
+                blur_radius: px(36.0),
+                spread_radius: px(0.0),
+            },
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.36),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(10.0),
+                spread_radius: px(0.0),
+            },
+        ]
+    } else {
+        vec![
+            BoxShadow {
+                color: hsla(0.6, 0.25, 0.12, 0.18),
+                offset: point(px(0.0), px(12.0)),
+                blur_radius: px(32.0),
+                spread_radius: px(0.0),
+            },
+            BoxShadow {
+                color: hsla(0.6, 0.25, 0.12, 0.12),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(8.0),
+                spread_radius: px(0.0),
+            },
+        ]
+    }
+}
+
+fn paint_stage_backdrop(window: &mut Window, bounds: Bounds<Pixels>, palette: ViewportStagePalette) {
+    let x0 = f32::from(bounds.origin.x);
+    let y0 = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+
+    window.paint_quad(fill(bounds, palette.backdrop));
+
+    let x_end = x0 + w - STAGE_DOT_SIZE;
+    let y_end = y0 + h - STAGE_DOT_SIZE;
+    let mut y = y0 + STAGE_DOT_STEP * 0.5;
+    while y < y_end {
+        let mut x = x0 + STAGE_DOT_STEP * 0.5;
+        while x < x_end {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(x.round()), px(y.round())),
+                    size(px(STAGE_DOT_SIZE), px(STAGE_DOT_SIZE)),
+                ),
+                palette.dot,
+            ));
+            x += STAGE_DOT_STEP;
+        }
+        y += STAGE_DOT_STEP;
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -347,9 +443,10 @@ pub fn render_viewport_stage(
     let on_resize_bottom = Rc::clone(&callbacks.on_start_resize);
     let on_resize_corner = Rc::clone(&callbacks.on_start_resize);
     let centered_x = layout.centered_x;
+    let palette = viewport_stage_palette(chrome_theme.is_dark);
     let accent = chrome_theme.accent;
-    let grabber = chrome_theme.grabber_fill;
-    let handle_hover = chrome_theme.control_hover.opacity(0.6);
+    let grabber = palette.handle;
+    let handle_hover = palette.handle_hover;
 
     let frame = div()
         .id("viewport_device_frame")
@@ -359,7 +456,7 @@ pub fn render_viewport_stage(
         .flex_shrink_0()
         .rounded(px(VIEWPORT_FRAME_RADIUS))
         .bg(preview_theme.canvas_bg)
-        .shadow(chrome_theme.popover_shadows())
+        .shadow(viewport_frame_shadows(chrome_theme.is_dark))
         .overflow_hidden()
         .child(canvas_tree);
 
@@ -475,13 +572,31 @@ pub fn render_viewport_stage(
         );
 
     div()
-        .id("viewport_stage_scroll")
+        .relative()
         .w_full()
         .h_full()
-        .bg(chrome_theme.comparison_bg)
-        .overflow_scroll()
-        .track_scroll(stage_scroll)
-        .child(stage_content)
+        .bg(palette.backdrop)
+        .overflow_hidden()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    paint_stage_backdrop(window, bounds, palette);
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .child(
+            div()
+                .id("viewport_stage_scroll")
+                .relative()
+                .w_full()
+                .h_full()
+                .overflow_scroll()
+                .track_scroll(stage_scroll)
+                .child(stage_content),
+        )
         .into_any_element()
 }
 
@@ -867,6 +982,24 @@ mod tests {
             compute_resized_dimensions(ViewportResizeAxis::Both, 300, 300, -200.0, -200.0, false),
             (MIN_VIEWPORT_WIDTH, MIN_VIEWPORT_HEIGHT)
         );
+    }
+
+    #[test]
+    fn stage_palette_separates_backdrop_from_light_and_dark_app_canvases() {
+        let dark_stage = viewport_stage_palette(true);
+        let dark_bg: gpui::Rgba = dark_stage.backdrop.into();
+        let dark_app: gpui::Rgba = theme::ResolvedTheme::for_dark(true).canvas_bg.into();
+        // Distinct mid-dark studio mat stays visibly lighter than dark app canvases (#0F172A / #202124)
+        // and visibly darker than light app canvases (#F8FAFC / #FFFFFF).
+        assert!(dark_bg.r > dark_app.r + 0.08);
+        assert!(dark_bg.r < 0.35);
+
+        let light_stage = viewport_stage_palette(false);
+        let light_bg: gpui::Rgba = light_stage.backdrop.into();
+        let light_app: gpui::Rgba = theme::ResolvedTheme::for_dark(false).canvas_bg.into();
+        // Recessed light studio mat stays visibly darker than light app canvases (#F8FAFC / #FFFFFF).
+        assert!(light_bg.r < light_app.r - 0.08);
+        assert!(light_bg.r > 0.75);
     }
 
     #[test]
