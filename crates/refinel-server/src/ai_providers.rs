@@ -188,7 +188,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                 .filter(|name| !name.is_empty())
             {
                 Some(name) => format!(
-                    "対象スコープ: 画面全体。画面は {name}。get_document は screen、replace_screen は screen_name と screen.name に {name}。新規画面は禁止。"
+                    "対象スコープ: 画面全体。表示中画面は {name}。replace_screen は screen_name と screen.name に {name}。複数画面や画面遷移の依頼時のみ新規画面追加可。"
                 ),
                 None => "対象スコープ: 画面全体。".to_string(),
             };
@@ -2123,6 +2123,11 @@ where
         "tools": tools,
         "tool_choice": "auto"
     });
+    if base.to_ascii_lowercase().contains("openrouter.ai")
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("max_tokens".to_string(), json!(16384));
+    }
     let effort = config.api_effort.trim();
     if let Some(obj) = body.as_object_mut() {
         if effort.eq_ignore_ascii_case("none") {
@@ -2142,6 +2147,7 @@ where
     let mut text = String::new();
     let mut tool_acc: BTreeMap<usize, OpenAiToolAccEntry> = BTreeMap::new();
     let mut api_error: Option<String> = None;
+    let mut last_finish_reason: Option<String> = None;
 
     let emit_tool_entry = |idx: usize,
                            entry: &mut OpenAiToolAccEntry,
@@ -2247,10 +2253,12 @@ where
                 }
             }
         }
-        if val
+        if let Some(reason) = val
             .pointer("/choices/0/finish_reason")
-            .is_some_and(|v| !v.is_null())
+            .and_then(Value::as_str)
+            .filter(|r| !r.is_empty())
         {
+            last_finish_reason = Some(reason.to_string());
             for (&idx, entry) in &mut tool_acc {
                 emit_tool_entry(idx, entry, &on_stream_event);
             }
@@ -2266,6 +2274,9 @@ where
         return Err(ProviderError::Failed(format!("APIエラー: {msg}")));
     }
 
+    let truncated_by_length = last_finish_reason
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("length") || r.eq_ignore_ascii_case("max_tokens"));
     let mut tool_calls = Vec::new();
     for (idx, entry) in tool_acc {
         if !entry.name.is_empty() {
@@ -2274,10 +2285,18 @@ where
             } else {
                 entry.id
             };
-            let arguments = if entry.raw_args.trim().is_empty() {
+            let trimmed = entry.raw_args.trim();
+            let arguments = if trimmed.is_empty() {
                 json!({})
             } else {
-                serde_json::from_str::<Value>(&entry.raw_args).unwrap_or_else(|_| json!({}))
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(v) => v,
+                    Err(err) => json!({
+                        "__refinel_parse_error": err.to_string(),
+                        "__refinel_truncated": truncated_by_length,
+                        "__refinel_raw_bytes": trimmed.len(),
+                    }),
+                }
             };
             tool_calls.push(ProviderToolCall {
                 id: final_id,

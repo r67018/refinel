@@ -1030,6 +1030,9 @@ impl AiChatEngine {
             AgentTarget::Screen => Some(self.session.active_screen_name().await),
             AgentTarget::Node { .. } => None,
         };
+        let allow_new_screens = matches!(target, AgentTarget::Screen)
+            && (allows_multi_screen_creation(user_prompt)
+                || self.session.get_document().await.document.screens.len() > 1);
         let system_prompt = build_system_prompt(
             &PromptContext {
                 scope: &scope,
@@ -1120,6 +1123,7 @@ impl AiChatEngine {
                             }
                             self.execute_streamed_apply_edit_element(
                                 target,
+                                allow_new_screens,
                                 &call_id,
                                 edit_index,
                                 edit,
@@ -1146,6 +1150,7 @@ impl AiChatEngine {
                             {
                                 self.finalize_streamed_apply_edits(
                                     target,
+                                    allow_new_screens,
                                     &call,
                                     partial,
                                     undo_group_id,
@@ -1161,6 +1166,7 @@ impl AiChatEngine {
                             } else {
                                 self.execute_agent_tool_call(
                                     target,
+                                    allow_new_screens,
                                     &call,
                                     undo_group_id,
                                     cancel,
@@ -1278,6 +1284,7 @@ impl AiChatEngine {
                 {
                     self.finalize_streamed_apply_edits(
                         target,
+                        allow_new_screens,
                         call,
                         partial,
                         undo_group_id,
@@ -1293,6 +1300,7 @@ impl AiChatEngine {
                 } else {
                     self.execute_agent_tool_call(
                         target,
+                        allow_new_screens,
                         call,
                         undo_group_id,
                         cancel,
@@ -1329,7 +1337,11 @@ impl AiChatEngine {
                 !tool_results.is_empty() && tool_results.iter().all(|r| !r.is_error);
             conversation.push(ConversationItem::ToolResults(tool_results));
 
-            if turn_is_pure_edit && all_succeeded && (applied_edit || proposed_variants) {
+            let can_finish_immediately = turn_is_pure_edit
+                && all_succeeded
+                && (applied_edit || proposed_variants)
+                && !(allow_new_screens && is_explicit_continuation_text(&turn_text));
+            if can_finish_immediately {
                 match target {
                     AgentTarget::Screen => {
                         let immediate_reply = if !turn_text.is_empty() {
@@ -1398,6 +1410,7 @@ impl AiChatEngine {
     async fn execute_streamed_apply_edit_element(
         &self,
         target: &AgentTarget,
+        allow_new_screens: bool,
         call_id: &str,
         edit_index: usize,
         edit: Value,
@@ -1431,9 +1444,22 @@ impl AiChatEngine {
             );
         }
 
+        if allow_new_screens
+            && (edit.get("op").and_then(Value::as_str) == Some("replace_screen")
+                || edit.get("tool").and_then(Value::as_str) == Some("replace_screen"))
+        {
+            // Defer cross-referencing screens in multi-screen batches so they verify atomically together.
+            return;
+        }
         let single_args = json!({ "edits": [edit] });
         let current_screen = self.session.active_screen_name().await;
-        if validate_screen_scoped_tool_call(&current_screen, "apply_edits", &single_args).is_err()
+        if validate_screen_scoped_tool_call_with_policy(
+            &current_screen,
+            "apply_edits",
+            &single_args,
+            allow_new_screens,
+        )
+        .is_err()
         {
             return;
         }
@@ -1478,6 +1504,7 @@ impl AiChatEngine {
     async fn finalize_streamed_apply_edits(
         &self,
         target: &AgentTarget,
+        allow_new_screens: bool,
         call: &ProviderToolCall,
         state: StreamedApplyEditsState,
         undo_group_id: Option<u64>,
@@ -1489,6 +1516,25 @@ impl AiChatEngine {
         had_tool_error: &mut bool,
         was_cancelled: &mut bool,
     ) -> Option<ToolResultItem> {
+        if let Some(parse_err_json) =
+            format_tool_argument_parse_error(&call.arguments, state.applied_indices.len())
+        {
+            *had_tool_error = true;
+            *turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
+            self.agent_set_tool_status(
+                target,
+                executed_tools,
+                &state.record_id,
+                ToolRunStatus::Error,
+            );
+            self.agent_publish(target);
+            return Some(ToolResultItem {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output_json: parse_err_json,
+                is_error: true,
+            });
+        }
         let final_detail = format_tool_detail(&call.name, &call.arguments);
         self.agent_set_tool_detail(target, executed_tools, &state.record_id, final_detail);
 
@@ -1550,9 +1596,12 @@ impl AiChatEngine {
 
         let remaining_args = json!({ "edits": remaining_edits });
         let current_screen = self.session.active_screen_name().await;
-        if let Err(scope_err) =
-            validate_screen_scoped_tool_call(&current_screen, "apply_edits", &remaining_args)
-        {
+        if let Err(scope_err) = validate_screen_scoped_tool_call_with_policy(
+            &current_screen,
+            "apply_edits",
+            &remaining_args,
+            allow_new_screens,
+        ) {
             *had_tool_error = true;
             *turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
             self.agent_set_tool_status(
@@ -1671,6 +1720,7 @@ impl AiChatEngine {
     async fn execute_agent_tool_call(
         &self,
         target: &AgentTarget,
+        allow_new_screens: bool,
         call: &ProviderToolCall,
         undo_group_id: Option<u64>,
         cancel: &CancelHandle,
@@ -1684,6 +1734,25 @@ impl AiChatEngine {
         had_tool_error: &mut bool,
         was_cancelled: &mut bool,
     ) -> Option<ToolResultItem> {
+        if let Some(parse_err_json) = format_tool_argument_parse_error(&call.arguments, 0) {
+            *had_tool_error = true;
+            *turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
+            let rec = ToolExecutionRecord {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                detail: format_tool_detail(&call.name, &call.arguments),
+                status: ToolRunStatus::Error,
+            };
+            executed_tools.push(rec.clone());
+            self.agent_push_active_tool(target, rec);
+            self.agent_publish(target);
+            return Some(ToolResultItem {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output_json: parse_err_json,
+                is_error: true,
+            });
+        }
         let is_edit_attempt = match target {
             AgentTarget::Screen => is_mutating_tool(&call.name) || call.name == "propose_variants",
             AgentTarget::Node { .. } => call.name == "update_node",
@@ -1757,9 +1826,12 @@ impl AiChatEngine {
             && matches!(call.name.as_str(), "replace_screen" | "apply_edits")
         {
             let current_screen = self.session.active_screen_name().await;
-            if let Err(scope_err) =
-                validate_screen_scoped_tool_call(&current_screen, &call.name, &call.arguments)
-            {
+            if let Err(scope_err) = validate_screen_scoped_tool_call_with_policy(
+                &current_screen,
+                &call.name,
+                &call.arguments,
+                allow_new_screens,
+            ) {
                 *had_tool_error = true;
                 self.agent_set_tool_status(
                     target,
@@ -2859,22 +2931,24 @@ impl AiChatEngine {
 
 /// Uses fast low-effort reasoning on first-turn edits while escalating back to the
 /// user's configured effort on repair turns after any error.
-/// Disables hidden reasoning tokens on the first OpenRouter turn (and downgrades to `low`
-/// elsewhere) for instant-apply UX, escalating back to the user's configured effort on repair
-/// turns after any error.
+/// Disables hidden reasoning tokens on the first OpenRouter turn, uses fast `low` effort
+/// on early repair turns (1-2) to avoid slow `high`-effort thinking loops, and escalates to
+/// the user's configured effort only on persistent failures (turn >= 3).
 fn effective_config_for_turn(cfg: &AiConfig, turn: usize, had_tool_error: bool) -> AiConfig {
     let mut next = cfg.clone();
-    if turn > 0 || had_tool_error {
+    if turn >= 3 && had_tool_error {
         return next;
     }
 
     match next.backend {
         AiBackendKind::OpenAiCompatibleApi => {
-            if next
-                .api_base_url
-                .trim()
-                .to_ascii_lowercase()
-                .contains("openrouter.ai")
+            if turn == 0
+                && !had_tool_error
+                && next
+                    .api_base_url
+                    .trim()
+                    .to_ascii_lowercase()
+                    .contains("openrouter.ai")
             {
                 next.api_effort = "none".to_string();
             } else {
@@ -2892,6 +2966,18 @@ fn effective_config_for_turn(cfg: &AiConfig, turn: usize, had_tool_error: bool) 
         }
     }
     next
+}
+
+fn is_explicit_continuation_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.contains("まず")
+        && (trimmed.contains("次に")
+            || trimmed.contains("分割")
+            || trimmed.contains("追加します")
+            || trimmed.contains("作成します"))
 }
 
 fn is_fast_local_bypass_disabled() -> bool {
@@ -3609,26 +3695,109 @@ fn tool_result_changed(value: &Value) -> bool {
         .unwrap_or(true)
 }
 
+fn format_tool_argument_parse_error(arguments: &Value, applied_count: usize) -> Option<String> {
+    let parse_err = arguments
+        .get("__refinel_parse_error")
+        .and_then(Value::as_str)?;
+    let truncated = arguments
+        .get("__refinel_truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let hint = if truncated {
+        if applied_count > 0 {
+            "出力長の上限でJSONが途中で切れました。すでに適用済みの変更は画面に残っています。未適用の残りを1画面ずつまたは小さい単位に分けて適用してください。"
+        } else {
+            "出力長の上限でツール引数のJSONが途中で切れました。1回で全画面をまとめて送らず、1画面ずつまたは小さい単位に分けて apply_edits を呼んでください。"
+        }
+    } else if applied_count > 0 {
+        "ツール引数のJSON構文が途中で不正になりました。すでに適用済みの変更は画面に残っています。残りを小さい単位に分けて再適用してください。"
+    } else {
+        "ツール引数のJSON構文が不正で解析できませんでした。小さい単位に分けて正しいJSONで再呼び出ししてください。"
+    };
+    Some(
+        json!({
+            "error": format!("ツール引数のJSON解析に失敗しました: {parse_err}"),
+            "truncated": truncated,
+            "applied_count": applied_count,
+            "hint": hint
+        })
+        .to_string(),
+    )
+}
+
+fn allows_multi_screen_creation(user_prompt: &str) -> bool {
+    let norm = normalize_prompt(user_prompt);
+    let lower = norm.to_ascii_lowercase();
+    const MULTI_SCREEN_HINTS: &[&str] = &[
+        "複数画面",
+        "複数の画面",
+        "複数ページ",
+        "複数のページ",
+        "別画面",
+        "別の画面",
+        "別ページ",
+        "別のページ",
+        "新しい画面",
+        "新規画面",
+        "画面を追加",
+        "ページを追加",
+        "画面遷移",
+        "ページ遷移",
+        "画面繊維",
+        "遷移",
+        "マルチ画面",
+        "マルチページ",
+        "multi-screen",
+        "multi screen",
+        "multiple screen",
+        "multi-page",
+        "multi page",
+        "multiple page",
+        "navigate",
+        "navigation",
+        "add screen",
+        "new screen",
+        "screens",
+        "pages",
+    ];
+    MULTI_SCREEN_HINTS
+        .iter()
+        .any(|kw| norm.contains(kw) || lower.contains(kw))
+}
+
 /// Prevents screen-scope AI edits from landing on a hidden screen while the
-/// visible active screen stays untouched.
+/// visible active screen stays untouched, unless the user explicitly requested
+/// multiple screens or screen navigation.
+#[cfg(test)]
 pub(crate) fn validate_screen_scoped_tool_call(
     active_screen: &str,
     tool_name: &str,
     arguments: &Value,
 ) -> Result<(), String> {
+    validate_screen_scoped_tool_call_with_policy(active_screen, tool_name, arguments, false)
+}
+
+pub(crate) fn validate_screen_scoped_tool_call_with_policy(
+    active_screen: &str,
+    tool_name: &str,
+    arguments: &Value,
+    allow_new_screens: bool,
+) -> Result<(), String> {
     match tool_name {
-        "replace_screen" => validate_replace_screen_arguments(active_screen, arguments),
+        "replace_screen" => {
+            validate_replace_screen_arguments(active_screen, arguments, allow_new_screens)
+        }
         "apply_edits" => {
             let Some(edits) = arguments.get("edits").and_then(Value::as_array) else {
                 return Ok(());
             };
             for (idx, edit) in edits.iter().enumerate() {
                 if edit.get("op").and_then(Value::as_str) == Some("replace_screen") {
-                    validate_replace_screen_arguments(active_screen, edit)
+                    validate_replace_screen_arguments(active_screen, edit, allow_new_screens)
                         .map_err(|err| format!("edits[{idx}]: {err}"))?;
                 } else if edit.get("tool").and_then(Value::as_str) == Some("replace_screen") {
                     let args = edit.get("arguments").unwrap_or(&Value::Null);
-                    validate_replace_screen_arguments(active_screen, args)
+                    validate_replace_screen_arguments(active_screen, args, allow_new_screens)
                         .map_err(|err| format!("edits[{idx}]: {err}"))?;
                 }
             }
@@ -3638,7 +3807,11 @@ pub(crate) fn validate_screen_scoped_tool_call(
     }
 }
 
-fn validate_replace_screen_arguments(active_screen: &str, arguments: &Value) -> Result<(), String> {
+fn validate_replace_screen_arguments(
+    active_screen: &str,
+    arguments: &Value,
+    allow_new_screens: bool,
+) -> Result<(), String> {
     let active_screen = active_screen.trim();
     let screen_name_arg = arguments
         .get("screen_name")
@@ -3659,15 +3832,18 @@ fn validate_replace_screen_arguments(active_screen: &str, arguments: &Value) -> 
                 "replace_screen の screen_name と screen.name は同じ名前にしてください。表示中の画面は {active_screen} です"
             ));
         }
-        let target = screen_name_arg.or(screen_name_field);
-        if target != Some(active_screen) {
-            return Err(format!(
-                "表示中の画面は {active_screen} です。表示中の画面を更新するには replace_screen の screen_name と screen.name を {active_screen} にしてください。新しい画面は追加しません。"
-            ));
+        if !allow_new_screens {
+            let target = screen_name_arg.or(screen_name_field);
+            if target != Some(active_screen) {
+                return Err(format!(
+                    "表示中の画面は {active_screen} です。表示中の画面を更新するには replace_screen の screen_name と screen.name を {active_screen} にしてください。新しい画面は追加しません。"
+                ));
+            }
         }
         return Ok(());
     }
-    if let Some(name) = screen_name_arg
+    if !allow_new_screens
+        && let Some(name) = screen_name_arg
         && name != active_screen
     {
         return Err(format!(
@@ -4084,8 +4260,11 @@ mod tests {
         let first = effective_config_for_turn(&cfg, 0, false);
         assert_eq!(first.api_effort, "low");
 
-        let repair = effective_config_for_turn(&cfg, 1, true);
-        assert_eq!(repair.api_effort, "high");
+        let early_repair = effective_config_for_turn(&cfg, 1, true);
+        assert_eq!(early_repair.api_effort, "low");
+
+        let deep_repair = effective_config_for_turn(&cfg, 3, true);
+        assert_eq!(deep_repair.api_effort, "high");
 
         let openrouter_cfg = AiConfig {
             backend: AiBackendKind::OpenAiCompatibleApi,
@@ -4099,6 +4278,10 @@ mod tests {
         );
         assert_eq!(
             effective_config_for_turn(&openrouter_cfg, 1, true).api_effort,
+            "low"
+        );
+        assert_eq!(
+            effective_config_for_turn(&openrouter_cfg, 3, true).api_effort,
             "high"
         );
     }
@@ -4340,5 +4523,57 @@ mod tests {
         assert_eq!(cards[1]["id"], json!("card_2"));
         assert!(cards[1].get("collapsed").is_none());
         assert_eq!(cards[1]["children"][0]["id"], json!("card_2_title"));
+    }
+
+    #[test]
+    fn multi_screen_policy_allows_new_screens_when_requested_and_keeps_mismatch_check() {
+        assert!(allows_multi_screen_creation(
+            "TikTokの画面を作成して、画面繊維を使って複数のページを作成して。"
+        ));
+        assert!(allows_multi_screen_creation("画面遷移で2画面作って"));
+        assert!(!allows_multi_screen_creation("タイトルの色を赤にして"));
+
+        let new_screen = json!({
+            "screen_name": "Discover",
+            "screen": {
+                "name": "Discover",
+                "view": { "id": "discover_root", "kind": "vstack" }
+            }
+        });
+        assert!(
+            validate_screen_scoped_tool_call_with_policy("Game", "replace_screen", &new_screen, false)
+                .is_err()
+        );
+        assert!(
+            validate_screen_scoped_tool_call_with_policy("Game", "replace_screen", &new_screen, true)
+                .is_ok()
+        );
+
+        let mismatched = json!({
+            "screen_name": "Game",
+            "screen": {
+                "name": "Discover",
+                "view": { "id": "discover_root", "kind": "vstack" }
+            }
+        });
+        assert!(
+            validate_screen_scoped_tool_call_with_policy("Game", "replace_screen", &mismatched, true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn tool_argument_parse_error_reports_truncation_instead_of_empty_args() {
+        let truncated = json!({
+            "__refinel_parse_error": "EOF while parsing a string",
+            "__refinel_truncated": true,
+            "__refinel_raw_bytes": 16000
+        });
+        let msg = format_tool_argument_parse_error(&truncated, 0).expect("must report error");
+        assert!(msg.contains("途中で切れました"));
+        assert!(msg.contains("1画面ずつ"));
+
+        let normal = json!({ "edits": [] });
+        assert!(format_tool_argument_parse_error(&normal, 0).is_none());
     }
 }

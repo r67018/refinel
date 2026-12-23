@@ -975,6 +975,11 @@ fn screen_reference() -> Value {
             "naming": "Use lowercase English kebab-case IDs (prefer standard IDs so Studio localizes them automatically).",
             "standard_ids": standard_node_state_ids()
         },
+        "navigation": {
+            "navigate": { "kind": "navigate", "screen": "TargetScreen", "args": ["optional_arg_expr"] },
+            "replace": { "kind": "replace", "screen": "TargetScreen", "args": ["optional_arg_expr"] },
+            "back": { "kind": "back" }
+        },
         "notes": [
             "App-level shared states can be declared with upsert_state (shared: true) and are readable/writable from every screen.",
             "Node IDs are unique per screen; pass screen or 'ScreenName::node_id' when editing nodes across multiple screens.",
