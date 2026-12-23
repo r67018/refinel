@@ -687,10 +687,12 @@ impl StudioView {
             return Ok(None);
         }
         let collides = match category {
-            TokenCategory::Color => tokens
-                .colors
-                .iter()
-                .any(|t| t.name != old_name && t.name.eq_ignore_ascii_case(&candidate)),
+            TokenCategory::Color => tokens.colors.iter().any(|t| {
+                t.name != old_name
+                    && (t.name.eq_ignore_ascii_case(&candidate)
+                        || inspector::token_display_name(category, &t.name)
+                            .eq_ignore_ascii_case(&candidate))
+            }),
             TokenCategory::Space => tokens.spaces.iter().any(|t| {
                 t.name != old_name
                     && (t.name.eq_ignore_ascii_case(&candidate)

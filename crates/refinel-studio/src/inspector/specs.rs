@@ -1021,7 +1021,10 @@ pub fn token_display_name(category: TokenCategory, raw: &str) -> String {
             "full" => Some("pill"),
             _ => None,
         },
-        TokenCategory::Color => None,
+        TokenCategory::Color => match trimmed.to_ascii_lowercase().as_str() {
+            "bg" => Some("background"),
+            _ => None,
+        },
     };
     mapped.unwrap_or(trimmed).to_string()
 }
@@ -1060,20 +1063,17 @@ pub fn sanitize_token_name_input(raw: &str) -> Option<String> {
 
 pub fn next_new_color_token(tokens: &TokensSnapshot) -> (String, String, String) {
     let exists = |candidate: &str| {
-        tokens
-            .colors
-            .iter()
-            .any(|c| c.name.eq_ignore_ascii_case(candidate))
+        tokens.colors.iter().any(|c| {
+            c.name.eq_ignore_ascii_case(candidate)
+                || token_display_name(TokenCategory::Color, &c.name)
+                    .eq_ignore_ascii_case(candidate)
+        })
     };
-    const PRESETS: [(&str, &str, &str); 8] = [
-        ("accent", "#2563EB", "#60A5FA"),
-        ("secondary", "#64748B", "#94A3B8"),
+    const PRESETS: [(&str, &str, &str); 4] = [
+        ("background", "#F8FAFC", "#0F172A"),
         ("surface", "#FFFFFF", "#1E293B"),
-        ("muted", "#6B7280", "#9CA3AF"),
-        ("border", "#E2E8F0", "#334155"),
-        ("success", "#16A34A", "#4ADE80"),
-        ("warning", "#D97706", "#FBBF24"),
-        ("danger", "#DC2626", "#F87171"),
+        ("text", "#0F172A", "#F8FAFC"),
+        ("primary", "#2563EB", "#60A5FA"),
     ];
     for (name, light, dark) in PRESETS {
         if !exists(name) {
