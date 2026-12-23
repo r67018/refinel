@@ -1105,6 +1105,15 @@ pub enum StmtSpec {
     Animate {
         node_id: String,
     },
+    Navigate {
+        screen: String,
+        args: Vec<ExprSpec>,
+    },
+    Replace {
+        screen: String,
+        args: Vec<ExprSpec>,
+    },
+    Back,
     If {
         cond: ExprSpec,
         then_branch: Box<StmtSpec>,
@@ -1137,6 +1146,15 @@ impl StmtSpec {
             Stmt::Animate { node_id, .. } => StmtSpec::Animate {
                 node_id: node_id.clone(),
             },
+            Stmt::Navigate { screen, args, .. } => StmtSpec::Navigate {
+                screen: screen.clone(),
+                args: args.iter().map(ExprSpec::from_ast).collect(),
+            },
+            Stmt::Replace { screen, args, .. } => StmtSpec::Replace {
+                screen: screen.clone(),
+                args: args.iter().map(ExprSpec::from_ast).collect(),
+            },
+            Stmt::Back { .. } => StmtSpec::Back,
             Stmt::If {
                 cond,
                 then_branch,
@@ -1203,6 +1221,35 @@ impl StmtSpec {
                 let mut map = Map::new();
                 map.insert("kind".to_string(), Value::String("animate".to_string()));
                 map.insert("node".to_string(), Value::String(node_id.clone()));
+                Value::Object(map)
+            }
+            StmtSpec::Navigate { screen, args } => {
+                let mut map = Map::new();
+                map.insert("kind".to_string(), Value::String("navigate".to_string()));
+                map.insert("screen".to_string(), Value::String(screen.clone()));
+                if !args.is_empty() {
+                    map.insert(
+                        "args".to_string(),
+                        Value::Array(args.iter().map(ExprSpec::to_json_value).collect()),
+                    );
+                }
+                Value::Object(map)
+            }
+            StmtSpec::Replace { screen, args } => {
+                let mut map = Map::new();
+                map.insert("kind".to_string(), Value::String("replace".to_string()));
+                map.insert("screen".to_string(), Value::String(screen.clone()));
+                if !args.is_empty() {
+                    map.insert(
+                        "args".to_string(),
+                        Value::Array(args.iter().map(ExprSpec::to_json_value).collect()),
+                    );
+                }
+                Value::Object(map)
+            }
+            StmtSpec::Back => {
+                let mut map = Map::new();
+                map.insert("kind".to_string(), Value::String("back".to_string()));
                 Value::Object(map)
             }
             StmtSpec::If {
@@ -1312,6 +1359,34 @@ impl StmtSpec {
                     return Ok(StmtSpec::Animate {
                         node_id: node_id.to_string(),
                     });
+                }
+                "navigate" | "replace" => {
+                    let screen = map
+                        .get("screen")
+                        .or_else(|| map.get("target"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("'{kind}' statement requires string 'screen'"))?
+                        .to_string();
+                    let args = match map.get("args") {
+                        Some(Value::Array(items)) => items
+                            .iter()
+                            .map(ExprSpec::from_json_value)
+                            .collect::<Result<Vec<_>, _>>()?,
+                        Some(Value::Null) | None => Vec::new(),
+                        Some(_) => {
+                            return Err(format!(
+                                "'{kind}' statement 'args' must be an array of expressions"
+                            ));
+                        }
+                    };
+                    return Ok(if kind == "navigate" {
+                        StmtSpec::Navigate { screen, args }
+                    } else {
+                        StmtSpec::Replace { screen, args }
+                    });
+                }
+                "back" => {
+                    return Ok(StmtSpec::Back);
                 }
                 "if" => {
                     let cond = ExprSpec::from_json_value(
@@ -1923,6 +1998,8 @@ impl TickSpec {
 pub struct ScreenSpec {
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ParamSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<StateSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<FnSpec>,
@@ -1937,6 +2014,14 @@ impl ScreenSpec {
     pub fn from_ast(screen: &Screen) -> Self {
         ScreenSpec {
             name: screen.name.clone(),
+            params: screen
+                .params
+                .iter()
+                .map(|p| ParamSpec {
+                    name: p.name.clone(),
+                    ty: Some(TypeSpec::from_ast(&p.ty)),
+                })
+                .collect(),
             states: screen.states.iter().map(StateSpec::from_ast).collect(),
             functions: screen.functions.iter().map(FnSpec::from_ast).collect(),
             actions: screen.actions.iter().map(ActionSpec::from_ast).collect(),
@@ -2088,6 +2173,8 @@ pub struct DocumentSpec {
     pub enums: Vec<EnumSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<FnSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<StateSpec>,
     pub screens: Vec<ScreenSpec>,
 }
 
@@ -2114,6 +2201,7 @@ impl DocumentSpec {
                 .map(EnumSpec::from_ast)
                 .collect(),
             functions: app.functions.iter().map(FnSpec::from_ast).collect(),
+            states: app.states.iter().map(StateSpec::from_ast).collect(),
             screens: app.screens.iter().map(ScreenSpec::from_ast).collect(),
         }
     }

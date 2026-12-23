@@ -12,7 +12,8 @@ use refinel_core::{
     CapabilityCallRecord, CapabilityHost, CompileError, CompilerRegistry, MockCapabilityHost,
     ParseError, RenderDiff, ResolvedApp, RewriteError, RewriteOp, Runtime, RuntimeError,
     RuntimeSnapshot, RuntimeValue, TargetId, TokensSnapshot, VerifyReport,
-    apply_rewrite_to_project_scoped, apply_rewrite_with_app, build_component_preview_app,
+    apply_rewrite_to_project_in_screen, apply_rewrite_to_project_scoped, apply_rewrite_with_app,
+    build_component_preview_app,
     default_component_file_path, http_invalid_url_result, http_ok_result,
     http_request_failed_result, normalize_import_path, remove_component_source, resolve_app,
     resolve_app_from_path, upsert_component_source,
@@ -110,7 +111,13 @@ pub struct DocumentResponse {
 pub struct StateResponse {
     pub app_name: String,
     pub screen: String,
+    #[serde(default)]
+    pub screens: Vec<String>,
+    #[serde(default)]
+    pub can_go_back: bool,
     pub state: BTreeMap<String, RuntimeValue>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared_state: BTreeMap<String, RuntimeValue>,
     pub revision: u64,
     pub mock_mode: bool,
     pub connected_clients: usize,
@@ -1219,7 +1226,10 @@ impl DevSession {
         StateResponse {
             app_name: doc.runtime.app().name.clone(),
             screen: doc.runtime.active_screen().to_string(),
+            screens: doc.runtime.screens(),
+            can_go_back: doc.runtime.can_go_back(),
             state: doc.runtime.state().clone(),
+            shared_state: doc.runtime.shared_state().clone(),
             revision: doc.runtime.revision(),
             mock_mode: self.is_mock_mode(),
             connected_clients: self.connected_clients(),
@@ -1278,6 +1288,7 @@ impl DevSession {
         }
         let mut new_source = doc.source.clone();
         let mut working_files = doc.component_files.clone();
+        let active_screen = doc.runtime.active_screen().to_string();
         for op in &ops {
             let resolved = resolve_project_state(
                 &new_source,
@@ -1285,13 +1296,23 @@ impl DevSession {
                 &working_files,
             )
             .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
-            let result = apply_rewrite_to_project_scoped(
-                &resolved,
-                &new_source,
-                &working_files,
-                component_scope,
-                op,
-            )?;
+            let result = if component_scope.is_some() {
+                apply_rewrite_to_project_scoped(
+                    &resolved,
+                    &new_source,
+                    &working_files,
+                    component_scope,
+                    op,
+                )?
+            } else {
+                apply_rewrite_to_project_in_screen(
+                    &resolved,
+                    &new_source,
+                    &working_files,
+                    op,
+                    Some(&active_screen),
+                )?
+            };
             new_source = result.main_source;
             working_files = result.component_files;
         }
@@ -1835,6 +1856,44 @@ impl DevSession {
         Ok(diff)
     }
 
+    pub async fn select_screen(&self, screen: &str) -> Result<RenderDiff, SessionError> {
+        let mut doc = self.doc.lock().await;
+        let diff = doc.runtime.select_screen(screen)?;
+        self.refresh_cached_view(&doc.runtime);
+        if diff.screen.is_some() {
+            self.select_node(None, None, None);
+        }
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let _ = self.tx.send(ServerMessage::Diff {
+            diff: diff.clone(),
+            source: None,
+            can_undo,
+            can_redo,
+        });
+        Ok(diff)
+    }
+
+    pub async fn navigate_back(&self) -> Result<Option<RenderDiff>, SessionError> {
+        let mut doc = self.doc.lock().await;
+        let Some(diff) = doc.runtime.navigate_back()? else {
+            return Ok(None);
+        };
+        self.refresh_cached_view(&doc.runtime);
+        if diff.screen.is_some() {
+            self.select_node(None, None, None);
+        }
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let _ = self.tx.send(ServerMessage::Diff {
+            diff: diff.clone(),
+            source: None,
+            can_undo,
+            can_redo,
+        });
+        Ok(Some(diff))
+    }
+
     pub async fn invoke_action(
         &self,
         action: &str,
@@ -1844,6 +1903,9 @@ impl DevSession {
         let host = SessionCapabilityHost { session: self };
         let diff = doc.runtime.dispatch_action(action, &args, &host).await?;
         self.refresh_cached_view(&doc.runtime);
+        if diff.screen.is_some() {
+            self.select_node(None, None, None);
+        }
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
         let _ = self.tx.send(ServerMessage::Diff {
@@ -1883,6 +1945,9 @@ impl DevSession {
             return Ok(None);
         };
         self.refresh_cached_view(&doc.runtime);
+        if diff.screen.is_some() {
+            self.select_node(None, None, None);
+        }
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
         let _ = self.tx.send(ServerMessage::Diff {

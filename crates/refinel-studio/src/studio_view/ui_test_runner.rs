@@ -19,6 +19,14 @@ impl StudioView {
                     self.backend.send(ClientMessage::SetState { name, value });
                     driver.advance();
                 }
+                TestStep::SelectScreen { screen } => {
+                    self.backend.send(ClientMessage::SelectScreen { screen });
+                    driver.advance();
+                }
+                TestStep::NavigateBack => {
+                    self.backend.send(ClientMessage::NavigateBack);
+                    driver.advance();
+                }
                 TestStep::InvokeAction { name, times } => {
                     for _ in 0..times {
                         self.backend.send(ClientMessage::InvokeAction {
@@ -248,6 +256,8 @@ impl StudioView {
                     motion_animate,
                     motion_keyframes,
                     motion_easing,
+                    screen,
+                    can_go_back,
                 } => {
                     let mut failures = Vec::new();
                     if let Some(expected) = is_option_held
@@ -484,6 +494,29 @@ impl StudioView {
                         if actual_easing.as_deref() != Some(expected.as_str()) {
                             failures.push(format!(
                                 "motion_easing expected Some({expected:?}), got {actual_easing:?}"
+                            ));
+                        }
+                    }
+                    if let Some(ref expected) = screen {
+                        let actual = self
+                            .client
+                            .snapshot
+                            .as_ref()
+                            .map(|s| s.screen.as_str())
+                            .unwrap_or("");
+                        if actual != expected {
+                            failures.push(format!("screen expected '{expected}', got '{actual}'"));
+                        }
+                    }
+                    if let Some(expected) = can_go_back {
+                        let actual = self
+                            .client
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.can_go_back);
+                        if actual != expected {
+                            failures.push(format!(
+                                "can_go_back expected {expected}, got {actual}"
                             ));
                         }
                     }

@@ -1269,7 +1269,7 @@ fn matches_keyword(norm: &str, lower: &str, kw: &str) -> bool {
     }
 }
 
-fn detect_icon_name(norm: &str, lower: &str) -> Option<&'static str> {
+pub(crate) fn detect_icon_name(norm: &str, _lower: &str) -> Option<&'static str> {
     let pairs: &[(&[&str], &str)] = &[
         (&["コピー", "copy"], "copy"),
         (&["プラス", "plus"], "plus"),
@@ -1287,8 +1287,37 @@ fn detect_icon_name(norm: &str, lower: &str) -> Option<&'static str> {
         (&["星", "スター", "お気に入り", "star"], "star"),
         (&["情報", "インフォ", "info"], "info"),
     ];
+    // Prefer the keyword immediately preceding "アイコン" (e.g. "コピーボタンにチェックアイコン" -> "check").
+    if let Some(pos) = norm.find("アイコン") {
+        let prefix = &norm[..pos];
+        let tail_start = prefix
+            .char_indices()
+            .rev()
+            .nth(7)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let near = &prefix[tail_start..];
+        let near_lower = near.to_ascii_lowercase();
+        for (keywords, icon) in pairs {
+            if keywords.iter().any(|k| matches_keyword(near, &near_lower, k)) {
+                return Some(icon);
+            }
+        }
+    }
+    let cleaned_norm = norm
+        .replace("コピーボタン", "")
+        .replace("削除ボタン", "")
+        .replace("編集ボタン", "")
+        .replace("検索ボタン", "")
+        .replace("設定ボタン", "")
+        .replace("更新ボタン", "")
+        .replace("共有ボタン", "");
+    let cleaned_lower = cleaned_norm.to_ascii_lowercase();
     for (keywords, icon) in pairs {
-        if keywords.iter().any(|k| matches_keyword(norm, lower, k)) {
+        if keywords
+            .iter()
+            .any(|k| matches_keyword(&cleaned_norm, &cleaned_lower, k))
+        {
             return Some(icon);
         }
     }
@@ -1367,7 +1396,7 @@ fn detect_font(original: &str, norm: &str, lower: &str) -> Option<(LiteralValue,
     None
 }
 
-fn weight_display_name(weight: &str) -> &str {
+pub(crate) fn weight_display_name(weight: &str) -> &str {
     match weight {
         "ultralight" => "UltraLight",
         "thin" => "Thin",
@@ -1383,17 +1412,20 @@ fn weight_display_name(weight: &str) -> &str {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum WeightIntent {
+pub(crate) enum WeightIntent {
     Exact(&'static str),
     Bolder,
     Lighter,
 }
 
-fn detect_weight(norm: &str, lower: &str) -> Option<WeightIntent> {
+pub(crate) fn detect_weight(norm: &str, lower: &str) -> Option<WeightIntent> {
     if contains_ascii_word(lower, "semibold") || norm.contains("セミボールド") {
         return Some(WeightIntent::Exact("semibold"));
     }
-    if contains_ascii_word(lower, "bold") || norm.contains("ボールド") {
+    if contains_ascii_word(lower, "bold")
+        || norm.contains("ボールド")
+        || norm.contains("太字")
+    {
         return Some(WeightIntent::Exact("bold"));
     }
     if contains_ascii_word(lower, "heavy") || norm.contains("ヘビー") {
@@ -1480,7 +1512,7 @@ fn wrap_display_name(wrap: refinel_core::TextWrap) -> &'static str {
     }
 }
 
-fn step_weight(current: Option<&str>, delta: i32) -> &'static str {
+pub(crate) fn step_weight(current: Option<&str>, delta: i32) -> &'static str {
     const WEIGHTS: &[&str] = &[
         "light", "regular", "medium", "semibold", "bold", "heavy", "black",
     ];
@@ -1635,7 +1667,7 @@ fn current_number_prop(node: &RenderNode, prop: &str) -> Option<f64> {
         })
 }
 
-fn current_keyword_prop(node: &RenderNode, prop: &str) -> Option<String> {
+pub(crate) fn current_keyword_prop(node: &RenderNode, prop: &str) -> Option<String> {
     node.props
         .iter()
         .find(|p| p.name == prop)

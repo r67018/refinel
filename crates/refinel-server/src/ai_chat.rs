@@ -1,16 +1,18 @@
 use crate::ai_config::{AiBackendKind, AiConfig, AvailableModel, SecretUpdate};
 use crate::ai_offline::{
-    AssistantContext, AxisIntent, detect_axis_intent, detect_color, extract_number_near,
+    AssistantContext, AxisIntent, WeightIntent, current_keyword_prop, detect_axis_intent,
+    detect_color, detect_icon_name, detect_weight, extract_number_near,
     find_explicit_node_in_prompt, find_node_by_predicate, is_verify_intent, normalize_prompt,
-    run_deterministic_assistant, run_deterministic_node_assistant, sanitize_reply,
+    run_deterministic_assistant, run_deterministic_node_assistant, sanitize_reply, step_weight,
+    weight_display_name,
 };
 use crate::ai_providers::{
-    AiEditScope, CancelHandle, ConversationItem, PromptContext, ProviderError, ProviderToolCall,
-    ToolResultItem, build_system_prompt, conversation_window, fetch_available_models_with_secrets,
-    is_known_refinel_tool, run_provider_turn, sanitize_conversation_history,
-    trim_conversation_history,
+    AiEditScope, CancelHandle, ConversationItem, PromptContext, ProviderError, ProviderStreamEvent,
+    ProviderToolCall, ToolResultItem, build_system_prompt, conversation_window,
+    fetch_available_models_with_secrets, is_known_refinel_tool, run_provider_turn,
+    run_single_variant_patch_api_turn, sanitize_conversation_history, trim_conversation_history,
 };
-use crate::protocol::SelectionState;
+use crate::protocol::{SelectionState, VariantProposalInput};
 use crate::session::{DEFAULT_DRAG_LOCK_TIMEOUT, DevSession};
 use crate::storage::{
     CHAT_HISTORY_SCHEMA_VERSION, ChatHistoryBackend, ChatHistoryStore, MemorySecretStore,
@@ -94,6 +96,12 @@ impl VerifyLoopGuard {
     fn record_verify_turn(&mut self) {
         self.verify_only_turns += 1;
     }
+}
+
+struct StreamedApplyEditsState {
+    record_id: String,
+    applied_indices: std::collections::HashSet<usize>,
+    had_change: bool,
 }
 
 struct LiveAgentOutcome {
@@ -669,6 +677,13 @@ impl AiChatEngine {
         !is_ai_offline() && cfg.is_active_backend_configured()
     }
 
+    pub fn warmup_connection(&self) {
+        let cfg = self.config();
+        if !is_ai_offline() && cfg.is_active_backend_configured() {
+            crate::ai_providers::spawn_api_connection_warmup(&cfg);
+        }
+    }
+
     fn publish_snapshot(&self) {
         let snap = self
             .state
@@ -809,6 +824,12 @@ impl AiChatEngine {
                     true,
                 );
             }
+            if let Some(msg) = self
+                .try_parallel_two_variants(req_seq, &cfg, trimmed, &cancel)
+                .await
+            {
+                return msg;
+            }
             return self.run_live_ai_agent(req_seq, &cfg, trimmed, &cancel).await;
         }
 
@@ -924,6 +945,32 @@ impl AiChatEngine {
         }
     }
 
+    fn agent_set_tool_detail(
+        &self,
+        target: &AgentTarget,
+        executed: &mut [ToolExecutionRecord],
+        call_id: &str,
+        detail: String,
+    ) {
+        if let Some(rec) = executed.iter_mut().find(|r| r.id == call_id) {
+            rec.detail = detail.clone();
+        }
+        match target {
+            AgentTarget::Screen => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = st.active_tools.iter_mut().find(|r| r.id == call_id) {
+                    rec.detail = detail;
+                }
+            }
+            AgentTarget::Node { .. } => {
+                let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = st.active_tools.iter_mut().find(|r| r.id == call_id) {
+                    rec.detail = detail;
+                }
+            }
+        }
+    }
+
     fn agent_set_tool_status(
         &self,
         target: &AgentTarget,
@@ -946,7 +993,7 @@ impl AiChatEngine {
         cancel: &CancelHandle,
     ) -> LiveAgentOutcome {
         let scope = target.scope();
-        let inline_context = build_inline_context(&self.session, &scope).await;
+        let inline_context = build_inline_context(&self.session, &scope, Some(user_prompt)).await;
         let context_header = match target {
             AgentTarget::Screen => "[現在の画面情報]",
             AgentTarget::Node { .. } => "[対象要素の情報]",
@@ -983,6 +1030,9 @@ impl AiChatEngine {
             AgentTarget::Screen => Some(self.session.active_screen_name().await),
             AgentTarget::Node { .. } => None,
         };
+        let allow_new_screens = matches!(target, AgentTarget::Screen)
+            && (allows_multi_screen_creation(user_prompt)
+                || self.session.get_document().await.document.screens.len() > 1);
         let system_prompt = build_system_prompt(
             &PromptContext {
                 scope: &scope,
@@ -1034,10 +1084,14 @@ impl AiChatEngine {
 
             let turn_cfg = effective_config_for_turn(cfg, turn, had_tool_error);
             let provider_conversation = conversation_window(&conversation, MAX_CONVERSATION_ITEMS);
-            let (tool_tx, mut tool_rx) =
-                tokio::sync::mpsc::unbounded_channel::<ProviderToolCall>();
+            let (stream_tx, mut stream_rx) =
+                tokio::sync::mpsc::unbounded_channel::<ProviderStreamEvent>();
             let mut streamed_results: std::collections::HashMap<String, ToolResultItem> =
                 std::collections::HashMap::new();
+            let mut streamed_apply_edits: std::collections::HashMap<
+                String,
+                StreamedApplyEditsState,
+            > = std::collections::HashMap::new();
             let mut turn_had_edit_attempt = false;
             let mut turn_had_verify = false;
 
@@ -1050,39 +1104,91 @@ impl AiChatEngine {
                 cli_session_id.as_deref(),
                 cancel,
                 &mut on_delta,
-                Some(tool_tx),
+                Some(stream_tx),
             );
             let stream_exec_fut = async {
-                while let Some(call) = tool_rx.recv().await {
+                while let Some(ev) = stream_rx.recv().await {
                     if cancel.is_cancelled() {
                         was_cancelled = true;
                         break;
                     }
-                    if streamed_results.contains_key(&call.id) {
-                        continue;
-                    }
-                    if let Some(res) = self
-                        .execute_agent_tool_call(
-                            target,
-                            &call,
-                            undo_group_id,
-                            cancel,
-                            &mut verify_guard,
-                            &mut executed_tools,
-                            &mut applied_edit,
-                            &mut proposed_variants,
-                            &mut turn_limit,
-                            &mut turn_had_edit_attempt,
-                            &mut turn_had_verify,
-                            &mut had_tool_error,
-                            &mut was_cancelled,
-                        )
-                        .await
-                    {
-                        streamed_results.insert(call.id.clone(), res);
-                    }
-                    if was_cancelled {
-                        break;
+                    match ev {
+                        ProviderStreamEvent::ApplyEditElement {
+                            call_id,
+                            edit_index,
+                            edit,
+                        } => {
+                            if !matches!(target, AgentTarget::Screen) {
+                                continue;
+                            }
+                            self.execute_streamed_apply_edit_element(
+                                target,
+                                allow_new_screens,
+                                &call_id,
+                                edit_index,
+                                edit,
+                                undo_group_id,
+                                cancel,
+                                &mut streamed_apply_edits,
+                                &mut verify_guard,
+                                &mut executed_tools,
+                                &mut applied_edit,
+                                &mut turn_had_edit_attempt,
+                                &mut was_cancelled,
+                            )
+                            .await;
+                            if was_cancelled {
+                                break;
+                            }
+                        }
+                        ProviderStreamEvent::ToolCallReady(call) => {
+                            if streamed_results.contains_key(&call.id) {
+                                continue;
+                            }
+                            let res = if call.name == "apply_edits"
+                                && let Some(partial) = streamed_apply_edits.remove(&call.id)
+                            {
+                                self.finalize_streamed_apply_edits(
+                                    target,
+                                    allow_new_screens,
+                                    &call,
+                                    partial,
+                                    undo_group_id,
+                                    cancel,
+                                    &mut verify_guard,
+                                    &mut executed_tools,
+                                    &mut applied_edit,
+                                    &mut turn_limit,
+                                    &mut had_tool_error,
+                                    &mut was_cancelled,
+                                )
+                                .await
+                            } else {
+                                self.execute_agent_tool_call(
+                                    target,
+                                    allow_new_screens,
+                                    &call,
+                                    undo_group_id,
+                                    cancel,
+                                    &mut verify_guard,
+                                    &mut executed_tools,
+                                    &mut applied_edit,
+                                    &mut proposed_variants,
+                                    &mut turn_limit,
+                                    &mut turn_had_edit_attempt,
+                                    &mut turn_had_verify,
+                                    &mut had_tool_error,
+                                    &mut was_cancelled,
+                                )
+                                .await
+                            };
+                            if let Some(res) = res {
+                                streamed_results.insert(call.id.clone(), res);
+                            }
+                            if was_cancelled {
+                                break;
+                            }
+                        }
                     }
                 }
             };
@@ -1173,9 +1279,28 @@ impl AiChatEngine {
                     was_cancelled = true;
                     break;
                 }
-                if let Some(res) = self
-                    .execute_agent_tool_call(
+                let res = if call.name == "apply_edits"
+                    && let Some(partial) = streamed_apply_edits.remove(&call.id)
+                {
+                    self.finalize_streamed_apply_edits(
                         target,
+                        allow_new_screens,
+                        call,
+                        partial,
+                        undo_group_id,
+                        cancel,
+                        &mut verify_guard,
+                        &mut executed_tools,
+                        &mut applied_edit,
+                        &mut turn_limit,
+                        &mut had_tool_error,
+                        &mut was_cancelled,
+                    )
+                    .await
+                } else {
+                    self.execute_agent_tool_call(
+                        target,
+                        allow_new_screens,
                         call,
                         undo_group_id,
                         cancel,
@@ -1190,7 +1315,8 @@ impl AiChatEngine {
                         &mut was_cancelled,
                     )
                     .await
-                {
+                };
+                if let Some(res) = res {
                     tool_results.push(res);
                 }
                 if was_cancelled {
@@ -1211,7 +1337,11 @@ impl AiChatEngine {
                 !tool_results.is_empty() && tool_results.iter().all(|r| !r.is_error);
             conversation.push(ConversationItem::ToolResults(tool_results));
 
-            if turn_is_pure_edit && all_succeeded && (applied_edit || proposed_variants) {
+            let can_finish_immediately = turn_is_pure_edit
+                && all_succeeded
+                && (applied_edit || proposed_variants)
+                && !(allow_new_screens && is_explicit_continuation_text(&turn_text));
+            if can_finish_immediately {
                 match target {
                     AgentTarget::Screen => {
                         let immediate_reply = if !turn_text.is_empty() {
@@ -1277,9 +1407,320 @@ impl AiChatEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn execute_streamed_apply_edit_element(
+        &self,
+        target: &AgentTarget,
+        allow_new_screens: bool,
+        call_id: &str,
+        edit_index: usize,
+        edit: Value,
+        undo_group_id: Option<u64>,
+        cancel: &CancelHandle,
+        streamed_apply_edits: &mut std::collections::HashMap<String, StreamedApplyEditsState>,
+        verify_guard: &mut VerifyLoopGuard,
+        executed_tools: &mut Vec<ToolExecutionRecord>,
+        applied_edit: &mut bool,
+        turn_had_edit_attempt: &mut bool,
+        was_cancelled: &mut bool,
+    ) {
+        *turn_had_edit_attempt = true;
+        if !streamed_apply_edits.contains_key(call_id) {
+            let rec = ToolExecutionRecord {
+                id: call_id.to_string(),
+                name: "apply_edits".to_string(),
+                detail: "一括編集 · 適用中".to_string(),
+                status: ToolRunStatus::Running,
+            };
+            executed_tools.push(rec.clone());
+            self.agent_push_active_tool(target, rec);
+            self.agent_publish(target);
+            streamed_apply_edits.insert(
+                call_id.to_string(),
+                StreamedApplyEditsState {
+                    record_id: call_id.to_string(),
+                    applied_indices: std::collections::HashSet::new(),
+                    had_change: false,
+                },
+            );
+        }
+
+        if allow_new_screens
+            && (edit.get("op").and_then(Value::as_str) == Some("replace_screen")
+                || edit.get("tool").and_then(Value::as_str) == Some("replace_screen"))
+        {
+            // Defer cross-referencing screens in multi-screen batches so they verify atomically together.
+            return;
+        }
+        let single_args = json!({ "edits": [edit] });
+        let current_screen = self.session.active_screen_name().await;
+        if validate_screen_scoped_tool_call_with_policy(
+            &current_screen,
+            "apply_edits",
+            &single_args,
+            allow_new_screens,
+        )
+        .is_err()
+        {
+            return;
+        }
+
+        let unlocked = tokio::select! {
+            biased;
+            _ = cancel.wait_cancelled() => {
+                *was_cancelled = true;
+                false
+            }
+            ok = self.session.wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT) => ok,
+        };
+        if *was_cancelled || !unlocked {
+            return;
+        }
+
+        if let Ok(val) = self
+            .session
+            .call_tool_direct_in_undo_group("apply_edits", single_args, undo_group_id)
+            .await
+            && let Some(state) = streamed_apply_edits.get_mut(call_id)
+        {
+            state.applied_indices.insert(edit_index);
+            if tool_result_changed(&val) {
+                state.had_change = true;
+                *applied_edit = true;
+                verify_guard.record_successful_edit();
+            }
+            let record_id = state.record_id.clone();
+            let count = state.applied_indices.len();
+            self.agent_set_tool_detail(
+                target,
+                executed_tools,
+                &record_id,
+                format!("{count}件適用中 · 一括編集"),
+            );
+            self.agent_publish(target);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_streamed_apply_edits(
+        &self,
+        target: &AgentTarget,
+        allow_new_screens: bool,
+        call: &ProviderToolCall,
+        state: StreamedApplyEditsState,
+        undo_group_id: Option<u64>,
+        cancel: &CancelHandle,
+        verify_guard: &mut VerifyLoopGuard,
+        executed_tools: &mut [ToolExecutionRecord],
+        applied_edit: &mut bool,
+        turn_limit: &mut usize,
+        had_tool_error: &mut bool,
+        was_cancelled: &mut bool,
+    ) -> Option<ToolResultItem> {
+        if let Some(parse_err_json) =
+            format_tool_argument_parse_error(&call.arguments, state.applied_indices.len())
+        {
+            *had_tool_error = true;
+            *turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
+            self.agent_set_tool_status(
+                target,
+                executed_tools,
+                &state.record_id,
+                ToolRunStatus::Error,
+            );
+            self.agent_publish(target);
+            return Some(ToolResultItem {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output_json: parse_err_json,
+                is_error: true,
+            });
+        }
+        let final_detail = format_tool_detail(&call.name, &call.arguments);
+        self.agent_set_tool_detail(target, executed_tools, &state.record_id, final_detail);
+
+        let Some(edits) = call.arguments.get("edits").and_then(Value::as_array) else {
+            *had_tool_error = true;
+            *turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
+            self.agent_set_tool_status(
+                target,
+                executed_tools,
+                &state.record_id,
+                ToolRunStatus::Error,
+            );
+            self.agent_publish(target);
+            return Some(ToolResultItem {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output_json: json!({
+                    "error": "apply_edits requires an 'edits' array",
+                    "hint": REPAIR_SCREEN_GUIDANCE
+                })
+                .to_string(),
+                is_error: true,
+            });
+        };
+
+        let mut remaining_indices = Vec::new();
+        let mut remaining_edits = Vec::new();
+        for (idx, edit) in edits.iter().enumerate() {
+            if !state.applied_indices.contains(&idx) {
+                remaining_indices.push(idx);
+                remaining_edits.push(edit.clone());
+            }
+        }
+
+        if remaining_edits.is_empty() && !edits.is_empty() {
+            if state.had_change {
+                *applied_edit = true;
+                verify_guard.record_successful_edit();
+            }
+            self.agent_set_tool_status(
+                target,
+                executed_tools,
+                &state.record_id,
+                ToolRunStatus::Success,
+            );
+            self.agent_publish(target);
+            return Some(ToolResultItem {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output_json: json!({
+                    "ok": true,
+                    "changed": state.had_change,
+                    "applied": edits.len(),
+                })
+                .to_string(),
+                is_error: false,
+            });
+        }
+
+        let remaining_args = json!({ "edits": remaining_edits });
+        let current_screen = self.session.active_screen_name().await;
+        if let Err(scope_err) = validate_screen_scoped_tool_call_with_policy(
+            &current_screen,
+            "apply_edits",
+            &remaining_args,
+            allow_new_screens,
+        ) {
+            *had_tool_error = true;
+            *turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
+            self.agent_set_tool_status(
+                target,
+                executed_tools,
+                &state.record_id,
+                ToolRunStatus::Error,
+            );
+            self.agent_publish(target);
+            return Some(ToolResultItem {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output_json: json!({
+                    "error": scope_err,
+                    "hint": REPAIR_SCREEN_GUIDANCE
+                })
+                .to_string(),
+                is_error: true,
+            });
+        }
+
+        let unlocked = tokio::select! {
+            biased;
+            _ = cancel.wait_cancelled() => {
+                *was_cancelled = true;
+                false
+            }
+            ok = self.session.wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT) => ok,
+        };
+        if *was_cancelled {
+            return None;
+        }
+        if !unlocked {
+            *had_tool_error = true;
+            *turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
+            self.agent_set_tool_status(
+                target,
+                executed_tools,
+                &state.record_id,
+                ToolRunStatus::Error,
+            );
+            self.agent_publish(target);
+            return Some(ToolResultItem {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output_json: json!({
+                    "error": "ドラッグ操作中のため編集を待機できませんでした",
+                    "hint": REPAIR_SCREEN_GUIDANCE
+                })
+                .to_string(),
+                is_error: true,
+            });
+        }
+
+        match self
+            .session
+            .call_tool_direct_in_undo_group("apply_edits", remaining_args, undo_group_id)
+            .await
+        {
+            Ok(val) => {
+                if state.had_change || tool_result_changed(&val) {
+                    *applied_edit = true;
+                    verify_guard.record_successful_edit();
+                }
+                self.agent_set_tool_status(
+                    target,
+                    executed_tools,
+                    &state.record_id,
+                    ToolRunStatus::Success,
+                );
+                self.agent_publish(target);
+                let output_json = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
+                Some(ToolResultItem {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    output_json,
+                    is_error: false,
+                })
+            }
+            Err(err_msg) => {
+                *had_tool_error = true;
+                *turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
+                self.agent_set_tool_status(
+                    target,
+                    executed_tools,
+                    &state.record_id,
+                    ToolRunStatus::Error,
+                );
+                self.agent_publish(target);
+                let output_json = if !state.applied_indices.is_empty() {
+                    json!({
+                        "error": err_msg,
+                        "applied_count": state.applied_indices.len(),
+                        "failed_indices": remaining_indices,
+                        "hint": "すでに適用済みの変更は画面に残っています。失敗した部分だけを update_node や apply_edits で修正してください。"
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "error": err_msg,
+                        "hint": REPAIR_SCREEN_GUIDANCE
+                    })
+                    .to_string()
+                };
+                Some(ToolResultItem {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    output_json,
+                    is_error: true,
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn execute_agent_tool_call(
         &self,
         target: &AgentTarget,
+        allow_new_screens: bool,
         call: &ProviderToolCall,
         undo_group_id: Option<u64>,
         cancel: &CancelHandle,
@@ -1293,6 +1734,25 @@ impl AiChatEngine {
         had_tool_error: &mut bool,
         was_cancelled: &mut bool,
     ) -> Option<ToolResultItem> {
+        if let Some(parse_err_json) = format_tool_argument_parse_error(&call.arguments, 0) {
+            *had_tool_error = true;
+            *turn_limit = MAX_AGENT_TURNS + MAX_EDIT_REPAIR_TURNS;
+            let rec = ToolExecutionRecord {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                detail: format_tool_detail(&call.name, &call.arguments),
+                status: ToolRunStatus::Error,
+            };
+            executed_tools.push(rec.clone());
+            self.agent_push_active_tool(target, rec);
+            self.agent_publish(target);
+            return Some(ToolResultItem {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output_json: parse_err_json,
+                is_error: true,
+            });
+        }
         let is_edit_attempt = match target {
             AgentTarget::Screen => is_mutating_tool(&call.name) || call.name == "propose_variants",
             AgentTarget::Node { .. } => call.name == "update_node",
@@ -1366,9 +1826,12 @@ impl AiChatEngine {
             && matches!(call.name.as_str(), "replace_screen" | "apply_edits")
         {
             let current_screen = self.session.active_screen_name().await;
-            if let Err(scope_err) =
-                validate_screen_scoped_tool_call(&current_screen, &call.name, &call.arguments)
-            {
+            if let Err(scope_err) = validate_screen_scoped_tool_call_with_policy(
+                &current_screen,
+                &call.name,
+                &call.arguments,
+                allow_new_screens,
+            ) {
                 *had_tool_error = true;
                 self.agent_set_tool_status(
                     target,
@@ -1505,6 +1968,195 @@ impl AiChatEngine {
                     output_json,
                     is_error: true,
                 })
+            }
+        }
+    }
+
+    /// Generates 2 distinct screen variants concurrently as compact diff-patches against
+    /// the current document on OpenAI-compatible API backends, cutting output tokens and
+    /// variant generation latency dramatically while keeping existing logic/actions intact.
+    /// Returns `None` to fall back seamlessly to the normal agent if anything fails.
+    async fn try_parallel_two_variants(
+        &self,
+        req_seq: u64,
+        cfg: &AiConfig,
+        user_prompt: &str,
+        cancel: &CancelHandle,
+    ) -> Option<ChatMessage> {
+        if cfg.backend != AiBackendKind::OpenAiCompatibleApi
+            || is_parallel_variants_disabled()
+            || !is_explicit_two_variant_request(user_prompt)
+        {
+            return None;
+        }
+
+        let active_screen = self.session.active_screen_name().await;
+        let base_source = self.session.get_source().await.source;
+        let inline_context =
+            build_inline_context(&self.session, &AiEditScope::Screen, Some(user_prompt)).await;
+        let turn_cfg = effective_config_for_turn(cfg, 0, false);
+        let sys_prompt = format!(
+            "Refinel StudioのUI比較案生成AI。現在の画面 {active_screen} に対する差分編集パッチだけで1案を作成し、propose_variant_patch を即座に1回呼び出す。\
+             画面全体を書き直さず、色トークン変更は upsert_token、要素の見た目変更は update_node の props で変更点だけ簡潔に指定する。\
+             title は括弧なしの短い日本語名にする。数値は JSON 数値、トークン参照は \":color/primary\" 形式。既存の機能・アクションは壊さない。余計な説明は不要。"
+        );
+
+        let prompt_a = format!(
+            "{user_prompt}\n\n【生成担当: 案A 1案のみ】\n明るく余白の広いミニマル案を、変更点だけの4〜6件の差分編集で propose_variant_patch に渡してください。配色トークン・余白・角丸・文字サイズを現状から明確に整え、title は短い案名にしてください。\n\n[現在の画面情報]\n{inline_context}"
+        );
+        let prompt_b = format!(
+            "{user_prompt}\n\n【生成担当: 案B 1案のみ】\n鮮やかなアクセントカラーとカード立体感・コントラストを活かしたモダン案を、変更点だけの4〜6件の差分編集で propose_variant_patch に渡してください。案Aと大きく異なる配色・角丸・余白にし、title は短い案名にしてください。\n\n[現在の画面情報]\n{inline_context}"
+        );
+
+        let rec = ToolExecutionRecord {
+            id: "parallel-variants-1".to_string(),
+            name: "propose_variants".to_string(),
+            detail: "比較案 · 2案を並列生成中".to_string(),
+            status: ToolRunStatus::Running,
+        };
+        let mut executed_tools = vec![rec.clone()];
+        self.agent_push_active_tool(&AgentTarget::Screen, rec);
+        self.agent_publish(&AgentTarget::Screen);
+
+        let fut_a = run_single_variant_patch_api_turn(
+            &turn_cfg,
+            self.secret_store.as_ref(),
+            &sys_prompt,
+            &prompt_a,
+            cancel,
+        );
+        let fut_b = run_single_variant_patch_api_turn(
+            &turn_cfg,
+            self.secret_store.as_ref(),
+            &sys_prompt,
+            &prompt_b,
+            cancel,
+        );
+        let (res_a, res_b) = tokio::join!(fut_a, fut_b);
+
+        if cancel.is_cancelled()
+            || matches!(res_a, Err(ProviderError::Cancelled))
+            || matches!(res_b, Err(ProviderError::Cancelled))
+        {
+            return Some(self.push_message_for_request(
+                req_seq,
+                ChatRole::Assistant,
+                "生成を中断しました。".to_string(),
+                None,
+                Vec::new(),
+                true,
+            ));
+        }
+
+        let (Ok(Some(draft_a)), Ok(Some(draft_b))) = (res_a, res_b) else {
+            self.agent_clear_active_tools(&AgentTarget::Screen);
+            return None;
+        };
+
+        let (Ok(sexpr_a), Ok(sexpr_b)) = (
+            crate::mcp::apply_variant_patch_edits(&self.session, &base_source, &draft_a.edits)
+                .await,
+            crate::mcp::apply_variant_patch_edits(&self.session, &base_source, &draft_b.edits)
+                .await,
+        ) else {
+            self.agent_clear_active_tools(&AgentTarget::Screen);
+            return None;
+        };
+
+        // Ensure both variants are genuinely distinct from each other and from the original.
+        if sexpr_a == sexpr_b || sexpr_a == base_source || sexpr_b == base_source {
+            self.agent_clear_active_tools(&AgentTarget::Screen);
+            return None;
+        }
+
+        let title_a = {
+            let clean = sanitize_reply(&draft_a.title);
+            if clean.is_empty() {
+                "ミニマル案".to_string()
+            } else {
+                clean
+            }
+        };
+        let title_b = {
+            let clean = sanitize_reply(&draft_b.title);
+            let base = if clean.is_empty() {
+                "モダン案".to_string()
+            } else {
+                clean
+            };
+            if base == title_a {
+                format!("{base} B")
+            } else {
+                base
+            }
+        };
+
+        let proposals = vec![
+            VariantProposalInput {
+                id: Some("variant_a".to_string()),
+                title: title_a,
+                sexpr: sexpr_a,
+            },
+            VariantProposalInput {
+                id: Some("variant_b".to_string()),
+                title: title_b,
+                sexpr: sexpr_b,
+            },
+        ];
+
+        match self.session.propose_variants(proposals).await {
+            Ok(_) => {
+                self.agent_set_tool_detail(
+                    &AgentTarget::Screen,
+                    &mut executed_tools,
+                    "parallel-variants-1",
+                    "比較案 · 2案".to_string(),
+                );
+                self.agent_set_tool_status(
+                    &AgentTarget::Screen,
+                    &mut executed_tools,
+                    "parallel-variants-1",
+                    ToolRunStatus::Success,
+                );
+                let reply = "比較案を提示しました。".to_string();
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.active_request_seq == req_seq {
+                        st.conversation
+                            .push(ConversationItem::User(user_prompt.to_string()));
+                        st.conversation.push(ConversationItem::Assistant {
+                            text: reply.clone(),
+                            tool_calls: Vec::new(),
+                        });
+                        trim_conversation_history(&mut st.conversation, MAX_CONVERSATION_ITEMS);
+                    }
+                }
+                let summary = summarize_tool_records(&executed_tools);
+                Some(self.push_message_for_request(
+                    req_seq,
+                    ChatRole::Assistant,
+                    reply,
+                    summary,
+                    executed_tools,
+                    true,
+                ))
+            }
+            Err(_) => {
+                self.agent_clear_active_tools(&AgentTarget::Screen);
+                None
+            }
+        }
+    }
+
+    fn agent_clear_active_tools(&self, target: &AgentTarget) {
+        match target {
+            AgentTarget::Screen => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_tools.clear();
+            }
+            AgentTarget::Node { .. } => {
+                let mut st = self.node_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_tools.clear();
             }
         }
     }
@@ -1752,7 +2404,80 @@ impl AiChatEngine {
         let root = &snapshot.tree;
 
         // 1. Explicit stack axis switch (e.g. "ボタンを縦並びにして")
-        if let Some(axis_intent) = detect_axis_intent(&norm, &lower) {
+        let axis_intent = detect_axis_intent(&norm, &lower);
+
+        // 2. Explicit single numeric property edit
+        let mentions_size = norm.contains("サイズ")
+            || norm.contains("文字の大きさ")
+            || norm.contains("フォントサイズ")
+            || lower.contains("size");
+        let mentions_radius = norm.contains("角丸")
+            || norm.contains("丸み")
+            || lower.contains("radius")
+            || lower.contains("corner");
+        let mentions_padding =
+            norm.contains("余白") || norm.contains("パディング") || lower.contains("padding");
+        let mentions_gap =
+            norm.contains("間隔") || norm.contains("ギャップ") || lower.contains("gap");
+        let numeric_prop_count = usize::from(mentions_size)
+            + usize::from(mentions_radius)
+            + usize::from(mentions_padding)
+            + usize::from(mentions_gap);
+        let numbers = extract_all_numbers(&norm);
+        let has_numeric_intent = numeric_prop_count == 1 && numbers.len() == 1;
+
+        // 3. Extended unambiguous single-target intents: color, icon, quoted placeholder/label, weight
+        let quoted_text = extract_single_quoted_text(prompt);
+        let mentions_placeholder =
+            norm.contains("プレースホルダー") || lower.contains("placeholder");
+        let mentions_label_or_text = norm.contains("ラベル")
+            || norm.contains("文言")
+            || norm.contains("テキストを")
+            || norm.contains("文字を")
+            || lower.contains("label");
+        let has_placeholder_intent = mentions_placeholder && quoted_text.is_some();
+        let has_label_intent =
+            !mentions_placeholder && mentions_label_or_text && quoted_text.is_some();
+        // Avoid detecting color/icon/weight words inside a quoted replacement string.
+        let unquoted_norm = strip_quoted_segments(&norm);
+        let unquoted_lower = unquoted_norm.to_ascii_lowercase();
+        let icon_intent = if unquoted_norm.contains("アイコン") || unquoted_lower.contains("icon")
+        {
+            detect_icon_name(&unquoted_norm, &unquoted_lower)
+        } else {
+            None
+        };
+        let color_intent = detect_color(&unquoted_norm, &unquoted_norm, &unquoted_lower);
+        let weight_intent = detect_weight(&unquoted_norm, &unquoted_lower);
+
+        let intent_count = usize::from(axis_intent.is_some())
+            + usize::from(has_numeric_intent)
+            + usize::from(has_placeholder_intent)
+            + usize::from(has_label_intent)
+            + usize::from(icon_intent.is_some())
+            + usize::from(color_intent.is_some())
+            + usize::from(weight_intent.is_some());
+        if intent_count != 1 || numeric_prop_count > 1 {
+            return None;
+        }
+        // If user mentioned a numeric property word without a single clear number, fall back to LLM.
+        if numeric_prop_count == 1 && !has_numeric_intent {
+            return None;
+        }
+        // If user mentioned placeholder/label without a single quoted string, fall back to LLM.
+        if (mentions_placeholder && !has_placeholder_intent)
+            || (mentions_label_or_text && !mentions_placeholder && !has_label_intent)
+        {
+            return None;
+        }
+        // If user mentioned icon without a recognized icon name, fall back to LLM.
+        if (unquoted_norm.contains("アイコン") || unquoted_lower.contains("icon"))
+            && icon_intent.is_none()
+        {
+            return None;
+        }
+
+        if let Some(axis_intent) = axis_intent {
             let target = pick_strict_stack_target(root, selection.as_ref(), &norm, &lower)?;
             let needs_toggle = matches!(
                 (axis_intent, target.kind.as_str()),
@@ -1794,95 +2519,295 @@ impl AiChatEngine {
             return Some((visible, history, vec![rec]));
         }
 
-        // 2. Explicit single numeric property edit on an unambiguous target node
-        let mentions_size = norm.contains("サイズ")
-            || norm.contains("文字の大きさ")
-            || norm.contains("フォントサイズ")
-            || lower.contains("size");
-        let mentions_radius = norm.contains("角丸")
-            || norm.contains("丸み")
-            || lower.contains("radius")
-            || lower.contains("corner");
-        let mentions_padding =
-            norm.contains("余白") || norm.contains("パディング") || lower.contains("padding");
-        let mentions_gap =
-            norm.contains("間隔") || norm.contains("ギャップ") || lower.contains("gap");
+        if has_numeric_intent {
+            let raw_num = numbers[0];
+            let (prop_name, min_v, max_v, prop_label, allowed_kinds): (
+                &str,
+                f64,
+                f64,
+                &str,
+                &[&str],
+            ) = if mentions_size {
+                ("size", 8.0, 128.0, "サイズ", &["text", "text-field", "button"])
+            } else if mentions_radius {
+                (
+                    "radius",
+                    0.0,
+                    64.0,
+                    "角丸",
+                    &["button", "box", "text-field", "vstack", "hstack"],
+                )
+            } else if mentions_padding {
+                (
+                    "padding",
+                    0.0,
+                    96.0,
+                    "余白",
+                    &["vstack", "hstack", "box", "button"],
+                )
+            } else {
+                ("gap", 0.0, 96.0, "間隔", &["vstack", "hstack"])
+            };
 
-        let prop_count = usize::from(mentions_size)
-            + usize::from(mentions_radius)
-            + usize::from(mentions_padding)
-            + usize::from(mentions_gap);
-        if prop_count != 1 {
-            return None;
+            let target = pick_strict_prop_target(
+                root,
+                selection.as_ref(),
+                &norm,
+                &lower,
+                prop_name,
+                allowed_kinds,
+            )?;
+            let clamped = raw_num.clamp(min_v, max_v).round() as i64;
+            let undo_group_id = Some(self.session.next_undo_group_id());
+            let op = RewriteOp::SetNodePropLiteral {
+                node_id: target.id.clone(),
+                prop: prop_name.to_string(),
+                value: LiteralValue::Int(clamped),
+            };
+            let prev_source = self.session.get_source().await.source;
+            self.session
+                .commit_ops_checked_with_group(vec![op], None, undo_group_id)
+                .await
+                .ok()?;
+            let after_source = self.session.get_source().await.source;
+            if prev_source == after_source {
+                let msg = "画面は変更されていません。".to_string();
+                return Some((msg.clone(), msg, Vec::new()));
+            }
+            let rec = ToolExecutionRecord {
+                id: "fast-local-1".to_string(),
+                name: "update_node".to_string(),
+                detail: format!("{} · {}", target.id, prop_name),
+                status: ToolRunStatus::Success,
+            };
+            let visible = format!("{}を {} に変更しました。", prop_label, clamped);
+            let history = format!("{} の{}を {} に変更しました。", target.id, prop_label, clamped);
+            return Some((visible, history, vec![rec]));
         }
-        let numbers = extract_all_numbers(&norm);
-        if numbers.len() != 1 {
-            return None;
-        }
-        let raw_num = numbers[0];
 
-        let (prop_name, min_v, max_v, prop_label, allowed_kinds): (
-            &str,
-            f64,
-            f64,
-            &str,
-            &[&str],
-        ) = if mentions_size {
-            ("size", 8.0, 128.0, "サイズ", &["text", "text-field", "button"])
-        } else if mentions_radius {
-            (
-                "radius",
-                0.0,
-                64.0,
-                "角丸",
-                &["button", "box", "text-field", "vstack", "hstack"],
-            )
-        } else if mentions_padding {
-            (
-                "padding",
-                0.0,
-                96.0,
-                "余白",
-                &["vstack", "hstack", "box", "button"],
-            )
-        } else {
-            ("gap", 0.0, 96.0, "間隔", &["vstack", "hstack"])
-        };
-
-        let target = pick_strict_prop_target(
-            root,
-            selection.as_ref(),
-            &norm,
-            &lower,
-            prop_name,
-            allowed_kinds,
-        )?;
-        let clamped = raw_num.clamp(min_v, max_v).round() as i64;
-        let undo_group_id = Some(self.session.next_undo_group_id());
-        let op = RewriteOp::SetNodePropLiteral {
-            node_id: target.id.clone(),
-            prop: prop_name.to_string(),
-            value: LiteralValue::Int(clamped),
-        };
-        let prev_source = self.session.get_source().await.source;
-        self.session
-            .commit_ops_checked_with_group(vec![op], None, undo_group_id)
-            .await
-            .ok()?;
-        let after_source = self.session.get_source().await.source;
-        if prev_source == after_source {
-            let msg = "画面は変更されていません。".to_string();
-            return Some((msg.clone(), msg, Vec::new()));
+        if let Some(icon) = icon_intent {
+            let target = pick_strict_prop_target(
+                root,
+                selection.as_ref(),
+                &unquoted_norm,
+                &unquoted_lower,
+                "icon",
+                &["button", "text"],
+            )?;
+            let icon_ref = format!(":icon/{icon}");
+            let undo_group_id = Some(self.session.next_undo_group_id());
+            let op = RewriteOp::SetNodePropIcon {
+                node_id: target.id.clone(),
+                prop: "icon".to_string(),
+                icon_ref: icon_ref.clone(),
+            };
+            let prev_source = self.session.get_source().await.source;
+            self.session
+                .commit_ops_checked_with_group(vec![op], None, undo_group_id)
+                .await
+                .ok()?;
+            let after_source = self.session.get_source().await.source;
+            if prev_source == after_source {
+                let msg = "画面は変更されていません。".to_string();
+                return Some((msg.clone(), msg, Vec::new()));
+            }
+            let rec = ToolExecutionRecord {
+                id: "fast-local-1".to_string(),
+                name: "update_node".to_string(),
+                detail: format!("{} · {}", target.id, icon_ref),
+                status: ToolRunStatus::Success,
+            };
+            let visible = "アイコンを設定しました。".to_string();
+            let history = format!("{} に {} アイコンを設定しました。", target.id, icon);
+            return Some((visible, history, vec![rec]));
         }
-        let rec = ToolExecutionRecord {
-            id: "fast-local-1".to_string(),
-            name: "update_node".to_string(),
-            detail: format!("{} · {}", target.id, prop_name),
-            status: ToolRunStatus::Success,
-        };
-        let visible = format!("{}を {} に変更しました。", prop_label, clamped);
-        let history = format!("{} の{}を {} に変更しました。", target.id, prop_label, clamped);
-        Some((visible, history, vec![rec]))
+
+        if let Some((hex, label)) = color_intent {
+            let wants_bg = unquoted_norm.contains("背景")
+                || unquoted_lower.contains("bg")
+                || unquoted_lower.contains("background");
+            let wants_text_color = unquoted_norm.contains("文字色")
+                || unquoted_norm.contains("テキスト色")
+                || unquoted_lower.contains("text color");
+            let allowed: &[&str] = if wants_bg {
+                &["vstack", "hstack", "box", "button", "text-field"]
+            } else if wants_text_color {
+                &["text", "button", "text-field"]
+            } else {
+                &["text", "button", "box", "text-field", "vstack", "hstack"]
+            };
+            let target = pick_strict_prop_target(
+                root,
+                selection.as_ref(),
+                &unquoted_norm,
+                &unquoted_lower,
+                if wants_bg { "bg" } else { "color" },
+                allowed,
+            )?;
+            let prop_name = if wants_bg {
+                "bg"
+            } else if wants_text_color || target.kind == "text" {
+                "color"
+            } else if matches!(target.kind.as_str(), "button" | "box" | "vstack" | "hstack") {
+                "bg"
+            } else {
+                "color"
+            };
+            let undo_group_id = Some(self.session.next_undo_group_id());
+            let op = RewriteOp::SetNodePropLiteral {
+                node_id: target.id.clone(),
+                prop: prop_name.to_string(),
+                value: LiteralValue::Str(hex),
+            };
+            let prev_source = self.session.get_source().await.source;
+            self.session
+                .commit_ops_checked_with_group(vec![op], None, undo_group_id)
+                .await
+                .ok()?;
+            let after_source = self.session.get_source().await.source;
+            if prev_source == after_source {
+                let msg = "画面は変更されていません。".to_string();
+                return Some((msg.clone(), msg, Vec::new()));
+            }
+            let rec = ToolExecutionRecord {
+                id: "fast-local-1".to_string(),
+                name: "update_node".to_string(),
+                detail: format!("{} · {}", target.id, prop_name),
+                status: ToolRunStatus::Success,
+            };
+            let visible = format!("色を{label}に変更しました。");
+            let history = format!("{} の色を{label}に変更しました。", target.id);
+            return Some((visible, history, vec![rec]));
+        }
+
+        if has_placeholder_intent
+            && let Some(new_text) = quoted_text
+        {
+            let target = pick_strict_prop_target(
+                root,
+                selection.as_ref(),
+                &unquoted_norm,
+                &unquoted_lower,
+                "placeholder",
+                &["text-field"],
+            )?;
+            let undo_group_id = Some(self.session.next_undo_group_id());
+            let op = RewriteOp::SetNodePropLiteral {
+                node_id: target.id.clone(),
+                prop: "placeholder".to_string(),
+                value: LiteralValue::Str(new_text.clone()),
+            };
+            let prev_source = self.session.get_source().await.source;
+            self.session
+                .commit_ops_checked_with_group(vec![op], None, undo_group_id)
+                .await
+                .ok()?;
+            let after_source = self.session.get_source().await.source;
+            if prev_source == after_source {
+                let msg = "画面は変更されていません。".to_string();
+                return Some((msg.clone(), msg, Vec::new()));
+            }
+            let rec = ToolExecutionRecord {
+                id: "fast-local-1".to_string(),
+                name: "update_node".to_string(),
+                detail: format!("{} · placeholder", target.id),
+                status: ToolRunStatus::Success,
+            };
+            let visible = format!("プレースホルダーを「{new_text}」に変更しました。");
+            let history = format!(
+                "{} のプレースホルダーを「{new_text}」に変更しました。",
+                target.id
+            );
+            return Some((visible, history, vec![rec]));
+        }
+
+        if has_label_intent
+            && let Some(new_text) = quoted_text
+        {
+            let target = pick_strict_prop_target(
+                root,
+                selection.as_ref(),
+                &unquoted_norm,
+                &unquoted_lower,
+                "label",
+                &["button", "text"],
+            )?;
+            let prop_name = if target.kind == "button" {
+                "label"
+            } else {
+                "value"
+            };
+            let undo_group_id = Some(self.session.next_undo_group_id());
+            let op = RewriteOp::SetNodePropLiteral {
+                node_id: target.id.clone(),
+                prop: prop_name.to_string(),
+                value: LiteralValue::Str(new_text.clone()),
+            };
+            let prev_source = self.session.get_source().await.source;
+            self.session
+                .commit_ops_checked_with_group(vec![op], None, undo_group_id)
+                .await
+                .ok()?;
+            let after_source = self.session.get_source().await.source;
+            if prev_source == after_source {
+                let msg = "画面は変更されていません。".to_string();
+                return Some((msg.clone(), msg, Vec::new()));
+            }
+            let rec = ToolExecutionRecord {
+                id: "fast-local-1".to_string(),
+                name: "update_node".to_string(),
+                detail: format!("{} · {}", target.id, prop_name),
+                status: ToolRunStatus::Success,
+            };
+            let visible = format!("表示文字を「{new_text}」に変更しました。");
+            let history = format!("{} の表示文字を「{new_text}」に変更しました。", target.id);
+            return Some((visible, history, vec![rec]));
+        }
+
+        if let Some(weight_intent) = weight_intent {
+            let target = pick_strict_prop_target(
+                root,
+                selection.as_ref(),
+                &unquoted_norm,
+                &unquoted_lower,
+                "weight",
+                &["text", "text-field", "button"],
+            )?;
+            let current = current_keyword_prop(target, "weight");
+            let next_weight = match weight_intent {
+                WeightIntent::Exact(w) => w,
+                WeightIntent::Bolder => step_weight(current.as_deref(), 1),
+                WeightIntent::Lighter => step_weight(current.as_deref(), -1),
+            };
+            let undo_group_id = Some(self.session.next_undo_group_id());
+            let op = RewriteOp::SetNodePropLiteral {
+                node_id: target.id.clone(),
+                prop: "weight".to_string(),
+                value: LiteralValue::Keyword(next_weight.to_string()),
+            };
+            let prev_source = self.session.get_source().await.source;
+            self.session
+                .commit_ops_checked_with_group(vec![op], None, undo_group_id)
+                .await
+                .ok()?;
+            let after_source = self.session.get_source().await.source;
+            if prev_source == after_source {
+                let msg = "画面は変更されていません。".to_string();
+                return Some((msg.clone(), msg, Vec::new()));
+            }
+            let rec = ToolExecutionRecord {
+                id: "fast-local-1".to_string(),
+                name: "update_node".to_string(),
+                detail: format!("{} · weight", target.id),
+                status: ToolRunStatus::Success,
+            };
+            let display = weight_display_name(next_weight);
+            let visible = format!("文字の太さを {display} に変更しました。");
+            let history = format!("{} の太さを {display} に変更しました。", target.id);
+            return Some((visible, history, vec![rec]));
+        }
+
+        None
     }
 
     /// Strict zero-latency fast path for unambiguous component-scoped property edits.
@@ -2006,23 +2931,53 @@ impl AiChatEngine {
 
 /// Uses fast low-effort reasoning on first-turn edits while escalating back to the
 /// user's configured effort on repair turns after any error.
+/// Disables hidden reasoning tokens on the first OpenRouter turn, uses fast `low` effort
+/// on early repair turns (1-2) to avoid slow `high`-effort thinking loops, and escalates to
+/// the user's configured effort only on persistent failures (turn >= 3).
 fn effective_config_for_turn(cfg: &AiConfig, turn: usize, had_tool_error: bool) -> AiConfig {
     let mut next = cfg.clone();
-    if turn > 0 || had_tool_error {
+    if turn >= 3 && had_tool_error {
         return next;
     }
 
-    let downgrade_to_low = |effort: &mut String| {
-        let trimmed = effort.trim().to_ascii_lowercase();
-        if matches!(trimmed.as_str(), "medium" | "high" | "xhigh" | "max") {
-            *effort = "low".to_string();
-        }
-    };
     match next.backend {
-        AiBackendKind::OpenAiCompatibleApi => downgrade_to_low(&mut next.api_effort),
-        AiBackendKind::CustomCli => downgrade_to_low(&mut next.cli_effort),
+        AiBackendKind::OpenAiCompatibleApi => {
+            if turn == 0
+                && !had_tool_error
+                && next
+                    .api_base_url
+                    .trim()
+                    .to_ascii_lowercase()
+                    .contains("openrouter.ai")
+            {
+                next.api_effort = "none".to_string();
+            } else {
+                let trimmed = next.api_effort.trim().to_ascii_lowercase();
+                if matches!(trimmed.as_str(), "medium" | "high" | "xhigh" | "max") {
+                    next.api_effort = "low".to_string();
+                }
+            }
+        }
+        AiBackendKind::CustomCli => {
+            let trimmed = next.cli_effort.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "medium" | "high" | "xhigh" | "max") {
+                next.cli_effort = "low".to_string();
+            }
+        }
     }
     next
+}
+
+fn is_explicit_continuation_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.contains("まず")
+        && (trimmed.contains("次に")
+            || trimmed.contains("分割")
+            || trimmed.contains("追加します")
+            || trimmed.contains("作成します"))
 }
 
 fn is_fast_local_bypass_disabled() -> bool {
@@ -2031,8 +2986,38 @@ fn is_fast_local_bypass_disabled() -> bool {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-fn is_strict_single_screen_edit_candidate(norm: &str, lower: &str) -> bool {
-    if norm.chars().count() > 40 {
+fn is_parallel_variants_disabled() -> bool {
+    std::env::var("REFINEL_AI_DISABLE_PARALLEL_VARIANTS")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn is_explicit_two_variant_request(prompt: &str) -> bool {
+    let norm = normalize_prompt(prompt);
+    let lower = norm.to_ascii_lowercase();
+    let asks_comparison = norm.contains("2案")
+        || norm.contains("二案")
+        || norm.contains("比較")
+        || norm.contains("バリエーション")
+        || lower.contains("compare")
+        || lower.contains("variant");
+    if !asks_comparison {
+        return false;
+    }
+    let asks_other_count = norm.contains("3案")
+        || norm.contains("4案")
+        || norm.contains("5案")
+        || norm.contains("三案")
+        || norm.contains("四案")
+        || lower.contains("3 variant")
+        || lower.contains("three variant")
+        || lower.contains("4 variant");
+    !asks_other_count
+}
+
+fn is_strict_single_screen_edit_candidate(norm: &str, _lower: &str) -> bool {
+    let unquoted = strip_quoted_segments(norm);
+    if unquoted.chars().count() > 48 {
         return false;
     }
     const DISALLOWED_MULTI_OR_COMPLEX: &[&str] = &[
@@ -2048,7 +3033,8 @@ fn is_strict_single_screen_edit_candidate(norm: &str, lower: &str) -> bool {
         "してから",
         " and ",
         " also ",
-        "追加",
+        "を追加",
+        "追加して",
         "作成",
         "作って",
         "入れ",
@@ -2083,13 +3069,6 @@ fn is_strict_single_screen_edit_candidate(norm: &str, lower: &str) -> bool {
         "アクション",
         "状態",
         "機能",
-        "画面",
-        "プレースホルダー",
-        "placeholder",
-        "ラベル",
-        "文言",
-        "テキストを",
-        "文字を",
         "やっぱり",
         "もう少し",
         "もっと",
@@ -2105,36 +3084,73 @@ fn is_strict_single_screen_edit_candidate(norm: &str, lower: &str) -> bool {
         "コンパイル",
         "verify",
         "compile",
-        "アイコン",
-        "icon",
-        "色",
-        "color",
-        "背景",
-        "bg",
-        "赤",
-        "青",
-        "緑",
-        "黄",
-        "紫",
-        "白",
-        "黒",
-        "グレー",
-        "太さ",
-        "太字",
-        "bold",
         "フォント",
         "font",
         "影",
         "shadow",
         "枠",
         "border",
-        "#",
+        "薄い",
+        "濃い",
+        "淡い",
+        "明るい",
+        "暗い",
         "?",
         "？",
     ];
+    let norm_check = unquoted.replace("フォントサイズ", "サイズ");
+    let lower_check = norm_check
+        .to_ascii_lowercase()
+        .replace("font-size", "size")
+        .replace("font size", "size");
     !DISALLOWED_MULTI_OR_COMPLEX
         .iter()
-        .any(|kw| norm.contains(kw) || lower.contains(kw))
+        .any(|kw| norm_check.contains(kw) || lower_check.contains(kw))
+}
+
+fn extract_single_quoted_text(prompt: &str) -> Option<String> {
+    let pairs = [('「', '」'), ('『', '』'), ('"', '"'), ('\'', '\'')];
+    let mut found: Option<String> = None;
+    for (open, close) in pairs {
+        let mut rest = prompt;
+        while let Some(start) = rest.find(open) {
+            let after = &rest[start + open.len_utf8()..];
+            let Some(end) = after.find(close) else {
+                break;
+            };
+            let inner = after[..end].trim();
+            if inner.is_empty() {
+                return None;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(inner.to_string());
+            rest = &after[end + close.len_utf8()..];
+        }
+    }
+    found
+}
+
+fn strip_quoted_segments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut close_char: Option<char> = None;
+    for ch in text.chars() {
+        if let Some(expected_close) = close_char {
+            if ch == expected_close {
+                close_char = None;
+            }
+            continue;
+        }
+        match ch {
+            '「' => close_char = Some('」'),
+            '『' => close_char = Some('』'),
+            '"' => close_char = Some('"'),
+            '\'' => close_char = Some('\''),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn is_strict_node_edit_candidate(norm: &str, lower: &str) -> bool {
@@ -2340,11 +3356,24 @@ fn find_strict_role_hint_node<'a>(
     {
         return unique_node_by_predicate(root, |n| n.kind == "text-field");
     }
+    if (norm.contains("サマリー") || lower.contains("summary")) && allowed_kinds.contains(&"text")
+    {
+        return unique_node_by_predicate(root, |n| {
+            n.kind == "text" && n.id.to_ascii_lowercase().contains("summary")
+        });
+    }
     if (norm.contains("コピーボタン") || lower.contains("copy button"))
         && allowed_kinds.contains(&"button")
     {
         return unique_node_by_predicate(root, |n| {
             n.kind == "button" && n.id.to_ascii_lowercase().contains("copy")
+        });
+    }
+    if (norm.contains("追加ボタン") || lower.contains("add button"))
+        && allowed_kinds.contains(&"button")
+    {
+        return unique_node_by_predicate(root, |n| {
+            n.kind == "button" && n.id.to_ascii_lowercase().contains("add")
         });
     }
     if (norm.contains("ボタン") || lower.contains("button")) && allowed_kinds.contains(&"button")
@@ -2386,7 +3415,138 @@ fn find_json_node_by_id(node: &Value, node_id: &str) -> Option<Value> {
     None
 }
 
-async fn build_inline_context(session: &Arc<DevSession>, scope: &AiEditScope) -> String {
+const LARGE_SCREEN_COMPACT_NODE_THRESHOLD: usize = 60;
+
+fn count_json_view_nodes(node: &Value) -> usize {
+    let mut total = 1usize;
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for c in children {
+            total += count_json_view_nodes(c);
+        }
+    }
+    total
+}
+
+fn find_json_ancestors_path(node: &Value, target_id: &str, path: &mut Vec<String>) -> bool {
+    let id = node.get("id").and_then(Value::as_str).map(str::to_owned);
+    if let Some(ref cur) = id {
+        path.push(cur.clone());
+        if cur == target_id {
+            return true;
+        }
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for child in children {
+            if find_json_ancestors_path(child, target_id, path) {
+                return true;
+            }
+        }
+    }
+    if id.is_some() {
+        path.pop();
+    }
+    false
+}
+
+fn collect_all_json_ids(node: &Value, out: &mut std::collections::HashSet<String>) {
+    if let Some(id) = node.get("id").and_then(Value::as_str) {
+        out.insert(id.to_string());
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for c in children {
+            collect_all_json_ids(c, out);
+        }
+    }
+}
+
+fn collect_prompt_matched_ids(
+    node: &Value,
+    prompt_lower: &str,
+    out: &mut std::collections::HashSet<String>,
+) {
+    if let Some(id) = node.get("id").and_then(Value::as_str) {
+        let id_lower = id.to_ascii_lowercase();
+        let matched_id = id_lower.len() >= 3 && prompt_lower.contains(&id_lower);
+        let matched_prop = node
+            .get("props")
+            .and_then(Value::as_object)
+            .is_some_and(|props| {
+                props.values().any(|v| {
+                    v.as_str().is_some_and(|s| {
+                        let sl = s.to_ascii_lowercase();
+                        sl.len() >= 3 && prompt_lower.contains(&sl)
+                    })
+                })
+            });
+        if matched_id || matched_prop {
+            collect_all_json_ids(node, out);
+        }
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for c in children {
+            collect_prompt_matched_ids(c, prompt_lower, out);
+        }
+    }
+}
+
+fn compact_large_view_tree(
+    node: &Value,
+    keep_full: &std::collections::HashSet<String>,
+    ancestors: &std::collections::HashSet<String>,
+    depth: usize,
+) -> Value {
+    let id = node.get("id").and_then(Value::as_str).unwrap_or("");
+    if keep_full.contains(id) {
+        return node.clone();
+    }
+    if depth <= 1 || ancestors.contains(id) {
+        let mut cloned = node.clone();
+        if let Some(obj) = cloned.as_object_mut()
+            && let Some(children) = obj.get("children").and_then(Value::as_array).cloned()
+        {
+            let compacted_children: Vec<Value> = children
+                .iter()
+                .map(|c| compact_large_view_tree(c, keep_full, ancestors, depth + 1))
+                .collect();
+            obj.insert("children".to_string(), Value::Array(compacted_children));
+        }
+        return cloned;
+    }
+    let mut summary = serde_json::Map::new();
+    if !id.is_empty() {
+        summary.insert("id".to_string(), json!(id));
+    }
+    if let Some(kind) = node.get("kind") {
+        summary.insert("kind".to_string(), kind.clone());
+    }
+    let child_count = count_json_view_nodes(node).saturating_sub(1);
+    if child_count > 0 {
+        summary.insert("children_count".to_string(), json!(child_count));
+    }
+    if let Some(props) = node.get("props").and_then(Value::as_object)
+        && let Some(label) = props
+            .get("value")
+            .or_else(|| props.get("label"))
+            .and_then(Value::as_str)
+    {
+        let preview: String = label.chars().take(28).collect();
+        summary.insert("text".to_string(), json!(preview));
+    }
+    summary.insert("collapsed".to_string(), json!(true));
+    Value::Object(summary)
+}
+
+fn is_large_context_compaction_disabled() -> bool {
+    std::env::var("REFINEL_AI_DISABLE_LARGE_COMPACT")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+async fn build_inline_context(
+    session: &Arc<DevSession>,
+    scope: &AiEditScope,
+    user_prompt: Option<&str>,
+) -> String {
     let doc_resp = session.get_document().await;
     let mut doc_val = serde_json::to_value(&doc_resp.document).unwrap_or(Value::Null);
 
@@ -2395,6 +3555,7 @@ async fn build_inline_context(session: &Arc<DevSession>, scope: &AiEditScope) ->
             let state_resp = session.get_state().await;
             let selection = session.get_selection().await;
             let mut other_screens: Vec<String> = Vec::new();
+            let mut compacted_large = false;
             if let Some(screens) = doc_val.get_mut("screens").and_then(Value::as_array_mut) {
                 for s in screens.iter() {
                     if let Some(name) = s.get("name").and_then(Value::as_str)
@@ -2409,10 +3570,64 @@ async fn build_inline_context(session: &Arc<DevSession>, scope: &AiEditScope) ->
                             == Some(doc_resp.active_screen.as_str())
                     });
                 }
+                if !is_large_context_compaction_disabled()
+                    && let Some(screen) = screens.first_mut()
+                    && let Some(view) = screen.get("view")
+                    && count_json_view_nodes(view) > LARGE_SCREEN_COMPACT_NODE_THRESHOLD
+                {
+                    let mut keep_full = std::collections::HashSet::new();
+                    let mut ancestors = std::collections::HashSet::new();
+                    if let Some(sel) = &selection {
+                        let mut path = Vec::new();
+                        if find_json_ancestors_path(view, &sel.node_id, &mut path) {
+                            for anc in &path {
+                                ancestors.insert(anc.clone());
+                            }
+                            // Keep the enclosing card/container subtree (up to 3 levels above selection,
+                            // avoiding the top-level list container at depth <= 2) in full detail.
+                            let focus_idx = path.len().saturating_sub(4).max(2.min(path.len().saturating_sub(1)));
+                            if let Some(focus_id) = path.get(focus_idx)
+                                && let Some(focus_node) = find_json_node_by_id(view, focus_id)
+                            {
+                                collect_all_json_ids(&focus_node, &mut keep_full);
+                            } else if let Some(sel_node) = find_json_node_by_id(view, &sel.node_id)
+                            {
+                                collect_all_json_ids(&sel_node, &mut keep_full);
+                            }
+                        }
+                    }
+                    if let Some(prompt) = user_prompt {
+                        let prompt_lower = normalize_prompt(prompt).to_ascii_lowercase();
+                        collect_prompt_matched_ids(view, &prompt_lower, &mut keep_full);
+                        let matched_ids: Vec<String> = keep_full.iter().cloned().collect();
+                        for mid in matched_ids {
+                            let mut path = Vec::new();
+                            if find_json_ancestors_path(view, &mid, &mut path) {
+                                for anc in path {
+                                    ancestors.insert(anc);
+                                }
+                            }
+                        }
+                    }
+                    if !keep_full.is_empty() {
+                        let compacted_view = compact_large_view_tree(view, &keep_full, &ancestors, 0);
+                        if let Some(screen_obj) = screen.as_object_mut() {
+                            screen_obj.insert("view".to_string(), compacted_view);
+                            compacted_large = true;
+                        }
+                    }
+                }
             }
             let mut payload = serde_json::Map::new();
             payload.insert("active_screen".to_string(), json!(doc_resp.active_screen));
             payload.insert("revision".to_string(), json!(doc_resp.revision));
+            if compacted_large {
+                payload.insert("compacted".to_string(), json!(true));
+                payload.insert(
+                    "compacted_hint".to_string(),
+                    json!("collapsed:true は省略済み。詳細が必要なら get_document {node_id} で取得"),
+                );
+            }
             if !state_resp.state.is_empty() {
                 payload.insert("state".to_string(), json!(state_resp.state));
             }
@@ -2480,26 +3695,109 @@ fn tool_result_changed(value: &Value) -> bool {
         .unwrap_or(true)
 }
 
+fn format_tool_argument_parse_error(arguments: &Value, applied_count: usize) -> Option<String> {
+    let parse_err = arguments
+        .get("__refinel_parse_error")
+        .and_then(Value::as_str)?;
+    let truncated = arguments
+        .get("__refinel_truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let hint = if truncated {
+        if applied_count > 0 {
+            "出力長の上限でJSONが途中で切れました。すでに適用済みの変更は画面に残っています。未適用の残りを1画面ずつまたは小さい単位に分けて適用してください。"
+        } else {
+            "出力長の上限でツール引数のJSONが途中で切れました。1回で全画面をまとめて送らず、1画面ずつまたは小さい単位に分けて apply_edits を呼んでください。"
+        }
+    } else if applied_count > 0 {
+        "ツール引数のJSON構文が途中で不正になりました。すでに適用済みの変更は画面に残っています。残りを小さい単位に分けて再適用してください。"
+    } else {
+        "ツール引数のJSON構文が不正で解析できませんでした。小さい単位に分けて正しいJSONで再呼び出ししてください。"
+    };
+    Some(
+        json!({
+            "error": format!("ツール引数のJSON解析に失敗しました: {parse_err}"),
+            "truncated": truncated,
+            "applied_count": applied_count,
+            "hint": hint
+        })
+        .to_string(),
+    )
+}
+
+fn allows_multi_screen_creation(user_prompt: &str) -> bool {
+    let norm = normalize_prompt(user_prompt);
+    let lower = norm.to_ascii_lowercase();
+    const MULTI_SCREEN_HINTS: &[&str] = &[
+        "複数画面",
+        "複数の画面",
+        "複数ページ",
+        "複数のページ",
+        "別画面",
+        "別の画面",
+        "別ページ",
+        "別のページ",
+        "新しい画面",
+        "新規画面",
+        "画面を追加",
+        "ページを追加",
+        "画面遷移",
+        "ページ遷移",
+        "画面繊維",
+        "遷移",
+        "マルチ画面",
+        "マルチページ",
+        "multi-screen",
+        "multi screen",
+        "multiple screen",
+        "multi-page",
+        "multi page",
+        "multiple page",
+        "navigate",
+        "navigation",
+        "add screen",
+        "new screen",
+        "screens",
+        "pages",
+    ];
+    MULTI_SCREEN_HINTS
+        .iter()
+        .any(|kw| norm.contains(kw) || lower.contains(kw))
+}
+
 /// Prevents screen-scope AI edits from landing on a hidden screen while the
-/// visible active screen stays untouched.
+/// visible active screen stays untouched, unless the user explicitly requested
+/// multiple screens or screen navigation.
+#[cfg(test)]
 pub(crate) fn validate_screen_scoped_tool_call(
     active_screen: &str,
     tool_name: &str,
     arguments: &Value,
 ) -> Result<(), String> {
+    validate_screen_scoped_tool_call_with_policy(active_screen, tool_name, arguments, false)
+}
+
+pub(crate) fn validate_screen_scoped_tool_call_with_policy(
+    active_screen: &str,
+    tool_name: &str,
+    arguments: &Value,
+    allow_new_screens: bool,
+) -> Result<(), String> {
     match tool_name {
-        "replace_screen" => validate_replace_screen_arguments(active_screen, arguments),
+        "replace_screen" => {
+            validate_replace_screen_arguments(active_screen, arguments, allow_new_screens)
+        }
         "apply_edits" => {
             let Some(edits) = arguments.get("edits").and_then(Value::as_array) else {
                 return Ok(());
             };
             for (idx, edit) in edits.iter().enumerate() {
                 if edit.get("op").and_then(Value::as_str) == Some("replace_screen") {
-                    validate_replace_screen_arguments(active_screen, edit)
+                    validate_replace_screen_arguments(active_screen, edit, allow_new_screens)
                         .map_err(|err| format!("edits[{idx}]: {err}"))?;
                 } else if edit.get("tool").and_then(Value::as_str) == Some("replace_screen") {
                     let args = edit.get("arguments").unwrap_or(&Value::Null);
-                    validate_replace_screen_arguments(active_screen, args)
+                    validate_replace_screen_arguments(active_screen, args, allow_new_screens)
                         .map_err(|err| format!("edits[{idx}]: {err}"))?;
                 }
             }
@@ -2509,7 +3807,11 @@ pub(crate) fn validate_screen_scoped_tool_call(
     }
 }
 
-fn validate_replace_screen_arguments(active_screen: &str, arguments: &Value) -> Result<(), String> {
+fn validate_replace_screen_arguments(
+    active_screen: &str,
+    arguments: &Value,
+    allow_new_screens: bool,
+) -> Result<(), String> {
     let active_screen = active_screen.trim();
     let screen_name_arg = arguments
         .get("screen_name")
@@ -2530,15 +3832,18 @@ fn validate_replace_screen_arguments(active_screen: &str, arguments: &Value) -> 
                 "replace_screen の screen_name と screen.name は同じ名前にしてください。表示中の画面は {active_screen} です"
             ));
         }
-        let target = screen_name_arg.or(screen_name_field);
-        if target != Some(active_screen) {
-            return Err(format!(
-                "表示中の画面は {active_screen} です。表示中の画面を更新するには replace_screen の screen_name と screen.name を {active_screen} にしてください。新しい画面は追加しません。"
-            ));
+        if !allow_new_screens {
+            let target = screen_name_arg.or(screen_name_field);
+            if target != Some(active_screen) {
+                return Err(format!(
+                    "表示中の画面は {active_screen} です。表示中の画面を更新するには replace_screen の screen_name と screen.name を {active_screen} にしてください。新しい画面は追加しません。"
+                ));
+            }
         }
         return Ok(());
     }
-    if let Some(name) = screen_name_arg
+    if !allow_new_screens
+        && let Some(name) = screen_name_arg
         && name != active_screen
     {
         return Err(format!(
@@ -2955,8 +4260,30 @@ mod tests {
         let first = effective_config_for_turn(&cfg, 0, false);
         assert_eq!(first.api_effort, "low");
 
-        let repair = effective_config_for_turn(&cfg, 1, true);
-        assert_eq!(repair.api_effort, "high");
+        let early_repair = effective_config_for_turn(&cfg, 1, true);
+        assert_eq!(early_repair.api_effort, "low");
+
+        let deep_repair = effective_config_for_turn(&cfg, 3, true);
+        assert_eq!(deep_repair.api_effort, "high");
+
+        let openrouter_cfg = AiConfig {
+            backend: AiBackendKind::OpenAiCompatibleApi,
+            api_base_url: "https://openrouter.ai/api/v1/".to_string(),
+            api_effort: "high".to_string(),
+            ..AiConfig::default()
+        };
+        assert_eq!(
+            effective_config_for_turn(&openrouter_cfg, 0, false).api_effort,
+            "none"
+        );
+        assert_eq!(
+            effective_config_for_turn(&openrouter_cfg, 1, true).api_effort,
+            "low"
+        );
+        assert_eq!(
+            effective_config_for_turn(&openrouter_cfg, 3, true).api_effort,
+            "high"
+        );
     }
 
     #[test]
@@ -3100,5 +4427,153 @@ mod tests {
 
         let sexpr_other = json!({ "screen_name": "Timers", "sexpr": "(screen Timers)" });
         assert!(validate_screen_scoped_tool_call(active, "replace_screen", &sexpr_other).is_err());
+    }
+
+    #[test]
+    fn strict_fast_local_extended_accepts_unambiguous_and_rejects_ambiguous_or_compound() {
+        assert!(is_strict_single_screen_edit_candidate(
+            "タイトルのフォントサイズを36にして",
+            "タイトルのフォントサイズを36にして"
+        ));
+        assert!(is_strict_single_screen_edit_candidate(
+            "タイトルを赤くして",
+            "タイトルを赤くして"
+        ));
+        assert!(is_strict_single_screen_edit_candidate(
+            "コピーボタンにチェックアイコンを付けて",
+            "コピーボタンにチェックアイコンを付けて"
+        ));
+        assert!(is_strict_single_screen_edit_candidate(
+            "入力欄のプレースホルダーを「メモを入力」に変えて",
+            "入力欄のプレースホルダーを「メモを入力」に変えて"
+        ));
+        assert!(is_strict_single_screen_edit_candidate(
+            "コピーボタンのラベルを「複製」に変えて",
+            "コピーボタンのラベルを「複製」に変えて"
+        ));
+        assert!(is_strict_single_screen_edit_candidate(
+            "サマリーを太字にして",
+            "サマリーを太字にして"
+        ));
+        assert!(!is_strict_single_screen_edit_candidate(
+            "タイトルをおしゃれな色にして",
+            "タイトルをおしゃれな色にして"
+        ));
+        assert!(!is_strict_single_screen_edit_candidate(
+            "入力欄の背景を薄いグレーにして",
+            "入力欄の背景を薄いグレーにして"
+        ));
+        assert_eq!(
+            extract_single_quoted_text("入力欄のプレースホルダーを「メモを入力」に変えて"),
+            Some("メモを入力".to_string())
+        );
+        assert_eq!(
+            extract_single_quoted_text("「A」と「B」に変えて"),
+            None
+        );
+    }
+
+    #[test]
+    fn explicit_two_variant_request_filter_distinguishes_counts() {
+        assert!(is_explicit_two_variant_request("この画面のデザインを2案比較して"));
+        assert!(is_explicit_two_variant_request("比較案を出して"));
+        assert!(!is_explicit_two_variant_request("3案比較して"));
+        assert!(!is_explicit_two_variant_request("全体的に見やすくモダンに整えて"));
+    }
+
+    #[test]
+    fn large_view_tree_compaction_keeps_selected_subtree_and_collapses_others() {
+        let view = json!({
+            "id": "home",
+            "kind": "vstack",
+            "children": [
+                {
+                    "id": "cards",
+                    "kind": "vstack",
+                    "children": [
+                        {
+                            "id": "card_1",
+                            "kind": "box",
+                            "children": [
+                                { "id": "card_1_title", "kind": "text", "props": { "value": "One" } }
+                            ]
+                        },
+                        {
+                            "id": "card_2",
+                            "kind": "box",
+                            "children": [
+                                { "id": "card_2_title", "kind": "text", "props": { "value": "Two" } }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+        let mut keep = std::collections::HashSet::new();
+        keep.insert("card_2".to_string());
+        keep.insert("card_2_title".to_string());
+        let mut ancestors = std::collections::HashSet::new();
+        ancestors.insert("home".to_string());
+        ancestors.insert("cards".to_string());
+
+        let compacted = compact_large_view_tree(&view, &keep, &ancestors, 0);
+        let cards = compacted["children"][0]["children"].as_array().unwrap();
+        assert_eq!(cards[0]["id"], json!("card_1"));
+        assert_eq!(cards[0]["collapsed"], json!(true));
+        assert_eq!(cards[1]["id"], json!("card_2"));
+        assert!(cards[1].get("collapsed").is_none());
+        assert_eq!(cards[1]["children"][0]["id"], json!("card_2_title"));
+    }
+
+    #[test]
+    fn multi_screen_policy_allows_new_screens_when_requested_and_keeps_mismatch_check() {
+        assert!(allows_multi_screen_creation(
+            "TikTokの画面を作成して、画面繊維を使って複数のページを作成して。"
+        ));
+        assert!(allows_multi_screen_creation("画面遷移で2画面作って"));
+        assert!(!allows_multi_screen_creation("タイトルの色を赤にして"));
+
+        let new_screen = json!({
+            "screen_name": "Discover",
+            "screen": {
+                "name": "Discover",
+                "view": { "id": "discover_root", "kind": "vstack" }
+            }
+        });
+        assert!(
+            validate_screen_scoped_tool_call_with_policy("Game", "replace_screen", &new_screen, false)
+                .is_err()
+        );
+        assert!(
+            validate_screen_scoped_tool_call_with_policy("Game", "replace_screen", &new_screen, true)
+                .is_ok()
+        );
+
+        let mismatched = json!({
+            "screen_name": "Game",
+            "screen": {
+                "name": "Discover",
+                "view": { "id": "discover_root", "kind": "vstack" }
+            }
+        });
+        assert!(
+            validate_screen_scoped_tool_call_with_policy("Game", "replace_screen", &mismatched, true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn tool_argument_parse_error_reports_truncation_instead_of_empty_args() {
+        let truncated = json!({
+            "__refinel_parse_error": "EOF while parsing a string",
+            "__refinel_truncated": true,
+            "__refinel_raw_bytes": 16000
+        });
+        let msg = format_tool_argument_parse_error(&truncated, 0).expect("must report error");
+        assert!(msg.contains("途中で切れました"));
+        assert!(msg.contains("1画面ずつ"));
+
+        let normal = json!({ "edits": [] });
+        assert!(format_tool_argument_parse_error(&normal, 0).is_none());
     }
 }

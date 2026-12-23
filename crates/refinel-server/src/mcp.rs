@@ -224,9 +224,10 @@ fn node_schema() -> Value {
 fn screen_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Screen {name,states?,functions?,actions?,ticks?,view}. State {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Types: int, float, bool, string, unit, type name, {list:T}, {option:T}, {result:{ok:T,err:E}}.",
+        "description": "Screen {name,params?,states?,functions?,actions?,ticks?,view}. Params [{name,type}] (entry screen has none); state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Types: int, float, bool, string, unit, type name, {list:T}, {option:T}, {result:{ok:T,err:E}}.",
         "properties": {
             "name": { "type": "string" },
+            "params": { "type": "array", "items": { "type": "object" } },
             "states": { "type": "array", "items": { "type": "object" } },
             "functions": { "type": "array", "items": { "type": "object" } },
             "actions": { "type": "array", "items": { "type": "object" } },
@@ -292,6 +293,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "string" },
+                    "screen": { "type": "string", "description": "Optional screen namespace for node_id (defaults to active screen)." },
                     "state": { "type": "string", "description": "Target component state name on node_id." },
                     "when": { "type": ["string", "number", "boolean", "object"], "description": "Boolean condition for 'state'." },
                     "upsert_state": { "type": "object", "description": "Add/replace component state {name,when,props?}." },
@@ -316,6 +318,7 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "object",
                         "properties": {
                             "node_id": { "type": "string" },
+                    "screen": { "type": "string", "description": "Optional screen namespace for node_id (defaults to active screen)." },
                             "target_parent_id": { "type": "string" },
                             "index": { "type": "integer", "minimum": 0 }
                         },
@@ -331,7 +334,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "apply_edits",
-            "description": "Apply 1-50 document edits atomically in order in one commit. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_asset, remove_asset, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state, remove_state, upsert_action, remove_action, upsert_tick, remove_tick, rename_app. Node {id,kind,props?,condition?,for?,children?}; screen {name,view,states?,functions?,actions?,ticks?}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Action statements use kind set, await, animate, do, if, let, match, expr.",
+            "description": "Apply 1-50 document edits atomically in order in one commit. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, remove_node, replace_screen, remove_screen, set_capabilities, upsert_token, remove_token, upsert_style, remove_style, upsert_asset, remove_asset, upsert_record, remove_record, upsert_enum, remove_enum, upsert_function, remove_function, upsert_state (pass shared:true for app-wide shared state), remove_state, upsert_action, remove_action, upsert_tick, remove_tick, rename_app. Node {id,kind,props?,condition?,for?,children?}; screen {name,params?,view,states?,functions?,actions?,ticks?}; replace_screen {op:\"replace_screen\",screen_name:\"Name\",screen:{name:\"Name\",view,...}}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Action statements use kind set, await, animate, navigate ({kind:\"navigate\",screen:\"Name\",args?:[]}), replace ({kind:\"replace\",screen:\"Name\",args?:[]}), back ({kind:\"back\"}), do, if, let, match, expr.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -582,67 +585,7 @@ pub(crate) async fn execute_local_tool_with_undo_group(
                 .get("edits")
                 .and_then(Value::as_array)
                 .ok_or_else(|| "apply_edits requires an 'edits' array".to_string())?;
-            if edits.is_empty() {
-                return Err("apply_edits requires at least one edit".to_string());
-            }
-            if edits.len() > 50 {
-                return Err("apply_edits accepts at most 50 edits".to_string());
-            }
-            let mut ops = Vec::new();
-            for (idx, edit) in edits.iter().enumerate() {
-                let edit_obj = edit
-                    .as_object()
-                    .ok_or_else(|| format!("edits[{idx}] must be an object"))?;
-                let (tool, edit_args) = if let Some(op) = edit_obj
-                    .get("op")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|op| !op.is_empty())
-                {
-                    if is_component_edit_tool(op) {
-                        return Err(format!(
-                            "edits[{idx}].op '{op}' updates separate component files and cannot be batched; call it directly"
-                        ));
-                    }
-                    if !is_edit_tool(op) {
-                        return Err(format!("edits[{idx}].op '{op}' is not an edit tool"));
-                    }
-                    let mut flat = edit_obj.clone();
-                    flat.remove("op");
-                    (op.to_string(), Value::Object(flat))
-                } else {
-                    let tool = edit_obj
-                        .get("tool")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|tool| !tool.is_empty())
-                        .ok_or_else(|| format!("edits[{idx}] requires a string 'tool' or 'op'"))?
-                        .to_string();
-                    if is_component_edit_tool(&tool) {
-                        return Err(format!(
-                            "edits[{idx}].tool '{tool}' updates separate component files and cannot be batched; call it directly"
-                        ));
-                    }
-                    if !is_edit_tool(&tool) {
-                        return Err(format!("edits[{idx}].tool '{tool}' is not an edit tool"));
-                    }
-                    let edit_args = edit_obj
-                        .get("arguments")
-                        .filter(|value| value.is_object())
-                        .cloned()
-                        .ok_or_else(|| format!("edits[{idx}].arguments must be an object"))?;
-                    (tool, edit_args)
-                };
-                if edit_args
-                    .get("expected_revision")
-                    .is_some_and(|value| !value.is_null())
-                {
-                    return Err(format!(
-                        "edits[{idx}] must not set expected_revision; use top-level expected_revision"
-                    ));
-                }
-                ops.extend(parse_edit_tool_ops(session, &tool, &edit_args).await?);
-            }
+            let ops = parse_apply_edits_ops(session, edits).await?;
             commit_tool_ops(session, ops, &arguments, undo_group_id).await
         }
         name if is_edit_tool(name) => {
@@ -720,6 +663,128 @@ pub(crate) async fn execute_local_tool_with_undo_group(
             serde_json::to_value(result).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown MCP tool '{other}'")),
+    }
+}
+
+pub(crate) async fn parse_apply_edits_ops(
+    session: &Arc<DevSession>,
+    edits: &[Value],
+) -> Result<Vec<RewriteOp>, String> {
+    if edits.is_empty() {
+        return Err("apply_edits requires at least one edit".to_string());
+    }
+    if edits.len() > 50 {
+        return Err("apply_edits accepts at most 50 edits".to_string());
+    }
+    let mut ops = Vec::new();
+    for (idx, edit) in edits.iter().enumerate() {
+        ops.extend(parse_single_batched_edit_ops(session, idx, edit).await?);
+    }
+    Ok(ops)
+}
+
+pub(crate) async fn parse_single_batched_edit_ops(
+    session: &Arc<DevSession>,
+    idx: usize,
+    edit: &Value,
+) -> Result<Vec<RewriteOp>, String> {
+    let edit_obj = edit
+        .as_object()
+        .ok_or_else(|| format!("edits[{idx}] must be an object"))?;
+    let (tool, edit_args) = if let Some(op) = edit_obj
+        .get("op")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|op| !op.is_empty())
+    {
+        if is_component_edit_tool(op) {
+            return Err(format!(
+                "edits[{idx}].op '{op}' updates separate component files and cannot be batched; call it directly"
+            ));
+        }
+        if !is_edit_tool(op) {
+            return Err(format!("edits[{idx}].op '{op}' is not an edit tool"));
+        }
+        let mut flat = edit_obj.clone();
+        flat.remove("op");
+        (op.to_string(), Value::Object(flat))
+    } else {
+        let tool = edit_obj
+            .get("tool")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|tool| !tool.is_empty())
+            .ok_or_else(|| format!("edits[{idx}] requires a string 'tool' or 'op'"))?
+            .to_string();
+        if is_component_edit_tool(&tool) {
+            return Err(format!(
+                "edits[{idx}].tool '{tool}' updates separate component files and cannot be batched; call it directly"
+            ));
+        }
+        if !is_edit_tool(&tool) {
+            return Err(format!("edits[{idx}].tool '{tool}' is not an edit tool"));
+        }
+        let edit_args = edit_obj
+            .get("arguments")
+            .filter(|value| value.is_object())
+            .cloned()
+            .ok_or_else(|| format!("edits[{idx}].arguments must be an object"))?;
+        (tool, edit_args)
+    };
+    if edit_args
+        .get("expected_revision")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(format!(
+            "edits[{idx}] must not set expected_revision; use top-level expected_revision"
+        ));
+    }
+    parse_edit_tool_ops(session, &tool, &edit_args).await
+}
+
+/// Applies diff-patch edits in-memory against the session's current source without mutating
+/// the live document, returning verified `.rfl` source for a comparison variant.
+pub(crate) async fn apply_variant_patch_edits(
+    session: &Arc<DevSession>,
+    base_source: &str,
+    edits: &[Value],
+) -> Result<String, String> {
+    if edits.is_empty() {
+        return Err("variant patch requires at least one edit".to_string());
+    }
+    if edits.len() > 50 {
+        return Err("variant patch accepts at most 50 edits".to_string());
+    }
+
+    // Fast path: parse and apply all edits atomically.
+    if let Ok(all_ops) = parse_apply_edits_ops(session, edits).await
+        && let Ok(candidate) = refinel_core::apply_rewrites(base_source, &all_ops)
+        && candidate != base_source
+        && refinel_core::verify_source(&candidate).valid
+    {
+        return Ok(candidate);
+    }
+
+    // Resilient fallback: apply valid edits sequentially in-memory, skipping any individual
+    // broken edit while preserving all verified valid changes.
+    let mut current = base_source.to_string();
+    let mut applied_any = false;
+    for (idx, edit) in edits.iter().enumerate() {
+        let Ok(ops) = parse_single_batched_edit_ops(session, idx, edit).await else {
+            continue;
+        };
+        let Ok(next) = refinel_core::apply_rewrites(&current, &ops) else {
+            continue;
+        };
+        if next != current && refinel_core::verify_source(&next).valid {
+            current = next;
+            applied_any = true;
+        }
+    }
+    if applied_any && current != base_source {
+        Ok(current)
+    } else {
+        Err("no valid variant patch edits could be applied".to_string())
     }
 }
 
@@ -815,8 +880,15 @@ async fn parse_edit_tool_ops(
     name: &str,
     arguments: &Value,
 ) -> Result<Vec<RewriteOp>, String> {
+    let apply_node_screen = |ops: Vec<RewriteOp>| -> Result<Vec<RewriteOp>, String> {
+        let explicit_screen = optional_screen_name(arguments)?;
+        Ok(match explicit_screen.as_deref() {
+            Some(screen) => ops.into_iter().map(|op| op.with_default_screen(screen)).collect(),
+            None => ops,
+        })
+    };
     match name {
-        "update_node" => parse_update_node_ops(arguments),
+        "update_node" => apply_node_screen(parse_update_node_ops(arguments)?),
         "insert_node" => {
             let parent_id = arguments
                 .get("parent_id")
@@ -832,7 +904,7 @@ async fn parse_edit_tool_ops(
                     .ok_or_else(|| "'index' must be a non-negative integer".to_string())?,
             };
             let node = parse_node_arg(arguments, "node")?;
-            Ok(vec![RewriteOp::InsertNodeTree {
+            apply_node_screen(vec![RewriteOp::InsertNodeTree {
                 target_parent_id: parent_id,
                 index,
                 node,
@@ -841,11 +913,14 @@ async fn parse_edit_tool_ops(
         "replace_node" => {
             let node_id = require_string_arg(arguments, "node_id")?;
             let node = parse_node_arg(arguments, "node")?;
-            Ok(vec![RewriteOp::ReplaceNodeTree { node_id, node }])
+            apply_node_screen(vec![RewriteOp::ReplaceNodeTree {
+                node_id,
+                node,
+            }])
         }
         "remove_node" => {
             let node_id = require_string_arg(arguments, "node_id")?;
-            Ok(vec![RewriteOp::RemoveNode { node_id }])
+            apply_node_screen(vec![RewriteOp::RemoveNode { node_id }])
         }
         "replace_screen" => {
             let screen_name = arguments
@@ -988,15 +1063,47 @@ async fn parse_edit_tool_ops(
             Ok(vec![RewriteOp::RemoveFunction { screen_name, name }])
         }
         "upsert_state" => {
-            let screen_name = Some(active_or_arg_screen(session, arguments).await?);
+            let shared = arguments
+                .get("shared")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || arguments
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("app") || s.eq_ignore_ascii_case("shared"));
+            let screen_name = if shared {
+                None
+            } else {
+                Some(active_or_arg_screen(session, arguments).await?)
+            };
             let state: StateSpec = serde_json::from_value(arguments.clone())
                 .map_err(|e| format!("invalid state: {e}"))?;
-            Ok(vec![RewriteOp::UpsertState { screen_name, state }])
+            Ok(vec![RewriteOp::UpsertState {
+                screen_name,
+                shared,
+                state,
+            }])
         }
         "remove_state" => {
-            let screen_name = Some(active_or_arg_screen(session, arguments).await?);
+            let shared = arguments
+                .get("shared")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || arguments
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("app") || s.eq_ignore_ascii_case("shared"));
+            let screen_name = if shared {
+                None
+            } else {
+                Some(active_or_arg_screen(session, arguments).await?)
+            };
             let name = require_string_arg(arguments, "name")?;
-            Ok(vec![RewriteOp::RemoveState { screen_name, name }])
+            Ok(vec![RewriteOp::RemoveState {
+                screen_name,
+                shared,
+                name,
+            }])
         }
         "upsert_action" => {
             let screen_name = Some(active_or_arg_screen(session, arguments).await?);
@@ -2227,4 +2334,79 @@ fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, String> {
         data = &data[chunk_len + 2..];
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_APP: &str = r##"(app Sample
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (space :md 16)
+    (radius :md 10))
+  (screen Home
+    (state count :int 0)
+    (action inc [] (set! count (+ count 1)))
+    (view
+      (vstack :id "home" :padding :space/md :bg :color/bg
+        (text :id "title" :value (str count) :size 48 :color :color/primary)
+        (button :id "inc_btn" :label "+1" :radius :radius/md :on-tap (call inc))))))"##;
+
+    #[tokio::test]
+    async fn apply_variant_patch_edits_applies_in_memory_without_mutating_session() {
+        let session = DevSession::from_source(SAMPLE_APP.to_string(), None).expect("session");
+        let base = session.get_source().await.source;
+        let edits = vec![
+            json!({
+                "op": "upsert_token",
+                "category": "color",
+                "name": "primary",
+                "light": "#0F766E",
+                "dark": "#2DD4BF"
+            }),
+            json!({
+                "op": "update_node",
+                "node_id": "title",
+                "props": { "size": 64 }
+            }),
+        ];
+
+        let patched = apply_variant_patch_edits(&session, &base, &edits)
+            .await
+            .expect("variant patch succeeds");
+        assert!(refinel_core::verify_source(&patched).valid);
+        assert!(patched.contains("#0F766E"));
+        assert!(patched.contains(":size 64"));
+        assert_eq!(
+            session.get_source().await.source,
+            base,
+            "live session source must stay untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_variant_patch_edits_skips_broken_edit_and_keeps_valid_ones() {
+        let session = DevSession::from_source(SAMPLE_APP.to_string(), None).expect("session");
+        let base = session.get_source().await.source;
+        let edits = vec![
+            json!({
+                "op": "update_node",
+                "node_id": "nonexistent_node",
+                "props": { "size": 99 }
+            }),
+            json!({
+                "op": "update_node",
+                "node_id": "title",
+                "props": { "size": 72 }
+            }),
+        ];
+
+        let patched = apply_variant_patch_edits(&session, &base, &edits)
+            .await
+            .expect("resilient fallback keeps valid edits");
+        assert!(refinel_core::verify_source(&patched).valid);
+        assert!(patched.contains(":size 72"));
+    }
 }

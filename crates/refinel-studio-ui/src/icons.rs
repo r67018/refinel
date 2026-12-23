@@ -72,6 +72,7 @@ pub enum Icon {
     Copy,
     Search,
     Settings,
+    ArrowLeft,
     ArrowRight,
     Refresh,
     RotateCcw,
@@ -805,6 +806,10 @@ fn paint_builtin_chrome_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: 
                     false,
                 );
             }
+        }
+        Icon::ArrowLeft => {
+            paint_stroke(window, &[p(19.0, 12.0), p(5.0, 12.0)], false);
+            paint_stroke(window, &[p(11.0, 6.0), p(5.0, 12.0), p(11.0, 18.0)], false);
         }
         Icon::ArrowRight => {
             paint_stroke(window, &[p(5.0, 12.0), p(19.0, 12.0)], false);

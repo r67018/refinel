@@ -21,6 +21,10 @@ pub enum TestStep {
         name: String,
         value: RuntimeValue,
     },
+    SelectScreen {
+        screen: String,
+    },
+    NavigateBack,
     InvokeAction {
         name: String,
         times: usize,
@@ -82,6 +86,8 @@ pub enum TestStep {
         motion_animate: Option<Option<String>>,
         motion_keyframes: Option<String>,
         motion_easing: Option<String>,
+        screen: Option<String>,
+        can_go_back: Option<bool>,
     },
     AssertNodeSize {
         node_id: String,
@@ -613,7 +619,20 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .get("motion_easing")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
+                screen: item
+                    .get("screen")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                can_go_back: item.get("can_go_back").and_then(Value::as_bool),
             },
+            "select_screen" => TestStep::SelectScreen {
+                screen: item
+                    .get("screen")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "select_screen missing 'screen'".to_string())?
+                    .to_string(),
+            },
+            "navigate_back" => TestStep::NavigateBack,
             "assert_node_size" => TestStep::AssertNodeSize {
                 node_id: item
                     .get("node_id")

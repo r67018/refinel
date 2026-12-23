@@ -41,7 +41,8 @@ pub use icons::{
 };
 pub use rewrite::{
     ProjectRewriteResult, RewriteError, RewriteOp, apply_and_verify, apply_rewrite_to_project,
-    apply_rewrite_to_project_scoped, apply_rewrite_with_app, apply_rewrites,
+    apply_rewrite_to_project_in_screen, apply_rewrite_to_project_scoped, apply_rewrite_with_app,
+    apply_rewrite_with_app_in_screen, apply_rewrites, parse_scoped_node_id,
 };
 pub use runtime::{
     AssetSnapshot, CapabilityCallRecord, CapabilityHost, ColorPair, ColorTokenSnapshot,

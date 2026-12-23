@@ -1766,9 +1766,16 @@ impl StudioClientState {
                         component_params: self.active_component_params(),
                     });
                 }
-                let should_clear = !diff.node_patches.is_empty()
+                let screen_changed = diff.screen.is_some();
+                let should_clear = screen_changed
+                    || !diff.node_patches.is_empty()
                     || diff.tokens_changed
                     || diff.full_tree.is_some();
+                if screen_changed {
+                    self.selected_node_id = None;
+                    self.selected_property = None;
+                    self.preview_node_state = None;
+                }
                 if let Some(ref mut current) = self.snapshot {
                     apply_diff_to_snapshot(current, diff);
                     if let Some(ref sel) = self.selected_node_id
@@ -2174,8 +2181,24 @@ pub fn number_token_key(category: TokenCategory, name: &str) -> String {
 fn apply_diff_to_snapshot(snapshot: &mut RuntimeSnapshot, diff: RenderDiff) {
     snapshot.component_prop_links = diff.component_prop_links.clone();
     snapshot.revision = diff.revision;
-    for (k, v) in diff.state_changes {
-        snapshot.state.insert(k, v);
+    if let Some(screen) = diff.screen {
+        snapshot.screen = screen;
+    }
+    if let Some(screens) = diff.screens {
+        snapshot.screens = screens;
+    }
+    if let Some(can_go_back) = diff.can_go_back {
+        snapshot.can_go_back = can_go_back;
+    }
+    if diff.replace_state {
+        snapshot.state = diff.state_changes;
+    } else {
+        for (k, v) in diff.state_changes {
+            snapshot.state.insert(k, v);
+        }
+    }
+    if let Some(shared) = diff.shared_state {
+        snapshot.shared_state = shared;
     }
     if let Some(tokens) = diff.tokens {
         snapshot.tokens = tokens;
@@ -2287,6 +2310,7 @@ enum BackendCommand {
     },
     CancelNodeAi,
     ClearNodeAi,
+    WarmupAiConnection,
     SaveAiConfig {
         config: AiConfig,
         secret_update: SecretUpdate,
@@ -2375,6 +2399,7 @@ impl StudioBackend {
                     if let Some(warning) = chat_engine.startup_warning() {
                         let _ = event_tx.send(BackendEvent::Toast(warning.to_string()));
                     }
+                    chat_engine.warmup_connection();
 
                     // Stream live AI config updates (including updates from external WS clients).
                     let mut cfg_rx = chat_engine.subscribe_config();
@@ -2566,6 +2591,9 @@ impl StudioBackend {
                             }
                             BackendCommand::ClearNodeAi => {
                                 chat_engine.clear_node_ai_status();
+                            }
+                            BackendCommand::WarmupAiConnection => {
+                                chat_engine.warmup_connection();
                             }
                             BackendCommand::SaveAiConfig {
                                 config,
@@ -2792,6 +2820,7 @@ impl StudioBackend {
                                                         break;
                                                     }
                                                 }
+                                                Some(BackendCommand::WarmupAiConnection) => {}
                                                 Some(BackendCommand::FlushEdits { ack }) => {
                                                     let _ = write.flush().await;
                                                     if let Some(tx) = ack {
@@ -2909,6 +2938,10 @@ impl StudioBackend {
         let _ = self.cmd_tx.send(BackendCommand::ClearNodeAi);
     }
 
+    pub fn warmup_ai_connection(&self) {
+        let _ = self.cmd_tx.send(BackendCommand::WarmupAiConnection);
+    }
+
     pub fn save_ai_config(&self, config: AiConfig, secret_update: SecretUpdate) {
         let _ = self.cmd_tx.send(BackendCommand::SaveAiConfig {
             config,
@@ -2990,6 +3023,24 @@ async fn dispatch_in_process_message(
         }
         ClientMessage::SetState { name, value } => {
             if let Err(err) = session.set_state(&name, value).await {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        }
+        ClientMessage::SelectScreen { screen } => {
+            if let Err(err) = session.select_screen(&screen).await {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        }
+        ClientMessage::NavigateBack => {
+            if let Err(err) = session.navigate_back().await {
                 let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
                     ServerMessage::Error {
                         message: err.to_string(),

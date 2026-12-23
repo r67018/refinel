@@ -391,7 +391,12 @@ impl StudioView {
         let chat_input_sub = cx.subscribe(&chat_input, |this, _entity, ev: &TextInputEvent, cx| {
             match ev {
                 TextInputEvent::Changed(val) => {
+                    let started_typing =
+                        this.chat_draft.trim().is_empty() && !val.trim().is_empty();
                     this.chat_draft = val.clone();
+                    if started_typing {
+                        this.backend.warmup_ai_connection();
+                    }
                     cx.notify();
                 }
                 TextInputEvent::Submitted(val) => {
@@ -411,7 +416,12 @@ impl StudioView {
             cx.subscribe(&node_ai_input, |this, _entity, ev: &TextInputEvent, cx| {
                 match ev {
                     TextInputEvent::Changed(val) => {
+                        let started_typing =
+                            this.node_ai_draft.trim().is_empty() && !val.trim().is_empty();
                         this.node_ai_draft = val.clone();
+                        if started_typing {
+                            this.backend.warmup_ai_connection();
+                        }
                         cx.notify();
                     }
                     TextInputEvent::Submitted(val) => {

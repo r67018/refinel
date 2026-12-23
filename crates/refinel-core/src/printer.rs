@@ -453,6 +453,31 @@ pub fn render_stmt(stmt: &StmtSpec, indent: usize) -> Result<String, String> {
             }
             Ok(format!("(animate {})", escape_string(node_id)))
         }
+        StmtSpec::Navigate { screen, args } => {
+            let screen = validate_ident(screen, "screen name")?;
+            if args.is_empty() {
+                Ok(format!("(navigate {screen})"))
+            } else {
+                let rendered_args = args
+                    .iter()
+                    .map(render_expr)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(format!("(navigate {screen} {})", rendered_args.join(" ")))
+            }
+        }
+        StmtSpec::Replace { screen, args } => {
+            let screen = validate_ident(screen, "screen name")?;
+            if args.is_empty() {
+                Ok(format!("(replace {screen})"))
+            } else {
+                let rendered_args = args
+                    .iter()
+                    .map(render_expr)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(format!("(replace {screen} {})", rendered_args.join(" ")))
+            }
+        }
+        StmtSpec::Back => Ok("(back)".to_string()),
         StmtSpec::If {
             cond,
             then_branch,
@@ -883,7 +908,12 @@ pub fn render_tick(tick: &TickSpec) -> Result<String, String> {
 
 pub fn render_screen(screen: &ScreenSpec, indent: usize) -> Result<String, String> {
     let name = validate_ident(&screen.name, "screen name")?;
-    let mut out = format!("(screen {name}");
+    let mut out = if screen.params.is_empty() {
+        format!("(screen {name}")
+    } else {
+        let params = render_param_list(&screen.params, true)?;
+        format!("(screen {name} [{params}]")
+    };
     for state in &screen.states {
         out.push('\n');
         out.push_str(&spaces(indent + 2));
@@ -1146,6 +1176,10 @@ pub fn render_document(doc: &DocumentSpec) -> Result<String, String> {
 
     for function in &doc.functions {
         sections.push(indent_multiline(&render_function(function)?, 2));
+    }
+
+    for state in &doc.states {
+        sections.push(indent_multiline(&render_state(state)?, 2));
     }
 
     for screen in &doc.screens {

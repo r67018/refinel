@@ -1215,6 +1215,7 @@ mod tests {
                         id: "tc-1".to_string(),
                         name: "update_node".to_string(),
                         arguments: json!({"node_id": "title", "prop": "size", "value": 36}),
+                        extra_content: None,
                     }],
                 },
                 ConversationItem::ToolResults(vec![ToolResultItem {

@@ -7463,3 +7463,125 @@ async fn dev_session_edits_imported_component_state_and_undoes_cleanly() {
             .contains(":bg \"#F1F1F1\"")
     );
 }
+
+#[tokio::test]
+async fn navigation_shared_state_screen_switcher_and_scoped_node_edits_via_session_and_mcp() {
+    let source = include_str!("../../../examples/notes.rfl").to_string();
+    let session = DevSession::from_source(source, None).expect("load notes.rfl");
+
+    let initial = session.get_state().await;
+    assert_eq!(initial.screen, "Home");
+    assert_eq!(initial.screens, vec!["Home", "Detail", "Settings"]);
+    assert!(!initial.can_go_back);
+    assert_eq!(
+        initial.shared_state.get("author-name"),
+        Some(&RuntimeValue::Str("Alex".to_string()))
+    );
+
+    // Navigate via action to Detail(1)
+    let diff = session
+        .invoke_action("open-detail", vec![RuntimeValue::Int(1)])
+        .await
+        .expect("open detail");
+    assert_eq!(diff.screen.as_deref(), Some("Detail"));
+    assert_eq!(diff.can_go_back, Some(true));
+    assert!(diff.replace_state);
+
+    // Edit 'title' on active screen Detail (same node_id 'title' also exists on Home & Settings)
+    let mcp = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+    let update_res = mcp
+        .backend()
+        .call_tool(
+            "update_node",
+            json!({
+                "node_id": "title",
+                "prop": "size",
+                "value": 28
+            }),
+        )
+        .await
+        .expect("update Detail::title");
+    assert_eq!(update_res["ok"], json!(true));
+
+    // Also update 'title' on Settings explicitly via screen parameter without switching away from Detail
+    let settings_res = mcp
+        .backend()
+        .call_tool(
+            "update_node",
+            json!({
+                "screen": "Settings",
+                "node_id": "title",
+                "prop": "size",
+                "value": 26
+            }),
+        )
+        .await
+        .expect("update Settings::title");
+    assert_eq!(settings_res["ok"], json!(true));
+
+    // Verify Home::title stayed 24, Detail::title became 28, Settings::title became 26
+    let doc = session.get_document().await;
+    assert_eq!(doc.active_screen, "Detail");
+    let src = session.get_source().await.source;
+    let parsed = refinel_core::parse_app(&src).expect("reparse");
+    let size_of = |screen_idx: usize| {
+        parsed.screens[screen_idx]
+            .view
+            .find_by_id("title")
+            .unwrap()
+            .prop("size")
+            .unwrap()
+            .value
+            .clone()
+    };
+    assert_eq!(size_of(0), refinel_core::ast::PropValue::Literal(refinel_core::ast::LiteralValue::Int(24)));
+    assert_eq!(size_of(1), refinel_core::ast::PropValue::Literal(refinel_core::ast::LiteralValue::Int(28)));
+    assert_eq!(size_of(2), refinel_core::ast::PropValue::Literal(refinel_core::ast::LiteralValue::Int(26)));
+
+    // Upsert an app-wide shared state via MCP
+    let shared_res = mcp
+        .backend()
+        .call_tool(
+            "apply_edits",
+            json!({
+                "edits": [{
+                    "op": "upsert_state",
+                    "shared": true,
+                    "name": "show-archived",
+                    "type": "bool",
+                    "initial": false
+                }]
+            }),
+        )
+        .await
+        .expect("upsert shared state");
+    assert_eq!(shared_res["ok"], json!(true));
+    assert_eq!(
+        session.get_state().await.shared_state.get("show-archived"),
+        Some(&RuntimeValue::Bool(false))
+    );
+
+    // Navigate back restores Home and keeps shared state updates
+    let back_diff = session
+        .navigate_back()
+        .await
+        .expect("navigate back")
+        .expect("back diff");
+    assert_eq!(back_diff.screen.as_deref(), Some("Home"));
+    assert_eq!(back_diff.can_go_back, Some(false));
+
+    // Direct select_screen jumps to Settings and mutating shared author-name carries back to Home
+    let sel = session.select_screen("Settings").await.expect("select Settings");
+    assert_eq!(sel.screen.as_deref(), Some("Settings"));
+    session
+        .set_state("author-name", RuntimeValue::Str("Jordan".to_string()))
+        .await
+        .expect("set shared author-name");
+    session.select_screen("Home").await.expect("select Home");
+    let final_state = session.get_state().await;
+    assert_eq!(final_state.screen, "Home");
+    assert_eq!(
+        final_state.shared_state.get("author-name"),
+        Some(&RuntimeValue::Str("Jordan".to_string()))
+    );
+}

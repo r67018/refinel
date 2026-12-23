@@ -1242,6 +1242,7 @@ pub fn build_component_preview_app(
     let screen = Screen {
         name: decl.name.clone(),
         name_span: span,
+        params: Vec::new(),
         states: Vec::new(),
         functions: Vec::new(),
         actions: vec![noop_action],

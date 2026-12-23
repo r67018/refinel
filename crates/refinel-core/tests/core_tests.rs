@@ -4856,6 +4856,7 @@ mod structured_editing_tests {
                 },
                 RewriteOp::UpsertState {
                     screen_name: Some("Home".to_string()),
+                    shared: false,
                     state: StateSpec {
                         name: "total".to_string(),
                         ty: TypeSpec::Int,
@@ -4938,6 +4939,7 @@ mod structured_editing_tests {
                 },
                 RewriteOp::RemoveState {
                     screen_name: Some("Home".to_string()),
+                    shared: false,
                     name: "total".to_string(),
                 },
                 RewriteOp::RemoveFunction {
@@ -4966,6 +4968,7 @@ mod structured_editing_tests {
         // New screen creation and removal.
         let second_screen = ScreenSpec {
             name: "Second".to_string(),
+            params: Vec::new(),
             states: vec![StateSpec {
                 name: "flag".to_string(),
                 ty: TypeSpec::Bool,
@@ -7022,6 +7025,215 @@ fn project_rewrite_edits_component_state_in_imported_component_file() {
     // 4. Re-resolve & verify succeeds cleanly
     let final_resolved = resolve(main_src, &files);
     assert!(refinel_core::verify::verify_app(main_src, &final_resolved.app).valid);
+}
+
+#[tokio::test]
+async fn navigation_shared_state_and_typed_screen_params_end_to_end() {
+    let source = r##"
+(app NotesApp
+  (state total-edits :int 0)
+  (state accent-label :string "Home")
+
+  (screen Home
+    (state draft :string "draft-1")
+
+    (action open-detail [note-id :int]
+      (do
+        (set! total-edits (+ total-edits 1))
+        (navigate Detail note-id draft)))
+
+    (action replace-settings []
+      (replace Settings))
+
+    (view
+      (vstack :id "root"
+        (text :id "header" :value (str accent-label ":" total-edits ":" draft))
+        (button :id "open_btn" :label "Open" :on-tap (call open-detail 42))
+        (button :id "settings_btn" :label "Settings" :on-tap (call replace-settings)))))
+
+  (screen Detail [note-id :int initial-title :string]
+    (state local-title :string initial-title)
+
+    (action save-and-back []
+      (do
+        (set! total-edits (+ total-edits 10))
+        (set! accent-label local-title)
+        (back)))
+
+    (view
+      (vstack :id "root"
+        (text :id "header" :value (str "Detail #" note-id " " local-title " (" total-edits ")"))
+        (button :id "back_btn" :label "Back" :on-tap (call save-and-back)))))
+
+  (screen Settings
+    (action go-home []
+      (replace Home))
+
+    (view
+      (vstack :id "root"
+        (text :id "header" :value (str "Settings " total-edits))
+        (button :id "home_btn" :label "Home" :on-tap (call go-home))))))
+"##;
+
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    let app = parse_app(source).expect("parse multi-screen app");
+    let mut rt = Runtime::new(app).expect("init runtime");
+    let host = MockCapabilityHost::new();
+
+    assert_eq!(rt.active_screen(), "Home");
+    assert!(!rt.can_go_back());
+    assert_eq!(rt.screens(), vec!["Home", "Detail", "Settings"]);
+
+    // Navigate Home -> Detail with typed params; shared state updates and local state is preserved on stack.
+    let diff = rt
+        .dispatch_action("open-detail", &[RuntimeValue::Int(42)], &host)
+        .await
+        .expect("navigate to Detail");
+    assert_eq!(diff.screen.as_deref(), Some("Detail"));
+    assert_eq!(diff.can_go_back, Some(true));
+    assert!(diff.replace_state);
+    assert!(diff.full_tree.is_some());
+    assert_eq!(rt.active_screen(), "Detail");
+    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(
+        rt.state().get("local-title"),
+        Some(&RuntimeValue::Str("draft-1".to_string()))
+    );
+
+    // Update Detail local state, then save and go back.
+    rt.set_state("local-title", RuntimeValue::Str("Updated".to_string()))
+        .expect("set local-title");
+    let back_diff = rt
+        .dispatch_action("save-and-back", &[], &host)
+        .await
+        .expect("back to Home");
+    assert_eq!(back_diff.screen.as_deref(), Some("Home"));
+    assert_eq!(back_diff.can_go_back, Some(false));
+    assert_eq!(rt.active_screen(), "Home");
+    // Shared state persisted from Detail, and Home's local draft was preserved on the stack.
+    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(11)));
+    assert_eq!(
+        rt.shared_state().get("accent-label"),
+        Some(&RuntimeValue::Str("Updated".to_string()))
+    );
+    assert_eq!(
+        rt.state().get("draft"),
+        Some(&RuntimeValue::Str("draft-1".to_string()))
+    );
+
+    // Replace Home -> Settings does not push onto the stack.
+    let rep_diff = rt
+        .dispatch_action("replace-settings", &[], &host)
+        .await
+        .expect("replace Settings");
+    assert_eq!(rep_diff.screen.as_deref(), Some("Settings"));
+    assert!(!rt.can_go_back());
+    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(11)));
+
+    // Direct screen switching to parameterized screen produces valid typed defaults while keeping shared state.
+    let sel_diff = rt.select_screen("Detail").expect("select Detail");
+    assert_eq!(sel_diff.screen.as_deref(), Some("Detail"));
+    assert_eq!(rt.state().get("note-id"), Some(&RuntimeValue::Int(0)));
+    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(11)));
+
+    // Screen-scoped node IDs: unscoped "header" is ambiguous across Home/Detail/Settings,
+    // while "Detail::header" or passing default screen edits only Detail's node.
+    let ambiguous = apply_rewrites(
+        source,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "header".to_string(),
+            prop: "size".to_string(),
+            value: LiteralValue::Int(24),
+        }],
+    );
+    assert!(matches!(
+        ambiguous,
+        Err(refinel_core::RewriteError::AmbiguousNodeId { .. })
+    ));
+
+    let scoped = apply_rewrites(
+        source,
+        &[RewriteOp::SetNodePropLiteral {
+            node_id: "Detail::header".to_string(),
+            prop: "size".to_string(),
+            value: LiteralValue::Int(24),
+        }],
+    )
+    .expect("scoped rewrite");
+    let reparsed = parse_app(&scoped).expect("reparse scoped");
+    assert!(reparsed.screens[0].view.find_by_id("header").unwrap().prop("size").is_none());
+    assert!(reparsed.screens[1].view.find_by_id("header").unwrap().prop("size").is_some());
+
+    // App-level shared state upsert and remove via RewriteOp.
+    let (with_shared, app2) = apply_and_verify(
+        source,
+        &[RewriteOp::UpsertState {
+            screen_name: None,
+            shared: true,
+            state: refinel_core::document::StateSpec {
+                name: "theme-accent".to_string(),
+                ty: refinel_core::document::TypeSpec::String,
+                initial: refinel_core::document::ExprSpec::Str("blue".to_string()),
+            },
+        }],
+    )
+    .expect("upsert shared state");
+    assert!(app2.find_state("theme-accent").is_some());
+
+    let (_, app3) = apply_and_verify(
+        &with_shared,
+        &[RewriteOp::RemoveState {
+            screen_name: None,
+            shared: true,
+            name: "theme-accent".to_string(),
+        }],
+    )
+    .expect("remove shared state");
+    assert!(app3.find_state("theme-accent").is_none());
+}
+
+#[test]
+fn verify_rejects_invalid_navigation_and_shared_state_conflicts() {
+    // 1. Entry screen with params is rejected
+    let entry_params = r##"
+(app BadEntry
+  (screen Home [id :int]
+    (view (vstack :id "root" (text :id "t" :value (str id))))))
+"##;
+    let rep = verify_source(entry_params);
+    assert!(!rep.valid);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "entry_screen_params"));
+
+    // 2. Unknown target screen and wrong arg type/arity are rejected
+    let bad_nav = r##"
+(app BadNav
+  (screen Home
+    (action go [] (navigate Missing))
+    (action go2 [] (navigate Detail "not-an-int"))
+    (view (vstack :id "root" (text :id "t" :value "hi"))))
+  (screen Detail [id :int]
+    (action mutate [] (set! id 2))
+    (view (vstack :id "root" (text :id "t" :value (str id))))))
+"##;
+    let rep = verify_source(bad_nav);
+    assert!(!rep.valid);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "unknown_screen"));
+    assert!(rep.diagnostics.iter().any(|d| d.code == "type_mismatch"));
+    assert!(rep.diagnostics.iter().any(|d| d.code == "immutable_screen_param"));
+
+    // 3. Screen state colliding with shared state is rejected
+    let dup = r##"
+(app DupState
+  (state count :int 0)
+  (screen Home
+    (state count :int 1)
+    (view (vstack :id "root" (text :id "t" :value (str count))))))
+"##;
+    let rep = verify_source(dup);
+    assert!(!rep.valid);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "duplicate_state"));
 }
 
 #[tokio::test]

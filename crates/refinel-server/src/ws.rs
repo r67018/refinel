@@ -158,6 +158,10 @@ enum WorkItem {
         name: String,
         value: RuntimeValue,
     },
+    SelectScreen {
+        screen: String,
+    },
+    NavigateBack,
     CommitEdit {
         ops: Vec<RewriteOp>,
         target: Option<crate::protocol::EditTarget>,
@@ -485,6 +489,26 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                 WorkItem::DismissVariants => {
                     worker_session.dismiss_variants().await;
                 }
+                WorkItem::SelectScreen { screen } => {
+                    if let Err(err) = worker_session.select_screen(&screen).await {
+                        send_direct(
+                            &worker_direct_tx,
+                            &ServerMessage::Error {
+                                message: err.to_string(),
+                            },
+                        );
+                    }
+                }
+                WorkItem::NavigateBack => {
+                    if let Err(err) = worker_session.navigate_back().await {
+                        send_direct(
+                            &worker_direct_tx,
+                            &ServerMessage::Error {
+                                message: err.to_string(),
+                            },
+                        );
+                    }
+                }
             }
         }
     });
@@ -629,6 +653,12 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                 }
                 Ok(ClientMessage::SetState { name, value }) => {
                     let _ = work_tx.send(WorkItem::SetState { name, value });
+                }
+                Ok(ClientMessage::SelectScreen { screen }) => {
+                    let _ = work_tx.send(WorkItem::SelectScreen { screen });
+                }
+                Ok(ClientMessage::NavigateBack) => {
+                    let _ = work_tx.send(WorkItem::NavigateBack);
                 }
                 Ok(ClientMessage::CommitEdit { ops }) => {
                     let _ = work_tx.send(WorkItem::CommitEdit { ops, target: None });

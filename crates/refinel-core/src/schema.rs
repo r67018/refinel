@@ -963,7 +963,8 @@ fn screen_reference() -> Value {
     json!({
         "shape": {
             "name": "string (screen identifier)",
-            "states": "[{name, type, initial}]",
+            "params": "optional [{name, type}] typed read-only screen parameters (entry screen must not declare params)",
+            "states": "[{name, type, initial}] (screen-local states; app-level shared states live on document.states)",
             "functions": "[{name, params: [{name, type}], return_type, body}]",
             "actions": "[{name, params?: [{name, type?}], body}]",
             "ticks": "[{every_ms?: number (>0), once_ms?: number (>0), when?: bool_expr, key?: expr, action: string, args?: [expr]}]",
@@ -974,7 +975,14 @@ fn screen_reference() -> Value {
             "naming": "Use lowercase English kebab-case IDs (prefer standard IDs so Studio localizes them automatically).",
             "standard_ids": standard_node_state_ids()
         },
+        "navigation": {
+            "navigate": { "kind": "navigate", "screen": "TargetScreen", "args": ["optional_arg_expr"] },
+            "replace": { "kind": "replace", "screen": "TargetScreen", "args": ["optional_arg_expr"] },
+            "back": { "kind": "back" }
+        },
         "notes": [
+            "App-level shared states can be declared with upsert_state (shared: true) and are readable/writable from every screen.",
+            "Node IDs are unique per screen; pass screen or 'ScreenName::node_id' when editing nodes across multiple screens.",
             "Screens can declare time-based loops in 'ticks' (on-tick) without needing any capability.",
             "Use upsert_tick / remove_tick for incremental timer edits, or pass 'ticks' inside replace_screen.",
             "Prefer zstack with align ':bottom-leading' (or ':top-leading'), clip: true, and dynamic offset-x / offset-y for 2D stages, scrolling scenes, and games."
@@ -1158,6 +1166,9 @@ fn statements_reference() -> Value {
             "let": { "kind": "let", "bindings": [{ "name": "x", "value": "expr" }], "body": "stmt" },
             "match": { "kind": "match", "scrutinee": "expr", "arms": [{ "pattern": "pattern_obj", "body": "stmt" }] },
             "animate": { "kind": "animate", "node": "node_id_with_animate_prop" },
+            "navigate": { "kind": "navigate", "screen": "TargetScreen", "args": ["optional_arg_expr", "..."] },
+            "replace": { "kind": "replace", "screen": "TargetScreen", "args": ["optional_arg_expr", "..."] },
+            "back": { "kind": "back" },
             "await": { "kind": "await", "expr": "async_capability_expr" },
             "expr": { "kind": "expr", "expr": "expr" }
         },
