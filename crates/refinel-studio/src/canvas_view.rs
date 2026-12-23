@@ -406,44 +406,22 @@ pub(crate) struct ComponentGridColors {
     pub major_line: Hsla,
 }
 
-pub(crate) fn resolve_component_preview_background(
-    client: &StudioClientState,
-    theme: &ResolvedTheme,
-) -> Hsla {
-    client
-        .canvas_snapshot()
-        .and_then(|s| {
-            s.tokens
-                .colors
-                .iter()
-                .find(|c| c.name == "background")
-                .or_else(|| s.tokens.colors.iter().find(|c| c.name == "bg"))
-        })
-        .and_then(|tok| {
-            let hex = if theme.is_dark { &tok.dark } else { &tok.light };
-            crate::theme::parse_hex_hsla(hex)
-        })
-        .unwrap_or(theme.canvas_bg)
-}
-
-pub(crate) fn component_grid_colors(background: Hsla) -> ComponentGridColors {
-    let rgba: gpui::Rgba = background.into();
-    let luminance = 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
-    let (minor_line, major_line) = if luminance < 0.5 {
-        (
-            theme::rgba_u8(226, 232, 240, 15),
-            theme::rgba_u8(226, 232, 240, 30),
-        )
+/// Returns a dedicated neutral workbench surface + grid palette for standalone component editing.
+/// Uses a slightly recessed light gray in Light mode and deep neutral charcoal in Dark mode so
+/// white/dark component surfaces stand out clearly while text and shadows remain true to theme.
+pub(crate) fn component_grid_colors(is_dark: bool) -> ComponentGridColors {
+    if is_dark {
+        ComponentGridColors {
+            background: theme::rgb_u8(11, 13, 18), // #0B0D12
+            minor_line: theme::rgba_u8(226, 232, 240, 20),
+            major_line: theme::rgba_u8(226, 232, 240, 42),
+        }
     } else {
-        (
-            theme::rgba_u8(15, 23, 42, 14),
-            theme::rgba_u8(15, 23, 42, 28),
-        )
-    };
-    ComponentGridColors {
-        background,
-        minor_line,
-        major_line,
+        ComponentGridColors {
+            background: theme::rgb_u8(235, 238, 243), // #EBEEF3
+            minor_line: theme::rgba_u8(15, 23, 42, 20),
+            major_line: theme::rgba_u8(15, 23, 42, 42),
+        }
     }
 }
 
@@ -564,7 +542,7 @@ pub fn render_canvas_tree(
 
     let component_grid_colors = opts
         .is_component_preview
-        .then(|| component_grid_colors(resolve_component_preview_background(client, theme)));
+        .then(|| component_grid_colors(theme.is_dark));
 
     let scroll_content = if opts.is_component_preview {
         div()

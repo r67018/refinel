@@ -961,78 +961,22 @@ fn component_grid_lines_skips_edges_and_marks_major_lines() {
 }
 
 #[test]
-fn component_grid_colors_adapts_contrast_to_background_luminance() {
-    let light_grid = component_grid_colors(theme::rgb_u8(248, 250, 252));
+fn component_grid_colors_separates_workbench_surface_from_component_surfaces() {
+    let light_grid = component_grid_colors(false);
+    let light_bg: gpui::Rgba = light_grid.background.into();
     let light_minor: gpui::Rgba = light_grid.minor_line.into();
     let light_major: gpui::Rgba = light_grid.major_line.into();
+    // Recessed neutral light gray keeps pure-white cards distinct while dark text remains crisp.
+    assert!(light_bg.r > 0.85 && light_bg.r < 0.96);
     assert!(light_minor.r < 0.2 && light_major.r < 0.2);
     assert!(light_major.a > light_minor.a);
 
-    let dark_grid = component_grid_colors(theme::rgb_u8(15, 23, 42));
+    let dark_grid = component_grid_colors(true);
+    let dark_bg: gpui::Rgba = dark_grid.background.into();
     let dark_minor: gpui::Rgba = dark_grid.minor_line.into();
     let dark_major: gpui::Rgba = dark_grid.major_line.into();
+    // Deep neutral dark charcoal keeps dark slate cards distinct while light text remains crisp.
+    assert!(dark_bg.r < 0.08 && dark_bg.g < 0.08 && dark_bg.b < 0.10);
     assert!(dark_minor.r > 0.8 && dark_major.r > 0.8);
     assert!(dark_major.a > dark_minor.a);
-}
-
-#[test]
-fn resolve_component_preview_background_prefers_background_then_bg_then_theme() {
-    let mut client = StudioClientState::new("ws://127.0.0.1:0/ws".into(), true);
-    let light_theme = ResolvedTheme::for_dark(false);
-    let dark_theme = ResolvedTheme::for_dark(true);
-
-    // Without snapshot, falls back to theme.canvas_bg.
-    assert_eq!(
-        resolve_component_preview_background(&client, &light_theme),
-        light_theme.canvas_bg
-    );
-    assert_eq!(
-        resolve_component_preview_background(&client, &dark_theme),
-        dark_theme.canvas_bg
-    );
-
-    // Prefers "background" token over legacy "bg" token.
-    client.snapshot = Some(refinel_core::RuntimeSnapshot {
-        app_name: "Test".to_string(),
-        screen: "Card".to_string(),
-        screens: vec!["Home".to_string()],
-        can_go_back: false,
-        tokens: refinel_core::TokensSnapshot {
-            colors: vec![
-                refinel_core::ColorTokenSnapshot {
-                    name: "bg".to_string(),
-                    light: "#111111".to_string(),
-                    dark: "#222222".to_string(),
-                },
-                refinel_core::ColorTokenSnapshot {
-                    name: "background".to_string(),
-                    light: "#FAF8F5".to_string(),
-                    dark: "#101828".to_string(),
-                },
-            ],
-            spaces: Vec::new(),
-            radii: Vec::new(),
-            styles: Vec::new(),
-            assets: Vec::new(),
-            project_root: None,
-            screens: Vec::new(),
-            screen_summaries: Vec::new(),
-            components: Vec::new(),
-            usage_counts: std::collections::BTreeMap::new(),
-        },
-        capabilities: Vec::new(),
-        state: std::collections::BTreeMap::new(),
-        shared_state: std::collections::BTreeMap::new(),
-        tree: motion_test_node("root"),
-        revision: 1,
-        component_prop_links: Default::default(),
-    });
-    assert_eq!(
-        resolve_component_preview_background(&client, &light_theme),
-        theme::parse_hex_hsla("#FAF8F5").unwrap()
-    );
-    assert_eq!(
-        resolve_component_preview_background(&client, &dark_theme),
-        theme::parse_hex_hsla("#101828").unwrap()
-    );
 }
