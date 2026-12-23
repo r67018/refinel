@@ -12,3 +12,4 @@ local.properties
 .direnv
 *.swp
 tmp.rfl
+/examples/tmp/
