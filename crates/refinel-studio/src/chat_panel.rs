@@ -1330,7 +1330,27 @@ pub(crate) fn format_designer_tool_label(tool: &ToolExecutionRecord) -> String {
         return format_designer_tool_summary(trimmed);
     }
     match tool.name.as_str() {
-        "get_source" | "get_selection" | "get_state" => "画面を確認".to_string(),
+        "get_source" | "get_document" | "get_selection" | "get_state" => "画面を確認".to_string(),
+        "list_components" | "get_component" => "コンポーネントを確認".to_string(),
+        "list_assets" => "画像を確認".to_string(),
+        "upsert_component" => {
+            if let Some(name) = trimmed.strip_prefix("コンポーネント · ")
+                && !name.is_empty()
+            {
+                format!("コンポーネント · {name}")
+            } else {
+                "コンポーネントを更新".to_string()
+            }
+        }
+        "remove_component" => {
+            if let Some(name) = trimmed.strip_prefix("コンポーネント · ")
+                && !name.is_empty()
+            {
+                format!("コンポーネントを削除 · {name}")
+            } else {
+                "コンポーネントを削除".to_string()
+            }
+        }
         "replace_screen" => "画面を更新".to_string(),
         "propose_variants" => {
             if trimmed.starts_with("比較案") {
@@ -1424,6 +1444,12 @@ fn format_designer_tool_summary(summary: &str) -> String {
 fn designer_label_for_tool_name(name: &str) -> Option<&'static str> {
     match name {
         "get_source" | "get_document" | "get_selection" | "get_state" => Some("画面を確認"),
+        "list_components" | "get_component" => Some("コンポーネントを確認"),
+        "upsert_component" => Some("コンポーネントを更新"),
+        "remove_component" => Some("コンポーネントを削除"),
+        "list_assets" => Some("画像を確認"),
+        "upsert_asset" => Some("画像を更新"),
+        "remove_asset" => Some("画像を削除"),
         "get_language_reference" => Some("仕様を確認"),
         "replace_screen" => Some("画面を更新"),
         "propose_variants" => Some("比較案を作成"),
@@ -1463,6 +1489,13 @@ const STRUCTURED_TOOL_NAMES: &[&str] = &[
     "get_selection",
     "get_state",
     "get_language_reference",
+    "list_components",
+    "get_component",
+    "upsert_component",
+    "remove_component",
+    "list_assets",
+    "upsert_asset",
+    "remove_asset",
     "insert_node",
     "replace_node",
     "apply_edits",
@@ -2113,6 +2146,45 @@ mod tests {
         assert_eq!(
             format_designer_tool_summary("remove: inc_btn · 削除"),
             "inc_btn · 削除"
+        );
+
+        let comp_upsert = ToolExecutionRecord {
+            id: "9".to_string(),
+            name: "upsert_component".to_string(),
+            detail: "コンポーネント · AppNavBar".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(
+            format_designer_tool_label(&comp_upsert),
+            "コンポーネント · AppNavBar"
+        );
+        let comp_remove = ToolExecutionRecord {
+            id: "10".to_string(),
+            name: "remove_component".to_string(),
+            detail: "コンポーネント · AppNavBar".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(
+            format_designer_tool_label(&comp_remove),
+            "コンポーネントを削除 · AppNavBar"
+        );
+        let comp_list = ToolExecutionRecord {
+            id: "11".to_string(),
+            name: "list_components".to_string(),
+            detail: "コンポーネント一覧".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(format_designer_tool_label(&comp_list), "コンポーネントを確認");
+        let asset_list = ToolExecutionRecord {
+            id: "12".to_string(),
+            name: "list_assets".to_string(),
+            detail: "画像一覧".to_string(),
+            status: ToolRunStatus::Success,
+        };
+        assert_eq!(format_designer_tool_label(&asset_list), "画像を確認");
+        assert_eq!(
+            format_designer_tool_summary("upsert_component: コンポーネント · Card, list_assets: 画像一覧"),
+            "コンポーネントを更新・画像を確認"
         );
     }
 

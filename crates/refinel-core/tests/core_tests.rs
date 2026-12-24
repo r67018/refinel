@@ -6957,6 +6957,17 @@ fn language_schema_reference_covers_all_view_kinds_and_topics() {
     assert!(summary.contains("ticks"));
     assert!(summary.contains("get_language_reference"));
 
+    assert!(
+        all["components"]["separation_guideline"]
+            .as_str()
+            .is_some_and(|s| s.contains("upsert_component") && s.contains("moderate"))
+    );
+    assert!(
+        all["screen"]["separation_guideline"]
+            .as_str()
+            .is_some_and(|s| s.contains("2-4") && s.contains("moderate"))
+    );
+
     let std_ids = all["screen"]["component_states"]["standard_ids"]
         .as_array()
         .expect("standard component state ids");

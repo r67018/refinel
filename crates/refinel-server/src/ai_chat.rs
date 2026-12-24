@@ -1005,10 +1005,10 @@ impl AiChatEngine {
         let enriched_user_prompt = format!("{user_prompt}\n\n{context_header}\n{inline_context}");
         let mut conversation = match target {
             AgentTarget::Screen => {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.conversation
-                    .push(ConversationItem::User(user_prompt.to_string()));
-                st.conversation.clone()
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut conv = st.conversation.clone();
+                conv.push(ConversationItem::User(user_prompt.to_string()));
+                conv
             }
             AgentTarget::Node { .. } => vec![ConversationItem::User(user_prompt.to_string())],
         };
@@ -1034,7 +1034,7 @@ impl AiChatEngine {
             AgentTarget::Screen => Some(self.session.active_screen_name().await),
             AgentTarget::Node { .. } => None,
         };
-        let allow_new_screens = matches!(target, AgentTarget::Screen)
+        let mut allow_new_screens = matches!(target, AgentTarget::Screen)
             && (allows_multi_screen_creation(user_prompt)
                 || self.session.get_document().await.document.screens.len() > 1);
         let system_prompt = build_system_prompt(
@@ -1091,6 +1091,33 @@ impl AiChatEngine {
                 }
                 self.agent_push_streaming_delta(target, &cleaned);
             };
+
+            let (existing_components, existing_screens, active_screen_before) =
+                if matches!(target, AgentTarget::Screen) {
+                    let doc_resp = self.session.get_document().await;
+                    let components = doc_resp
+                        .document
+                        .components
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .collect::<std::collections::HashSet<_>>();
+                    let screens = doc_resp
+                        .document
+                        .screens
+                        .iter()
+                        .map(|s| s.name.clone())
+                        .collect::<std::collections::HashSet<_>>();
+                    if screens.len() > 1 {
+                        allow_new_screens = true;
+                    }
+                    (components, screens, doc_resp.active_screen)
+                } else {
+                    (
+                        std::collections::HashSet::new(),
+                        std::collections::HashSet::new(),
+                        String::new(),
+                    )
+                };
 
             let turn_cfg = effective_config_for_turn(cfg, turn, had_tool_error);
             let provider_conversation = conversation_window(&conversation, MAX_CONVERSATION_ITEMS);
@@ -1409,10 +1436,18 @@ impl AiChatEngine {
                 !tool_results.is_empty() && tool_results.iter().all(|r| !r.is_error);
             conversation.push(ConversationItem::ToolResults(tool_results));
 
+            let staged_only = matches!(target, AgentTarget::Screen)
+                && turn_only_staged_unmounted_definitions(
+                    &turn_out.tool_calls,
+                    &existing_components,
+                    &existing_screens,
+                    &active_screen_before,
+                );
             let can_finish_immediately = turn_is_pure_edit
                 && all_succeeded
                 && (applied_edit || proposed_variants)
-                && !(allow_new_screens && is_explicit_continuation_text(&turn_text));
+                && !staged_only
+                && !is_explicit_continuation_text(&turn_text);
             if can_finish_immediately {
                 match target {
                     AgentTarget::Screen => {
@@ -1527,20 +1562,8 @@ impl AiChatEngine {
             .get("op")
             .and_then(Value::as_str)
             .or_else(|| edit.get("tool").and_then(Value::as_str));
-        if matches!(
-            op_name,
-            Some(
-                "replace_screen"
-                    | "remove_screen"
-                    | "upsert_component"
-                    | "remove_component"
-                    | "upsert_action"
-                    | "remove_action"
-                    | "upsert_state"
-                    | "remove_state"
-            )
-        ) {
-            // Defer cross-referencing screen, component, state, and action edits so they verify atomically together.
+        if op_name != Some("update_node") {
+            // Defer structural, component, screen, and cross-referencing edits so they verify atomically together.
             return;
         }
         let single_args = json!({ "edits": [edit] });
@@ -2278,6 +2301,25 @@ impl AiChatEngine {
             } else {
                 sanitize_reply(&format!("{}\n{}", partial.trim(), err_msg))
             };
+            if !outcome.executed_tools.is_empty() || outcome.applied_edit || outcome.proposed_variants {
+                let mut conversation = outcome.conversation;
+                sanitize_conversation_history(&mut conversation);
+                if matches!(
+                    conversation.last(),
+                    Some(ConversationItem::User(_) | ConversationItem::ToolResults(_))
+                ) {
+                    conversation.push(ConversationItem::Assistant {
+                        text: content.clone(),
+                        tool_calls: Vec::new(),
+                    });
+                }
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.active_request_seq == req_seq {
+                    trim_conversation_history(&mut conversation, MAX_CONVERSATION_ITEMS);
+                    st.conversation = conversation;
+                    st.cli_session_id = outcome.cli_session_id;
+                }
+            }
             let summary = summarize_tool_records(&outcome.executed_tools);
             return self.push_message_for_request(
                 req_seq,
@@ -2289,18 +2331,11 @@ impl AiChatEngine {
             );
         }
 
-        let mut conversation = outcome.conversation;
+        let summary = summarize_tool_records(&outcome.executed_tools);
         let partial_stream = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.active_request_seq == req_seq {
-                trim_conversation_history(&mut conversation, MAX_CONVERSATION_ITEMS);
-                st.conversation = conversation;
-                st.cli_session_id = outcome.cli_session_id;
-            }
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.streaming_text.clone()
         };
-
-        let summary = summarize_tool_records(&outcome.executed_tools);
         let content = if outcome.was_cancelled {
             let base = if !partial_stream.trim().is_empty() {
                 partial_stream.trim()
@@ -2323,6 +2358,27 @@ impl AiChatEngine {
         } else {
             empty_response_message(outcome.empty_finish_reason.as_deref())
         };
+
+        let mut conversation = outcome.conversation;
+        sanitize_conversation_history(&mut conversation);
+        if matches!(conversation.last(), Some(ConversationItem::User(_))) {
+            // Never leave an unanswered trailing user turn in conversation history
+            // (e.g. after cancellation or an empty provider turn).
+            conversation.pop();
+        } else if matches!(conversation.last(), Some(ConversationItem::ToolResults(_))) {
+            conversation.push(ConversationItem::Assistant {
+                text: content.clone(),
+                tool_calls: Vec::new(),
+            });
+        }
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.active_request_seq == req_seq {
+                trim_conversation_history(&mut conversation, MAX_CONVERSATION_ITEMS);
+                st.conversation = conversation;
+                st.cli_session_id = outcome.cli_session_id;
+            }
+        }
 
         self.push_message_for_request(
             req_seq,
@@ -3755,17 +3811,12 @@ async fn build_inline_context(
         AiEditScope::Node { node_id } => {
             let (snapshot, _) = session.snapshot().await;
             let resolved_node = snapshot.tree.find_by_id(node_id);
-            let mut node_spec = Value::Null;
-            if let Some(screens) = doc_val.get("screens").and_then(Value::as_array) {
-                for s in screens {
-                    if let Some(view) = s.get("view")
-                        && let Some(found) = find_json_node_by_id(view, node_id)
-                    {
-                        node_spec = found;
-                        break;
-                    }
-                }
-            }
+            let node_spec = resolve_node_spec_in_document(
+                &doc_val,
+                &doc_resp.active_screen,
+                node_id,
+                resolved_node,
+            );
             let mut payload = serde_json::Map::new();
             payload.insert("node_id".to_string(), json!(node_id));
             payload.insert("active_screen".to_string(), json!(doc_resp.active_screen));
@@ -3785,6 +3836,73 @@ async fn build_inline_context(
             serde_json::to_string(&Value::Object(payload)).unwrap_or_default()
         }
     }
+}
+
+fn resolve_node_spec_in_document(
+    doc_val: &Value,
+    active_screen: &str,
+    node_id: &str,
+    resolved_node: Option<&RenderNode>,
+) -> Value {
+    let base_id = node_id.split_once('#').map_or(node_id, |(prefix, _)| prefix);
+    let screens = doc_val.get("screens").and_then(Value::as_array);
+    let active_view = screens.and_then(|arr| {
+        arr.iter()
+            .find(|s| s.get("name").and_then(Value::as_str) == Some(active_screen))
+            .and_then(|s| s.get("view"))
+    });
+
+    if let Some(view) = active_view {
+        if let Some(found) = find_json_node_by_id(view, base_id) {
+            return found;
+        }
+        if let Some(found) = resolve_component_instance_node_spec(doc_val, view, base_id) {
+            return found;
+        }
+    }
+
+    if let Some(arr) = screens {
+        for s in arr {
+            if s.get("name").and_then(Value::as_str) == Some(active_screen) {
+                continue;
+            }
+            if let Some(view) = s.get("view") {
+                if let Some(found) = find_json_node_by_id(view, base_id) {
+                    return found;
+                }
+                if let Some(found) = resolve_component_instance_node_spec(doc_val, view, base_id) {
+                    return found;
+                }
+            }
+        }
+    }
+
+    if let Some(rn) = resolved_node {
+        return json!({
+            "id": rn.id,
+            "kind": rn.kind,
+        });
+    }
+    Value::Null
+}
+
+fn resolve_component_instance_node_spec(
+    doc_val: &Value,
+    root_view: &Value,
+    namespaced_id: &str,
+) -> Option<Value> {
+    let (instance_id, rest) = namespaced_id.split_once('/')?;
+    let instance_node = find_json_node_by_id(root_view, instance_id)?;
+    let comp_name = instance_node.get("kind").and_then(Value::as_str)?;
+    let components = doc_val.get("components").and_then(Value::as_array)?;
+    let comp = components
+        .iter()
+        .find(|c| c.get("name").and_then(Value::as_str) == Some(comp_name))?;
+    let comp_view = comp.get("view")?;
+    if let Some(found) = find_json_node_by_id(comp_view, rest) {
+        return Some(found);
+    }
+    resolve_component_instance_node_spec(doc_val, comp_view, rest)
 }
 
 pub(crate) fn is_mutating_tool(name: &str) -> bool {
@@ -3858,6 +3976,25 @@ fn allows_multi_screen_creation(user_prompt: &str) -> bool {
         "ページ遷移",
         "画面繊維",
         "遷移",
+        "画面を分け",
+        "画面を分離",
+        "画面を分割",
+        "画面分離",
+        "画面分割",
+        "ページを分け",
+        "ページを分離",
+        "ページを分割",
+        "詳細画面",
+        "設定画面",
+        "プロフィール画面",
+        "検索画面",
+        "一覧画面",
+        "作成画面",
+        "編集画面",
+        "ログイン画面",
+        "詳細ページ",
+        "設定ページ",
+        "プロフィールページ",
         "マルチ画面",
         "マルチページ",
         "multi-screen",
@@ -3866,6 +4003,13 @@ fn allows_multi_screen_creation(user_prompt: &str) -> bool {
         "multi-page",
         "multi page",
         "multiple page",
+        "split screen",
+        "separate screen",
+        "detail screen",
+        "settings screen",
+        "profile screen",
+        "detail page",
+        "settings page",
         "all screens",
         "each screen",
         "all pages",
@@ -3877,9 +4021,121 @@ fn allows_multi_screen_creation(user_prompt: &str) -> bool {
         "screens",
         "pages",
     ];
-    MULTI_SCREEN_HINTS
+    if MULTI_SCREEN_HINTS
         .iter()
         .any(|kw| norm.contains(kw) || lower.contains(kw))
+    {
+        return true;
+    }
+
+    const APP_NOUNS_JA: &[&str] = &["アプリ", "サービス", "システム", "サイト", "クローン", "風"];
+    const BUILD_VERBS_JA: &[&str] = &[
+        "作",
+        "構築",
+        "設計",
+        "再現",
+        "開発",
+        "実装",
+        "組み",
+        "用意",
+        "リデザイン",
+        "刷新",
+    ];
+    if APP_NOUNS_JA.iter().any(|noun| norm.contains(noun))
+        && BUILD_VERBS_JA.iter().any(|verb| norm.contains(verb))
+    {
+        return true;
+    }
+
+    const APP_NOUNS_EN: &[&str] = &[
+        " app",
+        "application",
+        "website",
+        " site",
+        "dashboard",
+        "client",
+    ];
+    const BUILD_VERBS_EN: &[&str] = &["build ", "create ", "make ", "design ", "clone "];
+    APP_NOUNS_EN.iter().any(|noun| lower.contains(noun))
+        && BUILD_VERBS_EN.iter().any(|verb| lower.contains(verb))
+}
+
+fn turn_only_staged_unmounted_definitions(
+    tool_calls: &[ProviderToolCall],
+    existing_components: &std::collections::HashSet<String>,
+    existing_screens: &std::collections::HashSet<String>,
+    active_screen: &str,
+) -> bool {
+    let mut saw_new_definition = false;
+    let mut saw_mounted_or_existing_edit = false;
+
+    let mut inspect_op = |op_name: &str, args: &Value| match op_name {
+        "upsert_component" => {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !name.is_empty() && !existing_components.contains(name) {
+                saw_new_definition = true;
+            } else {
+                saw_mounted_or_existing_edit = true;
+            }
+        }
+        "replace_screen" => {
+            let target_name = args
+                .get("screen_name")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    args.get("screen")
+                        .and_then(|s| s.get("name"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .unwrap_or("");
+            if !target_name.is_empty()
+                && target_name != active_screen.trim()
+                && !existing_screens.contains(target_name)
+            {
+                saw_new_definition = true;
+            } else {
+                saw_mounted_or_existing_edit = true;
+            }
+        }
+        "upsert"
+        | "upsert_action"
+        | "upsert_state"
+        | "upsert_token"
+        | "upsert_style"
+        | "upsert_asset"
+        | "upsert_record"
+        | "upsert_enum"
+        | "upsert_function"
+        | "upsert_tick"
+        | "set_capabilities" => {}
+        _ => {
+            saw_mounted_or_existing_edit = true;
+        }
+    };
+
+    for call in tool_calls {
+        if call.name == "apply_edits"
+            && let Some(edits) = call.arguments.get("edits").and_then(Value::as_array)
+        {
+            for edit in edits {
+                if let Some(op) = edit.get("op").and_then(Value::as_str) {
+                    inspect_op(op, edit);
+                } else if let Some(tool) = edit.get("tool").and_then(Value::as_str) {
+                    let args = edit.get("arguments").unwrap_or(&Value::Null);
+                    inspect_op(tool, args);
+                }
+            }
+        } else {
+            inspect_op(&call.name, &call.arguments);
+        }
+    }
+
+    saw_new_definition && !saw_mounted_or_existing_edit
 }
 
 fn is_non_retryable_empty_finish_reason(reason: Option<&str>) -> bool {
@@ -3940,19 +4196,51 @@ pub(crate) fn validate_screen_scoped_tool_call_with_policy(
             let Some(edits) = arguments.get("edits").and_then(Value::as_array) else {
                 return Ok(());
             };
+            let batch_updates_active_screen = edits.iter().any(|edit| {
+                let (op, args) = if let Some(op) = edit.get("op").and_then(Value::as_str) {
+                    (op, edit)
+                } else if let Some(tool) = edit.get("tool").and_then(Value::as_str) {
+                    (tool, edit.get("arguments").unwrap_or(&Value::Null))
+                } else {
+                    return false;
+                };
+                op == "replace_screen" && replace_screen_targets_screen(args, active_screen)
+            });
+            let allow_additional_screens = allow_new_screens || batch_updates_active_screen;
             for (idx, edit) in edits.iter().enumerate() {
                 if edit.get("op").and_then(Value::as_str) == Some("replace_screen") {
-                    validate_replace_screen_arguments(active_screen, edit, allow_new_screens)
+                    validate_replace_screen_arguments(active_screen, edit, allow_additional_screens)
                         .map_err(|err| format!("edits[{idx}]: {err}"))?;
                 } else if edit.get("tool").and_then(Value::as_str) == Some("replace_screen") {
                     let args = edit.get("arguments").unwrap_or(&Value::Null);
-                    validate_replace_screen_arguments(active_screen, args, allow_new_screens)
+                    validate_replace_screen_arguments(active_screen, args, allow_additional_screens)
                         .map_err(|err| format!("edits[{idx}]: {err}"))?;
                 }
             }
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+fn replace_screen_targets_screen(arguments: &Value, expected_screen: &str) -> bool {
+    let expected = expected_screen.trim();
+    let screen_name_arg = arguments
+        .get("screen_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let screen_name_field = arguments
+        .get("screen")
+        .and_then(|s| s.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    match (screen_name_arg, screen_name_field) {
+        (Some(a), Some(b)) => a == expected && b == expected,
+        (Some(a), None) => a == expected,
+        (None, Some(b)) => b == expected,
+        (None, None) => false,
     }
 }
 
@@ -4404,6 +4692,13 @@ fn format_tool_detail(name: &str, args: &Value) -> String {
             .and_then(Value::as_str)
             .map(|name| format!("コンポーネント · {name}"))
             .unwrap_or_else(|| "コンポーネント".to_string()),
+        "list_components" => "コンポーネント一覧".to_string(),
+        "get_component" => args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| format!("コンポーネント確認 · {name}"))
+            .unwrap_or_else(|| "コンポーネント確認".to_string()),
+        "list_assets" => "画像一覧".to_string(),
         "upsert_token" | "remove_token" => {
             let category = args
                 .get("category")
@@ -4536,10 +4831,15 @@ fn format_upsert_detail(args: &Value) -> String {
         "style" => name
             .map(|n| format!("スタイルを変更 · {n}"))
             .unwrap_or_else(|| "スタイルを変更".to_string()),
+        "asset" => name
+            .map(|n| format!("画像を更新 · {n}"))
+            .unwrap_or_else(|| "画像を更新".to_string()),
         "record" | "enum" => "データ構成を変更".to_string(),
         "function" => "処理を変更".to_string(),
         "state" => "状態を変更".to_string(),
-        "action" => "動きを変更".to_string(),
+        "action" | "tick" | "on_appear" | "on_disappear" | "on_change" => {
+            "動きを変更".to_string()
+        }
         _ => "構成を変更".to_string(),
     }
 }
@@ -4615,8 +4915,13 @@ fn format_remove_detail(args: &Value) -> String {
         "token" => name
             .map(|n| format!("トークンを削除 · {n}"))
             .unwrap_or_else(|| "トークンを削除".to_string()),
+        "asset" => name
+            .map(|n| format!("画像を削除 · {n}"))
+            .unwrap_or_else(|| "画像を削除".to_string()),
         "state" => "状態を削除".to_string(),
-        "action" => "動きを削除".to_string(),
+        "action" | "tick" | "on_appear" | "on_disappear" | "on_change" => {
+            "動きを削除".to_string()
+        }
         "function" => "処理を削除".to_string(),
         "record" | "enum" => "データ構成を削除".to_string(),
         _ => "削除".to_string(),
@@ -4980,7 +5285,14 @@ mod tests {
             "Youtubeのアプリを作成して。各画面まで作成して"
         ));
         assert!(allows_multi_screen_creation("全画面を作成してください"));
+        assert!(allows_multi_screen_creation("ECアプリを作って"));
+        assert!(allows_multi_screen_creation("タスク管理アプリを作成して"));
+        assert!(allows_multi_screen_creation("設定画面を追加して"));
+        assert!(allows_multi_screen_creation("一覧と詳細で画面を分離して"));
+        assert!(allows_multi_screen_creation("Build a shopping app"));
         assert!(!allows_multi_screen_creation("タイトルの色を赤にして"));
+        assert!(!allows_multi_screen_creation("アプリ名を Demo にして"));
+        assert!(!allows_multi_screen_creation("デモを作って"));
 
         let new_screen = json!({
             "screen_name": "Discover",
@@ -4998,6 +5310,37 @@ mod tests {
                 .is_ok()
         );
 
+        let atomic_multi_screen = json!({
+            "edits": [
+                {
+                    "op": "replace_screen",
+                    "screen_name": "Game",
+                    "screen": {
+                        "name": "Game",
+                        "view": { "id": "game_root", "kind": "vstack" }
+                    }
+                },
+                {
+                    "op": "replace_screen",
+                    "screen_name": "Settings",
+                    "screen": {
+                        "name": "Settings",
+                        "view": { "id": "settings_root", "kind": "vstack" }
+                    }
+                }
+            ]
+        });
+        assert!(
+            validate_screen_scoped_tool_call_with_policy(
+                "Game",
+                "apply_edits",
+                &atomic_multi_screen,
+                false
+            )
+            .is_ok(),
+            "apply_edits updating active screen and adding screens atomically must be allowed"
+        );
+
         let mismatched = json!({
             "screen_name": "Game",
             "screen": {
@@ -5009,6 +5352,104 @@ mod tests {
             validate_screen_scoped_tool_call_with_policy("Game", "replace_screen", &mismatched, true)
                 .is_err()
         );
+
+        let atomic_mismatched = json!({
+            "edits": [
+                {
+                    "op": "replace_screen",
+                    "screen_name": "Game",
+                    "screen": {
+                        "name": "Game",
+                        "view": { "id": "game_root", "kind": "vstack" }
+                    }
+                },
+                {
+                    "op": "replace_screen",
+                    "screen_name": "Settings",
+                    "screen": {
+                        "name": "Wrong",
+                        "view": { "id": "settings_root", "kind": "vstack" }
+                    }
+                }
+            ]
+        });
+        assert!(
+            validate_screen_scoped_tool_call_with_policy(
+                "Game",
+                "apply_edits",
+                &atomic_mismatched,
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn turn_staging_detector_continues_only_for_unmounted_new_definitions() {
+        let existing_components: std::collections::HashSet<String> =
+            ["ExistingNav".to_string()].into_iter().collect();
+        let existing_screens: std::collections::HashSet<String> =
+            ["Home".to_string()].into_iter().collect();
+
+        let new_component_only = vec![ProviderToolCall {
+            id: "c1".to_string(),
+            name: "upsert_component".to_string(),
+            arguments: json!({ "name": "ProductCard", "view": { "id": "root", "kind": "vstack" } }),
+            extra_content: None,
+        }];
+        assert!(turn_only_staged_unmounted_definitions(
+            &new_component_only,
+            &existing_components,
+            &existing_screens,
+            "Home"
+        ));
+
+        let existing_component_update = vec![ProviderToolCall {
+            id: "c2".to_string(),
+            name: "upsert_component".to_string(),
+            arguments: json!({ "name": "ExistingNav", "view": { "id": "root", "kind": "hstack" } }),
+            extra_content: None,
+        }];
+        assert!(!turn_only_staged_unmounted_definitions(
+            &existing_component_update,
+            &existing_components,
+            &existing_screens,
+            "Home"
+        ));
+
+        let new_screen_only = vec![ProviderToolCall {
+            id: "c3".to_string(),
+            name: "replace_screen".to_string(),
+            arguments: json!({
+                "screen_name": "Detail",
+                "screen": { "name": "Detail", "view": { "id": "detail", "kind": "vstack" } }
+            }),
+            extra_content: None,
+        }];
+        assert!(turn_only_staged_unmounted_definitions(
+            &new_screen_only,
+            &existing_components,
+            &existing_screens,
+            "Home"
+        ));
+
+        let component_and_home = vec![ProviderToolCall {
+            id: "c4".to_string(),
+            name: "apply_edits".to_string(),
+            arguments: json!({
+                "edits": [
+                    { "op": "upsert_component", "name": "ProductCard", "view": { "id": "root", "kind": "vstack" } },
+                    { "op": "replace_screen", "screen_name": "Home", "screen": { "name": "Home", "view": { "id": "root", "kind": "vstack" } } }
+                ]
+            }),
+            extra_content: None,
+        }];
+        assert!(!turn_only_staged_unmounted_definitions(
+            &component_and_home,
+            &existing_components,
+            &existing_screens,
+            "Home"
+        ));
     }
 
     #[test]
@@ -5199,5 +5640,315 @@ mod tests {
             )),
             "conversation must not persist empty assistant turns"
         );
+    }
+
+    #[tokio::test]
+    async fn live_agent_continues_after_staging_new_component_and_splits_screens() {
+        let source = r#"(app Demo (screen Home (view (vstack :id "root" (text :id "title" :value "Hello")))))"#;
+        let session = Arc::new(DevSession::from_source(source.to_string(), None).expect("session"));
+
+        let turn1_args = json!({
+            "name": "ProductCard",
+            "params": [{ "name": "title", "type": "string" }],
+            "view": {
+                "id": "card_root",
+                "kind": "vstack",
+                "children": [
+                    { "id": "card_title", "kind": "text", "props": { "value": { "kind": "var", "name": "title" } } }
+                ]
+            }
+        })
+        .to_string();
+        let turn1_sse = format!(
+            "data: {}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call-comp",
+                            "type": "function",
+                            "function": {
+                                "name": "upsert_component",
+                                "arguments": turn1_args
+                            }
+                        }]
+                    },
+                    "finish_reason": Value::Null
+                }]
+            })
+        );
+
+        let turn2_args = json!({
+            "edits": [
+                {
+                    "op": "upsert_action",
+                    "shared": true,
+                    "name": "open-detail",
+                    "body": { "kind": "navigate", "screen": "Detail" }
+                },
+                {
+                    "op": "replace_screen",
+                    "screen_name": "Home",
+                    "screen": {
+                        "name": "Home",
+                        "view": {
+                            "id": "root",
+                            "kind": "vstack",
+                            "children": [
+                                { "id": "featured", "kind": "ProductCard", "props": { "title": "Coffee" } },
+                                { "id": "detail_btn", "kind": "button", "props": { "label": "詳細", "on-tap": { "action": "open-detail", "args": [] } } }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "op": "replace_screen",
+                    "screen_name": "Detail",
+                    "screen": {
+                        "name": "Detail",
+                        "view": {
+                            "id": "detail_root",
+                            "kind": "vstack",
+                            "children": [
+                                { "id": "detail_card", "kind": "ProductCard", "props": { "title": "Coffee Detail" } }
+                            ]
+                        }
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let turn2_sse = format!(
+            "data: {}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call-screens",
+                            "type": "function",
+                            "function": {
+                                "name": "apply_edits",
+                                "arguments": turn2_args
+                            }
+                        }]
+                    },
+                    "finish_reason": Value::Null
+                }]
+            })
+        );
+
+        let (base_url, recorded, server) =
+            spawn_mock_openai_server(vec![turn1_sse, turn2_sse]).await;
+
+        let mut cfg = AiConfig {
+            backend: AiBackendKind::OpenAiCompatibleApi,
+            api_base_url: base_url,
+            api_model: "mock-model".to_string(),
+            api_effort: "low".to_string(),
+            ..AiConfig::default()
+        };
+        cfg.sync_active_profiles();
+        let engine = AiChatEngine::with_config(Arc::clone(&session), cfg);
+
+        let reply = engine.send_user_message("ECアプリを作って").await;
+        server.await.expect("mock server done");
+
+        assert_eq!(recorded.lock().unwrap().len(), 2, "must continue to turn 2 after staging new component");
+        assert_eq!(reply.content, "複数の変更を適用しました。");
+        let doc = session.get_document().await.document;
+        assert!(doc.components.iter().any(|c| c.name == "ProductCard"));
+        assert!(doc.screens.iter().any(|s| s.name == "Home"));
+        assert!(doc.screens.iter().any(|s| s.name == "Detail"));
+    }
+
+    async fn spawn_mock_raw_http_server(
+        responses: Vec<String>,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("local addr");
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded_clone = Arc::clone(&recorded);
+        let handle = tokio::spawn(async move {
+            for raw_http in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = socket.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let req_body = header_end
+                    .map(|end| String::from_utf8_lossy(&buf[end..]).into_owned())
+                    .unwrap_or_default();
+                recorded_clone.lock().unwrap().push(req_body);
+                let _ = socket.write_all(raw_http.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/v1"), recorded, handle)
+    }
+
+    #[tokio::test]
+    async fn provider_error_does_not_leave_dangling_user_turn_in_conversation() {
+        let source = r#"(app Demo (screen Home (view (vstack :id "root" (text :id "title" :value "Hello")))))"#;
+        let session = Arc::new(DevSession::from_source(source.to_string(), None).expect("session"));
+
+        let err_body = r#"{"error":{"message":"invalid key"}}"#;
+        let err_http = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        let (base_url, _recorded, server) = spawn_mock_raw_http_server(vec![err_http]).await;
+
+        let mut cfg = AiConfig {
+            backend: AiBackendKind::OpenAiCompatibleApi,
+            api_base_url: base_url,
+            api_model: "mock-model".to_string(),
+            ..AiConfig::default()
+        };
+        cfg.sync_active_profiles();
+        let engine = AiChatEngine::with_config(Arc::clone(&session), cfg);
+
+        let reply = engine.send_user_message("デザインを素敵に刷新して").await;
+        server.await.expect("mock server done");
+
+        assert!(reply.content.contains("401"));
+        let conv = &engine.state.lock().unwrap().conversation;
+        assert!(
+            conv.is_empty(),
+            "failed request must not leave a dangling User turn in conversation: {conv:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_http_503_retries_once_and_recovers() {
+        let source = r#"(app Demo (screen Home (view (vstack :id "root" (text :id "title" :value "Hello")))))"#;
+        let session = Arc::new(DevSession::from_source(source.to_string(), None).expect("session"));
+
+        let err_body = r#"{"error":{"message":"temporarily overloaded"}}"#;
+        let http_503 = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        let sse_ok = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"update_node\",\"arguments\":\"{\\\"node_id\\\":\\\"title\\\",\\\"props\\\":{\\\"value\\\":\\\"Recovered\\\"}}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let http_200 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_ok.len(),
+            sse_ok
+        );
+        let (base_url, recorded, server) =
+            spawn_mock_raw_http_server(vec![http_503, http_200]).await;
+
+        let mut cfg = AiConfig {
+            backend: AiBackendKind::OpenAiCompatibleApi,
+            api_base_url: base_url,
+            api_model: "mock-model".to_string(),
+            ..AiConfig::default()
+        };
+        cfg.sync_active_profiles();
+        let engine = AiChatEngine::with_config(Arc::clone(&session), cfg);
+
+        let reply = engine.send_user_message("見出しをおしゃれに整えて").await;
+        server.await.expect("mock server done");
+
+        assert_eq!(recorded.lock().unwrap().len(), 2, "must retry once after 503");
+        assert_eq!(reply.content, "変更を適用しました。");
+        assert!(session.get_source().await.source.contains("Recovered"));
+    }
+
+    #[tokio::test]
+    async fn node_inline_context_prefers_active_screen_and_resolves_component_inner_node() {
+        let source = r##"
+(app Multi
+  (component TopBar [title :string]
+    (view
+      (hstack :id "bar"
+        (text :id "brand" :value title))))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (TopBar :id "nav" :title "HomeBrand")
+        (text :id "heading" :value "Home Heading"))))
+  (screen Settings
+    (view
+      (vstack :id "root"
+        (TopBar :id "nav" :title "SettingsBrand")
+        (text :id "heading" :value "Settings Heading")))))
+"##;
+        let session = DevSession::from_source(source.to_string(), None).expect("session");
+        session
+            .select_screen("Settings")
+            .await
+            .expect("switch to Settings");
+
+        let heading_ctx = build_inline_context(
+            &session,
+            &AiEditScope::Node {
+                node_id: "heading".to_string(),
+            },
+            None,
+        )
+        .await;
+        let heading_json: Value = serde_json::from_str(&heading_ctx).expect("parse heading ctx");
+        assert_eq!(
+            heading_json["node"]["props"]["value"],
+            json!("Settings Heading"),
+            "must resolve heading from active Settings screen, not Home"
+        );
+
+        let inner_ctx = build_inline_context(
+            &session,
+            &AiEditScope::Node {
+                node_id: "nav/brand".to_string(),
+            },
+            None,
+        )
+        .await;
+        let inner_json: Value = serde_json::from_str(&inner_ctx).expect("parse inner ctx");
+        assert_eq!(
+            inner_json["node"]["id"],
+            json!("brand"),
+            "must resolve component inner node instead of null"
+        );
+        assert_eq!(inner_json["node"]["kind"], json!("text"));
     }
 }

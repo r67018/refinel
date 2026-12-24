@@ -1500,7 +1500,8 @@ pub fn language_reference_json(topic: Option<&str>) -> Result<Value, String> {
 
 fn components_reference() -> Value {
     json!({
-        "purpose": "Define reusable UI components (navigation bars, tab bars, sidebars, headers, cards) once via upsert_component and instantiate them on screens by setting node 'kind' to the PascalCase component name.",
+        "purpose": "Define reusable UI components (navigation bars, tab bars, sidebars, headers, cards, list items, stat tiles) once via upsert_component and instantiate them on screens by setting node 'kind' to the PascalCase component name.",
+        "separation_guideline": "Proactively extract repeated or reusable UI units (shared chrome, cards, list rows, KPI/stat blocks, badges, form rows) into components via upsert_component, batched with screen edits in apply_edits. Keep separation moderate: avoid over-fragmenting trivial one-off text, button, or wrapper nodes.",
         "shared_chrome_rule": "Never duplicate navigation bars, tab bars, sidebars, or shared headers per screen. Define shared navigation actions at app level (upsert_action with shared:true) and call them directly from a single shared component reused across all screens.",
         "capabilities": [
             "Components can directly read app-level shared states (upsert_state with shared:true) and call app-level shared actions (upsert_action with shared:true).",
@@ -1593,6 +1594,7 @@ fn screen_reference() -> Value {
             "replace": { "kind": "replace", "screen": "TargetScreen", "args": ["optional_arg_expr"] },
             "back": { "kind": "back" }
         },
+        "separation_guideline": "When building an app with distinct user flows (such as list/home, detail, search, profile, or settings), proactively split into a moderate number of screens (typically 2-4) connected from the active screen via navigate/replace/back and shared actions. Keep simple single-purpose screens (counters, timers, calculators) and minor edits on a single screen.",
         "notes": [
             "App-level shared states can be declared with upsert_state (shared: true) and are readable/writable from every screen and shared component.",
             "App-level shared actions can be declared with upsert_action (shared: true) and called from every screen and shared component (ideal for shared navigation bars and tab bars).",
